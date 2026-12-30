@@ -1,18 +1,35 @@
-//! A non-interactive projection of approved declarations. No application data,
-//! scripts, persistent state or side effects are needed for this preview.
-use crate::{Diagnostic, MANIFEST, input::Template, package::Display, reference::Landing};
+//! Unified semantic UI projection and permission policy shared by declarative
+//! previews and real sandboxed script sessions.
+use crate::{
+    Diagnostic, MANIFEST,
+    input::Template,
+    package::{Display, SCRIPT_ENTRY},
+    reference::Landing,
+};
+use iris_api::validate_single_line;
+use iris_script::{ControlAction, ControlDescriptor, PanelOutput, ViewerOutput};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq, Serialize)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Control {
     pub id: String,
     pub role: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Screen {
     pub title: String,
     pub focus: Option<String>,
@@ -53,12 +70,14 @@ fn blocked(field: &str) -> Diagnostic {
     Diagnostic::new(MANIFEST, field, "IRIS-PLUGIN-001", reason, hint)
 }
 
-/// Keep the archive's explanation and the live preview on the same policy.
+/// Keep the archive's explanation and the live dev/preview on the same policy.
 pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diagnostic> {
     let mut requested = BTreeSet::new();
-    if !wire["entry"].is_null() {
-        return Err(crate::package::preview_entry());
-    }
+    let is_script = match wire["entry"].as_str() {
+        None => false,
+        Some(SCRIPT_ENTRY) => true,
+        Some(_) => return Err(crate::package::preview_entry()),
+    };
     if wire["network"].as_object().is_some_and(|obj| {
         obj.values()
             .any(|v| v.as_array().is_none_or(|a| !a.is_empty()))
@@ -77,22 +96,122 @@ pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diag
     }
     if let Some(permissions) = wire["permissions"].as_array() {
         for value in permissions.iter().filter_map(Value::as_str) {
-            if !matches!(
-                value,
-                "read_state"
-                    | "control_playback"
-                    | "ui_theme"
-                    | "ui_status"
-                    | "ui_sidebar"
-                    | "ui_modal"
-                    | "ui_overlay"
-            ) {
+            let allowed = if is_script {
+                matches!(
+                    value,
+                    "read_state"
+                        | "control_playback"
+                        | "annotations"
+                        | "notifications"
+                        | "read_selected_resource"
+                        | "ui_theme"
+                        | "ui_status"
+                        | "ui_sidebar"
+                        | "ui_dock_panel"
+                        | "ui_toolbar"
+                        | "ui_modal"
+                        | "ui_overlay"
+                )
+            } else {
+                matches!(
+                    value,
+                    "read_state"
+                        | "control_playback"
+                        | "ui_theme"
+                        | "ui_status"
+                        | "ui_sidebar"
+                        | "ui_modal"
+                        | "ui_overlay"
+                )
+            };
+            if !allowed {
                 return Err(blocked("permissions"));
             }
             requested.insert(value.into());
         }
     }
     Ok(requested)
+}
+
+/// Unified semantic control gate enforcing non-empty accessible names and valid ARIA roles.
+pub(crate) fn validate_control_descriptor(
+    file: &str,
+    control: &ControlDescriptor,
+) -> Result<(), Diagnostic> {
+    if control.id.trim().is_empty() || validate_single_line(&control.id, 128).is_err() {
+        return Err(Diagnostic::new(
+            file,
+            "controls.id",
+            "IRIS-UI-003",
+            "control missing valid identifier",
+            "Provide a distinct, single-line control ID within 128 bytes.",
+        ));
+    }
+    if !matches!(
+        control.role.as_str(),
+        "button" | "text" | "toggle" | "range" | "command" | "viewer" | "preset"
+    ) {
+        return Err(Diagnostic::new(
+            file,
+            "controls.role",
+            "IRIS-UI-003",
+            "invalid semantic control role",
+            "Use a supported semantic role such as button, text, toggle or range.",
+        ));
+    }
+    if control.label.trim().is_empty() || validate_single_line(&control.label, 256).is_err() {
+        return Err(Diagnostic::new(
+            file,
+            "button.label",
+            "IRIS-UI-002",
+            "missing or invalid accessible name",
+            "Give every emitted control a non-empty single-line accessible label.",
+        ));
+    }
+    if let Some(desc) = &control.description
+        && validate_single_line(desc, 512).is_err()
+    {
+        return Err(Diagnostic::new(
+            file,
+            "controls.description",
+            "IRIS-UI-002",
+            "invalid control description",
+            "Keep control descriptions single-line and free of control/bidi characters.",
+        ));
+    }
+    if let ControlAction::Command(cmd) = &control.action
+        && (cmd.trim().is_empty() || validate_single_line(cmd, 128).is_err())
+    {
+        return Err(Diagnostic::new(
+            file,
+            "button.command",
+            "IRIS-UI-003",
+            "invalid control command target",
+            "Specify a valid command identifier.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a slice of script-emitted controls for unique IDs, semantic roles, and accessible names.
+pub(crate) fn validate_control_set(
+    file: &str,
+    controls: &[ControlDescriptor],
+) -> Result<(), Diagnostic> {
+    let mut ids = BTreeSet::new();
+    for control in controls {
+        validate_control_descriptor(file, control)?;
+        if !ids.insert(control.id.as_str()) {
+            return Err(Diagnostic::new(
+                file,
+                "controls.id",
+                "IRIS-UI-003",
+                "duplicate control identifier in panel output",
+                "Assign each emitted control a unique id.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn text(value: &str) -> String {
@@ -102,12 +221,34 @@ fn text(value: &str) -> String {
         .collect()
 }
 
+fn action_label(action: &ControlAction) -> Option<String> {
+    match action {
+        ControlAction::None => None,
+        ControlAction::Command(cmd) => Some(format!("command:{cmd}")),
+        ControlAction::Callback(id) => Some(format!("callback:{id}")),
+    }
+}
+
 impl Screen {
     fn add(&mut self, id: &str, role: &str, label: &str) {
         self.controls.push(Control {
             id: text(id),
             role: text(role),
             label: text(label),
+            action: None,
+            description: None,
+            disabled: false,
+        });
+    }
+
+    fn add_descriptor(&mut self, desc: &ControlDescriptor) {
+        self.controls.push(Control {
+            id: text(&desc.id),
+            role: text(&desc.role),
+            label: text(&desc.label),
+            action: action_label(&desc.action),
+            description: desc.description.as_deref().map(text),
+            disabled: desc.disabled,
         });
     }
 
@@ -147,23 +288,20 @@ impl Screen {
         }
     }
 
-    fn panel(&mut self, wire: &Value) {
-        self.title = "Controls".into();
-        if let Some(layout) = wire["layout"].as_array() {
-            for item in layout.iter().filter_map(Value::as_str) {
-                match item {
-                    "restore" => self.add(item, "button", "Restore"),
-                    "close" => self.add(item, "button", "Close"),
-                    _ => {
-                        self.focus = Some(item.into());
-                        self.add(
-                            item,
-                            "button",
-                            wire["button"]["label"].as_str().unwrap_or_default(),
-                        );
-                    }
-                }
-            }
+    fn pick_initial_focus(&mut self) {
+        if self.focus.is_none() {
+            self.focus = self
+                .controls
+                .iter()
+                .find(|c| {
+                    !c.id.is_empty()
+                        && !c.disabled
+                        && matches!(
+                            c.role.as_str(),
+                            "command" | "button" | "toggle" | "range" | "viewer"
+                        )
+                })
+                .map(|c| c.id.clone());
         }
     }
 
@@ -184,9 +322,7 @@ impl Screen {
             sample_position_seconds: sample.seconds,
             sample_seek_target_seconds: None,
         };
-        if wire["layout"].is_array() {
-            screen.panel(wire);
-        } else if kind == Template::Config {
+        if kind == Template::Config {
             screen.permissions = preview_permissions(wire)?;
             if let Some(preset) = wire["preset"]["name"].as_str() {
                 screen.add("preset", "preset", preset);
@@ -199,18 +335,6 @@ impl Screen {
             if let Some(main) = &display.main {
                 screen.view(main, display);
             }
-        } else {
-            if let Some(commands) = wire["contributes"]["commands"].as_array() {
-                for command in commands.iter().filter_map(Value::as_str) {
-                    screen.add(command, "command", command);
-                }
-            }
-            if let Some(viewers) = wire["contributes"]["viewers"].as_array() {
-                for viewer in viewers {
-                    let id = viewer["id"].as_str().unwrap_or_default();
-                    screen.add(id, "viewer", id);
-                }
-            }
         }
         if let Some(commands) = wire["commands"].as_array() {
             for command in commands {
@@ -221,17 +345,75 @@ impl Screen {
                 );
             }
         }
-        if screen.focus.is_none() {
-            screen.focus = screen
-                .controls
-                .iter()
-                .find(|c| {
-                    !c.id.is_empty()
-                        && matches!(c.role.as_str(), "command" | "button" | "range" | "viewer")
-                })
-                .map(|c| c.id.clone());
-        }
+        screen.pick_initial_focus();
         Ok(screen)
+    }
+
+    /// Build a Screen directly from real sandboxed script execution results.
+    pub fn from_script(
+        wire: &Value,
+        permissions: BTreeSet<String>,
+        panel: Option<&PanelOutput>,
+        viewer: Option<&ViewerOutput>,
+        sample: Landing,
+    ) -> Self {
+        let identity = wire["id"].as_str().unwrap_or_default();
+        let mut screen = Self {
+            identity: identity.into(),
+            title: text(
+                panel
+                    .and_then(|p| p.title.as_deref())
+                    .or_else(|| viewer.and_then(|v| v.title.as_deref()))
+                    .or_else(|| wire["name"].as_str())
+                    .unwrap_or(identity),
+            ),
+            focus: None,
+            controls: Vec::new(),
+            permissions,
+            sample_window: sample.window,
+            sample_position_seconds: sample.seconds,
+            sample_seek_target_seconds: None,
+        };
+
+        if let Some(panel) = panel {
+            if !panel.layout.is_empty() {
+                for slot in &panel.layout {
+                    match slot.as_str() {
+                        "restore" => screen.add("restore", "button", "Restore"),
+                        "close" => screen.add("close", "button", "Close"),
+                        other => {
+                            if let Some(desc) = panel.controls.iter().find(|c| c.id == other) {
+                                if screen.focus.is_none() {
+                                    screen.focus = Some(desc.id.clone());
+                                }
+                                screen.add_descriptor(desc);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for desc in &panel.controls {
+                    screen.add_descriptor(desc);
+                }
+            }
+        } else if let Some(viewer) = viewer {
+            for (idx, block) in viewer.blocks.iter().enumerate() {
+                screen.add(&format!("block-{idx}"), "text", &block.text);
+            }
+            for desc in &viewer.controls {
+                screen.add_descriptor(desc);
+            }
+        } else if let Some(commands) = wire["commands"].as_array() {
+            for command in commands {
+                screen.add(
+                    command["id"].as_str().unwrap_or_default(),
+                    "command",
+                    command["title"].as_str().unwrap_or_default(),
+                );
+            }
+        }
+        screen.pick_initial_focus();
+        screen
     }
 
     pub fn inherit(&mut self, last: &Screen) -> Result<(), Diagnostic> {

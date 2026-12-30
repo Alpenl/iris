@@ -1,5 +1,7 @@
-//! Local V2 author archives. Pin optional independent approvals to the bytes
-//! inspected in memory. There is no extraction, signing or delivery to a host.
+//! Local V2 author builds and archives. Pin optional independent approvals to
+//! the bytes inspected in memory. Supports declarative, Wasm, and script
+//! (`plugin.js` / single-file JS / offline Deno-transpiled TS/JSX/TSX) packages
+//! with ZERO script execution during `check`, `build` and `pack`.
 mod envelope;
 mod review;
 
@@ -8,14 +10,16 @@ pub(super) use review::check;
 use crate::{
     Diagnostic, MANIFEST, PLUGIN_API_VERSION,
     author::Source,
+    deno::{Deno, Failure},
     input::{self, InputError, PinnedFile, Template},
-    package::{self, Display, Files},
+    package::{self, Display, Files, SCRIPT_ENTRY, WASM_ENTRY},
     starter,
 };
 use iris_api::{
     ApiVersion, ENTRY_LIMIT, EXPANDED_LIMIT, PACKAGE_LIMIT, WASM_LIMIT, v2::MESSAGE_LIMIT,
     validate_package_path, validate_safe_svg,
 };
+use iris_script::Limits as ScriptLimits;
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
@@ -37,7 +41,9 @@ fn reject(field: &str, reason: &'static str) -> Diagnostic {
             "Choose a new directory outside packaged assets with a writable existing parent."
         }
         "version" => "Use a strict version triplet. New packages use 0.0.x.",
-        _ => "Use a V2 project with regular local assets and an optional prebuilt plugin.wasm.",
+        _ => {
+            "Use a V2 project or script starter with regular local assets and an optional plugin.wasm or plugin.js."
+        }
     };
     Diagnostic::new("archive", field, "IRIS-PLUGIN-004", reason, hint)
 }
@@ -52,7 +58,8 @@ fn invalid() -> Diagnostic {
 fn limit(name: &str) -> usize {
     match name {
         MANIFEST => MESSAGE_LIMIT,
-        "plugin.wasm" => WASM_LIMIT,
+        WASM_ENTRY => WASM_LIMIT,
+        SCRIPT_ENTRY => ScriptLimits::default().max_source_bytes,
         _ => EXPANDED_LIMIT,
     }
 }
@@ -96,9 +103,15 @@ impl Inventory {
     /// The author chooses the build artifact. Never discover it from Cargo
     /// settings or overwrite a module already present in the source tree.
     fn add_wasm(&mut self, module: &PinnedFile) -> Result<(), Diagnostic> {
-        let entry = "plugin.wasm";
+        let entry = WASM_ENTRY;
         if self.files.contains_key(entry) {
             return Err(reject("wasm", "the project already contains plugin.wasm"));
+        }
+        if self.files.contains_key(SCRIPT_ENTRY) {
+            return Err(reject(
+                "wasm",
+                "cannot combine plugin.wasm with a plugin.js package",
+            ));
         }
         self.path(entry, false)?;
         let bytes = input::read(&module.path, self.remaining(entry)).map_err(|error| {
@@ -117,7 +130,7 @@ impl Inventory {
 
     fn path(&mut self, name: &str, dir: bool) -> Result<(), Diagnostic> {
         let selected = match name {
-            MANIFEST | "plugin.wasm" => !dir,
+            MANIFEST | WASM_ENTRY | SCRIPT_ENTRY => !dir,
             "assets" => dir,
             _ => name.starts_with("assets/"),
         };
@@ -159,6 +172,12 @@ impl Inventory {
     }
 
     fn finish(self) -> Result<Files, Diagnostic> {
+        if self.files.contains_key(WASM_ENTRY) && self.files.contains_key(SCRIPT_ENTRY) {
+            return Err(reject(
+                "entry",
+                "package cannot contain both plugin.wasm and plugin.js",
+            ));
+        }
         // Account for implicit parents once, even if a ZIP records a
         // directory after its children or many files share a directory.
         let mut implicit = BTreeSet::new();
@@ -188,7 +207,7 @@ impl Inventory {
             let item = item.map_err(|_| error())?;
             let leaf = item.file_name();
             if folder.is_empty()
-                && ![MANIFEST, "plugin.wasm", "assets"]
+                && ![MANIFEST, WASM_ENTRY, SCRIPT_ENTRY, "assets"]
                     .iter()
                     .any(|key| leaf.eq_ignore_ascii_case(key))
             {
@@ -272,7 +291,7 @@ fn decode(data: &[u8]) -> Result<Files, Diagnostic> {
     inventory.finish()
 }
 
-fn sha256(data: &[u8]) -> String {
+pub(crate) fn sha256(data: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest(&SHA256, data).as_ref() {
         use std::fmt::Write;
@@ -284,6 +303,7 @@ fn sha256(data: &[u8]) -> String {
 pub(super) struct Checked {
     pub wire: Value,
     pub report: Value,
+    pub script_source: Option<String>,
 }
 
 fn verify(
@@ -300,11 +320,16 @@ fn verify(
     }
     let files = decode(data)?;
     let wire = package::inspect_archive(&files, display)?;
-    let wasm_check = if files.contains_key("plugin.wasm") {
+    let wasm_check = if files.contains_key(WASM_ENTRY) {
         "sections_imports_exports"
     } else {
         "no_entry"
     };
+    let script_source = files
+        .get(SCRIPT_ENTRY)
+        .map(|bytes| std::str::from_utf8(bytes).map(str::to_owned))
+        .transpose()
+        .map_err(|_| reject("entry", "plugin.js must be valid UTF-8"))?;
     let mut report = json!({
         "ok":true, "scope":"local_v2_archive", "api_version":PLUGIN_API_VERSION,
         "id":wire["id"], "version":wire["version"], "minimum_api":wire["api_version"],
@@ -316,8 +341,16 @@ fn verify(
         "verification":"UNVERIFIED", "publishable":false, "signed":false,
         "runtime_executed":false, "grants":[], "diagnostics":[]
     });
+    if script_source.is_some() {
+        report["script_check"] = json!("compiled_ast_sandbox");
+        report["entry"] = json!(SCRIPT_ENTRY);
+    }
     package::mark_viewer(&mut report, &wire);
-    Ok(Checked { wire, report })
+    Ok(Checked {
+        wire,
+        report,
+        script_source,
+    })
 }
 
 pub(super) fn open(
@@ -330,7 +363,80 @@ pub(super) fn open(
     verify(&data, expected, display)
 }
 
-fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Result<(), Diagnostic> {
+fn canonical_manifest_bytes(
+    mut manifest: Value,
+) -> Result<(String, ApiVersion, Vec<u8>), Diagnostic> {
+    let version = manifest["version"].as_str().and_then(ApiVersion::parse);
+    let Some(
+        version @ ApiVersion {
+            major: 0, minor: 0, ..
+        },
+    ) = version
+    else {
+        return Err(reject(
+            "version",
+            "new author packages require a strict 0.0.x version",
+        ));
+    };
+    let id = manifest["id"].as_str().ok_or_else(invalid)?.to_owned();
+    manifest.sort_all_objects();
+    let mut canonical = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+    canonical.push(b'\n');
+    if canonical.len() > MESSAGE_LIMIT {
+        return Err(Diagnostic::input(MANIFEST, "size", InputError::TooLarge));
+    }
+    Ok((id, version, canonical))
+}
+
+fn prepare_files(
+    source: &Source,
+    wasm: Option<&PinnedFile>,
+    deno: Option<&Path>,
+) -> Result<(Files, Value, String, ApiVersion), Diagnostic> {
+    if source.kind == Template::Config {
+        let mut inventory = Inventory::default();
+        inventory.collect(&source.root, "")?;
+        if let Some(module) = wasm {
+            inventory.add_wasm(module)?;
+        }
+        let mut files = inventory.finish()?;
+        let manifest = package::inspect_archive(&files, None)?;
+        let (id, version, canonical) = canonical_manifest_bytes(manifest.clone())?;
+        files.insert(MANIFEST.to_owned(), canonical);
+        return Ok((files, manifest, id, version));
+    }
+
+    if wasm.is_some() {
+        return Err(reject(
+            "wasm",
+            "--wasm can only be supplied for a V2 plugin.json declaring plugin.wasm",
+        ));
+    }
+
+    let data = input::read(&source.path, MESSAGE_LIMIT)
+        .map_err(|err| Diagnostic::input(source.name(), "$", err))?;
+    let tool = if source.kind.requires_pins() || deno.is_some() {
+        Some(Deno::open(
+            deno.ok_or(Failure::Untrusted)?,
+            &source.root,
+            source.kind,
+        )?)
+    } else {
+        None
+    };
+    let prepared = source.prepare_script(&data, tool.as_ref())?;
+    let (id, version, canonical) = canonical_manifest_bytes(prepared.manifest.clone())?;
+    let mut inventory = Inventory::default();
+    inventory.path(MANIFEST, false)?;
+    inventory.insert(MANIFEST.to_owned(), canonical)?;
+    inventory.path(SCRIPT_ENTRY, false)?;
+    inventory.insert(SCRIPT_ENTRY.to_owned(), prepared.js_source.into_bytes())?;
+    let files = inventory.finish()?;
+    let manifest = package::inspect_archive(&files, None)?;
+    Ok((files, manifest, id, version))
+}
+
+fn resolve_fresh_output(root: &Path, out: &Path) -> Result<std::path::PathBuf, Diagnostic> {
     let denied = || {
         reject(
             "output",
@@ -347,12 +453,23 @@ fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Resu
         .join(out.file_name().ok_or_else(denied)?);
     if let Ok(rel) = dir.strip_prefix(root.canonicalize().map_err(|_| denied())?)
         && let Some(first) = rel.iter().next()
-        && [MANIFEST, "plugin.wasm", "assets"]
+        && [MANIFEST, WASM_ENTRY, SCRIPT_ENTRY, "assets"]
             .iter()
             .any(|key| first.eq_ignore_ascii_case(key))
     {
         return Err(reject("output", "output would modify packaged input"));
     }
+    Ok(dir)
+}
+
+fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Result<(), Diagnostic> {
+    let denied = || {
+        reject(
+            "output",
+            "cannot create a fresh output directory or write the candidate",
+        )
+    };
+    let dir = resolve_fresh_output(root, out)?;
     let archive = dir.join(filename);
     let sums = dir.join("SHA256SUMS");
     let line = format!("{}  {filename}\n", sha256(data));
@@ -373,46 +490,79 @@ fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Resu
     result
 }
 
+/// Build an unpacked V2 package directory (`plugin.json` + compiled `plugin.js` / `plugin.wasm` +
+/// optional `assets/` + `SHA256SUMS`) with ZERO script execution.
+pub(super) fn build(path: &Path, out: &Path, deno: Option<&Path>) -> Result<Value, Diagnostic> {
+    let source = Source::resolve(path)?;
+    let (files, manifest, id, version) = prepare_files(&source, None, deno)?;
+    let dir = resolve_fresh_output(&source.root, out)?;
+    let denied = || {
+        reject(
+            "output",
+            "cannot create a fresh output directory or write the build output",
+        )
+    };
+    fs::create_dir(&dir).map_err(|_| denied())?;
+    let mut written = Vec::new();
+    let mut sums = String::new();
+    let write_result = (|| -> Result<(), Diagnostic> {
+        for (name, data) in &files {
+            let target = dir.join(name);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|_| denied())?;
+            }
+            starter::write_new(&target, data).map_err(|_| denied())?;
+            written.push(target);
+            use std::fmt::Write;
+            let _ = writeln!(sums, "{}  {name}", sha256(data));
+        }
+        let sums_path = dir.join("SHA256SUMS");
+        starter::write_new(&sums_path, sums.as_bytes()).map_err(|_| denied())?;
+        written.push(sums_path);
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        for file in written.into_iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    let mut report = json!({
+        "ok": true,
+        "scope": "local_v2_build",
+        "api_version": PLUGIN_API_VERSION,
+        "id": id,
+        "version": version.to_string(),
+        "minimum_api": manifest["api_version"],
+        "entry": manifest["entry"],
+        "permissions": manifest.get("permissions").cloned().unwrap_or_else(|| json!([])),
+        "files": files.keys().collect::<Vec<_>>(),
+        "entries": files.len(),
+        "verification": "UNVERIFIED",
+        "publishable": false,
+        "signed": false,
+        "runtime_executed": false,
+        "grants": [],
+        "diagnostics": [],
+    });
+    if let Some(js) = files.get(SCRIPT_ENTRY) {
+        report["script_check"] = json!("compiled_ast_sandbox");
+        report["script_sha256"] = json!(sha256(js));
+    }
+    package::mark_viewer(&mut report, &manifest);
+    Ok(report)
+}
+
 pub(super) fn pack(
     path: &Path,
     out: &Path,
     wasm: Option<&PinnedFile>,
+    deno: Option<&Path>,
 ) -> Result<Value, Diagnostic> {
     let source = Source::resolve(path)?;
-    if source.kind != Template::Config {
-        return Err(reject(
-            "source",
-            "pack requires a V2 plugin.json and any declared prebuilt plugin.wasm",
-        ));
-    }
-    let mut inventory = Inventory::default();
-    inventory.collect(&source.root, "")?;
-    if let Some(module) = wasm {
-        inventory.add_wasm(module)?;
-    }
-    let mut files = inventory.finish()?;
-    let mut manifest = package::inspect_archive(&files, None)?;
-    let version = manifest["version"].as_str().and_then(ApiVersion::parse);
-    let Some(
-        version @ ApiVersion {
-            major: 0, minor: 0, ..
-        },
-    ) = version
-    else {
-        return Err(reject(
-            "version",
-            "new author packages require a strict 0.0.x version",
-        ));
-    };
-    let id = manifest["id"].as_str().ok_or_else(invalid)?;
+    let (files, _manifest, id, version) = prepare_files(&source, wasm, deno)?;
     let filename = format!("{id}-v{version}.irisplugin");
-    manifest.sort_all_objects();
-    let mut canonical = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
-    canonical.push(b'\n');
-    if canonical.len() > MESSAGE_LIMIT {
-        return Err(Diagnostic::input(MANIFEST, "size", InputError::TooLarge));
-    }
-    files.insert(MANIFEST.to_owned(), canonical);
     let data = encode(&files)?;
     drop(files);
     // Validate the exact ZIP being offered, without consulting the project.
@@ -453,7 +603,7 @@ mod tests {
             wire[field] = value;
             let bytes = encode(&Files::from([
                 (MANIFEST.to_owned(), serde_json::to_vec(&wire).unwrap()),
-                ("plugin.wasm".to_owned(), crate::wasm::minimal_v2_module()),
+                (WASM_ENTRY.to_owned(), crate::wasm::minimal_v2_module()),
             ]))
             .unwrap();
             let Err(issue) = verify(&bytes, Some(&sha256(&bytes)), None) else {
@@ -461,5 +611,27 @@ mod tests {
             };
             assert_eq!(issue.field, field);
         }
+    }
+
+    #[test]
+    fn archive_rejects_mixed_wasm_and_script_entries() {
+        let manifest = json!({
+            "id":"demo.mixed","name":"Mixed","version":"0.0.1",
+            "protocol":2,"abi":2,"api_version":"0.0.10","entry":"plugin.js",
+            "permissions":["notifications"]
+        });
+        let bytes = encode(&Files::from([
+            (MANIFEST.to_owned(), serde_json::to_vec(&manifest).unwrap()),
+            (WASM_ENTRY.to_owned(), crate::wasm::minimal_v2_module()),
+            (
+                SCRIPT_ENTRY.to_owned(),
+                b"export function run(iris) { iris.ui.toast('hi'); }".to_vec(),
+            ),
+        ]))
+        .unwrap();
+        let err = verify(&bytes, None, None)
+            .err()
+            .expect("mixed entries must fail");
+        assert_eq!(err.field, "entry");
     }
 }

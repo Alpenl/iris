@@ -317,13 +317,10 @@ pub fn launch(
                 cx.set_global(controls);
             }
             cx.set_global(layout.unwrap_or_default());
-            // Install the verified sibling PDF engine only in Normal mode.
-            // Discovery hashes the sibling executable without spawning a worker.
-            cx.set_global(if mode == startup::Mode::Normal {
-                platform::pdf::discover_installed()
-            } else {
-                platform::pdf::PdfEngine::default()
-            });
+            // V01: Keep PdfEngine empty at startup with zero worker discovery
+            // or process launch. Discovery runs lazily only when a verified PDF
+            // viewer plugin opens an authorized PDF document.
+            cx.set_global(platform::pdf::PdfEngine::default());
             super::feed::MediaTargets::install(mode, cx);
             let plugin_center = (mode == startup::Mode::Normal).then(|| {
                 cx.new(|_| {
@@ -943,5 +940,12 @@ mod tests {
         );
         assert!(session_drained);
         assert_eq!(result, Err("session installation failed"));
+    }
+
+    #[test]
+    fn v01_startup_pdf_engine_starts_empty_without_discovering_worker() {
+        let startup_engine = platform::pdf::PdfEngine::default();
+        assert!(!startup_engine.available());
+        assert!(startup_engine.window_token().is_none());
     }
 }

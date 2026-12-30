@@ -182,11 +182,11 @@ iris --profile-dir "$parent" -- "$movie"
 
 ### 离线插件与作者工具
 
-独立工具通过 `cargo build --locked -p iris-cli` 构建。按[作者工具示例](../tools/cli/README.md)在空目录生成配置或单文件 JS，执行静态检查和显式格式化。TS 和轻量 JSX 使用锁定版本的 Deno。CLI 不依赖桌面、播放器或资料服务。
+独立工具通过 `cargo build --locked -p iris-cli` 构建。按[作者工具示例](../tools/cli/README.md)可在空目录使用 `create` 生成 `config`、单文件 `js` 或 `counter`（零外部工具；`counter` 传目录时生成 `plugin.json` + `plugin.js`，传 `.js` 时生成单文件），以及借助锁定版本 Deno 2.9.9（TypeScript 6.0.3）仅在构建/转译期使用的 `ts`、`jsx`、`tsx` 模板。`lint` 与 `check` 严格保持只读（`runtime_executed=false`），`fmt` 默认只查不写；`build` 与 `pack` 为 `config`、`plugin.wasm`、`js`、`counter` 及离线转译后的 `ts`/`jsx`/`tsx` 产出可复现的 `.irisplugin` 与 `SHA256SUMS`（脚本包使用 `"entry": "plugin.js"`，成品归档及宿主运行期均零 Deno 依赖）。`dev` 在真实 [`iris-script`](../crates/iris-script/src/lib.rs) 沙箱中执行脚本（`runtime_executed=true`），支持 `--invoke` 交互触发与 `--watch` 热重载（编译错误或权限扩张均拒绝重载并保留上一版合法实例）；`test` 运行双窗隔离、关窗迟到回调拒绝与燃料/堆/禁用全局沙箱陷阱测试。CLI 不依赖桌面、播放器、`wasmtime` 或资料服务。
 
-[插件宿主](../crates/iris-plugin-host/src/lib.rs)测试覆盖静态登记、授权、会话、离线安装及目录。权限提示不能代替授权。普通窗口可选择离线包，核对来源、版本和权限。安装不启用或授权。固定版本、解除固定、卸载与永久撤销本版本各自确认。卸载保留归档与用户作品。桌面没有默认信任来源。可在开发资料中用独立签名样本验证安装、授权、Wasmtime 51 的 Pulley 通知预览和撤销。样本批准仅适用于本次离线演练。没有受信组件时，PDF 视图保留文件并报告当前不可用，不调用外部转换程序。
+[插件宿主](../crates/iris-plugin-host/src/lib.rs)覆盖静态登记、授权、会话、离线安装、目录、Wasmtime 51 Pulley 以及基于纯 Rust 虚拟机 `crates/iris-script` 的 `PackageEntry::Script` 沙箱执行（与 Wasm 包共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验，纯 JS 包运行在既有 `Lane` 上且不初始化 Wasmtime、不新增 OS 线程）。权限提示不能代替授权。普通窗口可选择离线包，核对来源、版本和权限。安装不启用或授权。固定版本、解除固定、卸载与永久撤销本版本各自确认。卸载保留归档与用户作品。桌面没有默认信任来源。应用启动默认仅初始化空的 `PdfEngine::default()`（零启动期 `iris-pdf-worker` 探测或拉起）；本地与 WebDAV 的 `.pdf` 及无后缀 `%PDF-` 文件均经统一查看器核对流程匹配（无宿主硬编码 PDF 旁路），仅在经核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）交接后才按需探测 `iris-pdf-worker` 并以 `PluginLease` 绑定生命周期，停用、卸载或撤权立即中止在途渲染并关闭视图；`.pptx` 保持 `PPTX_DISABLED` 拒绝且不触碰 `PdfEngine` 或插件。
 
-在隔离环境验证[原生挑片示例](TESTING.md#离线挑片与撤权)时，需要真实 SDK 产物、临时签名和独立授权。示例通过后仍不能自动提升为随附包或社区可信发行。旧内容面板只核对候选。对已安装、经过核验且显式声明[只读查看器](PLUGINS.md#单份资源的实验查看器)的包，选择本地文件或已授权的 WebDAV 条目后仍需单独确认。
+在隔离环境验证[原生挑片示例](TESTING.md#离线挑片与撤权)与[普通构建实包探针](TESTING.md#脚本插件与抽离-pdf-查看器实包复验)时，需要真实产物、独立临时签名和显式授权。样本批准仅适用于本次离线演练，不能自动提升为随附包或社区可信发行。对已安装、经过核验且显式声明[只读查看器](PLUGINS.md#单份资源的实验查看器)的包，选择本地文件或已授权的 WebDAV 条目后仍需单独确认。
 
 ## M0 起的目标开发流程
 
@@ -197,7 +197,7 @@ iris --profile-dir "$parent" -- "$movie"
 | 本体维护者与 CI | 现有 `doctor`、`check`、`test` | 检查环境、选择适用检查、复现问题。CI 负责原生环境、编排、凭据隔离和审批。 |
 | 任务开发与独立复核 | `task ready`、`task <ID>` 和 `evidence` 子命令 | 查询任务与反例，准备登记草稿并复核新增登记。完整用法与中断接手见[本地 Harness](HARNESS.md)。 |
 | 打包与发行维护者 | 现有 `scripts/release/` 脚本 | 复用媒体配方、打包、验包和候选证据。按[发行规则](RELEASE.md)单独授权发布。 |
-| 插件作者 | 拟议 `iris create`、`dev`、`fmt`、`lint`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
+| 插件作者 | 现有 `iris-cli create`、`dev`、`fmt`、`lint`、`check`、`build`、`test`、`pack`；拟议 `publish` 及 `iris` 入口转发 | 安装独立开发工具后在作者自己的工程中创建、沙箱运行与热重载、静态检查、测试、构建和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[作者工具示例](../tools/cli/README.md)与[插件指南](PLUGINS.md)。 |
 
 ### 播放器与开发工具同机安装
 

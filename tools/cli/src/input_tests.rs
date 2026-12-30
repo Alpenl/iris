@@ -59,6 +59,26 @@ fn only_explicit_creator_pack_and_formatter_actions_can_write() {
         Mode::Create(Template::Js)
     );
     assert_eq!(
+        parse(&["create", "--template", "counter", "counter"])
+            .unwrap()
+            .mode,
+        Mode::Create(Template::Counter)
+    );
+    assert_eq!(
+        parse(&["build", "--out", "built", "counter"]).unwrap().mode,
+        Mode::Build
+    );
+    #[cfg(windows)]
+    let deno_bin = r"C:\opt\bin\deno";
+    #[cfg(not(windows))]
+    let deno_bin = "/opt/bin/deno";
+    assert_eq!(
+        parse(&["pack", "--out", "dist", "--deno", deno_bin, "tsx"])
+            .unwrap()
+            .mode,
+        Mode::Pack
+    );
+    assert_eq!(
         parse(&["fmt", "a"]).unwrap().mode,
         Mode::Format { write: false }
     );

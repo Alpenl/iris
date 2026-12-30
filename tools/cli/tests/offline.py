@@ -28,7 +28,7 @@ def verify_reload(cli: Path, deno: Path, home: Path, env: dict[str, str]) -> Non
             report = json.loads(raw)
             assert (report["state"], report["revision"]) == (state, revision), report
             assert report["ok"] == (state != "rejected"), report
-            assert not report["runtime_executed"] and not report["grants"]
+            assert report["runtime_executed"] is True, report
             panel = report["preview"]
             assert panel["focus"] == "mark" and panel["controls"][1]["label"] == label
             return report
@@ -75,20 +75,22 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
 
     tool = ("--deno", str(deno))
     for kind, entry in [
-        ("js", "mark.js"), ("config", "plugin.json"), ("ts", "main.ts"),
-        ("tsx", "panel.tsx"), ("jsx", "panel.jsx"),
+        ("js", "mark.js"), ("counter", "plugin.json"), ("config", "plugin.json"),
+        ("ts", "main.ts"), ("tsx", "panel.tsx"), ("jsx", "panel.jsx"),
     ]:
         target = entry if kind == "js" else kind
         source = home / target if kind == "js" else home / target / entry
         run("create", "--template", kind, target)
         original = source.read_bytes()
         run("create", "--template", kind, target, status=1)
-        run("lint", *tool, target)
-        run("check", *tool, target)
+        lint = run("lint", *tool, target)
+        assert lint["runtime_executed"] is False
+        checked = run("check", *tool, target)
+        assert checked["runtime_executed"] is False
         preview = run("dev", *tool, target)
         assert preview["ok"] and preview["preview"]["controls"]
-        assert preview["runtime_executed"] is False and preview["grants"] == []
         if kind == "config":
+            assert preview["runtime_executed"] is False and preview["grants"] == []
             sdk = str(Path(__file__).resolve().parents[3] / "tests/fixtures/sdk")
             run("check", "--sdk-reference", sdk)
             scenario = ("test", "--expect-position", "124.75", "--sdk-reference", sdk, target)
@@ -100,6 +102,20 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
             issue = run(*scenario, status=1)["diagnostics"][0]
             assert issue["field"] == "preset.playback.seek_step"
             source.write_bytes(original)
+        else:
+            assert preview["runtime_executed"] is True
+            tested = run("test", *tool, target)
+            assert tested["runtime_executed"] is True
+            assert tested["checks"]["sandbox_isolation"]["passed"] is True
+            pack_dir = f"packed-{kind}"
+            packed = run("pack", "--out", pack_dir, *tool, target)
+            assert packed["runtime_executed"] is False
+            assert packed["entry"] == "plugin.js"
+            archive = f"{pack_dir}/{packed['archive']}"
+            # Packed archive executes with zero Deno!
+            arch_test = run("test", "--sha256", packed["sha256"], archive)
+            assert arch_test["runtime_executed"] is True
+
         run("fmt", "--check", *tool, target)
         assert source.read_bytes() == original
 
@@ -134,7 +150,8 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
                 assert source.read_bytes() == invalid
             # The source would fail immediately if executed. Static analysis must succeed.
             source.write_bytes(original + b'\nthrow new Error("private-source");\n')
-            run("check", *tool, target)
+            static_ok = run("check", *tool, target)
+            assert static_ok["runtime_executed"] is False
             source.write_bytes(original)
 
         if kind == "ts":
@@ -166,7 +183,7 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
         assert not list(home.glob(".iris-author-*"))
     verify_reload(cli, deno, home, env)
     assert not list(home.parent.glob(".iris-author-*"))
-    print("Verified five offline starters, formatting, refusal cases, preview and reload recovery.")
+    print("Verified six offline starters, formatting, packaging, sandboxed dev/test, refusal cases and reload recovery.")
 
 
 def main() -> None:

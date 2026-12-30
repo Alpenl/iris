@@ -29,6 +29,13 @@ fn pin_error(name: &str) -> Diagnostic {
     )
 }
 
+/// Prepared script source and canonical V2 manifest ready for packaging or sandbox execution.
+pub(crate) struct PreparedScript {
+    pub scope: &'static str,
+    pub manifest: Value,
+    pub js_source: String,
+}
+
 pub(super) struct Source {
     pub root: PathBuf,
     pub path: PathBuf,
@@ -102,22 +109,156 @@ impl Source {
         if self.kind == Template::Config {
             return package::inspect(&self.root, data, mode);
         }
-        if matches!(self.kind, Template::Js | Template::Ts) {
-            let scope = samples::javascript(data).map_err(|mut error| {
+        if self.kind == Template::Js {
+            samples::javascript_checked(self.name(), data)?;
+            if tool.is_none() {
+                return Ok(("script_declaration", Value::Null));
+            }
+        } else if self.kind == Template::Ts {
+            samples::typescript_header(data).map_err(|mut error| {
                 error.file = self.name().into();
                 error
             })?;
-            if self.kind == Template::Js && tool.is_none() {
-                return Ok((scope, Value::Null));
-            }
         }
-        verify::script(
+        let verified = verify::script(
             tool.ok_or(Failure::Untrusted)?,
             self.name(),
             self.kind,
             data,
             mode != Mode::Lint,
-        )
+        )?;
+        Ok((verified.scope, verified.controls))
+    }
+
+    /// Validate and (when TS/JSX/TSX) transpile a script source into clean ES JS +
+    /// canonical V2 `plugin.json` manifest with ZERO execution.
+    pub(crate) fn prepare_script(
+        &self,
+        data: &[u8],
+        tool: Option<&Deno>,
+    ) -> Result<PreparedScript, Diagnostic> {
+        if data.len() > MESSAGE_LIMIT {
+            return Err(Diagnostic::input(self.name(), "$", InputError::TooLarge));
+        }
+        match self.kind {
+            Template::Config => {
+                let mut display = package::Display::default();
+                let (scope, manifest) = package::inspect_with_display(
+                    &self.root,
+                    data,
+                    Mode::Check,
+                    Some(&mut display),
+                )?;
+                let Some(js_source) = display.script_source else {
+                    return Err(Diagnostic::new(
+                        self.name(),
+                        "entry",
+                        "IRIS-PLUGIN-004",
+                        "expected a script entry plugin.js",
+                        "Declare \"entry\": \"plugin.js\" in plugin.json.",
+                    ));
+                };
+                Ok(PreparedScript {
+                    scope,
+                    manifest,
+                    js_source,
+                })
+            }
+            Template::Js | Template::Counter => {
+                let (header, module) = samples::javascript_checked(self.name(), data)?;
+                let scope = if let Some(tool) = tool {
+                    verify::script(tool, self.name(), self.kind, data, true)?.scope
+                } else {
+                    "script_declaration"
+                };
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
+                let manifest = samples::synthesize_manifest(
+                    self.name(),
+                    Some(&header),
+                    "demo.script",
+                    "Script",
+                    text,
+                    &module,
+                )?;
+                Ok(PreparedScript {
+                    scope,
+                    manifest,
+                    js_source: text.to_owned(),
+                })
+            }
+            Template::Ts => {
+                let header = samples::typescript_header(data).map_err(|mut error| {
+                    error.file = self.name().into();
+                    error
+                })?;
+                let verified = verify::script(
+                    tool.ok_or(Failure::Untrusted)?,
+                    self.name(),
+                    self.kind,
+                    data,
+                    true,
+                )?;
+                let js_source = verified.compiled_js.ok_or_else(|| {
+                    Diagnostic::new(
+                        self.name(),
+                        "source",
+                        "IRIS-PLUGIN-003",
+                        "missing transpiled JavaScript output",
+                        "Pass --deno to transpile TypeScript sources offline.",
+                    )
+                })?;
+                let module = samples::compile_static(self.name(), &js_source)?;
+                let manifest = samples::synthesize_manifest(
+                    self.name(),
+                    Some(&header),
+                    "demo.script",
+                    "Script",
+                    &js_source,
+                    &module,
+                )?;
+                Ok(PreparedScript {
+                    scope: verified.scope,
+                    manifest,
+                    js_source,
+                })
+            }
+            Template::Jsx | Template::Tsx => {
+                let raw_text = std::str::from_utf8(data)
+                    .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
+                let header = samples::optional_header(self.name(), raw_text)?;
+                let verified = verify::script(
+                    tool.ok_or(Failure::Untrusted)?,
+                    self.name(),
+                    self.kind,
+                    data,
+                    true,
+                )?;
+                let js_source = verified.compiled_js.ok_or_else(|| {
+                    Diagnostic::new(
+                        self.name(),
+                        "source",
+                        "IRIS-PLUGIN-003",
+                        "missing transpiled JavaScript output",
+                        "Pass --deno to transpile JSX/TSX sources offline.",
+                    )
+                })?;
+                let module = samples::compile_static(self.name(), &js_source)?;
+                let manifest = samples::synthesize_manifest(
+                    self.name(),
+                    header.as_ref(),
+                    "demo.panel",
+                    "Controls",
+                    &js_source,
+                    &module,
+                )?;
+                Ok(PreparedScript {
+                    scope: verified.scope,
+                    manifest,
+                    js_source,
+                })
+            }
+        }
     }
 
     fn format(
@@ -190,11 +331,26 @@ impl Source {
         // could normalize away an explicit selector or permission change.
         let (_, after) = self.validate(formatted, Mode::Check, tool)?;
         let unchanged = match self.kind {
-            Template::Ts | Template::Js => {
+            Template::Ts | Template::Js | Template::Counter => {
                 String::from_utf8_lossy(data).lines().next()
                     == String::from_utf8_lossy(formatted).lines().next()
             }
-            Template::Config | Template::Jsx | Template::Tsx => declaration == &after,
+            Template::Config => declaration == &after,
+            Template::Jsx | Template::Tsx => {
+                let old_first = String::from_utf8_lossy(data)
+                    .lines()
+                    .next()
+                    .map(str::to_owned);
+                let new_first = String::from_utf8_lossy(formatted)
+                    .lines()
+                    .next()
+                    .map(str::to_owned);
+                let header_ok = !old_first
+                    .as_deref()
+                    .is_some_and(|line| line.starts_with(input::PREFIX))
+                    || old_first == new_first;
+                declaration == &after && header_ok
+            }
         };
         if !unchanged {
             return Err(Diagnostic::new(

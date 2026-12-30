@@ -220,12 +220,35 @@ impl Desktop {
             saved,
             editor: None,
         });
-        let active = Active::new(origin, Some(surface), colors, Rc::new(()), cx);
+        let window_id = self.workspace.window_id();
+        let generation = self.workspace.next_generation();
+        let appearance = colors.map_or(self.appearance, |palette| {
+            self.appearance.with_palette(palette)
+        });
+        let Ok(active) = Active::new(
+            origin,
+            Some(surface),
+            colors,
+            Rc::new(()),
+            (window_id, generation),
+            appearance,
+            cx,
+        ) else {
+            self.message = Some(self.appearance.label(
+                "预设控件校验失败，已保留原有设置。",
+                "Preset control validation failed. The current workspace was kept.",
+            ));
+            cx.notify();
+            return;
+        };
         self.show_workspace(active, window, cx);
     }
 
     fn rebind_preset(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Self>) {
         let take_focus = !self.modal_open() && !self.choosing;
+        let appearance = self.workspace_appearance(cx);
+        let window_id = self.workspace.window_id();
+        let generation = self.workspace.next_generation();
         let Some(active) = &mut self.workspace.active else {
             return;
         };
@@ -234,7 +257,13 @@ impl Desktop {
         };
         let actions = host.actions();
         active.mount = Rc::new(());
-        active.bind_controls(cx);
+        if active
+            .rebind_controls(window_id, generation, appearance, cx)
+            .is_err()
+        {
+            self.restore_workspace(window, cx);
+            return;
+        }
         let index = active.handles.len() - actions.len()
             + actions.iter().position(|a| *a == focus).unwrap_or(0);
         if take_focus {

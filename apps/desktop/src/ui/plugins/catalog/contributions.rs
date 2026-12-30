@@ -7,7 +7,7 @@ use crate::ui::semantic_control::{
     ControlSource, SemanticControlDescriptor, validate_semantic_control,
 };
 use iris_plugin_host::{
-    HostSupport,
+    HostSupport, PackageEntry,
     culling::{Contribution, Folder, Use},
     grants::{Access, Binding, Requester, Scope},
     highlights::COMMANDS,
@@ -20,16 +20,18 @@ mod panel;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui::plugins) enum Purpose {
     Notifications,
     Compare,
     Highlights,
     Study,
     Minutes,
+    ScriptCommand,
+    ScriptPanel,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui::plugins) struct Offer {
     pub command: String,
     pub purpose: Purpose,
@@ -40,7 +42,11 @@ pub(in crate::ui::plugins) struct Offer {
 
 impl Offer {
     pub fn supported(&self, host: HostSupport<'_>, additional: &[Capability]) -> bool {
-        (self.purpose == Purpose::Minutes || host.wasm)
+        let runtime_ok = matches!(
+            self.purpose,
+            Purpose::Minutes | Purpose::ScriptCommand | Purpose::ScriptPanel
+        ) || host.wasm;
+        runtime_ok
             && (!matches!(self.purpose, Purpose::Study | Purpose::Highlights) || self.panel_command)
             && (self.purpose != Purpose::Compare || self.command == PHOTO_COMPARE)
             && self
@@ -66,6 +72,94 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
         return offers;
     };
     let has = |cap: &Capability| manifest.permissions.contains(cap);
+
+    if PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Script) {
+        let script_extras: Vec<Capability> =
+            [ReadState, Notifications, Annotations, ControlPlayback]
+                .into_iter()
+                .filter(has)
+                .collect();
+        for item in &manifest.commands {
+            let descriptor = SemanticControlDescriptor::new(
+                item.id.as_str(),
+                item.title.as_str(),
+                ControlSource::Scripted,
+                None,
+            );
+            if validate_semantic_control(&descriptor).is_err()
+                || !runner::declares_script_command(manifest, &item.id)
+                || script_extras.is_empty()
+            {
+                continue;
+            }
+            offers.push(Offer {
+                command: item.id.clone(),
+                purpose: Purpose::ScriptCommand,
+                required: script_extras.clone(),
+                optional: Vec::new(),
+                panel_command: false,
+            });
+        }
+        let mut added_panel = false;
+        if has(&UiDockPanel) && manifest.subscribe_events.iter().any(|e| e == "dock_panel") {
+            for panel in &manifest.dock_panels {
+                let descriptor = SemanticControlDescriptor::new(
+                    panel.id.as_str(),
+                    panel.title.as_str(),
+                    ControlSource::Scripted,
+                    Some(UiDockPanel),
+                );
+                if validate_semantic_control(&descriptor).is_err()
+                    || !runner::declares_script_panel(manifest, &panel.id)
+                {
+                    continue;
+                }
+                let mut required = vec![UiDockPanel];
+                for &cap in &script_extras {
+                    if !required.contains(&cap) {
+                        required.push(cap);
+                    }
+                }
+                offers.push(Offer {
+                    command: panel.id.clone(),
+                    purpose: Purpose::ScriptPanel,
+                    required,
+                    optional: Vec::new(),
+                    panel_command: true,
+                });
+                added_panel = true;
+            }
+        }
+        if !added_panel && let Some(surface) = [UiSidebar, UiToolbar, UiModal].into_iter().find(has)
+        {
+            let panel_id = manifest.id.as_str();
+            let descriptor = SemanticControlDescriptor::new(
+                panel_id,
+                manifest.name.as_str(),
+                ControlSource::Scripted,
+                Some(surface),
+            );
+            if validate_semantic_control(&descriptor).is_ok()
+                && runner::declares_script_panel(manifest, panel_id)
+            {
+                let mut required = vec![surface];
+                for &cap in &script_extras {
+                    if !required.contains(&cap) {
+                        required.push(cap);
+                    }
+                }
+                offers.push(Offer {
+                    command: panel_id.to_owned(),
+                    purpose: Purpose::ScriptPanel,
+                    required,
+                    optional: Vec::new(),
+                    panel_command: true,
+                });
+            }
+        }
+        return offers;
+    }
+
     let mut add = |command: &str, purpose, required: &[Capability], optional: &[Capability]| {
         if required.iter().all(has) {
             // Keep old declarations visible for review. Neither a bare
@@ -161,12 +255,18 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
     offers
 }
 
+#[derive(Clone)]
 pub(in crate::ui::plugins) struct Lease {
     pub owner: Registration,
     pub scope: Scope,
     pub expires: Instant,
     pub id: SessionId,
     grants: Vec<(Access, Binding)>,
+}
+
+pub(in crate::ui::plugins) struct ScriptGrants<'a> {
+    pub primary: (Access, &'a Binding),
+    pub extra: Vec<(Access, Binding)>,
 }
 
 impl Lease {
@@ -213,6 +313,26 @@ impl Lease {
                 .grants
                 .iter()
                 .all(|(access, binding)| session.holds(index, *access, binding))
+    }
+
+    pub fn grants(&self) -> &[(Access, Binding)] {
+        &self.grants
+    }
+
+    pub fn script_grants(&self, allow_primary: fn(Capability) -> bool) -> Option<ScriptGrants<'_>> {
+        let primary_idx = self
+            .grants
+            .iter()
+            .position(|(access, _)| allow_primary(access.capability()))?;
+        let primary = (self.grants[primary_idx].0, &self.grants[primary_idx].1);
+        let extra = self
+            .grants
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != primary_idx)
+            .map(|(_, pair)| pair.clone())
+            .collect();
+        Some(ScriptGrants { primary, extra })
     }
 
     pub fn notification(&self) -> Option<(Access, &Binding)> {

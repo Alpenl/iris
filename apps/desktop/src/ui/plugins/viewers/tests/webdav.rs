@@ -44,7 +44,7 @@ impl Exercise<'_> {
         let view = self.center.reserve_viewer(self.key).unwrap();
         let ext = input::extension(Path::new(&title));
         assert_eq!(ext.as_deref(), Some("future"));
-        let selection = Origin::Authorized(source, ext)
+        let selection = Origin::Authorized(source, title)
             .prepare(self.key.0, view)?
             .bind(
                 Scope::normal(self.key.0, window, view, 0),

@@ -1,4 +1,5 @@
-//! Offline starter creation, validation, local packaging and explicit formatting.
+//! Offline starter creation, validation, local builds/packaging, explicit formatting,
+//! and real sandboxed script `dev`/`test` execution backed by `iris-script`.
 #![forbid(unsafe_code)]
 
 mod archive;
@@ -10,6 +11,7 @@ mod package;
 mod preview;
 mod reference;
 mod samples;
+mod sandbox;
 mod screen;
 mod session;
 mod starter;
@@ -24,8 +26,8 @@ use std::{ffi::OsString, io::Write, process::ExitCode};
 
 const MANIFEST: &str = "plugin.json";
 const SCRIPT: &str = "script.js";
-const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli pack --out NEW_DIRECTORY [--wasm FILE --wasm-sha256 HEX] [--] V2_PROJECT\niris-cli check [--sha256 HEX] [--] FILE.irisplugin\niris-cli check --against OLD.irisplugin --against-sha256 HEX --sha256 HEX [--] NEW.irisplugin\niris-cli test --expect-position SECONDS [--sha256 HEX] [--sdk-reference DIRECTORY] [--] INPUT\niris-cli preview [--plain] --sha256 HEX [--sdk-reference DIRECTORY] [--] FILE.irisplugin\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--] INPUT";
-const HELP: &str = "create makes a new project (default ts) or a new .js file. check and lint are read-only. The JS declaration and plugin.json need no external tools. The TS, JSX and TSX starters and all formatting require explicit --deno with a pinned local executable. fmt checks by default. Only fmt --write replaces a validated source. dev (alias preview) renders a local terminal preview. --watch is limited to 1..120 seconds and requires --deno for JS. Failed changes keep the last validated preview. --sdk-reference checks the 0.0.3, 0.0.9 and 0.0.10 public wire examples. The 0.0.10 viewer experiment requires viewer.experiment=1, plugin.wasm and read_selected_resource. Checks and packaging grant no resource access. pack writes a local V2 Stored ZIP and SHA256SUMS in a new directory. Provide plugin.json and assets. For a declared plugin.wasm, either include the file in the project or pass --wasm and --wasm-sha256 together with the prebuilt module and its independently reviewed digest. The two inputs cannot be combined. Script starters are preview-only. check reads an archive in memory. Use --against with both independently reviewed digests to compare requested permissions, contributions and minimum APIs for the same plugin ID. This does not verify publisher identity or authorize an update. test checks a preset seek target in the offline sample. Archive preview and test accept declarative packages only. Pass --sha256 with an independently reviewed digest. Archive previews run once without Deno. Local archives remain UNVERIFIED for release. No project code, signing, installation or publication. Exit 0 for success, 1 for a rejection or formatting differences, 2 for usage.";
+const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|counter|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli build --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli pack --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--wasm FILE --wasm-sha256 HEX] [--] INPUT\niris-cli check [--sha256 HEX] [--] FILE.irisplugin\niris-cli check --against OLD.irisplugin --against-sha256 HEX --sha256 HEX [--] NEW.irisplugin\niris-cli test [--deno ABSOLUTE_PATH] [--sha256 HEX] [--] SCRIPT_OR_ARCHIVE\niris-cli test --expect-position SECONDS [--sha256 HEX] [--sdk-reference DIRECTORY] [--] CONFIG_INPUT\niris-cli preview [--plain] --sha256 HEX [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] FILE.irisplugin\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] INPUT";
+const HELP: &str = "create makes a new project (default ts), a counter script package (or single counter.js), a config directory, or a single .js file. check and lint are strictly read-only with runtime_executed=false. config, js, counter, and packed .irisplugin archives need zero external tools. TS, JSX and TSX authoring and all formatting require explicit --deno with a pinned local executable. fmt checks by default; only fmt --write replaces a validated source. build emits an unpacked V2 package directory and SHA256SUMS. pack writes a reproducible local V2 Stored ZIP and SHA256SUMS for config, Wasm, js, counter, or --deno-transpiled ts/jsx/tsx projects (runtime_executed=false). dev (alias preview) runs scripts in the iris-script sandbox (runtime_executed=true) with interactive --invoke callbacks, explicit permission enforcement (--grant/--no-grants), and --watch hot reload (keeping the last valid live instance on syntax errors or privilege expansion). Declarative configs preview with runtime_executed=false. test executes real sandboxed dual-window media-state, late-callback, permission-refusal, and fuel/OOM/global isolation checks on scripts and script archives (runtime_executed=true), or verifies seek presets with --expect-position. Local archives remain UNVERIFIED for release. Exit 0 for success, 1 for rejection or formatting differences, 2 for usage.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Position {
@@ -100,12 +102,27 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
         return (2, json!({"ok": false, "usage": USAGE}));
     };
     let result = if let Some(out) = &request.output {
-        archive::pack(&request.path, out, request.companion.as_ref())
+        if request.mode == Mode::Build {
+            archive::build(&request.path, out, request.deno.as_deref())
+        } else {
+            archive::pack(
+                &request.path,
+                out,
+                request.companion.as_ref(),
+                request.deno.as_deref(),
+            )
+        }
     } else if request.mode == Mode::Check && input::is_archive(&request.path) {
         archive::check(&request)
     } else {
         author::execute(&request).map(|(scope, declaration)| {
-            let mut report = json!({"ok":true, "api_version": PLUGIN_API_VERSION, "scope":scope, "diagnostics":[]});
+            let mut report = json!({
+                "ok": true,
+                "api_version": PLUGIN_API_VERSION,
+                "scope": scope,
+                "runtime_executed": false,
+                "diagnostics": []
+            });
             package::mark_viewer(&mut report, &declaration);
             if request.mode == Mode::Reference {
                 report["experimental"] = json!(true);
@@ -120,8 +137,12 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
         Ok(report) => (0, report),
         Err(diagnostic) => (
             1,
-            json!({"ok":false, "api_version": PLUGIN_API_VERSION,
-                                      "diagnostics":[diagnostic]}),
+            json!({
+                "ok": false,
+                "api_version": PLUGIN_API_VERSION,
+                "runtime_executed": false,
+                "diagnostics": [diagnostic]
+            }),
         ),
     }
 }

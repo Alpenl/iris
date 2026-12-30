@@ -33,6 +33,8 @@ impl Desktop {
             Purpose::Compare => Some("照片比较 · Compare photos"),
             Purpose::Highlights => Some("高能片段 · Highlights"),
             Purpose::Study => Some("媒体笔记 · Media notes"),
+            Purpose::ScriptCommand => Some("脚本命令 · Script command"),
+            Purpose::ScriptPanel => Some("脚本面板 · Script panel"),
             _ => None,
         }
     }

@@ -64,7 +64,6 @@ enum Action {
     Approve,
     ApproveDirectUrl,
     Back,
-    Open,
     Viewers,
     Play,
     ChooseAudio,
@@ -178,7 +177,6 @@ impl Panel {
                     split.controls(&mut add);
                 } else if let Some(index) = self.selected {
                     add(Action::Back);
-                    add(Action::Open);
                     add(Action::Viewers);
                     if media::offered(session, index) {
                         add(Action::Play);
@@ -532,50 +530,19 @@ impl Desktop {
                 let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
                     return;
                 };
-                match session.open(index) {
-                    Ok(file) => {
-                        self.authorized_viewers(file.source, file.title, file.expires, window, cx);
-                        return;
-                    }
-                    Err(error) => panel.notice = Some(message(error, a.english())),
-                }
-            }
-            Action::Open => {
-                let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
-                    return;
-                };
-                let Some(item) = session.rows().get(index) else {
-                    return;
-                };
-                let Target::File {
-                    size: Some(size), ..
-                } = &item.target
-                else {
-                    return;
-                };
-                if let Some(reason) = Self::pdf_selection_error(&item.name, *size, cx) {
-                    panel.notice = Some(reason);
+                if let Some(item) = session.rows().get(index)
+                    && std::path::Path::new(&item.name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+                {
+                    panel.notice = Some(crate::ui::PPTX_DISABLED);
                     cx.notify();
                     return;
                 }
                 match session.open(index) {
                     Ok(file) => {
-                        panel.return_to_row(index, window, cx);
-                        self.open_authorized_pdf(
-                            file.title,
-                            file.source,
-                            file.size,
-                            file.expires,
-                            window,
-                            cx,
-                        );
+                        self.authorized_viewers(file.source, file.title, file.expires, window, cx);
                         return;
-                    }
-                    Err(Error::Response) => {
-                        panel.notice = Some(a.label(
-                            "无法锁定此文件的版本，请返回目录刷新后再试。",
-                            "Could not lock this file's revision. Return to the directory, refresh, and try again.",
-                        ))
                     }
                     Err(error) => panel.notice = Some(message(error, a.english())),
                 }

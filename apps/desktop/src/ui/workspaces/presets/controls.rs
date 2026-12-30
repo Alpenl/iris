@@ -1,6 +1,11 @@
 use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
-use crate::ui::kit::{Change, command_button};
-use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+use crate::ui::{
+    kit::Change,
+    semantic_control::{
+        ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
+    },
+};
+use gpui::{Context, Div, Role, Stateful, div, prelude::*, rgb};
 use iris_app::shortcuts::Command;
 
 impl Layout {
@@ -112,6 +117,28 @@ impl Action {
 }
 
 impl Mounted {
+    pub(in crate::ui::workspaces) fn control_descriptors(
+        &self,
+        a: Appearance,
+    ) -> Vec<SemanticControlDescriptor> {
+        let layout = self
+            .editor
+            .as_ref()
+            .map_or(&self.saved.layout, |editor| &editor.draft);
+        self.actions()
+            .into_iter()
+            .map(|action| {
+                let (id, label) = action.label(layout, a);
+                SemanticControlDescriptor::new(
+                    format!("workspace-{id}"),
+                    label,
+                    ControlSource::Declarative,
+                    None,
+                )
+            })
+            .collect()
+    }
+
     pub(in crate::ui::workspaces) fn editor_status(&self, a: Appearance) -> Option<&'static str> {
         self.editor.as_ref().map(|editor| match editor.notice {
             Some(notice) => notice.label(a),
@@ -138,8 +165,11 @@ impl Mounted {
         let actions = self.actions();
         let first = active.handles.len() - actions.len();
         let owner = view.command_owner();
+        let control_window = active.control_set.window_id();
+        let control_gen = active.control_set.mount_generation();
         for (index, action) in actions.into_iter().enumerate() {
             let (id, label) = action.label(layout, a);
+            let control_id = format!("workspace-{id}");
             if action == Action::Reference && !view.can_open_reference() {
                 let reason = a.label(
                     "请从主窗口新建参考窗",
@@ -158,7 +188,10 @@ impl Mounted {
                 );
                 continue;
             }
-            let mount = active.mount.clone();
+            let Some(mut descriptor) = active.control_set.get(&control_id).cloned() else {
+                continue;
+            };
+            descriptor.label = label.clone();
             let shortcut = match action {
                 Action::Next => view.workspace_shortcut(Command::CyclePreset),
                 Action::Source if layout.source == Source::File => {
@@ -169,25 +202,31 @@ impl Mounted {
                 }
                 _ => None,
             };
-            body = body.child(
-                command_button(
-                    format!("workspace-{id}"),
-                    label.clone(),
-                    &active.handles[first + index],
-                    cx,
-                    move |view, window, cx| view.preset_action(&mount, owner, action, window, cx),
-                )
-                .when_some(shortcut, |v, keys| v.aria_description(keys))
-                .flex_none()
-                .cursor_pointer()
-                .px(px(6.))
-                .py(px(3.))
-                .border_1()
-                .border_color(rgb(colors.line))
-                .hover(|s| s.bg(rgb(colors.hover)))
-                .focus_visible(|s| s.border_color(rgb(colors.accent)))
-                .child(label),
-            );
+            if let Some(keys) = shortcut {
+                descriptor = descriptor.with_description(keys);
+            }
+            if validate_semantic_control(&descriptor).is_err() {
+                continue;
+            }
+            let mount = active.mount.clone();
+            let dispatch_id = control_id.clone();
+            body = body.child(render_semantic_button(
+                &descriptor,
+                control_id,
+                label,
+                &active.handles[first + index],
+                colors,
+                cx,
+                move |view, window, cx| {
+                    if view.workspace.active.as_ref().is_some_and(|a| {
+                        a.control_set
+                            .dispatch(control_window, control_gen, &dispatch_id, &[])
+                            .is_ok()
+                    }) {
+                        view.preset_action(&mount, owner, action, window, cx);
+                    }
+                },
+            ));
         }
         body
     }

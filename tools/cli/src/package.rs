@@ -1,5 +1,6 @@
 //! Link declarations to local files using the published iris-api validators.
-//! No extraction, discovery of sibling packages or guest initialization.
+//! Supports declarative (`entry: null`), Wasm (`entry: "plugin.wasm"`), and
+//! script (`entry: "plugin.js"`) V2 packages with zero execution.
 use super::{
     Diagnostic, MANIFEST, Mode, PLUGIN_API_VERSION,
     input::{self, InputError},
@@ -13,11 +14,15 @@ use iris_api::{
     v2::{ABI_VERSION, Capability, Manifest, ViewerSpec},
     validate_package_path, validate_safe_svg, validate_sfnt_font,
 };
+use iris_script::{EntryExport, Limits as ScriptLimits};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+pub(crate) const SCRIPT_ENTRY: &str = "plugin.js";
+pub(crate) const WASM_ENTRY: &str = "plugin.wasm";
 
 fn contract(field: &str, reason: &'static str) -> Diagnostic {
     Diagnostic::new(
@@ -34,7 +39,7 @@ pub(super) fn preview_entry() -> Diagnostic {
         MANIFEST,
         "entry",
         "IRIS-PLUGIN-001",
-        "preview accepts declarative packages only",
+        "preview cannot execute Wasm entries",
         "Use check to inspect the declared Wasm entry without executing it.",
     )
 }
@@ -55,13 +60,46 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
             "Check the published compatibility matrix and use a matching validator.",
         ));
     }
-    manifest.validate_extended().map_err(|reason| {
+    let is_script = manifest.entry.as_deref() == Some(SCRIPT_ENTRY);
+    if is_script {
+        if !manifest
+            .api_version
+            .as_deref()
+            .and_then(ApiVersion::parse)
+            .is_some_and(|version| version.supports(VIEWER_API))
+        {
+            return Err(Diagnostic::new(
+                MANIFEST,
+                "api_version",
+                "IRIS-PLUGIN-002",
+                "script entry plugin.js requires API 0.0.10",
+                "Set api_version to 0.0.10 for V2 script packages.",
+            ));
+        }
+        let Some(ApiVersion {
+            major: 0, minor: 0, ..
+        }) = ApiVersion::parse(&manifest.version)
+        else {
+            return Err(Diagnostic::new(
+                MANIFEST,
+                "version",
+                "IRIS-PLUGIN-001",
+                "script packages require a strict 0.0.x version",
+                "Use a 0.0.x version such as 0.0.1.",
+            ));
+        };
+    }
+    let mut check_manifest = manifest.clone();
+    if is_script {
+        check_manifest.entry = Some(WASM_ENTRY.to_owned());
+    }
+    check_manifest.validate_extended().map_err(|reason| {
         let field = if manifest.protocol != PROTOCOL_VERSION {
             "protocol"
         } else if manifest.abi != ABI_VERSION {
             "abi"
         } else if (manifest.entry.is_some() || manifest.viewer.is_some())
-            && manifest.entry.as_deref() != Some("plugin.wasm")
+            && !matches!(manifest.entry.as_deref(), Some(WASM_ENTRY | SCRIPT_ENTRY))
         {
             "entry"
         } else if manifest.viewer.is_some()
@@ -126,13 +164,14 @@ pub(super) fn mark_viewer(report: &mut Value, wire: &Value) {
     }
 }
 
-/// The terminal preview only consumes documents that passed the regular
-/// validators. Do not independently resolve or parse the displayed assets.
+/// The terminal preview / sandboxed runner only consumes documents that passed
+/// the regular validators. Do not independently resolve or parse displayed assets.
 #[derive(Default)]
 pub(super) struct Display {
     pub main: Option<Value>,
     pub messages: BTreeMap<String, String>,
     pub checked: Vec<(String, Vec<u8>)>,
+    pub script_source: Option<String>,
 }
 
 pub(super) type Files = BTreeMap<String, Vec<u8>>;
@@ -155,10 +194,10 @@ impl Root<'_> {
         }
     }
 
-    fn has_module(self) -> Result<bool, Diagnostic> {
+    fn has_file(self, name: &str) -> Result<bool, Diagnostic> {
         match self {
-            Self::Archive(files) => Ok(files.contains_key("plugin.wasm")),
-            Self::Directory(dir) => match dir.join("plugin.wasm").symlink_metadata() {
+            Self::Archive(files) => Ok(files.contains_key(name)),
+            Self::Directory(dir) => match dir.join(name).symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(_) => Err(Diagnostic::input(MANIFEST, "entry", InputError::Unreadable)),
                 Ok(_) => Ok(true),
@@ -449,8 +488,16 @@ fn inspect_source(
             issue
         })?;
     validate(&manifest)?;
-    if display.is_some() && manifest.entry.is_some() {
+    if display.is_some() && manifest.entry.as_deref() == Some(WASM_ENTRY) {
         return Err(preview_entry());
+    }
+    let has_wasm = root.has_file(WASM_ENTRY)?;
+    let has_script = root.has_file(SCRIPT_ENTRY)?;
+    if has_wasm && has_script {
+        return Err(contract(
+            "entry",
+            "package cannot contain both plugin.wasm and plugin.js",
+        ));
     }
     let mut project = Project {
         root,
@@ -460,23 +507,86 @@ fn inspect_source(
         regions: BTreeSet::new(),
     };
     project.assets(&manifest)?;
-    if mode == Mode::Check {
-        if let Some(entry) = &manifest.entry {
-            let bytes = project.read(entry, "entry", WASM_LIMIT)?;
-            if let Err(reason) = crate::wasm::validate(&bytes) {
-                return Err(Diagnostic::new(
-                    entry,
-                    "entry",
-                    "IRIS-PLUGIN-004",
-                    reason,
-                    "Build a valid Iris V2 WebAssembly module exporting memory and the required ABI functions, importing only iris_v2 host functions.",
-                ));
+    match manifest.entry.as_deref() {
+        Some(WASM_ENTRY) => {
+            if has_script {
+                return Err(contract("entry", "undeclared script entry"));
             }
-        } else if root.has_module()? {
-            return Err(contract("entry", "undeclared Wasm entry"));
+            if mode == Mode::Check {
+                let bytes = project.read(WASM_ENTRY, "entry", WASM_LIMIT)?;
+                if let Err(reason) = crate::wasm::validate(&bytes) {
+                    return Err(Diagnostic::new(
+                        WASM_ENTRY,
+                        "entry",
+                        "IRIS-PLUGIN-004",
+                        reason,
+                        "Build a valid Iris V2 WebAssembly module exporting memory and the required ABI functions, importing only iris_v2 host functions.",
+                    ));
+                }
+                Ok(("unpacked_declarations_and_wasm", wire))
+            } else {
+                Ok(("declarations_and_view_references", wire))
+            }
         }
-        Ok(("unpacked_declarations_and_wasm", wire))
-    } else {
-        Ok(("declarations_and_view_references", wire))
+        Some(SCRIPT_ENTRY) => {
+            if has_wasm {
+                return Err(contract("entry", "undeclared Wasm entry"));
+            }
+            if mode == Mode::Check || has_script {
+                let bytes = project.read(
+                    SCRIPT_ENTRY,
+                    "entry",
+                    ScriptLimits::default().max_source_bytes,
+                )?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Diagnostic::new(
+                        SCRIPT_ENTRY,
+                        "entry",
+                        "IRIS-PLUGIN-004",
+                        "plugin.js must be valid UTF-8",
+                        "Save plugin.js as UTF-8 JavaScript source.",
+                    )
+                })?;
+                let module = samples::compile_static(SCRIPT_ENTRY, text)?;
+                if module.entry_exports().is_empty() {
+                    return Err(Diagnostic::new(
+                        SCRIPT_ENTRY,
+                        "entry",
+                        "IRIS-PLUGIN-001",
+                        "script module exports no recognized Iris entry",
+                        "Export at least one of activate, run, panel or open from plugin.js.",
+                    ));
+                }
+                if manifest.viewer.is_some() && !module.has_entry(EntryExport::Open) {
+                    return Err(Diagnostic::new(
+                        SCRIPT_ENTRY,
+                        "entry",
+                        "IRIS-PLUGIN-001",
+                        "viewer script must export an open(view) function",
+                        "Export open(view) in plugin.js for viewer packages.",
+                    ));
+                }
+                if let Some(display) = project.display.as_deref_mut() {
+                    display.script_source = Some(text.to_owned());
+                    display.checked.push((SCRIPT_ENTRY.to_owned(), bytes));
+                }
+            }
+            if mode == Mode::Check {
+                Ok(("unpacked_declarations_and_script", wire))
+            } else {
+                Ok(("declarations_and_view_references", wire))
+            }
+        }
+        Some(_) => Err(contract("entry", "entry must be plugin.wasm or plugin.js")),
+        None => {
+            if mode == Mode::Check && (has_wasm || has_script) {
+                return Err(contract("entry", "undeclared package entry"));
+            }
+            if mode == Mode::Check {
+                Ok(("unpacked_declarations_and_wasm", wire))
+            } else {
+                Ok(("declarations_and_view_references", wire))
+            }
+        }
     }
 }

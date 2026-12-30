@@ -9,6 +9,9 @@ pub(super) use presets::Reference as PresetReference;
 use super::{
     Desktop,
     kit::{Appearance, Colors},
+    semantic_control::{
+        ControlError, ControlSource, SemanticControlDescriptor, SemanticControlSet,
+    },
 };
 use gpui::{Context, EntityId, FocusHandle, ScrollHandle, Subscription, Task, Window};
 use iris_app::Phase;
@@ -33,33 +36,74 @@ struct Active {
     surface: Option<Surface>,
     colors: Option<Colors>,
     mount: Rc<()>,
+    control_set: SemanticControlSet,
     handles: Vec<FocusHandle>,
     scroll: ScrollHandle,
     focused: Cell<Option<usize>>,
 }
 
 impl Active {
+    fn build_control_set(
+        window_id: u64,
+        mount_generation: u64,
+        origin: &Origin,
+        surface: Option<&Surface>,
+        appearance: Appearance,
+    ) -> Result<SemanticControlSet, ControlError> {
+        let mut descriptors = Vec::new();
+        descriptors.push(SemanticControlDescriptor::new(
+            "workspace-restore",
+            appearance.label("恢复此窗口原有设置", "Restore this window"),
+            ControlSource::Declarative,
+            None,
+        ));
+        if let Some(surface) = surface {
+            for &command in &surface.commands {
+                descriptors.push(SemanticControlDescriptor::new(
+                    format!("workspace-{}", command.id()),
+                    appearance.label(command.zh(), command.en()),
+                    ControlSource::Declarative,
+                    None,
+                ));
+            }
+        }
+        if let Origin::Host(host) = origin {
+            descriptors.extend(host.control_descriptors(appearance));
+        }
+        SemanticControlSet::mount(window_id, mount_generation, descriptors)
+    }
+
     fn new(
         origin: Origin,
         surface: Option<Surface>,
         colors: Option<Colors>,
         mount: Rc<()>,
+        mount_scope: (u64, u64),
+        appearance: Appearance,
         cx: &Context<Desktop>,
-    ) -> Self {
+    ) -> Result<Self, ControlError> {
+        let control_set = Self::build_control_set(
+            mount_scope.0,
+            mount_scope.1,
+            &origin,
+            surface.as_ref(),
+            appearance,
+        )?;
         let mut active = Self {
             origin,
             surface,
             colors,
             mount,
+            control_set,
             handles: Vec::new(),
             scroll: ScrollHandle::new(),
             focused: Cell::new(None),
         };
-        active.bind_controls(cx);
-        active
+        active.bind_handles(cx);
+        Ok(active)
     }
 
-    fn bind_controls(&mut self, cx: &Context<Desktop>) {
+    fn bind_handles(&mut self, cx: &Context<Desktop>) {
         self.focused.set(None);
         let commands = self.surface.as_ref().map_or(0, |s| s.commands.len());
         let extra = match &self.origin {
@@ -69,6 +113,25 @@ impl Active {
         self.handles = (0..=commands + extra)
             .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
             .collect();
+    }
+
+    fn rebind_controls(
+        &mut self,
+        window_id: u64,
+        mount_generation: u64,
+        appearance: Appearance,
+        cx: &Context<Desktop>,
+    ) -> Result<(), ControlError> {
+        self.control_set.close_window();
+        self.control_set = Self::build_control_set(
+            window_id,
+            mount_generation,
+            &self.origin,
+            self.surface.as_ref(),
+            appearance,
+        )?;
+        self.bind_handles(cx);
+        Ok(())
     }
 
     fn current(&self, view: &Desktop, cx: &Context<Desktop>) -> bool {
@@ -87,6 +150,7 @@ impl Active {
 
 pub(super) struct Workspace {
     window: EntityId,
+    generation: u64,
     active: Option<Active>,
     personal: Option<presets::Saved>,
     restore: Option<bool>,
@@ -97,11 +161,21 @@ impl Workspace {
     pub(super) fn new(cx: &Context<Desktop>) -> Self {
         Self {
             window: cx.entity_id(),
+            generation: 0,
             active: None,
             personal: None,
             restore: None,
             wait: None,
         }
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1).max(1);
+        self.generation
+    }
+
+    fn window_id(&self) -> u64 {
+        self.window.as_u64().max(1)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -209,19 +283,32 @@ impl Desktop {
             })
         });
         let plugin = Installed {
-            binding,
+            binding: binding.clone(),
             skipped: plan.skipped,
             until,
             _changes: changes,
             _expiry: timer,
         };
-        let active = Active::new(
+        let window_id = self.workspace.window_id();
+        let generation = self.workspace.next_generation();
+        let appearance = plan.colors.map_or(self.appearance, |colors| {
+            self.appearance.with_palette(colors)
+        });
+        let Ok(active) = Active::new(
             Origin::Installed(plugin),
             plan.surface,
             plan.colors,
             mount,
+            (window_id, generation),
+            appearance,
             cx,
-        );
+        ) else {
+            self.remove_configuration(&binding, cx);
+            self.restore_directory(window, cx);
+            self.message = Some("工作区控件校验失败，已保留当前工作区。");
+            cx.notify();
+            return;
+        };
         self.show_workspace(active, window, cx);
     }
 
@@ -242,12 +329,11 @@ impl Desktop {
     }
 
     pub(super) fn release_workspace(&mut self, cx: &mut Context<Self>) {
-        if let Some(Active {
-            origin: Origin::Installed(plugin),
-            ..
-        }) = self.workspace.active.take()
-        {
-            self.remove_configuration(&plugin.binding, cx);
+        if let Some(mut active) = self.workspace.active.take() {
+            active.control_set.close_window();
+            if let Origin::Installed(plugin) = active.origin {
+                self.remove_configuration(&plugin.binding, cx);
+            }
         }
         self.workspace.wait = None;
     }
@@ -289,6 +375,84 @@ impl Desktop {
         self.workspace.wait = None;
         if self.directory_open() != prior && self.directory_can_set() {
             self.set_directory_open(prior, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::semantic_control::ControlError;
+    use gpui::Role;
+    use iris_app::shortcuts::Command;
+
+    #[test]
+    fn workspace_declarative_controls_mount_and_invalidate_through_live_semantic_control_set() {
+        let surface = Surface {
+            commands: vec![Command::TogglePause, Command::ToggleMute],
+            left: false,
+            content: false,
+            position: None,
+            duration: None,
+            tools: false,
+            gap: 6.,
+        };
+        let mut set = Active::build_control_set(
+            42,
+            1,
+            &Origin::Installed(Installed {
+                binding: {
+                    let mut index = iris_plugin_host::manifest::ManifestIndex::default();
+                    let owner = index
+                        .register(include_bytes!(
+                            "../../../../examples/plugins/slate-minimal/plugin.json"
+                        ))
+                        .unwrap();
+                    let scope = iris_plugin_host::grants::Scope::normal(1, 42, 1, 0);
+                    let session = iris_plugin_host::session::Session::enabled(owner, scope);
+                    session.configuration(&index, None).unwrap()
+                },
+                skipped: false,
+                until: None,
+                _changes: gpui::Subscription::new(|| {}),
+                _expiry: None,
+            }),
+            Some(&surface),
+            Appearance::default(),
+        )
+        .unwrap();
+
+        assert_eq!(set.controls().len(), 3);
+        for id in [
+            "workspace-restore",
+            "workspace-toggle_pause",
+            "workspace-toggle_mute",
+        ] {
+            let desc = set.get(id).expect("mounted workspace control");
+            assert_eq!(desc.role(), Role::Button);
+            assert!(!desc.label.trim().is_empty());
+            assert!(set.dispatch(42, 1, id, &[]).is_ok());
+            assert_eq!(
+                set.dispatch(43, 1, id, &[]).err(),
+                Some(ControlError::StaleWindow)
+            );
+            assert_eq!(
+                set.dispatch(42, 2, id, &[]).err(),
+                Some(ControlError::StaleWindow)
+            );
+        }
+
+        // Unmounting / closing window immediately rejects all retained callbacks
+        set.close_window();
+        for id in [
+            "workspace-restore",
+            "workspace-toggle_pause",
+            "workspace-toggle_mute",
+        ] {
+            assert_eq!(
+                set.dispatch(42, 1, id, &[]).err(),
+                Some(ControlError::StaleWindow)
+            );
         }
     }
 }

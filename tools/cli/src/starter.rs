@@ -14,12 +14,15 @@ pub const PINS: [(&str, &str); 3] = [
     ("deno.lock", include_str!("../templates/deno.lock")),
 ];
 
+pub const COUNTER_MANIFEST: &str = include_str!("../templates/counter.plugin.json");
+
 pub const PROJECTS: [Template; 4] = [Template::Config, Template::Ts, Template::Jsx, Template::Tsx];
 
 impl Template {
     pub fn source(self) -> (&'static str, &'static str) {
         match self {
             Self::Js => ("mark.js", include_str!("../templates/mark.js")),
+            Self::Counter => ("plugin.js", include_str!("../templates/counter.js")),
             Self::Config => ("plugin.json", include_str!("../templates/plugin.json")),
             Self::Ts => ("main.ts", include_str!("../templates/main.ts")),
             Self::Jsx => ("panel.jsx", include_str!("../templates/panel.jsx")),
@@ -33,7 +36,7 @@ impl Template {
 
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Js => "js",
+            Self::Js | Self::Counter => "js",
             Self::Config => "json",
             Self::Ts => "ts",
             Self::Jsx => "jsx",
@@ -83,10 +86,18 @@ pub fn create(template: Template, path: &Path) -> io::Result<()> {
         }
         return write_new(path, contents.as_bytes());
     }
+    if template == Template::Counter && path.extension().is_some_and(|ext| ext == "js") {
+        return write_new(path, contents.as_bytes());
+    }
     fs::create_dir(path)?;
     let mut written = Vec::new();
-    let files = std::iter::once((name, contents))
-        .chain(PINS.into_iter().filter(|_| template.requires_pins()));
+    let mut files: Vec<(&'static str, &'static str)> = vec![(name, contents)];
+    if template == Template::Counter {
+        files.push(("plugin.json", COUNTER_MANIFEST));
+    }
+    if template.requires_pins() {
+        files.extend(PINS);
+    }
     for (relative, contents) in files {
         let file = path.join(relative);
         if let Err(err) = write_new(&file, contents.as_bytes()) {

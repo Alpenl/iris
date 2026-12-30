@@ -1,0 +1,1143 @@
+//! Comprehensive sandbox, security, limit, JSX/UI, and language tests for `iris-script`.
+use iris_script::{
+    CallbackId, CompiledModule, ControlAction, EntryExport, HostBridge, HostError, Limits,
+    ScriptError, ScriptInstance,
+};
+use serde_json::{Value as JsonValue, json};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Default)]
+struct TestHost {
+    commands: Vec<String>,
+    toasts: Vec<String>,
+    media_state: BTreeMap<String, JsonValue>,
+    resource_text: String,
+    deny_commands: bool,
+    cancel_after_polls: Option<usize>,
+    polls: AtomicUsize,
+    cancelled: Arc<AtomicBool>,
+    total_host_calls: AtomicUsize,
+}
+
+impl TestHost {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_text(text: impl Into<String>) -> Self {
+        Self {
+            resource_text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl HostBridge for TestHost {
+    fn run_command(&mut self, id: &str) -> Result<(), HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        if self.deny_commands {
+            return Err(HostError::PermissionDenied(format!(
+                "command `{id}` denied"
+            )));
+        }
+        self.commands.push(id.to_owned());
+        Ok(())
+    }
+
+    fn media_get(&mut self, key: &str) -> Result<Option<JsonValue>, HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.media_state.get(key).cloned())
+    }
+
+    fn media_set(&mut self, key: &str, value: JsonValue) -> Result<(), HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        self.media_state.insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    fn toast(&mut self, text: &str) -> Result<(), HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        self.toasts.push(text.to_owned());
+        Ok(())
+    }
+
+    fn read_text(&mut self, max_bytes: usize) -> Result<String, HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        if self.resource_text.len() <= max_bytes {
+            Ok(self.resource_text.clone())
+        } else {
+            let mut end = max_bytes;
+            while end > 0 && !self.resource_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            Ok(self.resource_text[..end].to_owned())
+        }
+    }
+
+    fn check_cancelled(&self) -> Result<(), HostError> {
+        self.total_host_calls.fetch_add(1, Ordering::SeqCst);
+        let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.cancelled.load(Ordering::SeqCst)
+            || self.cancel_after_polls.is_some_and(|limit| n >= limit)
+        {
+            Err(HostError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn compile_never_executes_code() {
+    let limits = Limits::default();
+    let src = r#"// @iris {"id":"sample.mark","contributes":{"commands":["sample.mark"]}}
+while (true) {}
+export function activate(context) { throw new Error("never execute"); }
+"#;
+    let module = CompiledModule::compile(src, &limits).expect("static compile must not execute");
+    assert_eq!(module.entry_exports(), &[EntryExport::Activate]);
+    assert!(module.has_entry(EntryExport::Activate));
+    assert_eq!(
+        module.iris_header(),
+        Some(r#"{"id":"sample.mark","contributes":{"commands":["sample.mark"]}}"#)
+    );
+}
+
+#[test]
+fn executes_mark_template_and_transpiled_main_ts() {
+    let src = r#"// @iris {"id":"demo.mark","contributes":{"commands":["demo.mark"]}}
+export function activate(context) {
+  context.commands.run("bookmark.add");
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    assert!(inst.has_entry(EntryExport::Activate));
+    inst.activate(&mut host).unwrap();
+    assert_eq!(host.commands, vec!["bookmark.add"]);
+}
+
+#[test]
+fn executes_counter_script_with_dual_window_independent_media_state() {
+    let src = r#"// @iris {"id":"demo.counter","name":"本次计数","when":"media.active"}
+export function run(iris) {
+  const n = iris.state.media.update("clicks", 0, value => value + 1)
+  iris.ui.toast(`本次播放已计数 ${n} 次`)
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    assert!(module.has_entry(EntryExport::Run));
+
+    let mut host_a = TestHost::new();
+    let mut host_b = TestHost::new();
+    let mut inst_a = ScriptInstance::new(&module, limits, &mut host_a).unwrap();
+    let mut inst_b = ScriptInstance::new(&module, limits, &mut host_b).unwrap();
+
+    // Window A clicks twice; Window B starts independently at 1.
+    inst_a.run(&mut host_a).unwrap();
+    inst_a.run(&mut host_a).unwrap();
+    inst_b.run(&mut host_b).unwrap();
+
+    assert_eq!(
+        host_a.toasts,
+        vec!["本次播放已计数 1 次", "本次播放已计数 2 次"]
+    );
+    assert_eq!(host_b.toasts, vec!["本次播放已计数 1 次"]);
+    assert_eq!(host_a.media_state.get("clicks"), Some(&json!(2)));
+    assert_eq!(host_b.media_state.get("clicks"), Some(&json!(1)));
+
+    // Resetting media state (reopen) restarts at 1.
+    host_a.media_state.clear();
+    inst_a.run(&mut host_a).unwrap();
+    assert_eq!(
+        host_a.toasts.last().map(String::as_str),
+        Some("本次播放已计数 1 次")
+    );
+}
+
+#[test]
+fn executes_deno_transpiled_panel_jsx_and_tsx() {
+    let transpiled = r#"/** @jsx createElement */ export function panel(ui) {
+  return {
+    layout: [
+      "restore",
+      "mark",
+      "close"
+    ],
+    button: /*#__PURE__*/ createElement(ui.Button, {
+      id: "mark",
+      label: "标记片段",
+      command: "bookmark.add"
+    })
+  };
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(transpiled, &limits).unwrap();
+    assert!(module.has_entry(EntryExport::Panel));
+
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    let panel = inst.render_panel_output(&mut host).unwrap();
+    assert_eq!(panel.layout, vec!["restore", "mark", "close"]);
+    assert_eq!(panel.controls.len(), 1);
+    let btn = &panel.controls[0];
+    assert_eq!(btn.id, "mark");
+    assert_eq!(btn.label, "标记片段");
+    assert_eq!(btn.role, "button");
+    assert_eq!(btn.action, ControlAction::Command("bookmark.add".into()));
+}
+
+#[test]
+fn interactive_jsx_callbacks_re_render_and_late_close_rejection() {
+    let src = r#"
+function ActionRow({ label, onClick }) {
+  return createElement(
+    Fragment,
+    null,
+    createElement("button", { id: "inc", label, onClick }),
+  );
+}
+
+export function panel(ui, iris) {
+  const count = iris.state.media.get("clicks", 0);
+  return createElement(
+    ui.Section,
+    { title: "Session Counter" },
+    createElement(ui.Text, { id: "status", label: `Clicks: ${count}` }),
+    createElement(ActionRow, {
+      label: `Increment (${count})`,
+      onClick: () => {
+        const next = iris.state.media.update("clicks", 0, (v) => v + 1);
+        iris.ui.toast(`clicked ${next}`);
+      },
+    }),
+  );
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+
+    let out1 = inst.render_panel_output(&mut host).unwrap();
+    assert_eq!(out1.title.as_deref(), Some("Session Counter"));
+    assert_eq!(out1.controls.len(), 2);
+    assert_eq!(out1.controls[0].label, "Clicks: 0");
+    let ControlAction::Callback(cb1) = out1.controls[1].action else {
+        panic!("expected callback action");
+    };
+
+    inst.invoke_callback(cb1, &mut host).unwrap();
+    assert_eq!(host.toasts, vec!["clicked 1"]);
+
+    // Re-rendering invalidates cb1 and mints a fresh CallbackId.
+    let controls2 = inst.render_panel(&mut host).unwrap();
+    assert_eq!(controls2[0].label, "Clicks: 1");
+    let ControlAction::Callback(cb2) = controls2[1].action else {
+        panic!("expected callback action");
+    };
+    assert_ne!(cb1, cb2);
+    assert_eq!(
+        inst.invoke_callback(cb1, &mut host),
+        Err(ScriptError::UnknownCallback { id: cb1 })
+    );
+    assert_eq!(
+        inst.invoke_callback(CallbackId(9999), &mut host),
+        Err(ScriptError::UnknownCallback {
+            id: CallbackId(9999)
+        })
+    );
+
+    inst.invoke_callback(cb2, &mut host).unwrap();
+    assert_eq!(host.toasts, vec!["clicked 1", "clicked 2"]);
+
+    // Closing permanently drops all callbacks and produces zero side effects on late invocation.
+    inst.close();
+    assert!(inst.is_closed());
+    let calls_before = host.total_host_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        inst.invoke_callback(cb2, &mut host),
+        Err(ScriptError::Closed)
+    );
+    assert_eq!(inst.render_panel(&mut host), Err(ScriptError::Closed));
+    assert_eq!(inst.run(&mut host), Err(ScriptError::Closed));
+    assert_eq!(inst.activate(&mut host), Err(ScriptError::Closed));
+    assert_eq!(inst.open_viewer(&mut host), Err(ScriptError::Closed));
+    assert_eq!(host.total_host_calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(host.toasts.len(), 2);
+}
+
+#[test]
+fn executes_docs_srt_viewer_example_with_async_await_and_regex_split() {
+    let src = r#"// @iris {"id":"demo.srt","contributes":{"viewers":[{"id":"blocks","extensions":["srt"],"intents":["view"]}]}}
+export async function open(view) {
+  const text = await view.resource.readText({ maxBytes: 2 * 1024 * 1024 })
+  const blocks = text.trim().split(/\r?\n[ \t]*\r?\n+/).filter(Boolean)
+  return view.ui.list(blocks, block => view.ui.text(block))
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    assert!(module.has_entry(EntryExport::Open));
+
+    let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n\r\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n  \n3\nEnd\n";
+    let mut host = TestHost::with_text(srt);
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    let output = inst.open_viewer(&mut host).unwrap();
+    assert_eq!(output.blocks.len(), 3);
+    assert_eq!(
+        output.blocks[0].text,
+        "1\r\n00:00:01,000 --> 00:00:02,000\r\nHello"
+    );
+    assert_eq!(
+        output.blocks[1].text,
+        "2\n00:00:03,000 --> 00:00:04,000\nWorld"
+    );
+    assert_eq!(output.blocks[2].text, "3\nEnd");
+}
+
+#[test]
+fn traps_infinite_loop_with_fuel_limit_even_inside_try_catch() {
+    let src = r#"
+export function run() {
+  try {
+    while (true) {}
+  } catch (e) {
+    // Must never catch step-limit traps.
+  }
+}
+"#;
+    let limits = Limits {
+        max_steps: 500,
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    assert_eq!(
+        inst.run(&mut host),
+        Err(ScriptError::StepLimitExceeded { limit: 500 })
+    );
+}
+
+#[test]
+fn traps_stack_overflow_via_call_depth_limit() {
+    let src = r#"
+function recurse(n) { return recurse(n + 1); }
+export function run() { return recurse(0); }
+"#;
+    let limits = Limits {
+        max_call_depth: 16,
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    assert_eq!(
+        inst.run(&mut host),
+        Err(ScriptError::CallDepthExceeded { limit: 16 })
+    );
+}
+
+#[test]
+fn rejects_deeply_nested_syntax_without_rust_stack_overflow() {
+    let src = format!("export const x = {}1{};", "(".repeat(300), ")".repeat(300));
+    let err = CompiledModule::compile(&src, &Limits::default()).unwrap_err();
+    assert!(matches!(err, ScriptError::Syntax { .. }), "got {err:?}");
+}
+
+#[test]
+fn traps_oom_heap_string_and_collection_limits() {
+    // 1. String repeat OOM bomb
+    let repeat_src = r#"export function run() { return "a".repeat(1000000); }"#;
+    let limits = Limits {
+        max_string_bytes: 1024,
+        ..Limits::default()
+    };
+    let m = CompiledModule::compile(repeat_src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&m, limits, &mut host).unwrap();
+    assert_eq!(
+        inst.run(&mut host),
+        Err(ScriptError::StringLimitExceeded { limit: 1024 })
+    );
+
+    // 2. Collection length limit
+    let arr_src = r#"
+export function run() {
+  const a = [];
+  for (let i = 0; i < 100; i++) a.push(i);
+}
+"#;
+    let col_limits = Limits {
+        max_collection_len: 16,
+        ..Limits::default()
+    };
+    let m2 = CompiledModule::compile(arr_src, &col_limits).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, col_limits, &mut host).unwrap();
+    assert_eq!(
+        inst2.run(&mut host),
+        Err(ScriptError::CollectionLimitExceeded { limit: 16 })
+    );
+
+    // 3. Heap bytes limit
+    let heap_src = r#"
+export function run() {
+  const chunks = [];
+  const block = "x".repeat(512);
+  for (let i = 0; i < 50; i++) {
+    chunks.push(block + i);
+  }
+}
+"#;
+    let heap_limits = Limits {
+        max_heap_bytes: 16 * 1024,
+        max_string_bytes: 1024,
+        max_collection_len: 256,
+        ..Limits::default()
+    };
+    let m3 = CompiledModule::compile(heap_src, &heap_limits).unwrap();
+    let mut inst3 = ScriptInstance::new(&m3, heap_limits, &mut host).unwrap();
+    assert_eq!(
+        inst3.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded { limit: 16 * 1024 })
+    );
+}
+
+#[test]
+fn traps_cancellation_and_timeout_promptly() {
+    let src = r#"
+export function run() {
+  let acc = 0;
+  for (let i = 0; i < 1000000; i++) { acc += i; }
+  return acc;
+}
+"#;
+    let limits = Limits {
+        max_steps: 500_000,
+        timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(src, &limits).unwrap();
+
+    // Cancel after 3 polls (~<= 512 steps)
+    let mut host = TestHost {
+        cancel_after_polls: Some(3),
+        ..TestHost::new()
+    };
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    host.polls.store(0, Ordering::SeqCst);
+    assert_eq!(inst.run(&mut host), Err(ScriptError::Cancelled));
+    assert!(host.polls.load(Ordering::SeqCst) >= 3);
+
+    // Zero timeout fails closed immediately even on coarse clocks.
+    let zero_timeout = Limits {
+        timeout: Duration::ZERO,
+        ..Limits::default()
+    };
+    let mut host2 = TestHost::new();
+    let res = ScriptInstance::new(&module, zero_timeout, &mut host2);
+    assert_eq!(
+        res.err(),
+        Some(ScriptError::Timeout {
+            limit: Duration::ZERO
+        })
+    );
+
+    // Non-zero wall-clock timeout interrupts a busy loop cleanly.
+    let short_timeout = Limits {
+        max_steps: u64::MAX,
+        timeout: Duration::from_millis(5),
+        ..Limits::default()
+    };
+    let mut host3 = TestHost::new();
+    let busy = CompiledModule::compile("export function run() { while (true) {} }", &short_timeout)
+        .unwrap();
+    let mut inst3 = ScriptInstance::new(&busy, short_timeout, &mut host3).unwrap();
+    assert_eq!(
+        inst3.run(&mut host3),
+        Err(ScriptError::Timeout {
+            limit: Duration::from_millis(5)
+        })
+    );
+}
+
+#[test]
+fn rejects_all_forbidden_ambient_globals_imports_and_prototype_escapes() {
+    let limits = Limits::default();
+    let forbidden_globals = [
+        "Deno",
+        "process",
+        "require",
+        "globalThis",
+        "window",
+        "self",
+        "fetch",
+        "WebSocket",
+        "Worker",
+        "eval",
+        "Function",
+        "Proxy",
+        "Reflect",
+        "SharedArrayBuffer",
+        "Atomics",
+        "WebAssembly",
+    ];
+    for global in forbidden_globals {
+        let src = format!("export function run() {{ return {global}; }}");
+        let err = CompiledModule::compile(&src, &limits).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::ForbiddenGlobal { ref name, .. } if name == global),
+            "expected ForbiddenGlobal({global}), got {err:?}"
+        );
+    }
+
+    // Forbidden import/re-export syntax
+    for bad_syntax in [
+        r#"import x from "fs";"#,
+        r#"export { x } from "fs";"#,
+        r#"export * from "fs";"#,
+        r#"export function run() { return import("fs"); }"#,
+        r#"export function run() { return import.meta; }"#,
+        r#"export function run(o) { with (o) { return 1; } }"#,
+    ] {
+        let err = CompiledModule::compile(bad_syntax, &limits).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::ForbiddenSyntax { .. }),
+            "expected ForbiddenSyntax for `{bad_syntax}`, got {err:?}"
+        );
+    }
+
+    // Static prototype escape rejections
+    for bad_proto in [
+        r#"export function run(o) { return o.__proto__; }"#,
+        r#"export function run(o) { return o.constructor; }"#,
+        r#"export function run(o) { return o.prototype; }"#,
+        r#"export function run(o) { return o["__proto__"]; }"#,
+        r#"export function run() { return { __proto__: {} }; }"#,
+        r#"export function run(o) { const { constructor } = o; return constructor; }"#,
+    ] {
+        let err = CompiledModule::compile(bad_proto, &limits).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::ForbiddenProperty { .. }),
+            "expected ForbiddenProperty for `{bad_proto}`, got {err:?}"
+        );
+    }
+
+    // Dynamic computed prototype escapes (even wrapped in try/catch!)
+    for dynamic_escape in [
+        r#"export function run() { try { const k = "__pro" + "to__"; return ({})[k]; } catch (e) { return "escaped"; } }"#,
+        r#"export function run() { const k = "const" + "ructor"; const o = {}; o[k] = 1; }"#,
+        r#"export function run() { const k = "proto" + "type"; return { [k]: 1 }; }"#,
+        r#"export function run() { return JSON.parse('{"__proto__":{"polluted":true}}'); }"#,
+        r#"export function run() { const k = "__pro" + "to__"; return Object.fromEntries([[k, 1]]); }"#,
+    ] {
+        let module = CompiledModule::compile(dynamic_escape, &limits).unwrap();
+        let mut host = TestHost::new();
+        let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+        let err = inst.run(&mut host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::ForbiddenProperty { .. }),
+            "expected dynamic ForbiddenProperty for `{dynamic_escape}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn host_permission_denial_and_command_limits_cannot_be_caught_by_script() {
+    let src = r#"
+export function activate(context) {
+  try {
+    context.commands.run("bookmark.add");
+  } catch (e) {
+    // Must never swallow host permission errors.
+  }
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost {
+        deny_commands: true,
+        ..TestHost::new()
+    };
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    let err = inst.activate(&mut host).unwrap_err();
+    assert!(matches!(
+        err,
+        ScriptError::Host(HostError::PermissionDenied(_))
+    ));
+
+    // Command count limit
+    let spam = r#"
+export function activate(context) {
+  context.commands.run("a");
+  context.commands.run("b");
+  context.commands.run("c");
+}
+"#;
+    let tight = Limits {
+        max_commands: 2,
+        ..Limits::default()
+    };
+    let m2 = CompiledModule::compile(spam, &tight).unwrap();
+    let mut host2 = TestHost::new();
+    let mut inst2 = ScriptInstance::new(&m2, tight, &mut host2).unwrap();
+    assert_eq!(
+        inst2.activate(&mut host2),
+        Err(ScriptError::CommandLimitExceeded { limit: 2 })
+    );
+    assert_eq!(host2.commands, vec!["a", "b"]);
+}
+
+#[test]
+fn rejects_invalid_panel_controls_missing_accessible_name() {
+    let limits = Limits::default();
+    for bad_panel in [
+        r#"export function panel(ui) { return createElement(ui.Button, { id: "b", label: "   ", command: "bookmark.add" }); }"#,
+        r#"export function panel(ui) { return createElement(ui.Button, { id: "b", command: "bookmark.add" }); }"#,
+        r#"export function panel(ui) { return createElement(ui.Button, { label: "Ok", command: "bookmark.add" }); }"#,
+        r#"export function panel(ui) { return createElement(ui.Button, { id: "b", label: "Ok", command: "a", onClick: () => {} }); }"#,
+    ] {
+        let module = CompiledModule::compile(bad_panel, &limits).unwrap();
+        let mut host = TestHost::new();
+        let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+        let err = inst.render_panel(&mut host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::InvalidControl { .. }),
+            "expected InvalidControl for `{bad_panel}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn comprehensive_es_language_and_builtin_semantics() {
+    let src = r#"
+const factor = 2;
+function helper(a = 3, ...rest) {
+  return rest.reduce((acc, x) => acc + x, a * factor);
+}
+
+export function run(iris) {
+  // Destructuring, spread, closures in for-let, optional chaining, nullish coalescing
+  const base = { a: 10, b: 20, nested: { val: 7 } };
+  const { a, nested: { val }, missing = 5, ...tail } = base;
+  const [first, , third = 99, ...others] = [1, 2, undefined, 4, 5];
+
+  const fns = [];
+  for (let i = 0; i < 3; i++) {
+    fns.push(() => i * 10);
+  }
+  const closureSum = fns.map((f) => f()).reduce((x, y) => x + y, 0);
+
+  const opt1 = base?.nested?.val ?? 0;
+  const opt2 = base?.absent?.deep() ?? 42;
+
+  // Switch, try/catch/finally, labeled loop
+  let sw = "";
+  switch (a) {
+    case 10:
+      sw += "ten";
+      break;
+    default:
+      sw += "other";
+  }
+
+  let caught = "";
+  let fin = false;
+  try {
+    throw new Error("expected");
+  } catch (e) {
+    caught = e.message;
+  } finally {
+    fin = true;
+  }
+
+  // Builtins: Array, String, Object, Math, JSON, Number, RegExp (incl. ReDoS-safe match)
+  const nums = [5, 1, 4, 2, 3].sort((x, y) => x - y);
+  const evens = nums.filter((n) => n % 2 === 0);
+  const flat = [[1, [2]], 3].flat(2);
+  const redosSafe = /(a+)+$/.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!");
+  const entries = Object.fromEntries(Object.entries({ k: 1, m: 2 }).map(([k, v]) => [k, v + 10]));
+  const parsed = JSON.parse(JSON.stringify({ nums, evens, flat, entries }));
+
+  const summary = {
+    helper: helper(undefined, 1, 2, 3),
+    destruct: a + val + missing + tail.b + first + third + others.length,
+    closureSum,
+    opt: opt1 + opt2,
+    sw,
+    caught,
+    fin,
+    redosSafe,
+    parsedNums: parsed.nums.join("-"),
+    entriesM: parsed.entries.m,
+    math: Math.max(1, Math.floor(3.9), Math.abs(-4)),
+    num: (3.14159).toFixed(2),
+    str: "  Hello World  ".trim().toLowerCase().replace("world", "iris"),
+    uri: decodeURIComponent(encodeURIComponent("a b/c")),
+    isArr: Array.isArray(nums),
+    typeCheck: typeof nonexistentVar,
+  };
+  iris.state.media.set("summary", summary);
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    inst.run(&mut host).unwrap();
+
+    let summary = host.media_state.get("summary").expect("summary written");
+    assert_eq!(summary["helper"], json!(12));
+    assert_eq!(summary["destruct"], json!(10 + 7 + 5 + 20 + 1 + 99 + 2));
+    assert_eq!(summary["closureSum"], json!(30));
+    assert_eq!(summary["opt"], json!(49));
+    assert_eq!(summary["sw"], json!("ten"));
+    assert_eq!(summary["caught"], json!("expected"));
+    assert_eq!(summary["fin"], json!(true));
+    assert_eq!(summary["redosSafe"], json!(false));
+    assert_eq!(summary["parsedNums"], json!("1-2-3-4-5"));
+    assert_eq!(summary["entriesM"], json!(12));
+    assert_eq!(summary["math"], json!(4));
+    assert_eq!(summary["num"], json!("3.14"));
+    assert_eq!(summary["str"], json!("hello iris"));
+    assert_eq!(summary["uri"], json!("a b/c"));
+    assert_eq!(summary["isArr"], json!(true));
+    assert_eq!(summary["typeCheck"], json!("undefined"));
+}
+
+#[test]
+fn gc_reclaims_temporary_objects_across_repeated_panel_renders() {
+    let src = r#"
+export function panel(ui, iris) {
+  const n = iris.state.media.get("n", 0);
+  const scratch = "x".repeat(400);
+  return createElement(ui.Button, {
+    id: "btn",
+    label: `Tick ${n} (${scratch.length})`,
+    onClick: () => {
+      iris.state.media.update("n", 0, v => v + 1);
+    },
+  });
+}
+"#;
+    let limits = Limits {
+        max_heap_bytes: 32 * 1024,
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+
+    // 100 renders * ~1KB temp allocations = ~100KB > 32KB if GC didn't reclaim!
+    for i in 0..100 {
+        let controls = inst.render_panel(&mut host).unwrap();
+        assert_eq!(controls[0].label, format!("Tick {i} (400)"));
+        let ControlAction::Callback(cb) = controls[0].action else {
+            panic!("expected callback");
+        };
+        inst.invoke_callback(cb, &mut host).unwrap();
+    }
+    assert_eq!(host.media_state.get("n"), Some(&json!(100)));
+}
+
+#[test]
+fn handles_cyclic_structures_nested_regex_and_all_export_forms_safely() {
+    let limits = Limits::default();
+
+    // Cyclic array join / String() does not overflow the Rust stack.
+    let cyclic_arr = r#"
+export function run(iris) {
+  const a = [1];
+  a.push(a);
+  iris.state.media.set("joined", a.join(","));
+}
+"#;
+    let m = CompiledModule::compile(cyclic_arr, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&m, limits, &mut host).unwrap();
+    inst.run(&mut host).unwrap();
+    assert_eq!(host.media_state.get("joined"), Some(&json!("1,")));
+
+    // Cyclic object JSON.stringify fails cleanly instead of overflowing stack.
+    let cyclic_obj = r#"
+export function run() {
+  const o = {};
+  o.self = o;
+  return JSON.stringify(o);
+}
+"#;
+    let m2 = CompiledModule::compile(cyclic_obj, &limits).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host).unwrap();
+    assert!(matches!(
+        inst2.run(&mut host),
+        Err(ScriptError::Runtime { .. })
+    ));
+
+    // Deeply nested regex rejected cleanly.
+    let nested_re = format!(
+        "export function run() {{ return new RegExp(\"{}\"); }}",
+        "(".repeat(80) + &")".repeat(80)
+    );
+    let m3 = CompiledModule::compile(&nested_re, &limits).unwrap();
+    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host).unwrap();
+    assert!(matches!(
+        inst3.run(&mut host),
+        Err(ScriptError::Runtime { .. })
+    ));
+
+    // export const, export { a as b }, export default
+    let exports_src = r#"
+export const VERSION = "1";
+const internalRun = (iris) => iris.ui.toast(`v${VERSION}`);
+export { internalRun as run };
+export default { ready: true };
+"#;
+    let m4 = CompiledModule::compile(exports_src, &limits).unwrap();
+    assert!(m4.has_entry(EntryExport::Run));
+    assert_eq!(m4.export_names(), &["VERSION", "default", "run"]);
+    let mut inst4 = ScriptInstance::new(&m4, limits, &mut host).unwrap();
+    inst4.run(&mut host).unwrap();
+    assert_eq!(host.toasts.last().map(String::as_str), Some("v1"));
+}
+
+#[test]
+fn rejects_deep_parser_chains_without_stack_overflow() {
+    let limits = Limits::default();
+    let payloads = [
+        format!("export const x = 1{};", "**1".repeat(50_000)),
+        format!("export const x = {}f();", "new ".repeat(50_000)),
+        format!("export const x = 1{};", "+1".repeat(100_000)),
+        format!("export const x = a{};", ".b".repeat(100_000)),
+        format!("export const x = a{};", "[0]".repeat(100_000)),
+        format!("export const x = f{};", "()".repeat(100_000)),
+        format!("export const x = a{};", "?.b".repeat(100_000)),
+        format!("export const x = {}1;", "!".repeat(300)),
+        format!("export const x = {}1{};", "[".repeat(300), "]".repeat(300)),
+        format!(
+            "export const x = {}1{};",
+            "{a:".repeat(300),
+            "}".repeat(300)
+        ),
+        format!("{} {{}}", "if (1) ".repeat(300)),
+        format!("{} {{}}", "for (;;) ".repeat(300)),
+        format!("{}a{} = 1;", "[".repeat(300), "]".repeat(300)),
+        format!("let a = 1; {}1;", "a = ".repeat(300)),
+        format!("export const x = {}3;", "1 ? 2 : ".repeat(300)),
+    ];
+    for src in &payloads {
+        assert!(src.len() <= limits.max_source_bytes);
+        let err = CompiledModule::compile(src, &limits).unwrap_err();
+        assert!(matches!(err, ScriptError::Syntax { .. }), "got {err:?}");
+    }
+}
+
+#[test]
+fn traps_exponential_shared_dag_in_ui_children_and_panel_output() {
+    let limits = Limits {
+        max_steps: 20_000,
+        max_collection_len: 128,
+        ..Limits::default()
+    };
+
+    // 1. 31-deep shared-ref array DAG passed into createElement children
+    let dag_create = r#"
+export function panel(ui) {
+  let a = [null, null];
+  for (let i = 0; i < 31; i++) a = [a, a];
+  return createElement(ui.Section, null, a);
+}
+"#;
+    let m1 = CompiledModule::compile(dag_create, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst1 = ScriptInstance::new(&m1, limits, &mut host).unwrap();
+    let err1 = inst1.render_panel(&mut host).unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
+        ),
+        "expected bounded trap on createElement DAG, got {err1:?}"
+    );
+
+    // 2. 31-deep shared-ref array DAG returned directly from panel()
+    let dag_panel = r#"
+export function panel() {
+  let a = [null, null];
+  for (let i = 0; i < 31; i++) a = [a, a];
+  return a;
+}
+"#;
+    let m2 = CompiledModule::compile(dag_panel, &limits).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host).unwrap();
+    let err2 = inst2.render_panel(&mut host).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
+        ),
+        "expected bounded trap on panel() DAG, got {err2:?}"
+    );
+
+    // 3. 31-deep shared-ref array DAG returned from open() viewer
+    let dag_viewer = r#"
+export function open() {
+  let a = [null, null];
+  for (let i = 0; i < 31; i++) a = [a, a];
+  return a;
+}
+"#;
+    let m3 = CompiledModule::compile(dag_viewer, &limits).unwrap();
+    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host).unwrap();
+    let err3 = inst3.open_viewer(&mut host).unwrap_err();
+    assert!(
+        matches!(
+            err3,
+            ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
+        ),
+        "expected bounded trap on open() DAG, got {err3:?}"
+    );
+}
+
+#[test]
+fn blocks_oom_bypasses_in_json_object_spread_and_regex() {
+    let limits = Limits {
+        max_heap_bytes: 512 * 1024,
+        max_string_bytes: 64 * 1024,
+        max_collection_len: 1024,
+        ..Limits::default()
+    };
+    let mut host = TestHost::new();
+
+    // 1a. Shared Arc<str> DAG expansion in JSON.stringify
+    let json_dag = r#"
+export function run() {
+  const s = "a".repeat(32000);
+  let a = [s, s];
+  for (let i = 0; i < 14; i++) a = [a, a];
+  return JSON.stringify(a);
+}
+"#;
+    let m1 = CompiledModule::compile(json_dag, &limits).unwrap();
+    let mut inst1 = ScriptInstance::new(&m1, limits, &mut host).unwrap();
+    assert_eq!(
+        inst1.run(&mut host),
+        Err(ScriptError::StringLimitExceeded {
+            limit: limits.max_string_bytes
+        })
+    );
+
+    // 1b. Shared Arc<str> DAG expansion in state.media.set
+    let media_dag = r#"
+export function run(iris) {
+  const s = "a".repeat(32000);
+  let a = [s, s];
+  for (let i = 0; i < 14; i++) a = [a, a];
+  iris.state.media.set("dag", a);
+}
+"#;
+    let m2 = CompiledModule::compile(media_dag, &limits).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host).unwrap();
+    assert_eq!(
+        inst2.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded {
+            limit: limits.max_heap_bytes
+        })
+    );
+
+    // 1c. Pretty-printed JSON.stringify bounded by BoundedWriter
+    let pretty_bomb = r#"
+export function run() {
+  const arr = [];
+  for (let i = 0; i < 900; i++) arr.push([1, 2, 3, 4, 5, 6, 7, 8]);
+  return JSON.stringify(arr, null, 10);
+}
+"#;
+    let m3 = CompiledModule::compile(pretty_bomb, &limits).unwrap();
+    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host).unwrap();
+    assert_eq!(
+        inst3.run(&mut host),
+        Err(ScriptError::StringLimitExceeded {
+            limit: limits.max_string_bytes
+        })
+    );
+
+    // 2. Object spread key-cloning OOM bypass
+    let spread_keys = r#"
+export function run() {
+  const k1 = "k".repeat(40000);
+  const k2 = "m".repeat(40000);
+  const base = { [k1]: 1, [k2]: 2 };
+  const copies = [];
+  for (let i = 0; i < 20; i++) copies.push({ ...base });
+}
+"#;
+    let m4 = CompiledModule::compile(spread_keys, &limits).unwrap();
+    let mut inst4 = ScriptInstance::new(&m4, limits, &mut host).unwrap();
+    assert_eq!(
+        inst4.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded {
+            limit: limits.max_heap_bytes
+        })
+    );
+
+    // 3a. Regex class-item explosion
+    let regex_class_bomb = r#"
+export function run() {
+  return new RegExp("[" + "a".repeat(2000) + "]{250}");
+}
+"#;
+    let m5 = CompiledModule::compile(regex_class_bomb, &limits).unwrap();
+    let mut inst5 = ScriptInstance::new(&m5, limits, &mut host).unwrap();
+    assert!(matches!(
+        inst5.run(&mut host),
+        Err(ScriptError::Runtime { .. })
+    ));
+
+    // 3b. Retained regex heap accounting
+    let regex_heap_bomb = r#"
+export function run() {
+  const res = [];
+  for (let i = 0; i < 200; i++) {
+    res.push(new RegExp("[a-z0-9]{20}"));
+  }
+}
+"#;
+    let tight_regex = Limits {
+        max_heap_bytes: 64 * 1024,
+        ..limits
+    };
+    let m6 = CompiledModule::compile(regex_heap_bomb, &tight_regex).unwrap();
+    let mut inst6 = ScriptInstance::new(&m6, tight_regex, &mut host).unwrap();
+    assert_eq!(
+        inst6.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded {
+            limit: tight_regex.max_heap_bytes
+        })
+    );
+}
+
+#[test]
+fn catch_uncatchable_error_never_runs_finally_or_gets_swallowed() {
+    let limits = Limits {
+        max_steps: 2_000,
+        ..Limits::default()
+    };
+
+    // 1. PermissionDenied in catch must bypass finally { return }
+    let perm_src = r#"
+export function activate(context) {
+  try {
+    throw new Error("boom");
+  } catch (e) {
+    context.commands.run("bookmark.add");
+  } finally {
+    context.ui.toast("should-not-run");
+    return;
+  }
+}
+"#;
+    let m1 = CompiledModule::compile(perm_src, &limits).unwrap();
+    let mut host = TestHost {
+        deny_commands: true,
+        ..TestHost::new()
+    };
+    let mut inst1 = ScriptInstance::new(&m1, limits, &mut host).unwrap();
+    let err1 = inst1.activate(&mut host).unwrap_err();
+    assert!(matches!(
+        err1,
+        ScriptError::Host(HostError::PermissionDenied(_))
+    ));
+    assert!(host.toasts.is_empty());
+
+    // 2. ForbiddenProperty in catch must bypass finally { return }
+    let proto_src = r#"
+export function run(iris) {
+  try {
+    throw 1;
+  } catch {
+    const k = "__pro" + "to__";
+    return ({})[k];
+  } finally {
+    iris.ui.toast("should-not-run");
+    return;
+  }
+}
+"#;
+    let m2 = CompiledModule::compile(proto_src, &limits).unwrap();
+    let mut host2 = TestHost::new();
+    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host2).unwrap();
+    assert!(matches!(
+        inst2.run(&mut host2),
+        Err(ScriptError::ForbiddenProperty { .. })
+    ));
+    assert!(host2.toasts.is_empty());
+
+    // 3. StepLimitExceeded in catch must bypass finally { return }
+    let loop_src = r#"
+export function run(iris) {
+  try {
+    throw 1;
+  } catch {
+    while (true) {}
+  } finally {
+    iris.ui.toast("should-not-run");
+    return;
+  }
+}
+"#;
+    let m3 = CompiledModule::compile(loop_src, &limits).unwrap();
+    let mut host3 = TestHost::new();
+    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host3).unwrap();
+    assert_eq!(
+        inst3.run(&mut host3),
+        Err(ScriptError::StepLimitExceeded { limit: 2_000 })
+    );
+    assert!(host3.toasts.is_empty());
+}
+
+#[test]
+fn ui_toggle_emits_canonical_toggle_role_and_callback() {
+    let src = r#"
+export function panel(ui, iris) {
+  const muted = iris.state.media.get("muted", false);
+  return createElement(ui.Toggle, {
+    id: "mute",
+    label: "Mute audio",
+    value: muted,
+    onChange: () => {
+      const next = iris.state.media.update("muted", false, (v) => !v);
+      iris.ui.toast(`muted:${next}`);
+    },
+  });
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+
+    let controls = inst.render_panel(&mut host).unwrap();
+    assert_eq!(controls.len(), 1);
+    assert_eq!(controls[0].id, "mute");
+    assert_eq!(controls[0].label, "Mute audio");
+    assert_eq!(controls[0].role, "toggle");
+    assert_eq!(controls[0].value.as_deref(), Some("false"));
+    let ControlAction::Callback(cb) = controls[0].action else {
+        panic!("expected callback action on ui.Toggle");
+    };
+    inst.invoke_callback(cb, &mut host).unwrap();
+    assert_eq!(host.toasts, vec!["muted:true"]);
+    assert_eq!(host.media_state.get("muted"), Some(&json!(true)));
+}

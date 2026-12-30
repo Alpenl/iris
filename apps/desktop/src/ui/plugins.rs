@@ -10,6 +10,7 @@ mod loading;
 mod offline;
 pub(super) mod playback;
 mod presentation;
+mod script_panel;
 pub(super) mod viewers;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit::command_button};
@@ -22,6 +23,7 @@ use gpui::{
 use iris_app::Phase;
 use iris_plugin_host::ProfileMode;
 pub(super) use learning::Contributions;
+pub(super) use script_panel::ScriptPanel;
 use std::rc::Rc;
 
 fn profile(mode: Mode) -> ProfileMode {
@@ -534,6 +536,7 @@ impl Desktop {
                     if changed {
                         self.check_workspace(window, cx);
                         self.check_contributions(window, cx);
+                        self.check_script_panel(window, cx);
                     }
                     message = Some(match (changed, change) {
                         (true, Change::Disable) => "此资料的所有窗口已停用该插件。",

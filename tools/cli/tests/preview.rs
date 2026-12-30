@@ -110,12 +110,23 @@ fn terminal_projects_localized_controls_and_script_declarations_without_executin
             .contains("> [button] Play")
     );
     p.save("action.js", include_bytes!("fixtures/action.js"));
-    let action = p.report(&["dev", "action.js"], 0);
-    assert_eq!(action["validation"], "script_declaration");
-    assert_eq!(action["runtime_executed"], false);
-    assert_eq!(action["grants"], json!([]));
-    assert_eq!(action["preview"]["focus"], "sample.mark");
+    let checked = p.report(&["check", "action.js"], 0);
+    assert_eq!(checked["scope"], "script_declaration");
+    assert_eq!(checked["runtime_executed"], false);
+    assert!(!checked.to_string().contains("never execute"));
+    // dev executes action.js inside the real sandbox and catches its uncaught throw safely.
+    let action = p.report(&["dev", "action.js"], 1);
+    assert_eq!(action["runtime_executed"], true);
+    assert_eq!(action["state"], "rejected");
+    assert_eq!(action["diagnostics"][0]["field"], "runtime");
     assert!(!action.to_string().contains("never execute"));
+    // A valid JS script executes cleanly in dev with runtime_executed=true.
+    p.run(&["create", "--template", "js", "mark.js"], 0);
+    let mark = p.report(&["dev", "mark.js"], 0);
+    assert_eq!(mark["runtime_executed"], true);
+    assert_eq!(mark["grants"], json!(["annotations"]));
+    assert_eq!(mark["runtime"]["commands"], json!(["bookmark.add"]));
+    assert_eq!(mark["preview"]["focus"], "demo.mark");
     p.run(&["dev", "--watch", "0", "board"], 2);
     p.run(&["dev", "--write", "board"], 2);
 }

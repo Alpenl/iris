@@ -47,13 +47,13 @@ export async function open(view) {
 ## Next 编写方式与执行环境
 
 - **纯配置**使用 `plugin.json` 和可选资源，绑定现有模板、动作和语义控件。宿主直接校验解释，无须运行脚本。
-- **单文件 JS**使用静态文件头与约定入口。可展开为工程，保留标识、声明和行为。工程与单文件均只有一份可编辑的元数据。
-- **TypeScript 工程**把 TS 或 TSX 构建为 JS。轻量 JSX 只用现有构建工具转换为 SDK 控件调用，与配置共用原生语义树、命令和授权。禁止自建编译器、第二套控件树或独立渲染与状态系统。宿主不引入 TS 或 React 运行时。可打包符合沙箱限制的纯 JS 依赖，锁定版本。运行时不提供 Node.js 环境，不下载并执行远端代码。
+- **单文件 JS 与脚本包（`PackageEntry::Script`）**支持静态 `// @iris` 文件头单文件或含 `"entry": "plugin.js"` 的 V2 工程（与 `"plugin.wasm"` 严格互斥，沿用 `protocol: 2`、`abi: 2`、`api_version: "0.0.10"` 与 `0.0.x` 版本上限）。索引、安装与静态检查阶段仅通过纯 Rust 沙箱虚拟机 [`crates/iris-script`](../crates/iris-script/src/lib.rs)（`#![forbid(unsafe_code)]`，仅依赖 `serde`/`serde_json`）执行 `CompiledModule::compile` 静态语法与沙箱约束检查，**零脚本执行**；运行期在宿主既有 `Lane`（`ThreadRole::PluginPoolWorker` + `ThreadRole::WasmEpochTimer`，纯 JS 包不初始化 Wasmtime、不新增 OS 线程）中实例化有界 `ScriptInstance`，强制执行步数燃料、调用深度、堆/字符串/集合/命令/回调上限、超时与 `CancelToken` 轮询，禁用全局（如 `Deno`、`fetch`）与原型链（`__proto__`）逃逸，安全/上限/宿主错误不可被脚本 `try/catch` 吞没。脚本归档与 Wasm 包共用 Ed25519 `SHA256SUMS` + `SHA256SUMS.sig` + `LocalTrust` 核验与显式权限授权。
+- **TypeScript 与轻量 JSX 工程**在作者侧构建/转译期仅使用锁定版本 Deno 2.9.9（内置 TypeScript 6.0.3）离线将 TS、JSX、TSX 转为纯 ES JS（轻量 JSX 转为 `createElement` / `Fragment`，零 React/DOM、零自建 TS 编译器），打包为 `"entry": "plugin.js"`。**宿主运行期与已打包 `.irisplugin` 均零 Deno 依赖**。纯配置工作区与已验证脚本面板共用实时 [`SemanticControlSet`](../apps/desktop/src/ui/semantic_control.rs)，保持一致的无障碍名称、ARIA 角色、焦点、键盘与权限边界。运行时不提供 Node.js 环境，不下载并执行远端代码。
 - **Rust/Wasm**适合解析和有界计算。JS 可以通过已声明的计算接口或服务配合 Wasm。开发者使用类型化 SDK，宿主处理底层通信。
 
 GPUI 承载原生控件、媒体画面和叠层。[M3-2m](ACCEPTANCE.md#m3-2m) 独立启用后，复杂页面才可申请受限矩形 WebView。包内页面只在当前视图获得受限桥接，导航或来源变化时收回。外部网页无插件桥接。网页环境缺失只影响依赖该环境的贡献。3D 首先用隔离 WebView 中的 WebGL 验证自包含模型，外部纹理要单独授权。
 
-新手先用单文件 JS。标准工程默认 TypeScript，只有 UI 模板默认开启轻量 JSX，同时提供配置和 Rust/Wasm 模板。简单模板无需全局安装 Node.js 或 npm。外部脚本拖入后先核对来源与声明，预览和安装分别确认。
+新手先用单文件 JS 或 `counter` 脚本模板（零外部工具）。标准工程默认 TypeScript，UI 模板支持轻量 `jsx` / `tsx`，同时提供 `config` 和 Rust/Wasm 模板。外部包与脚本先核对 Ed25519 来源签名与声明，安装、启用和授权分别确认。
 
 ### 生命周期与事件
 
@@ -67,7 +67,7 @@ SDK 在调用时注入有限期的上下文，按需提供分页来源、可播�
 
 ### 一个最小命令
 
-在插件页选择本地计数脚本，用合成播放状态预览。无需账号、主仓库或外部编译器。目标是在一分钟内改字并看到结果，实际耗时待测。
+可通过 `iris-cli create --template counter`（目录生成 `plugin.json` + `plugin.js`，`.js` 目标生成单文件）快速创建计数脚本，并用 `iris-cli dev` / `iris-cli test` 在本地 `iris-script` 沙箱中预览与测试，无需账号、主仓库或外部编译器。
 
 ```js
 // @iris {"id":"demo.counter","name":"本次计数","when":"media.active"}
@@ -77,7 +77,7 @@ export function run(iris) {
 }
 ```
 
-无媒体时命令不可用。两窗播放同一资源各自计数，跳转保留计数，切集或重新打开后重置。SDK 在当前作用域内同步更新临时状态，负责路由、取消和订阅释放。此命令无需读取文件、标题或历史。
+无媒体时命令不可用。宿主按 `(plugin_id, window_id, load_gen)` 维护有界 `MediaStateStore`：两窗播放同一资源各自从 1 开始独立计数，同次加载内跳转保留计数，切集或重新打开（`advance_media_load`）后重置，关窗或撤权后立即清理。此命令无需读取文件、标题或历史。
 
 ## Next 权限与服务协作
 
@@ -133,18 +133,21 @@ M0 用最小组件在三个桌面系统验证受限输入、输出、取消、�
 
 `contracts/` 中的受限 JSON Schema、方法、作用域、权限、错误、代次、取消和副作用声明生成 Rust 和 TS 绑定、JS 提示、校验器、参考文档与测试夹具。行为说明引用可运行示例。模板精确锁定已验证的公开 SDK 及工具链，支持离线依赖包。核对实际解析的版本和来源，避免按历史系列的大小猜测最新可用能力。作者无需复制本体源码或手写通信协议。
 
-独立开发工具提供以下拟议入口。播放器只分派明确的开发命令，已有路径优先，`--` 后始终按文件处理。
+独立作者工具 `iris-cli` 已提供以下离线命令（详见 [tools/cli/README.md](../tools/cli/README.md)；`publish` 与播放器启动器转发仍为拟议入口，已有路径优先，`--` 后始终按文件处理）：
 
 ```text
-iris create     选择模板并生成独立工程
-iris dev        用临时资料与模拟数据运行，监听修改
-iris fmt        格式化适用的源文件与声明，支持只检查差异
-iris lint       诊断插件误用、可访问性与工程规则，默认不改写
-iris check      校验声明、类型、权限、引用和最低能力
-iris test       运行场景及实际构建产物
-iris pack       生成可复现的 .irisplugin 包与摘要
-iris publish    预览待发布内容，确认后发布已验证的同一份包
+iris-cli create    选择模板（config / js / counter / ts / jsx / tsx）并生成独立工程
+iris-cli dev       在真实 iris-script 沙箱运行脚本（runtime_executed=true，支持 --invoke / --grant / --no-grants / --watch 热重载）；纯配置保持离线预览
+iris-cli fmt       格式化源文件与声明，默认只查差异（--write 显式写回）
+iris-cli lint      静态诊断清单、可访问性与脚本规则（runtime_executed=false）
+iris-cli check     静态校验清单、类型、权限、引用、最低能力与归档摘要（runtime_executed=false）
+iris-cli build     输出未压缩 V2 构建目录与 SHA256SUMS（ts/jsx/tsx 经 --deno 离线转译为 plugin.js，runtime_executed=false）
+iris-cli test      运行真实沙箱行为测试（双窗独立计数、关窗迟到回调拒绝、燃料/堆/全局陷阱）或声明式定位预期
+iris-cli pack      为 config / wasm / js / counter / 离线转译 ts/jsx/tsx 生成可复现的 .irisplugin 包与 SHA256SUMS
+iris publish       拟议：预览待发布内容，确认后发布已验证的同一份包
 ```
+
+`iris-cli dev --watch` 对 `js` 与 `counter` 零外部工具可用，对 `ts`/`jsx`/`tsx` 传入 `--deno` 离线转译；遇到编译/语法/转译失败、缺少无障碍名称或权限扩张时发出 `rejected` 并**保持上一版合法的 `ScriptInstance` 存活**。已打包的 `.irisplugin` 脚本归档在 `check`、`dev`、`test` 与桌面宿主中均无需 Deno。
 
 按[工程规范](ENGINEERING.md)提供可独立安装、版本可锁定的校验器。格式、静态规则和契约检查可在无主仓、无播放器、无个人资料的环境运行。CI 使用只读检查。格式修正不改变功能、权限、版本或兼容下限，无法可靠判断时给出诊断。不得为了检查第三方声明执行其入口、安装钩子或项目自带命令。
 
@@ -167,7 +170,9 @@ iris publish    预览待发布内容，确认后发布已验证的同一份包
 
 [中文绑定参考](../tests/fixtures/sdk/0.0.10/zh-Hans.md)和[英文绑定参考](../tests/fixtures/sdk/0.0.10/en.md)配套[两行文本示例](../crates/iris-plugin-sdk/examples/viewer/src/lib.rs)。[实包验证](TESTING.md#离线查看器与逐页授权)使用临时签名的示例包，覆盖安装、两页显示、相邻窗口撤权和卸载前的会话回收。桌面没有默认信任根。
 
-显式运行上述桌面测试时，[WebDAV 用例](../apps/desktop/src/ui/plugins/viewers/tests/webdav.rs)还会从[本机回环服务](../tests/probes/webdav_viewer/source.rs)选取合成文件 `item.future`。用例要求核对候选时不读取正文，打开和翻页分别发起带 `If-Match` 的精确范围请求。版本变化、范围错位或服务器忽略范围并返回 `200 OK` 时，原选择失效。取消单页须中断阻塞中的连接，仍可重试。断开来源后不能沿用原选择重试。此项使用宿主的匿名来源，未运行随附的 `iris.webdav`。实际来源与 PDF 阅读仍需另验。独立作者按未预选的格式另行验收。
+显式运行上述桌面测试时，[WebDAV 用例](../apps/desktop/src/ui/plugins/viewers/tests/webdav.rs)还会从[本机回环服务](../tests/probes/webdav_viewer/source.rs)选取合成文件 `item.future`。用例要求核对候选时不读取正文，打开和翻页分别发起带 `If-Match` 的精确范围请求。版本变化、范围错位或服务器忽略范围并返回 `200 OK` 时，原选择失效。取消单页须中断阻塞中的连接，仍可重试。断开来源后不能沿用原选择重试。此项使用宿主的匿名来源，未运行随附的 `iris.webdav`。
+
+**按需抽离的离线 PDF 查看器生命周期。** 启动阶段宿主仅初始化 `PdfEngine::default()`，不探测也不预拉起 `iris-pdf-worker`（V01）。本地与 WebDAV 打开均已移除宿主硬编码 PDF 旁路与包 ID 特判：`.pdf` 与无后缀 `%PDF-` 文件统一进入查看器核对流程，`.pptx` 继续按 `PPTX_DISABLED` 拒绝且不触碰 `PdfEngine` 或插件。宿主仅按经 `InstallStore` + Ed25519 `LocalTrust` 核验、已启用且获用户授权的查看器能力（`ViewerSpec::matches(None, b"%PDF-")`）经 `Runner::submit_viewer` 校验后，将 `(PluginLease, ReadSource)` 交接给 `Desktop::open_plugin_pdf(...)`；后者仅在此时按需调用 `platform::pdf::discover_installed()` 并拉起隔离的 `iris-pdf-worker` 按页渲染。停用、暂停、卸载、撤销 `read_selected_resource` 权限或撤销版本信任时，宿主立即取消 `PluginLease` 与双向绑定的 `ReadSource`，终止在途 `iris-pdf-worker`、释放渲染图像并关闭文档视图，重新启用或安装有效版本前阻止再次打开。候选示例 [`studio.document-viewer`](../tests/fixtures/learning/document-viewer/plugin.json)（`0.0.1`、`api_version: "0.0.10"`、`permissions: ["read_selected_resource"]`）声明 `"extensions": ["pdf"]` 与 `%PDF-` 文件头 `"magic_hex": "255044462d"`，校验 `%PDF-1.` / `%PDF-2.` 头与 64 MiB 上限。独立作者按未预选格式及真实 NAS / Linux 实窗仍按验收表另行验收。
 
 ## Next 社区、安装和兼容
 

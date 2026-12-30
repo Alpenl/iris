@@ -7,7 +7,7 @@
 | 媒体笔记 · `studio.notebook` | `study` | 保存草稿和作品。摘录当前字幕和插入暂停帧需另外授权。 |
 | 高能片段 · `studio.highlights` | `next_highlight`、`play_highlights`、`note_highlight` | 分析、定位、连播或确认追加时间链接。 |
 | 挑片 · `studio.culling` | `photo_compare` | 比较照片、锁左换右、评级与确认批量复制。 |
-| 文档查看器 · `studio.document-viewer` | `viewer.experiment = 1` (`txt`/`md`) | 绑定选中资源 Blob，分页展示文本并保持前后导航。 |
+| 文档查看器 · `studio.document-viewer` | `viewer.experiment = 1` (`pdf` / `%PDF-`) | 绑定选中资源 Blob，验证 `%PDF-` 首部并配合隔离 PDF 工作进程分页渲染。 |
 
 四个来宾均为本地候选工程，打包不会安装、授权或发布，也不具备官方签名权限。
 

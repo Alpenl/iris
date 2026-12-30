@@ -135,7 +135,7 @@ impl Input {
                 .with_source(self.id.source, self.id.account)
         };
         for (owner, manifest) in index.declarations() {
-            if manifest.supports_viewer()
+            if crate::manifest::supports_viewer(manifest)
                 && let Some(spec) = &manifest.viewer
             {
                 offers.push(Offer {

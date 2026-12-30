@@ -5,6 +5,8 @@ use super::{
 };
 use crate::{
     catalog::viewers::{Input, Offer},
+    manifest::PackageEntry,
+    script::ScriptViewerReader,
     wasm::ViewerWork,
 };
 use iris_core::resource::ReadError;
@@ -42,6 +44,8 @@ impl Runner {
         } = request;
         session.expire();
         let spec = offer.viewer().ok_or(ErrorCode::Unsupported)?;
+        let manifest = index.get(offer.owner()).ok_or(ErrorCode::StaleHandle)?;
+        let entry = PackageEntry::from_manifest(manifest).map_err(|_| ErrorCode::Unsupported)?;
         if !offer.current(index, &installation.1, input)
             || !matches!(input.scope(), Scope::Normal { profile,window,view,.. }
                 if profile == input.identity().profile && window != 0 && view != 0)
@@ -60,7 +64,25 @@ impl Runner {
         let deadline = Deadline::at(input.expires())
             .min_duration(MAX_TIME)
             .instant();
-        let work = ViewerWork::new(input.size(), deadline, extension, locator, Box::new(read))?;
+        let action = match entry {
+            PackageEntry::Wasm => {
+                let work =
+                    ViewerWork::new(input.size(), deadline, extension, locator, Box::new(read))?;
+                Action::Viewer(work, input.token().clone())
+            }
+            PackageEntry::Script => {
+                let reader = ScriptViewerReader::new(
+                    input.size(),
+                    deadline,
+                    extension,
+                    locator,
+                    spec.clone(),
+                    Box::new(read),
+                )?;
+                Action::ScriptViewer(reader, input.token().clone())
+            }
+            PackageEntry::Declarative => return Err(ErrorCode::Unsupported),
+        };
         let invocation = Invocation::begin_viewer(
             session,
             index,
@@ -74,13 +96,7 @@ impl Runner {
             .token()
             .link(invocation.call().cancel_token())
             .map_err(|_| ErrorCode::Cancelled)?;
-        self.enqueue(
-            session,
-            installation,
-            existing,
-            invocation,
-            Action::Viewer(work, input.token().clone()),
-        )
+        self.enqueue(session, installation, existing, invocation, action)
     }
 }
 

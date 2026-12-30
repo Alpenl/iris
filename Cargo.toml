@@ -12,6 +12,7 @@ members = [
     "crates/iris-updater",
     "crates/iris-app",
     "crates/iris-data",
+    "crates/iris-script",
     "crates/iris-plugin-host",
     "crates/iris-pdf-worker",
     "tools/cli",
@@ -39,6 +40,7 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+iris-script = { path = "crates/iris-script" }
 wasmtime = { version = "=51.0.2", default-features = false }
 anyhow = "1"
 base64 = "0.22"

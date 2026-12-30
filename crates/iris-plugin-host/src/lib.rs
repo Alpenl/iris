@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod manifest;
 pub mod runner;
 pub mod runtime;
+pub mod script;
 pub mod session;
 pub mod wasm;
 pub mod webdav;
@@ -24,6 +25,7 @@ use iris_api::{
 };
 pub use iris_core::ProfileMode;
 use manifest::{ManifestError, ManifestIndex, Registration, ViewerSurface};
+pub use manifest::{PackageEntry, SCRIPT_ENTRY, WASM_ENTRY};
 use session::Session;
 
 /// What the current host can provide, independently of what the user permits.
@@ -102,13 +104,36 @@ impl Contributions<'_> {
         }
     }
 
+    pub fn entry(&self) -> PackageEntry {
+        PackageEntry::from_manifest(self.manifest).unwrap_or(PackageEntry::Declarative)
+    }
+
     fn require_entry(&self) -> Result<(), Unavailable> {
-        if self.manifest.entry.is_none() {
-            Err(Unavailable::Missing)
-        } else if !self.host.wasm {
-            Err(Unavailable::Runtime)
-        } else {
-            Ok(())
+        match PackageEntry::from_manifest(self.manifest) {
+            Ok(PackageEntry::Declarative) | Err(_) => Err(Unavailable::Missing),
+            Ok(PackageEntry::Wasm) => {
+                if self.host.wasm {
+                    Ok(())
+                } else {
+                    Err(Unavailable::Runtime)
+                }
+            }
+            Ok(PackageEntry::Script) => Ok(()),
+        }
+    }
+
+    fn require_wasm_entry(&self) -> Result<(), Unavailable> {
+        match PackageEntry::from_manifest(self.manifest) {
+            Ok(PackageEntry::Wasm) => {
+                if self.host.wasm {
+                    Ok(())
+                } else {
+                    Err(Unavailable::Runtime)
+                }
+            }
+            Ok(PackageEntry::Declarative | PackageEntry::Script) | Err(_) => {
+                Err(Unavailable::Missing)
+            }
         }
     }
 
@@ -136,7 +161,7 @@ impl Contributions<'_> {
             .iter()
             .find(|source| source.id == id)
             .ok_or(Unavailable::Missing)?;
-        self.require_entry()?;
+        self.require_wasm_entry()?;
         self.require(Capability::MediaSource)?;
         Ok(source)
     }

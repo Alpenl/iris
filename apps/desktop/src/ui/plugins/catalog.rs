@@ -3,6 +3,7 @@
 mod configuration;
 mod contributions;
 mod inventory;
+mod script;
 #[path = "viewers/runtime.rs"]
 mod viewer_runtime;
 pub(super) use contributions::{Lease, Offer, Purpose};
@@ -28,6 +29,7 @@ pub(in crate::ui) struct PluginCenter {
     models: Option<super::jobs::ModelQueue>,
     installed: inventory::Inventory,
     next_view: u64,
+    next_window_id: u64,
     #[cfg(any(test, feature = "devtools"))]
     examples: Option<configuration::Examples>,
     revision: Rc<()>,
@@ -278,6 +280,7 @@ impl PluginCenter {
                 inventory::Inventory::default()
             },
             next_view: 0,
+            next_window_id: 0,
             #[cfg(any(test, feature = "devtools"))]
             examples: None,
             revision: Rc::new(()),
@@ -335,6 +338,7 @@ impl PluginCenter {
     }
 
     pub(super) fn retire_owner_services(&mut self, owner: &Registration) {
+        self.runner.revoke_plugin(owner.id());
         if let Some(bridge) = self.playback.as_mut() {
             bridge.stop_owner(owner);
             if bridge.is_empty() {
@@ -501,7 +505,8 @@ impl PluginCenter {
                 (Tag::Theme, manifest.theme.is_some()),
                 (
                     Tag::Viewer,
-                    manifest.supports_content() || manifest.supports_viewer(),
+                    manifest.supports_content()
+                        || iris_plugin_host::manifest::supports_viewer(manifest),
                 ),
                 (Tag::Command, !manifest.commands.is_empty()),
                 (
@@ -511,7 +516,12 @@ impl PluginCenter {
                 (
                     Tag::Panel,
                     !manifest.dock_panels.is_empty()
-                        || manifest.permissions.contains(&Capability::UiSidebar),
+                        || manifest.permissions.iter().any(|cap| {
+                            matches!(
+                                cap,
+                                Capability::UiSidebar | Capability::UiToolbar | Capability::UiModal
+                            )
+                        }),
                 ),
             ]
             .into_iter()

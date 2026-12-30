@@ -1026,6 +1026,9 @@ impl Render for Desktop {
                     })
                     .when_some(self.workspace_bar(window, cx, time_label), |v, bar| {
                         v.child(bar)
+                    })
+                    .when_some(self.script_panel_overlay(window, cx), |v, panel| {
+                        v.child(panel)
                     }),
             )
             .when_some(self.speed.menu.as_ref(), |v, menu| {

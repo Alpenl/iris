@@ -1,6 +1,7 @@
-//! Paginated UTF-8 text and Markdown candidate viewer using API 0.0.10.
-//! Each invocation operates strictly on the selected resource blob supplied by
-//! the host; no file paths, credentials or persistent guest state are retained.
+//! Offline PDF candidate viewer using API 0.0.10 (`viewer.experiment = 1`).
+//! Each invocation validates only the selected resource bytes supplied by the
+//! host (`%PDF-1.` / `%PDF-2.` header and size <= 64 MiB); no file paths,
+//! credentials, network access, or persistent guest state are retained.
 use iris_plugin_sdk::{
     api::{
         v2::{ErrorCode, WireU64},
@@ -9,90 +10,63 @@ use iris_plugin_sdk::{
     viewer::{ViewerInput, ViewerResult},
 };
 
-const MAX_DOC_BYTES: u64 = 256 * 1024;
-const PAGE_LINES: usize = 20;
-const MAX_PAGE_BYTES: usize = 16 * 1024;
+const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_HEADER_LEN: usize = 8;
+const HEADER_PROBE_LEN: u64 = 1024;
+const LOCATOR: &str = "pdf-document";
 
-fn paginate(content: &str) -> Result<Vec<String>, ErrorCode> {
-    let mut pages = Vec::new();
-    let mut current = String::new();
-    let mut line_count = 0usize;
-
-    for raw_line in content.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.len() > MAX_PAGE_BYTES {
-            return Err(ErrorCode::Unsupported);
-        }
-        let added = line.len() + usize::from(!current.is_empty());
-        if !current.is_empty() && (line_count >= PAGE_LINES || current.len() + added > MAX_PAGE_BYTES)
-        {
-            if !current.trim().is_empty() {
-                validate_text(&current, 32 * 1024).map_err(|_| ErrorCode::InvalidArgument)?;
-                pages.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            line_count = 0;
-        }
-        if !current.is_empty() {
-            current.push('\n');
-        }
-        current.push_str(line);
-        line_count += 1;
-    }
-    if !current.trim().is_empty() {
-        validate_text(&current, 32 * 1024).map_err(|_| ErrorCode::InvalidArgument)?;
-        pages.push(current);
-    }
-    if pages.is_empty() {
+fn parse_pdf_version(bytes: &[u8]) -> Result<(u8, u8), ErrorCode> {
+    if !bytes.starts_with(b"%PDF-") {
         return Err(ErrorCode::Unsupported);
     }
-    Ok(pages)
+    if bytes.len() < MIN_HEADER_LEN {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let major = bytes[5];
+    let dot = bytes[6];
+    let minor = bytes[7];
+    if !matches!(major, b'1' | b'2') || dot != b'.' || !minor.is_ascii_digit() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if let Some(&after) = bytes.get(8)
+        && !matches!(after, b'\r' | b'\n' | b' ' | b'\t' | b'%')
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok((major, minor))
 }
 
-fn parse_locator(locator: Option<&str>, total: usize) -> Result<usize, ErrorCode> {
-    let Some(key) = locator else {
-        return Ok(1);
-    };
-    let rest = key.strip_prefix("page-").ok_or(ErrorCode::Unsupported)?;
-    if rest.is_empty()
-        || rest.starts_with('0')
-        || !rest.bytes().all(|b| b.is_ascii_digit())
+/// Validate a selected PDF resource and return structured viewer metadata.
+pub fn render(input: &ViewerInput, bytes: &[u8]) -> Result<ViewerResult, ErrorCode> {
+    if input.size.0 < MIN_HEADER_LEN as u64 || input.size.0 > MAX_PDF_BYTES {
+        return Err(ErrorCode::Unsupported);
+    }
+    if input.offset.0 != 0 {
+        return Err(ErrorCode::Unsupported);
+    }
+    if let Some(locator) = input.locator.as_deref()
+        && locator != LOCATOR
     {
         return Err(ErrorCode::Unsupported);
     }
-    let page: usize = rest.parse().map_err(|_| ErrorCode::Unsupported)?;
-    if !(1..=total).contains(&page) {
-        return Err(ErrorCode::Unsupported);
-    }
-    Ok(page)
-}
-
-/// Render one page of a selected plain-text/Markdown resource.
-pub fn render(input: &ViewerInput, bytes: &[u8]) -> Result<ViewerResult, ErrorCode> {
-    if input.size.0 == 0 || input.size.0 > MAX_DOC_BYTES {
-        return Err(ErrorCode::Unsupported);
-    }
-    if input.offset.0 == 0 && (bytes.len() as u64) < input.size.0 {
+    if bytes.len() < MIN_HEADER_LEN {
         return Ok(ViewerResult::Read {
             offset: WireU64(0),
-            len: input.size.0 as u32,
+            len: input.size.0.min(HEADER_PROBE_LEN) as u32,
         });
     }
-    if input.offset.0 != 0 || (bytes.len() as u64) != input.size.0 {
-        return Err(ErrorCode::Unsupported);
-    }
-    let content = std::str::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument)?;
-    let pages = paginate(content)?;
-    let page = parse_locator(input.locator.as_deref(), pages.len())?;
-    let previous = (page > 1).then(|| format!("page-{}", page - 1));
-    let next = (page < pages.len()).then(|| format!("page-{}", page + 1));
+    let (major, minor) = parse_pdf_version(bytes)?;
+    let text = format!(
+        "format=pdf\nversion={}.{}\nsize_bytes={}",
+        major as char, minor as char, input.size.0
+    );
+    validate_text(&text, 32 * 1024).map_err(|_| ErrorCode::InvalidArgument)?;
     Ok(ViewerResult::Display {
-        title: "文档查看器".into(),
-        text: pages[page - 1].clone(),
-        locator: format!("page-{page}"),
-        previous,
-        next,
+        title: "PDF 文档".into(),
+        text,
+        locator: LOCATOR.into(),
+        previous: None,
+        next: None,
     })
 }
 

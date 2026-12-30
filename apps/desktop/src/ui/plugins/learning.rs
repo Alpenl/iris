@@ -16,7 +16,8 @@ use iris_plugin_host::{
     grants::{Access, Requester, Scope},
     highlights::native::Authorization,
     install::ReleaseVerifier,
-    runner::{self, Runner},
+    runner::{self, Runner, ScriptPending},
+    script::{Limits, ScriptEffects, ScriptPanelRender},
 };
 use std::{
     rc::Rc,
@@ -98,6 +99,7 @@ pub(super) struct Review {
     duration_ms: Option<u64>,
     scope: Scope,
     view: u64,
+    load_gen: u64,
     folder: Option<Folder>,
 }
 
@@ -105,6 +107,8 @@ enum Bound {
     Panel(PanelRequest, runner::Pending),
     Minutes(study::Contribution),
     Preview(runner::Pending),
+    ScriptCommand(ScriptPending<ScriptEffects>),
+    ScriptPanel(String, Capability, ScriptPending<ScriptPanelRender>),
 }
 
 enum PanelRequest {
@@ -159,6 +163,23 @@ impl Review {
                     TranscribeAudio,
                 ],
             },
+            Purpose::ScriptCommand => HostSupport {
+                wasm: false,
+                capabilities: &[Notifications, ReadState, Annotations, ControlPlayback],
+            },
+            Purpose::ScriptPanel => HostSupport {
+                wasm: false,
+                capabilities: &[
+                    UiDockPanel,
+                    UiSidebar,
+                    UiToolbar,
+                    UiModal,
+                    ReadState,
+                    Notifications,
+                    Annotations,
+                    ControlPlayback,
+                ],
+            },
         }
     }
 
@@ -178,6 +199,12 @@ impl Review {
                 Capability::Annotations => culling::Use::Marks,
                 _ => return None,
             })),
+            Purpose::ScriptCommand | Purpose::ScriptPanel => Some(Access::local(
+                cap,
+                Requester::User,
+                self.view,
+                self.load_gen,
+            )),
             _ => study::access(self.scope, self.context.target?, cap),
         }
     }
@@ -227,13 +254,22 @@ impl Desktop {
         let view = center
             .next_activation(snapshot, context.profile, &offer)
             .ok_or(CHANGED)?;
-        let window = self.contributions.window.unwrap_or(view);
-        let media = context.load.map_or(0, |id| {
-            self.contributions
-                .media
-                .filter(|(old, _)| *old == id)
-                .map_or(view, |(_, n)| n)
-        });
+        let is_script = matches!(offer.purpose, Purpose::ScriptCommand | Purpose::ScriptPanel);
+        let window = if is_script {
+            self.script_window_id
+        } else {
+            self.contributions.window.unwrap_or(view)
+        };
+        let media = if is_script {
+            self.script_load_gen
+        } else {
+            context.load.map_or(0, |id| {
+                self.contributions
+                    .media
+                    .filter(|(old, _)| *old == id)
+                    .map_or(view, |(_, n)| n)
+            })
+        };
         let scope = Scope::normal(context.profile.0, window, view, media);
         let comparison = offer.purpose == Purpose::Compare;
         let folder = comparison.then(|| self.culling_folder(scope)).flatten();
@@ -241,7 +277,10 @@ impl Desktop {
             Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
                 learning_duration(self.player.state())
             }
-            Purpose::Notifications | Purpose::Compare => None,
+            Purpose::Notifications
+            | Purpose::Compare
+            | Purpose::ScriptCommand
+            | Purpose::ScriptPanel => None,
         };
         let mut review = Review {
             index,
@@ -252,6 +291,7 @@ impl Desktop {
             duration_ms,
             scope,
             view,
+            load_gen: self.script_load_gen,
             folder,
         };
         review.blocked = if comparison && folder.is_none() {
@@ -274,7 +314,10 @@ impl Desktop {
             } else {
                 NO_ROUTE
             })
-        } else if review.offer.purpose == Purpose::Notifications {
+        } else if matches!(
+            review.offer.purpose,
+            Purpose::Notifications | Purpose::ScriptCommand | Purpose::ScriptPanel
+        ) {
             None
         } else if comparison {
             folder
@@ -501,6 +544,8 @@ impl Desktop {
         };
         let cancel = match &bound {
             Bound::Preview(pending) | Bound::Panel(_, pending) => Some(pending.cancel_token()),
+            Bound::ScriptCommand(pending) => Some(pending.cancel_token()),
+            Bound::ScriptPanel(_, _, pending) => Some(pending.cancel_token()),
             Bound::Minutes(_) => None,
         };
         let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
@@ -539,6 +584,14 @@ impl Desktop {
                 self.plugin_action(page, Action::Close, window, cx);
                 self.message = None;
                 self.bind_study(entry, cx) && self.begin_study(window, cx)
+            }
+            Bound::ScriptCommand(pending) => {
+                self.wait_script_command(page, pending, window, cx);
+                true
+            }
+            Bound::ScriptPanel(panel_id, primary_cap, pending) => {
+                self.wait_script_panel(page, panel_id, primary_cap, pending, window, cx);
+                true
             }
         };
         if mounted {
@@ -636,6 +689,242 @@ impl Desktop {
         })
         .detach();
     }
+
+    fn wait_script_command(
+        &mut self,
+        page: &Page,
+        pending: ScriptPending<ScriptEffects>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &self.contributions.active else {
+            return;
+        };
+        let id = active.lease.id.clone();
+        let snapshot = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            page.snapshot.filters,
+            Some(&active.lease.owner),
+        );
+        let waiting = Page::notification(
+            snapshot,
+            "正在沙箱中运行脚本命令，可随时取消。".to_owned(),
+            true,
+            cx,
+        );
+        if let Some(panel) = &mut self.plugins {
+            waiting.focus(Action::Refresh, window, cx);
+            panel.page = waiting.clone();
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = pending.recv().await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !view
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
+                {
+                    return;
+                }
+                let Some(active) = view.contributions.active.as_ref() else {
+                    return;
+                };
+                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
+                    sessions
+                        .iter()
+                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
+                }) == Some(true);
+                if !same {
+                    view.check_contributions(window, cx);
+                    return;
+                }
+                let owner = active.lease.owner.clone();
+                let message = if view.contribution_context(cx) != Some(active.context) {
+                    CHANGED.to_owned()
+                } else {
+                    match result {
+                        Ok(ready) => {
+                            let finished = view.plugin_center.update(cx, |center, _| {
+                                center.finish_script_command(
+                                    active.context.profile,
+                                    &active.lease,
+                                    ready,
+                                )
+                            });
+                            match finished {
+                                Ok(effects) => {
+                                    view.apply_script_effects(&effects, cx);
+                                    let mut lines = effects.toasts;
+                                    for cmd in effects.commands {
+                                        lines.push(format!("已执行命令 · {cmd}"));
+                                    }
+                                    if lines.is_empty() {
+                                        "脚本命令已完成。".to_owned()
+                                    } else {
+                                        lines.join("\n")
+                                    }
+                                }
+                                Err(err) if err.is_sandbox_trap() => {
+                                    "脚本触发沙箱限制，已安全停止。".to_owned()
+                                }
+                                Err(err) if err.is_permission_denied() => {
+                                    "权限不足，已拒绝执行该操作。".to_owned()
+                                }
+                                Err(_) => "脚本命令已取消或授权失效。".to_owned(),
+                            }
+                        }
+                        Err(err) if err.is_sandbox_trap() => {
+                            "脚本触发沙箱限制，已安全停止。".to_owned()
+                        }
+                        Err(err) if err.is_permission_denied() => {
+                            "权限不足，已拒绝执行该操作。".to_owned()
+                        }
+                        Err(_) => "未能完成脚本命令，已停止运行。".to_owned(),
+                    }
+                };
+                view.release_contributions(cx);
+                let snapshot = view.plugin_center.read(cx).snapshot(
+                    ProfileMode::Normal,
+                    waiting.snapshot.filters,
+                    Some(&owner),
+                );
+                let done =
+                    Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
+                done.focus(Action::Refresh, window, cx);
+                if let Some(panel) = &mut view.plugins {
+                    panel.page = done;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn wait_script_panel(
+        &mut self,
+        page: &Page,
+        panel_id: String,
+        primary_cap: Capability,
+        pending: ScriptPending<ScriptPanelRender>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &self.contributions.active else {
+            return;
+        };
+        let id = active.lease.id.clone();
+        let snapshot = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            page.snapshot.filters,
+            Some(&active.lease.owner),
+        );
+        let waiting = Page::notification(
+            snapshot,
+            "正在沙箱中渲染脚本面板，可随时取消。".to_owned(),
+            true,
+            cx,
+        );
+        if let Some(panel) = &mut self.plugins {
+            waiting.focus(Action::Refresh, window, cx);
+            panel.page = waiting.clone();
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = pending.recv().await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !view
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
+                {
+                    return;
+                }
+                let Some(active) = view.contributions.active.as_ref() else {
+                    return;
+                };
+                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
+                    sessions
+                        .iter()
+                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
+                }) == Some(true);
+                if !same {
+                    view.check_contributions(window, cx);
+                    return;
+                }
+                let owner = active.lease.owner.clone();
+                let profile = active.context.profile;
+                let still_valid = view.contribution_context(cx) == Some(active.context);
+                let rendered = if !still_valid {
+                    Err(CHANGED)
+                } else {
+                    match result {
+                        Ok(ready) => view
+                            .plugin_center
+                            .update(cx, |center, _| {
+                                center.finish_script_panel(profile, &active.lease, ready)
+                            })
+                            .map_err(|err| {
+                                if err.is_sandbox_trap() {
+                                    "脚本触发沙箱限制，已安全停止。"
+                                } else if err.is_permission_denied() {
+                                    "权限不足，已拒绝挂载脚本面板。"
+                                } else {
+                                    "脚本面板渲染已取消或授权失效。"
+                                }
+                            }),
+                        Err(err) if err.is_sandbox_trap() => Err("脚本触发沙箱限制，已安全停止。"),
+                        Err(err) if err.is_permission_denied() => {
+                            Err("权限不足，已拒绝挂载脚本面板。")
+                        }
+                        Err(_) => Err("未能渲染脚本面板，已停止运行。"),
+                    }
+                };
+                match rendered {
+                    Ok(render) => {
+                        let Some(mut active) = view.contributions.active.take() else {
+                            return;
+                        };
+                        active.cancel = None;
+                        let lease = active.lease.clone();
+                        view.plugin_action(&waiting, Action::Close, window, cx);
+                        if let Err(err) = view.mount_script_panel(
+                            profile,
+                            lease,
+                            panel_id,
+                            primary_cap,
+                            render,
+                            window,
+                            cx,
+                        ) {
+                            view.message = Some(err);
+                            cx.notify();
+                        }
+                    }
+                    Err(problem) => {
+                        view.release_contributions(cx);
+                        let snapshot = view.plugin_center.read(cx).snapshot(
+                            ProfileMode::Normal,
+                            waiting.snapshot.filters,
+                            Some(&owner),
+                        );
+                        let done = Page::notification(
+                            snapshot,
+                            format!("{}\n{problem}", owner.id()),
+                            false,
+                            cx,
+                        );
+                        done.focus(Action::Refresh, window, cx);
+                        if let Some(panel) = &mut view.plugins {
+                            panel.page = done;
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 impl PluginCenter {
@@ -656,9 +945,14 @@ impl PluginCenter {
         let decisions = review.decisions()?;
         let expires = match review.offer.purpose {
             Purpose::Notifications => Instant::now() + Duration::from_secs(10),
-            Purpose::Compare | Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
-                lease_deadline(&selected)?
+            Purpose::ScriptCommand => {
+                lease_deadline(&selected)?.min(Instant::now() + Duration::from_secs(10))
             }
+            Purpose::Compare
+            | Purpose::Highlights
+            | Purpose::Study
+            | Purpose::Minutes
+            | Purpose::ScriptPanel => lease_deadline(&selected)?,
         };
         let (lease, mut session) = self
             .inspect(|index, _| Lease::issue(index, owner, review.scope, expires, decisions))
@@ -667,6 +961,26 @@ impl PluginCenter {
         let bound = match review.offer.purpose {
             Purpose::Notifications => {
                 Bound::Preview(self.submit_preview(&lease, &mut session, selected, command)?)
+            }
+            Purpose::ScriptCommand => {
+                let pending = self
+                    .submit_script_command(
+                        &lease,
+                        &mut session,
+                        selected,
+                        command,
+                        None,
+                        Limits::default(),
+                    )
+                    .map_err(|_| "未能启动脚本命令，请检查安装记录和权限。")?;
+                Bound::ScriptCommand(pending)
+            }
+            Purpose::ScriptPanel => {
+                let primary_cap = *review.offer.required.first().ok_or(CHANGED)?;
+                let pending = self
+                    .submit_script_panel(&lease, &mut session, selected, command, Limits::default())
+                    .map_err(|_| "未能启动脚本面板，请检查安装记录和权限。")?;
+                Bound::ScriptPanel(command.clone(), primary_cap, pending)
             }
 
             Purpose::Compare => {

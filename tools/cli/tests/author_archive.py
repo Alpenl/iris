@@ -215,9 +215,20 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
     invoke("create", "--template", "js", "mark.js")
     script = invoke("preview", "mark.js")
     require(script["validation"] == "script_declaration" and script["preview"]["focus"] == "demo.mark"
-            and not script["runtime_executed"] and script["grants"] == [], "wrong script preview scope")
-    require(invoke("pack", "--out", "script", "mark.js", status=1)["diagnostics"][0]["field"] == "source"
-            and not (root / "script").exists(), "script packaged as a V2 project")
+            and script["runtime_executed"] is True and script["grants"] == ["annotations"],
+            "wrong script dev sandbox scope")
+    script_packed = invoke("pack", "--out", "script", "mark.js")
+    require(script_packed["entry"] == "plugin.js" and not script_packed["runtime_executed"]
+            and script_packed["script_check"] == "compiled_ast_sandbox",
+            "wrong script package output")
+    script_archive = root / "script" / script_packed["archive"]
+    script_digest = script_packed["sha256"]
+    script_checked = invoke("check", "--sha256", script_digest, script_archive)
+    require(script_checked["digest_matched"] and not script_checked["runtime_executed"],
+            "wrong script archive check")
+    script_tested = invoke("test", "--sha256", script_digest, script_archive)
+    require(script_tested["runtime_executed"] and script_tested["checks"]["sandbox_isolation"]["passed"],
+            "wrong script archive test")
     invoke("create", "--template", "config", "review")
     project = root / "review"
     (project / "assets").mkdir()

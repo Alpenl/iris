@@ -1,12 +1,87 @@
 //! Process-wide, inert plugin declarations. No user grants, file reads or module loading.
 pub use iris_api::v2::Manifest;
 use iris_api::{
-    PLUGIN_API_VERSION,
+    ApiVersion, PLUGIN_API_VERSION, VIEWER_API,
     v2::{Capability, MESSAGE_LIMIT},
 };
-use iris_base::bounded_json::{self, BoundedJsonError};
-use iris_base::fs_util::FileStamp;
+use iris_base::{
+    bounded_json::{self, BoundedJsonError},
+    fs_util::FileStamp,
+    semver::parse_semver,
+};
 use std::{collections::BTreeMap, fmt, sync::Arc};
+
+/// Wasm module entry path for V2 packages.
+pub const WASM_ENTRY: &str = "plugin.wasm";
+/// Sandboxed ES JavaScript entry path for V2 script packages.
+pub const SCRIPT_ENTRY: &str = "plugin.js";
+
+/// Unified package entry kind declared by a validated V2 manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackageEntry {
+    Declarative,
+    Wasm,
+    Script,
+}
+
+impl PackageEntry {
+    pub fn from_manifest(manifest: &Manifest) -> Result<Self, ManifestError> {
+        match manifest.entry.as_deref() {
+            None => Ok(Self::Declarative),
+            Some(WASM_ENTRY) => Ok(Self::Wasm),
+            Some(SCRIPT_ENTRY) => Ok(Self::Script),
+            Some(_) => Err(ManifestError::Invalid(
+                "entry must be plugin.wasm or plugin.js",
+            )),
+        }
+    }
+
+    pub const fn file_name(self) -> Option<&'static str> {
+        match self {
+            Self::Declarative => None,
+            Self::Wasm => Some(WASM_ENTRY),
+            Self::Script => Some(SCRIPT_ENTRY),
+        }
+    }
+
+    pub const fn is_executable(self) -> bool {
+        !matches!(self, Self::Declarative)
+    }
+
+    pub const fn is_wasm(self) -> bool {
+        matches!(self, Self::Wasm)
+    }
+
+    pub const fn is_script(self) -> bool {
+        matches!(self, Self::Script)
+    }
+}
+
+/// Static viewer eligibility across both Wasm and script packages.
+/// A match here never grants file read access or starts a runtime.
+pub fn supports_viewer(manifest: &Manifest) -> bool {
+    let Ok(entry) = PackageEntry::from_manifest(manifest) else {
+        return false;
+    };
+    match entry {
+        PackageEntry::Declarative => false,
+        PackageEntry::Wasm => manifest.supports_viewer(),
+        PackageEntry::Script => {
+            let Some(spec) = &manifest.viewer else {
+                return false;
+            };
+            manifest
+                .permissions
+                .contains(&Capability::ReadSelectedResource)
+                && manifest
+                    .api_version
+                    .as_deref()
+                    .and_then(ApiVersion::parse)
+                    .is_some_and(|v| v.supports(VIEWER_API))
+                && spec.validate().is_ok()
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManifestError {
@@ -31,14 +106,45 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+fn validate_script_manifest(manifest: &Manifest) -> Result<(), ManifestError> {
+    // Reuse the canonical frozen iris-api V2 validator without altering crates/iris-api.
+    // The returned manifest preserves `"entry": "plugin.js"`.
+    let mut canonical = manifest.clone();
+    canonical.entry = Some(WASM_ENTRY.to_owned());
+    canonical
+        .validate_extended()
+        .map_err(ManifestError::Invalid)?;
+    let Some(api) = manifest.api_version.as_deref().and_then(ApiVersion::parse) else {
+        return Err(ManifestError::IncompatibleApi);
+    };
+    if !api.supports(VIEWER_API) {
+        return Err(ManifestError::IncompatibleApi);
+    }
+    if parse_semver(&manifest.version)
+        .is_none_or(|ver| ver.to_string() != manifest.version || ver.major != 0 || ver.minor != 0)
+    {
+        return Err(ManifestError::Invalid(
+            "script plugin version must use 0.0.x",
+        ));
+    }
+    Ok(())
+}
+
 /// Strictly decode a published plugin.json. The installer verifies archive
 /// contents and provenance separately. A declaration never grants access.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     let manifest: Manifest =
         bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(ManifestError::Json)?;
-    manifest
-        .validate_extended()
-        .map_err(ManifestError::Invalid)?;
+    match PackageEntry::from_manifest(&manifest)? {
+        PackageEntry::Declarative | PackageEntry::Wasm => {
+            manifest
+                .validate_extended()
+                .map_err(ManifestError::Invalid)?;
+        }
+        PackageEntry::Script => {
+            validate_script_manifest(&manifest)?;
+        }
+    }
     if !manifest
         .check_api_compatibility(PLUGIN_API_VERSION)
         .is_compatible()

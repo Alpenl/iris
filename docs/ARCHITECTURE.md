@@ -26,7 +26,8 @@ M0-3c/d 的桌面还直接装配 `iris-media`，引用 `iris-base` 的共享文�
 
 本仓承载三个桌面平台、公共契约、SDK、开发与发行工具、随附插件、示例和文档。其他插件由作者仓库独立发布，可信原生组件在专用流程构建。插件目录只聚合元数据。大型二进制、模型和发行物放在带摘要的发布存储。
 
-- 桌面通过[独立离线 PDF 工作进程](../crates/iris-pdf-worker/src/main.rs)（`iris-pdf-worker`）按页隔离渲染 PDF，主进程不直接解析 PDF 字节。宿主只接受位于主可执行文件同目录的常规文件（不检索 `PATH`、当前目录或符号链接），核对 `FileStamp` 与 `iris-pdf-worker.sha256`（macOS `.app` 包封存于 `Contents/Resources/iris-pdf-worker.sha256`）后按页拉起隔离进程，缺失或校验失败一律关闭为不可用，启动阶段不预拉起子进程。macOS 使用 `sandbox-exec` 配合系统 PDFKit；Windows 使用零权限一次性 AppContainer 与 Job Object 配合系统 WinRT `Windows.Data.Pdf`；Linux 预加载系统 `libpoppler-glib.so.8` 与 `libcairo.so.2` 后立即启用 Landlock 空规则集、`PR_SET_NO_NEW_PRIVS`、seccomp-bpf 与 `setrlimit` 自封闭，验证读写与网络均被拒绝后才输出 `IRISPDF1` 就绪握手。
+- 桌面通过[独立离线 PDF 工作进程](../crates/iris-pdf-worker/src/main.rs)（`iris-pdf-worker`）按页隔离渲染 PDF，主进程不直接解析 PDF 字节。应用启动仅初始化空的 `PdfEngine::default()`（零启动期 `discover_installed()` 或进程拉起）；本地与 WebDAV 打开均无宿主硬编码 PDF 旁路或包 ID 特判，`.pdf` 与无后缀 `%PDF-` 统一走查看器核对流程（`.pptx` 保持 `PPTX_DISABLED`）。仅当经 `InstallStore` + Ed25519 `LocalTrust` 核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）并经 `Runner::submit_viewer` 校验后，才将 `(PluginLease, ReadSource)` 交接给 `Desktop::open_plugin_pdf(...)` 按需探测 `iris-pdf-worker`：宿主只接受位于主可执行文件同目录的常规文件（不检索 `PATH`、当前目录或符号链接），核对 `FileStamp` 与 `iris-pdf-worker.sha256`（macOS `.app` 包封存于 `Contents/Resources/iris-pdf-worker.sha256`）后按页拉起隔离进程，缺失或校验失败一律关闭为不可用；停用、卸载或撤销权限/版本信任时通过 `PluginLease` 与双向 `ReadSource` 取消立即终止在途进程、释放图像并关闭文档视图。macOS 使用 `sandbox-exec` 配合系统 PDFKit；Windows 使用零权限一次性 AppContainer 与 Job Object 配合系统 WinRT `Windows.Data.Pdf`；Linux 预加载系统 `libpoppler-glib.so.8` 与 `libcairo.so.2` 后立即启用 Landlock 空规则集、`PR_SET_NO_NEW_PRIVS`、seccomp-bpf 与 `setrlimit` 自封闭，验证读写与网络均被拒绝后才输出 `IRISPDF1` 就绪握手。
+- [沙箱脚本引擎](../crates/iris-script/src/lib.rs)（`iris-script`，`#![forbid(unsafe_code)]`，仅依赖 `serde`/`serde_json`）以纯 Rust 虚拟机执行 `PackageEntry::Script`（`"entry": "plugin.js"`，与 `"plugin.wasm"` 互斥，共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验；Deno 2.9.9 仅用于离线构建/转译 TS/JSX/TSX，宿主运行期零 Deno 依赖）。[插件宿主](../crates/iris-plugin-host/src/runner/script.rs)在既有 `Lane`（`ThreadRole::PluginPoolWorker` 与 `ThreadRole::WasmEpochTimer`，纯 JS 包不初始化 Wasmtime，不新增 OS 线程）上执行脚本命令、面板与查看器，并按 `(plugin_id, window_id, load_gen)` 维护有界 `MediaStateStore`（同次加载跳转保留、重开复位、多窗隔离、关窗或撤权清空）；声明式工作区预设（`workspace-*`）与已验证脚本面板（`script-panel` / `script-control-*`）共用实时 [`SemanticControlSet`](../apps/desktop/src/ui/semantic_control.rs) 执行一致的无障碍名称、ARIA 角色、焦点、键盘、权限与失效窗口守卫。
 
 ```text
 apps/desktop/                  iris，GPUI、平台桥接、原生画面与装配
@@ -35,6 +36,7 @@ crates/iris-core/              内容、队列、会话规则和领域类型
 crates/iris-media/             图片、播放与后台媒体处理
 crates/iris-mpv/               libmpv 原生绑定
 crates/iris-data/              SQLite、配置、作品索引、同步变更记录
+crates/iris-script/            纯 Rust 沙箱 ES JS 与轻量 JSX（createElement）执行器（仅依赖 serde/serde_json）
 crates/iris-plugin-host/       清单索引、执行、授权执行点、服务与按需运行进程
 crates/iris-pdf-worker/        独立 OS 隔离离线 PDF 按页渲染进程（零 GPUI/libmpv/Wasmtime/领域依赖）
 crates/iris-updater/           独立更新及恢复
@@ -57,13 +59,14 @@ iris-core        —
 iris-media       iris-core, iris-base, iris-mpv
 iris-mpv         —
 iris-data        iris-core, iris-base
-iris-plugin-host iris-core, iris-api, iris-base
+iris-script      —
+iris-plugin-host iris-core, iris-api, iris-base, iris-script
 iris-api         —
 iris-updater     iris-base
 iris-pdf-worker  —
 iris-base        —
 iris-plugin-sdk  iris-api
-iris-cli         iris-api
+iris-cli         iris-api, iris-script
 iris-import      iris-data, iris-core, iris-base
 ```
 

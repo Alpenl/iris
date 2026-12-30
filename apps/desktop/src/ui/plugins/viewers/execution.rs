@@ -252,7 +252,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pdf_viewer = self
+            .viewer_picker
+            .as_ref()
+            .and_then(|picker| picker.candidates.as_ref())
+            .and_then(|list| list.offers.get(list.row))
+            .and_then(|offer| offer.viewer())
+            .is_some_and(|spec| spec.matches(None, b"%PDF-"));
         if action == Action::Open
+            && !pdf_viewer
             && self.profile.as_ref().is_none_or(|c| !c.persistent())
             && let Some(mark) = self.viewer_bookmark.as_ref()
             && let Some(picker) = &mut self.viewer_picker
@@ -273,6 +281,10 @@ impl Desktop {
         let Some(picker) = &mut self.viewer_picker else {
             return;
         };
+        let resource_id = picker
+            .candidates
+            .as_ref()
+            .map(|list| *list.selection.input.identity());
         let pending = match picker.submit(action, self.plugin_center.clone(), cx) {
             Ok(pending) => pending,
             Err(error) => return picker.stop(error, window, cx),
@@ -287,38 +299,54 @@ impl Desktop {
             .candidates
             .as_ref()
             .and_then(|list| list.selection.local());
-        let lookup = self
-            .profile
-            .as_ref()
-            .filter(|client| client.persistent())
-            .zip(local.as_ref())
-            .map(|(client, local)| {
-                let profile = picker.target.profile;
-                let slot = picker
-                    .candidates
-                    .as_ref()
-                    .and_then(|list| list.current(self.plugin_center.read(cx), profile))
-                    .and_then(|(_, selected, _)| {
-                        let pkg = selected.sha256();
-                        let id = local.reading_id(profile.0, &pkg)?;
-                        let mut slot = Slot::new(profile, id);
-                        if let Some(file_id) = local.file_id(profile.0) {
-                            slot = slot.with_file_meta(file_id, pkg, local.revision_digest());
-                        }
-                        Some(slot)
-                    });
-                (client.clone(), slot, picker.cancel.clone())
-            });
+        let lookup = if pdf_viewer {
+            None
+        } else {
+            self.profile
+                .as_ref()
+                .filter(|client| client.persistent())
+                .zip(local.as_ref())
+                .map(|(client, local)| {
+                    let profile = picker.target.profile;
+                    let slot = picker
+                        .candidates
+                        .as_ref()
+                        .and_then(|list| list.current(self.plugin_center.read(cx), profile))
+                        .and_then(|(_, selected, _)| {
+                            let pkg = selected.sha256();
+                            let id = local.reading_id(profile.0, &pkg)?;
+                            let mut slot = Slot::new(profile, id);
+                            if let Some(file_id) = local.file_id(profile.0) {
+                                slot = slot.with_file_meta(file_id, pkg, local.revision_digest());
+                            }
+                            Some(slot)
+                        });
+                    (client.clone(), slot, picker.cancel.clone())
+                })
+        };
         picker.mount(Action::Back, window, cx);
         cx.spawn_in(window, async move |host, cx| {
             let ready = pending.recv().await.map_err(|_| FAILED);
-            let ready = if let Some(local) = local.filter(|_| ready.is_ok()) {
-                cx.background_executor()
-                    .spawn(async move { local.verify() })
-                    .await
-                    .and(ready)
+            let (ready, mut local_pdf_source) = if let Some(local) = local.filter(|_| ready.is_ok())
+            {
+                let verified = cx
+                    .background_executor()
+                    .spawn(async move {
+                        local.verify()?;
+                        if pdf_viewer {
+                            let id = resource_id.ok_or(CHANGED)?;
+                            local.open_read_source(id).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .await;
+                match verified {
+                    Ok(source) => (ready, source),
+                    Err(error) => (Err(error), None),
+                }
             } else {
-                ready
+                (ready, None)
             };
             let displayed = host.update_in(cx, |host, window, cx| {
                 let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
@@ -326,10 +354,16 @@ impl Desktop {
                         .as_ref()
                         .is_some_and(|active| active.invocation.same_token(&invocation))
                 }) else {
+                    if let Some(source) = local_pdf_source.take() {
+                        source.revoke_all();
+                    }
                     return false;
                 };
                 let current = host.viewer_current(picker, cx);
                 let Some(picker) = &mut host.viewer_picker else {
+                    if let Some(source) = local_pdf_source.take() {
+                        source.revoke_all();
+                    }
                     return false;
                 };
                 let result = if current {
@@ -338,7 +372,59 @@ impl Desktop {
                     Err(CHANGED)
                 };
                 match result {
+                    Ok(()) if pdf_viewer => {
+                        let handoff = (|| {
+                            let active = picker.active.as_ref().ok_or(CHANGED)?;
+                            let list = picker.candidates.as_mut().ok_or(CHANGED)?;
+                            let offer = list.offers.get(list.row).ok_or(CHANGED)?;
+                            if !offer
+                                .viewer()
+                                .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+                            {
+                                return Err(CHANGED);
+                            }
+                            let lease = host.plugin_center.read(cx).take_pdf_lease(
+                                picker.target.profile,
+                                &active.lease,
+                                offer,
+                            )?;
+                            let title = list.selection.title().to_owned();
+                            let size = list.selection.input.size();
+                            let expires = list.selection.input.expires().min(lease.expires);
+                            let source = if let Some(source) = local_pdf_source.take() {
+                                source
+                            } else {
+                                list.selection.take_authorized_source().ok_or(CHANGED)?
+                            };
+                            Ok((lease, title, source, size, expires))
+                        })();
+                        match handoff {
+                            Ok((lease, title, source, size, expires)) => {
+                                if let Some(mut old) = host.viewer_picker.take() {
+                                    // Transfer the live PluginCenter session to Document
+                                    // without releasing the activation.
+                                    old.active = None;
+                                    let prior =
+                                        old.prior.upgrade().unwrap_or_else(|| host.focus.clone());
+                                    window.focus(&prior, cx);
+                                }
+                                host.open_plugin_pdf(
+                                    lease, title, source, size, expires, window, cx,
+                                );
+                            }
+                            Err(error) => {
+                                if let Some(source) = local_pdf_source.take() {
+                                    source.revoke_all();
+                                }
+                                picker.stop(error, window, cx);
+                            }
+                        }
+                        false
+                    }
                     Ok(()) => {
+                        if let Some(source) = local_pdf_source.take() {
+                            source.revoke_all();
+                        }
                         if picker.auto_restore_bookmark {
                             picker.auto_restore_bookmark = false;
                             if let Some(mark) = host.viewer_bookmark.as_ref()
@@ -367,11 +453,17 @@ impl Desktop {
                         true
                     }
                     Err(error) => {
+                        if let Some(source) = local_pdf_source.take() {
+                            source.revoke_all();
+                        }
                         picker.stop(error, window, cx);
                         false
                     }
                 }
             });
+            if let Some(source) = local_pdf_source.take() {
+                source.revoke_all();
+            }
             // Finishing the guest receipt has its own deadline. A queued
             // profile read must not consume it or delay the document.
             let Some((client, slot, guard)) = lookup.filter(|_| matches!(displayed, Ok(true)))

@@ -18,7 +18,7 @@ use iris_app::{LoadId, Phase, resources::ReadSource};
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{ProfileMode, catalog::viewers::Offer, grants::Scope, runner::Installation};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -223,14 +223,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.document.is_none() && self.sources.is_some() {
-            let extension = input::extension(Path::new(&title));
-            self.begin_viewers(
-                Origin::Authorized(source, extension),
-                None,
-                expires,
-                window,
-                cx,
-            );
+            self.begin_viewers(Origin::Authorized(source, title), None, expires, window, cx);
         }
     }
 

@@ -2,11 +2,17 @@
 //! The in-process interpreter is never an entry point for arbitrary packages,
 //! network or local media access. A command keeps the existing UI session.
 mod lane;
+mod script;
 mod viewer;
+pub use script::{
+    ScriptCallbackRequest, ScriptCommandRequest, ScriptPanelRequest, ScriptPending, ScriptReady,
+};
 pub use viewer::ViewerRequest;
 #[cfg(test)]
 mod tests;
-pub use crate::runtime::{PHOTO_COMPARE, declares_panel};
+pub use crate::runtime::{
+    PHOTO_COMPARE, declares_panel, declares_script_command, declares_script_panel,
+};
 use crate::{
     Capability,
     catalog::LocalTrust,
@@ -14,6 +20,10 @@ use crate::{
     install::{InstallStore, SelectedRelease, verified_release},
     manifest::{ManifestIndex, Registration},
     runtime::{Completion, Invocation},
+    script::{
+        MediaStateStore, ScriptEffects, ScriptPanelRender, ScriptRuntimeError, ScriptViewerReader,
+        ScriptViewerResult,
+    },
     session::{Session, SessionId},
 };
 pub use iris_api::v2::{
@@ -103,6 +113,7 @@ fn trusted(selection: &SelectedRelease, trust: &LocalTrust) -> Result<(), ErrorC
 #[derive(Default)]
 pub struct Runner {
     lanes: Vec<Lane>,
+    media_state: MediaStateStore,
 }
 
 impl Runner {
@@ -179,7 +190,7 @@ impl Runner {
             return Err(ErrorCode::StaleHandle);
         }
         trusted(selected, trust)?;
-        self.lanes.retain(|lane| !lane.finished());
+        self.reap_lanes();
         for lane in &self.lanes {
             if let Some(slot) = lane.reserve(session, selected)? {
                 return Ok(Some(slot));
@@ -189,6 +200,17 @@ impl Runner {
             return Err(ErrorCode::Backpressure);
         }
         Ok(None)
+    }
+
+    fn reap_lanes(&mut self) {
+        let mut i = 0;
+        while i < self.lanes.len() {
+            if self.lanes[i].finished() || self.lanes[i].try_reap_idle() {
+                let _ = self.lanes.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn enqueue(
@@ -202,10 +224,19 @@ impl Runner {
         let identity = session.identity();
         let worker = invocation.call().worker().clone();
         let cancel = invocation.call().cancel_token().clone();
+        let window_id = match invocation.scope() {
+            Scope::Normal { window, .. } => window,
+            _ => 0,
+        };
         let slot = match existing {
             Some(slot) => slot,
             None => {
-                let lane = Lane::start(identity.clone(), installation.1.clone(), worker.clone())?;
+                let lane = Lane::start(
+                    identity.clone(),
+                    installation.1.clone(),
+                    window_id,
+                    worker.clone(),
+                )?;
                 let slot = lane.reserve(session, &installation.1)?;
                 self.lanes.push(lane);
                 slot.ok_or(ErrorCode::Cancelled)?
@@ -218,15 +249,15 @@ impl Runner {
             worker,
             cancel: cancel.clone(),
             returned: AtomicBool::new(false),
-            send: Mutex::new(Some(send)),
+            send: Mutex::new(Some(ReplySlot::Wasm(send))),
         });
-        slot.push(Job {
+        slot.push(Job::Wasm(Box::new(WasmJob {
             identity,
             installation,
             invocation,
             ticket,
             action,
-        })?;
+        })))?;
         Ok(Pending {
             recv,
             cancel,
@@ -261,6 +292,49 @@ impl Drop for Runner {
 
 type Receipt = Result<Ready, ErrorCode>;
 
+enum ReplySlot {
+    Wasm(async_channel::Sender<Receipt>),
+    ScriptCommand(async_channel::Sender<script::ScriptReceipt<ScriptEffects>>),
+    ScriptPanel(async_channel::Sender<script::ScriptReceipt<ScriptPanelRender>>),
+    ScriptViewer(async_channel::Sender<script::ScriptReceipt<ScriptViewerResult>>),
+}
+
+impl ReplySlot {
+    fn send_error(self, error: ErrorCode) {
+        match self {
+            Self::Wasm(send) => {
+                let _ = send.try_send(Err(error));
+            }
+            Self::ScriptCommand(send) => {
+                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
+            }
+            Self::ScriptPanel(send) => {
+                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
+            }
+            Self::ScriptViewer(send) => {
+                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
+            }
+        }
+    }
+
+    fn send_script_error(self, error: ScriptRuntimeError) {
+        match self {
+            Self::Wasm(send) => {
+                let _ = send.try_send(Err(error.error_code()));
+            }
+            Self::ScriptCommand(send) => {
+                let _ = send.try_send(Err(error));
+            }
+            Self::ScriptPanel(send) => {
+                let _ = send.try_send(Err(error));
+            }
+            Self::ScriptViewer(send) => {
+                let _ = send.try_send(Err(error));
+            }
+        }
+    }
+}
+
 struct Ticket {
     deadline: Deadline,
     worker: CancelToken,
@@ -268,18 +342,62 @@ struct Ticket {
     // The timer can wake a cancelled waiter before the host reader exits.
     // Only the serial worker knows when that request has actually returned.
     returned: AtomicBool,
-    send: Mutex<Option<async_channel::Sender<Receipt>>>,
+    send: Mutex<Option<ReplySlot>>,
 }
 
 impl Ticket {
-    fn respond(&self, reply: Receipt) {
+    fn respond_wasm(&self, reply: Receipt) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(ReplySlot::Wasm(send)) = send {
+            let _ = send.try_send(reply);
+        }
+    }
+
+    fn respond_script_command(&self, reply: script::ScriptReceipt<ScriptEffects>) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(ReplySlot::ScriptCommand(send)) = send {
+            let _ = send.try_send(reply);
+        }
+    }
+
+    fn respond_script_panel(&self, reply: script::ScriptReceipt<ScriptPanelRender>) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(ReplySlot::ScriptPanel(send)) = send {
+            let _ = send.try_send(reply);
+        }
+    }
+
+    fn respond_script_viewer(&self, reply: script::ScriptReceipt<ScriptViewerResult>) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(ReplySlot::ScriptViewer(send)) = send {
+            let _ = send.try_send(reply);
+        }
+    }
+
+    fn respond_error(&self, error: ErrorCode) {
         let send = self
             .send
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(send) = send {
-            let _ = send.try_send(reply);
+            send.send_error(error);
         }
     }
 
@@ -292,7 +410,19 @@ impl Ticket {
             .take();
         self.worker.cancel();
         if let Some(send) = send {
-            let _ = send.try_send(Err(error));
+            send.send_error(error);
+        }
+    }
+
+    fn fault_script(&self, error: ScriptRuntimeError) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.worker.cancel();
+        if let Some(send) = send {
+            send.send_script_error(error);
         }
     }
 
@@ -310,14 +440,39 @@ impl Ticket {
 enum Action {
     Command(Mode),
     Viewer(crate::wasm::ViewerWork, CancelToken),
+    ScriptViewer(ScriptViewerReader, CancelToken),
 }
 
-struct Job {
+struct WasmJob {
     identity: SessionId,
     installation: Installation,
     invocation: Invocation,
     ticket: Arc<Ticket>,
     action: Action,
+}
+
+enum Job {
+    Wasm(Box<WasmJob>),
+    Script(Box<script::ScriptJob>),
+}
+
+impl Job {
+    fn ticket(&self) -> &Arc<Ticket> {
+        match self {
+            Self::Wasm(job) => &job.ticket,
+            Self::Script(job) => &job.ticket,
+        }
+    }
+
+    fn is_one_shot(&self) -> bool {
+        match self {
+            Self::Wasm(job) => !matches!(job.action, Action::Command(Mode::PreviewNotifications)),
+            Self::Script(job) => matches!(
+                job.action,
+                script::ScriptAction::Command { .. } | script::ScriptAction::Viewer { .. }
+            ),
+        }
+    }
 }
 
 #[must_use = "dropping the pending command cancels it"]

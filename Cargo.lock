@@ -2789,6 +2789,7 @@ name = "iris-cli"
 version = "0.0.67"
 dependencies = [
  "iris-api",
+ "iris-script",
  "ring",
  "serde",
  "serde_json",
@@ -2945,6 +2946,7 @@ dependencies = [
  "iris-api",
  "iris-base",
  "iris-core",
+ "iris-script",
  "percent-encoding",
  "ring",
  "roxmltree 0.20.0",
@@ -2978,6 +2980,14 @@ dependencies = [
  "serde_json",
  "url",
  "xmlparser",
+]
+
+[[package]]
+name = "iris-script"
+version = "0.0.67"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

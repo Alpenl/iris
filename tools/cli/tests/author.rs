@@ -350,7 +350,21 @@ fn all_assets_are_inspected_and_only_portable_project_files_are_written() {
 fn pack_does_not_execute_scripts_or_compile_or_substitute_an_entry() {
     let project = Project::new();
     project.run(&["create", "--template", "js", "local.js"], 0);
-    project.run(&["pack", "--out", "out", "local.js"], 1);
+    let js_pack = project.run(&["pack", "--out", "js-out", "local.js"], 0);
+    assert_eq!(js_pack["entry"], "plugin.js");
+    assert_eq!(js_pack["script_check"], "compiled_ast_sandbox");
+    assert_eq!(js_pack["runtime_executed"], false);
+    assert_eq!(js_pack["minimum_api"], "0.0.10");
+    assert_eq!(js_pack["permissions"], json!(["annotations"]));
+    // Throwing scripts still pack statically with zero execution and zero leakage.
+    fs::write(
+        project.0.join("throw.js"),
+        include_bytes!("fixtures/action.js"),
+    )
+    .unwrap();
+    let throw_pack = project.run(&["pack", "--out", "throw-out", "throw.js"], 0);
+    assert_eq!(throw_pack["runtime_executed"], false);
+    assert!(!throw_pack.to_string().contains("never execute"));
     project.run(&["create", "--template", "config", "review"], 0);
     let pack = ["pack", "--out", "out", "review"];
     let path = project.0.join("review/plugin.json");

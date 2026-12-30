@@ -10,7 +10,7 @@ pub use iris_api::v2::{MESSAGE_LIMIT, source::PlaybackSnapshot};
 
 use crate::{
     grants::{Access, Binding, Requester, Scope},
-    manifest::{Manifest, ManifestIndex, Registration},
+    manifest::{Manifest, ManifestIndex, PackageEntry, Registration, supports_viewer},
     session::{Call, Session},
 };
 use iris_api::v2::{COMMAND_LIMIT, Capability, ErrorCode, HostCommand, HostEvent, Reply};
@@ -31,6 +31,35 @@ pub fn declares_panel(manifest: &Manifest, id: &str) -> bool {
         && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
         && manifest.commands.iter().any(|c| c.id == id)
         && manifest.dock_panels.iter().any(|p| p.id == id)
+}
+
+/// Static match for a declared command on a validated script (`plugin.js`) manifest.
+/// A declaration confers no authority to execute without a live user grant.
+pub fn declares_script_command(manifest: &Manifest, id: &str) -> bool {
+    PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Script)
+        && manifest.settings_command_id.as_deref() != Some(id)
+        && manifest.commands.iter().any(|c| c.id == id)
+}
+
+/// Static match for a declared UI panel on a validated script (`plugin.js`) manifest.
+/// A declaration confers no authority to mount or execute without a live user grant.
+pub fn declares_script_panel(manifest: &Manifest, id: &str) -> bool {
+    if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script)
+        || manifest.settings_command_id.as_deref() == Some(id)
+        || !iris_api::is_valid_id(id)
+    {
+        return false;
+    }
+    let dock = manifest.permissions.contains(&Capability::UiDockPanel)
+        && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
+        && manifest.dock_panels.iter().any(|p| p.id == id);
+    let surface = manifest.permissions.iter().any(|cap| {
+        matches!(
+            cap,
+            Capability::UiSidebar | Capability::UiModal | Capability::UiToolbar
+        )
+    });
+    dock || surface
 }
 
 pub(crate) fn panel_requested(
@@ -88,6 +117,32 @@ impl Runtime {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub fn registration(&self) -> &Registration {
+        &self.registration
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub fn bind(&mut self, index: &ManifestIndex, access: Access) -> Result<Binding, ErrorCode> {
+        self.expire(index);
+        self.session.bind(index, access)
+    }
+
+    /// Run a session-scoped operation (such as submitting or finishing a runner
+    /// request) while preserving `Runtime`'s expiry and feed pruning invariants.
+    pub fn with_session<R>(
+        &mut self,
+        index: &ManifestIndex,
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> R {
+        self.expire(index);
+        let output = f(&mut self.session);
+        self.prune();
+        output
     }
 
     pub fn grant(
@@ -271,7 +326,7 @@ impl Invocation {
         deadline: Instant,
     ) -> Result<Self, ErrorCode> {
         let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
-        if !manifest.supports_viewer()
+        if !supports_viewer(manifest)
             || !session.is_enabled(owner)
             || actual.capability != Capability::ReadSelectedResource
             || actual.requester != Requester::User

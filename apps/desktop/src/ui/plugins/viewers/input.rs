@@ -21,7 +21,7 @@ const INVALID: &str = "文件不可用或身份无法核对。请返回来源重
 
 pub(super) enum Origin {
     Local(PathBuf),
-    Authorized(ReadSource, Option<String>),
+    Authorized(ReadSource, String),
 }
 
 pub(super) fn extension(path: &Path) -> Option<String> {
@@ -90,6 +90,22 @@ impl Local {
         }
         FileStamp::verify(&self.path, Some(&self.stamp)).map_err(|_| CHANGED)
     }
+
+    pub(super) fn open_read_source(&self, id: ResourceId) -> Result<Arc<ReadSource>> {
+        self.verify()?;
+        let file = open_regular_file(&self.path)
+            .map_err(|_| CHANGED)?
+            .ok_or(CHANGED)?;
+        let file = SelectedFile::new(file).map_err(|_| CHANGED)?;
+        if file.stamp() != self.stamp {
+            return Err(CHANGED);
+        }
+        let source = ReadSource::from_file(id, file)
+            .map_err(|_| CHANGED)?
+            .no_store();
+        self.verify()?;
+        Ok(Arc::new(source))
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +117,7 @@ enum Evidence {
 pub(super) struct Prepared {
     id: ResourceId,
     size: u64,
+    title: String,
     evidence: Evidence,
     extension: Option<String>,
 }
@@ -125,6 +142,8 @@ impl Origin {
                     .filter(|s| !s.is_empty())
                     .ok_or(INVALID)?;
                 let (source, object) = stamp.object_id().ok_or(INVALID)?;
+                let title = startup::file_title(&path);
+                let extension = extension(&path);
                 Ok(Prepared {
                     id: ResourceId {
                         profile,
@@ -135,17 +154,20 @@ impl Origin {
                         representation: 0,
                     },
                     size: stamp.len(),
-                    extension: extension(&path),
+                    title,
+                    extension,
                     evidence: Evidence::Local(Local { path, stamp }),
                 })
             }
-            Self::Authorized(source, extension) => {
+            Self::Authorized(source, title) => {
                 if source.profile_id() != profile || source.size() == 0 {
                     return Err(CHANGED);
                 }
+                let extension = extension(Path::new(&title));
                 Ok(Prepared {
                     id: *source.identity(),
                     size: source.size(),
+                    title,
                     evidence: Evidence::Authorized(Arc::new(source.no_store())),
                     extension,
                 })
@@ -157,9 +179,11 @@ impl Origin {
 pub(super) struct Selection {
     pub(super) input: Input,
     pub(super) extension: Option<String>,
+    title: String,
     _directory: Directory,
     _withdrawal: Option<CancelCallbackRegistration>,
     evidence: Evidence,
+    handed_off: bool,
 }
 
 impl Prepared {
@@ -195,14 +219,28 @@ impl Prepared {
         Ok(Selection {
             input,
             extension: self.extension,
+            title: self.title,
             _directory: directory,
             _withdrawal: withdrawal,
             evidence: self.evidence,
+            handed_off: false,
         })
     }
 }
 
 impl Selection {
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(super) fn take_authorized_source(&mut self) -> Option<Arc<ReadSource>> {
+        if let Evidence::Authorized(source) = &self.evidence {
+            self.handed_off = true;
+            Some(Arc::clone(source))
+        } else {
+            None
+        }
+    }
     pub(super) fn reader(&self) -> Result<Reader> {
         if !self.input.current() {
             return Err(CHANGED);
@@ -311,7 +349,9 @@ impl Reader {
 
 impl Drop for Selection {
     fn drop(&mut self) {
-        if let Evidence::Authorized(source) = &self.evidence {
+        if !self.handed_off
+            && let Evidence::Authorized(source) = &self.evidence
+        {
             source.revoke_all();
         }
     }

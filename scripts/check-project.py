@@ -1035,7 +1035,9 @@ def check_clippy_disallowed_configs(root: Path):
                 paths.add(entry["path"])
         return paths
 
-    for crate in ("iris-core", "iris-app"):
+    for crate in ("iris-core", "iris-app", "iris-script"):
+        if crate == "iris-script" and not (root / "crates" / crate).is_dir():
+            continue
         rel = f"crates/{crate}/clippy.toml"
         types = configured_section_paths(rel, "disallowed-types")
         methods = configured_section_paths(rel, "disallowed-methods")
@@ -1052,6 +1054,13 @@ def check_clippy_disallowed_configs(root: Path):
                 f"IRIS-ARCH-006 {rel}: {rel} must disallow method `{name}`\n"
                 f"  Restore `{name}` in `{rel}` under `disallowed-methods`.",
             )
+        if crate == "iris-script":
+            for name in ("std::env::var", "std::env::var_os", "std::env::vars"):
+                _require(
+                    name in methods,
+                    f"IRIS-ARCH-006 {rel}: {rel} must disallow method `{name}`\n"
+                    f"  Restore `{name}` in `{rel}` under `disallowed-methods`.",
+                )
 
     ui = "apps/desktop/clippy.toml"
     methods = configured_section_paths(ui, "disallowed-methods")
@@ -1151,8 +1160,9 @@ HOST_EDGES = {
     "iris-base": set(),
     "iris-updater": {"iris-base"},
     "iris-data": {"iris-base", "iris-core"},
-    "iris-plugin-host": {"iris-core", "iris-api", "iris-base"},
-    "iris-cli": {"iris-api"},
+    "iris-script": set(),
+    "iris-plugin-host": {"iris-core", "iris-api", "iris-base", "iris-script"},
+    "iris-cli": {"iris-api", "iris-script"},
     "iris-pdf-worker": set(),
 }
 WORKSPACE_EDGES = {**HOST_EDGES, "iris-api": set(), "iris-plugin-sdk": {"iris-api"}}
@@ -1160,7 +1170,7 @@ WORKSPACE_EDGES = {**HOST_EDGES, "iris-api": set(), "iris-plugin-sdk": {"iris-ap
 
 # Prepare the shared cache in batches, but audit each rooted tree separately.
 # Cargo elides duplicate branches across roots in a combined tree.
-ADAPTER_TREES = ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker")
+ADAPTER_TREES = ("iris-data", "iris-script", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker")
 TREE_ARGS = {owner: ["-p", owner, *TREE_OPTIONS] for owner in ("iris-app", "iris-media", *ADAPTER_TREES)}
 IRIS_APP_TREE_ARGS = TREE_ARGS["iris-app"]
 IRIS_MEDIA_TREE_ARGS = TREE_ARGS["iris-media"]
@@ -1244,14 +1254,26 @@ def check_workspace_edges(pkgs: dict):
             if dep["name"] == "tokio":
                 raise _dependency_error(pkg, [dep], f"{name} must not depend directly on tokio",
                                         "Remove tokio and delegate scheduling to the host runtime.")
-        if name in {"iris-api", "iris-mpv"}:
+        if name in {"iris-api", "iris-mpv", "iris-script"}:
             normal = [d for d in deps if d.get("kind") is None]
-            expected = ["serde"] if name == "iris-api" else []
-            actual = [d["name"] for d in normal]
+            expected = (
+                ["serde"]
+                if name == "iris-api"
+                else ["serde", "serde_json"]
+                if name == "iris-script"
+                else []
+            )
+            actual = sorted(d["name"] for d in normal)
             if actual != expected:
+                remedy = (
+                    "Restore serde as the only normal dependency."
+                    if name == "iris-api"
+                    else "Keep serde and serde_json as the only normal dependencies."
+                    if name == "iris-script"
+                    else "Remove all normal dependencies from the native bindings."
+                )
                 raise _dependency_error(pkg, normal, f"{name} expected normal dependencies {expected}, got {actual}",
-                                        "Restore serde as the only normal dependency." if expected else
-                                        "Remove all normal dependencies from the native bindings.")
+                                        remedy)
         if name in WORKSPACE_EDGES and name != "iris":
             bad = [d for d in deps if _forbidden_backend(name, d["name"]) or re.fullmatch(NATIVE_UI_CRATE, d["name"])]
             if bad:

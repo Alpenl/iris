@@ -2,13 +2,14 @@
 mod directory;
 
 use super::InstallError;
-use crate::manifest::parse_manifest;
+use crate::manifest::{PackageEntry, SCRIPT_ENTRY, WASM_ENTRY, parse_manifest};
 use iris_api::{
     DerivedWorkbenchScope, ENTRY_LIMIT, EXPANDED_LIMIT, LocaleCatalog, PACKAGE_LIMIT, WASM_LIMIT,
     WorkbenchRole, WorkbenchValidationContext, WorkbenchViewDoc,
     v2::{MESSAGE_LIMIT, Manifest},
 };
 use iris_base::bounded_json;
+use iris_script::{CompiledModule, Limits as ScriptLimits};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -51,7 +52,7 @@ pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallE
         let key = name.trim_end_matches('/').to_ascii_lowercase();
         if paths.insert(key, directory).is_some()
             || !(name.starts_with("assets/")
-                || matches!(name.as_str(), "plugin.json" | "plugin.wasm"))
+                || matches!(name.as_str(), "plugin.json" | WASM_ENTRY | SCRIPT_ENTRY))
         {
             return Err(UnsafePath);
         }
@@ -64,10 +65,12 @@ pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallE
         }) {
             return Err(Archive);
         }
+        let script_limit = ScriptLimits::default().max_source_bytes;
         let limit = match name.as_str() {
             _ if directory => 0,
             "plugin.json" => MESSAGE_LIMIT,
-            "plugin.wasm" => WASM_LIMIT,
+            WASM_ENTRY => WASM_LIMIT,
+            SCRIPT_ENTRY => script_limit,
             _ => EXPANDED_LIMIT,
         };
         if entry.size() > limit.min(remaining) as u64 {
@@ -83,8 +86,16 @@ pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallE
         if directory {
             continue;
         }
-        if name == "plugin.wasm" && !data.starts_with(b"\0asm\x01\0\0\0") {
+        if name == WASM_ENTRY && !data.starts_with(b"\0asm\x01\0\0\0") {
             return Err(Archive);
+        }
+        if name == SCRIPT_ENTRY {
+            if data.starts_with(b"\0asm") {
+                return Err(Archive);
+            }
+            if std::str::from_utf8(&data).is_err() {
+                return Err(Archive);
+            }
         }
         if name.starts_with("assets/") {
             check_asset(&name, &data)?;
@@ -105,8 +116,39 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
     use InstallError::Archive;
     let raw = files.remove("plugin.json").ok_or(Archive)?;
     let manifest = parse_manifest(&raw).map_err(InstallError::Manifest)?;
-    if manifest.entry.is_some() != files.contains_key("plugin.wasm") {
-        return Err(Archive);
+    let entry = PackageEntry::from_manifest(&manifest).map_err(InstallError::Manifest)?;
+    let has_wasm = files.contains_key(WASM_ENTRY);
+    let has_script = files.contains_key(SCRIPT_ENTRY);
+    match entry {
+        PackageEntry::Declarative => {
+            if has_wasm || has_script {
+                return Err(Archive);
+            }
+        }
+        PackageEntry::Wasm => {
+            if !has_wasm || has_script {
+                return Err(Archive);
+            }
+        }
+        PackageEntry::Script => {
+            if !has_script || has_wasm {
+                return Err(Archive);
+            }
+            let script_bytes = files.get(SCRIPT_ENTRY).ok_or(Archive)?;
+            let limits = ScriptLimits::default();
+            if script_bytes.len() > limits.max_source_bytes {
+                return Err(InstallError::Limit);
+            }
+            let source = std::str::from_utf8(script_bytes).map_err(|_| Archive)?;
+            if source.trim().is_empty() {
+                return Err(Archive);
+            }
+            // Static parse & sandbox validation ONLY — zero execution during install/load!
+            let compiled = CompiledModule::compile(source, &limits).map_err(|_| Archive)?;
+            if compiled.entry_exports().is_empty() {
+                return Err(Archive);
+            }
+        }
     }
     let workspace = validate_assets(&manifest, &files)?;
     Ok(Inspected {

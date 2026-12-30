@@ -55,6 +55,21 @@ const SECONDARY: u32 = 0x9c9ea4;
 const ACCENT: u32 = 0xeb713f;
 const LINE: u32 = 0x303238;
 const HOVER: u32 = 0x272a30;
+pub(super) const PPTX_DISABLED: &str =
+    "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
+
+/// Host-owned binding between an open PDF document and the verified, enabled,
+/// user-granted viewer plugin session that authorized it.
+pub(in crate::ui) struct PluginLease {
+    pub(in crate::ui) profile: (u64, u64),
+    pub(in crate::ui) owner: iris_plugin_host::manifest::Registration,
+    pub(in crate::ui) selected: iris_plugin_host::install::SelectedRelease,
+    pub(in crate::ui) session: iris_plugin_host::session::SessionId,
+    pub(in crate::ui) scope: iris_plugin_host::grants::Scope,
+    pub(in crate::ui) access: iris_plugin_host::grants::Access,
+    pub(in crate::ui) binding: iris_plugin_host::grants::Binding,
+    pub(in crate::ui) expires: std::time::Instant,
+}
 
 #[cfg(feature = "devtools")]
 pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBuf);
@@ -102,6 +117,11 @@ pub(crate) struct Desktop {
     gallery: gallery::Gallery,
     plugin_center: Entity<plugins::PluginCenter>,
     contributions: plugins::Contributions,
+    script_window_id: u64,
+    script_load_gen: u64,
+    script_panel_generation: u64,
+    script_panel: Option<plugins::ScriptPanel>,
+    script_bookmarks: Vec<std::time::Duration>,
     study: study::Study,
     #[cfg(feature = "devtools")]
     plugin_examples: Option<Entity<plugins::PluginCenter>>,
@@ -187,6 +207,7 @@ impl Desktop {
         let video = platform::Video::attach(window, cx);
         let timeline = controls::Timeline::new(window, cx);
         let placement = window_placement::Placement::new(mode, window, cx);
+        let script_window_id = plugin_center.update(cx, |center, _| center.allocate_window_id());
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
             reference: None,
@@ -229,6 +250,11 @@ impl Desktop {
             gallery: gallery::Gallery::new(cx),
             plugin_center,
             contributions: Default::default(),
+            script_window_id,
+            script_load_gen: 1,
+            script_panel_generation: 0,
+            script_panel: None,
+            script_bookmarks: Vec::new(),
             study: Default::default(),
             #[cfg(feature = "devtools")]
             plugin_examples: None,
@@ -346,11 +372,15 @@ impl Desktop {
         self.close_references(cx);
         self.gallery.cancel_previews();
         self.gallery.album = None;
-        self.document = None;
+        self.release_document(cx);
         self.sources = None;
         self.remote_queue.clear();
         self.palette = None;
         self.release_workspace(cx);
+        self.release_script_panel(cx);
+        let script_window = self.script_window_id;
+        self.plugin_center
+            .update(cx, |center, _| center.close_window(script_window));
         self.release_viewer(cx);
         self.plugins = None;
         #[cfg(feature = "devtools")]
@@ -366,6 +396,7 @@ impl Desktop {
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
+        self.close_script_panel(window, cx);
         self.close_document(window, cx);
         self.gallery.preview_visibility(false, window, cx);
         self.close_placement(window, cx);
@@ -444,6 +475,13 @@ impl Desktop {
         self.dismiss_palette(window, cx);
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
+        self.script_load_gen = self.script_load_gen.saturating_add(1).max(1);
+        let script_window = self.script_window_id;
+        let script_load = self.script_load_gen;
+        self.plugin_center.update(cx, |center, _| {
+            center.advance_media_load(script_window, script_load)
+        });
+        self.check_script_panel(window, cx);
         if !self.gallery.slideshow_loaded(request.id()) {
             self.stop_slideshow(window, cx);
         }

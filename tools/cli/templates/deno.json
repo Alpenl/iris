@@ -3,7 +3,8 @@
     "lib": ["es2023"],
     "strict": true,
     "jsx": "react",
-    "jsxFactory": "createElement"
+    "jsxFactory": "createElement",
+    "jsxFragmentFactory": "Fragment"
   },
   "nodeModulesDir": "none",
   "lock": { "path": "./deno.lock", "frozen": true }

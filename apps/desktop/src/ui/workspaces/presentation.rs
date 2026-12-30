@@ -1,7 +1,9 @@
 //! The host labels and dispatches every visible action, including keyboard
 //! and accessibility clicks. A recycled button cannot target the next load.
 use super::{Desktop, Origin, Surface};
-use crate::ui::kit::command_button;
+use crate::ui::semantic_control::{
+    ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
+};
 use gpui::{Context, Role, Window, div, prelude::*, px, rgb};
 use iris_app::shortcuts::Command;
 use std::{rc::Rc, time::Duration};
@@ -52,33 +54,48 @@ impl Desktop {
         };
         let surface = active.surface.as_ref();
         let mount = active.mount.clone();
-        let restore = command_button(
+        let control_window = active.control_set.window_id();
+        let control_gen = active.control_set.mount_generation();
+        let restore_descriptor = active
+            .control_set
+            .get("workspace-restore")
+            .cloned()
+            .map(|mut desc| {
+                desc.label = appearance
+                    .label("恢复此窗口原有设置", "Restore this window")
+                    .to_owned();
+                desc
+            })
+            .filter(|desc| validate_semantic_control(desc).is_ok())
+            .unwrap_or_else(|| {
+                SemanticControlDescriptor::new(
+                    "workspace-restore",
+                    appearance.label("恢复此窗口原有设置", "Restore this window"),
+                    ControlSource::Declarative,
+                    None,
+                )
+            });
+        let restore = render_semantic_button(
+            &restore_descriptor,
             "workspace-restore",
-            appearance.label("恢复此窗口原有设置", "Restore this window"),
+            appearance.label("恢复", "Restore"),
             &active.handles[0],
+            colors,
             cx,
             move |view, window, cx| {
                 if !view.modal_open()
                     && !view.choosing
-                    && view
-                        .workspace
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| Rc::ptr_eq(&a.mount, &mount))
+                    && view.workspace.active.as_ref().is_some_and(|a| {
+                        Rc::ptr_eq(&a.mount, &mount)
+                            && a.control_set
+                                .dispatch(control_window, control_gen, "workspace-restore", &[])
+                                .is_ok()
+                    })
                 {
                     view.restore_workspace(window, cx);
                 }
             },
-        )
-        .flex_none()
-        .cursor_pointer()
-        .px(px(6.))
-        .py(px(3.))
-        .border_1()
-        .border_color(rgb(colors.line))
-        .hover(|v| v.bg(rgb(colors.hover)))
-        .focus_visible(|v| v.border_color(rgb(colors.accent)))
-        .child(appearance.label("恢复", "Restore"));
+        );
         let [left, right] = self.gallery.insets(window);
         let size = window.viewport_size();
         let width = (f32::from(size.width) - left - right - 24.).clamp(156., 246.);
@@ -243,36 +260,40 @@ impl Desktop {
                     continue;
                 }
                 let expected = active.mount.clone();
-                body = body.child(
-                    command_button(
-                        format!("workspace-{}", command.id()),
-                        name,
-                        &active.handles[i + 1],
-                        cx,
-                        move |view, window, cx| {
-                            if view.workspace.active.as_ref().is_some_and(|a| {
-                                Rc::ptr_eq(&expected, &a.mount) && a.current(view, cx)
-                            }) && view.command_owner() == owner
-                                && !view.modal_open()
-                                && !view.choosing
-                            {
-                                view.execute_command(command, owner, window, cx);
-                            }
-                        },
-                    )
-                    .when_some(self.workspace_shortcut(command), |v, keys| {
-                        v.aria_description(keys)
-                    })
-                    .flex_none()
-                    .cursor_pointer()
-                    .px(px(6.))
-                    .py(px(3.))
-                    .border_1()
-                    .border_color(rgb(colors.line))
-                    .hover(|v| v.bg(rgb(colors.hover)))
-                    .focus_visible(|v| v.border_color(rgb(colors.accent)))
-                    .child(name),
-                );
+                let control_id = format!("workspace-{}", command.id());
+                let Some(mut descriptor) = active.control_set.get(&control_id).cloned() else {
+                    continue;
+                };
+                descriptor.label = name.to_owned();
+                if let Some(keys) = self.workspace_shortcut(command) {
+                    descriptor = descriptor.with_description(keys);
+                }
+                if validate_semantic_control(&descriptor).is_err() {
+                    continue;
+                }
+                let dispatch_id = control_id.clone();
+                body = body.child(render_semantic_button(
+                    &descriptor,
+                    control_id,
+                    name,
+                    &active.handles[i + 1],
+                    colors,
+                    cx,
+                    move |view, window, cx| {
+                        if view.workspace.active.as_ref().is_some_and(|a| {
+                            Rc::ptr_eq(&expected, &a.mount)
+                                && a.current(view, cx)
+                                && a.control_set
+                                    .dispatch(control_window, control_gen, &dispatch_id, &[])
+                                    .is_ok()
+                        }) && view.command_owner() == owner
+                            && !view.modal_open()
+                            && !view.choosing
+                        {
+                            view.execute_command(command, owner, window, cx);
+                        }
+                    },
+                ));
             }
             if let Origin::Host(host) = &active.origin {
                 body = host.controls(body, active, self, cx);

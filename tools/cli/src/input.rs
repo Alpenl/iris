@@ -11,6 +11,7 @@ use std::{
 pub(crate) enum Mode {
     Check,
     Lint,
+    Build,
     Pack,
     Reference,
     Create(Template),
@@ -20,6 +21,7 @@ pub(crate) enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
     Js,
+    Counter,
     Config,
     Ts,
     Jsx,
@@ -93,6 +95,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             Some("--template") if cmd == "create" && template.is_none() => {
                 template = Some(match args.next()?.to_str()? {
                     "js" => Template::Js,
+                    "counter" => Template::Counter,
                     "config" => Template::Config,
                     "ts" => Template::Ts,
                     "jsx" => Template::Jsx,
@@ -103,7 +106,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             Some(flag)
                 if matches!(
                     (cmd, flag),
-                    ("pack", "--out" | "--wasm") | ("check", "--against")
+                    ("pack" | "build", "--out") | ("pack", "--wasm") | ("check", "--against")
                 ) =>
             {
                 let value = args.next()?;
@@ -129,7 +132,9 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             Some("--sha256") if cmd == "check" && sha256.is_none() => {
                 sha256 = Some(digest_arg(&args.next()?)?);
             }
-            Some("--deno") if matches!(cmd, "check" | "lint" | "fmt") && deno.is_none() => {
+            Some("--deno")
+                if matches!(cmd, "check" | "lint" | "fmt" | "build" | "pack") && deno.is_none() =>
+            {
                 let executable = args.next()?;
                 if !local(&executable) || !Path::new(&executable).is_absolute() {
                     return None;
@@ -165,6 +170,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     let mode = match cmd {
         "check" => Mode::Check,
         "lint" => Mode::Lint,
+        "build" if output.is_some() => Mode::Build,
         "pack" if output.is_some() => Mode::Pack,
         "create" => Mode::Create(template.unwrap_or(Template::Ts)),
         "fmt" => Mode::Format {

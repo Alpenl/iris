@@ -1,7 +1,12 @@
-//! A finite, single-threaded preview session. Only successful candidates can
-//! replace the last published value. No grants or handles are kept here.
-use crate::input::{self, Deadline};
+//! A finite, single-threaded dev/test session. Only successful candidates can
+//! replace the last published value. Failed revisions preserve the previous live instance.
+use crate::{
+    input::{self, Deadline},
+    samples,
+};
+use iris_api::v2::Capability;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io,
     path::PathBuf,
@@ -17,10 +22,29 @@ pub struct Options {
     pub plain: bool,
     pub expected_position: Option<f64>,
     pub sha256: Option<String>,
+    pub invocations: Vec<String>,
+    pub grants: Option<BTreeSet<Capability>>,
+    pub script_test: bool,
 }
 
 fn local_path(arg: OsString) -> Option<PathBuf> {
     (input::local(&arg) && !arg.to_string_lossy().starts_with('-')).then(|| arg.into())
+}
+
+fn parse_target_id(arg: OsString) -> Option<String> {
+    let text = arg.to_str()?;
+    (!text.is_empty()
+        && text.len() <= 128
+        && !text.starts_with('-')
+        && input::local(&arg)
+        && iris_api::validate_single_line(text, 128).is_ok())
+    .then(|| text.to_owned())
+}
+
+fn parse_grant(arg: OsString) -> Option<Capability> {
+    let text = arg.to_str()?;
+    let cap = samples::parse_capability(text)?;
+    samples::is_allowed_script_capability(cap).then_some(cap)
 }
 
 pub fn parse(args: Vec<OsString>) -> Option<Options> {
@@ -31,6 +55,9 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
     let mut reference = None;
     let mut sha256 = None;
     let mut plain = false;
+    let mut invocations = Vec::new();
+    let mut explicit_grants: Option<BTreeSet<Capability>> = None;
+    let mut no_grants = false;
     let path = loop {
         let arg = args.next()?;
         match arg.to_str() {
@@ -56,6 +83,17 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
             }
             Some("--sha256") if sha256.is_none() => {
                 sha256 = Some(input::digest_arg(&args.next()?)?)
+            }
+            Some("--invoke") if invocations.len() < 32 => {
+                invocations.push(parse_target_id(args.next()?)?);
+            }
+            Some("--grant") if !no_grants => {
+                let cap = parse_grant(args.next()?)?;
+                explicit_grants.get_or_insert_default().insert(cap);
+            }
+            Some("--no-grants") if !no_grants && explicit_grants.is_none() => {
+                no_grants = true;
+                explicit_grants = Some(BTreeSet::new());
             }
             Some("--plain") if !plain => plain = true,
             Some("--") => {
@@ -85,28 +123,45 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
         plain,
         expected_position: None,
         sha256,
+        invocations,
+        grants: explicit_grants,
+        script_test: false,
         deadline: Deadline { until, stop_file },
     })
 }
 
 pub fn parse_scenario(args: &[OsString]) -> Option<Options> {
-    let [flag, position, rest @ ..] = args else {
-        return None;
-    };
-    if flag != "--expect-position" {
-        return None;
+    if let [flag, position, rest @ ..] = args
+        && flag == "--expect-position"
+    {
+        let value = position.to_str()?.parse::<f64>().ok()?;
+        let mut options = parse(rest.to_vec())?;
+        if !value.is_finite()
+            || value < 0.0
+            || options.plain
+            || options.deadline.until.is_some()
+            || options.deno.is_some()
+            || !options.invocations.is_empty()
+            || options.grants.is_some()
+        {
+            return None;
+        }
+        options.expected_position = Some(value);
+        return Some(options);
     }
-    let value = position.to_str()?.parse::<f64>().ok()?;
-    let mut options = parse(rest.to_vec())?;
-    if !value.is_finite()
-        || value < 0.0
-        || options.plain
+
+    // Real sandboxed script test mode: `iris-cli test [--deno ABS] [--sha256 HEX] [--] INPUT`
+    let mut options = parse(args.to_vec())?;
+    if options.plain
         || options.deadline.until.is_some()
-        || options.deno.is_some()
+        || options.deadline.stop_file.is_some()
+        || options.reference.is_some()
+        || !options.invocations.is_empty()
+        || options.grants.is_some()
     {
         return None;
     }
-    options.expected_position = Some(value);
+    options.script_test = true;
     Some(options)
 }
 
@@ -225,6 +280,8 @@ mod tests {
                 "p",
             ],
             &["--sdk-reference", "//server/share", "p"],
+            &["--grant", "net_http", "p"],
+            &["--no-grants", "--grant", "read_state", "p"],
             &["p", "q"],
         ] {
             assert!(parse(bad).is_none(), "{bad:?}");
@@ -235,6 +292,10 @@ mod tests {
             "120",
             "--sdk-reference",
             "edition",
+            "--invoke",
+            "counter.increment",
+            "--grant",
+            "read_state",
             "--",
             "-p",
         ])
@@ -242,10 +303,16 @@ mod tests {
         assert!(options.plain);
         assert_eq!(options.path, PathBuf::from("-p"));
         assert_eq!(options.reference, Some(PathBuf::from("edition")));
+        assert_eq!(options.invocations, vec!["counter.increment"]);
+        assert_eq!(
+            options.grants,
+            Some(BTreeSet::from([Capability::ReadState]))
+        );
         assert!(options.deno.is_none());
         assert!(options.deadline.until.is_some());
         assert!(parse(&["p"]).unwrap().deadline.until.is_none());
     }
+
     #[test]
     fn preview_only_accepts_a_single_digest_for_a_one_shot_archive() {
         let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
@@ -290,6 +357,12 @@ mod tests {
         assert!(parse(&["--expect-position", "5", "sample.irisplugin"]).is_none());
         assert!(parse(&["--expect-position", "5", "--sha256", &hash, "sample"]).is_none());
         assert!(parse(&["--expect-position", "5", "sample"]).is_some());
+        // Script test mode also requires --sha256 for archives and accepts scripts directly.
+        let script_opts = parse(&["counter"]).unwrap();
+        assert!(script_opts.script_test);
+        assert!(parse(&["sample.irisplugin"]).is_none());
+        let arch_test = parse(&["--sha256", &hash, "sample.irisplugin"]).unwrap();
+        assert!(arch_test.script_test);
     }
 
     #[test]

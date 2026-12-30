@@ -26,6 +26,43 @@ enum InputAction {
     Play,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalDocumentRoute {
+    PptxDisabled,
+    Viewers,
+    Refused(&'static str),
+}
+
+fn single_viewer_review_path(batch: &LocalBatch) -> Option<&std::path::Path> {
+    let [item] = batch.items() else {
+        return None;
+    };
+    matches!(item.intent(), OpenIntent::Document | OpenIntent::Unknown)
+        .then(|| item.path())
+        .flatten()
+}
+
+fn local_document_route(
+    path: &std::path::Path,
+    safe: bool,
+    can_review_viewers: bool,
+) -> LocalDocumentRoute {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+    {
+        LocalDocumentRoute::PptxDisabled
+    } else if can_review_viewers {
+        LocalDocumentRoute::Viewers
+    } else if safe {
+        LocalDocumentRoute::Refused("安全模式仅支持播放。插件与查看器已暂停，原件已保留。")
+    } else {
+        LocalDocumentRoute::Refused(
+            "没有适用于此项的已核验查看器。可在普通窗口安装并核验查看器插件。",
+        )
+    }
+}
+
 pub(in crate::ui) struct Inputs {
     navigation: Navigation,
     revision: u64,
@@ -248,15 +285,37 @@ impl Desktop {
             if focused {
                 window.focus(&self.open_focus, cx);
             }
-            // A single explicit document opens directly. Folder listings and
+            // A single explicit document or extensionless/unknown file (such as
+            // an extensionless `%PDF-` file) enters the unified viewer plugin
+            // flow (preserving the explicit PPTX refusal). Folder listings and
             // mixed gestures wait for the user to select an individual row.
-            if let [item] = self.inputs.navigation.batch.items()
-                && item.intent() == OpenIntent::Document
-                && let Some(path) = item.path()
-            {
-                self.open_document(path.to_owned(), window, cx);
+            if let Some(path) = single_viewer_review_path(&self.inputs.navigation.batch) {
+                self.review_local_document(path.to_owned(), window, cx);
             }
             cx.notify();
+        }
+    }
+
+    fn review_local_document(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match local_document_route(
+            &path,
+            self.mode == startup::Mode::Safe,
+            self.can_review_viewers(cx),
+        ) {
+            LocalDocumentRoute::PptxDisabled => {
+                self.message = Some(crate::ui::PPTX_DISABLED);
+            }
+            LocalDocumentRoute::Viewers => {
+                self.local_viewers(path, self.inputs.revision, window, cx);
+            }
+            LocalDocumentRoute::Refused(reason) => {
+                self.message = Some(reason);
+            }
         }
     }
 
@@ -366,18 +425,11 @@ impl Desktop {
         }
         let rows = &self.inputs.navigation;
         if let Some(item) = rows.batch.items().get(rows.row)
-            && item.intent() == OpenIntent::Unknown
-            && self.can_review_viewers(cx)
+            && matches!(item.intent(), OpenIntent::Document | OpenIntent::Unknown)
             && let Some(path) = item.path()
         {
-            self.local_viewers(path.to_owned(), self.inputs.revision, window, cx);
-            return;
-        }
-        if let Some(item) = rows.batch.items().get(rows.row)
-            && item.intent() == OpenIntent::Document
-            && let Some(path) = item.path()
-        {
-            self.open_document(path.to_owned(), window, cx);
+            self.review_local_document(path.to_owned(), window, cx);
+            cx.notify();
             return;
         }
         if let Some(browser) = rows.source() {
@@ -627,7 +679,13 @@ impl Desktop {
         let items = rows.batch.items();
         let item = items.get(row)?;
         let document = item.intent() == OpenIntent::Document;
-        let viewers = item.intent() == OpenIntent::Unknown && self.can_review_viewers(cx);
+        let pptx = document
+            && item
+                .path()
+                .and_then(|path| path.extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"));
+        let viewers = (item.intent() == OpenIntent::Unknown || (document && !pptx))
+            && self.can_review_viewers(cx);
         let can_select = viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
         if self.inputs.bar_height() == 0. && !retry {
@@ -638,7 +696,7 @@ impl Desktop {
         let status = if recovery.is_some() {
             a.label("可恢复画面，恢复后暂停", "Restore video and stay paused")
                 .to_owned()
-        } else if viewers {
+        } else if item.intent() == OpenIntent::Unknown && viewers {
             a.label("未知格式", "Unknown format").to_owned()
         } else if retry {
             a.label("打开失败", "Open failed").to_owned()
@@ -906,5 +964,102 @@ mod tests {
             assert_eq!(rows.batch.start_row(), Some(2));
             worker.shutdown().unwrap();
         });
+    }
+
+    #[test]
+    fn local_documents_route_pdfs_through_viewers_and_preserve_pptx_refusal() {
+        use std::path::Path;
+
+        for (safe, viewers) in [(false, true), (false, false), (true, false)] {
+            assert_eq!(
+                local_document_route(Path::new("deck.PpTx"), safe, viewers),
+                LocalDocumentRoute::PptxDisabled
+            );
+        }
+        assert_eq!(
+            local_document_route(Path::new("book.PDF"), false, true),
+            LocalDocumentRoute::Viewers
+        );
+        assert_eq!(
+            local_document_route(Path::new("notes.md"), false, true),
+            LocalDocumentRoute::Viewers
+        );
+        assert!(matches!(
+            local_document_route(Path::new("book.pdf"), true, false),
+            LocalDocumentRoute::Refused(msg) if msg.contains("安全模式")
+        ));
+        assert!(matches!(
+            local_document_route(Path::new("book.pdf"), false, false),
+            LocalDocumentRoute::Refused(msg) if msg.contains("已核验查看器")
+        ));
+    }
+
+    #[test]
+    fn direct_single_file_open_routes_extensionless_unknown_files_through_viewers() {
+        use iris_app::LocalInput;
+        use std::path::{Path, PathBuf};
+
+        let pdf = LocalBatch::route([LocalInput::File(PathBuf::from("sample.pdf"))]);
+        assert_eq!(pdf.items()[0].intent(), OpenIntent::Document);
+        assert_eq!(
+            single_viewer_review_path(&pdf),
+            Some(Path::new("sample.pdf"))
+        );
+
+        let opaque = LocalBatch::route([LocalInput::File(PathBuf::from("opaque-pdf"))]);
+        assert_eq!(opaque.items()[0].intent(), OpenIntent::Unknown);
+        assert_eq!(
+            single_viewer_review_path(&opaque),
+            Some(Path::new("opaque-pdf"))
+        );
+        assert_eq!(
+            local_document_route(Path::new("opaque-pdf"), false, true),
+            LocalDocumentRoute::Viewers
+        );
+        assert!(matches!(
+            local_document_route(Path::new("opaque-pdf"), true, false),
+            LocalDocumentRoute::Refused(msg) if msg.contains("安全模式")
+        ));
+        assert!(matches!(
+            local_document_route(Path::new("opaque-pdf"), false, false),
+            LocalDocumentRoute::Refused(msg) if msg.contains("没有适用于此项的已核验查看器")
+        ));
+
+        let pptx = LocalBatch::route([LocalInput::File(PathBuf::from("slides.pptx"))]);
+        assert_eq!(
+            single_viewer_review_path(&pptx),
+            Some(Path::new("slides.pptx"))
+        );
+        assert_eq!(
+            local_document_route(Path::new("slides.pptx"), false, true),
+            LocalDocumentRoute::PptxDisabled
+        );
+
+        let folder_listing = LocalBatch::route([
+            LocalInput::Directory {
+                path: PathBuf::from("dir"),
+                truncated: false,
+            },
+            LocalInput::Listed(PathBuf::from("dir/opaque-pdf")),
+        ]);
+        assert_eq!(single_viewer_review_path(&folder_listing), None);
+
+        let empty_folder = LocalBatch::route([LocalInput::Directory {
+            path: PathBuf::from("dir"),
+            truncated: false,
+        }]);
+        assert_eq!(single_viewer_review_path(&empty_folder), None);
+
+        let multi = LocalBatch::route([
+            LocalInput::File(PathBuf::from("opaque-pdf")),
+            LocalInput::File(PathBuf::from("sample.pdf")),
+        ]);
+        assert_eq!(single_viewer_review_path(&multi), None);
+
+        let media = LocalBatch::route([LocalInput::File(PathBuf::from("clip.mp4"))]);
+        assert_eq!(single_viewer_review_path(&media), None);
+
+        let package = LocalBatch::route([LocalInput::File(PathBuf::from("viewer.irisplugin"))]);
+        assert_eq!(single_viewer_review_path(&package), None);
     }
 }

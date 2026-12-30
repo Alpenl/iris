@@ -12,9 +12,8 @@
   "viewer": {
     "experiment": 1,
     "extensions": [
-      "txt",
-      "md"
+      "pdf"
     ],
-    "magic_hex": null
+    "magic_hex": "255044462d"
   }
 }

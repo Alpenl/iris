@@ -111,4 +111,96 @@ impl PluginCenter {
             .finish_viewer(&self.index, session, &selected, offer, input)
             .map_err(|_| FAILED)
     }
+
+    /// Issue a capability-bound PDF lease for a verified, enabled, user-granted
+    /// viewer plugin whose declared `ViewerSpec` matches PDF (`%PDF-`) and whose
+    /// Wasm guest has just validated the selected resource. Never inspects plugin IDs.
+    pub(in crate::ui::plugins) fn take_pdf_lease(
+        &self,
+        profile: (u64, u64),
+        lease: &Lease,
+        offer: &Offer,
+    ) -> Result<crate::ui::PluginLease, &'static str> {
+        let (_, selected, _) = self.installation(profile, &lease.owner).ok_or(DENIED)?;
+        if offer.owner() != &lease.owner
+            || offer.capability() != Capability::ReadSelectedResource
+            || !offer
+                .viewer()
+                .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+        {
+            return Err(DENIED);
+        }
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| lease.matches(&self.index, s))
+            .ok_or(DENIED)?;
+        let binding = session
+            .bind(&self.index, offer.access())
+            .map_err(|_| DENIED)?;
+        let plugin_lease = crate::ui::PluginLease {
+            profile,
+            owner: lease.owner.clone(),
+            selected,
+            session: lease.id.clone(),
+            scope: lease.scope,
+            access: offer.access(),
+            binding,
+            expires: lease.expires,
+        };
+        if !self.viewer_lease_current(&plugin_lease) {
+            return Err(DENIED);
+        }
+        Ok(plugin_lease)
+    }
+
+    /// Live authority check for an active PDF document bound to a viewer plugin.
+    /// Immediately returns `false` on disable, suspension, uninstall, permission
+    /// revocation, version-trust revocation, or expiry.
+    pub(in crate::ui) fn viewer_lease_current(&self, lease: &crate::ui::PluginLease) -> bool {
+        if self.mode != iris_plugin_host::ProfileMode::Normal
+            || Instant::now() >= lease.expires
+            || !matches!(
+                lease.scope,
+                Scope::Normal {
+                    profile,
+                    window,
+                    view,
+                    ..
+                } if profile == lease.profile.0 && window != 0 && view != 0
+            )
+        {
+            return false;
+        }
+        let Some((_, selected, trust)) = self.installation(lease.profile, &lease.owner) else {
+            return false;
+        };
+        if !selected.same_selection(&lease.selected)
+            || !trust
+                .verify(selected.id(), selected.version())
+                .is_ok_and(|rel| {
+                    rel.sha256 == selected.sha256() && &rel.source == selected.source()
+                })
+        {
+            return false;
+        }
+        if !self.index.get(&lease.owner).is_some_and(|manifest| {
+            iris_plugin_host::manifest::supports_viewer(manifest)
+                && manifest
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+        }) {
+            return false;
+        }
+        self.sessions.iter().any(|session| {
+            lease.session.belongs_to(session)
+                && session.is_enabled(&lease.owner)
+                && session.holds(&self.index, lease.access, &lease.binding)
+        })
+    }
+
+    pub(in crate::ui) fn release_viewer_lease(&mut self, lease: &crate::ui::PluginLease) -> bool {
+        self.release_activation(&lease.session)
+    }
 }

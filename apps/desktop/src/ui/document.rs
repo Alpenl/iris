@@ -1,11 +1,12 @@
-//! A modal document owns one selected input and at most two independent
-//! presentation clocks. Render only reads snapshots. Dropping the dialog
-//! retires every reader, timer, pending delivery and retained system action.
+//! A modal PDF document owns one plugin-authorized selected input and at most
+//! two independent presentation clocks. Render only reads snapshots. Dropping
+//! the dialog or revoking the authorizing viewer plugin retires every reader,
+//! timer, pending delivery, in-flight worker, and retained system action.
 mod policy;
 mod render;
 mod worker;
 
-use super::Desktop;
+use super::{Desktop, PluginLease};
 use crate::{platform::pdf::PdfEngine, startup};
 use gpui::{
     Context, FocusHandle, KeyDownEvent, RenderImage, SharedString, Subscription, Task,
@@ -16,13 +17,9 @@ use iris_app::{
     document::{DocumentError, DocumentView, PageTarget, PageText},
     resources::{ReadError, ReadSource},
 };
-use iris_base::rt::CancelToken;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use worker::{Input, Loaded, Open};
+use iris_base::rt::{CancelCallbackRegistration, CancelToken};
+use std::{sync::Arc, time::Instant};
+use worker::{Input, Open};
 
 // Only the trusted installation service can supply this application global.
 // No default installation, executable search or process startup at launch.
@@ -30,9 +27,8 @@ impl gpui::Global for PdfEngine {}
 
 pub(super) struct Document {
     engine: Option<PdfEngine>,
+    lease: PluginLease,
     profile: Option<(u64, u64)>,
-    review: Option<worker::Review>,
-    approve: FocusHandle,
     owner: CancelToken,
     prior: WeakFocusHandle,
     title: String,
@@ -44,11 +40,11 @@ pub(super) struct Document {
     expires: Instant,
     panes: Vec<Pane>,
     opening: Option<Task<()>>,
-    recheck: Option<Task<()>>,
-    _activation: Subscription,
     _visibility: Subscription,
     _guard: Option<Task<()>>,
     _installation: Subscription,
+    _plugin: Subscription,
+    _source_revoke: Option<CancelCallbackRegistration>,
 }
 
 struct Pane {
@@ -130,11 +126,10 @@ impl Document {
 
     fn clear(&mut self, window: &mut Window, reason: &'static str, cx: &mut Context<Desktop>) {
         self.engine = None;
-        self.review = None;
         self._guard = None;
+        self._source_revoke = None;
         self.owner.cancel();
         self.opening = None;
-        self.recheck = None;
         self.input = None;
         for mut pane in self.panes.drain(..) {
             pane.release_image(window);
@@ -162,9 +157,6 @@ impl Document {
 
     fn handles(&self) -> Vec<&FocusHandle> {
         let mut handles = vec![];
-        if self.review.is_some() {
-            handles.push(&self.approve);
-        }
         for pane in &self.panes {
             handles.push(&pane.body);
             if let Some(page) = pane.view.page() {
@@ -250,52 +242,22 @@ impl Desktop {
             .map(|profile| (profile.profile_id(), profile.session_id()))
     }
 
-    /// The browser can show the reason before minting a selection or reading
-    /// any bytes. Check again when the response reaches its owning window.
-    pub(super) fn pdf_selection_error(
-        title: &str,
-        size: u64,
-        cx: &Context<Self>,
-    ) -> Option<&'static str> {
-        policy::selection_error(
-            title,
-            size,
-            cx.try_global::<PdfEngine>()
-                .is_some_and(PdfEngine::available),
-        )
+    fn release_plugin_lease(&self, lease: &PluginLease, cx: &mut Context<Self>) {
+        self.plugin_center.update(cx, |center, cx| {
+            if center.release_viewer_lease(lease) {
+                cx.notify();
+            }
+        });
     }
 
-    pub(super) fn open_document(
+    /// Open a PDF that has already been authorized through a verified, enabled,
+    /// user-granted PDF viewer plugin whose Wasm guest validated the input.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_plugin_pdf(
         &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
-            return;
-        }
-        let reason = policy::unavailable(
-            &path,
-            self.mode == startup::Mode::Safe,
-            cx.try_global::<PdfEngine>()
-                .is_some_and(PdfEngine::available),
-        );
-        self.present_document(
-            startup::file_title(&path),
-            Instant::now() + Duration::from_secs(24 * 60 * 60),
-            reason,
-            Open::ReviewLocal(path),
-            window,
-            cx,
-        );
-    }
-
-    /// The browser has already obtained an explicit decision to read the
-    /// complete selected representation. Do not reuse it for a second window.
-    pub(super) fn open_authorized_pdf(
-        &mut self,
+        lease: PluginLease,
         title: String,
-        source: ReadSource,
+        source: Arc<ReadSource>,
         size: u64,
         expires: Instant,
         window: &mut Window,
@@ -306,25 +268,93 @@ impl Desktop {
             || self.choosing
             || self.player.phase() == Phase::Closed
         {
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
             return;
         }
-        let reason = Self::pdf_selection_error(&title, size, cx);
-        self.present_document(
+        let profile = self.document_profile();
+        if profile != Some(lease.profile)
+            || !self.plugin_center.read(cx).viewer_lease_current(&lease)
+        {
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
+            self.message = Some(policy::PLUGIN_REVOKED);
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = policy::selection_error(&title, size, true) {
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
+            self.message = Some(reason);
+            cx.notify();
+            return;
+        }
+        // V01: Discover and verify sibling iris-pdf-worker lazily only when an
+        // approved PDF viewer plugin opens a validated PDF document.
+        if !cx
+            .try_global::<PdfEngine>()
+            .is_some_and(PdfEngine::available)
+        {
+            let discovered = crate::platform::pdf::discover_installed();
+            if discovered.available() {
+                cx.set_global(discovered);
+            }
+        }
+        let binding = cx
+            .try_global::<PdfEngine>()
+            .and_then(|engine| Some((engine.clone(), engine.window_token()?)));
+        let Some((engine, owner)) = binding else {
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
+            self.message = Some(policy::MISSING_ENGINE);
+            cx.notify();
+            return;
+        };
+        let expires = expires.min(lease.expires);
+        if Instant::now() >= expires || source.revoke_with(&owner).is_err() {
+            owner.cancel();
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
+            self.message = Some(message(ReadError::Revoked.into()));
+            cx.notify();
+            return;
+        }
+        let source_token = owner.clone();
+        let Ok(source_revoke) = source.on_revoke(move || {
+            source_token.cancel();
+        }) else {
+            owner.cancel();
+            self.release_plugin_lease(&lease, cx);
+            source.revoke_all();
+            self.message = Some(message(ReadError::Revoked.into()));
+            cx.notify();
+            return;
+        };
+        self.present_plugin_document(
+            lease,
+            engine,
+            owner,
+            source_revoke,
             title,
+            source,
+            size,
             expires,
-            reason,
-            Open::Authorized(source, size),
             window,
             cx,
         );
     }
 
-    fn present_document(
+    #[allow(clippy::too_many_arguments)]
+    fn present_plugin_document(
         &mut self,
+        lease: PluginLease,
+        engine: PdfEngine,
+        owner: CancelToken,
+        source_revoke: CancelCallbackRegistration,
         title: String,
+        source: Arc<ReadSource>,
+        size: u64,
         expires: Instant,
-        reason: Option<&'static str>,
-        request: Open,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -337,21 +367,9 @@ impl Desktop {
             .downgrade();
         let close = cx.focus_handle();
         window.focus(&close, cx);
-        let binding = cx
-            .try_global::<PdfEngine>()
-            .filter(|_| reason.is_none())
-            .and_then(|engine| Some((engine.clone(), engine.window_token()?)));
-        let (engine, owner, reason) = match binding {
-            Some((engine, owner)) => (Some(engine), owner, None),
-            None => (
-                None,
-                CancelToken::new(),
-                reason.or(Some(policy::MISSING_ENGINE)),
-            ),
-        };
-        let _guard = engine.as_ref().map(|_| {
-            // A removal must retire an idle page as well as an in-flight job.
-            // The callback only wakes the window, never calls GPUI off-thread.
+        let _guard = {
+            // A removal or source revocation must retire an idle page as well as
+            // an in-flight job. The callback only wakes the window.
             let token = owner.clone();
             let (wake, event) = async_channel::bounded(1);
             let registration = token.register_callback(Arc::new(move || {
@@ -360,14 +378,27 @@ impl Desktop {
             let timeout = cx
                 .background_executor()
                 .timer(expires.saturating_duration_since(Instant::now()));
-            cx.spawn_in(window, async move |weak, cx| {
+            Some(cx.spawn_in(window, async move |weak, cx| {
                 if let Ok(_registration) = registration {
                     let _ =
                         futures::future::select(Box::pin(timeout), Box::pin(event.recv())).await;
                 }
                 let _ = weak.update_in(cx, |host, window, cx| {
+                    let matches = host
+                        .document
+                        .as_ref()
+                        .is_some_and(|doc| doc.owner.same_token(&token));
+                    if !matches {
+                        return;
+                    }
+                    let plugin_valid = host.document.as_ref().is_some_and(|doc| {
+                        host.plugin_center.read(cx).viewer_lease_current(&doc.lease)
+                    });
+                    if !plugin_valid {
+                        host.revoke_document(policy::PLUGIN_REVOKED, window, cx);
+                        return;
+                    }
                     if let Some(doc) = &mut host.document
-                        && doc.owner.same_token(&token)
                         && let Some(engine) = &doc.engine
                     {
                         let reason = if !engine.available() {
@@ -380,10 +411,13 @@ impl Desktop {
                         doc.clear(window, reason, cx);
                     }
                 });
-            })
-        });
+            }))
+        };
         let _installation = cx.observe_global_in::<PdfEngine>(window, |host, window, cx| {
             host.active_document(window, cx);
+        });
+        let _plugin = cx.observe_in(&self.plugin_center, window, |host, _, window, cx| {
+            host.check_document_lease(window, cx);
         });
         let _visibility = cx.observe_window_visibility(window, |host, visibility, _, cx| {
             if !visibility.is_visible()
@@ -396,57 +430,65 @@ impl Desktop {
                 cx.notify();
             }
         });
-        // Check only the selected file on return from another application.
-        // Page jobs also recheck before reading and before accepting a result.
-        let _activation = cx.observe_window_activation(window, |host, window, cx| {
-            if window.is_window_active()
-                && let Some(doc) = host.active_document(window, cx)
-                && let Some(Input::Local(local)) = doc.input.clone()
-            {
-                let token = doc.owner.clone();
-                let check = cx
-                    .background_executor()
-                    .spawn(async move { local.recheck() });
-                doc.recheck = Some(cx.spawn_in(window, async move |weak, cx| {
-                    if let Err(error @ DocumentError::Read(ReadError::Changed)) = check.await {
-                        let _ = weak.update_in(cx, |host, window, cx| {
-                            if let Some(doc) = &mut host.document
-                                && doc.owner.same_token(&token)
-                            {
-                                doc.clear(window, message(error), cx);
-                            }
-                        });
-                    }
-                }));
-            }
-        });
         let mut doc = Document {
-            engine,
+            engine: Some(engine),
+            lease,
             profile: self.document_profile(),
-            review: None,
-            approve: cx.focus_handle(),
             owner,
             prior,
             title,
             close,
             split: cx.focus_handle(),
             screen: cx.focus_handle(),
-            message: reason.map(Into::into),
+            message: None,
             input: None,
             expires,
             panes: vec![],
             opening: None,
-            recheck: None,
-            _activation,
             _visibility,
             _guard,
             _installation,
+            _plugin,
+            _source_revoke: Some(source_revoke),
         };
-        if doc.engine.is_some() {
-            doc.start(request, window, cx);
-        }
+        doc.start(Open::Authorized(source, size), window, cx);
         self.document = Some(doc);
         cx.notify();
+    }
+
+    fn check_document_lease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = self.document_profile();
+        let valid = self.document.as_ref().is_some_and(|doc| {
+            profile == Some(doc.lease.profile)
+                && self.plugin_center.read(cx).viewer_lease_current(&doc.lease)
+        });
+        if self.document.is_some() && !valid {
+            self.revoke_document(policy::PLUGIN_REVOKED, window, cx);
+        }
+    }
+
+    fn revoke_document(
+        &mut self,
+        reason: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut doc) = self.document.take() {
+            doc.owner.cancel();
+            doc.engine = None;
+            doc.opening = None;
+            doc._guard = None;
+            doc._source_revoke = None;
+            doc.input = None;
+            for mut pane in doc.panes.drain(..) {
+                pane.release_image(window);
+            }
+            self.release_plugin_lease(&doc.lease, cx);
+            let focus = doc.prior.upgrade().unwrap_or_else(|| self.focus.clone());
+            window.focus(&focus, cx);
+            self.message = Some(reason);
+            cx.notify();
+        }
     }
 
     fn active_document(
@@ -454,6 +496,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<&mut Document> {
+        self.check_document_lease(window, cx);
         let profile = self.document_profile();
         let doc = self.document.as_mut()?;
         doc.engine.as_ref()?;
@@ -464,24 +507,10 @@ impl Desktop {
         Some(doc)
     }
 
-    fn approve_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.is_window_active() {
-            return;
-        }
-        if let Some(doc) = self.active_document(window, cx)
-            && let Some(review) = doc.review.take()
-        {
-            window.focus(&doc.close, cx);
-            doc.message = None;
-            doc.start(Open::Approve(review), window, cx);
-            cx.notify();
-        }
-    }
-
     fn document_loaded(
         &mut self,
         owner: &CancelToken,
-        loaded: Result<Loaded, DocumentError>,
+        loaded: Result<(Input, DocumentView), DocumentError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -493,15 +522,7 @@ impl Desktop {
         };
         doc.opening = None;
         match loaded {
-            Ok(Loaded::Review(review)) => {
-                doc.message = Some(format!(
-                    "允许离线 PDF 组件读取所选文件的全部 {} 字节？仅限本窗口，不读取同目录其他文件，不上传。关闭窗口或查看器即撤销，最长 24 小时。",
-                    review.size()
-                ).into());
-                doc.review = Some(review);
-                cx.notify();
-            }
-            Ok(Loaded::Ready(input, view)) => {
+            Ok((input, view)) => {
                 doc.message = None;
                 doc.input = Some(input);
                 let target = doc.attach(view, window, cx);
@@ -544,12 +565,21 @@ impl Desktop {
 
     pub(super) fn close_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut doc) = self.document.take() {
-            for pane in &mut doc.panes {
+            doc.owner.cancel();
+            for mut pane in doc.panes.drain(..) {
                 pane.release_image(window);
             }
+            self.release_plugin_lease(&doc.lease, cx);
             let focus = doc.prior.upgrade().unwrap_or_else(|| self.focus.clone());
             window.focus(&focus, cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn release_document(&mut self, cx: &mut Context<Self>) {
+        if let Some(doc) = self.document.take() {
+            doc.owner.cancel();
+            self.release_plugin_lease(&doc.lease, cx);
         }
     }
 }

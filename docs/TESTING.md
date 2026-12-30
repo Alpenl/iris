@@ -117,13 +117,13 @@ python3 -B scripts/probe_native_window.py --bin "${CARGO_TARGET_DIR:-target}/deb
 在仓库根目录运行，输出须列出实际测试数量。未安装的生产组件、系统凭据和签名不能用替身签收。
 
 ```sh
-cargo test --locked -p iris-data -p iris-plugin-host -p iris-cli
+cargo test --locked -p iris-script -p iris-data -p iris-plugin-host -p iris-cli
 cargo test --locked -p iris-app --lib
 cargo test --locked -p iris --bin iris
 ```
 
 - 用独立的临时资料验证重复打开、配置修订、损坏只读保护、旧资料按需导入和无覆盖导出。读取权限、派发目标和返回时的会话身份各自验证，撤销后拒绝迟到操作。
-- 用隔离样本核对目录、安装选择、静态预设、权限和任务退场。另验未授权的页面、缺失的受信组件和受限资料模式。只通过工具生成或检查模板，不能证明实际桌面已经运行插件。
+- `iris-script`、`iris-plugin-host` 与 `iris-cli` 离线覆盖纯 Rust 沙箱脚本（燃料/堆/调用深度/超时/取消/禁用全局/`__proto__`）、`PackageEntry::Script` 与 Ed25519 `LocalTrust`、双窗 `MediaStateStore`、`check`/`lint`/`build`/`pack` 零执行（`runtime_executed=false`）及 `dev`/`test` 真实沙箱执行与热重载（`runtime_executed=true`）。用隔离样本核对目录、安装选择、静态预设、权限和任务退场。另验未授权的页面、缺失的受信组件和受限资料模式。只通过工具生成或检查模板，不能证明实际桌面已经运行插件。
 
 **M0-6a 插件 UI**
 
@@ -510,6 +510,57 @@ python3 -B tests/probes/learning/replay.py \
 最后一项在同一测试进程中三次打开同一资料。两个任务各完成一帧后保存暂停进度，撤销第二个包。重开资料后复核原审批，第一项须重新授权才能从第二帧继续，第二项仍被撤销，卸载后可取消。再次重开，已完成和已取消的任务都不能续跑。
 
 测试包不执行 Wasm，播放状态由合成观测驱动。临时签名只覆盖测试包，不授予模型发行资格。结束后清理本次生成的测试包和审批。正式来源、许可界面、桌面进程重启和高码率实播另验。
+
+#### 脚本插件与抽离 PDF 查看器实包复验
+
+[Batch 3 实包探针](../scripts/probe_batch3_plugins.py)直接驱动**普通构建**的 `iris` 可执行文件（零 `devtools`）、普通 `iris` 测试可执行文件与独立 `iris-pdf-worker`，使用临时一次性 Ed25519 密钥对与隔离临时资料目录验证真实签名 `.irisplugin` 归档，不触碰用户资料或正式信任库。离线校验驱动自身逻辑可运行：
+
+```sh
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_probe_batch3_plugins.py
+```
+
+探针包含三项检查（`all` 顺序执行全部三项，也可分别调用 `probe-v01`、`probe-scripts`、`probe-pdf`）：
+
+1. **`probe-v01`（V01 零插件基线）**：核对普通 `iris` 启动检查通过并拒绝 `--dev-profile`，初始化并校验全新零插件资料；在 Windows 传入 `--windows-uia` 时，实窗确认本地 `.pdf` 与无后缀 `%PDF-` 均提示无已核验查看器且零 `iris-pdf-worker` 进程拉起，`.pptx` 保持 `PPTX_DISABLED` 拒绝且原始文件字节不变。
+2. **`probe-scripts`（M0-6a / M3-1b 签名 JS 与转译 TSX 实包）**：以真实 Ed25519 签名包运行 `demo.counter`、Deno 转译后的 `demo.tsx-panel` 与恶意死循环 `hostile.loop`（执行 `ui::plugins::script_panel::tests::probe_batch3_external_signed_scripts`，`runtime_executed=true`），核对统一 `SemanticControlSet`、双窗状态隔离、关窗后迟到回调拒绝与燃料上限中断。
+3. **`probe-pdf`（M3-2c 抽离离线 PDF 查看器全生命周期）**：以真实签名 `studio.document-viewer` `0.0.1` / `0.0.2`（`extensions: ["pdf"]`、`magic_hex: "255044462d"`）及真实 `iris-pdf-worker`（`IRIS_REQUIRE_PDF_WORKER=1`）运行 `ui::plugins::script_panel::tests::probe_batch3_external_signed_pdf_viewer`，核对本地/无后缀/WebDAV PDF 渲染、停用/卸载/权限撤销/版本信任撤销后的即时 `PluginLease` 回收与 `0.0.2` 恢复。
+
+**macOS 端到端命令**（本机需具备已锁定 Deno 2.9.9 与 `wasm32-unknown-unknown` 目标）：
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --offline --locked -p iris --bin iris -p iris-pdf-worker
+DESKTOP_TEST="$(cargo test --offline --locked -p iris --bin iris --no-run --message-format=json | python3 -c "import sys,json; msgs=[json.loads(l) for l in sys.stdin if l.strip()]; print([m['executable'] for m in msgs if m.get('executable') and m.get('target',{}).get('name')=='iris'][-1])")"
+python3 -B scripts/probe_batch3_plugins.py all \
+  --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
+  --desktop-test "$DESKTOP_TEST" \
+  --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
+  --deno "$(command -v deno)" \
+  --cargo-target-dir "$CARGO_TARGET_DIR"
+```
+
+**Windows Vicon 复验**（无需在 Windows 安装 Deno 或 `wasm32-unknown-unknown`）：先在具备 Deno 2.9.9 与 Wasm 目标的构建端生成并签名归档目录：
+
+```sh
+python3 -B scripts/probe_batch3_plugins.py prepare-packages \
+  --out "$packages_dir" \
+  --deno "$(command -v deno)" \
+  --cargo-target-dir "${CARGO_TARGET_DIR:-$PWD/target}"
+```
+
+将 `$packages_dir` 复制到 Windows 测试机，使用同一修订编译的普通版 `iris.exe`、桌面测试可执行文件与 `iris-pdf-worker.exe`（并将 `MPV_LIB_DIR` 加入进程 `PATH`），在空闲可见桌面运行：
+
+```powershell
+python -B scripts/probe_batch3_plugins.py all `
+  --iris-bin <iris.exe> `
+  --desktop-test <iris-test.exe> `
+  --pdf-worker <iris-pdf-worker.exe> `
+  --packages-dir <COPIED_DIR> `
+  --windows-uia
+```
+
+- 临时探针密钥对与测试签名仅作隔离演练，不授予正式信任，也不能替代[验收表](ACCEPTANCE.md)的正式签收。
+- **Linux 尚未在本地验证**（待在独立 Linux X11 / Wayland 会话与 Landlock / seccomp-bpf `iris-pdf-worker` 环境下补齐实测）。
 
 #### 平台与动图复验
 

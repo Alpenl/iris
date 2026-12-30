@@ -369,6 +369,14 @@ fn run_review(
             "本地影音纪要",
             "在本机确认向选定的笔记追加纪要，不会将笔记传给插件。",
         ),
+        Purpose::ScriptCommand => (
+            "脚本命令 · Script command",
+            "仅在本窗沙箱中运行一次已签名核验的脚本命令。所有控件与权限由宿主统一门控，禁用、撤权或关窗立即失效。",
+        ),
+        Purpose::ScriptPanel => (
+            "脚本面板 · Script panel",
+            "在本窗挂载已签名核验的脚本面板，复用统一语义控件与读屏门控。仅授予本窗当前媒体代次权限，切媒、撤权或关窗立即销毁。",
+        ),
     };
     let mut effects = vec![format!(
         "{}/{} · {purpose}",
@@ -404,6 +412,14 @@ fn run_review(
             Purpose::Minutes => (
                 "当前资料库影音的选定通用笔记",
                 "Selected general note for current media",
+            ),
+            Purpose::ScriptCommand => (
+                "当前窗口单次已核验脚本命令",
+                "Single verified script command in this window",
+            ),
+            Purpose::ScriptPanel => (
+                "当前窗口已核验脚本面板",
+                "Verified script panel in this window",
             ),
         };
         let req = super::consent::ConsentRequest::local_user(
@@ -479,10 +495,11 @@ fn run_review(
                 .child(label),
             );
         }
-        let confirm = if offer.purpose == Purpose::Notifications {
-            "同意并预览一次"
-        } else {
-            "同意并打开"
+        let confirm = match offer.purpose {
+            Purpose::Notifications => "同意并预览一次",
+            Purpose::ScriptCommand => "同意并运行脚本",
+            Purpose::ScriptPanel => "同意并挂载面板",
+            _ => "同意并打开",
         };
         actions = actions.child(
             button(page, Action::ApproveRun, "plugins-run-approve", confirm, cx)

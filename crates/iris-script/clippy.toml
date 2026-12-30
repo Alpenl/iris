@@ -1,0 +1,17 @@
+# Sandboxed script engine must never touch filesystem, network, processes, env, or sleeping.
+disallowed-types = [
+    "std::fs::File",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+    "std::process::Command",
+]
+disallowed-methods = [
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::write",
+    "std::thread::sleep",
+    "std::process::exit",
+    "std::env::var",
+    "std::env::var_os",
+    "std::env::vars",
+]

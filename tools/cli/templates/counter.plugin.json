@@ -1,0 +1,20 @@
+{
+  "id": "demo.counter",
+  "name": "Session Counter",
+  "version": "0.0.1",
+  "api_version": "0.0.10",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.js",
+  "permissions": [
+    "read_state",
+    "notifications",
+    "ui_sidebar"
+  ],
+  "commands": [
+    {
+      "id": "demo.counter",
+      "title": "Count Media Click"
+    }
+  ]
+}

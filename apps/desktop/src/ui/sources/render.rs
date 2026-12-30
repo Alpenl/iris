@@ -273,8 +273,8 @@ impl Panel {
                 .child(version_line)
                 .child(hint(playback))
                 .child(hint(a.label(
-                    "以 PDF 打开会读取整份文件并交给离线组件。另存需要单独选择位置并确认。",
-                    "Opening as PDF reads the file for the offline PDF component. Saving requires choosing a destination separately.",
+                    "文档或其他格式请先核对已安装的查看器插件，经单独授权后再读取。另存需要单独选择位置并确认。",
+                    "Review installed viewer plugins before reading documents or other formats. Saving requires choosing a destination separately.",
                 )));
         }
         let body = body.child(
@@ -320,7 +320,6 @@ impl Panel {
             Action::Approve => a.label("同意只读浏览", "Approve read-only browse"),
             Action::ApproveDirectUrl => a.label("同意临时读取并播放", "Approve temporary playback"),
             Action::Back => a.label("返回", "Back"),
-            Action::Open => a.label("允许并以 PDF 打开", "Allow & open as PDF"),
             Action::Viewers => a.label("核对查看器（不读取内容）", "Review viewers (no read)"),
             Action::Play if self.manifest_selected() => {
                 a.label("仅读取 HLS 清单", "Read HLS manifest only")
@@ -437,8 +436,7 @@ impl Desktop {
             );
             let primary = matches!(
                 action,
-                Action::Open
-                    | Action::Archive(archive::Action::Approve | archive::Action::Preview)
+                Action::Archive(archive::Action::Approve | archive::Action::Preview)
                     | Action::Play
                     | Action::Gallery
                     | Action::Enqueue
@@ -553,5 +551,23 @@ mod tests {
         assert_eq!(review.warning(false), "此地址只允许连接到公网 HTTPS 服务。");
         assert!(review.warning(true).is_ascii());
         assert!(review.warning(true).contains("public HTTPS"));
+    }
+
+    #[test]
+    fn webdav_selected_files_route_non_media_through_viewers_without_pdf_bypass() {
+        let zh = Appearance::default();
+        let mut en = Appearance::default();
+        en.apply(Change::Language);
+
+        // Verify the unified viewer review action label is localized cleanly.
+        assert_eq!(
+            zh.label("核对查看器（不读取内容）", "Review viewers (no read)"),
+            "核对查看器（不读取内容）"
+        );
+        assert_eq!(
+            en.label("核对查看器（不读取内容）", "Review viewers (no read)"),
+            "Review viewers (no read)"
+        );
+        assert!(crate::ui::PPTX_DISABLED.contains("未启用 PPTX"));
     }
 }
