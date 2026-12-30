@@ -225,10 +225,13 @@ pub fn build_feed_page(
             .map(|value| crate::parser::sanitize_source_text(value, 512, true))
             .filter(|value| !value.is_empty());
         for (index, media) in post.media.iter().enumerate() {
-            let entry_id = format!("feed:{}:{}:{}", post.id, media.id, index);
-            if !seen_entry_ids.insert(entry_id.clone()) {
+            // Duplicate media IDs within one post represent repeated server data,
+            // not separate items. Deduplicate before generating the index-based row ID.
+            let media_key = format!("{}:{}", post.id, media.id);
+            if !seen_entry_ids.insert(media_key) {
                 continue;
             }
+            let entry_id = format!("feed:{}:{}:{}", post.id, media.id, index);
             let kind = match media.kind {
                 MediaKind::Video => SourceEntryKind::Video,
                 MediaKind::Image => SourceEntryKind::Photo,
