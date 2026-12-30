@@ -98,6 +98,7 @@ fn no_display_is_a_failed_launch_and_releases_the_profile() {
     let output = command
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", root.path())
         .env("TMPDIR", root.path())
         .output()
         .unwrap();
@@ -106,7 +107,15 @@ fn no_display_is_a_failed_launch_and_releases_the_profile() {
         output.stderr,
         b"iris-next-dev: no Wayland or X11 display available\n"
     );
-    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    let channel = root.path().join("io.github.alpenl.iris-next.dev");
+    let parent = if cfg!(feature = "devtools") {
+        channel.join("devtools")
+    } else {
+        channel
+    };
+    assert!(parent.join("iris-next/profile.id").is_file());
+    assert!(iris_data::Profile::reopen(&parent, iris_data::ProfileMode::Normal, false).is_ok());
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
 }
 
 #[cfg(not(feature = "devtools"))]

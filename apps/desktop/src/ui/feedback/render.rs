@@ -374,7 +374,7 @@ impl Desktop {
                             |v| {
                                 v.child(note(
                                     "feedback-save-note",
-                                    a.label("草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。", "Drafts keep only your text. Temporary profiles are cleared on exit. Screenshots and error summaries are saved only on export."),
+                                    a.label("草稿只保存填写的文字。截图和错误摘要仅随导出保存。", "Drafts keep only your text. Screenshots and error summaries are saved only on export."),
                                 ))
                             },
                         ),

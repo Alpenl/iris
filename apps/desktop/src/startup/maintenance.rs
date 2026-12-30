@@ -144,6 +144,8 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
                     Action::RestorePreferences => "Restore only missing settings for this profile. The library, device settings, accounts and permissions stay unchanged.",
                     Action::Preferences => "Copy supported preferences only. Accounts and permissions stay unchanged.",
                     Action::Favorites => "Mark favorites in the existing library only. No media or playback history will be copied.",
+                    Action::Annotations => "Copy ratings, colors, rejection flags and time markers to uniquely indexed local media. Existing edits are protected.",
+                    Action::FolderSkips => "Copy intro and credit rules for indexed local folders only. Existing rules are protected.",
                     Action::Queue => "Copy the queue into a separate playlist. Keep repeated entries and leave playback settings unchanged.",
                     Action::Note(_) => "Copy one note and verified frames. Missing and damaged frames are skipped. Media files will not be opened or matched.",
                 };
@@ -331,6 +333,24 @@ fn execute(
                 &folder,
                 &profile,
                 Selection::Favorites,
+                request.explain,
+                approve,
+            );
+        }
+        Action::Annotations => {
+            return media::migrate(
+                &folder,
+                &profile,
+                Selection::Annotations,
+                request.explain,
+                approve,
+            );
+        }
+        Action::FolderSkips => {
+            return media::migrate(
+                &folder,
+                &profile,
+                Selection::FolderSkips,
                 request.explain,
                 approve,
             );

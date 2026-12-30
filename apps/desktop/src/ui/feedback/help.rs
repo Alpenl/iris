@@ -130,7 +130,7 @@ pub(super) fn retention(storage: Storage, a: Appearance) -> &'static str {
     match storage {
         Storage::Off => a.label("仅保留在本窗口。关闭后清除本次文字与截图。需要保留请先导出。","Closing this window clears the text and screenshot. Export first to keep them."),
         Storage::Retry => a.label("草稿状态未确认。可重新读取草稿，或先预览并导出当前内容。","Draft status unknown. Choose Reload draft or preview and export your current feedback."),
-        _ => a.label("预览后可手动保存文字草稿。关闭会丢弃未保存的内容，临时资料退出时清除。","Save a text draft from the preview. Closing discards unsaved changes. Temporary profiles are cleared on exit."),
+        _ => a.label("预览后可手动保存文字草稿。关闭会丢弃未保存的内容。","Save a text draft from the preview. Closing discards unsaved changes."),
     }
 }
 
@@ -139,8 +139,8 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
     let drafts = match storage {
         Storage::Off | Storage::Retry => retention(storage,a),
         _ => a.label(
-            "“保存文字草稿”只保存填写的文字。已有草稿时，请先查看旧稿。在预览页选“查看文字草稿”，按 Esc 返回预览后可选“替换已存文字草稿”。临时资料退出时清除。指定的普通资料或便携资料重启后可恢复同一份资料中保存的文字。",
-            "Save text draft keeps only what you typed. If a draft exists, choose View text draft from the preview. Press Esc to return, then choose Replace saved text draft. Temporary profiles are cleared on exit. Reopen the same regular or portable profile to restore saved text."
+            "“保存文字草稿”只保存填写的文字。已有草稿时，请先查看旧稿。在预览页选“查看文字草稿”，按 Esc 返回预览后可选“替换已存文字草稿”。重新打开同一份普通资料或便携资料，重启后可恢复已保存的文字。",
+            "Save text draft keeps only what you typed. If a draft exists, choose View text draft from the preview. Press Esc to return, then choose Replace saved text draft. Reopen the same regular or portable profile to restore saved text."
         )
     };
     let counts = if local_counts {

@@ -648,3 +648,45 @@ fn restore_from_profile_dir_enforces_persisted_revocations_and_fails_closed_on_c
         ));
     }
 }
+
+#[test]
+fn recovery_can_pause_one_selection_without_loading_it_or_granting_trust() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let trust = LocalTrust::default();
+    let release = release(&temp.0, 2, "0.0.1");
+    release.approve(&trust).unwrap();
+    let installed = store
+        .install(store.review(&release.path, &trust).unwrap(), &trust)
+        .unwrap();
+    let review = store.selected(ID).unwrap().unwrap();
+    assert_eq!(
+        temp.store().set_suspended(&review, true),
+        Err(InstallError::Stale)
+    );
+    store.set_suspended(&review, true).unwrap();
+    assert_eq!(store.set_suspended(&review, true), Err(InstallError::Stale));
+    let paused = store.selected(ID).unwrap().unwrap();
+    assert!(paused.suspended());
+    assert!(!installed.matches_selection(&paused));
+    assert!(store.current(ID, &trust).unwrap().is_none());
+    let reopened = temp.store();
+    let current = reopened.selections().unwrap().pop().unwrap();
+    assert!(current.suspended());
+    assert!(
+        reopened
+            .current(ID, &LocalTrust::default())
+            .unwrap()
+            .is_none()
+    );
+    trust.revoke_version(ID, "0.0.1");
+    reopened.set_suspended(&current, false).unwrap();
+    assert!(matches!(
+        reopened.current(ID, &trust),
+        Err(InstallError::Revoked)
+    ));
+    assert!(matches!(
+        reopened.current(ID, &LocalTrust::default()),
+        Err(InstallError::Untrusted)
+    ));
+}

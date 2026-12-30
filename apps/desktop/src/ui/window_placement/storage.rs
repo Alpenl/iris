@@ -163,6 +163,10 @@ pub(crate) struct Layout<'profile> {
 }
 
 impl<'profile> Layout<'profile> {
+    pub(crate) fn damaged(profile: &Profile) -> io::Result<Option<iris_data::config::DamagedFile>> {
+        WindowLayout::open(profile)?.damaged::<Snapshot>(|value| Saved::try_from(value).is_ok())
+    }
+
     fn disabled() -> Self {
         Self {
             store: None,

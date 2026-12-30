@@ -64,6 +64,8 @@ impl Desktop {
             Item::Page(Page::Decode) => "palette-video-decode".into(),
             Item::Page(Page::Color) => "palette-video-color".into(),
             Item::Adjust(change) => format!("appearance-{}", change.id()),
+            Item::Page(Page::Repairs) => "palette-repairs".into(),
+            Item::Repair(index) => format!("repair-{index}"),
             Item::Maintenance(topic) => topic.id().into(),
             Item::Page(Page::Maintenance) => "palette-maintenance".into(),
             Item::Page(Page::Guide) => "palette-guide".into(),
@@ -97,6 +99,10 @@ impl Desktop {
     fn page_tip(&self, panel: &Palette, cx: &Context<Self>) -> Option<String> {
         let a = self.appearance;
         let text = match panel.page {
+            Page::Repairs => a.label(
+                "选择一项核对后再应用。未执行任何插件。返回即释放资料锁。",
+                "Review one change before applying. No plugin has run. Go back to release the profile lock."
+            ),
             Page::Maintenance => self.maintenance_tip(cx),
             Page::Guide => a.label(
                 "拖入文件或文件夹。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。",

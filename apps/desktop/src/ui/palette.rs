@@ -10,6 +10,7 @@ mod maintenance;
 mod navigation;
 mod prompt;
 mod render;
+mod repairs;
 mod route;
 
 use super::{
@@ -45,6 +46,7 @@ struct Navigation {
     target: Target,
     prior: WeakFocusHandle,
     history: Vec<Bookmark>,
+    repairs: Option<repairs::Review>,
     #[cfg(feature = "devtools")]
     trial: Option<Box<super::account::trial::Client>>,
 }
@@ -134,6 +136,7 @@ impl Desktop {
                 .unwrap_or_else(|| self.focus.clone())
                 .downgrade(),
             history: Vec::new(),
+            repairs: None,
             #[cfg(feature = "devtools")]
             trial: None,
         };
@@ -196,6 +199,7 @@ impl Desktop {
             playback: self.playback_choices(cx),
             folder: self.folder_choices(),
             normal: self.mode == crate::startup::Mode::Normal,
+            repair: self.repair_target(cx).is_some(),
             reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
             profile_maintenance: self.can_maintain_profile(cx),
@@ -236,6 +240,12 @@ impl Desktop {
         )
         .into_iter()
         .filter(|row| row.item != Item::TimeMarkers || self.can_open_markers());
+        let candidates = candidates.chain(
+            nav.repairs
+                .iter()
+                .filter(|_| page == Page::Repairs && self.repair_target(cx).is_some())
+                .flat_map(|review| review.rows(self.appearance.english(), query)),
+        );
         let candidates = candidates.chain(
             (page == Page::Commands)
                 .then(|| self.resume_choices())
@@ -369,6 +379,7 @@ impl Desktop {
         {
             panel.nav.trial = None;
         }
+        panel.nav.repairs = None;
         if let Some(place) = panel.nav.history.pop()
             && let Some(previous) = self.palette.take()
         {
@@ -426,6 +437,8 @@ impl Desktop {
             return;
         }
         match item {
+            Item::Page(Page::Repairs) => self.scan_repairs(window, cx),
+            Item::Repair(index) => self.review_repair(index, window, cx),
             Item::Page(page) => self.palette_page(page, window, cx),
             Item::Adjust(change) => self.apply_appearance(change, window, cx),
             Item::Decode(choice) => self.select_decode(choice, window, cx),

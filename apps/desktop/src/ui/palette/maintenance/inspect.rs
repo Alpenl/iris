@@ -211,13 +211,13 @@ pub(super) fn read(
                 )
             }
         }
-        Topic::Favorites | Topic::Queue => {
-            let selection = if topic == Topic::Favorites {
-                Selection::Favorites
-            } else {
-                Selection::Queue
-            };
-            media_summary(media::inspect(&folder, db, selection)?, en)
+        Topic::Favorites => media_summary(media::inspect(&folder, db, Selection::Favorites)?, en),
+        Topic::Queue => media_summary(media::inspect(&folder, db, Selection::Queue)?, en),
+        Topic::Annotations => {
+            media_summary(media::inspect(&folder, db, Selection::Annotations)?, en)
+        }
+        Topic::FolderSkips => {
+            media_summary(media::inspect(&folder, db, Selection::FolderSkips)?, en)
         }
         Topic::Recovery | Topic::Import | Topic::Backup | Topic::Location => {
             return Err(Issue::Folder);

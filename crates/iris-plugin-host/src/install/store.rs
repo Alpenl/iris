@@ -21,6 +21,13 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Status {
+    Active,
+    Suspended,
+    Removed,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -34,6 +41,10 @@ struct Selection {
     // digests and pin policy, but cannot be loaded or rolled back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     removed: bool,
+    // The user can suspend the selected version without uninstalling it.
+    // An explicit installation review selects a fresh, unsuspended release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
 }
 
 impl Selection {
@@ -88,6 +99,7 @@ impl Selection {
                 ));
             }
             state.removed = false;
+            state.suspended = false;
             state
         } else {
             Self {
@@ -97,6 +109,7 @@ impl Selection {
                 previous: None,
                 pinned: false,
                 removed: false,
+                suspended: false,
                 versions: BTreeMap::new(),
             }
         };
@@ -166,7 +179,8 @@ impl InstallStore {
         };
         let state: Selection = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
             .map_err(|_| InstallError::CorruptRecord)?;
-        if !is_valid_id(&state.id)
+        if (state.removed && state.suspended)
+            || !is_valid_id(&state.id)
             || !state.id.eq_ignore_ascii_case(id)
             || !state.source.valid()
             || !state.versions.contains_key(&state.current)
@@ -234,6 +248,7 @@ impl InstallStore {
             version: state.current,
             source: state.source,
             pinned: state.pinned,
+            suspended: state.suspended,
             owner: self.owner.clone(),
             record_stamp,
         }
@@ -242,6 +257,25 @@ impl InstallStore {
     /// Read selection records only, never archives, locks or object directories.
     /// A malformed entry fails the scan so the UI can discard a partial result.
     pub fn selections(&self) -> Result<Vec<SelectedRelease>, InstallError> {
+        self.scan_selections(Err)
+    }
+
+    /// Offline metadata review only. A broken record must never grant access,
+    /// hide other recoverable selections, or be replaced during the review.
+    /// Normal discovery still fails the whole scan on the first bad record.
+    pub fn repair_selections(&self) -> Result<(Vec<SelectedRelease>, usize), InstallError> {
+        let mut unreadable = 0;
+        let verified = self.scan_selections(|_| {
+            unreadable += 1;
+            Ok(())
+        })?;
+        Ok((verified, unreadable))
+    }
+
+    fn scan_selections(
+        &self,
+        mut invalid: impl FnMut(InstallError) -> Result<(), InstallError>,
+    ) -> Result<Vec<SelectedRelease>, InstallError> {
         const MAX_RECORDS: usize = 1024;
         check_directory(&self.root)?;
         let mut selected = BTreeMap::new();
@@ -256,9 +290,16 @@ impl InstallStore {
                 return Err(InstallError::Limit);
             }
             if !is_valid_id(key) || key.bytes().any(|b| b.is_ascii_uppercase()) {
-                return Err(InstallError::CorruptRecord);
+                invalid(InstallError::CorruptRecord)?;
+                continue;
             }
-            let (state, stamp) = self.read_record(key)?.ok_or(InstallError::Stale)?;
+            let (state, stamp) = match self.read_record(key) {
+                Ok(Some(data)) => data,
+                result => {
+                    invalid(result.err().unwrap_or(InstallError::Stale))?;
+                    continue;
+                }
+            };
             if state.removed {
                 continue;
             }
@@ -281,7 +322,7 @@ impl InstallStore {
         let Some((state, stamp)) = self.read_selection(id)? else {
             return Ok(None);
         };
-        if state.removed {
+        if state.removed || state.suspended {
             return Ok(None);
         }
         let (package, _, _) = self.load(&state, &state.current, trust)?;
@@ -394,6 +435,31 @@ impl InstallStore {
     /// was revoked. The profile owner must also cancel the old registration and
     /// its grants. No archive or independent user work is opened or deleted.
     pub fn uninstall(&self, selected: &SelectedRelease) -> Result<(), InstallError> {
+        self.change_status(selected, Status::Removed)
+    }
+
+    /// Suspend the exact reviewed version, including when its code is broken.
+    /// Lifting a suspension grants no trust, registration or permission.
+    pub fn set_suspended(
+        &self,
+        selected: &SelectedRelease,
+        suspended: bool,
+    ) -> Result<(), InstallError> {
+        self.change_status(
+            selected,
+            if suspended {
+                Status::Suspended
+            } else {
+                Status::Active
+            },
+        )
+    }
+
+    fn change_status(
+        &self,
+        selected: &SelectedRelease,
+        status: Status,
+    ) -> Result<(), InstallError> {
         if !self.owns_selection(selected) {
             return Err(InstallError::Stale);
         }
@@ -403,6 +469,8 @@ impl InstallStore {
             .read_selection(selected.id())?
             .ok_or(InstallError::Stale)?;
         if state.removed
+            || (status != Status::Removed && state.suspended == (status == Status::Suspended))
+            || selected.suspended != state.suspended
             || stamp != selected.record_stamp
             || state.current != selected.version
             || state.source != selected.source
@@ -411,7 +479,8 @@ impl InstallStore {
         {
             return Err(InstallError::Stale);
         }
-        state.removed = true;
+        state.removed = status == Status::Removed;
+        state.suspended = status == Status::Suspended;
         publish(&path, &state, Some(&stamp), || Ok(()))?;
         Ok(())
     }

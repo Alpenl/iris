@@ -43,11 +43,12 @@ pub(in crate::ui::plugins) struct Scan {
 }
 
 fn approved(trust: &LocalTrust, selected: &SelectedRelease) -> bool {
-    trust
-        .verify(selected.id(), selected.version())
-        .is_ok_and(|release| {
-            release.sha256 == selected.sha256() && &release.source == selected.source()
-        })
+    !selected.suspended()
+        && trust
+            .verify(selected.id(), selected.version())
+            .is_ok_and(|release| {
+                release.sha256 == selected.sha256() && &release.source == selected.source()
+            })
 }
 
 impl ScanRequest {
@@ -119,14 +120,7 @@ impl ScanRequest {
 }
 
 fn version_label(version: &str, pinned: bool) -> String {
-    // Version is free-form in the manifest. Permit a short numeric release
-    // here, never relay raw build strings, source locations or author data.
-    let parts: Vec<_> = version.split('.').collect();
-    let mut label = if parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
-    {
+    let mut label = if crate::ui::plugins::short_release(version) {
         format!("版本 {version}")
     } else {
         "本机选择记录".to_owned()
@@ -224,6 +218,9 @@ impl Inventory {
                 detail: Some({
                     let selected = &record.selection;
                     let mut label = version_label(selected.version(), selected.pinned());
+                    if selected.suspended() {
+                        label.push_str(" · 已停用");
+                    }
                     if matches!(
                         self.trust.verify(selected.id(), selected.version()),
                         Err(InstallError::Revoked)

@@ -761,3 +761,51 @@ fn restricted_profiles_never_read_and_invalidated_targets_never_write() {
             .unwrap()
     );
 }
+
+#[test]
+fn shorter_playback_keeps_all_saved_points_without_seeking_outside_the_file() {
+    let (mut player, t, _) = window();
+    let digest = "99".repeat(32);
+    player.observe(
+        t.load,
+        State {
+            duration: Some(Duration::from_secs(10)),
+            ..at(7)
+        },
+    );
+    let point = |id: &str, position_ms| TimeMarker {
+        id: id.into(),
+        label: id.into(),
+        position_ms,
+        color: None,
+    };
+    let saved =
+        TimeMarker::encode(&digest, &[point("valid", 1000), point("outside", 11000)]).unwrap();
+    let mut list = t.markers(&player, &digest, Some(&saved)).unwrap();
+    assert_eq!(list.items().len(), 2);
+    assert!(list.seek(t.media, "valid").is_some());
+    assert!(list.seek(t.media, "outside").is_none());
+    assert!(!list.insert(point("new", 12000)));
+    assert!(t.add_marker(
+        &player,
+        &digest,
+        &mut list,
+        "added".into(),
+        String::new(),
+        None
+    ));
+    let encoded = t.encode_markers(&player, &digest, &list).unwrap();
+    let restored = t.markers(&player, &digest, Some(&encoded)).unwrap();
+    assert_eq!(restored.items().len(), 3);
+    assert_eq!(restored.items()[2], point("outside", 11000));
+    assert!(restored.markdown("title", &[]).contains("outside"));
+    assert_eq!(restored.playable().len(), 2);
+    let export = restored.for_export(Some("outside"));
+    assert!(
+        export
+            .markdown("title", &[])
+            .contains("(outside playback duration) outside")
+    );
+    assert!(!export.markdown("title", &[]).contains("#t="));
+    assert!(export.ffmetadata(&[]).unwrap().contains("START=11000"));
+}

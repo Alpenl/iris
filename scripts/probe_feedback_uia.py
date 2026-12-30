@@ -142,7 +142,7 @@ COMMON = r"""
         if ($editing) {
             Test-FeedbackNote $page 'feedback-local' '无需登录。仅在本机处理，不发送、不自动补交。在编辑框按回车预览。'
             $hint = if ($privateMode) { '仅保留在本窗口。关闭后清除本次文字与截图。需要保留请先导出。' }
-                    else { '预览后可手动保存文字草稿。关闭会丢弃未保存的内容，临时资料退出时清除。' }
+                    else { '预览后可手动保存文字草稿。关闭会丢弃未保存的内容。' }
             Test-FeedbackNote $page 'feedback-retention' $hint
         } elseif ($title -ceq '反馈预览') {
             Test-FeedbackNote $page 'feedback-output' '仅导出以上文字到 iris-feedback.txt。'
@@ -150,7 +150,7 @@ COMMON = r"""
                 Test-FeedbackNote $page 'feedback-revision' '已存在文字草稿。请先查看，返回预览后可选择替换。'
             } elseif (Find-IrisNode 'feedback-revision' $page) { throw 'retained old draft warning' }
             if ($choices -cin 'edit copy save export', 'edit copy replace export') {
-                Test-FeedbackNote $page 'feedback-save-note' '草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。'
+                Test-FeedbackNote $page 'feedback-save-note' '草稿只保存填写的文字。截图和错误摘要仅随导出保存。'
             } elseif (Find-IrisNode 'feedback-save-note' $page) { throw 'unexpected save guidance' }
         } elseif ($title -ceq '本机文字草稿') {
             Test-FeedbackNote $page 'feedback-draft-note' '恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。'

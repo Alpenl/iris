@@ -2,6 +2,7 @@
 //! URI already indexed in this profile can be attached. An unavailable row
 //! keeps its existing identity. Never open a path, URL or plugin from a row.
 mod frozen;
+mod metadata;
 
 pub use frozen::UnmatchedReason;
 
@@ -36,6 +37,8 @@ const LIST_NAME: &str = "Iris 0.0.67";
 pub enum Selection {
     Favorites,
     Queue,
+    Annotations,
+    FolderSkips,
 }
 
 impl Selection {
@@ -43,15 +46,18 @@ impl Selection {
         let (name, lock, limit) = match self {
             Self::Favorites => ("records.tsv", "records.lock", 16 << 20),
             Self::Queue => ("queue.json", "queue.lock", QUEUE_BYTES),
+            Self::Annotations => (
+                "annotations.json",
+                "annotations.lock",
+                metadata::ANNOTATION_BYTES,
+            ),
+            Self::FolderSkips => (
+                "folder-skips.json",
+                "folder-skips.lock",
+                metadata::FOLDER_BYTES,
+            ),
         };
         Snapshot::read_file(source, db.profile().root()?, name, Some(lock), limit)
-    }
-
-    fn destination(self) -> (Collection, &'static str) {
-        match self {
-            Self::Favorites => (Collection::Library, "legacy/favorites"),
-            Self::Queue => (Collection::Queue, "legacy/queue"),
-        }
     }
 }
 
@@ -126,7 +132,7 @@ fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
         .collect()
 }
 
-/// One-based line of records.tsv, or occurrence in the queue items array.
+/// One-based line, queue occurrence, or sorted object key in the selected document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unmatched {
     pub row: usize,
@@ -145,6 +151,7 @@ pub struct Report {
 }
 
 struct Write {
+    collection: Collection,
     key: String,
     expected: Option<u64>,
     value: Vec<u8>,
@@ -156,11 +163,17 @@ struct Plan {
 }
 
 fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
-    let rows = rows(selection, bytes)?;
     let library = LibraryIndex::open(db).map_err(|error| match error {
         IndexError::Database(err) => ImportError::from(err),
         _ => ImportError::Database(DbError::Corrupt),
     })?;
+    let (collection, marker) = match selection {
+        Selection::Annotations => return metadata::annotations(db, &library, bytes),
+        Selection::FolderSkips => return metadata::skips(db, &library, bytes),
+        Selection::Favorites => (Collection::Library, "legacy/favorites"),
+        Selection::Queue => (Collection::Queue, "legacy/queue"),
+    };
+    let rows = rows(selection, bytes)?;
     let wanted: HashSet<_> = rows.iter().map(|row| row.uri.as_str()).collect();
     let mut indexed = HashMap::new();
     for entry in library.view().entries() {
@@ -214,25 +227,24 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     if !plan.summary.unmatched.is_empty() {
         return Ok(plan);
     }
-    let (collection, marker) = selection.destination();
     let previous = db.get(collection, marker)?;
     let binding = binding.finish();
     if let Some(record) = previous {
         // Never resurrect a deleted list or reapply a favorite the user
         // explicitly cleared. The original commit revision is the list ID.
         let unchanged = record.value == binding.as_ref()
-            && match selection {
-                Selection::Favorites => all_favorites,
-                Selection::Queue => PlaylistStore::open(db, PlaylistId(record.revision))?
-                    .is_some_and(|store| {
-                        store.list().name() == LIST_NAME
-                            && store
-                                .list()
-                                .rows()
-                                .iter()
-                                .map(|row| &row.track)
-                                .eq(tracks.iter())
-                    }),
+            && if selection == Selection::Favorites {
+                all_favorites
+            } else {
+                PlaylistStore::open(db, PlaylistId(record.revision))?.is_some_and(|store| {
+                    store.list().name() == LIST_NAME
+                        && store
+                            .list()
+                            .rows()
+                            .iter()
+                            .map(|row| &row.track)
+                            .eq(tracks.iter())
+                })
             };
         if unchanged {
             plan.summary.status = Status::AlreadyMatches;
@@ -243,34 +255,32 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         plan.summary.status = Status::AlreadyMatches;
         return Ok(plan);
     }
-    match selection {
-        Selection::Favorites => {
-            for (key, row) in
-                library.favorite_changes(db, tracks.iter().map(|track| track.media))?
-            {
-                plan.writes.push(Write {
-                    key,
-                    expected: Some(row.revision),
-                    value: row.value,
-                });
-            }
-        }
-        Selection::Queue => {
-            if PlaylistStore::catalog(db)?
-                .iter()
-                .any(|list| list.name.eq_ignore_ascii_case(LIST_NAME))
-            {
-                return Ok(plan);
-            }
-            let (key, value) = PlaylistStore::prepare_create(db, LIST_NAME.into(), tracks)?;
+    if selection == Selection::Favorites {
+        for (key, row) in library.favorite_changes(db, tracks.iter().map(|track| track.media))? {
             plan.writes.push(Write {
+                collection,
                 key,
-                expected: None,
-                value,
+                expected: Some(row.revision),
+                value: row.value,
             });
         }
+    } else {
+        if PlaylistStore::catalog(db)?
+            .iter()
+            .any(|list| list.name.eq_ignore_ascii_case(LIST_NAME))
+        {
+            return Ok(plan);
+        }
+        let (key, value) = PlaylistStore::prepare_create(db, LIST_NAME.into(), tracks)?;
+        plan.writes.push(Write {
+            collection,
+            key,
+            expected: None,
+            value,
+        });
     }
     plan.writes.push(Write {
+        collection,
         key: marker.into(),
         expected: None,
         value: binding.as_ref().to_vec(),
@@ -403,12 +413,11 @@ impl Preview {
             Status::Expired => return Err(Expired),
             Status::Ready => {}
         }
-        let (collection, _) = self.selection.destination();
         let changes = plan
             .writes
             .iter()
             .map(|write| Change {
-                collection,
+                collection: write.collection,
                 key: &write.key,
                 value: &write.value,
                 expected: write.expected,

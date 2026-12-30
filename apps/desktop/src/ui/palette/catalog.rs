@@ -16,6 +16,7 @@ pub(super) enum Page {
     AccountTrial,
     Guide,
     Maintenance,
+    Repairs,
     Schemes,
     Keys(Content),
     Gesture(Content, Gesture),
@@ -32,6 +33,7 @@ pub(super) enum Item {
     Color(ColorChoice),
     Feedback,
     Maintenance(super::maintenance::Topic),
+    Repair(usize),
     LocalRecording(bool),
     #[cfg(feature = "devtools")]
     Trial(crate::ui::account::trial::Choice),
@@ -61,6 +63,7 @@ pub(super) enum Item {
 pub(super) struct Menu {
     pub appearance: Appearance,
     pub normal: bool,
+    pub repair: bool,
     pub reference: Option<ReferenceMode>,
     pub profile: bool,
     pub profile_maintenance: bool,
@@ -74,6 +77,9 @@ pub(super) struct Menu {
 impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
+            Item::Page(Page::Repairs) | Item::Repair(_) => {
+                self.repair && !self.normal && !self.profile && self.reference.is_none()
+            }
             Item::Reference(_) => self.normal && self.reference.is_none(),
             Item::Feed | Item::PhotoMarks | Item::TimeMarkers | Item::Resume(_) => {
                 self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
@@ -154,6 +160,7 @@ impl Page {
                 Self::AccountTrial => "Offline account exercise".into(),
                 Self::Guide => "Getting started".into(),
                 Self::Maintenance => "Import and recovery".into(),
+                Self::Repairs => "Check and repair startup".into(),
                 Self::Schemes => "Shortcut schemes".into(),
                 Self::Keys(content) => format!("{} shortcuts", content_en(content)),
                 Self::Gesture(scope, gesture) => {
@@ -173,6 +180,7 @@ impl Page {
             Self::AccountTrial => "离线账号演练".into(),
             Self::Guide => "帮助与入门".into(),
             Self::Maintenance => "资料导入与恢复".into(),
+            Self::Repairs => "检查并修复启动问题".into(),
             Self::Schemes => "快捷键方案".into(),
             Self::Keys(content) => format!("{}快捷键", content_name(content)),
             Self::Gesture(scope, gesture) => format!("{} · {}", content_name(scope), gesture.zh()),
@@ -209,6 +217,9 @@ impl Item {
                     #[cfg(feature = "devtools")]
                     Page::AccountTrial => "offline account exercise 模拟账号",
                     Page::Guide => "help getting started tutorial 引导",
+                    Page::Repairs => {
+                        "safe mode repair startup suspend plugins 安全模式 停用插件 隔离损坏偏好"
+                    }
                     Page::Maintenance => {
                         "import and recovery backup back up restore repair legacy profile location folder queue favorites preferences settings 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记 资料位置 资料目录 备份偏好 备份设置 恢复偏好 恢复设置"
                     }
@@ -259,6 +270,7 @@ impl Item {
             ),
             #[cfg(feature = "devtools")]
             Self::Trial(choice) => (choice.names().0.into(), choice.names().1),
+            Self::Repair(_) => ("核对修复".into(), "review repair"),
             Self::Maintenance(topic) => (topic.title(false).into(), topic.aliases()),
             Self::Feedback => (
                 "离线反馈".into(),
@@ -315,6 +327,7 @@ impl Item {
             Self::LocalRecording(true) => "Resume error counts in this window".into(),
             #[cfg(feature = "devtools")]
             Self::Trial(choice) => choice.names().1.into(),
+            Self::Repair(_) => "Review repair".into(),
             Self::Maintenance(topic) => topic.title(true).into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
@@ -468,6 +481,9 @@ pub(super) fn results(
 ) -> Vec<Candidate> {
     use Command::{OpenFile, OpenFolder, OpenPalette, OpenSettings};
     let mut items = Vec::new();
+    if menu.repair && matches!(page, Page::Commands | Page::Settings | Page::Maintenance) {
+        items.push(Item::Page(Page::Repairs));
+    }
     let settings = |items: &mut Vec<Item>| {
         if available(Command::TogglePause) {
             items.extend([Item::Speed, Item::Audio]);
@@ -576,6 +592,7 @@ pub(super) fn results(
                 }
             }
         }
+        Page::Repairs => {}
         Page::Maintenance => items.extend(super::maintenance::Topic::ALL.map(Item::Maintenance)),
         Page::Schemes => {
             items.extend(Scheme::ALL.map(Item::Scheme));

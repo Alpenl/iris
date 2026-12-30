@@ -9,6 +9,7 @@ use iris_base::rt::CancelToken;
 use iris_data::config::PreferenceBackup;
 
 pub(in crate::ui::palette) enum Choice {
+    Repair(usize),
     CopyGuide(Topic),
     CopyParent {
         owner: (u64, u64),
@@ -27,6 +28,8 @@ impl Choice {
 
     pub(in crate::ui::palette) fn label(&self, en: bool) -> &'static str {
         match (self, en) {
+            (Self::Repair(_), false) => "确认修复",
+            (Self::Repair(_), true) => "Confirm repair",
             (Self::CopyGuide(_), false) => "复制说明",
             (Self::CopyGuide(_), true) => "Copy instructions",
             (Self::CopyParent { .. }, false) => "复制父目录",
@@ -94,6 +97,10 @@ impl Desktop {
     ) {
         let en = self.appearance.english();
         let copy = match choice {
+            Choice::Repair(index) => {
+                self.commit_repair(index, window, cx);
+                return;
+            }
             Choice::CopyGuide(topic) if self.maintenance_access(cx) != Access::Restricted => {
                 topic.instructions(en)
             }

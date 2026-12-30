@@ -221,7 +221,9 @@ impl Snapshot {
     pub fn empty_message(&self) -> Option<&'static str> {
         match self.mode {
             ProfileMode::Private => Some("隐私窗口只使用内置功能，不显示普通资料的插件和授权。"),
-            ProfileMode::Safe => Some("安全模式下插件已暂停。正常启动后可管理插件。"),
+            ProfileMode::Safe => {
+                Some("安全模式下插件已暂停。请在命令面板中选择“检查并修复启动问题”。")
+            }
             ProfileMode::Normal if self.empty && self.directory.is_some() => {
                 Some("这份目录没有条目。")
             }

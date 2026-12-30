@@ -210,6 +210,8 @@ python3 -B scripts/probe_forward_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_workspace_uia.py --ordinary-bin "$ordinary"
 python3 -B tests/probes/media_pressure/run.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_photo_marks_uia.py --ordinary-bin "$ordinary"
+python3 -B scripts/probe_photo_marks_uia.py --ordinary-bin "$ordinary" --defaults
+python3 -B scripts/probe_photo_marks_uia.py --ordinary-bin "$ordinary" --defaults --legacy
 python3 -B scripts/probe_windows_uia.py --bin "$dev" --local-accessibility
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-wayland
@@ -228,7 +230,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - [视频与大图组合试跑](../tests/probes/media_pressure/run.py)只在空闲、无遮挡的 Windows 交互桌面运行。普通程序在独立临时资料中播放 90 秒红蓝交替无声片，三次转发打开 4096×3072 图片。每轮连续缩放 16 次，核对原窗时钟、比例读数和 100%、200% 时同一取样点的实际颜色。关闭图片窗后，系统仍可能短暂合成已关闭图片的红色或蓝色中心条带。先在原窗横向 35%、50%、65% 三点确认同为红色或同为蓝色，才开始连续复查颜色切换、进度和进程资源。其间出现混色立即失败。`sample_ms[17] - sample_ms[16]` 保留最后一次缩放读回至原窗三点确认及状态采样的完整耗时。最后验证资料锁释放。只读取已核实前台目标窗口内未被遮挡的合成色点，期间不要切换窗口。
 - JSON 中 `zoom_ack_ms` 记录发出动作到 UIA 报告比例的时间。`observed_peak` 是各轮缩放采样最大值，`idle` 是至少 1.6 秒恢复观察后的线程、句柄、工作集和私有内存。`rising_after_idle` 指连续三轮递增的项目，需按[性能判定](PERFORMANCE.md)复测。此命令无法证明声音、丢帧、内部积压、任务取消、调度优先级和纹理释放。离线反例用 `python3 -B tests/probes/media_pressure/test_run.py`。
 - Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设。用 Tab 聚焦主题，分别用回车和辅助功能从跟随本窗切到石墨、OLED。另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、名称、旧控件失效和播放进度。配色及恢复后的画面另做目视复核。来源和参考窗只检查入口，跳过系统文件选择器。
-- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。只用自启进程的目录选择器将两张合成静图加入临时普通资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。用“找回原文…”只读预览追加前的初稿，返回后核对旧确认控件失效。重新打开预览并确认另存新草稿。再重启应只有两份已保存作品和一份原文草稿，修订号和正文不变，原文仍可预览且不再提供重复恢复。程序退出释放资料后比较三份 Markdown 原件的身份、时间和内容摘要。未覆盖旧笔记导入、附件导出或写入时强制中断。
+- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。分别用显式资料和隔离 APPDATA 下不带资料参数的默认首启，只用自启进程的目录选择器将两张合成静图加入测试资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。另用 `--legacy` 在登记图片后执行旧标记和目录规则导入，核对重复导入无写入、原件不变，再在窗口回读两张图片。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。用“找回原文…”只读预览追加前的初稿，返回后核对旧确认控件失效。重新打开预览并确认另存新草稿。再重启应只有两份已保存作品和一份原文草稿，修订号和正文不变，原文仍可预览且不再提供重复恢复。程序退出释放资料后比较三份 Markdown 原件的身份、时间和内容摘要。未覆盖旧笔记导入、附件导出或写入时强制中断。
 - Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
@@ -616,7 +618,7 @@ Windows 的 GPUI 示例和播放器均需内嵌第六版系统控件清单。云
 
 用隔离资料测试普通版和开发版。运行 `cargo test --locked -p iris --bin iris startup::forward:: -- --nocapture` 和 `cargo test --locked -p iris --bin iris startup::safe::`。Windows 交互桌面需看到双进程通信完成的记录，非交互环境单独记录覆盖范围。对照两个真实进程投递、无文件启动、另一资料与失效锁。打开文件后继续核对窗口内容和播放。不要将通信确认计作解码通过。
 
-在 Windows 可见桌面上运行 `python -B scripts/probe_recovery_uia.py --bin <普通版可执行文件>`。脚本用新建的测试资料触发两次首窗前配置解析失败。分别检查退出、安全模式、普通重试和重开，观察写回失败提示。资料库在断开前后分别核对收藏、失联筛选、焦点、旧按钮失效、目录授权与重联后播放。使用仅由测试创建的文件，保留独立副本比对。
+在 Windows 可见桌面上运行 `python -B scripts/probe_recovery_uia.py --bin <普通版可执行文件>`。脚本用新建的测试资料触发两次首窗前配置解析失败。分别检查退出、安全模式、普通重试和重开。在安全窗口暂停并定位，通过命令面板停用缺失包的测试选择，再隔离损坏偏好与截断的布局，核对原件、作品、身份和失败计数。另观察写回失败提示。资料库在断开前后分别核对收藏、失联筛选、焦点、旧按钮失效、目录授权与重联后播放。使用仅由测试创建的文件，保留独立副本比对。
 
 ## 主线测试与历史记录
 

@@ -1,5 +1,7 @@
 //! Preference edits are applied to the current document. Only explicitly
 //! changed values are replaced. Device state never enters a preference backup.
+mod recovery;
+pub use recovery::DamagedFile;
 mod selected;
 pub use selected::{PreferenceBackup, PreferenceCopy};
 

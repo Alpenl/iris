@@ -35,7 +35,7 @@ class ProfileTests(unittest.TestCase):
         data = self.index.read_bytes()
         # Anchor the reviewed synthetic inputs independently of the generator.
         self.assertEqual(sha256(data).hexdigest(),
-                         "4414c64d7675d5ba4fa2e37d815e960d5f8d38c1b14bcea00def064221ba7f20")
+                         "59ab0a3f8308ff93dffae91f5d48dfd5c89fbe9665043110d0b1c176d2762d97")
         files = contents(self.source)
         del files["inventory.json"]
         self.assertEqual(json.loads(data)["sha256"], {k: sha256(v).hexdigest() for k, v in files.items()})
@@ -74,7 +74,19 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(bindings["overrides"], {"toggle_loop": "k"})
         self.assertEqual(bindings["extra_bindings"], {"seek_forward": ["d", "alt-d"]})
         self.assertEqual(set(contents(self.base / "portable_data")),
-                         {"settings.conf", "keymap.json", "queue.json", "recent.tsv", "records.tsv"})
+                         {"settings.conf", "keymap.json", "queue.json", "recent.tsv", "records.tsv",
+                          "annotations.json", "folder-skips.json"})
+        marks = json.loads(files["p/annotations.json"])
+        self.assertEqual(sorted(marks), ["file:///iris-fixture/A/clip.mp4", "file:///iris-fixture/B/clip.mp4"])
+        one, two = marks.values()
+        self.assertEqual({point["position_ms"] for point in one["markers"].values()}, {"6400"})
+        self.assertEqual(set(one["markers"]), {"east", "west"})
+        self.assertEqual((one["rating"], two["rating"], two["rejected"]), (4, 1, True))
+        rules = json.loads(files["p/folder-skips.json"])
+        self.assertEqual(rules["folders"], {
+            "/iris-fixture/A": dict(intro_seconds=8, outro_seconds=35),
+            "/iris-fixture/B": dict(intro_seconds=15, outro_seconds=12),
+        })
         for name, data in files.items():
             if not name.startswith("p/"):
                 self.assertNotIn(b"synthetic-private-marker", data)
@@ -94,7 +106,7 @@ class ProfileTests(unittest.TestCase):
     def test_each_case_is_one_independent_mutation(self):
         original = contents(self.profile)
         cases = json.loads(self.index.read_bytes())["cases"]
-        self.assertEqual(set(cases), set("rpdtucxj"))
+        self.assertEqual(set(cases), set("afrpdtucxj"))
         for key, case in cases.items():
             copy = contents(self.source / "cases" / key)
             different = {path for path in original.keys() | copy.keys() if copy.get(path) != original.get(path)}
@@ -206,8 +218,8 @@ class CopyTests(unittest.TestCase):
     def example(self, windows=False):
         uri = "file:///" + ("C:/" if windows else "") + "clips/%23%20%E5%BD%B1%E7%89%87.mp4"
         filename = "C:\\clips\\# 影片.mp4" if windows else "/clips/# 影片.mp4"
-        other = uri.rsplit("/", 1)[0] + "/second.mkv"
-        second = filename.replace("# 影片.mp4", "second.mkv")
+        other = uri.replace("clips/", "other/")
+        second = filename.replace("clips", "other")
         key = uri.encode().hex()
         title = "Private title"
         keys = run.encode(dict(scheme="iris_default", overrides={"toggle_loop": "k"},
@@ -221,6 +233,16 @@ class CopyTests(unittest.TestCase):
             (folder / "records.tsv").write_bytes(
                 f"{key}\t1\t42.500\t120.000\twatched={'ff' * 128}\n".encode())
             (folder / "recent.tsv").write_bytes(f"{key}\t{title.encode().hex()}\n".encode())
+            markers = {key: dict(id=key, position_ms="6400", label=key, color="blue") for key in ("one", "two")}
+            (folder / "annotations.json").write_bytes(run.encode({
+                uri: dict(rating=4, color="green", rejected=False, markers=markers),
+                other: dict(rating=1, color="red", rejected=True, markers={}),
+            }))
+            sep = "\\" if windows else "/"
+            (folder / "folder-skips.json").write_bytes(run.encode(dict(version=1, folders={
+                filename.rsplit(sep, 1)[0]: dict(intro_seconds=8, outro_seconds=35),
+                second.rsplit(sep, 1)[0]: dict(intro_seconds=15, outro_seconds=12),
+            })))
             items = [dict(uri=uri, title=title, kind="video"), dict(uri=other, title="第二段", kind="video")]
             (folder / "queue.json").write_bytes(run.encode(dict(version=1, order="sequential", items=items)))
         (self.copy / "backup.json").write_bytes(run.encode(dict(
@@ -252,6 +274,10 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(report["kind"], "provided-copy")
         self.assertEqual(report["reference_capture"], "unverified")
         self.assertEqual(report["normal"]["queue"], 2)
+        for mode in ("normal", "portable_data"):
+            self.assertEqual(report[mode]["annotations"], 2)
+            self.assertEqual(report[mode]["markers"], 2)
+            self.assertEqual(report[mode]["folder_skips"], 2)
         self.assertEqual(report["normal"]["linked_progress_favorites"], 1)
         self.assertEqual(report["portable_data"]["extra_bindings"], 2)
         self.assertEqual(report["sha256"], {name: sha256(value).hexdigest() for name, value in before.items()})
@@ -288,6 +314,13 @@ class CopyTests(unittest.TestCase):
         backup = json.loads(raw["backup.json"])
         backup["sections"]["settings_conf"] = "private-example"
         cases = [
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"6400"', b'"06400"',1)),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"6400"', b'"6401"',1)),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"green"', b'"unknown"')),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"rejected": true', b'"rejected": false')),
+            ("portable_data/folder-skips.json", raw["portable_data/folder-skips.json"].replace(b'"version": 1',b'"version": 2')),
+            ("normal/folder-skips.json", raw["normal/folder-skips.json"].replace(b'"/other"',b'"/unknown"')),
+            ("normal/folder-skips.json", raw["normal/folder-skips.json"].replace(b'35',b'-1')),
             ("normal/records.tsv", records[:-1]),
             ("normal/records.tsv", records + records),
             ("normal/records.tsv", records[:-1] + b"\tfuture=keep\n"),

@@ -1,8 +1,6 @@
 //! Reuse the app's link/metadata encoders. Only a verified snapshot can
 //! publish, and the picker grants a single previously absent file.
-use super::{
-    Access, DbError, LocalBoxFuture, Markers, Player, Row, Target, digest, profile_error, valid,
-};
+use super::{Access, DbError, LocalBoxFuture, Player, Row, Target, digest, profile_error, valid};
 use iris_base::{
     fs_util::new_file::{NewFile, PendingFile, content_sha256},
     rt::CancelToken,
@@ -86,21 +84,7 @@ impl Row {
         let items = self
             .decode(self.target, player)
             .ok_or(RenderError::Unavailable)?;
-        let mut export = Markers::new(self.target.media, &self.digest, self.duration)
-            .ok_or(RenderError::Unavailable)?;
-        for (index, item) in items.items().iter().enumerate() {
-            if selected.is_some_and(|id| item.id != id) {
-                continue;
-            }
-            let mut mark = item.clone();
-            // Whitespace is valid label data. Only an absent label uses the ordinal.
-            if mark.label.is_empty() {
-                mark.label = format!("Marker {}", index + 1);
-            }
-            if !export.insert(mark) {
-                return Err(RenderError::Unavailable);
-            }
-        }
+        let export = items.for_export(selected);
         let chapters: Vec<_> = chapters
             .iter()
             .filter(|time| selected.is_none() && **time <= self.duration)

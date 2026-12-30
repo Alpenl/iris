@@ -1,3 +1,4 @@
+use super::super::ColorLabel;
 use super::*;
 use iris_core::library::{ContentId, ContentRevision, ProfileId};
 

@@ -50,7 +50,7 @@ impl Target {
     /// User annotations have a separate collection and revision from history.
     pub fn marker_key(self, player: &Player) -> Option<String> {
         self.duration(player)?;
-        Some(self.key("markers"))
+        Some(TimeMarker::key(self.media))
     }
 
     /// Revalidate the exact revision on the profile writer before reading
@@ -127,7 +127,7 @@ impl Target {
                 "" => None,
                 name => Some(ColorLabel::parse(name)?),
             };
-            if !markers.insert(TimeMarker {
+            if !markers.restore(TimeMarker {
                 id,
                 position_ms,
                 label,
@@ -148,18 +148,7 @@ impl Target {
         if !markers.matches(self.media, digest, self.duration(player)?) {
             return None;
         }
-        let mut bytes = vec![1];
-        bytes.extend(digest.as_bytes());
-        bytes.extend(u16::try_from(markers.items().len()).ok()?.to_le_bytes());
-        for marker in markers.items() {
-            bytes.extend(marker.position_ms.to_le_bytes());
-            let color = marker.color.map(ColorLabel::as_str).unwrap_or_default();
-            for field in [marker.id.as_str(), marker.label.as_str(), color] {
-                bytes.extend(u16::try_from(field.len()).ok()?.to_le_bytes());
-                bytes.extend(field.as_bytes());
-            }
-        }
-        Some(bytes)
+        TimeMarker::encode(digest, markers.items())
     }
 }
 

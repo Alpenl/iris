@@ -22,7 +22,7 @@ startup-cancel ControlType.Button 退出 focus=False
 """
 TAB_RETRY = "startup-retry ControlType.Button 重试普通启动 focus=True\n"
 TAB_CANCEL = "startup-cancel ControlType.Button 退出 focus=True\n"
-SAFE = "launch-mode ControlType.StatusBar 安全模式（仅播放） observed\n"
+SAFE = "launch-mode ControlType.StatusBar 安全模式（播放与修复） observed\n"
 PLAYING = "transport ControlType.Button 暂停 focus=True\n"
 PAUSED = "transport ControlType.Button 播放 focus=True\n"
 POSITION = "position ControlType.Slider 播放进度 focus=True\n"
@@ -43,6 +43,16 @@ def transcript(stage, pid=42):
 
 
 class RecoveryReceipts(unittest.TestCase):
+    def test_repair_checks_the_owned_list_and_the_confirmation_document(self):
+        script = probe.repair_helper()
+        self.assertIn("Get-ProfileDialog '检查并修复启动问题'", script)
+        self.assertIn("Get-ProfileDialog '核对修复'", script)
+        self.assertIn("Assert-IrisOwner $doc", script)
+        self.assertIn("Get-IrisTab 'palette-apply' '确认修复'", script)
+        self.assertIn("Test-IrisStatus 'media-status' '已修复。请退出后正常启动。'", script)
+        self.assertIn("Test-IrisRange 'position' 1.5 $true", script)
+        self.assertNotIn("Start-Sleep -Seconds", script)
+
     def test_ordered_observations_belong_to_one_player(self):
         for stage in STAGES:
             report = transcript(stage)
@@ -60,7 +70,7 @@ class RecoveryReceipts(unittest.TestCase):
             ("cancel", "nodes removed", "live 72"),
             ("safe", "focus=True", "focus=False"),
             ("safe", "startup-safe", "startup-retry"),
-            ("safe", "安全模式（仅播放）", "隐私窗口（实验）"),
+            ("safe", "安全模式（播放与修复）", "隐私窗口（实验）"),
             ("safe", "invoked startup-safe", "invoked startup-retry"),
             ("safe", "retired prompt rejected", "retired prompt accepted"),
             ("retry", "重试普通启动", "进入安全模式"),

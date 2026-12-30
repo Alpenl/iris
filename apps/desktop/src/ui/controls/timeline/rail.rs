@@ -211,7 +211,7 @@ impl Rail {
         }
         if let Some(notes) = &self.notes {
             let mut last = -4.;
-            for marker in notes.items() {
+            for marker in notes.playable() {
                 let at = Duration::from_millis(marker.position_ms);
                 let Some(x) = scale.position(at).map(|pos| pos * width) else {
                     continue;

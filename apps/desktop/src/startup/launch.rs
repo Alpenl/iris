@@ -25,7 +25,7 @@ impl Mode {
 
     pub(crate) fn indicator(self) -> Option<&'static str> {
         match self {
-            Self::Safe => Some("安全模式（仅播放）"),
+            Self::Safe => Some("安全模式（播放与修复）"),
             Self::Private => Some("隐私窗口（实验）"),
             _ => None,
         }

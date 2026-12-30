@@ -1,15 +1,9 @@
 //! Validated user markers and exports for a verified media revision.
-use super::{Action, ColorLabel, MediaKey};
+use super::{Action, MediaKey};
 use iris_core::history::{TimeLink, valid_digest};
 use std::{fmt::Write, time::Duration};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TimeMarker {
-    pub id: String,
-    pub position_ms: u64,
-    pub label: String,
-    pub color: Option<ColorLabel>,
-}
+pub use iris_core::history::TimeMarker;
 
 /// IDs survive edits and disambiguate annotations at identical timestamps.
 pub struct Markers {
@@ -20,7 +14,7 @@ pub struct Markers {
 }
 
 impl Markers {
-    pub const LIMIT: usize = 1000;
+    pub const LIMIT: usize = TimeMarker::LIMIT;
 
     pub fn new(key: MediaKey, verified_digest: &str, duration: Duration) -> Option<Self> {
         (valid_digest(verified_digest) && !duration.is_zero()).then(|| Self {
@@ -39,21 +33,30 @@ impl Markers {
         self.key == current && self.digest == verified_digest && self.duration == duration
     }
 
+    /// Duration is a property of the current playback observation, not
+    /// evidence that a saved annotation (possibly from a longer cut) is bad.
+    pub fn playable(&self) -> &[TimeMarker] {
+        &self.sorted[..self
+            .sorted
+            .partition_point(|m| Duration::from_millis(m.position_ms) <= self.duration)]
+    }
+
+    pub fn can_seek(&self, id: &str) -> bool {
+        self.playable().iter().any(|m| m.id == id)
+    }
+
     pub fn insert(&mut self, marker: TimeMarker) -> bool {
+        Duration::from_millis(marker.position_ms) <= self.duration && self.restore(marker)
+    }
+
+    pub(super) fn restore(&mut self, marker: TimeMarker) -> bool {
         if self.sorted.len() >= Self::LIMIT
-            || marker.id.is_empty()
-            || marker.id.len() > 256
-            || !marker
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            || marker.label.len() > 256
+            || !marker.valid_fields()
             || marker
                 .label
                 .chars()
                 .any(|ch| hidden(ch) && !matches!(ch, '\t' | '\n'))
             || self.sorted.iter().any(|m| m.id == marker.id)
-            || Duration::from_millis(marker.position_ms) > self.duration
         {
             return false;
         }
@@ -82,8 +85,22 @@ impl Markers {
     }
 
     pub fn seek(&self, current: MediaKey, id: &str) -> Option<Action> {
-        let marker = self.sorted.iter().find(|m| m.id == id)?;
+        let marker = self.playable().iter().find(|m| m.id == id)?;
         (current == self.key).then(|| Action::Seek(Duration::from_millis(marker.position_ms)))
+    }
+
+    /// Project the already checked record, including out-of-range points.
+    /// Preserve the original ordinal of an unnamed marker on single export.
+    pub fn for_export(mut self, selected: Option<&str>) -> Self {
+        for (index, point) in self.sorted.iter_mut().enumerate() {
+            if point.label.is_empty() {
+                point.label = format!("Marker {}", index + 1);
+            }
+        }
+        if let Some(id) = selected {
+            self.sorted.retain(|m| m.id == id);
+        }
+        self
     }
 
     fn chapters<'a>(&self, input: &[(u64, &'a str)]) -> Vec<(u64, &'a str)> {
@@ -126,6 +143,9 @@ impl Markers {
     }
 
     fn markdown_link(&self, position_ms: u64) -> String {
+        if Duration::from_millis(position_ms) > self.duration {
+            return format!("{} (outside playback duration)", stamp(position_ms));
+        }
         let link = TimeLink {
             position_ms,
             media: Some(self.digest.clone()),

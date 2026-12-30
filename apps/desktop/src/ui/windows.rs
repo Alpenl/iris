@@ -47,6 +47,7 @@ struct Windows {
     startup: Option<startup::safe::Attempt>,
     profile: Option<ProfileClient>,
     selected_portable: Option<bool>,
+    repair: Option<startup::safe::RepairTarget>,
     #[cfg(feature = "devtools")]
     fixture_session: Option<(u64, u64)>,
     history: Option<Rc<RefCell<History>>>,
@@ -59,6 +60,16 @@ struct Windows {
 impl Global for Windows {}
 
 impl Desktop {
+    pub(in crate::ui) fn repair_target(&self, cx: &App) -> Option<startup::safe::RepairTarget> {
+        let windows = cx.try_global::<Windows>()?;
+        (self.mode == startup::Mode::Safe
+            && !windows.quitting
+            && self.profile.is_none()
+            && self.reference.is_none())
+        .then(|| windows.repair.clone())
+        .flatten()
+    }
+
     /// A persistent worker alone is insufficient. It may belong to a fixture
     /// or another window. Never expose a path in the command catalog.
     pub(in crate::ui) fn selected_profile_portable(&self, cx: &App) -> Option<bool> {
@@ -249,6 +260,7 @@ pub fn launch(
                             source_root: super::sources::SourceRoot| {
             let mode = session.scope().mode;
             let associations = session.associations();
+            let repair = session.scope().repair.clone();
             accepting.set(associations);
             let profile = session.client();
             let selected_portable = session
@@ -277,7 +289,7 @@ pub fn launch(
             let plugin_trust = session.take_plugin_trust();
             let warning = match mode {
                 startup::Mode::Normal if profile.is_none() => {
-                    Some("临时资料无法打开，本次不能保存播放进度和窗口布局")
+                    Some("资料无法打开，本次不能保存播放进度和窗口布局")
                 }
                 startup::Mode::Normal if layout.is_none() => {
                     Some("偏好或窗口布局无法读取，本次保留原文件")
@@ -317,6 +329,7 @@ pub fn launch(
                 edits,
                 profile,
                 selected_portable,
+                repair,
                 #[cfg(feature = "devtools")]
                 fixture_session,
                 history,

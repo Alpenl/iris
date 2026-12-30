@@ -74,7 +74,11 @@ impl Panel {
             Button::Previous | Button::Next => {
                 self.neighbor(items, action == Button::Next).is_some()
             }
-            Button::Jump | Button::Scope => self.selected.is_some(),
+            Button::Jump => self
+                .selected
+                .as_deref()
+                .is_some_and(|id| items.can_seek(id)),
+            Button::Scope => self.selected.is_some(),
             Button::Discard => true,
             Button::Retry => items.items().len() < Markers::LIMIT,
             _ => self.selected.is_some() || (self.all && !self.chapters.is_empty()),

@@ -60,6 +60,19 @@ def legacy_files():
         dict(uri=url, title=text, kind="video") for url, text in CLIPS
     ])
     files["queue.json"] = json.dumps(queue, ensure_ascii=False, separators=(",", ":")).encode()
+    # Include physical store lock files, distinct same-name objects and
+    # same-instant markers. Neither directory is granted by this fixture.
+    files["annotations.lock"] = files["folder-skips.lock"] = b""
+    marks = {label: dict(id=label, label=label, color="blue", position_ms="6400")
+             for label in ("east", "west")}
+    files["annotations.json"] = encode({
+        "file:///iris-fixture/A/clip.mp4": dict(rating=4, color="green", rejected=False, markers=marks),
+        "file:///iris-fixture/B/clip.mp4": dict(rating=1, color="red", rejected=True, markers={}),
+    })
+    files["folder-skips.json"] = encode(dict(version=1, folders={
+        "/iris-fixture/A": dict(intro_seconds=8, outro_seconds=35),
+        "/iris-fixture/B": dict(intro_seconds=15, outro_seconds=12),
+    }))
     files["keymap.json"] = encode(dict(scheme="iris_default", overrides={"toggle_loop": "k"},
                                        extra_bindings={"seek_forward": ["d", "alt-d"]}))
     return files
@@ -76,7 +89,7 @@ def corpus():
     # belong in these outputs. The portable settings are independent.
     files["base/backup.json"] = encode(dict(schema_version=1, app_version="0.0.67",
                                              sections=dict(keymap_json=profile["keymap.json"].decode())))
-    for name in ("keymap.json", "records.tsv", "recent.tsv", "queue.json"):
+    for name in ("keymap.json", "records.tsv", "recent.tsv", "queue.json", "annotations.json", "folder-skips.json"):
         files["base/portable_data/" + name] = profile[name]
     files["base/portable_data/settings.conf"] = b"seek_step = 8\n"
     files["base/works/list.m3u8"] = ("#EXTM3U\n" + "".join(
@@ -89,6 +102,10 @@ def corpus():
     blocked = dict(preferences="unfinished", note="unfinished")
     invalid = dict(preferences="legacy", note="ready")
     cases = {
+        "a": ("annotations.json", profile["annotations.json"][:-1], "truncated metadata",
+              dict(annotations="invalid", preserve_original=True)),
+        "f": ("folder-skips.json", profile["folder-skips.json"].replace(b'"version": 1', b'"version": 2'),
+              "unknown folder version", dict(folder_skips="invalid", preserve_original=True)),
         "r": (".iris-profile-restore", b"", "pending restore", blocked),
         "p": (".iris-portable-import", b"", "pending portable import", blocked),
         "d": ("settings.conf", settings + b"seek_step=8\n", "duplicate", invalid),
@@ -115,7 +132,9 @@ def corpus():
             "relations": dict(favorite_recent_and_progress=CLIPS[0][0], position_ms=42500,
                               duration_ms=120000, queue_and_m3u8=[uri for uri, _ in CLIPS],
                               notes_attachment_and_external_jpeg=probe.FRAME_DIGEST),
-            "backup.json": "keymap only", "portable_data": "5 independent files, seek_step 8",
+            "backup.json": "keymap only", "portable_data": "7 independent files, seek_step 8",
+            "annotations": dict(items=2, same_instant=2, position_ms=6400, rejected=1, ratings=[4, 1]),
+            "folder_skips": dict(items=2, intro=[8, 15], outro=[35, 12]),
             "works": "2 external originals, outside profile and backup",
             "preferences": dict(differences=2, omitted=4, repeat="already-matches"),
             "note": dict(issues=1, preserve_original=True, repeat="already-matches"),

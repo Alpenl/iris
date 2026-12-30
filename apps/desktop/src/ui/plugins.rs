@@ -666,3 +666,13 @@ impl Desktop {
         cx.stop_propagation();
     }
 }
+
+pub(super) fn short_release(version: &str) -> bool {
+    // Version is free-form in the manifest. Permit a short numeric release
+    // here, never relay raw build strings, source locations or author data.
+    let parts: Vec<_> = version.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+}

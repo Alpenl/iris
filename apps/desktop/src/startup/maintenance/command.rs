@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path},
 };
 
-const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --backup-preferences DIR, --restore-preferences DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain] or --import-note OLD_DIR STEM";
+const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --backup-preferences DIR, --restore-preferences DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain], --import-annotations OLD_DIR [--explain], --import-folder-skips OLD_DIR [--explain] or --import-note OLD_DIR STEM";
 const BAD_REPLY: &str = "profile maintenance confirmation rejected; preview again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub(super) enum Action<'a> {
     Preferences,
     Favorites,
     Queue,
+    Annotations,
+    FolderSkips,
     Note(&'a str),
 }
 
@@ -31,6 +33,8 @@ impl Action<'_> {
             Self::Preferences => "import-preferences",
             Self::Favorites => "import-favorites",
             Self::Queue => "import-queue",
+            Self::Annotations => "import-annotations",
+            Self::FolderSkips => "import-folder-skips",
             Self::Note(_) => "import-note",
         }
     }
@@ -66,6 +70,8 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         "--import-preferences" => Action::Preferences,
         "--import-favorites" => Action::Favorites,
         "--import-queue" => Action::Queue,
+        "--import-annotations" => Action::Annotations,
+        "--import-folder-skips" => Action::FolderSkips,
         "--import-note" => match rest.get(1).and_then(|s| s.to_str()) {
             Some(stem)
                 if stem == "notes"
@@ -80,8 +86,10 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         },
         _ => return None,
     };
-    let explain = matches!(action, Action::Favorites | Action::Queue)
-        && matches!(rest, [_, option] if option == "--explain");
+    let explain = matches!(
+        action,
+        Action::Favorites | Action::Queue | Action::Annotations | Action::FolderSkips
+    ) && matches!(rest, [_, option] if option == "--explain");
     if rest.len() != 1 + usize::from(explain || matches!(action, Action::Note(_)))
         || !explicit(Path::new(parent))
         || !explicit(Path::new(&rest[0]))
@@ -251,7 +259,12 @@ mod tests {
 
     #[test]
     fn only_the_two_explicit_media_imports_can_request_a_read_only_explanation() {
-        for flag in ["--import-favorites", "--import-queue"] {
+        for flag in [
+            "--import-favorites",
+            "--import-queue",
+            "--import-annotations",
+            "--import-folder-skips",
+        ] {
             let args = ["--profile-dir", PARENT, flag, PARENT, "--explain"].map(OsString::from);
             let parsed = parse(&args).unwrap().unwrap();
             assert!(parsed.explain);

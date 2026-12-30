@@ -123,7 +123,7 @@ impl Desktop {
             if p.fine.is_some() || p.dragged {
                 return None;
             }
-            let mark = scale::nearest(notes.items(), at, p.range.duration, p.width)?;
+            let mark = scale::nearest(notes.playable(), at, p.range.duration, p.width)?;
             let label = if mark.label.trim().is_empty() {
                 a.label("标记", "Marker")
             } else {

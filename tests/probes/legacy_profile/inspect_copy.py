@@ -19,6 +19,7 @@ import run
 
 # Frozen 0.0.67 settings, keymap, store, iris-api/panel, backup and playlist limits.
 PROFILE = {"settings.conf": 2 << 20, "keymap.json": 256 << 10, "records.tsv": 16 << 20,
+           "annotations.json": 16 << 20, "folder-skips.json": 1 << 20,
            "recent.tsv": 4 << 20, "queue.json": 8 << 20, "notes/notes.md": 256 << 10}
 MODES = ("normal", "portable_data")
 FILES = {f"{mode}/{name}": size for mode in MODES for name, size in PROFILE.items()}
@@ -160,6 +161,50 @@ def queue_export(queue, platform):
     return clips, "".join(lines).encode()
 
 
+def metadata(annotations, skips, clips, platform):
+    """Check the requested two-clip exercise, without opening any media paths."""
+    colors = ("red", "orange", "yellow", "green", "blue", "purple", "gray")
+    check(isinstance(annotations, dict) and 2 <= len(annotations) <= 4096
+          and annotations.keys() <= clips, "annotated queue items")
+    check(isinstance(skips, dict) and skips.keys() == {"version", "folders"}
+          and type(skips["version"]) is int and skips["version"] == 1
+          and isinstance(skips["folders"], dict), "folder-skips.json")
+    folders = skips["folders"]
+    names, parents, values, ratings = set(), set(), set(), set()
+    count = rejected = 0
+    together = False
+    for uri, marks in annotations.items():
+        folder, name = local_path(uri, platform).rsplit("\\" if platform == "windows" else "/", 1)
+        names.add(name)
+        parents.add(folder)
+        check(isinstance(marks, dict) and marks.keys() == {"rating", "color", "rejected", "markers"}
+              and type(marks["rating"]) is int and 1 <= marks["rating"] <= 5
+              and marks["color"] in colors and type(marks["rejected"]) is bool
+              and isinstance(marks["markers"], dict) and len(marks["markers"]) <= 1000, "annotations.json")
+        ratings.add(marks["rating"])
+        rejected += marks["rejected"]
+        positions = set()
+        for key, point in marks["markers"].items():
+            check(key and isinstance(point, dict) and point.keys() == {"id", "position_ms", "label", "color"}
+                  and point["id"] == key and isinstance(point["label"], str)
+                  and point["color"] in (*colors, None), "marker")
+            time = point["position_ms"]
+            check(isinstance(time, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", time)
+                  and int(time) < 2 ** 64, "marker position")
+            count += 1
+            together |= time in positions
+            positions.add(time)
+    check(len(names) == 1 and len(parents) == len(annotations) and together and count <= 10000
+          and len(ratings) >= 2 and 0 < rejected < len(annotations), "same name and instant")
+    check(parents == folders.keys(), "folder relations")
+    for rule in folders.values():
+        check(isinstance(rule, dict) and rule.keys() == {"intro_seconds", "outro_seconds"}
+              and all(type(v) is int and 1 <= v <= 65535 for v in rule.values()), "folder bounds")
+        values.add((rule["intro_seconds"], rule["outro_seconds"]))
+    check(len(values) >= 2, "distinct folder skips")
+    return dict(annotations=len(annotations), markers=count, folder_skips=len(folders), rejected=rejected)
+
+
 def profile(data, mode, platform, baseline):
     def read(name):
         return data[f"{mode}/{name}"].decode()
@@ -190,6 +235,8 @@ def profile(data, mode, platform, baseline):
     counts, linked = playback(read("records.tsv"), read("recent.tsv"), platform)
     queue = parse_json(read("queue.json"))
     clips, playlist = queue_export(queue, platform)
+    counts.update(metadata(parse_json(read("annotations.json")), parse_json(read("folder-skips.json")),
+                           clips, platform))
     linked &= clips
     check(linked and read("notes/notes.md").strip(), "no linked progress favorite or general note")
     counts.update(linked_progress_favorites=len(linked), queue=len(queue["items"]), general_notes=1,

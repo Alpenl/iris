@@ -27,6 +27,7 @@ pub(super) enum Intent {
     FolderSkip(crate::ui::skip::Review),
     Resume(crate::progress::Resolution),
     Transfer(Transfer),
+    ApplyingRepair(std::rc::Rc<()>),
     Maintenance,
     MaintenanceAction(Option<Box<super::maintenance::Choice>>),
 }
@@ -182,6 +183,9 @@ impl Desktop {
         else {
             return;
         };
+        if matches!(prompt.intent, Intent::ApplyingRepair(_)) {
+            return;
+        }
         let commit = prompt.apply.as_ref() == Some(origin);
         if commit
             && matches!(
@@ -268,6 +272,10 @@ impl Desktop {
         else {
             return;
         };
+        if matches!(prompt.intent, Intent::ApplyingRepair(_)) {
+            cx.stop_propagation();
+            return;
+        }
         let key = &event.keystroke;
         let m = key.modifiers;
         let plain = !m.platform && !m.control && !m.alt;
@@ -409,7 +417,7 @@ impl Desktop {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button(
+                    .when(!matches!(prompt.intent,Intent::ApplyingRepair(_)), |v| v.child(button(
                         "palette-cancel",
                         if matches!(prompt.intent, Intent::Maintenance) {
                             a.label("返回", "Back")
@@ -417,7 +425,7 @@ impl Desktop {
                             a.label("取消", "Cancel")
                         },
                         &prompt.cancel,
-                    ))
+                    )))
                     .when_some(prompt.apply.as_ref(), |v, focus| {
                         v.child(
                             button("palette-apply", match &prompt.intent {

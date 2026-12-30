@@ -165,11 +165,11 @@ impl Review {
         let (before, after) = (old.outro_seconds, new.outro_seconds);
         if a.english() {
             format!(
-                "Current folder “{folder}” only, excluding subfolders.\nIntro  {from} s → {to} s\nCredits from end  {before} s → {after} s\n\nWhole seconds, rounded down. Zero disables a cut. Intro applies on next open. Credits require uninterrupted playback. Videos with less than one second left between cuts are unaffected. Temporary profiles forget changes on exit."
+                "Current folder “{folder}” only, excluding subfolders.\nIntro  {from} s → {to} s\nCredits from end  {before} s → {after} s\n\nWhole seconds, rounded down. Zero disables a cut. Intro applies on next open. Credits require uninterrupted playback. Videos with less than one second left between cuts are unaffected."
             )
         } else {
             format!(
-                "只应用于当前目录「{folder}」中的视频，不含子目录。\n片头　{from} 秒 → {to} 秒\n片尾倒数　{before} 秒 → {after} 秒\n\n按整秒向下取整，0 秒表示关闭。片头从下次打开起生效，片尾仅在连续播放经过切点时跳过。两段之间不足一秒的视频不跳过。临时资料退出后不保留设置。"
+                "只应用于当前目录「{folder}」中的视频，不含子目录。\n片头　{from} 秒 → {to} 秒\n片尾倒数　{before} 秒 → {after} 秒\n\n按整秒向下取整，0 秒表示关闭。片头从下次打开起生效，片尾仅在连续播放经过切点时跳过。两段之间不足一秒的视频不跳过。"
             )
         }
     }

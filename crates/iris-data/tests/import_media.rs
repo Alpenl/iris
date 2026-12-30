@@ -348,3 +348,187 @@ fn same_named_user_list_is_never_adopted() {
     assert_eq!(db.revision().unwrap(), before);
     assert_eq!(PlaylistStore::catalog(&db).unwrap()[0].rows, 1);
 }
+
+fn original_marks(uri: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        (uri): {"rating":4, "color":"green", "rejected":true,
+                "markers":{"b":{"id":"b","position_ms":"1234","label":"第二","color":"gray"},
+                           "a":{"id":"a","position_ms":"1234","label":"第一","color":null}}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn import_old_annotations_and_folder_rules_once_and_preserve_originals() {
+    use iris_core::{
+        annotations::PhotoMarks,
+        history::{ColorLabel, FolderSkip},
+    };
+    use iris_data::{db::Collection, import::media::Selection::*, library::folders};
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (path, uri, key) = local(&old, &mut db);
+    let directory = path.parent().unwrap();
+    let records = original_marks(&uri);
+    let rules = serde_json::to_vec(&serde_json::json!({"version":1,"folders":{
+        (directory.to_str().unwrap()):{"intro_seconds":24,"outro_seconds":51}
+    }}))
+    .unwrap();
+    for (selection, name, data) in [
+        (Annotations, "annotations", &records),
+        (FolderSkips, "folder-skips", &rules),
+    ] {
+        let p = old.join(format!("{name}.json"));
+        fs::write(p.with_extension("lock"), []).unwrap();
+        fs::write(&p, data).unwrap();
+        let before = db.revision().unwrap();
+        let plan = preview(&old, &db, selection).unwrap();
+        assert_eq!(plan.status(), Status::Ready);
+        assert_eq!(plan.items(), 1);
+        plan.cancel();
+        assert_eq!(db.revision().unwrap(), before);
+        let mut plan = preview(&old, &db, selection).unwrap();
+        assert_eq!(plan.confirm(&mut db), Ok(Outcome::Imported));
+        assert_eq!(db.revision().unwrap(), before + 1);
+        let mut repeat = preview(&old, &db, selection).unwrap();
+        assert_eq!(repeat.confirm(&mut db), Ok(Outcome::AlreadyMatches));
+        assert_eq!(db.revision().unwrap(), before + 1);
+        assert_eq!(&fs::read(p).unwrap(), data);
+    }
+    drop(db);
+    let db = Database::open_current(&profile).unwrap();
+    assert_eq!(
+        db.photo_marks(key).unwrap().value(),
+        PhotoMarks::new(4, Some(ColorLabel::Green), true).unwrap()
+    );
+    let markers = db
+        .get(
+            Collection::TimeMarkers,
+            &format!(
+                "markers/{}/{}/{}",
+                key.profile.0, key.content.0, key.revision.0
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    // Independent reader, checking the bound digest, both IDs and labels
+    // at the same timestamp and their deterministic order after restart.
+    let mut expected = vec![1];
+    let hash = ring::digest::digest(&ring::digest::SHA256, b"first cut");
+    expected.extend(iris_base::text::hex_encode(hash.as_ref()).as_bytes());
+    expected.extend(2u16.to_le_bytes());
+    for fields in [["a", "第一", ""], ["b", "第二", "gray"]] {
+        expected.extend(1234u64.to_le_bytes());
+        for text in fields {
+            expected.extend((text.len() as u16).to_le_bytes());
+            expected.extend(text.as_bytes());
+        }
+    }
+    assert_eq!(markers.value, expected);
+    let id = folders::directory_id(db.profile_id(), directory);
+    let row = db
+        .get(Collection::Progress, &folders::key(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        folders::decode(&id, &row.value),
+        Some(FolderSkip {
+            intro_seconds: 24,
+            outro_seconds: 51
+        })
+    );
+    let other = folders::directory_id(db.profile_id(), &directory.join("sub"));
+    assert!(
+        db.get(Collection::Progress, &folders::key(&other))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(path).unwrap(), b"first cut");
+}
+
+#[test]
+fn metadata_preview_cannot_overwrite_a_changed_target_or_partially_publish() {
+    use iris_data::{
+        db::{Change, Collection},
+        import::media::Selection::*,
+    };
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (_, uri, key) = local(&old, &mut db);
+    let file = old.join("annotations.json");
+    fs::write(file.with_extension("lock"), []).unwrap();
+    let original = original_marks(&uri);
+    fs::write(&file, &original).unwrap();
+    let mut plan = preview(&old, &db, Annotations).unwrap();
+    let rev = db.revision().unwrap();
+    fs::write(&file, b"{}").unwrap();
+    assert_eq!(plan.confirm(&mut db), Err(ImportError::SourceChanged));
+    for invalid in [b"{".as_slice(),br#"{"x":{"rating":6,"rejected":true,"markers":{}}}"#,
+        br#"{"x":{"rating":1,"rejected":false,"extra":true,"markers":{}}}"#,
+        br#"{"x":{"rating":1,"rejected":false,"markers":{"a":{"label":"x","position_ms":"02","id":"a"}}}}"#,
+        br#"{"x":{"rating":1,"rejected":false,"markers":{"a":{"label":"x","position_ms":"0","id":"b"}}}}"#] {
+        fs::write(&file,invalid).unwrap();
+        assert!(matches!(preview(&old,&db,Annotations),Err(ImportError::InvalidSource)));
+    }
+    let mut mixed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    mixed["file:///never-granted/no.mp4"] = mixed[&uri].clone();
+    fs::write(&file, mixed.to_string()).unwrap();
+    let mut plan = preview(&old, &db, Annotations).unwrap();
+    assert_eq!(plan.unmatched(), 1);
+    assert_eq!(plan.confirm(&mut db), Err(ImportError::Conflict));
+    assert_eq!(db.revision().unwrap(), rev);
+    fs::write(&file, &original).unwrap();
+    let mut stale = preview(&old, &db, Annotations).unwrap();
+    let mkey = format!(
+        "markers/{}/{}/{}",
+        key.profile.0, key.content.0, key.revision.0
+    );
+    db.commit(
+        db.session_id(),
+        &[Change {
+            collection: Collection::TimeMarkers,
+            key: &mkey,
+            expected: None,
+            value: b"future data",
+        }],
+    )
+    .unwrap();
+    assert_eq!(stale.confirm(&mut db), Err(ImportError::TargetChanged));
+    assert_eq!(
+        preview(&old, &db, Annotations).unwrap().confirm(&mut db),
+        Err(ImportError::Conflict)
+    );
+    assert_eq!(
+        db.get(Collection::TimeMarkers, &mkey)
+            .unwrap()
+            .unwrap()
+            .value,
+        b"future data"
+    );
+    assert_eq!(db.photo_marks(key).unwrap().value().rating(), 0);
+}
+
+#[test]
+fn an_offline_parent_is_reported_once_and_never_grants_path_access() {
+    use iris_data::import::media::Selection::FolderSkips;
+    let (_tmp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (path, _, _) = local(&old, &mut db);
+    let parent = path.parent().unwrap();
+    let rules = serde_json::to_vec(&serde_json::json!({"version":1,"folders":{
+        (parent.to_str().unwrap()):{"intro_seconds":8,"outro_seconds":10}
+    }}))
+    .unwrap();
+    fs::write(old.join("folder-skips.lock"), []).unwrap();
+    fs::write(old.join("folder-skips.json"), &rules).unwrap();
+    let mut library = LibraryIndex::open(&db).unwrap();
+    assert_eq!(preview(&old, &db, FolderSkips).unwrap().offline(), 0);
+    library
+        .disconnect(&mut db, library.revision(), parent)
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    let mut offline = preview(&old, &db, FolderSkips).unwrap();
+    assert_eq!((offline.offline(), offline.items()), (1, 1));
+    assert_eq!(offline.confirm(&mut db), Ok(Outcome::Imported));
+    assert!(!path.exists());
+}

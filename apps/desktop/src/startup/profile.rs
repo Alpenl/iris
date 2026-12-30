@@ -22,7 +22,7 @@ const MARKER: &str = "restart.fixture";
 const PREFIX: &str = "iris-next-restart-";
 
 pub(crate) struct Persistent {
-    parent: PathBuf,
+    pub(super) parent: PathBuf,
     pub(crate) portable: bool,
     pub(crate) action: Action,
 }
@@ -69,7 +69,75 @@ pub(super) fn checked_parent(path: &Path) -> io::Result<PathBuf> {
     Ok(parent)
 }
 
+/// Resolve the development channel only. Do not reuse the published
+/// player's environment overrides, portable detection or profile name.
+pub(super) fn default_directory() -> io::Result<PathBuf> {
+    let variable = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+    };
+    #[cfg(target_os = "macos")]
+    let dir = variable("HOME")?.join("Library/Application Support/Iris Next Dev");
+    #[cfg(windows)]
+    let dir = variable("APPDATA")?.join("Iris Next Dev");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let dir = match std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        Some(_) => variable("XDG_CONFIG_HOME")?,
+        None => variable("HOME")?.join(".config"),
+    }
+    .join("io.github.alpenl.iris-next.dev");
+    #[cfg(feature = "devtools")]
+    let dir = dir.join("devtools");
+    Ok(dir)
+}
+
+fn ensure_parent(dir: &Path) -> io::Result<PathBuf> {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // Validate each existing ancestor before creating any child. An
+    // already occupied or incomplete Next root is handled by Profile.
+    for path in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && !fs_util::is_symlink_or_reparse(&meta) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                checked_parent(parent)?;
+                let builder = &mut std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if let Err(e) = builder.create(path)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                checked_parent(path)?;
+            }
+            Err(e) => return Err(e),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    checked_parent(dir)
+}
+
 impl Persistent {
+    pub(super) fn standard(dir: &Path) -> io::Result<Self> {
+        Ok(Self {
+            parent: ensure_parent(dir)?,
+            portable: false,
+            action: Action::Window,
+        })
+    }
+
     fn select(target: Target, action: Action) -> io::Result<Self> {
         let (parent, portable) = match target {
             Target::Directory(path) => (checked_parent(&path)?, false),
@@ -155,7 +223,7 @@ impl Scope {
         if let Some(fixture) = &self.fixture {
             return fixture.verify().ok();
         }
-        Some(self.directory.path().to_owned())
+        None
     }
 }
 
@@ -247,6 +315,7 @@ mod tests {
             owner,
             directory,
             persistent: None,
+            repair: None,
             #[cfg(feature = "devtools")]
             fixture: None,
         };

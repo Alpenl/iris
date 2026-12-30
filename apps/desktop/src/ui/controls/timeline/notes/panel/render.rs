@@ -114,7 +114,13 @@ impl Desktop {
         };
         let start = index.saturating_sub(1).min(marks.len().saturating_sub(3));
         for (ordinal, mark) in marks.iter().enumerate().skip(start).take(3) {
-            let text = description(a, mark, ordinal, marks.len());
+            let mut text = description(a, mark, ordinal, marks.len());
+            if ordinal >= items.playable().len() {
+                text.push_str(a.label(
+                    " · 超出当前时长，仅可导出",
+                    " · Outside playback duration, export only",
+                ));
+            }
             let selected = ordinal == index;
             let id = SharedString::from(format!("marker-item-{}", mark.id));
             let mut option = div()

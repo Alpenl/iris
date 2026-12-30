@@ -1,5 +1,6 @@
 //! Local index adapter. The caller selects a directory and supplies its
 //! authorized media entries. No recursive discovery or reading stored paths.
+pub mod folders;
 use crate::db::{Change, Collection, Database, DbError, Record};
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse, open_stamped_file};
 use iris_base::rt::CancelToken;

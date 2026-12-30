@@ -236,14 +236,20 @@ pub struct SelectedRelease {
     source: VerifiedSource,
     sha256: [u8; 32],
     pinned: bool,
+    suspended: bool,
     owner: Arc<()>,
     record_stamp: FileStamp,
 }
 
 impl SelectedRelease {
     pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
-        self.id() == registration.id()
+        !self.suspended
+            && self.id() == registration.id()
             && registration.installed(&self.owner, self.record_stamp, self.sha256)
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.suspended
     }
 
     pub fn same_selection(&self, other: &Self) -> bool {
@@ -254,6 +260,7 @@ impl SelectedRelease {
             && self.source == other.source
             && self.sha256 == other.sha256
             && self.pinned == other.pinned
+            && self.suspended == other.suspended
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -301,7 +308,8 @@ impl InstalledPackage {
     }
 
     pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
-        Arc::ptr_eq(&self.owner, &selection.owner)
+        !selection.suspended
+            && Arc::ptr_eq(&self.owner, &selection.owner)
             && self.record_stamp == selection.record_stamp
             && self.manifest().id == selection.id
             && self.manifest().version == selection.version
@@ -320,6 +328,7 @@ impl InstalledPackage {
                 source: self.package.source,
                 sha256: self.package.sha256,
                 pinned: self.pinned,
+                suspended: false,
                 owner: self.owner,
                 record_stamp: self.record_stamp,
             },

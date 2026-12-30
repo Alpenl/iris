@@ -1,4 +1,4 @@
-//! Explicit persistent profiles only. The ordinary writer election happens
+//! Persistent ordinary profiles only. The ordinary writer election happens
 //! first. A secondary process can request a local open but never takes a
 //! second writer lease, discovers another profile or controls a player.
 use super::{Mode, ProfileAction, Scope};

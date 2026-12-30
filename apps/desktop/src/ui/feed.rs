@@ -1,4 +1,4 @@
-//! The sample is available only in ordinary temporary profiles. Neither
+//! The sample is available only in ordinary windows. Neither
 //! opening a view nor browsing its rows starts or replaces a playback queue.
 mod clip;
 mod draft;

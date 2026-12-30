@@ -71,8 +71,9 @@ class MaintenanceTests(unittest.TestCase):
         player = self.player
         probe.legacy_source(player.old)
         before = probe.snapshot(player.case)
-        records, queue = probe.media_samples(player.old)
-        for sample, flag in ((records, "--import-favorites"), (queue, "--import-queue")):
+        annotations, folders, records, queue = probe.media_samples(player.old)
+        for sample, flag in ((annotations, "--import-annotations"), (folders, "--import-folder-skips"),
+                             (records, "--import-favorites"), (queue, "--import-queue")):
             self.assertEqual(player.args(sample.action), ["--profile-dir", player.parent, flag, player.old])
         self.assertEqual(records.name, "records.tsv")
         self.assertEqual(queue.name, "queue.json")
@@ -80,6 +81,10 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(rest, b"1\t42.500\t120.000\n")
         self.assertEqual(records.empty, key + b"\t0\t42.500\t120.000\n")
         uri = (player.old / "未登记 #1.mkv").as_uri()
+        self.assertEqual(json.loads(annotations.selected), {
+            uri: dict(rating=4, color="green", rejected=True, markers={})})
+        self.assertEqual(json.loads(folders.selected), dict(version=1, folders={
+            str(player.old): dict(intro_seconds=10, outro_seconds=15)}))
         self.assertEqual(key, uri.encode().hex().encode())
         self.assertIn("%20%23", uri)
         item = dict(uri=uri, title="Clip", kind="video")

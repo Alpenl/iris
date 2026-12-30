@@ -99,14 +99,20 @@ impl Session {
             settings: Settings::default(),
         };
         let Some(parent) = session.scope.profile_parent() else {
-            if explicit {
+            if explicit || session.scope.mode == Mode::Normal {
                 session.finish()?;
                 return Err("selected profile ownership changed");
             }
             return Ok(session);
         };
         let location = if let Some(profile) = reserved {
-            Location::Reserved(Some(Box::new(profile)))
+            Location::Reserved {
+                profile: Some(Box::new(profile)),
+                initialize: session
+                    .startup
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.initialize),
+            }
         } else if let Some(selected) = &session.scope.persistent {
             let portable = selected.portable;
             match selected.action {
@@ -133,7 +139,10 @@ impl Session {
                 Location::Temporary(parent)
             }
             #[cfg(not(feature = "devtools"))]
-            Location::Temporary(parent)
+            {
+                session.finish()?;
+                return Err("ordinary launch requires a selected profile");
+            }
         };
         // Verification and initialization must still reject malformed layouts.
         let prepare = if session.scope.mode == Mode::Normal
@@ -156,7 +165,7 @@ impl Session {
                 }
                 session.settings = settings;
             }
-            Err(error) if explicit => {
+            Err(error) => {
                 let initializing = session
                     .scope
                     .persistent
@@ -184,7 +193,6 @@ impl Session {
                     _ => "temporary profile cannot be reopened",
                 });
             }
-            Err(_) => {}
         }
         if let Some(client) = session.client()
             && let Some((service, inbox)) = forward::listen(&session.scope, client).await
@@ -232,7 +240,7 @@ impl Session {
         Some((self.settings.base?, self.settings.preferences.clone()?))
     }
 
-    /// The persistent settings UI exists only for an explicitly reopened
+    /// The persistent settings UI exists only for an
     /// ordinary profile. The diagnostic fixture has its own command path.
     pub(super) fn editable_revision(&self) -> Option<iris_data::config::Revision> {
         if self.scope.persistent.as_ref()?.action != ProfileAction::Window {
@@ -459,25 +467,48 @@ mod tests {
     }
 
     #[test]
-    fn normal_windows_share_one_temporary_database_per_launch() {
-        let scope = Scope::acquire(Mode::Normal).unwrap();
-        let root = scope.profile_parent().unwrap();
-        let mut session = block_on(Session::activate(scope)).unwrap();
-        assert!(session.editable_revision().is_none());
-        let client = session.client().unwrap();
-        let second = session.client().unwrap();
-        assert_eq!(client.session_id(), second.session_id());
-        assert!(session.take_layout().is_some());
-        assert!(session.take_layout().is_none());
-        let pending = client
-            .submit(|db| db.profile().root().unwrap().to_owned())
+    fn default_window_keeps_a_saved_note_across_two_launches() {
+        use crate::startup::safe::{Choice, Review};
+        use iris_data::annotations::Draft;
+        use iris_plugin_host::highlights::NoteTarget;
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path().canonicalize().unwrap().join("Next");
+        let open = || {
+            let scope = Scope::acquire(Mode::Normal)
+                .unwrap()
+                .select(None, &[])
+                .unwrap();
+            let review = Review::inspect_in(scope, &dir).unwrap();
+            block_on(Session::start(
+                review.choose(Choice::Automatic).unwrap().unwrap(),
+            ))
+            .unwrap()
+        };
+        let first = open();
+        let client = first.client().unwrap();
+        let write = client
+            .submit(|db| {
+                let mut draft = Draft::new(db, NoteTarget::General).unwrap();
+                draft.markdown = "保留这份笔记".into();
+                draft.save(db).unwrap().id()
+            })
             .unwrap();
-        assert_eq!(
-            block_on(pending.recv()).unwrap(),
-            root.canonicalize().unwrap().join("iris-next")
-        );
-        session.finish().unwrap();
-        assert!(second.submit(|_| ()).is_err());
+        let id = block_on(write.recv()).unwrap();
+        first.finish().unwrap();
+        let second = open();
+        let client = second.client().unwrap();
+        let read = client
+            .submit(move |db| db.note(id).map(|n| n.markdown().to_owned()))
+            .unwrap();
+        assert_eq!(block_on(read.recv()).unwrap().unwrap(), "保留这份笔记");
+        second.finish().unwrap();
+    }
+
+    #[test]
+    fn an_unselected_normal_session_cannot_write_works_to_temporary_storage() {
+        let scope = Scope::acquire(Mode::Normal).unwrap();
+        let root = scope.temporary_root();
+        assert!(block_on(Session::activate(scope)).is_err());
         assert!(!root.exists());
     }
 

@@ -44,7 +44,7 @@ impl Desktop {
             _ => return None,
         };
         let notes = self.timeline_notes()?;
-        let marker = scale::adjacent(notes.items(), self.player.state().position, forward)?;
+        let marker = scale::adjacent(notes.playable(), self.player.state().position, forward)?;
         notes.seek(self.current_progress()?.media, &marker.id)
     }
 
@@ -84,7 +84,7 @@ impl Desktop {
                 return None;
             }
             let notes = self.timeline_notes()?;
-            let mark = scale::nearest(notes.items(), p.at(), p.range.duration, p.width)?;
+            let mark = scale::nearest(notes.playable(), p.at(), p.range.duration, p.width)?;
             Some(mark.id.clone())
         });
     }
@@ -98,7 +98,12 @@ impl Desktop {
             return None;
         }
         let notes = self.timeline_notes()?;
-        let mark = scale::nearest(notes.items(), p.range.at(ratio?), p.range.duration, p.width)?;
+        let mark = scale::nearest(
+            notes.playable(),
+            p.range.at(ratio?),
+            p.range.duration,
+            p.width,
+        )?;
         if mark.id != id {
             return None;
         }

@@ -5,6 +5,7 @@ The two startup failures come from real preference parsing before a window
 can be acknowledged. No startup counter is seeded or patched by this probe.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -108,7 +109,7 @@ MAIN = r"""
             throw 'main window changed'
         }
         if ($scenario -cin 'safe', 'cli') {
-            Test-IrisStatus 'launch-mode' '安全模式（仅播放）'
+            Test-IrisStatus 'launch-mode' '安全模式（播放与修复）'
         } elseif (Find-IrisNode 'launch-mode') { throw 'restricted retry' }
         foreach ($id in 'startup-safe', 'startup-retry', 'startup-cancel', 'startup-recovery') {
             if (Find-IrisNode $id) { throw 'retained prompt' }
@@ -170,6 +171,48 @@ def helper(*, closing=False):
     return script.replace(profile.PROFILE, action + MAIN)
 
 
+def repair_helper():
+    # Use the normal, owner-checked panel driver in the safe playback window.
+    before = profile.PROFILE.index("    function Get-ProfileDialog(")
+    after = profile.PROFILE.index("    function Get-ProfileReturn(")
+    action = "\n    $scenario = 'safe'\n    $privateMode = $false\n" + PROMPT
+    action += profile.PROFILE[before:after] + r"""
+    Test-IrisStatus 'launch-mode' '安全模式（播放与修复）'
+    $pause = Pause-IrisTrack
+    Test-IrisRange 'position' 1.5 $true
+    $open = Get-IrisFocus 'open-palette' '命令面板' $true
+    Invoke-IrisButton $open
+    $commands = Get-ProfileDialog '命令面板'
+    $repair = Get-ProfileResult $commands '修复启动' 'palette-repairs' '检查并修复启动问题'
+    Invoke-IrisButton $repair
+    $page = Get-ProfileDialog '检查并修复启动问题'
+    $label = if ($env:IRIS_UIA_REPAIR -ceq 'suspend') { '停用 demo.viewer 0.0.1' }
+             elseif ($env:IRIS_UIA_REPAIR -ceq 'layout') { '隔离损坏的 window-layout.json' }
+             else { '隔离损坏的 settings.toml' }
+    $id = if ($env:IRIS_UIA_REPAIR -ceq 'suspend') { 'repair-1' } else { 'repair-0' }
+    $row = Get-ProfileResult $page $label $id $label
+    Invoke-IrisButton $row
+    $review = Get-ProfileDialog '核对修复'
+    $doc = Wait-Iris 'review-document' {
+        $node = Find-IrisNode 'palette-review' $review
+        if ($node -and $node.Current.HasKeyboardFocus) { $node }
+    }
+    Assert-IrisOwner $doc
+    $text = $doc.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
+    if (!$text.IsReadOnly -or ($text.Value -split '\r?\n')[0] -cne $label) { throw 'wrong repair' }
+    $script:focused = $doc
+    $null = Get-IrisTab 'palette-cancel' '取消'
+    $apply = Get-IrisTab 'palette-apply' '确认修复'
+    Invoke-IrisButton $apply
+    Test-IrisStatus 'media-status' '已修复。请退出后正常启动。'
+    Test-IrisStatus 'launch-mode' '安全模式（播放与修复）'
+    $pause = Get-IrisFocus 'transport' '播放' $true
+"""
+    script = profile.helper().replace(profile.PROFILE, action)
+    return script.replace("if (!$script:foreground -and $id -ne 'transport')",
+                          "if (!$script:foreground -and $id -cnotin 'transport','startup-safe')")
+
+
 def validate(pid, stage, output):
     if stage not in ("cancel", "safe", "retry", "reopen", "cli"):
         raise RuntimeError("invalid recovery stage")
@@ -204,7 +247,7 @@ def validate(pid, stage, output):
 def _playback(stage, *, opening):
     rows = []
     if stage in ("safe", "cli"):
-        rows.append("launch-mode ControlType.StatusBar 安全模式（仅播放） observed")
+        rows.append("launch-mode ControlType.StatusBar 安全模式（播放与修复） observed")
     if opening:
         rows += ["transport ControlType.Button 暂停 focus=True", "transport ControlType.Button 播放 focus=True"]
     return rows + [
@@ -326,10 +369,61 @@ class Recovery(restart.Player):
         if any(self.root.glob("iris-next-dev-*")):
             raise RuntimeError("unreleased temporary profile")
 
+    def repair(self):
+        plugins = self.selected / "plugins"
+        plugins.mkdir()
+        selection = plugins / "demo.viewer.json"
+        selection.write_text(json.dumps(dict(
+            id="demo.viewer", current="0.0.1", pinned=False,
+            source=dict(publisher="example", repository="example/demo", official=False),
+            versions={"0.0.1": [5] * 32}
+        )), encoding="ascii")
+        original = self.root / "invalid.toml"
+        damaged = original.read_bytes()
+        settings = self.selected / "settings.toml"
+        original.rename(settings)
+        work = self.selected / "work.txt"
+        work.write_bytes(b"keep")
+        layout = self.selected / "window-layout.json"
+        for goal in ("suspend", "settings", "layout"):
+            if goal == "layout":
+                with layout.open("xb") as stream:
+                    stream.write(b"{")
+                self.run("--profile-dir", self.parent, "--verify-profile", rejected=True)
+            player = subprocess.Popen([self.binary, "--profile-dir", self.parent, self.root / "clip.y4m"],
+                                      cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                env = dict(self.env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_REPAIR=goal, IRIS_UIA_M2="1")
+                shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", repair_helper()]
+                try:
+                    report = profile._command(command, self.root, env, 45)
+                except RuntimeError as error:
+                    raise RuntimeError(f"repair {goal} failed ({error})") from None
+                restart.require(player.wait(timeout=3) == 0 and report.splitlines()[-1] == f"{player.pid} nodes removed",
+                                "repair window failed to close")
+            finally:
+                if player.poll() is None:
+                    player.kill()
+                    player.wait(timeout=5)
+            self.record(2)
+            restart.require(json.loads(selection.read_bytes())["suspended"] is True, "missing suspension")
+            restart.require(work.read_bytes() == b"keep", "work changed")
+            if goal == "suspend":
+                restart.require(settings.read_bytes() == damaged, "suspension touched settings")
+        saved, = self.selected.glob("recovery-*/settings.toml")
+        restart.require(saved.read_bytes() == damaged and not settings.exists(), "settings not preserved")
+        saved_layout, = self.selected.glob("recovery-*/window-layout.json")
+        restart.require(saved_layout.read_bytes() == b"{" and not layout.exists(), "layout not preserved")
+        self.verify()
+
     def exercise(self):
         identity = self.fail_twice()
         profile.base.write_clip(self.root / "clip.y4m")
         for stage in ("cancel", "safe", "cli", "retry", "reopen"):
+            if stage == "retry":
+                self.repair()
             self.window(stage)
             restart.snapshot(self.parent)
             restart.require((self.selected / "profile.id").read_bytes() == identity,
@@ -344,7 +438,7 @@ def run(binary: Path):
         root = Path(temp).resolve()
         env = profile.base.environment("windows", root, os.environ)
         Recovery(binary, root, env).exercise()
-    print("Verified two failed starts, cancel, safe playback, CLI safe mode, normal retry and restart")
+    print("Verified two failed starts, cancel, safe playback, CLI safe mode, suspension, preservation, normal retry and restart")
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ fn only_a_successful_ordinary_window_resets_its_own_profile() {
 }
 
 #[test]
-fn maintenance_restricted_and_temporary_windows_neither_count_nor_reset() {
+fn maintenance_and_restricted_windows_neither_count_nor_reset() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     Profile::create(&root, ProfileMode::Normal, false).unwrap();
@@ -75,7 +75,6 @@ fn maintenance_restricted_and_temporary_windows_neither_count_nor_reset() {
         scope(&root, Some("--init-profile")),
         scope(&root, Some("--verify-profile")),
         Scope::acquire(Mode::Safe).unwrap(),
-        Scope::acquire(Mode::Normal).unwrap(),
         Scope::acquire(Mode::Private).unwrap(),
         #[cfg(feature = "devtools")]
         Scope::acquire(Mode::Probe).unwrap(),
@@ -206,18 +205,40 @@ fn only_a_busy_owner_can_receive_an_open_and_the_second_process_never_records_an
     let root = temp.path().canonicalize().unwrap();
     Profile::create(&root, ProfileMode::Normal, false).unwrap();
     interrupted(&root);
-    let primary = Review::inspect_open(scope(&root, None), || false, |_| panic!("unlocked"))
-        .unwrap()
-        .unwrap();
-    let delivered = Review::inspect_open(scope(&root, None), || false, |_| Some(Ok(()))).unwrap();
+    let primary = Review::inspect_open(
+        scope(&root, None),
+        || false,
+        || unreachable!(),
+        |_| panic!("unlocked"),
+    )
+    .unwrap()
+    .unwrap();
+    let delivered = Review::inspect_open(
+        scope(&root, None),
+        || false,
+        || unreachable!(),
+        |_| Some(Ok(())),
+    )
+    .unwrap();
     assert!(delivered.is_none());
     assert_eq!(
-        Review::inspect_open(scope(&root, None), || false, |_| Some(Err("no receipt"))).err(),
+        Review::inspect_open(
+            scope(&root, None),
+            || false,
+            || unreachable!(),
+            |_| Some(Err("no receipt"))
+        )
+        .err(),
         Some("no receipt")
     );
-    let safe = Review::inspect_open(scope(&root, None), || true, |_| panic!("safe mode"))
-        .unwrap()
-        .unwrap();
+    let safe = Review::inspect_open(
+        scope(&root, None),
+        || true,
+        || unreachable!(),
+        |_| panic!("safe mode"),
+    )
+    .unwrap()
+    .unwrap();
     safe.choose(Choice::Cancel).unwrap();
     primary.choose(Choice::Cancel).unwrap();
     let next = inspect(&root);
@@ -225,4 +246,53 @@ fn only_a_busy_owner_can_receive_an_open_and_the_second_process_never_records_an
     next.choose(Choice::Cancel).unwrap();
     interrupted(&root);
     assert_eq!(inspect(&root).offer(), Some(Offer::Repeated));
+}
+
+#[test]
+fn default_failures_use_the_same_record_and_safe_repair_keeps_the_lease_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap().join("Next");
+    let review = || Review::inspect_in(Scope::acquire(Mode::Normal).unwrap(), &parent).unwrap();
+    for first in [true, false] {
+        let start = review().choose(Choice::Automatic).unwrap().unwrap();
+        assert_eq!(start.reserved.unwrap().1.initialize, first);
+        start.scope.finish().unwrap();
+    }
+    let failed = review();
+    assert_eq!(failed.offer(), Some(Offer::Repeated));
+    let safe = failed.choose(Choice::Safe).unwrap().unwrap();
+    assert!(safe.scope.profile_parent().is_none());
+    let target = safe.scope.repair.as_ref().unwrap();
+    let owner = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let id = owner.id();
+    assert!(target.acquire().is_err());
+    drop(owner);
+    assert_eq!(target.acquire().unwrap().id(), id);
+    assert_eq!(review().offer(), Some(Offer::Repeated));
+    fs::rename(parent.join("iris-next"), parent.join("first")).unwrap();
+    Profile::create(&parent, ProfileMode::Normal, false).unwrap();
+    assert!(target.acquire().is_err());
+    safe.scope.finish().unwrap();
+}
+
+#[test]
+fn damaged_or_aliased_defaults_are_never_adopted_or_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = root.join("Next");
+    fs::write(&file, b"preserve").unwrap();
+    let inspect = |p: &Path| Review::inspect_in(Scope::acquire(Mode::Normal).unwrap(), p);
+    assert!(inspect(&file).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"preserve");
+    let profile = root.join("iris-next");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("work"), b"preserve").unwrap();
+    assert!(inspect(&root).is_err());
+    assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        assert!(inspect(&root.join("alias/new")).is_err());
+        assert!(!root.join("new").exists());
+    }
 }

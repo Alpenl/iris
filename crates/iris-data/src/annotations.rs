@@ -102,12 +102,7 @@ impl MarkSnapshot {
         let mut versions = self.versions;
         let version = &mut versions[field(change.target())];
         *version = version.checked_add(1).ok_or(DbError::Limit)?;
-        let bytes = encode(&StoredMarks {
-            rating: marks.rating(),
-            color: marks.color().map(|c| c.as_str().to_owned()),
-            rejected: marks.rejected(),
-            versions,
-        })?;
+        let bytes = encode_marks(marks, versions)?;
         let revision = db.commit(
             self.session,
             &[Change {
@@ -126,7 +121,16 @@ impl MarkSnapshot {
     }
 }
 
-fn mark_key(media: MediaKey) -> String {
+pub(crate) fn encode_marks(marks: PhotoMarks, versions: [u64; 3]) -> Result<Vec<u8>> {
+    encode(&StoredMarks {
+        rating: marks.rating(),
+        color: marks.color().map(|c| c.as_str().to_owned()),
+        rejected: marks.rejected(),
+        versions,
+    })
+}
+
+pub(crate) fn mark_key(media: MediaKey) -> String {
     format!("{}.{}", media.content.0, media.revision.0)
 }
 

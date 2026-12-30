@@ -56,6 +56,8 @@ OPTIONS = {
     "import-note": "--import-note",
     "import-favorites": "--import-favorites",
     "import-queue": "--import-queue",
+    "import-annotations": "--import-annotations",
+    "import-folder-skips": "--import-folder-skips",
 }
 ERRORS = {
     "busy": b"busy, close the other instance and retry",
@@ -110,7 +112,13 @@ def media_samples(folder):
     item = {"uri": uri, "title": "Clip", "kind": "video"}
     queue = dict(version=1, order="sequential", items=[item, item])
     encoded = json.dumps(queue).encode()
+    marks = json.dumps({uri: dict(rating=4, color="green", rejected=True, markers={})}).encode()
+    rules = json.dumps(dict(version=1, folders={str(folder): dict(intro_seconds=10, outro_seconds=15)})).encode()
     return (
+        MediaSample("import-annotations", "annotations.json", marks, b"{}",
+                    (marks[:-1], marks.replace(b"green", b"invalid"))),
+        MediaSample("import-folder-skips", "folder-skips.json", rules, b'{"version":1,"folders":{}}',
+                    (rules[:-1], rules.replace(b'"version": 1', b'"version": 2'))),
         MediaSample("import-favorites", "records.tsv", record, record.replace(b"\t1\t", b"\t0\t"),
                     (record[:-1] + b"\tunknown\n", record + record, record[:-5])),
         MediaSample("import-queue", "queue.json", encoded, json.dumps(dict(queue, items=[])).encode(),
@@ -176,7 +184,7 @@ def check_originals(folder, expected):
                 "original bytes changed")
 
 
-def review(player, args, action, preview, *, completed=None, decision="confirm", between=None):
+def review(player, args, action, preview, *, completed=None, decision="confirm", between=None, watch=()):
     """Validate a fresh preview on the same pipe that supplies the decision.
 
     The test can replace an input between preview and confirmation. The player
@@ -185,7 +193,10 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
     stale = decision == "confirm" and completed is None
     require(decision == "confirm" or completed is None, "unexpected completion for a rejected decision")
     require(not stale or between is not None, "expected a completion report or a deliberate stale preview")
-    before = snapshot(player.case)
+    def observed():
+        return tuple(snapshot(folder) for folder in (player.case, *watch))
+
+    before = observed()
     with subprocess.Popen([player.binary, *args], cwd=player.root, env=player.env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           bufsize=0) as child:
@@ -194,13 +205,13 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
         try:
             line = child.stdout.readline(LIMIT + 1)
             token = receipt(line, "preview", action, preview)
-            require(child.poll() is None and before == snapshot(player.case),
+            require(child.poll() is None and before == observed(),
                     "preview changed data or exited before a decision")
             require(token not in player.used, "reused a previous confirmation")
             player.used.add(token)
             if between is not None:
                 between()
-            prior = snapshot(player.case)
+            prior = observed()
             require(child.poll() is None, "preview exited before a decision")
             if stale:
                 require(prior != before, "stale preview test did not change the input")
@@ -228,7 +239,7 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
                 else:
                     receipt(out, "completed", action, completed)
             if completed is None:
-                require(prior == snapshot(player.case), "cancelled or rejected operation wrote data")
+                require(prior == observed(), "cancelled or rejected operation wrote data")
             return token
         finally:
             if child.poll() is None:
@@ -494,7 +505,9 @@ class Maintenance(restart.Player):
             path = folder / sample.name
             self.deny(action, "unmatched", folder=folder)
             local = ("not-indexed", "gallery-add-folder")
-            if action == "import-favorites":
+            if action in ("import-annotations", "import-folder-skips"):
+                self.explain_media(action, folder, sample.selected, [(1, *local)])
+            elif action == "import-favorites":
                 self.explain_media(action, folder, sample.selected, [(1, *local)])
                 # Source line numbers must include filtered-out rows.
                 skipped = b"file:///not-selected.mkv".hex().encode() + b"\t0\t0.000\t0.000\n"

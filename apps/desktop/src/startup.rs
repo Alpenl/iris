@@ -16,14 +16,15 @@ use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};
 use std::{env, fs::File};
 use tempfile::TempDir;
 
-/// Every launch owns a temporary session. Long-lived user data is opt-in
-/// and always outside the directory removed by finish().
+/// Every launch owns a temporary session. The ordinary profile always lives
+/// outside the directory removed by finish().
 pub struct Scope {
     pub(crate) mode: Mode,
     owner: File,
     stamp: FileStamp,
     directory: TempDir,
     pub(crate) persistent: Option<profile::Persistent>,
+    pub(crate) repair: Option<safe::RepairTarget>,
     #[cfg(feature = "devtools")]
     pub(crate) fixture: Option<profile::Fixture>,
 }
@@ -58,6 +59,7 @@ impl Scope {
             owner,
             directory,
             persistent: None,
+            repair: None,
             #[cfg(feature = "devtools")]
             fixture: None,
         };

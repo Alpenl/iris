@@ -2,6 +2,58 @@
 use crate::Action;
 use std::{fmt, time::Duration};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeMarker {
+    pub id: String,
+    pub position_ms: u64,
+    pub label: String,
+    pub color: Option<ColorLabel>,
+}
+
+impl TimeMarker {
+    pub const LIMIT: usize = 1000;
+
+    pub fn valid_fields(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 256
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            && self.label.len() <= 256
+    }
+
+    pub fn key(media: crate::library::MediaKey) -> String {
+        format!(
+            "markers/{}/{}/{}",
+            media.profile.0, media.content.0, media.revision.0
+        )
+    }
+
+    /// Both offline imports and playback edits bind the ordered points to
+    /// the same verified content digest. Duration is checked on playback.
+    pub fn encode(digest: &str, items: &[Self]) -> Option<Vec<u8>> {
+        if !valid_digest(digest)
+            || items.len() > Self::LIMIT
+            || items.iter().any(|m| !m.valid_fields())
+        {
+            return None;
+        }
+        let mut bytes = vec![1];
+        bytes.extend(digest.as_bytes());
+        bytes.extend(u16::try_from(items.len()).ok()?.to_le_bytes());
+        for marker in items {
+            bytes.extend(marker.position_ms.to_le_bytes());
+            let color = marker.color.map(ColorLabel::as_str).unwrap_or_default();
+            for field in [marker.id.as_str(), marker.label.as_str(), color] {
+                bytes.extend(u16::try_from(field.len()).ok()?.to_le_bytes());
+                bytes.extend(field.as_bytes());
+            }
+        }
+        Some(bytes)
+    }
+}
+
 /// A bit records an intersection with a confirmed playback interval `[start, end)`.
 /// The layout is the original 1024 bins in chronological, low-bit-first order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

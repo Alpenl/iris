@@ -59,10 +59,12 @@ pub(crate) enum Topic {
     Preferences,
     Favorites,
     Queue,
+    Annotations,
+    FolderSkips,
 }
 
 impl Topic {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Import,
         Self::Recovery,
         Self::Location,
@@ -70,6 +72,8 @@ impl Topic {
         Self::Preferences,
         Self::Favorites,
         Self::Queue,
+        Self::Annotations,
+        Self::FolderSkips,
     ];
 
     pub fn needs_profile(self) -> bool {
@@ -114,6 +118,10 @@ impl Topic {
             (Self::Preferences, true) => "Preview preferences…",
             (Self::Favorites, false) => "预览旧版收藏…",
             (Self::Favorites, true) => "Preview favorites…",
+            (Self::Annotations, false) => "预览旧版评分、色标和时间标记…",
+            (Self::Annotations, true) => "Preview ratings, labels and time markers…",
+            (Self::FolderSkips, false) => "预览旧版目录片头片尾规则…",
+            (Self::FolderSkips, true) => "Preview folder intro and credit rules…",
             (Self::Queue, false) => "预览旧版播放队列…",
             (Self::Queue, true) => "Preview playback queue…",
         }
@@ -128,6 +136,8 @@ impl Topic {
             Self::Preferences => "maintenance-preview-preferences",
             Self::Favorites => "maintenance-preview-favorites",
             Self::Queue => "maintenance-preview-queue",
+            Self::Annotations => "maintenance-preview-annotations",
+            Self::FolderSkips => "maintenance-preview-folder-skips",
         }
     }
 
@@ -135,11 +145,11 @@ impl Topic {
         let (steps, commands) = match self {
             Self::Import => (
                 if en {
-                    "Use a separate regular profile. Keep the original folder unchanged. Preview preferences, favorites or the playback queue here. For unmatched local media, use Gallery > Add folder in the regular profile, then preview again.\n\n\
+                    "Use a separate regular profile. Keep the original folder unchanged. Preview preferences, favorites, the queue, annotations or folder rules here. For unmatched local media, use Gallery > Add folder in the regular profile, then preview again.\n\n\
                  In a terminal, run one example at a time. Replace PARENT with the folder containing iris-next and OLD with the old profile folder. Use separate, existing local folders and full paths. For a new profile only, start with iris --profile-dir \"PARENT\" --init-profile. To preview in a regular window, run iris --profile-dir \"PARENT\". Quit Iris before importing.\n\n\
                  The note example imports the general note and verified frames. For a media note, replace notes with the original 64-character lowercase hexadecimal name without the extension. Accounts and permissions stay separate."
                 } else {
-                    "使用独立的普通资料，保留旧版原件。可以在这里预览偏好、收藏和播放队列。若本地媒体未登记，请先在普通资料的图库选择“添加目录”，然后重新预览。\n\n\
+                    "使用独立的普通资料，保留旧版原件。可以在这里预览偏好、收藏、播放队列、标记和目录规则。若本地媒体未登记，请先在普通资料的图库选择“添加目录”，然后重新预览。\n\n\
                  在终端中每次运行下面一条命令。把 PARENT 换成包含 iris-next 的父目录，OLD 换成旧资料目录。两处都要使用已存在、互相独立的本地绝对路径。只有新资料才先执行 iris --profile-dir \"PARENT\" --init-profile。用 iris --profile-dir \"PARENT\" 打开普通窗口预览，导入前请退出 Iris。\n\n\
                  笔记示例导入通用笔记和校验通过的附件。导入媒体笔记时，将 notes 换成旧文件名中 64 位小写十六进制名称，不含扩展名。账号和授权不会迁入。"
                 },
@@ -176,6 +186,8 @@ impl Topic {
 const IMPORT: &str = "iris --profile-dir \"PARENT\" --import-preferences \"OLD\"\n\
     iris --profile-dir \"PARENT\" --import-favorites \"OLD\"\n\
     iris --profile-dir \"PARENT\" --import-queue \"OLD\"\n\
+    iris --profile-dir \"PARENT\" --import-annotations \"OLD\"\n\
+    iris --profile-dir \"PARENT\" --import-folder-skips \"OLD\"\n\
     iris --profile-dir \"PARENT\" --import-note \"OLD\" notes";
 const RECOVERY: &str = "iris --profile-dir \"PARENT\" --backup-profile \"BACKUP\"\n\
     iris --profile-dir \"PARENT\" --repair-profile \"BACKUP\"\n\

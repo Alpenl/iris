@@ -6,6 +6,7 @@ and the ordinary profile are disposable. No devtools or direct database edits.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -14,10 +15,11 @@ import sys
 import tempfile
 
 if __package__:
-    from . import probe_library_uia as library
+    from . import probe_library_uia as library, probe_profile_maintenance as maintenance
     from .probe_workspace_uia import section
 else:
     import probe_library_uia as library
+    import probe_profile_maintenance as maintenance
     from probe_workspace_uia import section
 
 profile = library.profile
@@ -579,23 +581,59 @@ class Trial(library.forward.Trial):
             raise RuntimeError("window owner exited during observation")
         return report
 
-    def exercise(self):
+    def import_marks(self, parent, album):
+        # The UI has registered both images, so the ordinary offline commands
+        # must now return positive receipts, not just reject unknown files.
+        trial = maintenance.Maintenance(self.binary, self.root, self.env)
+        source = trial.old
+        # This probe selects media stores only. Building the unrelated
+        # note attachment tree adds two 64-character keys to the UIA path
+        # and can exceed MAX_PATH on a standard Windows account.
+        source.mkdir(mode=0o700)
+        for lock in (".iris-instance.lock", ".iris-profile-restore.lock"):
+            maintenance.create(source / lock)
+        cases = {
+            "annotations": (2, {
+                (album / "A.png").as_uri(): dict(rating=0, color="blue", rejected=False, markers={}),
+                (album / "B.png").as_uri(): dict(rating=2, color="green", rejected=False, markers={}),
+            }),
+            "folder-skips": (1, dict(version=1, folders={
+                str(album): dict(intro_seconds=10, outro_seconds=45)
+            })),
+        }
+        for name, (count, document) in cases.items():
+            data = json.dumps(document).encode()
+            maintenance.create(source / (name + ".json"), data)
+            maintenance.create(source / (name + ".lock"))
+            before = restart.snapshot(source)
+            action = "import-" + name
+            args = trial.args(action, parent=parent)
+            fields = dict(items=count, source_bytes=len(data), offline=0, duplicates=0, unmatched=0)
+            for status, outcome in (("ready", "imported"), ("already-matches", "already-matches")):
+                maintenance.review(trial, args, action, dict(fields, status=status),
+                                   completed=dict(outcome=outcome), watch=(parent,))
+                restart.require(before == restart.snapshot(source), "import changed a legacy original")
+
+    def exercise(self, *, defaults=False, legacy=False):
         if b"usage: iris " not in self.run("--probe-video", rejected=True):
             raise RuntimeError("an ordinary build without devtools is required")
         anchor = library.make_inputs(self.root)
         album = anchor.parent / "album"
         before = restart.snapshot(anchor.parent)
-        parent = self.root / "普通资料"
-        parent.mkdir()
-        selector = ("--profile-dir", parent)
-        if self.run(*selector, "--init-profile") != b"iris-next: profile initialized\n":
-            raise RuntimeError("profile initialization not confirmed")
+        parent = self.root / ("Iris Next Dev" if defaults else "普通资料")
+        verify = ("--profile-dir", parent)
+        selector = () if defaults else verify
+        if defaults:
+            if Path(self.env["APPDATA"]) != self.root or parent.exists():
+                raise RuntimeError("expected a fresh isolated default")
+        else:
+            parent.mkdir()
+            if self.run(*selector, "--init-profile") != b"iris-next: profile initialized\n":
+                raise RuntimeError("profile initialization not confirmed")
         selected = parent / "iris-next"
-        restart.check_initialized(selected)
-        marker = restart.snapshot(selected)[Path("profile.id")]
 
         def check_release():
-            if self.run(*selector, "--verify-profile") != b"iris-next: profile verified\n":
+            if self.run(*verify, "--verify-profile") != b"iris-next: profile verified\n":
                 raise RuntimeError("profile lease was not released")
             files = restart.snapshot(selected)
             if (restart.snapshot(anchor.parent) != before or files.get(Path("profile.id")) != marker
@@ -605,13 +643,19 @@ class Trial(library.forward.Trial):
 
         with self.window(*selector, "--", anchor) as player:
             validate_index(player.pid, self.read(player, "index"))
+        marker = restart.snapshot(selected)[Path("profile.id")]
         check_release()
 
-        for stage in ("edit", "reopen"):
+        if legacy:
+            self.import_marks(parent, album)
+            check_release()
+        for stage in (("reopen",) if legacy else ("edit", "reopen")):
             with self.window(*selector, "--", anchor, album / "A.png", album / "B.png") as player:
                 validate_marks(player.pid, stage, self.read(player, stage))
             check_release()
 
+        if legacy:
+            return
         with self.window(*selector, "--", anchor) as player:
             state, original = validate_notes(player.pid, "start", self.read(player, "start"), {})
             if self.run(*selector, "--", anchor):
@@ -636,7 +680,7 @@ class Trial(library.forward.Trial):
                 raise RuntimeError("draft recovery changed immutable works")
 
 
-def run(binary):
+def run(binary, *, defaults=False, legacy=False):
     if sys.platform != "win32":
         raise RuntimeError("photo marks UIA requires an idle visible Windows desktop")
     binary = binary.resolve(strict=True)
@@ -647,15 +691,21 @@ def run(binary):
         env = restart.environment("windows", root, os.environ)
         if not env.get("SYSTEMROOT") or not re.fullmatch("[a-zA-Z]:", root.drive):
             raise RuntimeError("a local Windows temporary folder and system directory are required")
-        Trial(binary, root, env).exercise()
+        Trial(binary, root, env).exercise(defaults=defaults, legacy=legacy)
+    if legacy:
+        print("Verified indexed annotations and folder skips, idempotent receipts and visible imported colors")
+        return
     print("Verified ordinary photo marks, conflict copy and one recovered draft across restarts")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ordinary-bin", required=True, type=Path, help="Iris Next built without devtools")
+    parser.add_argument("--defaults", action="store_true", help="no profile options, use a new isolated APPDATA")
+    parser.add_argument("--legacy", action="store_true", help="confirm metadata imports and read the marks back via UIA")
+    args = parser.parse_args()
     try:
-        run(parser.parse_args().ordinary_bin)
+        run(args.ordinary_bin, defaults=args.defaults, legacy=args.legacy)
     except RuntimeError as error:
         sys.exit(str(error))
     except (OSError, subprocess.SubprocessError) as error:

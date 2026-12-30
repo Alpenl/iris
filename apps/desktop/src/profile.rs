@@ -181,8 +181,12 @@ type Prepare<T> = for<'p> fn(&'p Profile, Option<&Config<'p>>) -> (T, Option<Fin
 type Ready<T> = (u64, u64, T);
 
 pub(crate) enum Location {
+    #[cfg(any(test, feature = "devtools"))]
     Temporary(PathBuf),
-    Reserved(Option<Box<Profile>>),
+    Reserved {
+        profile: Option<Box<Profile>>,
+        initialize: bool,
+    },
     Create {
         parent: PathBuf,
         portable: bool,
@@ -195,6 +199,7 @@ pub(crate) enum Location {
     },
 }
 
+#[cfg(test)]
 impl From<PathBuf> for Location {
     fn from(parent: PathBuf) -> Self {
         Self::Temporary(parent)
@@ -204,10 +209,11 @@ impl From<PathBuf> for Location {
 impl Location {
     fn profile(&mut self) -> io::Result<Profile> {
         match self {
-            Self::Reserved(profile) => profile
+            Self::Reserved { profile, .. } => profile
                 .take()
                 .map(|profile| *profile)
                 .ok_or_else(|| io::ErrorKind::InvalidInput.into()),
+            #[cfg(any(test, feature = "devtools"))]
             Self::Temporary(parent) => Profile::open(parent, ProfileMode::Normal),
             Self::Create { parent, portable } => {
                 Profile::create(parent, ProfileMode::Normal, *portable)
@@ -220,8 +226,15 @@ impl Location {
 
     fn database<'p>(&self, profile: &'p Profile) -> Result<Database<'p>, DbError> {
         match self {
-            Self::Temporary(_) | Self::Create { .. } => Database::open(profile),
-            Self::Reserved(_) => Database::open_current(profile),
+            #[cfg(any(test, feature = "devtools"))]
+            Self::Temporary(_) => Database::open(profile),
+            Self::Create { .. } => Database::open(profile),
+            Self::Reserved {
+                initialize: true, ..
+            } => Database::open(profile),
+            Self::Reserved {
+                initialize: false, ..
+            } => Database::open_current(profile),
             Self::Reopen {
                 expected, inspect, ..
             } => {
@@ -266,7 +279,10 @@ impl ProfileWorker {
         let persistent = matches!(
             &parent,
             Location::Create { .. }
-                | Location::Reserved(Some(_))
+                | Location::Reserved {
+                    profile: Some(_),
+                    ..
+                }
                 | Location::Reopen { inspect: false, .. }
         );
         let (sender, receiver) = async_channel::bounded(CAPACITY);
