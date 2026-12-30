@@ -7,7 +7,7 @@ use iris_plugin_sdk::{
     api::{RemoteResource, SourceEntryKind},
     api::v2::source::{MediaDetails, SourceEntry, SourcePage},
     client::Host,
-    serde_json::{self, Value, json},
+    serde_json::{Value, json},
 };
 
 use crate::parser::{MediaKind, ParsedPost};
