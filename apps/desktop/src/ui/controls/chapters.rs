@@ -1,7 +1,8 @@
-//! Keep navigation in the timeline row. The confirmed interval is independent
-//! of the most recent key press, pointer preview or pending seek.
-use super::{ACCENT, Desktop, HOVER, SECONDARY, TEXT, command_button, time_label};
-use gpui::{Context, Div, KeyDownEvent, Role, Window, div, prelude::*, px, relative, rgb, rgba};
+//! Keep chapter & A-B loop navigation load-local. The confirmed interval is
+//! independent of the most recent key press, pointer preview or pending seek.
+use super::{Desktop, command_button, time_label};
+use crate::ui::kit::{self, Glyph, IconSize};
+use gpui::{Context, KeyDownEvent, Role, Window, div, prelude::*, px, rgba};
 use iris_app::{AbLoop, Action, LoadId, Phase, Player, State, shortcuts::Command};
 
 fn shortcut(key: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -71,6 +72,7 @@ fn primary(interval: AbLoop) -> Action {
     }
 }
 
+#[cfg(test)]
 fn endpoints(state: State) -> [Option<f32>; 2] {
     let ratio = |at: std::time::Duration| {
         let total = state.duration.filter(|d| !d.is_zero() && at <= *d)?;
@@ -81,19 +83,6 @@ fn endpoints(state: State) -> [Option<f32>; 2] {
         AbLoop::Start(start) => [ratio(start), None],
         AbLoop::Range { start, end } => [ratio(start), ratio(end)],
     }
-}
-
-pub(super) fn markers(state: State) -> impl Iterator<Item = Div> {
-    endpoints(state).into_iter().flatten().map(|ratio| {
-        div()
-            .absolute()
-            .left(relative(ratio))
-            .ml(px(-1.))
-            .top(px(-3.))
-            .w(px(2.))
-            .h(px(10.))
-            .bg(rgb(TEXT))
-    })
 }
 
 impl Desktop {
@@ -145,6 +134,7 @@ impl Desktop {
 
     pub(super) fn chapter_bar(
         &self,
+        compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -155,7 +145,8 @@ impl Desktop {
         {
             return None;
         }
-        let compact = f32::from(window.viewport_size().width) < 640.;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         // The load-local transport key survives redraws and changes on reopen.
         let handles =
             window.use_keyed_state::<[gpui::FocusHandle; 3]>(&self.speed_focus, cx, |_, cx| {
@@ -183,20 +174,27 @@ impl Desktop {
             .when_some(command.filter(|_| enabled), |v, command| {
                 self.with_shortcut_hint(v, command)
             })
-            .h(px(18.))
+            .h(t.control_h_sm)
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
+            .rounded(t.r_sm)
             .border_1()
             .border_color(rgba(0))
-            .when(enabled, |v| v.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+            .when(enabled, |v| {
+                v.cursor_pointer()
+                    .hover(move |s| s.bg(t.hover).text_color(t.text))
+                    .active(move |s| s.bg(t.selected))
+            })
             .when_some(reason, |v, reason| {
-                v.text_color(rgb(SECONDARY))
+                v.opacity(0.45)
+                    .cursor_default()
+                    .text_color(t.text_faint)
                     .aria_description(reason)
                     .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
-            .focus_visible(|v| v.border_color(rgb(ACCENT)))
+            .focus_visible(move |v| v.border_color(t.accent))
         };
         let bar = div()
             .id("chapter-controls")
@@ -205,6 +203,7 @@ impl Desktop {
             .flex_none()
             .flex()
             .items_center()
+            .gap(px(if compact { 2. } else { 4. }))
             // The focused child already owns Space and clicks on key-up.
             .on_key_down(|key, _, cx| {
                 if key.keystroke.key == "space" {
@@ -219,21 +218,58 @@ impl Desktop {
                 } else {
                     (format!("第 {n} 章，共 {count} 章"), format!("{n}/{count}"))
                 };
+                let prev_enabled = disabled_reason(state, Action::PrevChapter).is_none();
+                let next_enabled = disabled_reason(state, Action::NextChapter).is_none();
                 let previous = button(0, Action::PrevChapter, "prev-chapter", "上一章节")
-                    .w(px(20.))
-                    .child("‹");
+                    .w(t.control_h_sm)
+                    .text_color(if prev_enabled {
+                        t.text_dim
+                    } else {
+                        t.text_faint
+                    })
+                    .child(kit::icons::render(
+                        Glyph::Prev,
+                        IconSize::Sm,
+                        if prev_enabled {
+                            t.text_dim
+                        } else {
+                            t.text_faint
+                        },
+                        t,
+                    ));
                 let next = button(1, Action::NextChapter, "next-chapter", "下一章节")
-                    .w(px(20.))
-                    .child("›");
+                    .w(t.control_h_sm)
+                    .text_color(if next_enabled {
+                        t.text_dim
+                    } else {
+                        t.text_faint
+                    })
+                    .child(kit::icons::render(
+                        Glyph::Next,
+                        IconSize::Sm,
+                        if next_enabled {
+                            t.text_dim
+                        } else {
+                            t.text_faint
+                        },
+                        t,
+                    ));
                 let position = div()
                     .id("chapter-position")
                     .accessibility_id("chapter-position")
                     .role(Role::Status)
                     .aria_label(label)
-                    .w(px(if compact { 38. } else { 68. }))
-                    .truncate()
-                    .text_center()
-                    .text_color(rgb(SECONDARY))
+                    .flex_none()
+                    .px(px(if compact { 3. } else { 5. }))
+                    .py(px(1.))
+                    .rounded(t.r_sm)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line)
+                    .font_family(a.mono())
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .whitespace_nowrap()
                     .child(if compact {
                         visible
                     } else {
@@ -245,6 +281,7 @@ impl Desktop {
                 state.duration.is_some() || state.ab_loop != AbLoop::Off,
                 |v| {
                     let interval = state.ab_loop;
+                    let active_loop = interval != AbLoop::Off;
                     let name = match interval {
                         AbLoop::Off => "设置 A 点",
                         AbLoop::Start(_) => "设置 B 点",
@@ -259,19 +296,23 @@ impl Desktop {
                     };
                     let control = button(2, action, "ab-loop-action", name)
                         .aria_value(full.clone())
-                        .max_w(px(if compact { 58. } else { 190. }))
-                        .px(px(3.))
+                        .max_w(px(if compact { 64. } else { 188. }))
+                        .px(px(6.))
+                        .font_family(a.mono())
+                        .text_size(t.text_xs)
+                        .when(active_loop, |el| {
+                            el.bg(t.accent_tint)
+                                .border_color(t.accent)
+                                .text_color(t.accent)
+                        })
+                        .when(!active_loop, |el| el.text_color(t.text_dim))
                         .child(div().min_w_0().truncate().child(shown));
                     let status = div()
                         .id("ab-loop")
                         .accessibility_id("ab-loop")
                         .role(Role::Status)
                         .aria_label(format!("区间循环，{full}"))
-                        .text_color(rgb(if interval == AbLoop::Off {
-                            SECONDARY
-                        } else {
-                            ACCENT
-                        }))
+                        .flex_none()
                         .child(control);
                     v.child(status)
                 },

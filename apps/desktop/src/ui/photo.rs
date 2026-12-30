@@ -1,19 +1,23 @@
 //! The media worker has already oriented and decoded these pixels. Only
 //! the logical rectangle changes while panning, zooming or changing DPI.
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
+use super::{
+    Desktop,
+    kit::{
+        self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button, dock_sep,
+        hstack, icons,
+    },
+};
 use crate::platform::TITLE_HEIGHT;
 use geometry::{Change, Geometry, View};
 use gpui::{
-    AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, KeyUpEvent,
+    AccessibleAction, Context, CursorStyle, Div, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
-    ScrollEvent, TouchPhase, Window, div, point, prelude::*, px, rgb, rgba,
+    ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
 };
 use iris_app::{LoadId, shortcuts::Command};
 use iris_media::Frame;
 
 mod geometry;
-
-const TOOLBAR_HEIGHT: f32 = 36.;
 
 struct Mounted {
     id: LoadId,
@@ -79,15 +83,21 @@ fn coordinates(point: Point<Pixels>) -> [f64; 2] {
 }
 
 impl Desktop {
-    // The input bar and a docked gallery may change without a new photo.
-    // Layout and pointer conversion must use the same live stage bounds.
+    // The input bar, chrome visibility and a docked gallery may change without a
+    // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
         let full = window.viewport_size();
+        let metrics = self.appearance.metrics();
+        let (title, inputs) = if self.hide_chrome(window) {
+            (0., 0.)
+        } else {
+            (metrics.title_height(TITLE_HEIGHT), self.inputs.bar_height())
+        };
         Geometry::new(
             coordinates(point(full.width, full.height)),
             self.photo.frame.as_ref()?.source,
             f64::from(window.scale_factor()),
-            [TITLE_HEIGHT, self.inputs.bar_height(), TOOLBAR_HEIGHT].map(f64::from),
+            [title, inputs, metrics.dock].map(f64::from),
             self.gallery.insets(window).map(f64::from),
         )
     }
@@ -193,12 +203,10 @@ impl Desktop {
                 }
             };
         let [w, h] = frame.source;
-        let label = photo_aria_label(self.appearance, [w, h], self.details.embedded_sensor);
-        let help = super::shortcuts::photo_help(
-            &self.keymap,
-            self.details.embedded_sensor.is_some(),
-            self.appearance,
-        );
+        let a = self.workspace_appearance(cx);
+        let label = photo_aria_label(a, [w, h], self.details.embedded_sensor);
+        let help =
+            super::shortcuts::photo_help(&self.keymap, self.details.embedded_sensor.is_some(), a);
         let mut area = div()
             .id(&frame.identity)
             .accessibility_id("photo-image")
@@ -309,106 +317,217 @@ impl Desktop {
 
     pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         use Change::*;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let compact = kit::compact(f32::from(window.viewport_size().width), a);
         let mut toolbar = div()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(t.dock_h)
+            .w_full()
             .flex_none()
             .flex()
             .items_center()
-            .px(px(8.))
-            .gap(px(4.))
+            .px(px(if compact { 6. } else { 10. }))
+            .gap(px(if compact { 2. } else { 4. }))
+            .bg(t.bg)
             .border_t_1()
-            .border_color(rgb(LINE));
+            .border_color(t.line_strong)
+            .text_size(t.text_sm)
+            .text_color(t.text);
         let Some(frame) = &self.photo.frame else {
-            return toolbar;
+            return toolbar.child(div().flex_1().min_w_0());
         };
         let Some(g) = self.photo_geometry(window) else {
-            return toolbar;
+            return toolbar.child(div().flex_1().min_w_0());
         };
         let id = frame.id;
         let view = self.photo.view;
-        let a = self.appearance;
+        let is_actual = view.actual(g);
+
+        // Left side: non-focusable queue counter (`4 / 5`) & DNG embedded-preview badge pill,
+        // matching main's photo dock layout (`photos-zh.webp`).
+        let queue_total = self.player.queue_order().len();
+        let mut has_left_counter = false;
+        if queue_total > 1
+            && let Some(row) = self.player.queue_row()
+            && let Some(pos) = self.player.queue_order().position(|entry| entry == row)
+        {
+            has_left_counter = true;
+            toolbar = toolbar.child(
+                hstack(if compact { 4. } else { 6. })
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px(px(if compact { 4. } else { 6. }))
+                    .font_family(t.font_mono)
+                    .text_size(t.text_sm)
+                    .child(div().text_color(t.text).child((pos + 1).to_string()))
+                    .child(div().text_color(t.text_faint).child("/"))
+                    .child(div().text_color(t.text_dim).child(queue_total.to_string())),
+            );
+        }
+        if self.details.embedded_sensor.is_some() {
+            let (aria, badge) = embedded_preview_labels(a, frame.source);
+            if has_left_counter {
+                toolbar = toolbar.child(dock_sep(t));
+            }
+            toolbar = toolbar.child(
+                div()
+                    .id("photo-embedded")
+                    .role(Role::Status)
+                    .accessibility_id("photo-embedded")
+                    .aria_label(aria)
+                    .flex_none()
+                    .h(t.control_h_sm)
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(t.r_sm)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_muted)
+                    .whitespace_nowrap()
+                    .child(icons::render(Glyph::Preview, IconSize::Sm, t.accent, t))
+                    .child(badge),
+            );
+        }
+        toolbar = toolbar.child(div().flex_1().min_w_0());
+
+        // Right cluster (exact Tab order `buttons[0..6]` preserved):
+        // [ − | scale% | + ] | [ Fit | 1:1 | Width | Keep view ] | (animation + fullscreen in controls.rs)
         let buttons = [
             (
                 "photo-out",
-                "−",
+                None,
+                Some(Glyph::Minus),
                 a.label("缩小", "Zoom out"),
                 Some(Command::ZoomOut),
                 Zoom(-0.25, None),
             ),
             (
                 "photo-in",
-                "+",
+                None,
+                Some(Glyph::Plus),
                 a.label("放大", "Zoom in"),
                 Some(Command::ZoomIn),
                 Zoom(0.25, None),
             ),
             (
                 "photo-fit",
-                a.label("适窗", "Fit"),
+                Some(a.label("适窗", "Fit")),
+                Some(Glyph::Fit),
                 a.label("适应窗口", "Fit to window"),
                 Some(Command::FitImage),
                 Fit,
             ),
             (
                 "photo-actual",
-                "1:1",
+                Some("1:1"),
+                None,
                 a.label("切换实际大小", "Toggle actual size"),
                 Some(Command::ToggleImageSize),
                 Actual(None),
             ),
             (
                 "photo-width",
-                a.label("适宽", "Width"),
+                Some(a.label("适宽", "Width")),
+                Some(Glyph::Expand),
                 a.label("适应宽度，从顶部阅读", "Fit width from top"),
                 None,
                 Width,
             ),
             (
                 "photo-keep",
-                a.label("保持视图", "Keep view"),
+                Some(a.label("保持视图", "Keep view")),
+                Some(if view.keeping() {
+                    Glyph::PinFill
+                } else {
+                    Glyph::Pin
+                }),
                 a.label("翻页保持缩放和位置", "Keep zoom and pan across photos"),
                 Some(Command::PhotoKeepView),
                 Keep,
             ),
         ];
-        for ((name, caption, label, command, change), focus) in
+        let scale_min_w = (f32::from(t.text_sm) * 4.0 + 4.).ceil().max(46.);
+        for ((name, caption, glyph, label, command, change), focus) in
             buttons.into_iter().zip(&frame.buttons)
         {
+            if matches!(change, Fit) {
+                toolbar = toolbar.child(dock_sep(t));
+            }
             let selected = match change {
                 Fit => Some(view.fits()),
-                Actual(_) => Some(view.actual(g)),
+                Actual(_) => Some(is_actual),
                 Width => Some(view.fits_width()),
                 Keep => Some(view.keeping()),
                 _ => None,
             };
+            let is_selected = selected.unwrap_or(false);
             let enabled = !matches!(change, Zoom(step, _) if !view.can_zoom(g, step > 0.));
-            let button = command_button(name, label, focus, cx, move |view, window, cx| {
+            let tip_text = if enabled {
+                label
+            } else {
+                a.label("已达到缩放边界", "Zoom limit reached")
+            };
+            let base = command_button(name, label, focus, cx, move |view, window, cx| {
                 view.change_photo(id, change, window, cx);
             })
             .when_some(command.filter(|_| enabled), |v, command| {
                 self.with_shortcut_hint(v, command)
             })
-            .when_some(selected, |v, selected| {
-                v.aria_toggled(selected.into())
-                    .when(selected, |v| v.text_color(rgb(ACCENT)).bg(rgb(HOVER)))
-            })
-            .h(px(28.))
-            .min_w(px(28.))
-            .px(px(4.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(rgba(0))
-            .when(enabled, |v| v.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+            .when_some(selected, |v, on| v.aria_toggled(on.into()))
             .when(!enabled, |v| {
-                v.text_color(rgb(SECONDARY))
-                    .aria_description(a.label("已达到缩放边界", "Zoom limit reached"))
+                v.aria_description(a.label("已达到缩放边界", "Zoom limit reached"))
                     .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
-            .focus_visible(|s| s.border_color(rgb(ACCENT)))
-            .child(caption);
+            .tooltip(kit::tooltip_view(t, tip_text, None));
+
+            let button = match (glyph, caption) {
+                (Some(glyph), None) => {
+                    kit::style_icon_button(base, glyph, false, is_selected, true, !enabled, t)
+                        .h(t.icon_hit)
+                        .min_w(t.icon_hit)
+                }
+                (None, Some(caption)) => {
+                    kit::style_mono_button(base, is_selected, true, !enabled, t)
+                        .h(t.icon_hit)
+                        .px(px(6.))
+                        .when(is_selected, |v| {
+                            v.border_color(t.accent).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(caption)
+                }
+                (Some(glyph), Some(caption)) => {
+                    let fg = if is_selected { t.accent } else { t.text_dim };
+                    let glyph_el = if is_selected || !enabled {
+                        icons::render(glyph, IconSize::Sm, fg, t)
+                    } else {
+                        kit::icon_on_ghost(glyph, IconSize::Sm, fg, t)
+                    };
+                    let styled = kit::style_button(
+                        base,
+                        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm)
+                            .selected(is_selected)
+                            .accent_when_selected(true)
+                            .disabled(!enabled),
+                        t,
+                    )
+                    .h(t.icon_hit)
+                    .px(px(if compact { 5. } else { 7. }))
+                    .gap(px(4.))
+                    .when(is_selected, |v| v.border_color(t.accent))
+                    .child(glyph_el);
+                    if compact && !matches!(change, Width) {
+                        styled
+                    } else {
+                        styled.child(caption)
+                    }
+                }
+                (None, None) => base,
+            };
             toolbar = toolbar.child(button);
             if matches!(change, Zoom(step, _) if step < 0.) {
                 let zoom = view.layout(g).zoom_label();
@@ -418,29 +537,21 @@ impl Desktop {
                         .accessibility_id("photo-scale")
                         .role(Role::Status)
                         .aria_label(zoom_status_label(a, &zoom))
-                        .text_color(rgb(TEXT))
-                        .min_w(px(48.))
+                        .flex_none()
+                        .min_w(px(scale_min_w))
+                        .px(px(4.))
                         .flex()
+                        .items_center()
                         .justify_center()
-                        .text_size(px(12.))
+                        .font_family(t.font_mono)
+                        .text_size(t.text_sm)
+                        .text_color(if is_actual { t.accent } else { t.text_muted })
+                        .whitespace_nowrap()
                         .child(zoom),
                 );
             }
         }
-        if self.details.embedded_sensor.is_some() {
-            let (aria, badge) = embedded_preview_labels(a, frame.source);
-            return toolbar.child(
-                div()
-                    .id("photo-embedded")
-                    .role(Role::Status)
-                    .accessibility_id("photo-embedded")
-                    .aria_label(aria)
-                    .text_color(rgb(SECONDARY))
-                    .text_size(px(12.))
-                    .child(badge),
-            );
-        }
-        toolbar.child(div().flex_1())
+        toolbar.child(dock_sep(t))
     }
 }
 

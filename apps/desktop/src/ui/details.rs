@@ -10,7 +10,11 @@ mod report;
 mod scan;
 mod stats;
 
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, controls::command_button};
+use super::{
+    Desktop,
+    controls::command_button,
+    kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize},
+};
 use crate::{
     platform::photo_actions::{CAN_TRASH, HAS_SYSTEM_ACTIONS, Photo},
     startup::Mode,
@@ -18,8 +22,8 @@ use crate::{
 use access::Access;
 use actions::Action;
 use gpui::{
-    ClipboardItem, Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, WeakFocusHandle, Window,
-    div, prelude::*, px, relative, rgb, rgba,
+    ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollHandle,
+    WeakFocusHandle, Window, div, prelude::*, px, relative,
 };
 use iris_app::{
     LoadId, Phase,
@@ -353,6 +357,22 @@ impl Desktop {
     pub(super) fn details_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let dialog = self.details.dialog.as_ref()?;
         let normal = self.mode == Mode::Normal && dialog.access.normal;
+        // Host-controlled confirmation dialogs always keep the host appearance
+        // so workspace overrides cannot disguise security or trash prompts.
+        let a = if dialog.confirming {
+            self.appearance
+        } else {
+            self.workspace_appearance(cx)
+        };
+        let t = a.tokens();
+        let is_danger_confirm = dialog.confirming
+            && dialog
+                .buttons
+                .iter()
+                .any(|(action, _)| *action == Action::ConfirmTrash);
+        let is_hdr = !dialog.confirming
+            && (dialog.body.contains("传递函数\tPQ\n") || dialog.body.contains("传递函数\tHLG\n"));
+
         let button = |action: Action, focus: &FocusHandle| {
             let (name, label) = if dialog.confirming
                 && !dialog.busy
@@ -369,36 +389,134 @@ impl Desktop {
                 .filter(|notice| notice.next(action).is_some());
             let busy = dialog.busy && action != Action::Close;
             let token = dialog.access.token.clone();
-            command_button(name, label, focus, cx, move |view, window, cx| {
-                view.detail_action(action, &token, window, cx);
-            })
-            .border_1()
-            .border_color(rgb(LINE))
-            .px(px(10.))
-            .py(px(5.))
+            let (variant, selected, glyph) = match action {
+                Action::Export => (ButtonVariant::Primary, false, Some(Glyph::FilePath)),
+                Action::SaveFrame => (ButtonVariant::Primary, false, Some(Glyph::Camera)),
+                Action::ConfirmFile | Action::ConfirmWallpaper => {
+                    (ButtonVariant::Primary, false, None)
+                }
+                Action::Trash | Action::ConfirmTrash => {
+                    (ButtonVariant::Danger, false, Some(Glyph::DeleteImage))
+                }
+                Action::CaptureFormat => (ButtonVariant::Chip, false, None),
+                Action::CaptureCaptions => (
+                    ButtonVariant::Chip,
+                    self.details.capture.captions,
+                    Some(Glyph::Subtitles),
+                ),
+                Action::Copy | Action::CopyFrame | Action::CopyPixels => {
+                    (ButtonVariant::Secondary, false, Some(Glyph::CopyImage))
+                }
+                Action::SavePixels
+                | Action::SaveOriginal
+                | Action::CopyFile
+                | Action::Wallpaper
+                | Action::Close => (ButtonVariant::Secondary, false, None),
+            };
+            let icon_color = match variant {
+                ButtonVariant::Primary => t.on_accent,
+                ButtonVariant::Danger => t.danger,
+                ButtonVariant::Chip if selected => t.text,
+                _ => t.text_dim,
+            };
+            let is_danger = variant == ButtonVariant::Danger;
+            kit::style_button(
+                command_button(name, label, focus, cx, move |view, window, cx| {
+                    view.detail_action(action, &token, window, cx);
+                }),
+                ButtonStyle::new(variant, ButtonSize::Sm)
+                    .selected(selected)
+                    .busy(busy),
+                t,
+            )
+            .when(is_danger && !busy, |b| b.group("details-danger"))
             .when_some(retry, |button, notice| {
                 button.aria_description(notice.text.clone())
             })
-            .when(action == Action::Export, |b| {
-                b.bg(rgb(ACCENT)).text_color(rgb(0x121212))
-            })
             .when(busy, |b| {
-                b.opacity(0.55)
-                    .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                b.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
-            .when(!busy, |b| {
-                b.cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(0xffffff)))
+            .when_some(glyph, |b, g| {
+                b.child(
+                    kit::icons::render(g, IconSize::Sm, icon_color, t)
+                        .when(is_danger && !busy, |s| {
+                            s.group_hover("details-danger", move |st| st.text_color(t.bg))
+                        }),
+                )
             })
-            .focus_visible(|v| v.border_color(rgb(0xffffff)))
             .child(label)
         };
+
         let text = dialog.body.to_string();
         let title = if dialog.confirming {
             "确认照片操作"
         } else {
             "媒体详情"
         };
+        let header_close = (!dialog.confirming).then(|| {
+            let token = dialog.access.token.clone();
+            kit::style_icon_button(
+                command_button(
+                    "details-close",
+                    "关闭",
+                    &dialog.close,
+                    cx,
+                    move |view, window, cx| {
+                        view.detail_action(Action::Close, &token, window, cx);
+                    },
+                ),
+                Glyph::Close,
+                true,
+                false,
+                false,
+                false,
+                t,
+            )
+            .tooltip(kit::tooltip_view(t, "关闭", None))
+        });
+        let header = div()
+            .w_full()
+            .min_h(px((f32::from(t.control_h_md) + 10.).max(36.)))
+            .flex_none()
+            .px(px(14.))
+            .py(t.sp_2)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t.sp_2)
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(t.sp_2)
+                    .child(div().size(px(6.)).flex_none().bg(if is_danger_confirm {
+                        t.danger
+                    } else {
+                        t.accent
+                    }))
+                    .child(
+                        kit::ellipsis_text(title)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_lg)
+                            .text_color(t.text),
+                    )
+                    .when(is_hdr, |d| d.child(kit::badge("HDR", BadgeTone::Accent, t)))
+                    .when(!normal && !dialog.confirming, |d| {
+                        d.child(kit::badge(
+                            a.label("只读", "Read-only"),
+                            BadgeTone::Muted,
+                            t,
+                        ))
+                    }),
+            )
+            .when_some(header_close, |d, close_btn| d.child(close_btn));
+
+        let lines = parse_detail_lines(&text, dialog.confirming);
         let content = div()
             .id(&dialog.document)
             .track_focus(&dialog.document)
@@ -408,14 +526,68 @@ impl Desktop {
             .aria_value(text.clone())
             .track_scroll(&dialog.scroll)
             .overflow_y_scroll()
-            .h(px(if dialog.buttons.len() > 2 { 92. } else { 156. }))
-            .min_h(px(40.))
-            .p(px(8.))
-            .bg(rgb(0x101113))
+            .flex_1()
+            .min_h(px(48.))
+            .max_h(px((if dialog.confirming { 180. } else { 320. }
+                * t.ui_scale)
+                .round()))
+            .p(px(12.))
+            .bg(t.bg)
             .border_1()
-            .border_color(rgb(LINE))
-            .focus_visible(|v| v.border_color(rgb(ACCENT)))
-            .child(text);
+            .border_color(t.line)
+            .rounded(t.r_sm)
+            .flex()
+            .flex_col()
+            .gap(px(if dialog.confirming { 8. } else { 6. }))
+            .focus_visible(move |v| v.border_color(t.accent))
+            .children(lines.into_iter().enumerate().map(|(idx, item)| {
+                match item {
+                    DetailLine::Pair(key, value) => div()
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(t.sp_3)
+                        .text_size(t.text_sm)
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(t.text_dim)
+                                .child(key.to_owned()),
+                        )
+                        .child(
+                            kit::ellipsis_text(value.to_owned())
+                                .flex_1()
+                                .text_right()
+                                .font_family(a.mono())
+                                .text_color(t.text),
+                        )
+                        .into_any_element(),
+                    DetailLine::Heading(heading) => div()
+                        .w_full()
+                        .flex_none()
+                        .when(idx > 0, |d| {
+                            d.mt(px(4.)).pt(px(8.)).border_t_1().border_color(t.line)
+                        })
+                        .text_size(t.text_xs)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_dim)
+                        .child(heading.to_owned())
+                        .into_any_element(),
+                    DetailLine::Text(paragraph) => div()
+                        .w_full()
+                        .flex_none()
+                        .text_size(if idx == 0 { t.text_md } else { t.text_sm })
+                        .line_height(relative(1.5))
+                        .when(idx == 0, |d| d.font_weight(FontWeight::MEDIUM))
+                        .text_color(if idx == 0 { t.text } else { t.text_muted })
+                        .child(paragraph.to_owned())
+                        .into_any_element(),
+                }
+            }));
+
         let status = match (normal, dialog.saved_size) {
             (false, _) => READ_ONLY.to_owned(),
             (true, Some((w, h))) => format!("{} · {w} × {h} px", dialog.status),
@@ -424,64 +596,170 @@ impl Desktop {
                 .as_ref()
                 .map_or_else(|| dialog.status.to_owned(), |notice| notice.text.clone()),
         };
-        let row = || div().flex().flex_wrap().justify_end().gap(px(6.));
+        let status_dot = if !normal {
+            t.text_faint
+        } else if dialog.saved_size.is_some() {
+            t.accent
+        } else if is_danger_confirm {
+            t.danger
+        } else {
+            t.text_dim
+        };
+        let status_strip = div()
+            .id("details-status")
+            .role(Role::Status)
+            .aria_label(status.clone())
+            .w_full()
+            .flex_none()
+            .px(px(14.))
+            .py(px(7.))
+            .bg(t.bg)
+            .border_t_1()
+            .border_color(t.line)
+            .flex()
+            .items_center()
+            .gap(t.sp_2)
+            .child(div().size(px(6.)).flex_none().bg(status_dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(t.text_xs)
+                    .text_color(if normal { t.text_muted } else { t.text_dim })
+                    .child(status),
+            );
+
+        let row = || div().flex().flex_wrap().justify_end().gap(t.sp_2);
         let mut actions = Vec::new();
-        let mut first = row().child(button(Action::Close, &dialog.close));
-        if normal {
-            for (action, handle) in dialog.buttons.iter().take(2) {
-                first = first.child(button(*action, handle));
-            }
-        }
-        actions.push(first);
-        if normal && let Some(more) = dialog.buttons.get(2..) {
-            for buttons in more.chunks(3) {
-                let mut next = row();
-                for (action, handle) in buttons {
-                    next = next.child(button(*action, handle));
+        if dialog.confirming {
+            let mut confirm_row = row().child(button(Action::Close, &dialog.close));
+            if normal {
+                for (action, handle) in &dialog.buttons {
+                    confirm_row = confirm_row.child(button(*action, handle));
                 }
-                actions.push(next);
+            }
+            actions.push(confirm_row);
+        } else if normal && !dialog.buttons.is_empty() {
+            let mut primary_row = row();
+            for (action, handle) in dialog.buttons.iter().take(2) {
+                primary_row = primary_row.child(button(*action, handle));
+            }
+            actions.push(primary_row);
+            if let Some(more) = dialog.buttons.get(2..) {
+                for buttons in more.chunks(3) {
+                    let mut next = row();
+                    for (action, handle) in buttons {
+                        next = next.child(button(*action, handle));
+                    }
+                    actions.push(next);
+                }
             }
         }
+
         let card = div()
             .id(&dialog.close)
             .role(Role::Dialog)
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
             .accessibility_id("details-dialog")
             .aria_label(title)
-            .w(px(408.))
-            .max_w(relative(0.96))
-            .max_h(relative(0.96))
+            .w(px((420. * t.ui_scale).min(520.)))
+            .max_w(relative(0.94))
+            .max_h(relative(0.88))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
-            .bg(rgb(0x191a1d))
+            .rounded(t.r_lg)
+            .overflow_hidden()
+            .bg(if dialog.confirming {
+                t.surface
+            } else {
+                t.overlay
+            })
             .border_1()
-            .border_color(rgb(LINE))
-            .child(title)
-            .child(content)
+            .border_color(if is_danger_confirm {
+                t.danger
+            } else {
+                t.line_strong
+            })
+            .shadow(t.elevation_shadow())
+            .font_family(a.font())
+            .text_color(t.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(header)
             .child(
                 div()
-                    .id("details-status")
-                    .role(Role::Status)
-                    .aria_label(status.clone())
-                    .text_color(rgb(SECONDARY))
-                    .text_size(px(12.))
-                    .child(status),
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .child(content),
             )
-            .children(actions);
+            .child(status_strip)
+            .when(!actions.is_empty(), |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .bg(t.bg)
+                        .border_t_1()
+                        .border_color(t.line)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(actions),
+                )
+            });
+
         Some(
             div()
+                .id("details-backdrop")
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(t.sp_3)
                 .occlude()
-                .bg(rgba(0x00000066))
+                .bg(t.scrim)
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(card),
         )
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DetailLine<'a> {
+    Heading(&'a str),
+    Pair(&'a str, &'a str),
+    Text(&'a str),
+}
+
+fn parse_detail_lines(body: &str, confirming: bool) -> Vec<DetailLine<'_>> {
+    let mut out = Vec::new();
+    for (index, raw) in body.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if confirming {
+            out.push(DetailLine::Text(line));
+            continue;
+        }
+        if index == 0 && line == "Iris" {
+            continue;
+        }
+        if let Some((key, value)) = raw.split_once('\t') {
+            out.push(DetailLine::Pair(key, value));
+        } else {
+            out.push(DetailLine::Heading(line));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -513,5 +791,28 @@ mod tests {
         }
         details.clear();
         assert!(details.owner.is_none());
+    }
+
+    #[test]
+    fn parse_detail_lines_splits_pairs_headings_and_confirmation_text() {
+        let body =
+            "Iris\n类型\t视频\n画面尺寸\t1920 × 1080 px\n视频源参数（解码器报告）\n原色\tBT.709\n";
+        assert_eq!(
+            parse_detail_lines(body, false),
+            vec![
+                DetailLine::Pair("类型", "视频"),
+                DetailLine::Pair("画面尺寸", "1920 × 1080 px"),
+                DetailLine::Heading("视频源参数（解码器报告）"),
+                DetailLine::Pair("原色", "BT.709"),
+            ]
+        );
+        let confirm = "将当前照片原件移至系统回收站？\n若系统不支持回收，将取消操作。";
+        assert_eq!(
+            parse_detail_lines(confirm, true),
+            vec![
+                DetailLine::Text("将当前照片原件移至系统回收站？"),
+                DetailLine::Text("若系统不支持回收，将取消操作。"),
+            ]
+        );
     }
 }

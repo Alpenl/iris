@@ -1,7 +1,14 @@
 //! Audio uses the presented album-art frame and whitelisted tags. Never
 //! construct an image source or open a file based on metadata or a lyric.
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
-use gpui::{Context, Div, FocusHandle, Role, ScrollHandle, Window, div, prelude::*, px, rgb, rgba};
+use super::{
+    Desktop,
+    controls::command_button,
+    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, tokens::with_alpha},
+};
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, MouseButton, Role, ScrollHandle, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, relative, rgba,
+};
 use iris_app::{Action, LoadId, SubtitleSlot};
 use iris_media::Update;
 use std::time::Duration;
@@ -108,31 +115,28 @@ impl Desktop {
         let Some(source) = self.lyrics.source else {
             return stage;
         };
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let size = window.viewport_size();
-        let short = f32::from(size.height) < 520.;
-        let compact = f32::from(size.width) < 640. || short;
-        let edge = if compact {
-            54.
-        } else {
-            (f32::from(size.height) * 0.33).min(224.)
-        };
+        let layout = CardLayout::new(f32::from(size.width), f32::from(size.height), t.ui_scale);
+        let s = layout.scale;
         let title = song.title.as_deref().unwrap_or(&self.title);
-        let credit = [song.artist.as_deref(), song.album.as_deref()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let artist = song.artist.as_deref().filter(|v| !v.trim().is_empty());
+        let album = song.album.as_deref().filter(|v| !v.trim().is_empty());
         let square = div()
             .relative()
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(edge))
-            .h(px(edge))
+            .w(px(layout.cover))
+            .h(px(layout.cover))
+            .rounded(t.r_lg)
             .overflow_hidden()
-            .bg(rgb(0x1e2026));
-        let a = self.appearance;
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line)
+            .shadow(t.popover_shadow());
         let cover = if song.cover {
             div()
                 .id("music-cover")
@@ -147,177 +151,300 @@ impl Desktop {
                 .role(Role::Group)
                 .aria_label(a.label("无专辑封面", "No album cover"))
                 .flex_none()
-                .child(
-                    square
-                        .text_size(px(edge * 0.42))
-                        .text_color(rgb(SECONDARY))
-                        .child("♪"),
-                )
+                .child(square.child(kit::icons::render_px(
+                    Glyph::Music,
+                    px((layout.cover * 0.32).round().max(18.)),
+                    t.text_faint,
+                )))
         };
+        let title_size = px(((if layout.compact { 16. } else { 18. }) * s).round());
+        let artist_size = px(((if layout.compact { 13. } else { 14. }) * s).round());
+        let album_size = px(((if layout.compact { 12. } else { 13. }) * s).round());
         let metadata = div()
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(px(4.))
-            .when(compact, |v| v.flex_1())
-            .when(!compact, |v| v.w(px(edge)))
+            .gap(px((2. * s).round()))
+            .when(layout.compact, |v| v.flex_1())
+            .when(!layout.compact, |v| v.w(px(layout.cover)))
             .child(
-                div()
+                kit::ellipsis_text(title.to_owned())
                     .w_full()
-                    .truncate()
-                    .text_size(px(18.))
-                    .child(title.to_owned()),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(title_size)
+                    .line_height(relative(1.38))
+                    .text_color(t.text),
             )
-            .when(!credit.is_empty(), |v| {
+            .when_some(artist, |v, artist| {
                 v.child(
-                    div()
+                    kit::ellipsis_text(artist.to_owned())
                         .w_full()
-                        .truncate()
-                        .text_color(rgb(SECONDARY))
-                        .child(credit),
+                        .text_size(artist_size)
+                        .line_height(relative(1.4))
+                        .text_color(t.text_muted),
+                )
+            })
+            .when_some(album, |v, album| {
+                v.child(
+                    kit::ellipsis_text(album.to_owned())
+                        .w_full()
+                        .text_size(album_size)
+                        .line_height(relative(1.4))
+                        .text_color(t.text_dim),
                 )
             });
         let heading = div()
             .flex()
-            .items_center()
-            .gap(px(12.))
             .flex_none()
-            .when(compact, |v| v.w_full())
-            .when(!compact, |v| v.flex_col())
+            .items_center()
+            .gap(px(((if layout.compact { 12. } else { 14. }) * s).round()))
+            .when(layout.compact, |v| v.w_full())
+            .when(!layout.compact, |v| v.flex_col())
             .child(cover)
             .child(metadata);
-        let scale = self.subtitles.lyric_scale();
-        let gap = 2. + self.subtitles.lyric_gap() * 32.;
+        let lyric_scale = (s * self.subtitles.lyric_scale()).clamp(0.75, 2.2);
+        let gap = (2. + self.subtitles.lyric_gap() * 28.).round();
+        let has_lyrics = self.subtitles.visible
+            && (!song.rows.is_empty() || song.plain.iter().any(Option::is_some));
+        let fade_h = px((24. * t.ui_scale).round());
+        let load = kit::style_button(
+            command_button(
+                "music-load",
+                a.label("选择本地歌词文件", "Choose local lyrics file"),
+                &self.lyrics.load,
+                cx,
+                move |view, window, cx| {
+                    if view.lyrics.source == Some(source) && view.show_lyrics() {
+                        view.choose_subtitle(source.owner, SubtitleSlot::Primary, window, cx);
+                    }
+                },
+            ),
+            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
+            t,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(kit::icons::render(
+            Glyph::Subtitles,
+            IconSize::Sm,
+            t.text_dim,
+            t,
+        ))
+        .child(a.label("加载歌词", "Load lyrics"));
+        let empty_hint = |caption: &'static str, action| {
+            div()
+                .flex_1()
+                .min_h(px(64.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(t.sp_2)
+                .px(t.sp_3)
+                .child(kit::icons::render(
+                    Glyph::Subtitles,
+                    IconSize::Lg,
+                    t.text_faint,
+                    t,
+                ))
+                .child(
+                    div()
+                        .text_size(t.text_md)
+                        .text_color(t.text_dim)
+                        .text_center()
+                        .child(caption),
+                )
+                .child(div().pt(t.sp_1).child(action))
+        };
         let words = div()
             .id("music-lyrics")
             .accessibility_id("music-lyrics")
             .role(Role::Group)
             .aria_label(a.label("歌词", "Lyrics"))
+            .size_full()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .gap(px(5.))
+            .gap(px((4. * lyric_scale).round()))
+            .when(has_lyrics, |v| v.py(fade_h))
             .overflow_y_scroll()
             .track_scroll(&self.lyrics.scroll);
-        let words = if !self.subtitles.visible {
-            words.child(
-                div()
-                    .text_color(rgb(SECONDARY))
-                    .child(a.label("歌词已隐藏", "Lyrics hidden")),
+        let (words, footer_load) = if !self.subtitles.visible {
+            (
+                words.child(empty_hint(a.label("歌词已隐藏", "Lyrics hidden"), load)),
+                None,
             )
-        } else if song.rows.is_empty() && song.plain.iter().all(Option::is_none) {
+        } else if !has_lyrics {
             let label = empty_lyrics_label(
                 a,
                 self.subtitles.snapshot.tracks.is_empty(),
                 source.delay_ms < 0 && source.selected.iter().any(Option::is_some),
             );
-            words.child(div().text_color(rgb(SECONDARY)).child(label))
+            (words.child(empty_hint(label, load)), None)
         } else {
-            words
-                .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
-                    |(i, (row, focus))| {
-                        let at = row.seek;
-                        let id = format!("music-line-{i}");
-                        let label = [row.primary.as_deref(), row.secondary.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let line = if self.player.state().duration.is_some_and(|total| at < total) {
-                            command_button(
-                                id,
-                                seek_lyric_label(a, at, &label),
-                                focus,
-                                cx,
-                                move |view, _, cx| view.play_lyric(source, at, cx),
-                            )
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgb(HOVER)))
-                            .focus_visible(|d| d.border_color(rgb(ACCENT)))
-                        } else {
+            (
+                words
+                    .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
+                        |(i, (row, focus))| {
+                            let at = row.seek;
+                            let active = row.active;
+                            let id = format!("music-line-{i}");
+                            let label = [row.primary.as_deref(), row.secondary.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let line =
+                                if self.player.state().duration.is_some_and(|total| at < total) {
+                                    command_button(
+                                        id,
+                                        seek_lyric_label(a, at, &label),
+                                        focus,
+                                        cx,
+                                        move |view, _, cx| view.play_lyric(source, at, cx),
+                                    )
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .hover(move |d| {
+                                        d.bg(t.hover).text_color(if active {
+                                            t.text
+                                        } else {
+                                            t.text_muted
+                                        })
+                                    })
+                                    .active(move |d| d.bg(t.selected))
+                                    .focus_visible(move |d| d.border_color(t.accent).bg(t.hover))
+                                } else {
+                                    div()
+                                        .id(("music-static-line", i))
+                                        .accessibility_id(id)
+                                        .role(Role::Group)
+                                        .aria_label(label)
+                                };
+                            line.relative()
+                                .flex()
+                                .flex_none()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(gap))
+                                .rounded(t.r_sm)
+                                .border_1()
+                                .border_color(if active { t.line } else { rgba(0) })
+                                .pl(px(14.))
+                                .pr(px(10.))
+                                .py(px(((if active { 8. } else { 6. }) * lyric_scale).round()))
+                                .text_color(if active { t.text } else { t.text_dim })
+                                .when(active, |v| {
+                                    v.bg(t.surface).child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(4.))
+                                            .bottom(px(4.))
+                                            .w(px(2.))
+                                            .bg(t.accent),
+                                    )
+                                })
+                                .when_some(row.primary.as_deref(), |v, text| {
+                                    v.child(
+                                        div()
+                                            .text_size(px(((if active { 19. } else { 15. })
+                                                * lyric_scale)
+                                                .round()))
+                                            .line_height(relative(1.48))
+                                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .child(text.to_owned()),
+                                    )
+                                })
+                                .when_some(row.secondary.as_deref(), |v, text| {
+                                    v.child(
+                                        div()
+                                            .text_size(px(((if active { 14. } else { 13. })
+                                                * lyric_scale)
+                                                .round()))
+                                            .line_height(relative(1.45))
+                                            .text_color(if active {
+                                                t.text_muted
+                                            } else {
+                                                t.text_faint
+                                            })
+                                            .child(text.to_owned()),
+                                    )
+                                })
+                        },
+                    ))
+                    .children(song.plain.iter().enumerate().filter_map(|(i, item)| {
+                        let text = item.as_deref()?;
+                        Some(
                             div()
-                                .id(("music-static-line", i))
-                                .accessibility_id(id)
-                                .role(Role::Group)
-                                .aria_label(label)
-                        };
-                        let color = if row.active { TEXT } else { SECONDARY };
-                        line.flex()
-                            .flex_none()
-                            .flex_col()
-                            .w_full()
-                            .gap(px(gap))
-                            .border_1()
-                            .border_color(rgba(0))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .when(row.active, |v| v.bg(rgb(0x242733)))
-                            .when_some(row.primary.as_deref(), |v, text| {
-                                v.child(
-                                    div()
-                                        .text_size(px(17. * scale))
-                                        .text_color(rgb(color))
-                                        .child(text.to_owned()),
-                                )
-                            })
-                            .when_some(row.secondary.as_deref(), |v, text| {
-                                let color = if row.active { 0xffe3b7 } else { SECONDARY };
-                                v.child(
-                                    div()
-                                        .text_size(px(15. * scale))
-                                        .text_color(rgb(color))
-                                        .child(text.to_owned()),
-                                )
-                            })
-                    },
-                ))
-                .children(song.plain.iter().enumerate().filter_map(|(i, item)| {
-                    let text = item.as_deref()?;
-                    Some(
-                        div()
-                            .w_full()
-                            .flex_none()
-                            .px(px(8.))
-                            .text_size(px(16. * scale))
-                            .text_color(rgb(if i == 0 { TEXT } else { 0xffe3b7 }))
-                            .child(text.to_owned()),
-                    )
-                }))
+                                .w_full()
+                                .flex_none()
+                                .px(px(12.))
+                                .py(px((4. * lyric_scale).round()))
+                                .text_size(px(
+                                    ((if i == 0 { 16. } else { 14. }) * lyric_scale).round()
+                                ))
+                                .line_height(relative(1.5))
+                                .text_color(if i == 0 { t.text } else { t.text_muted })
+                                .child(text.to_owned()),
+                        )
+                    })),
+                Some(load),
+            )
         };
-        let load = command_button(
-            "music-load",
-            a.label("选择本地歌词文件", "Choose local lyrics file"),
-            &self.lyrics.load,
-            cx,
-            move |view, window, cx| {
-                if view.lyrics.source == Some(source) && view.show_lyrics() {
-                    view.choose_subtitle(source.owner, SubtitleSlot::Primary, window, cx);
-                }
-            },
-        )
-        .flex_none()
-        .cursor_pointer()
-        .px(px(8.))
-        .py(px(4.))
-        .border_1()
-        .border_color(rgb(LINE))
-        .hover(|v| v.bg(rgb(HOVER)))
-        .focus_visible(|v| v.border_color(rgb(ACCENT)))
-        .child(a.label("加载歌词", "Load lyrics"));
+        let fade = |angle: f32| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(fade_h)
+                .bg(linear_gradient(
+                    angle,
+                    linear_color_stop(t.bg, 0.),
+                    linear_color_stop(with_alpha(t.bg, 0.), 1.),
+                ))
+        };
+        let lyrics_panel = div()
+            .id("music-lyrics-panel")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(words)
+            .when(has_lyrics, |d| {
+                d.child(fade(180.).top_0()).child(fade(0.).bottom_0())
+            });
         let body = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .gap(px(8.))
-            .when(compact, |v| v.w_full())
-            .when(!compact, |v| v.h_full())
-            .child(words)
-            .child(div().flex().flex_none().child(load));
+            .gap(t.sp_2)
+            .when(layout.compact, |v| v.w_full())
+            .when(!layout.compact, |v| v.h_full())
+            .child(lyrics_panel)
+            .when_some(footer_load, |v, load| {
+                v.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .pt(t.sp_1)
+                        .child(load),
+                )
+            });
+        let pad_x = px((if layout.compact { 16. } else { 32. * s }).round());
+        let top_pad = px(if self.message.is_some() {
+            52.
+        } else if layout.compact {
+            14.
+        } else {
+            (24. * s).round()
+        });
         stage.child(self.subtitle_surface()).child(
             div()
                 .id("music-card")
@@ -328,17 +455,59 @@ impl Desktop {
                 .items_center()
                 .min_h_0()
                 .w_full()
-                .max_w(px(960.))
+                .max_w(px((920. * s).round()))
                 .h_full()
-                .px(px(if compact { 12. } else { 24. }))
-                .pt(px(if self.message.is_some() { 52. } else { 12. }))
-                .pb(px(12.))
-                .gap(px(if compact { 10. } else { 28. }))
-                .text_color(rgb(TEXT))
-                .when(compact, |v| v.flex_col())
+                .px(pad_x)
+                .pt(top_pad)
+                .pb(px((if layout.compact { 14. } else { 24. * s }).round()))
+                .gap(px((if layout.compact { 14. } else { 36. * s }).round()))
+                .bg(t.bg)
+                .text_color(t.text)
+                .when(layout.compact, |v| v.flex_col())
                 .child(heading)
                 .child(body),
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardLayout {
+    scale: f32,
+    compact: bool,
+    cover: f32,
+}
+
+impl CardLayout {
+    fn new(width: f32, height: f32, ui_scale: f32) -> Self {
+        let ui_scale = if ui_scale.is_finite() && ui_scale > 0. {
+            ui_scale
+        } else {
+            1.
+        };
+        let (w, h) = (width / ui_scale, height / ui_scale);
+        let step = if w >= 1500. && h >= 820. {
+            1.45
+        } else if w >= 1040. && h >= 560. {
+            1.2
+        } else {
+            1.
+        };
+        let scale = step * ui_scale;
+        let room = (height - (72. + 86.) * scale).max(0.);
+        let compact = w < 640. || h < 480. || room < 112. * scale;
+        let cover = if compact {
+            (68. * ui_scale)
+                .min((height * 0.22).max(48.))
+                .min((width * 0.28).max(48.))
+                .round()
+        } else {
+            room.min(220. * scale).max(112. * ui_scale).round()
+        };
+        Self {
+            scale,
+            compact,
+            cover,
+        }
     }
 }
 
@@ -442,5 +611,28 @@ mod tests {
             seek_lyric_label(en, Duration::from_millis(12_500), "First line"),
             "Seek to 12.5 s, First line"
         );
+    }
+
+    #[test]
+    fn card_layout_scales_with_viewport_and_fits_small_windows() {
+        let wide = CardLayout::new(1120., 680., 1.);
+        assert!(!wide.compact);
+        assert_eq!(wide.scale, 1.2);
+        assert!(wide.cover >= 112. && wide.cover <= 264.);
+
+        let narrow = CardLayout::new(480., 600., 1.);
+        assert!(narrow.compact);
+        assert!(narrow.cover <= 68.);
+
+        for width in [320., 480., 640., 960., 1280., 1920.] {
+            for height in [240., 360., 520., 760., 1080.] {
+                for scale in [0.9, 1., 1.35] {
+                    let layout = CardLayout::new(width, height, scale);
+                    assert!(layout.cover >= 48.);
+                    assert!(layout.cover <= width);
+                    assert!(layout.cover < height);
+                }
+            }
+        }
     }
 }

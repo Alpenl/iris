@@ -1,9 +1,23 @@
+use super::Desktop;
 use super::input::{Purpose, SingleLine};
-use super::{ACCENT, Desktop, HOVER, LINE};
+use super::kit::{self, ButtonSize, ButtonStyle, ButtonVariant};
 use gpui::{
-    AccessibleAction, Context, Entity, FocusHandle, KeyDownEvent, Role, Window, div, prelude::*,
-    px, rgb, rgba,
+    AccessibleAction, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Role, Window, div,
+    prelude::*, px,
 };
+use std::time::Duration;
+
+fn format_clock(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
 
 pub(super) struct Jump {
     field: Entity<SingleLine>,
@@ -109,6 +123,14 @@ impl Desktop {
     }
 
     pub(super) fn jump_overlay(&self, jump: &Jump, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let state = self.player.state();
+        let pos_text = format_clock(state.position);
+        let dur_text = state
+            .duration
+            .map_or_else(|| "--:--".to_owned(), format_clock);
+        let field_id = jump.field.entity_id();
         let button = |yes: bool| {
             let (id, name, focus) = if yes {
                 ("jump-accept", "跳转", &jump.accept)
@@ -116,7 +138,6 @@ impl Desktop {
                 ("jump-cancel", "取消", &jump.cancel)
             };
             let weak = cx.weak_entity();
-            let field_id = jump.field.entity_id();
             let finish = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 if view
                     .jump
@@ -126,60 +147,118 @@ impl Desktop {
                     view.finish_jump(yes, window, cx);
                 }
             };
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(name)
-                .track_focus(focus)
-                .border_1()
-                .border_color(rgb(LINE))
-                .px(px(14.))
-                .py(px(5.))
-                .cursor_pointer()
-                .when(yes, |v| v.bg(rgb(ACCENT)).text_color(rgb(0x121212)))
-                .hover(|v| v.bg(rgb(HOVER)).text_color(rgb(0xffffff)))
-                .focus_visible(|v| v.border_color(rgb(0xffffff)))
-                .on_click(cx.listener(move |view, _, window, cx| finish(view, window, cx)))
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| finish(view, window, cx));
-                })
-                .child(name)
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
-            .bg(rgba(0x00000066))
-            .child(
+            let variant = if yes {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
+            kit::style_button(
                 div()
-                    // Reopening must not retarget a retained system action
-                    // from the previous dialog to a new field or button.
-                    .id(("jump", jump.field.entity_id()))
-                    .role(Role::Dialog)
-                    .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                    .aria_label("跳转到指定时间")
-                    .w(px(340.))
-                    .flex()
-                    .flex_col()
-                    .p(px(16.))
-                    .gap(px(12.))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x191a1d))
-                    .child("跳转到指定时间")
-                    .child(jump.field.clone())
+                    .id(id)
+                    .accessibility_id(id)
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .track_focus(focus)
+                    .on_click(cx.listener(move |view, _, window, cx| finish(view, window, cx)))
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| finish(view, window, cx));
+                    }),
+                ButtonStyle::new(variant, ButtonSize::Md),
+                t,
+            )
+            .child(name)
+        };
+        let scale = t.ui_scale.max(1.);
+        let summary = kit::hbetween(8.)
+            .w_full()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(t.r_sm)
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line)
+            .child(
+                kit::hstack(6.)
                     .child(
                         div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(button(false))
-                            .child(button(true)),
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(a.label("当前", "Current")),
+                    )
+                    .child(
+                        div()
+                            .font_family(t.font_mono)
+                            .text_size(t.text_sm)
+                            .text_color(t.text)
+                            .child(pos_text),
                     ),
+            )
+            .child(
+                kit::hstack(6.)
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(a.label("总计", "Total")),
+                    )
+                    .child(
+                        div()
+                            .font_family(t.font_mono)
+                            .text_size(t.text_sm)
+                            .text_color(t.text_muted)
+                            .child(dur_text),
+                    ),
+            );
+        kit::modal_backdrop("jump-backdrop", px(0.), t)
+            .on_pinch(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, window, cx| {
+                    if view
+                        .jump
+                        .as_ref()
+                        .is_some_and(|jump| jump.field.entity_id() == field_id)
+                    {
+                        view.finish_jump(false, window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                // Reopening must not retarget a retained system action
+                // from the previous dialog to a new field or button.
+                kit::modal_card(
+                    ("jump", field_id),
+                    "跳转到指定时间",
+                    (380. * scale).round(),
+                    (420. * scale).round(),
+                    false,
+                    t,
+                )
+                .font_family(t.font_ui)
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(kit::modal_header(
+                    "跳转到指定时间",
+                    None,
+                    Some(kit::keycap("Esc", t).into_any_element()),
+                    t,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(summary)
+                        .child(jump.field.clone()),
+                )
+                .child(
+                    kit::modal_footer(t)
+                        .child(button(false))
+                        .child(button(true)),
+                ),
             )
     }
 

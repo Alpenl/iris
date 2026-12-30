@@ -1,11 +1,17 @@
 //! A load-local audio menu. Reopening allocates new button identities so a
 //! retained accessibility action cannot select a row in a replacement list.
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, command_button};
+use super::{Desktop, command_button};
+use crate::ui::kit::{
+    self, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
+};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
+    Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgba,
 };
 use iris_app::{Action, AudioTrack, LoadId};
 use std::rc::Rc;
+
+pub(super) const VOLUME_BAR_COUNT: usize = 10;
+const VOLUME_BOOST_NORMAL_BARS: usize = 7;
 
 pub(in crate::ui) struct AudioControls {
     pub(super) mute: FocusHandle,
@@ -189,12 +195,14 @@ impl Desktop {
     pub(super) fn audio_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let panel = self.audio_controls.panel.as_ref()?;
         let state = self.player.state();
-        let count = panel.tracks.map_or(0, |t| t.count);
-        let button = |index: usize, item: Item, label: String, selected: bool| {
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let count = panel.tracks.map_or(0, |track| track.count);
+        let make_button = |index: usize, item: Item, label: String, selected: bool| {
             let live = panel.clone();
             command_button(
                 format!("audio-option-{index}"),
-                label.clone(),
+                label,
                 &panel.handles[index],
                 cx,
                 move |view, window, cx| {
@@ -212,107 +220,236 @@ impl Desktop {
             .when(matches!(item, Item::Track(_) | Item::Boost), |el| {
                 el.aria_selected(selected)
             })
-            .h(px(28.))
-            .flex_none()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(rgba(0))
-            .cursor_pointer()
-            .text_color(rgb(if selected { ACCENT } else { TEXT }))
-            .hover(|s| s.bg(rgb(HOVER)))
-            .focus_visible(|s| s.border_color(rgb(ACCENT)))
-            .child(label)
         };
         let boost = if state.volume_boost {
             "关闭音量增益（上限 100%）"
         } else {
             "开启音量增益（上限 200%）"
         };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000066))
-                .child(
-                    div()
-                        .id(&panel.handles[0])
-                        .role(Role::Dialog)
-                        .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                        .aria_label("音轨与音画同步")
-                        .flex()
-                        .flex_col()
-                        .w(px(300.))
-                        .p(px(12.))
-                        .gap(px(4.))
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .bg(rgb(0x191a1d))
-                        .child(button(0, Item::Boost, boost.into(), state.volume_boost))
-                        .when_some(panel.tracks, |d, track| {
-                            d.child(
-                                div()
-                                    .id("audio-choices")
-                                    .max_h(px(84.))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&panel.scroll)
-                                    .flex()
-                                    .flex_col()
-                                    .children((1..=track.count).map(|ordinal| {
-                                        let choice = AudioTrack { ordinal, ..track };
-                                        let selected = state.audio == Some(choice);
-                                        let label = if selected {
-                                            format!("音轨 {ordinal}（已选中）")
-                                        } else {
-                                            format!("音轨 {ordinal}")
-                                        };
-                                        button(ordinal, Item::Track(choice), label, selected)
-                                    })),
-                            )
-                        })
-                        .when(count == 0, |d| d.child("当前媒体没有音轨"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .id("audio-delay")
-                                .role(Role::Status)
-                                .text_color(rgb(SECONDARY))
-                                .aria_label(format!(
-                                    "音画同步 {}",
-                                    delay_label(state.audio_delay_ms)
-                                ))
-                                .child(format!("音画同步 {}", delay_label(state.audio_delay_ms))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(button(count + 1, Item::Earlier, "提前 50 ms".into(), false))
-                                .child(button(count + 2, Item::Reset, "归零".into(), false))
-                                .child(button(count + 3, Item::Later, "延后 50 ms".into(), false)),
-                        )
-                        .when_some(self.message, |el, message| {
-                            el.child(
-                                div()
-                                    .id("audio-feedback")
-                                    .role(Role::Status)
-                                    .aria_label(message)
-                                    .text_color(rgb(SECONDARY))
-                                    .child(message),
-                            )
-                        })
-                        .child(button(count + 4, Item::Close, "关闭".into(), false)),
-                ),
+        let boost_button = make_button(0, Item::Boost, boost.into(), state.volume_boost)
+            .w_full()
+            .min_h(t.row_h + px(6.))
+            .flex_none()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(t.r_sm)
+            .bg(if state.volume_boost { t.selected } else { t.bg })
+            .border_1()
+            .border_color(if state.volume_boost { t.accent } else { t.line })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t.sp_2)
+            .text_size(t.text_md)
+            .text_color(if state.volume_boost { t.accent } else { t.text })
+            .hover(move |s| s.bg(t.hover))
+            .focus_visible(move |s| s.border_color(t.accent))
+            .child(
+                kit::hstack(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(kit::icons::render(
+                        Glyph::Volume,
+                        IconSize::Sm,
+                        if state.volume_boost {
+                            t.accent
+                        } else {
+                            t.text_dim
+                        },
+                        t,
+                    ))
+                    .child(kit::ellipsis_text(boost)),
+            )
+            .child(kit::toggle_indicator(state.volume_boost, false, t));
+
+        let delay_text = delay_label(state.audio_delay_ms);
+        let delay_caption = format!("音画同步 {delay_text}");
+        let sync_step_btn = |index: usize, item: Item, label: &'static str| {
+            kit::style_button(
+                make_button(index, item, label.into(), false),
+                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
+                t,
+            )
+            .flex_1()
+            .child(label)
+        };
+        let close_btn = kit::style_button(
+            make_button(count + 4, Item::Close, "关闭".into(), false),
+            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
+            t,
         )
+        .child("关闭");
+
+        let body = div()
+            .w_full()
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(t.sp_3)
+            .child(boost_button)
+            .child(
+                kit::vstack(6.)
+                    .w_full()
+                    .child(kit::section_header(
+                        a.label("音轨", "Audio Tracks"),
+                        Some(
+                            kit::badge(format!("{count}"), BadgeTone::Neutral, t)
+                                .into_any_element(),
+                        ),
+                        t,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(t.sp_1)
+                            .rounded(t.r_sm)
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.line)
+                            .when_some(panel.tracks, |d, track| {
+                                d.child(
+                                    div()
+                                        .id("audio-choices")
+                                        .max_h(px(116.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&panel.scroll)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .children((1..=track.count).map(|ordinal| {
+                                            let choice = AudioTrack { ordinal, ..track };
+                                            let selected = state.audio == Some(choice);
+                                            let label = if selected {
+                                                format!("音轨 {ordinal}（已选中）")
+                                            } else {
+                                                format!("音轨 {ordinal}")
+                                            };
+                                            make_button(
+                                                ordinal,
+                                                Item::Track(choice),
+                                                label.clone(),
+                                                selected,
+                                            )
+                                            .w_full()
+                                            .h(t.row_h)
+                                            .flex_none()
+                                            .px(px(8.))
+                                            .rounded(t.r_sm)
+                                            .border_1()
+                                            .border_color(rgba(0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(t.sp_2)
+                                            .when(selected, |row| row.bg(t.selected))
+                                            .text_size(t.text_md)
+                                            .text_color(if selected { t.accent } else { t.text })
+                                            .hover(move |s| s.bg(t.hover))
+                                            .focus_visible(move |s| s.border_color(t.accent))
+                                            .child(
+                                                kit::hstack(6.)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .when(selected, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .w(px(2.))
+                                                                .h(px(14.))
+                                                                .bg(t.accent),
+                                                        )
+                                                    })
+                                                    .child(kit::ellipsis_text(label)),
+                                            )
+                                            .when(
+                                                selected,
+                                                |row| {
+                                                    row.child(kit::icons::render(
+                                                        Glyph::Check,
+                                                        IconSize::Sm,
+                                                        t.accent,
+                                                        t,
+                                                    ))
+                                                },
+                                            )
+                                        })),
+                                )
+                            })
+                            .when(count == 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .text_size(t.text_sm)
+                                        .text_color(t.text_dim)
+                                        .child("当前媒体没有音轨"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                kit::vstack(6.)
+                    .w_full()
+                    .child(kit::section_header(
+                        a.label("音画同步", "Audio Sync"),
+                        Some(kit::keycap("Alt+Z / X", t).into_any_element()),
+                        t,
+                    ))
+                    .child(
+                        kit::inset_card(8., t)
+                            .child(
+                                div()
+                                    .id("audio-delay")
+                                    .role(Role::Status)
+                                    .aria_label(delay_caption.clone())
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(a.mono())
+                                    .text_size(t.text_md)
+                                    .text_color(if state.audio_delay_ms != 0 {
+                                        t.accent
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .child(delay_caption),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(t.sp_1)
+                                    .child(sync_step_btn(count + 1, Item::Earlier, "提前 50 ms"))
+                                    .child(sync_step_btn(count + 2, Item::Reset, "归零"))
+                                    .child(sync_step_btn(count + 3, Item::Later, "延后 50 ms")),
+                            ),
+                    ),
+            )
+            .when_some(self.message, |el, message| {
+                el.child(kit::status_banner(
+                    "audio-feedback",
+                    message,
+                    BannerTone::Accent,
+                    t,
+                ))
+            });
+
+        let card = kit::modal_card(&panel.handles[0], "音轨与音画同步", 340., 480., false, t)
+            .text_color(t.text)
+            .child(kit::modal_header(
+                "音轨与音画同步",
+                Some(format!("{}%", state.volume).into()),
+                None,
+                t,
+            ))
+            .child(body)
+            .child(kit::modal_footer(t).child(close_btn));
+
+        Some(kit::modal_backdrop("audio-modal-backdrop", px(0.), t).child(card))
     }
 }
 
@@ -341,6 +478,22 @@ pub(super) fn volume_at(fraction: f32, limit: u8) -> u8 {
     (level.round() as u8).min(limit)
 }
 
+/// Number of lit bars (`0..=10`) for the segmented dock volume meter.
+pub(super) fn volume_filled_bars(level: u8, muted: bool, limit: u8) -> usize {
+    if muted || level == 0 {
+        return 0;
+    }
+    let ratio = volume_fraction(level, limit);
+    ((f64::from(ratio) * VOLUME_BAR_COUNT as f64) - 1e-9)
+        .ceil()
+        .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
+}
+
+/// Returns `true` for bars `8..=10` (0-based indices `7..10`) when 200% boost is enabled.
+pub(super) const fn is_boost_zone_bar(bar_index: usize, limit: u8) -> bool {
+    limit > 100 && bar_index >= VOLUME_BOOST_NORMAL_BARS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +519,23 @@ mod tests {
                 assert_eq!(volume_at(volume_fraction(level, limit), limit), level);
             }
         }
+    }
+
+    #[test]
+    fn segmented_volume_meter_lights_bars_and_boost_zone_faithfully() {
+        assert_eq!(volume_filled_bars(0, false, 100), 0);
+        assert_eq!(volume_filled_bars(100, true, 100), 0);
+        assert_eq!(volume_filled_bars(50, false, 100), 5);
+        assert_eq!(volume_filled_bars(100, false, 100), 10);
+        for bar in 0..VOLUME_BAR_COUNT {
+            assert!(!is_boost_zone_bar(bar, 100));
+            assert_eq!(is_boost_zone_bar(bar, 200), bar >= VOLUME_BOOST_NORMAL_BARS);
+        }
+        assert_eq!(volume_filled_bars(0, false, 200), 0);
+        assert_eq!(volume_filled_bars(100, false, 200), 7);
+        assert_eq!(volume_filled_bars(105, false, 200), 8);
+        assert_eq!(volume_filled_bars(150, false, 200), 9);
+        assert_eq!(volume_filled_bars(200, false, 200), 10);
+        assert_eq!(volume_filled_bars(180, true, 200), 0);
     }
 }

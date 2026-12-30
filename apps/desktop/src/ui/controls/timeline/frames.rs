@@ -8,7 +8,6 @@ use iris_media::{Error, Thumbnail};
 use std::{sync::Arc, time::Duration};
 
 pub(super) struct Picture {
-    pub at: Duration,
     pub image: Arc<RenderImage>,
     _retire: oneshot::Sender<()>,
 }
@@ -50,7 +49,6 @@ impl Desktop {
         // parameter. Retire its atlas entry in the exact window that uploaded it.
         let (retire, retired) = oneshot::channel();
         request.picture = Some(Picture {
-            at: frame.at,
             image: image.clone(),
             _retire: retire,
         });

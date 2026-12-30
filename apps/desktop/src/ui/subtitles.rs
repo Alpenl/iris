@@ -8,8 +8,8 @@ mod panel;
 use super::{Desktop, controls::command_button};
 use crate::startup::Selection;
 use gpui::{
-    Context, Div, ExternalPaths, FocusHandle, PathPromptOptions, Role, Task, Window, canvas, div,
-    prelude::*, px, relative, rgb, rgba,
+    Context, Div, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Role, Task, Window,
+    canvas, div, prelude::*, px, relative, rgb, rgba,
 };
 use iris_app::{Action, LoadId, Phase, SubtitleAction, SubtitleSlot};
 use iris_media::{SubtitleSnapshot, SubtitleTrack};
@@ -281,12 +281,14 @@ impl Desktop {
                 .max_w(relative(0.94))
                 .max_h(relative(limit))
                 .overflow_hidden()
-                .px(px(8.))
-                .py(px(3.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(2.))
                 .text_center()
+                .when(primary, |d| d.font_weight(FontWeight::MEDIUM))
                 .text_size(px(layout.scale() * if primary { 22. } else { 18. }))
                 .text_color(rgb(if primary { 0xffffff } else { 0xffe3b7 }))
-                .bg(rgba(0x000000bf))
+                .bg(rgba(0x000000b8))
                 .child(text.to_owned())
         };
         layer

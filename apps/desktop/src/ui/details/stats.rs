@@ -1,9 +1,12 @@
-use super::{Desktop, SECONDARY};
-use crate::ui::kit::Appearance;
-use gpui::{Context, Role, div, prelude::*, px, rgb, rgba};
+use super::Desktop;
+use crate::ui::kit::{self, Appearance};
+use gpui::{Context, Role, div, prelude::*, px, rgba};
 use iris_app::State;
 use iris_media::PlaybackStats;
 use std::time::{Duration, Instant};
+
+const STATS_HUD_LABEL: u32 = 0xC9D1_D9CC;
+const STATS_HUD_VALUE: u32 = 0xF5F7_FAFF;
 
 /// Sample frames handed to this window alongside real backend counters.
 #[derive(Default)]
@@ -132,6 +135,95 @@ fn format_stats(a: Appearance, snapshot: Snapshot) -> String {
     text
 }
 
+fn format_stats_rows(a: Appearance, snapshot: &Snapshot) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some((width, height)) = snapshot.pixels {
+        rows.push((
+            a.label("尺寸", "Resolution"),
+            format!("{width} × {height} px"),
+        ));
+    }
+    if let Some(bytes) = snapshot.original_bytes {
+        rows.push((
+            a.label("原件", "Original"),
+            if a.english() {
+                format!("{bytes} bytes")
+            } else {
+                format!("{bytes} 字节")
+            },
+        ));
+    }
+    if !snapshot.state.still_image {
+        let speed = f64::from(snapshot.state.speed_percent) / 100.;
+        let secs = snapshot.state.position.as_secs_f64();
+        rows.push((
+            a.label("播放", "Playback"),
+            if a.english() {
+                format!("{secs:.2} s · {speed:.2}×")
+            } else {
+                format!("{secs:.2} 秒 · {speed:.2}×")
+            },
+        ));
+    }
+    let received = match (snapshot.received_rate, a.english()) {
+        (Some(rate), true) => format!("{} frames · {rate:.1} fps", snapshot.received_total),
+        (Some(rate), false) => format!("{} 帧 · {rate:.1} fps", snapshot.received_total),
+        (None, true) => format!("{} frames", snapshot.received_total),
+        (None, false) => format!("{} 帧", snapshot.received_total),
+    };
+    rows.push((a.label("窗口接收", "Received"), received));
+    if !snapshot.state.still_image {
+        let vo = opt_count(snapshot.media.vo_dropped_frames);
+        let dec = opt_count(snapshot.media.decoder_dropped_frames);
+        rows.push((
+            a.label("丢帧", "Dropped"),
+            if a.english() {
+                format!("VO {vo} / dec {dec}")
+            } else {
+                format!("VO {vo} / 解码 {dec}")
+            },
+        ));
+        let audio = if snapshot.state.audio.is_none() {
+            a.label("无音轨", "none")
+        } else if snapshot.media.audio_active {
+            a.label("活跃", "active")
+        } else {
+            a.label("未激活", "inactive")
+        };
+        rows.push((a.label("音频输出", "Audio"), audio.to_owned()));
+    }
+    rows.push((
+        a.label("预览队列", "Preview"),
+        if a.english() {
+            format!(
+                "{} active / {} pending",
+                snapshot.preview_active, snapshot.preview_pending
+            )
+        } else {
+            format!(
+                "活跃 {} / 待处理 {}",
+                snapshot.preview_active, snapshot.preview_pending
+            )
+        },
+    ));
+    let total_textures = snapshot.stage_textures + snapshot.tile_textures;
+    rows.push((
+        a.label("活动纹理", "Textures"),
+        if a.english() {
+            format!(
+                "{total_textures} (stage {} / tiles {})",
+                snapshot.stage_textures, snapshot.tile_textures
+            )
+        } else {
+            format!(
+                "{total_textures}（画面 {} / 缩略图 {}）",
+                snapshot.stage_textures, snapshot.tile_textures
+            )
+        },
+    ));
+    rows
+}
+
 impl Desktop {
     pub(in crate::ui) fn stats_available(&self) -> bool {
         self.details_available()
@@ -159,36 +251,62 @@ impl Desktop {
                     .is_some_and(|t| t.elapsed() <= Duration::from_secs(2))
             });
         let (preview_active, preview_pending, tile_textures) = self.gallery.preview_metrics();
-        let text = format_stats(
-            self.appearance,
-            Snapshot {
-                pixels: self.details.pixels,
-                original_bytes: self.current_photo().map(|p| p.size_bytes()),
-                state,
-                received_total: stats.total,
-                received_rate,
-                media: self.details.media_stats,
-                preview_active,
-                preview_pending,
-                stage_textures: self.video.texture_count(),
-                tile_textures,
-            },
-        );
+        let snapshot = Snapshot {
+            pixels: self.details.pixels,
+            original_bytes: self.current_photo().map(|p| p.size_bytes()),
+            state,
+            received_total: stats.total,
+            received_rate,
+            media: self.details.media_stats,
+            preview_active,
+            preview_pending,
+            stage_textures: self.video.texture_count(),
+            tile_textures,
+        };
+        let rows = format_stats_rows(self.appearance, &snapshot);
+        let text = format_stats(self.appearance, snapshot);
+        let t = self.appearance.tokens();
+        let label_color = rgba(STATS_HUD_LABEL);
+        let value_color = rgba(STATS_HUD_VALUE);
+        // Intentionally omit `.occlude()`, pointer listeners, and scroll handlers so
+        // clicks, drags, right-clicks, and wheel gestures pass straight through.
         Some(
-            div()
+            kit::stats_hud_surface(t)
                 .id("media-statistics")
                 .accessibility_id("media-statistics")
                 .role(Role::Group)
                 .aria_label(self.appearance.label("播放统计", "Playback statistics"))
-                .aria_value(text.clone())
+                .aria_value(text)
                 .absolute()
-                .top(px(10.))
-                .right(px(10.))
-                .p(px(8.))
-                .bg(rgba(0x101113dc))
-                .text_color(rgb(SECONDARY))
-                .text_size(px(12.))
-                .child(text),
+                .top(t.sp_3)
+                .right(t.sp_3)
+                .max_w(px((380. * t.ui_scale).min(460.)))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .children(rows.into_iter().map(move |(key, value)| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(label_color)
+                                .child(key),
+                        )
+                        .child(
+                            kit::ellipsis_text(value)
+                                .flex_1()
+                                .text_right()
+                                .text_color(value_color),
+                        )
+                })),
         )
     }
 }
@@ -285,5 +403,26 @@ mod tests {
         assert!(still_en.contains("Original 2048 bytes"));
         assert!(!still_en.contains("Dropped VO"));
         assert!(!still_en.contains("Audio output"));
+
+        let zh_rows = format_stats_rows(Appearance::default(), &video_snapshot());
+        assert!(
+            zh_rows
+                .iter()
+                .any(|(k, v)| *k == "尺寸" && v == "1280 × 720 px")
+        );
+        assert!(
+            zh_rows
+                .iter()
+                .any(|(k, v)| *k == "丢帧" && v == "VO 1 / 解码 0")
+        );
+        assert!(zh_rows.iter().any(|(k, v)| *k == "音频输出" && v == "活跃"));
+
+        let en_rows = format_stats_rows(en_appearance, &video_snapshot());
+        assert!(
+            en_rows
+                .iter()
+                .any(|(k, v)| *k == "Received" && v == "42 frames · 29.8 fps")
+        );
+        assert!(en_rows.iter().any(|(k, v)| *k == "Audio" && v == "active"));
     }
 }

@@ -3,11 +3,14 @@
 use super::command_button;
 use crate::{
     startup::{self, Selection},
-    ui::{Desktop, kit::Appearance},
+    ui::{
+        Desktop,
+        kit::{
+            self, Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
+        },
+    },
 };
-use gpui::{
-    Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, div, prelude::*, px, rgb, rgba,
-};
+use gpui::{Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, div, prelude::*, px};
 use iris_app::{
     Action, LocalBatch, OpenIntent, OpenRequest, Phase, QueueAction,
     playlist::{PlaylistGrant, PlaylistRequest, SourceBrowser, SourceRow},
@@ -672,7 +675,7 @@ impl Desktop {
 
     pub(super) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let a = self.workspace_appearance(cx);
-        let colors = a.colors();
+        let t = a.tokens();
         let rows = &self.inputs.navigation;
         let row = rows.row;
         let revision = self.inputs.revision;
@@ -706,37 +709,67 @@ impl Desktop {
             destination(item.intent(), a)
         };
         let label = format!("{}/{}  {}  {}", row + 1, items.len(), status, title);
+        let status_tone = if recovery.is_some() || retry {
+            BadgeTone::Accent
+        } else if item.intent() == OpenIntent::Unreadable {
+            BadgeTone::Danger
+        } else {
+            BadgeTone::Muted
+        };
         let bar = div()
             .h(px(BAR_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
-            .px(px(8.))
-            .gap(px(6.))
+            .px(px(10.))
+            .gap(t.sp_2)
+            .bg(t.surface)
             .border_b_1()
-            .border_color(rgb(colors.line))
+            .border_color(t.line)
             .child(
                 div()
                     .id("input-status")
                     .role(Role::Status)
                     .accessibility_id("input-status")
-                    .aria_label(label.clone())
+                    .aria_label(label)
                     .min_w_0()
                     .flex_1()
-                    .truncate()
-                    .child(label),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .child(kit::badge(
+                        format!("{}/{}", row + 1, items.len()),
+                        BadgeTone::Neutral,
+                        t,
+                    ))
+                    .child(kit::badge(status, status_tone, t))
+                    .child(
+                        kit::ellipsis_text(title)
+                            .flex_1()
+                            .text_size(t.text_sm)
+                            .text_color(t.text),
+                    ),
             );
         if let Some(controls) = self.slideshow_controls(cx) {
             return Some(bar.child(controls));
         }
         let button = |action| {
-            let (id, text, focus) = match action {
+            let (id, text, focus, variant, glyph) = match action {
                 InputAction::Previous => (
                     "input-previous",
                     a.label("上一项", "Previous"),
                     &self.inputs.previous,
+                    ButtonVariant::Ghost,
+                    Glyph::Prev,
                 ),
-                InputAction::Next => ("input-next", a.label("下一项", "Next"), &self.inputs.next),
+                InputAction::Next => (
+                    "input-next",
+                    a.label("下一项", "Next"),
+                    &self.inputs.next,
+                    ButtonVariant::Ghost,
+                    Glyph::Next,
+                ),
                 InputAction::Play => (
                     "input-play",
                     if viewers {
@@ -749,25 +782,40 @@ impl Desktop {
                         a.label("播放", "Play")
                     },
                     &self.inputs.play,
+                    if retry || viewers || document {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    if retry {
+                        Glyph::Refresh
+                    } else if viewers || document {
+                        Glyph::Preview
+                    } else {
+                        Glyph::Play
+                    },
                 ),
             };
-            command_button(id, text, focus, cx, move |view, window, cx| {
-                if !view.inputs.current(revision) || view.inputs.navigation.row != row {
-                    return;
-                }
-                match action {
-                    InputAction::Previous => view.step_input(false, window, cx),
-                    InputAction::Next => view.step_input(true, window, cx),
-                    InputAction::Play => view.play_input(window, cx),
-                }
-            })
-            .flex_none()
-            .cursor_pointer()
-            .border_1()
-            .border_color(rgba(0))
-            .px(px(5.))
-            .hover(|s| s.bg(rgb(colors.hover)))
-            .focus_visible(|s| s.border_color(rgb(colors.accent)))
+            let icon_color = if variant == ButtonVariant::Primary {
+                t.on_accent
+            } else {
+                t.text_dim
+            };
+            kit::style_button(
+                command_button(id, text, focus, cx, move |view, window, cx| {
+                    if !view.inputs.current(revision) || view.inputs.navigation.row != row {
+                        return;
+                    }
+                    match action {
+                        InputAction::Previous => view.step_input(false, window, cx),
+                        InputAction::Next => view.step_input(true, window, cx),
+                        InputAction::Play => view.play_input(window, cx),
+                    }
+                }),
+                ButtonStyle::new(variant, ButtonSize::Xs),
+                t,
+            )
+            .child(kit::icons::render(glyph, IconSize::Sm, icon_color, t))
             .child(text)
         };
         Some(
@@ -776,24 +824,27 @@ impl Desktop {
                     .child(button(InputAction::Next))
             })
             .when_some(recovery, |bar, (id, focus, label)| {
-                let recovery = command_button(
-                    "input-restore-video",
-                    label.clone(),
-                    focus,
-                    cx,
-                    move |view, window, cx| {
-                        if view.inputs.current(revision) && view.inputs.navigation.row == row {
-                            view.recover_video(id, row, window, cx);
-                        }
-                    },
+                let recovery = kit::style_button(
+                    command_button(
+                        "input-restore-video",
+                        label.clone(),
+                        focus,
+                        cx,
+                        move |view, window, cx| {
+                            if view.inputs.current(revision) && view.inputs.navigation.row == row {
+                                view.recover_video(id, row, window, cx);
+                            }
+                        },
+                    ),
+                    ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Xs),
+                    t,
                 )
-                .flex_none()
-                .cursor_pointer()
-                .border_1()
-                .border_color(rgba(0))
-                .px(px(5.))
-                .hover(|s| s.bg(rgb(colors.hover)))
-                .focus_visible(|s| s.border_color(rgb(colors.accent)))
+                .child(kit::icons::render(
+                    Glyph::Restore,
+                    IconSize::Sm,
+                    t.on_accent,
+                    t,
+                ))
                 .child(label);
                 bar.child(recovery)
             })
