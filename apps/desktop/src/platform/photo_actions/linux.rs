@@ -69,17 +69,28 @@ impl Payload {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn is_posix_absolute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_str().is_some_and(|s| s.starts_with('/'))
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn resolve_trash_root(xdg_data_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
         let base = Path::new(xdg);
-        if base.is_absolute() {
+        if is_posix_absolute(base) {
             return Some(base.join("Trash"));
         }
     }
     let home = home.filter(|v| !v.is_empty())?;
     let base = Path::new(home);
-    base.is_absolute()
-        .then(|| base.join(".local").join("share").join("Trash"))
+    is_posix_absolute(base).then(|| base.join(".local").join("share").join("Trash"))
 }
 
 #[cfg(target_os = "linux")]

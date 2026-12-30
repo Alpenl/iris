@@ -80,7 +80,7 @@ mod imp {
                 CreateNamedPipeW, CreatePipe, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
                 PeekNamedPipe,
             },
-            Threading::{CreateEventW, WaitForSingleObject},
+            Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
         },
     };
 
@@ -236,8 +236,10 @@ mod imp {
             }
             if avail == 0 {
                 // Brief wait so caller loop rechecks deadline/revocation/memory cleanly.
+                // Reset first so a completed overlapped write cannot make this return immediately.
                 // SAFETY: waiting on an unsignaled event for `poll_ms` acts as bounded poll.
                 unsafe {
+                    ResetEvent(self.write_event.raw());
                     WaitForSingleObject(self.write_event.raw(), self.poll_ms.min(5));
                 }
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -262,6 +264,10 @@ mod imp {
                 return Err(io::ErrorKind::BrokenPipe.into());
             };
             let chunk_len = buf.len().min(64 * 1024) as u32;
+            // SAFETY: ensure manual-reset overlapped event starts unsignaled.
+            unsafe {
+                ResetEvent(self.write_event.raw());
+            }
             let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
             ov.hEvent = self.write_event.raw();
             let mut written: u32 = 0;

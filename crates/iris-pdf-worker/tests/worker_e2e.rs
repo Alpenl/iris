@@ -1,15 +1,18 @@
 //! End-to-end tests for the standalone `iris-pdf-worker` binary (`CARGO_BIN_EXE_iris-pdf-worker`).
 //! Verifies strict CLI rejection, sandboxed self-verification, 80-page fixture rendering,
 //! rotation, text extraction, invalid page number, and truncated PDF rejection.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "../../../tests/probes/pdf_component/fixture.rs"]
 mod fixture;
 
+use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{
     io::{Read, Write},
     path::Path,
-    process::{Command, Stdio},
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const READY: [u8; 8] = *b"IRISPDF1";
 const WORKER: &str = env!("CARGO_BIN_EXE_iris-pdf-worker");
 

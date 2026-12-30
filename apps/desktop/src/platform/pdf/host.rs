@@ -278,9 +278,8 @@ mod win_sandbox {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GENERIC_WRITE,
-            GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
-            SetHandleInformation,
+            ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GENERIC_WRITE, GetLastError, HANDLE,
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
         },
         Security::{
             ACL, EqualSid, FreeSid, GetTokenInformation, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
@@ -355,11 +354,16 @@ mod win_sandbox {
         trustee: TrusteeW,
     }
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> HANDLE;
         fn SetInformationJobObject(job: HANDLE, class: u32, info: *const c_void, len: u32) -> i32;
         fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut i32) -> i32;
+        fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
     #[link(name = "userenv")]
@@ -401,14 +405,6 @@ mod win_sandbox {
             group: *mut c_void,
             dacl: *mut ACL,
             sacl: *mut ACL,
-        ) -> u32;
-    }
-
-    #[link(name = "api-ms-win-net-isolation-l1-1-0")]
-    unsafe extern "system" {
-        fn NetworkIsolationGetAppContainerConfig(
-            count: *mut u32,
-            sids: *mut *mut SID_AND_ATTRIBUTES,
         ) -> u32;
     }
 
@@ -485,10 +481,40 @@ mod win_sandbox {
     }
 
     fn verify_no_loopback_exemption(sid: *mut c_void) -> io::Result<()> {
+        type NetIsoGetConfigFn =
+            unsafe extern "system" fn(*mut u32, *mut *mut SID_AND_ATTRIBUTES) -> u32;
+
+        let dll = wide("api-ms-win-net-isolation-l1-1-0.dll");
+        // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 restricts resolution strictly to System32.
+        let module =
+            unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        struct LibGuard(*mut c_void);
+        impl Drop for LibGuard {
+            fn drop(&mut self) {
+                // SAFETY: module handle loaded by LoadLibraryExW above.
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+        let _lib = LibGuard(module);
+
+        // SAFETY: NUL-terminated ASCII symbol name on loaded system module.
+        let proc =
+            unsafe { GetProcAddress(module, b"NetworkIsolationGetAppContainerConfig\0".as_ptr()) };
+        if proc.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: symbol ABI matches NetworkIsolationGetAppContainerConfig.
+        let get_config = unsafe { std::mem::transmute::<*const c_void, NetIsoGetConfigFn>(proc) };
+
         let mut count: u32 = 0;
         let mut entries: *mut SID_AND_ATTRIBUTES = null_mut();
         // SAFETY: queries system AppContainer loopback exemption list.
-        let status = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut entries) };
+        let status = unsafe { get_config(&mut count, &mut entries) };
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
