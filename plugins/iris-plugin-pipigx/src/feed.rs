@@ -73,7 +73,11 @@ pub fn random_feed_session_id(
 ) -> Result<String, iris_plugin_sdk::api::v2::ErrorCode> {
     let mut bytes = [0u8; 16];
     host.random(&mut bytes)?;
-    Ok(STANDARD.encode(bytes))
+    Ok(encode_feed_session_id(bytes))
+}
+
+fn encode_feed_session_id(bytes: [u8; 16]) -> String {
+    STANDARD.encode(bytes)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -359,10 +363,10 @@ mod tests {
     #[test]
     fn feed_session_id_uses_android_base64_no_wrap_format() {
         let bytes = [0x42u8; 16];
-        let encoded = super::STANDARD.encode(bytes);
+        let encoded = super::encode_feed_session_id(bytes);
         assert_eq!(encoded.len(), 24);
         assert!(encoded.ends_with("=="));
-        assert_eq!(super::STANDARD.decode(encoded).unwrap(), bytes);
+        assert_eq!(super::STANDARD.decode(encoded).unwrap().as_slice(), &bytes);
     }
 
 }
