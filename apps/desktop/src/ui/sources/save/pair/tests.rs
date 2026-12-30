@@ -81,7 +81,10 @@ fn drive_checked(
             let mut history = vec![];
             while !jobs.finished() {
                 jobs.receive(events.recv().await.unwrap());
-                assert!(jobs.description(total).contains(&format!("/ {total} 字节")));
+                assert!(
+                    jobs.description(total, false)
+                        .contains(&format!("/ {total} 字节"))
+                );
                 after(history.len(), &mut jobs);
                 history.push(jobs.progress);
                 assert!(history.len() <= 12);

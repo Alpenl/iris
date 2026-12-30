@@ -112,7 +112,8 @@ fn approved(root: &Scratch) -> (TcpListener, Session, ReadSource, Job) {
             (SECOND_NAME, SECOND.len() as u64)
         ]
     );
-    assert!(review.summary().contains("4.000"));
+    assert!(review.summary(false).contains("4.000"));
+    assert!(review.summary(true).contains("4.000 s"));
     let vod = local(&server, || review.approve(&mut session, 0, &source)).unwrap();
     (server, session, source, Job::Segments(Box::new(vod)))
 }
@@ -312,4 +313,120 @@ fn approved_segments_play_locally_and_release_only_after_the_decoder_has_stopped
     drop(input);
     assert!(!path.exists());
     scope.finish().unwrap();
+}
+
+#[test]
+fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
+    use iris_app::resources::hls::LivePlan;
+
+    let (scope, root) = scratch();
+    let count = || fs::read_dir(scope.temporary_root()).unwrap().count();
+    let before = count();
+
+    let live_manifest = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:2.000000,\n{FIRST_NAME}\n#EXTINF:2.000000,\n{SECOND_NAME}\n"
+    );
+    let (server, review) = listener();
+    let mut session = review.approve(7).unwrap();
+    list(
+        &server,
+        &mut session,
+        live_manifest.len(),
+        Some((SECOND.len(), "\"v1\"")),
+    );
+    let manifest_file = session.open(0).unwrap();
+    let manifest_grant = manifest_file
+        .source
+        .grant(
+            ReadPurpose::Open,
+            0..manifest_file.size,
+            manifest_file.expires,
+        )
+        .unwrap();
+    let (m_range, m_wire) = response(live_manifest.as_bytes());
+    let plan = exchange_series(
+        &server,
+        &[(ROOT, &m_range, &m_wire)],
+        || {},
+        || LivePlan::open(manifest_grant),
+    )
+    .unwrap();
+    assert_eq!(plan.sequence(), 7);
+    assert_eq!(
+        plan.names(),
+        &[FIRST_NAME.to_owned(), SECOND_NAME.to_owned()]
+    );
+
+    // Open the two listed segments from the same directory (indices 3 = FIRST, 2 = SECOND).
+    let seg1 = session.open(3).unwrap();
+    let seg2 = session.open(2).unwrap();
+    let h1 = seg1
+        .source
+        .grant(ReadPurpose::Open, 0..seg1.size, seg1.expires)
+        .unwrap();
+    let h2 = seg2
+        .source
+        .grant(ReadPurpose::Open, 0..seg2.size, seg2.expires)
+        .unwrap();
+    let live = plan.approve_window(vec![h1, h2]).unwrap();
+    let (r1, w1) = response(FIRST);
+    let (r2, w2) = response(SECOND);
+    let staged = exchange_series(
+        &server,
+        &[(FIRST_NAME, &r1, &w1), (SECOND_NAME, &r2, &w2)],
+        || {},
+        || super::super::input::prepare_live(root, Box::new(live)),
+    )
+    .unwrap();
+    let path = staged.path.clone();
+    assert_eq!(fs::read(&path).unwrap(), [FIRST, SECOND].concat());
+    staged.check().unwrap();
+    drop(session);
+    assert_eq!(staged.check(), Err(Failure::Read(ReadError::Revoked)));
+    drop(staged);
+    assert!(!path.exists());
+    assert_eq!(count(), before);
+    scope.finish().unwrap();
+}
+
+#[test]
+fn verified_split_audio_video_tracks_enforce_digest_and_shared_revocation() {
+    use iris_app::resources::hls::SplitTracks;
+
+    let (server, review) = listener();
+    let mut session = review.approve(7).unwrap();
+    list(
+        &server,
+        &mut session,
+        MANIFEST.len(),
+        Some((SECOND.len(), "\"v1\"")),
+    );
+    let video = session.open(3).unwrap();
+    let audio = session.open(2).unwrap();
+    let vh = video
+        .source
+        .grant(ReadPurpose::Open, 0..video.size, video.expires)
+        .unwrap();
+    let ah = audio
+        .source
+        .grant(ReadPurpose::Open, 0..audio.size, audio.expires)
+        .unwrap();
+    let split = SplitTracks::approve(vh, ah).unwrap();
+    let (r1, w1) = response(FIRST);
+    let (r2, w2) = response(SECOND);
+    let video_digest = FIRST_NAME.strip_suffix(".ts").unwrap();
+    let audio_digest = SECOND_NAME.strip_suffix(".ts").unwrap();
+    let (v_bytes, a_bytes) = exchange_series(
+        &server,
+        &[(FIRST_NAME, &r1, &w1), (SECOND_NAME, &r2, &w2)],
+        || {},
+        || split.read_verified(video_digest, audio_digest, || Ok(())),
+    )
+    .unwrap();
+    assert_eq!(v_bytes, FIRST);
+    assert_eq!(a_bytes, SECOND);
+
+    // Revoking the audio track immediately revokes the paired split session too.
+    audio.source.revoke_all();
+    assert_eq!(split.check(), Err(ReadError::Revoked));
 }

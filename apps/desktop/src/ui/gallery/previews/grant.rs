@@ -1,12 +1,30 @@
 //! A scan binds each photo to its original file. An ordinary local selection
-//! can be retried after the user fixes a file at the selected path.
-use super::{FileStamp, Loaded, thumbnail};
+//! can be retried after the user fixes a file at the selected path. An
+//! authorized remote item uses a bounded, revocable `ReadHandle` with zero
+//! disk staging or offscreen prefetching.
+use super::{FileStamp, thumbnail};
+use iris_app::resources::{MAX_READ_BYTES, ReadHandle, ReadPurpose};
 use iris_base::rt::CancelToken;
+use iris_media::Error;
 use std::{collections::HashMap, path::Path};
+
+/// Hard cap on a single remote thumbnail fetch (4 MiB). Prevents a remote
+/// source from exhausting memory or bandwidth during gallery browsing.
+pub(super) const MAX_REMOTE_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) struct TilePixels {
+    pub revision: Option<FileStamp>,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+pub(super) type Loaded = Result<Option<TilePixels>, Error>;
 
 pub(super) enum Grant {
     Local,
     Indexed(FileStamp),
+    Remote(ReadHandle),
 }
 
 impl Grant {
@@ -21,11 +39,77 @@ impl Grant {
     }
 
     pub(super) fn load(self, path: &Path, known: Option<FileStamp>, stop: &CancelToken) -> Loaded {
+        let map = |tile: thumbnail::Thumbnail| TilePixels {
+            revision: Some(tile.revision),
+            width: tile.width,
+            height: tile.height,
+            bgra: tile.bgra,
+        };
         match self {
-            Self::Local => thumbnail::load(path, known, stop),
-            Self::Indexed(stamp) => thumbnail::load_indexed(path, stamp, known, stop),
+            Self::Local => thumbnail::load(path, known, stop).map(|opt| opt.map(map)),
+            Self::Indexed(stamp) => {
+                thumbnail::load_indexed(path, stamp, known, stop).map(|opt| opt.map(map))
+            }
+            Self::Remote(handle) => load_remote(handle, stop).map(Some),
         }
     }
+}
+
+/// Bounded, viewport-only remote thumbnail decode using an already-authorized
+/// `ReadHandle`. Links cancellation to `stop`, enforces `ReadPurpose::Open`
+/// and `MAX_REMOTE_THUMBNAIL_BYTES`, and rechecks authority after decode.
+pub(super) fn load_remote(handle: ReadHandle, stop: &CancelToken) -> Result<TilePixels, Error> {
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if handle.check().is_err() {
+        return Err(Error::Open);
+    }
+    let size = handle.size();
+    if handle.purpose() != ReadPurpose::Open || handle.range() != (0..size) || size == 0 {
+        return Err(Error::Open);
+    }
+    if size > MAX_REMOTE_THUMBNAIL_BYTES {
+        return Err(Error::ImageLimit);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size as usize)
+        .map_err(|_| Error::ImageLimit)?;
+    let mut offset = 0u64;
+    while offset < size {
+        if stop.is_cancelled() {
+            handle.revoke();
+            return Err(Error::Closed);
+        }
+        if handle.check().is_err() {
+            return Err(Error::Open);
+        }
+        let chunk_len = ((size - offset) as usize).min(MAX_READ_BYTES);
+        let chunk = handle.read_at(offset, chunk_len).map_err(|_| Error::Open)?;
+        bytes.extend_from_slice(&chunk);
+        offset += chunk.len() as u64;
+    }
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if handle.check().is_err() {
+        return Err(Error::Open);
+    }
+    let (width, height, bgra) = thumbnail::decode_bytes(&bytes, stop)?;
+    drop(bytes);
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if handle.check().is_err() {
+        return Err(Error::Open);
+    }
+    Ok(TilePixels {
+        revision: None,
+        width,
+        height,
+        bgra,
+    })
 }
 
 #[cfg(test)]
@@ -38,6 +122,20 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/preview/right.dng"
     ));
+
+    fn sample_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        image::ImageEncoder::write_image(
+            encoder,
+            &[220, 40, 20, 255].repeat(320 * 160),
+            320,
+            160,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        out
+    }
 
     #[test]
     fn direct_and_listed_dng_follow_the_final_layout_of_a_long_filmstrip() {
@@ -114,9 +212,9 @@ mod tests {
         queue.show([(397, row)].into_iter());
         let first = queue.claim().unwrap();
         let tile = indexed().load(&path, None, &first.stop).unwrap().unwrap();
-        assert_eq!(tile.revision, scanned);
+        assert_eq!(tile.revision, Some(scanned));
         assert!(queue.finish(&first, || {
-            assert!(cache.replace(row.id, Some(tile.revision)).is_none());
+            assert!(cache.replace(row.id, tile.revision).is_none());
             Ok(())
         }));
         assert!(queue.verified(row.id));
@@ -143,21 +241,121 @@ mod tests {
         ));
         let local = Grant::for_slot(None, row.slot).unwrap();
         let fresh = local.load(&path, known, &retry.stop).unwrap().unwrap();
-        assert_ne!(fresh.revision, scanned);
+        assert_ne!(fresh.revision, Some(scanned));
         // A cache hit for the replacement also cannot bypass the scan.
         assert!(matches!(
-            indexed().load(&path, Some(fresh.revision), &retry.stop),
+            indexed().load(&path, fresh.revision, &retry.stop),
             Err(Error::Open)
         ));
-        let rescanned = HashMap::from([(row.slot, fresh.revision)]);
+        let rescanned = HashMap::from([(row.slot, fresh.revision.unwrap())]);
         let current = Grant::for_slot(Some(&rescanned), row.slot).unwrap();
         assert!(
             current
-                .load(&path, Some(fresh.revision), &retry.stop)
+                .load(&path, fresh.revision, &retry.stop)
                 .unwrap()
                 .is_none()
         );
         queue.cancel();
         assert!(!queue.finish(&retry, || panic!("retired scan published a tile")));
+    }
+
+    #[test]
+    fn mixed_398_item_gallery_fetches_remote_thumbnails_only_for_visible_viewport_and_stops_on_revocation()
+     {
+        use iris_app::resources::{ReadSource, ResourceId};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let png_bytes: Arc<[u8]> = sample_png().into();
+        let expires = Instant::now() + Duration::from_secs(30);
+        let make_source = |object: u64, bytes: Arc<[u8]>| {
+            ReadSource::from_bytes(
+                ResourceId {
+                    profile: 1,
+                    account: 2,
+                    source: 3,
+                    object,
+                    revision: 1,
+                    representation: 0,
+                },
+                bytes,
+            )
+            .no_store()
+        };
+
+        // 398-item mixed gallery (even rows photos, odd rows videos).
+        // Only the 4 visible rows (390..398 -> 4 photo slots) are shown;
+        // at most PARALLEL (= 3) concurrent jobs can be claimed at once.
+        let mut queue = Queue::<Error>::default();
+        let mut cache = Cache::<(u32, u32)>::default();
+        let visible_rows = (390..398).map(|slot| {
+            (
+                slot,
+                Row {
+                    id: slot as u64 + 1,
+                    slot,
+                    photo: slot % 2 == 0,
+                },
+            )
+        });
+        queue.show(visible_rows);
+        assert_eq!(queue.pending_count(), 4);
+        let job_a = queue.claim().unwrap();
+        let job_b = queue.claim().unwrap();
+        let job_c = queue.claim().unwrap();
+        assert!(queue.claim().is_none(), "must honor PARALLEL = 3 cap");
+        assert_eq!((queue.active_count(), queue.pending_count()), (3, 1));
+
+        let src_a = make_source(390, Arc::clone(&png_bytes));
+        let handle_a = src_a
+            .grant(ReadPurpose::Open, 0..src_a.size(), expires)
+            .unwrap();
+        let tile = Grant::Remote(handle_a)
+            .load(Path::new("/unused"), None, &job_a.stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (160, 80));
+        assert!(tile.revision.is_none());
+        assert!(queue.finish(&job_a, || {
+            cache.replace(job_a.row.id, Some((tile.width, tile.height)));
+            Ok(())
+        }));
+        assert!(queue.verified(job_a.row.id));
+
+        // Revoking source B stops remote thumbnail loading immediately.
+        let src_b = make_source(392, Arc::clone(&png_bytes));
+        let handle_b = src_b
+            .grant(ReadPurpose::Open, 0..src_b.size(), expires)
+            .unwrap();
+        src_b.revoke_all();
+        assert!(matches!(
+            Grant::Remote(handle_b).load(Path::new("/unused"), None, &job_b.stop),
+            Err(Error::Open)
+        ));
+
+        // Wrong purpose or oversized remote payload (> MAX_REMOTE_THUMBNAIL_BYTES) fails closed.
+        let download_handle = src_a
+            .grant(ReadPurpose::Download, 0..src_a.size(), expires)
+            .unwrap();
+        assert!(matches!(
+            load_remote(download_handle, &job_c.stop),
+            Err(Error::Open)
+        ));
+        let huge_src = make_source(
+            999,
+            vec![0u8; MAX_REMOTE_THUMBNAIL_BYTES as usize + 1].into(),
+        );
+        let huge_handle = huge_src
+            .grant(ReadPurpose::Open, 0..huge_src.size(), expires)
+            .unwrap();
+        assert!(matches!(
+            load_remote(huge_handle, &job_c.stop),
+            Err(Error::ImageLimit)
+        ));
+
+        // Scrolling away cancels in-flight remote jobs so stale tiles never publish.
+        queue.show(std::iter::empty());
+        assert!(job_b.stop.is_cancelled() && job_c.stop.is_cancelled());
+        assert!(!queue.finish(&job_c, || panic!("scrolled-out remote tile published")));
     }
 }

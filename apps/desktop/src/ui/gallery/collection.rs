@@ -41,7 +41,16 @@ impl Scope {
             Self::Missing => a.label("失联", "Missing"),
         }
     }
-    fn includes(self, available: bool, favorite: bool) -> bool {
+    fn includes(
+        self,
+        available: bool,
+        favorite: bool,
+        bookmarked: bool,
+        bookmarks_only: bool,
+    ) -> bool {
+        if bookmarks_only && !bookmarked {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::Favorites => favorite,
@@ -55,8 +64,11 @@ enum LibraryAction {
     Back,
     Refresh,
     Filter,
+    BookmarksFilter,
     Favorite,
     Unfavorite,
+    Bookmark,
+    Unbookmark,
     Open,
     Offline,
     Folder,
@@ -76,6 +88,7 @@ enum Decision {
 enum Update {
     Refresh,
     Favorite(bool),
+    Bookmark(bool),
     Disconnect(PathBuf),
     Preview,
     Relink,
@@ -93,6 +106,7 @@ pub(super) struct Collection {
     visible: Vec<usize>,
     cursor: usize,
     scope: Scope,
+    bookmarks_only: bool,
     decision: Option<Decision>,
     pending: Option<Pending>,
     // Keep a pending or completed notice in step with live language changes.
@@ -111,6 +125,7 @@ impl Collection {
             visible: Vec::new(),
             cursor: 0,
             scope: Scope::All,
+            bookmarks_only: false,
             decision: None,
             pending: None,
             status: None,
@@ -159,9 +174,10 @@ impl Collection {
             if self.decision.is_some() {
                 actions.push(Confirm);
             } else {
-                actions.extend([Refresh, Filter]);
+                actions.extend([Refresh, Filter, BookmarksFilter]);
                 if let Some(row) = self.selected() {
                     actions.push(if row.favorite { Unfavorite } else { Favorite });
+                    actions.push(if row.bookmarked { Unbookmark } else { Bookmark });
                     if row.available {
                         actions.extend([Open, Offline]);
                     } else {
@@ -188,7 +204,12 @@ impl Collection {
             .enumerate()
             .filter_map(|(i, row)| {
                 self.scope
-                    .includes(row.available, row.favorite)
+                    .includes(
+                        row.available,
+                        row.favorite,
+                        row.bookmarked,
+                        self.bookmarks_only,
+                    )
                     .then_some(i)
             })
             .collect();
@@ -291,6 +312,14 @@ impl Desktop {
                 window.focus(view.active(), cx);
                 cx.notify();
             }
+            BookmarksFilter => {
+                view.bookmarks_only = !view.bookmarks_only;
+                view.status = None;
+                view.cursor = 0;
+                view.project(selected, cx);
+                window.focus(view.active(), cx);
+                cx.notify();
+            }
             Favorite | Unfavorite => {
                 let Some(row) = view.selected() else {
                     return;
@@ -301,6 +330,17 @@ impl Desktop {
                 }
                 let work = Work::Favorite(row.target, desired);
                 self.collection_submit(work, Update::Favorite(desired), selected, window, cx);
+            }
+            Bookmark | Unbookmark => {
+                let Some(row) = view.selected() else {
+                    return;
+                };
+                let desired = action == Bookmark;
+                if row.bookmarked == desired {
+                    return;
+                }
+                let work = Work::Bookmark(row.target, desired);
+                self.collection_submit(work, Update::Bookmark(desired), selected, window, cx);
             }
             Offline => {
                 let Some(row) = view.selected().filter(|r| r.available) else {
@@ -575,6 +615,8 @@ impl Desktop {
                     Update::Refresh => None,
                     Update::Favorite(true) => Some(("已加入收藏", "Added to favorites.")),
                     Update::Favorite(false) => Some(("已取消收藏", "Removed from favorites.")),
+                    Update::Bookmark(true) => Some(("已加入书签", "Added bookmark.")),
+                    Update::Bookmark(false) => Some(("已取消书签", "Removed bookmark.")),
                     Update::Disconnect(folder) => {
                         self.gallery.lists.forget_folder(&folder);
                         if self.gallery.source.is_some()

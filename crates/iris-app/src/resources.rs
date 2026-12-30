@@ -3,7 +3,7 @@
 pub mod archive;
 pub mod hls;
 mod http;
-mod related;
+pub mod related;
 
 use std::{
     ops::Range,
@@ -193,6 +193,10 @@ impl ReadHandle {
 
     pub fn range(&self) -> Range<u64> {
         self.scope.range()
+    }
+
+    pub fn expires(&self) -> Instant {
+        self.scope.expires()
     }
 
     pub fn purpose(&self) -> ReadPurpose {

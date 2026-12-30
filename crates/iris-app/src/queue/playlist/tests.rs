@@ -219,6 +219,47 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
         .resolve_playlist(request, &library(None), grant(81))
         .unwrap();
     assert_eq!(open.path(), path(6));
+    let staged_root = if cfg!(windows) { "C:/temp" } else { "/tmp" };
+    let staged = PathBuf::from(staged_root).join(".iris-0123456789abcdef.part");
+    let rejected = PathBuf::from(staged_root).join("notes.txt");
+    let request = p.retry_playlist().unwrap();
+    assert!(matches!(
+        p.resolve_playlist(
+            request,
+            &library(None),
+            PlaylistGrant::Materialized {
+                identity: ResourceId {
+                    profile: PROFILE.0,
+                    source: 22,
+                    account: 81,
+                    object: 18,
+                    revision: 1,
+                    representation: 5,
+                },
+                path: rejected,
+            }
+        ),
+        Err(PlaylistError::Unavailable)
+    ));
+    let request = p.retry_playlist().unwrap();
+    let open_staged = p
+        .resolve_playlist(
+            request,
+            &library(None),
+            PlaylistGrant::Materialized {
+                identity: ResourceId {
+                    profile: PROFILE.0,
+                    source: 22,
+                    account: 81,
+                    object: 18,
+                    revision: 1,
+                    representation: 5,
+                },
+                path: staged.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(open_staged.path(), staged);
     let request = p.retry_playlist().unwrap();
     p.close();
     assert!(!p.awaiting_playlist(&request));

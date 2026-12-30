@@ -121,13 +121,22 @@ impl Playlist {
         })
     }
 
-    pub(in crate::ui::sources) fn summary(&self) -> String {
-        format!(
-            "清单声明时长 {:.3} 秒。以下 {} 段共 {} 字节，均来自同一目录。",
-            self.plan.duration().as_secs_f64(),
-            self.segments.len(),
-            self.total
-        )
+    pub(in crate::ui::sources) fn summary(&self, english: bool) -> String {
+        if english {
+            format!(
+                "Manifest duration {:.3} s. {} segments totaling {} bytes from the same directory.",
+                self.plan.duration().as_secs_f64(),
+                self.segments.len(),
+                self.total
+            )
+        } else {
+            format!(
+                "清单声明时长 {:.3} 秒。以下 {} 段共 {} 字节，均来自同一目录。",
+                self.plan.duration().as_secs_f64(),
+                self.segments.len(),
+                self.total
+            )
+        }
     }
 
     pub(in crate::ui::sources) fn entries(&self) -> impl Iterator<Item = (&str, u64)> {

@@ -1,4 +1,4 @@
-use super::{Access, Action, Desktop, Dialog, HAS_SYSTEM_ACTIONS, Mode, Photo};
+use super::{Access, Action, CAN_TRASH, Desktop, Dialog, Mode, Photo};
 use crate::{platform::photo_actions, startup};
 use gpui::{Context, PathPromptOptions, RenderImage, ScrollHandle, Window};
 use iris_base::{fs_util::new_file::NewFile, rt::CancelToken};
@@ -93,7 +93,7 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn photo_trash_available(&self) -> bool {
-        HAS_SYSTEM_ACTIONS && self.current_photo().is_some()
+        CAN_TRASH && self.current_photo().is_some_and(Photo::can_trash)
     }
 
     pub(in crate::ui) fn begin_photo_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -381,7 +381,7 @@ impl Panel {
                         browser.review(file).map(|()| self.archive = Some(browser))
                     }
                     Err(e) => {
-                        self.notice = Some(message(e));
+                        self.notice = Some(message(e, false));
                         cx.notify();
                         return;
                     }

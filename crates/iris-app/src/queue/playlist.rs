@@ -413,8 +413,10 @@ impl Player {
             .get(key)
             .filter(|entry| entry.available)
             .ok_or(PlaylistError::Unavailable)?;
-        let path = match (&item.location, grant) {
-            (Location::Local(file), PlaylistGrant::Local(path)) if file.path == path => path,
+        let (path, materialized) = match (&item.location, grant) {
+            (Location::Local(file), PlaylistGrant::Local(path)) if file.path == path => {
+                (path, false)
+            }
             (
                 Location::Remote {
                     source,
@@ -428,11 +430,16 @@ impl Player {
                 && identity.object == *object
                 && identity.revision == key.revision.0 =>
             {
-                path
+                (path, true)
             }
             _ => return Err(PlaylistError::Stale),
         };
-        if !path.is_absolute() || !file_intent(&path).can_play() {
+        let staged_source = materialized
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                (n.starts_with(".iris-") || n.starts_with(".source-playback"))
+                    && n.ends_with(".part")
+            });
+        if !path.is_absolute() || (!staged_source && !file_intent(&path).can_play()) {
             return Err(PlaylistError::Unavailable);
         }
         let open = self.begin(path).ok_or(PlaylistError::Stale)?;

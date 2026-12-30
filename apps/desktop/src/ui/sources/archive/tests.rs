@@ -221,6 +221,30 @@ fn a_remote_whole_body_response_is_refused_with_no_second_request() {
     let reader = grant(&file.source);
     let result = exchange(&server, "387-408", &response, || worker::list(reader));
     assert!(result.is_err());
+
+    // Oversized / range-refused whole-archive 200 response (e.g. 512 MiB CBZ)
+    // is rejected immediately from status/headers with zero body read and no retry.
+    let (server2, review2) = listener();
+    let huge_size: u64 = 512 * 1024 * 1024;
+    let (mut session2, _) = select_at(&server2, review2, 7, huge_size, "v1");
+    let huge_file = session2.open(0).unwrap();
+    let tail_range = format!("{}-{}", huge_size - 22, huge_size - 1);
+    let huge_200 =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {huge_size}\r\nETag: \"v1\"\r\n\r\n");
+    let result2 = exchange(&server2, &tail_range, &huge_200, || {
+        worker::list(grant(&huge_file.source))
+    });
+    assert_eq!(result2.err(), Some(ReadError::InvalidResponse));
+
+    // Archives exceeding ZIP32 limit (> u32::MAX) are rejected before any network I/O.
+    let (server3, review3) = listener();
+    let over_u32: u64 = u64::from(u32::MAX) + 1;
+    let (mut session3, _) = select_at(&server3, review3, 7, over_u32, "v1");
+    let over_file = session3.open(0).unwrap();
+    assert_eq!(
+        worker::list(grant(&over_file.source)).err(),
+        Some(ReadError::LimitExceeded)
+    );
 }
 
 fn fail_image(

@@ -184,7 +184,12 @@ fn export_line(item: PlaylistLocation, base: &Path) -> Option<String> {
     match item {
         PlaylistLocation::PublicHttp(address) => public_http(&address).then_some(address),
         PlaylistLocation::File(path) => {
-            if !path.is_absolute() {
+            if !path.is_absolute()
+                || path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".source-playback") || n.starts_with(".iris-"))
+            {
                 return None;
             }
             let line = if let Some(relative) = path

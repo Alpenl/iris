@@ -94,6 +94,7 @@ pub(crate) struct Desktop {
     document: Option<document::Document>,
     sources: Option<sources::Panel>,
     source_playback: Option<sources::Playing>,
+    remote_queue: sources::RemoteQueue,
     gallery: gallery::Gallery,
     plugin_center: Entity<plugins::PluginCenter>,
     contributions: plugins::Contributions,
@@ -213,6 +214,7 @@ impl Desktop {
             document: None,
             sources: None,
             source_playback: None,
+            remote_queue: sources::RemoteQueue::default(),
             gallery: gallery::Gallery::new(cx),
             plugin_center,
             contributions: Default::default(),
@@ -328,6 +330,7 @@ impl Desktop {
         self.gallery.cancel_previews();
         self.document = None;
         self.sources = None;
+        self.remote_queue.clear();
         self.palette = None;
         self.release_workspace(cx);
         self.release_viewer(cx);

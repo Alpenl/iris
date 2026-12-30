@@ -507,6 +507,26 @@ pub fn open_stream_once(
     open_stream_once_checked(req, scope, cancel, deadline, None)
 }
 
+/// Like `open_stream_once`, but returns `3xx` redirect responses directly to
+/// the caller so host code can inspect `Location`, re-validate each hop with
+/// `http_scope`, strip cross-origin credentials, and ask for user approval.
+pub fn open_stream_hop(
+    req: Request<'_>,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Instant,
+) -> Result<HttpStream> {
+    open_stream_inner(
+        req,
+        scope.source(),
+        scope,
+        cancel,
+        Some(deadline),
+        None,
+        None,
+    )
+}
+
 /// Like open_stream_once, with one earlier check on a shared response.
 /// Once that time is reached the remaining reader must still be active.
 /// The request token still handles immediate withdrawal of all readers.
@@ -523,7 +543,7 @@ pub fn open_stream_once_checked(
         scope,
         cancel,
         Some(deadline),
-        0,
+        Some(0),
         recheck,
     )
 }
@@ -637,7 +657,7 @@ fn open_stream_with_credentials(
         scope,
         cancel,
         deadline,
-        MAX_REDIRECTS,
+        Some(MAX_REDIRECTS),
         None,
     )
 }
@@ -648,7 +668,7 @@ fn open_stream_inner(
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
-    redirect_limit: usize,
+    redirect_limit: Option<usize>,
     recheck: Option<(Instant, &HttpCancel)>,
 ) -> Result<HttpStream> {
     let Request {
@@ -677,7 +697,7 @@ fn open_stream_inner(
     let (mut cur_url, mut cur_body) = (url, body);
     let header_deadline = deadline.unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT);
 
-    for redirect in 0..=redirect_limit {
+    for redirect in 0..=redirect_limit.unwrap_or(0) {
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         if let Some((at, remaining)) = recheck {
@@ -758,11 +778,12 @@ fn open_stream_inner(
             }
         };
 
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
+        if let Some(limit) = redirect_limit
+            && matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty())
         {
-            if redirect == redirect_limit {
-                bail!("exceeded maximum HTTP redirects ({redirect_limit})");
+            if redirect == limit {
+                bail!("exceeded maximum HTTP redirects ({limit})");
             }
             let next_url = validate_parsed_stream_url(cur_url.join(loc)?)?;
             if cur_url.scheme() == "https" && next_url.scheme() != "https" {

@@ -357,6 +357,69 @@ impl Library {
         Ok(key)
     }
 
+    /// Rebind an existing remote record after a provider object ID or short-link
+    /// target rotation. Never merges across profiles, accounts, sources, or
+    /// another occupied object; advances `ContentRevision` so prior cut progress
+    /// and time markers remain isolated from the new representation.
+    pub fn relink_remote(
+        &mut self,
+        key: MediaKey,
+        new_id: ResourceId,
+        title: Option<String>,
+    ) -> Result<MediaKey, LibraryError> {
+        let old = self.get(key).ok_or(LibraryError::Stale)?;
+        let Location::Remote {
+            source,
+            account,
+            object,
+        } = old.location
+        else {
+            return Err(LibraryError::Mismatch);
+        };
+        if new_id.profile != self.profile.0
+            || new_id.account != account
+            || new_id.source != source
+            || new_id.object == 0
+            || new_id.revision == 0
+        {
+            return Err(LibraryError::Invalid);
+        }
+        if let Some(ref name) = title
+            && name.trim().is_empty()
+        {
+            return Err(LibraryError::Invalid);
+        }
+        let target_location = Location::Remote {
+            source,
+            account,
+            object: new_id.object,
+        };
+        if new_id.object != object
+            && self
+                .rows
+                .values()
+                .any(|row| row.key.content != key.content && row.location == target_location)
+        {
+            return Err(LibraryError::Occupied);
+        }
+        let next_revision = if new_id.revision == key.revision.0 {
+            key.revision
+                .0
+                .checked_add(1)
+                .ok_or(LibraryError::Exhausted)?
+        } else {
+            new_id.revision
+        };
+        let row = self.rows.get_mut(&key.content).unwrap();
+        row.location = target_location;
+        row.key.revision = ContentRevision(next_revision);
+        row.available = true;
+        if let Some(name) = title {
+            row.title = name;
+        }
+        Ok(row.key)
+    }
+
     pub fn mark(&mut self, key: MediaKey, mark: Mark) -> Result<(), LibraryError> {
         let sequence = if matches!(mark, Mark::Opened) {
             Some(

@@ -43,19 +43,39 @@ impl Preview {
 }
 
 impl Action {
-    pub(in crate::ui::sources) fn label(self, browser: Option<&Browser>) -> String {
-        match self {
-            Self::Pick => "选择本地 ZIP / CBZ…",
-            Self::Browse => "查看 ZIP / CBZ 权限…",
-            Self::Approve => "允许只读目录",
-            Self::Preview => "允许预览此项",
-            Self::Next => "下一页",
-            Self::Previous => "上一页",
-            Self::Back if matches!(browser.map(|b| &b.stage), Some(Stage::Book(book)) if book.selected.is_none()) => "返回上级目录",
-            Self::Back => "返回压缩包目录",
-            Self::Exit if browser.is_some_and(|b| b.work.is_some()) => "取消并退出压缩包",
-            Self::Exit => "退出压缩包",
-            Self::Row(index) => {
+    pub(in crate::ui::sources) fn label(self, browser: Option<&Browser>, en: bool) -> String {
+        match (self, en) {
+            (Self::Pick, false) => "选择本地 ZIP / CBZ…",
+            (Self::Pick, true) => "Choose local ZIP / CBZ…",
+            (Self::Browse, false) => "查看 ZIP / CBZ 权限…",
+            (Self::Browse, true) => "Review ZIP / CBZ access…",
+            (Self::Approve, false) => "允许只读目录",
+            (Self::Approve, true) => "Allow read-only index",
+            (Self::Preview, false) => "允许预览此项",
+            (Self::Preview, true) => "Allow item preview",
+            (Self::Next, false) => "下一页",
+            (Self::Next, true) => "Next page",
+            (Self::Previous, false) => "上一页",
+            (Self::Previous, true) => "Previous page",
+            (Self::Back, false)
+                if matches!(browser.map(|b| &b.stage), Some(Stage::Book(book)) if book.selected.is_none()) =>
+            {
+                "返回上级目录"
+            }
+            (Self::Back, true)
+                if matches!(browser.map(|b| &b.stage), Some(Stage::Book(book)) if book.selected.is_none()) =>
+            {
+                "Parent folder"
+            }
+            (Self::Back, false) => "返回压缩包目录",
+            (Self::Back, true) => "Back to archive index",
+            (Self::Exit, false) if browser.is_some_and(|b| b.work.is_some()) => "取消并退出压缩包",
+            (Self::Exit, true) if browser.is_some_and(|b| b.work.is_some()) => {
+                "Cancel & exit archive"
+            }
+            (Self::Exit, false) => "退出压缩包",
+            (Self::Exit, true) => "Exit archive",
+            (Self::Row(index), _) => {
                 let Some(Stage::Book(book)) = browser.filter(|b| b.live()).map(|b| &b.stage) else {
                     return String::new();
                 };
@@ -68,7 +88,15 @@ impl Action {
                 let number = book.page.offset + slot + 1;
                 let name = &row.name[book.page.prefix.len()..];
                 if let Some((folder, _)) = name.split_once('/') {
-                    return format!("{number}　目录　{folder}");
+                    return if en {
+                        format!("{number}  Folder  {folder}")
+                    } else {
+                        format!("{number}　目录　{folder}")
+                    };
+                }
+                if en {
+                    let status = if row.eligible() { "" } else { " · Browse-only" };
+                    return format!("{number}  {name} · {} bytes{status}", row.size);
                 }
                 let status = if row.eligible() { "" } else { " · 仅浏览" };
                 return format!("{number}　{name} · {} 字节{status}", row.size);
@@ -83,27 +111,46 @@ fn hint(text: &'static str) -> Div {
 }
 
 impl Browser {
-    pub(in crate::ui::sources) fn heading(&self) -> &'static str {
-        match &self.stage {
-            Stage::Picking => "选择 ZIP / CBZ",
-            Stage::Review(_) if self.work.is_some() => "正在查看压缩包目录",
-            Stage::Review(_) => "确认只读压缩包",
-            Stage::Book(book) if book.preview.is_some() => "压缩包预览",
-            Stage::Book(book) if book.selected.is_some() => "所选条目",
-            Stage::Book(_) => "压缩包目录",
+    pub(in crate::ui::sources) fn heading(&self, en: bool) -> &'static str {
+        match (&self.stage, en) {
+            (Stage::Picking, false) => "选择 ZIP / CBZ",
+            (Stage::Picking, true) => "Choose ZIP / CBZ",
+            (Stage::Review(_), false) if self.work.is_some() => "正在查看压缩包目录",
+            (Stage::Review(_), true) if self.work.is_some() => "Reading archive index",
+            (Stage::Review(_), false) => "确认只读压缩包",
+            (Stage::Review(_), true) => "Confirm read-only archive",
+            (Stage::Book(book), false) if book.preview.is_some() => "压缩包预览",
+            (Stage::Book(book), true) if book.preview.is_some() => "Archive preview",
+            (Stage::Book(book), false) if book.selected.is_some() => "所选条目",
+            (Stage::Book(book), true) if book.selected.is_some() => "Selected entry",
+            (Stage::Book(_), false) => "压缩包目录",
+            (Stage::Book(_), true) => "Archive index",
         }
     }
 
-    pub(in crate::ui::sources) fn contents(&self, address: impl Fn(&str) -> Div) -> Div {
+    pub(in crate::ui::sources) fn contents(&self, address: impl Fn(&str) -> Div, en: bool) -> Div {
+        let label = |zh: &'static str, english: &'static str| if en { english } else { zh };
         let body = div().flex().flex_col().flex_none().gap(px(6.));
         if !self.live() {
-            return body.child("授权已失效，请退出并重新选择。");
+            return body.child(label(
+                "授权已失效，请退出并重新选择。",
+                "Authorization expired. Exit and select again.",
+            ));
         }
         if self.work.is_some() {
             let notice = match self.stage {
-                Stage::Picking => "请选择单个本地文件。正在核对所选文件…",
-                Stage::Review(_) => "正在只读检查目录，不会将文件解压到磁盘。",
-                _ => "正在仅读取已选条目，可取消并退出。",
+                Stage::Picking => label(
+                    "请选择单个本地文件。正在核对所选文件…",
+                    "Choose a single local file. Checking selection…",
+                ),
+                Stage::Review(_) => label(
+                    "正在只读检查目录，不会将文件解压到磁盘。",
+                    "Reading archive index only; nothing will be extracted to disk.",
+                ),
+                _ => label(
+                    "正在仅读取已选条目，可取消并退出。",
+                    "Reading only the selected entry. You may cancel and exit.",
+                ),
             };
             return body.child(
                 div()
@@ -114,28 +161,55 @@ impl Browser {
             );
         }
         let book = match &self.stage {
-            Stage::Review(file) => return body.child(address(&file.title))
-                .child(format!("文件共 {} 字节。先检查目录，预览每项前单独确认。", file.size))
-                .child(hint("目录最多 4 MiB、4096 项。远端仅请求末尾 22 字节及目录范围，拒绝整包响应。本地文件有备注时还会检查末尾最多 65,557 字节。"))
-                .child(hint("仅支持无加密的 ZIP32（存储或 DEFLATE）。单项压缩前后各限 32 MiB，累计展开限 1 GiB。"))
-                .child(hint("仅此窗口有效，最长 30 分钟。退出或断开会撤销授权。不保存、不调用外部应用。")),
+            Stage::Review(file) => {
+                return body
+                    .child(address(&file.title))
+                    .child(if en {
+                        format!(
+                            "Archive is {} bytes. Inspect index first; each entry preview requires separate approval.",
+                            file.size
+                        )
+                    } else {
+                        format!("文件共 {} 字节。先检查目录，预览每项前单独确认。", file.size)
+                    })
+                    .child(hint(label(
+                        "目录最多 4 MiB、4096 项。远端仅请求末尾 22 字节及目录范围，拒绝整包响应。本地文件有备注时还会检查末尾最多 65,557 字节。",
+                        "Index capped at 4 MiB and 4,096 entries. Remote requests read only the trailing 22 bytes and index range, rejecting full-archive responses.",
+                    )))
+                    .child(hint(label(
+                        "仅支持无加密的 ZIP32（存储或 DEFLATE）。单项压缩前后各限 32 MiB，累计展开限 1 GiB。",
+                        "Supports unencrypted ZIP32 (Store or DEFLATE) up to 32 MiB per entry and 1 GiB total uncompressed.",
+                    )))
+                    .child(hint(label(
+                        "仅此窗口有效，最长 30 分钟。退出或断开会撤销授权。不保存、不调用外部应用。",
+                        "Scoped to this window for up to 30 minutes. Exiting or disconnecting revokes access. Never saves or launches external apps.",
+                    )));
+            }
             Stage::Book(book) => book,
             _ => return body,
         };
         let Some(row) = book.row() else {
             let count = book.page.len();
             if count == 0 {
-                return body.child("没有可列出的普通文件。");
+                return body.child(label("没有可列出的普通文件。", "No regular files to list."));
             }
             return body
                 .when(!book.page.prefix.is_empty(), |body| {
                     body.child(address(&book.page.prefix))
                 })
-                .child(format!(
-                    "第 {}–{} 项，共 {count} 项。选择目录进入，选择文件查看读取范围。",
-                    book.page.offset + 1,
-                    book.page.offset + book.page.visible().len()
-                ));
+                .child(if en {
+                    format!(
+                        "Items {}–{} of {count}. Select a folder to enter or a file to review access.",
+                        book.page.offset + 1,
+                        book.page.offset + book.page.visible().len()
+                    )
+                } else {
+                    format!(
+                        "第 {}–{} 项，共 {count} 项。选择目录进入，选择文件查看读取范围。",
+                        book.page.offset + 1,
+                        book.page.offset + book.page.visible().len()
+                    )
+                });
         };
         let body = body.child(address(&row.name));
         if let Some(preview) = &book.preview {
@@ -144,7 +218,11 @@ impl Browser {
                     div()
                         .id("archive-image")
                         .role(Role::Image)
-                        .aria_label(format!("图片预览 · {}", row.name))
+                        .aria_label(if en {
+                            format!("Image preview · {}", row.name)
+                        } else {
+                            format!("图片预览 · {}", row.name)
+                        })
                         .w_full()
                         .h(px(326.))
                         .bg(rgb(0x101113))
@@ -158,25 +236,38 @@ impl Browser {
                     div()
                         .id("archive-text")
                         .role(Role::Document)
-                        .aria_label(format!("纯文本预览 · {}", row.name))
+                        .aria_label(if en {
+                            format!("Text preview · {}", row.name)
+                        } else {
+                            format!("纯文本预览 · {}", row.name)
+                        })
                         .aria_value(text.clone())
                         .child(text.clone()),
                 ),
             };
         }
-        let body = body.child(format!(
-            "压缩数据 {} 字节，展开后 {} 字节。",
-            row.packed, row.size
-        ));
-        if row.eligible() {
-            body.child(hint(
-                "确认后读取此项和最多 5,166 字节的文件头等校验数据，仅在内存预览。",
-            ))
-            .child(hint(
-                "仅限静态 PNG / JPEG（最多 800 万像素，单边 8192）和 UTF-8 纯文本（最多 16 KiB、512 行，每行不超过 512 个字符）。",
-            ))
+        let body = body.child(if en {
+            format!(
+                "Compressed {} bytes, uncompressed {} bytes.",
+                row.packed, row.size
+            )
         } else {
-            body.child(hint("空文件或压缩前后任一大小超过 8 MiB，仅可查看目录。"))
+            format!("压缩数据 {} 字节，展开后 {} 字节。", row.packed, row.size)
+        });
+        if row.eligible() {
+            body.child(hint(label(
+                "确认后读取此项和最多 5,166 字节的文件头等校验数据，仅在内存预览。",
+                "After approval, reads this entry plus up to 5,166 header bytes for in-memory preview only.",
+            )))
+            .child(hint(label(
+                "仅限静态 PNG / JPEG（最多 800 万像素，单边 8192）和 UTF-8 纯文本（最多 16 KiB、512 行，每行不超过 512 个字符）。",
+                "Limited to static PNG/JPEG (up to 8 MP, max edge 8192) and UTF-8 plain text (up to 16 KiB, 512 lines).",
+            )))
+        } else {
+            body.child(hint(label(
+                "空文件或压缩前后任一大小超过 8 MiB，仅可查看目录。",
+                "Empty entry or size exceeds 8 MiB; index-only.",
+            )))
         }
     }
 }

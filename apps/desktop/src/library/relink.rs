@@ -46,6 +46,7 @@ pub(crate) struct Record {
     pub target: Target,
     pub path: PathBuf,
     pub favorite: bool,
+    pub bookmarked: bool,
     pub available: bool,
 }
 
@@ -57,6 +58,7 @@ pub(crate) enum Candidate {
 pub(crate) enum Work {
     Refresh,
     Favorite(Target, bool),
+    Bookmark(Target, bool),
     Disconnect(Target),
     Preview(Target, Candidate),
     Confirm(Box<Relink>),
@@ -113,6 +115,7 @@ fn rows(index: LibraryIndex, stop: &CancelToken) -> Result<Response> {
                 path: file.path.clone(),
                 available: entry.available,
                 favorite: entry.favorite,
+                bookmarked: entry.bookmarked,
             });
         }
     }
@@ -195,6 +198,7 @@ pub(crate) async fn run(
         }
         Work::Disconnect(target) => Edit::Disconnect(target),
         Work::Favorite(target, desired) => Edit::Favorite(target, desired),
+        Work::Bookmark(target, desired) => Edit::Bookmark(target, desired),
         Work::Refresh => Edit::Refresh,
     };
     let check = stop.clone();
@@ -210,6 +214,7 @@ pub(crate) async fn run(
 enum Edit {
     Refresh,
     Favorite(Target, bool),
+    Bookmark(Target, bool),
     Disconnect(Target),
     Relink(iris_data::library::VerifiedRelink),
 }
@@ -227,6 +232,10 @@ fn apply(
         Edit::Favorite(target, desired) => {
             local(&index, target)?;
             index.mark_cancellable(db, target.base, target.key, Mark::Favorite(desired), stop)?;
+        }
+        Edit::Bookmark(target, desired) => {
+            local(&index, target)?;
+            index.mark_cancellable(db, target.base, target.key, Mark::Bookmarked(desired), stop)?;
         }
         Edit::Disconnect(target) => {
             let dir = local(&index, target)?

@@ -35,7 +35,7 @@ pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
     })
 }
 
-fn is_jxl_signature(header: &[u8]) -> bool {
+pub(super) fn is_jxl_signature(header: &[u8]) -> bool {
     header.starts_with(b"\xff\x0a") || header.starts_with(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
 }
 

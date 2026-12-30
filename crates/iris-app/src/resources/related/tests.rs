@@ -9,6 +9,7 @@ use iris_base::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -334,4 +335,187 @@ fn withdrawal_during_a_large_read_retains_no_partial_leaf_and_spares_the_other_v
         compose(&model_b, [Some(&sibling), None], || Ok(())),
         Ok([Some(pixels), None])
     );
+}
+
+#[test]
+fn related_selection_approves_per_file_declines_unapproved_and_rejects_swapped_members() {
+    let files = Files::new(RED, GREEN);
+    let view = CancelToken::new();
+    let model_src = selected(&files.model);
+    let red_src = selected(&files.textures[0]);
+    let green_src = selected(&files.textures[1]);
+    let [red_hash, green_hash] = references(&grant(&model_src, &view));
+
+    // Explicit approval of red + decline of green succeeds without touching green.
+    let selection = RelatedSelection::approve(
+        grant(&model_src, &view),
+        vec![
+            RelatedMember {
+                expected_digest: red_hash.clone(),
+                handle: Some(grant(&red_src, &view)),
+            },
+            RelatedMember {
+                expected_digest: green_hash.clone(),
+                handle: None,
+            },
+        ],
+        TOTAL,
+    )
+    .unwrap();
+    assert_eq!(
+        selection.read_all(|| Ok(())),
+        Ok(vec![Some(RED.to_vec()), None])
+    );
+
+    // Duplicate object handle across two slots is denied upfront.
+    assert_eq!(
+        RelatedSelection::approve(
+            grant(&model_src, &view),
+            vec![
+                RelatedMember {
+                    expected_digest: red_hash.clone(),
+                    handle: Some(grant(&red_src, &view)),
+                },
+                RelatedMember {
+                    expected_digest: green_hash.clone(),
+                    handle: Some(grant(&red_src, &view)),
+                },
+            ],
+            TOTAL,
+        )
+        .err(),
+        Some(ReadError::Denied)
+    );
+
+    // Swapping one approved member's content aborts the whole set.
+    let swapped = RelatedSelection::approve(
+        grant(&model_src, &view),
+        vec![
+            RelatedMember {
+                expected_digest: red_hash,
+                handle: Some(grant(&red_src, &view)),
+            },
+            RelatedMember {
+                expected_digest: green_hash,
+                handle: Some(grant(&green_src, &view)),
+            },
+        ],
+        TOTAL,
+    )
+    .unwrap();
+    fs_util::atomic_write_private(&files.textures[1], BLUE).unwrap();
+    assert_eq!(swapped.read_all(|| Ok(())), Err(ReadError::Changed));
+}
+
+#[test]
+fn renewing_reader_refreshes_short_lease_without_retry_loops_and_isolates_windows() {
+    let payload: Arc<[u8]> = vec![0x5a; 32].into();
+    let id = ResourceId {
+        profile: 1,
+        account: 42,
+        source: 7,
+        object: 9,
+        revision: 3,
+        representation: 1,
+    };
+    let src_a = ReadSource::from_bytes(id, Arc::clone(&payload)).no_store();
+    let src_b = ReadSource::from_bytes(id, Arc::clone(&payload)).no_store();
+
+    let view_a = CancelToken::new();
+    let view_b = CancelToken::new();
+    let short_a = src_a
+        .grant(
+            ReadPurpose::Open,
+            0..32,
+            Instant::now() + Duration::from_millis(50),
+        )
+        .unwrap();
+    let short_b = src_b
+        .grant(
+            ReadPurpose::Open,
+            0..32,
+            Instant::now() + Duration::from_millis(50),
+        )
+        .unwrap();
+
+    let mut reader_a =
+        RenewingReader::new(short_a, view_a.clone(), Duration::from_secs(1), 2).unwrap();
+    let mut reader_b =
+        RenewingReader::new(short_b, view_b.clone(), Duration::from_secs(1), 2).unwrap();
+
+    // Margin triggers one clean host-coordinated lease renewal per window.
+    let mut calls_a = 0;
+    let chunk_a = reader_a
+        .read_at(0, 16, |expected| {
+            assert_eq!(expected, &id);
+            calls_a += 1;
+            src_a.grant(
+                ReadPurpose::Open,
+                0..32,
+                Instant::now() + Duration::from_secs(30),
+            )
+        })
+        .unwrap();
+    assert_eq!(chunk_a, vec![0x5a; 16]);
+    assert_eq!(calls_a, 1);
+    assert_eq!(reader_a.renewals(), 1);
+
+    // Closing/revoking Window A terminates ONLY Window A; Window B keeps renewing & reading.
+    view_a.cancel();
+    let mut denied_calls = 0;
+    assert_eq!(
+        reader_a.read_at(16, 16, |_| {
+            denied_calls += 1;
+            unreachable!("revoked view must not renew")
+        }),
+        Err(ReadError::Revoked)
+    );
+    assert_eq!(denied_calls, 0);
+
+    let chunk_b = reader_b
+        .read_at(0, 32, |_| {
+            src_b.grant(
+                ReadPurpose::Open,
+                0..32,
+                Instant::now() + Duration::from_secs(30),
+            )
+        })
+        .unwrap();
+    assert_eq!(chunk_b, vec![0x5a; 32]);
+    assert!(reader_b.is_active());
+
+    // Account switch or revision mismatch during renewal terminates immediately (zero retry loop).
+    let src_other_account =
+        ReadSource::from_bytes(ResourceId { account: 99, ..id }, Arc::clone(&payload)).no_store();
+    let short_c = src_b
+        .grant(
+            ReadPurpose::Open,
+            0..32,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap();
+    let mut reader_c =
+        RenewingReader::new(short_c, CancelToken::new(), Duration::from_secs(1), 4).unwrap();
+    let mut attempts = 0;
+    assert_eq!(
+        reader_c.read_at(0, 8, |_| {
+            attempts += 1;
+            src_other_account.grant(
+                ReadPurpose::Open,
+                0..32,
+                Instant::now() + Duration::from_secs(30),
+            )
+        }),
+        Err(ReadError::Denied)
+    );
+    assert_eq!(attempts, 1);
+    // Subsequent call after failure does NOT retry renewal.
+    assert_eq!(
+        reader_c.read_at(0, 8, |_| {
+            attempts += 1;
+            unreachable!("terminated reader must not retry")
+        }),
+        Err(ReadError::Revoked)
+    );
+    assert_eq!(attempts, 1);
 }

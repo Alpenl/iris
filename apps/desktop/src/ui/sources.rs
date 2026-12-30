@@ -2,8 +2,11 @@
 //! listing one level at a time. Opening an individual file needs a second
 //! decision and the viewer sees only its bounded, revocable byte reader.
 mod archive;
+mod http_url;
 mod media;
 pub(super) use media::{Playing, SourceRoot};
+mod queue;
+pub(super) use queue::RemoteQueue;
 mod render;
 mod save;
 mod session;
@@ -19,6 +22,7 @@ use super::{
 use crate::startup::Mode;
 use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Task, WeakFocusHandle, Window, prelude::*};
 use iris_app::{LoadId, Phase, resources::ReadSource};
+use iris_base::rt::CancelToken;
 use iris_plugin_host::webdav::{Error, Folder, Target};
 use session::{Review, Session};
 use std::{rc::Rc, time::Instant};
@@ -30,6 +34,8 @@ pub(super) struct Panel {
     field: Entity<SingleLine>,
     profile: Option<(u64, u64)>,
     review: Option<Review>,
+    direct_review: Option<http_url::DirectReview>,
+    direct_cancel: Option<CancelToken>,
     session: Option<Session>,
     offset: usize,
     selected: Option<usize>,
@@ -49,11 +55,14 @@ pub(super) struct Panel {
 enum Action {
     Archive(archive::Action),
     Check,
+    CheckDirectUrl,
     Approve,
+    ApproveDirectUrl,
     Back,
     Open,
     Viewers,
     Play,
+    Enqueue,
     ApprovePlaylist,
     CancelPlay,
     Stop,
@@ -76,14 +85,32 @@ enum Action {
     Close,
 }
 
-fn message(error: Error) -> &'static str {
-    match error {
-        Error::Address => "请填写有效的 HTTPS 目录地址。内网请填写 IP 地址和端口。",
-        Error::Denied => "来源拒绝访问或要求跳转。当前仅支持匿名只读访问。",
-        Error::Cancelled => "浏览授权已过期或已撤销，请重新确认地址。",
-        Error::Transport => "连接失败，请检查地址、证书和网络。此来源不允许自动跳转。",
-        Error::Limit => "超过本次浏览容量，请断开并指定更深的起始目录。",
-        Error::Response => "目录响应无效，请确认此服务支持 WebDAV。",
+fn message(error: Error, english: bool) -> &'static str {
+    match (error, english) {
+        (Error::Address, false) => "请填写有效的 HTTPS 目录地址。内网请填写 IP 地址和端口。",
+        (Error::Address, true) => {
+            "Enter a valid HTTPS folder URL. Use IP address and port for local networks."
+        }
+        (Error::Denied, false) => "来源拒绝访问或要求跳转。当前仅支持匿名只读访问。",
+        (Error::Denied, true) => {
+            "Source denied access or requested a redirect. Only anonymous read-only access is supported."
+        }
+        (Error::Cancelled, false) => "浏览授权已过期或已撤销，请重新确认地址。",
+        (Error::Cancelled, true) => {
+            "Browsing authorization expired or was revoked. Confirm the address again."
+        }
+        (Error::Transport, false) => "连接失败，请检查地址、证书和网络。此来源不允许自动跳转。",
+        (Error::Transport, true) => {
+            "Connection failed. Check the address, certificate, and network. Automatic redirects are disabled."
+        }
+        (Error::Limit, false) => "超过本次浏览容量，请断开并指定更深的起始目录。",
+        (Error::Limit, true) => {
+            "Listing capacity exceeded. Disconnect and specify a deeper starting folder."
+        }
+        (Error::Response, false) => "目录响应无效，请确认此服务支持 WebDAV。",
+        (Error::Response, true) => {
+            "Invalid directory response. Confirm that this service supports WebDAV."
+        }
     }
 }
 
@@ -93,10 +120,16 @@ impl Panel {
             && self.playing.is_none()
             && self.session.is_none()
             && self.review.is_none()
+            && self.direct_review.is_none()
+            && self.direct_cancel.is_none()
     }
 
     fn disconnect(&mut self) {
         self.cancel_reading();
+        if let Some(cancel) = self.direct_cancel.take() {
+            cancel.cancel();
+        }
+        self.direct_review = None;
         self.archive = None;
         self.save = None;
         self.session = None;
@@ -117,6 +150,11 @@ impl Panel {
             }
         } else if self.playing.is_some() {
             add(Action::Stop);
+        } else if self.direct_cancel.is_some() {
+            add(Action::CancelPlay);
+        } else if self.direct_review.is_some() {
+            add(Action::Back);
+            add(Action::ApproveDirectUrl);
         } else if let Some(session) = &self.session {
             if self.reading.is_some() {
                 add(Action::CancelPlay);
@@ -132,6 +170,9 @@ impl Panel {
                     add(Action::Viewers);
                     if media::offered(session, index) {
                         add(Action::Play);
+                        if !self.manifest_selected() {
+                            add(Action::Enqueue);
+                        }
                     }
                     add(Action::Archive(archive::Action::Browse));
                     add(Action::SaveAs);
@@ -158,6 +199,7 @@ impl Panel {
             add(Action::Approve);
         } else {
             add(Action::Check);
+            add(Action::CheckDirectUrl);
             add(Action::Archive(archive::Action::Pick));
         }
         add(Action::Close);
@@ -215,7 +257,7 @@ impl Panel {
 }
 
 impl Desktop {
-    fn source_profile(&self) -> Option<(u64, u64)> {
+    pub(in crate::ui) fn source_profile(&self) -> Option<(u64, u64)> {
         self.profile
             .as_ref()
             .map(|p| (p.profile_id(), p.session_id()))
@@ -242,6 +284,8 @@ impl Desktop {
             field,
             profile: self.source_profile(),
             review: None,
+            direct_review: None,
+            direct_cancel: None,
             session: None,
             offset: 0,
             selected: None,
@@ -264,6 +308,7 @@ impl Desktop {
         if self.document.is_some() || self.viewer_picker.is_some() {
             return;
         }
+        let a = self.appearance;
         let profile = self.source_profile();
         let Some(panel) = &mut self.sources else {
             return;
@@ -287,7 +332,12 @@ impl Desktop {
         let mut load = None;
         match action {
             Action::Close => return,
-            Action::Disconnect => panel.disconnect(),
+            Action::Disconnect => {
+                if let Some(id) = panel.session.as_ref().map(Session::id) {
+                    self.remote_queue.revoke_source(id);
+                }
+                panel.disconnect();
+            }
             Action::Archive(command) => {
                 panel.archive_action(command, window, cx);
                 return;
@@ -296,11 +346,26 @@ impl Desktop {
                 self.begin_source_media(action == Action::ApprovePlaylist, window, cx);
                 return;
             }
-            Action::CancelPlay => panel.cancel_reading(),
+            Action::Enqueue => {
+                self.enqueue_source_row(window, cx);
+                return;
+            }
+            Action::CancelPlay => {
+                if let Some(cancel) = panel.direct_cancel.take() {
+                    cancel.cancel();
+                    panel.loading = None;
+                    panel.media_progress = None;
+                }
+                panel.cancel_reading();
+            }
             Action::Stop => {
                 let Some(id) = panel.playing else { return };
                 self.sources = None;
-                self.stop_source_media(id, "已停止点播并断开来源。", window, cx);
+                let status = a.label(
+                    "已停止点播并断开来源。",
+                    "Stopped playback and disconnected from source.",
+                );
+                self.stop_source_media(id, status, window, cx);
                 cx.notify();
                 return;
             }
@@ -311,8 +376,25 @@ impl Desktop {
                 }
                 match Review::new(&draft.text) {
                     Ok(review) => panel.review = Some(review),
-                    Err(error) => panel.notice = Some(message(error)),
+                    Err(error) => panel.notice = Some(message(error, a.english())),
                 }
+            }
+            Action::CheckDirectUrl => {
+                let draft = &panel.field.read(cx).draft;
+                if draft.mark.is_some() || draft.error.is_some() {
+                    return;
+                }
+                match http_url::DirectReview::new(&draft.text) {
+                    Ok(review) => panel.direct_review = Some(review),
+                    Err(error) => panel.notice = Some(error.message(a.english())),
+                }
+            }
+            Action::ApproveDirectUrl => {
+                let Some(review) = panel.direct_review.take() else {
+                    return;
+                };
+                self.begin_direct_media(review, window, cx);
+                return;
             }
             Action::Approve => {
                 let Some(review) = panel.review.take() else {
@@ -329,11 +411,12 @@ impl Desktop {
                         panel.deadline = Some(cx.spawn_in(window, async move |weak, cx| {
                             wait.await;
                             let _ = weak.update_in(cx, |host, window, cx| {
+                                let english = host.appearance.english();
                                 if let Some(panel) = &mut host.sources
                                     && panel.session.as_ref().is_some_and(|s| s.id() == id)
                                 {
                                     panel.disconnect();
-                                    panel.notice = Some(message(Error::Cancelled));
+                                    panel.notice = Some(message(Error::Cancelled, english));
                                     if host.document.is_none() && host.viewer_picker.is_none() {
                                         panel.mount(window, cx);
                                     } else {
@@ -346,7 +429,7 @@ impl Desktop {
                         }));
                         panel.session = Some(session);
                     }
-                    Err(error) => panel.notice = Some(message(error)),
+                    Err(error) => panel.notice = Some(message(error, a.english())),
                 }
             }
             Action::Back => {
@@ -355,6 +438,7 @@ impl Desktop {
                     return;
                 }
                 panel.review = None;
+                panel.direct_review = None;
             }
             Action::Row(index) => {
                 let Some(item) = panel.session.as_ref().and_then(|s| s.rows().get(index)) else {
@@ -367,9 +451,10 @@ impl Desktop {
                         etag: Some(_),
                         ..
                     } => panel.selected = Some(index),
-                    _ => {
-                        panel.notice = Some("文件为空，或来源未提供完整大小与固定版本。仅可浏览。")
-                    }
+                    _ => panel.notice = Some(a.label(
+                        "文件为空，或来源未提供完整大小与固定版本。仅可浏览。",
+                        "File is empty or lacks a complete size and strong revision. Browse-only.",
+                    )),
                 }
                 if panel.notice.is_some() {
                     cx.notify();
@@ -398,7 +483,7 @@ impl Desktop {
                         self.authorized_viewers(file.source, file.title, file.expires, window, cx);
                         return;
                     }
-                    Err(error) => panel.notice = Some(message(error)),
+                    Err(error) => panel.notice = Some(message(error, a.english())),
                 }
             }
             Action::Open => {
@@ -433,9 +518,12 @@ impl Desktop {
                         return;
                     }
                     Err(Error::Response) => {
-                        panel.notice = Some("无法锁定此文件的版本，请返回目录刷新后再试。")
+                        panel.notice = Some(a.label(
+                            "无法锁定此文件的版本，请返回目录刷新后再试。",
+                            "Could not lock this file's revision. Return to the directory, refresh, and try again.",
+                        ))
                     }
-                    Err(error) => panel.notice = Some(message(error)),
+                    Err(error) => panel.notice = Some(message(error, a.english())),
                 }
             }
             Action::Previous => panel.offset = panel.offset.saturating_sub(PAGE),
@@ -451,6 +539,7 @@ impl Desktop {
     }
 
     fn read_source(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
+        let english = self.appearance.english();
         let Some(panel) = &mut self.sources else {
             return;
         };
@@ -461,7 +550,7 @@ impl Desktop {
             Ok(request) => request,
             Err(error) => {
                 panel.disconnect();
-                panel.notice = Some(message(error));
+                panel.notice = Some(message(error, english));
                 panel.mount(window, cx);
                 return;
             }
@@ -471,6 +560,7 @@ impl Desktop {
         panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update_in(cx, |host, window, cx| {
+                let english = host.appearance.english();
                 let profile = host.source_profile();
                 let Some(panel) = &mut host.sources else {
                     return;
@@ -491,7 +581,7 @@ impl Desktop {
                     Ok(()) => panel.offset = 0,
                     Err(error) => {
                         panel.disconnect();
-                        panel.notice = Some(message(error));
+                        panel.notice = Some(message(error, english));
                     }
                 }
                 panel.mount(window, cx);
@@ -535,11 +625,14 @@ impl Desktop {
             "escape" if !event.is_held => {
                 let action = if let Some(browser) = &panel.archive {
                     Action::Archive(browser.escape())
-                } else if panel.reading.is_some() {
+                } else if panel.reading.is_some() || panel.direct_cancel.is_some() {
                     Action::CancelPlay
                 } else if panel.save.is_some() {
                     Action::CancelSave
-                } else if panel.review.is_some() || panel.selected.is_some() {
+                } else if panel.review.is_some()
+                    || panel.direct_review.is_some()
+                    || panel.selected.is_some()
+                {
                     Action::Back
                 } else {
                     Action::Close

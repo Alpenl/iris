@@ -1,0 +1,595 @@
+//! Session-scoped remote queue grants.
+//! Enqueuing an authorized remote row registers only its opaque `ResourceId`
+//! in `LibraryIndex` (`Location::Remote`, zero URLs or credentials) and inserts
+//! the resulting `MediaKey` via `Player::play_next`. Resolving that row stages
+//! bytes privately through `media::prepare` and validates `PlaylistGrant::Materialized`.
+use super::{
+    Desktop, Mode,
+    media::{self, SourceRoot},
+};
+use gpui::{Context, Window};
+use iris_app::{
+    Phase,
+    playlist::{MAX_PLAYLIST_ROWS, PlaylistGrant, PlaylistRequest},
+    resources::{ReadError, ReadHandle, ReadPurpose, ReadSource},
+    resume::{MediaKey, ProfileId},
+};
+use iris_base::rt::CancelToken;
+use iris_data::library::LibraryIndex;
+use std::{collections::HashMap, rc::Rc, time::Instant};
+
+#[derive(Clone)]
+pub(in crate::ui) struct QueuedRemote {
+    pub(super) source: Rc<ReadSource>,
+    pub(super) size: u64,
+    pub(super) expires: Instant,
+    pub(super) title: String,
+    source_id: u64,
+    cancel: CancelToken,
+}
+
+impl QueuedRemote {
+    pub(in crate::ui) fn grant(&self) -> Result<ReadHandle, ReadError> {
+        if self.cancel.is_cancelled() || Instant::now() >= self.expires {
+            return Err(ReadError::Revoked);
+        }
+        self.source
+            .grant(ReadPurpose::Open, 0..self.size, self.expires)
+    }
+}
+
+/// Window-local, memory-only table of authorized remote rows explicitly
+/// enqueued into the active playback queue. Cleared on profile switch,
+/// source disconnect, window close, or lease expiry.
+#[derive(Default)]
+pub(in crate::ui) struct RemoteQueue {
+    scope: Option<(u64, u64)>,
+    source_tokens: HashMap<u64, CancelToken>,
+    entries: HashMap<MediaKey, QueuedRemote>,
+}
+
+impl RemoteQueue {
+    pub(in crate::ui) fn clear(&mut self) {
+        for (_, token) in self.source_tokens.drain() {
+            token.cancel();
+        }
+        for (_, entry) in self.entries.drain() {
+            entry.cancel.cancel();
+            entry.source.revoke_all();
+        }
+        self.scope = None;
+    }
+
+    pub(super) fn revoke_source(&mut self, source_id: u64) {
+        if let Some(token) = self.source_tokens.remove(&source_id) {
+            token.cancel();
+        }
+        self.entries.retain(|_, entry| {
+            if entry.source_id == source_id {
+                entry.cancel.cancel();
+                entry.source.revoke_all();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(super) fn source_token(&mut self, scope: (u64, u64), source_id: u64) -> CancelToken {
+        if self.scope != Some(scope) {
+            self.clear();
+            self.scope = Some(scope);
+        }
+        self.source_tokens.entry(source_id).or_default().clone()
+    }
+
+    pub(super) fn insert(&mut self, scope: (u64, u64), key: MediaKey, entry: QueuedRemote) -> bool {
+        if self.scope != Some(scope) {
+            self.clear();
+            self.scope = Some(scope);
+        }
+        if self.entries.len() >= MAX_PLAYLIST_ROWS && !self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(key, entry);
+        true
+    }
+
+    pub(in crate::ui) fn lookup(&self, scope: (u64, u64), key: MediaKey) -> Option<QueuedRemote> {
+        if self.scope != Some(scope) {
+            return None;
+        }
+        let entry = self.entries.get(&key)?;
+        if entry.cancel.is_cancelled() || Instant::now() >= entry.expires {
+            return None;
+        }
+        Some(entry.clone())
+    }
+}
+
+impl Drop for RemoteQueue {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Desktop {
+    pub(super) fn can_enqueue_source_row(&self) -> bool {
+        self.mode == Mode::Normal
+            && self.library_available()
+            && self.player.phase() != Phase::Closed
+            && self.player.phase() != Phase::Opening
+            && self.command_owner().is_some()
+            && self.player.queue_target().is_some()
+    }
+
+    pub(super) fn enqueue_source_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let a = self.appearance;
+        let Some(client) = self
+            .profile
+            .clone()
+            .filter(|_| self.can_enqueue_source_row())
+        else {
+            if let Some(panel) = &mut self.sources {
+                panel.notice = Some(a.label(
+                    "请先打开本地播放队列，再将已授权的远端项目加入下一首播放。",
+                    "Open a local playback queue first before queuing an authorized remote item.",
+                ));
+                panel.mount(window, cx);
+            }
+            return;
+        };
+        let Some(load) = self.command_owner() else {
+            return;
+        };
+        let scope = (client.profile_id(), client.session_id());
+        let Some(panel) = &mut self.sources else {
+            return;
+        };
+        let is_manifest = panel.manifest_selected();
+        let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
+            return;
+        };
+        if !media::offered(session, index) || is_manifest {
+            panel.notice = Some(a.label(
+                "仅支持将 32 MiB 以内且版本明确的单个媒体文件加入播放队列。",
+                "Only versioned single media files up to 32 MiB can be queued.",
+            ));
+            panel.mount(window, cx);
+            return;
+        }
+        let source_id = session.id();
+        let queue_cancel = self.remote_queue.source_token(scope, source_id);
+        let file = match session.open_with_cancel(index, &queue_cancel) {
+            Ok(file) => file,
+            Err(error) => {
+                panel.notice = Some(super::message(error, a.english()));
+                panel.mount(window, cx);
+                return;
+            }
+        };
+        let identity = *file.source.identity();
+        let title = file.title.clone();
+        let reg_title = title.clone();
+        let source = Rc::new(file.source);
+        let size = file.size;
+        let expires = file.expires;
+        let work = cx.background_executor().spawn(async move {
+            let pending = client
+                .submit(move |db| {
+                    let mut index = LibraryIndex::open(db).map_err(|_| ())?;
+                    let base = index.revision();
+                    index
+                        .observe_remote(db, base, identity, reg_title)
+                        .map_err(|_| ())
+                })
+                .map_err(|_| ())?;
+            pending.recv().await.map_err(|_| ())?
+        });
+        panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |host, window, cx| {
+                let a = host.appearance;
+                if let Some(panel) = &mut host.sources {
+                    panel.loading = None;
+                }
+                if host.source_profile() != Some(scope)
+                    || host.mode != Mode::Normal
+                    || host.command_owner() != Some(load)
+                {
+                    source.revoke_all();
+                    return;
+                }
+                let Ok(key) = result else {
+                    source.revoke_all();
+                    if let Some(panel) = &mut host.sources {
+                        panel.notice = Some(a.label(
+                            "无法在当前资料库登记此远端项目，未加入队列。",
+                            "Could not register this remote item in the library.",
+                        ));
+                        panel.mount(window, cx);
+                    }
+                    return;
+                };
+                if !host.remote_queue.insert(
+                    scope,
+                    key,
+                    QueuedRemote {
+                        source: source.clone(),
+                        size,
+                        expires,
+                        title,
+                        source_id,
+                        cancel: queue_cancel,
+                    },
+                ) || host
+                    .player
+                    .play_next(load, ProfileId(scope.0), &[key])
+                    .is_err()
+                {
+                    source.revoke_all();
+                    if let Some(panel) = &mut host.sources {
+                        panel.notice = Some(a.label(
+                            "播放队列已变化或已满，未加入下一首播放。",
+                            "Playback queue changed or is full; item was not queued.",
+                        ));
+                        panel.mount(window, cx);
+                    }
+                    return;
+                }
+                if let Some(panel) = &mut host.sources {
+                    panel.notice = Some(a.label(
+                        "已加入下一首播放。断开来源、切换资料或到期后将自动撤销授权。",
+                        "Added to Play Next. Disconnecting, switching profiles, or expiry revokes access.",
+                    ));
+                    panel.mount(window, cx);
+                }
+            });
+        }));
+        panel.mount(window, cx);
+    }
+
+    /// Resolve a `PlaylistRequest` backed by an authorized `RemoteQueue` grant.
+    /// Stages verified media bytes into the session private temp directory and
+    /// opens them through `Player::resolve_playlist(PlaylistGrant::Materialized)`.
+    pub(in crate::ui) fn resolve_remote_queue(
+        &mut self,
+        request: PlaylistRequest,
+        entry: QueuedRemote,
+        explicit_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let a = self.appearance;
+        let key = request.media();
+        let Some(client) = self
+            .profile
+            .clone()
+            .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
+        else {
+            self.message = Some(a.label(
+                "当前资料无法访问此远端媒体",
+                "This profile cannot access this remote media.",
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(root) = cx
+            .try_global::<SourceRoot>()
+            .and_then(|root| root.for_window(self.mode))
+        else {
+            self.message = Some(a.label(
+                "当前窗口没有可用的私有临时目录，无法播放远端队列项目。",
+                "No private session temp directory is available for queued remote playback.",
+            ));
+            cx.notify();
+            return;
+        };
+        let Ok(grant) = entry.grant() else {
+            self.message = Some(a.label(
+                "远端队列项目的授权已到期或撤销，请重新授权。",
+                "Queued remote item authorization expired or was revoked.",
+            ));
+            cx.notify();
+            return;
+        };
+        let session = client.session_id();
+        let identity = *entry.source.identity();
+        let token_req = crate::library::Request::default();
+        let token = token_req.token();
+        let cancel = token.clone();
+        self.inputs.resolving = Some(token_req);
+        self.message = Some(a.label("正在准备远端队列项目…", "Preparing queued remote item…"));
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let input = media::prepare_direct(root, grant).map_err(Err)?;
+            if cancel.is_cancelled() {
+                return Err(Ok(()));
+            }
+            let pending = client
+                .submit(move |db| LibraryIndex::open(db).map_err(|_| ()))
+                .map_err(|_| Ok(()))?;
+            let index = pending
+                .recv()
+                .await
+                .map_err(|_| Ok(()))?
+                .map_err(|_| Ok(()))?;
+            Ok((input, index))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                let a = view.appearance;
+                if !view
+                    .inputs
+                    .resolving
+                    .as_ref()
+                    .is_some_and(|g| g.owns(&token))
+                {
+                    return;
+                }
+                view.inputs.resolving = None;
+                if !view.player.awaiting_playlist(&request)
+                    || !view.library_available()
+                    || !view.profile.as_ref().is_some_and(|p| {
+                        p.session_id() == session && p.profile_id() == key.profile.0
+                    })
+                {
+                    view.stop_slideshow(window, cx);
+                    return;
+                }
+                let (input, index) = match result {
+                    Ok(pair) => pair,
+                    Err(Err(fail)) => {
+                        view.stop_slideshow(window, cx);
+                        view.message = Some(fail.message(a.english()));
+                        cx.notify();
+                        return;
+                    }
+                    Err(Ok(())) => {
+                        view.stop_slideshow(window, cx);
+                        view.message = Some(a.label(
+                            "远端媒体授权或资料库已更改，请重新选择。",
+                            "Remote media access or library changed. Select again.",
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let Ok(open) = view.player.resolve_playlist(
+                    request,
+                    index.view(),
+                    PlaylistGrant::Materialized {
+                        identity,
+                        path: input.path.clone(),
+                    },
+                ) else {
+                    view.stop_slideshow(window, cx);
+                    view.message = Some(a.label(
+                        "队列或远端版本已更改，无法播放。",
+                        "Queue or remote revision changed.",
+                    ));
+                    cx.notify();
+                    return;
+                };
+                let Some(profile) = view.source_profile() else {
+                    return;
+                };
+                view.start_queued_remote(
+                    open,
+                    key,
+                    profile,
+                    input,
+                    entry.source,
+                    entry.expires,
+                    entry.title,
+                    explicit_user,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::ProfileWorker;
+    use futures::executor::block_on;
+    use iris_app::{
+        LocalBatch, LocalInput, Player, QueueAction, QueueStep, State,
+        playlist::m3u,
+        resources::{ReadSource, ResourceId},
+    };
+    use iris_data::ProfileMode;
+    use std::time::Duration;
+
+    fn wav_bytes() -> Vec<u8> {
+        let mut pcm = b"RIFF".to_vec();
+        pcm.extend_from_slice(&44u32.to_le_bytes());
+        pcm.extend_from_slice(
+            b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data",
+        );
+        pcm.extend_from_slice(&8u32.to_le_bytes());
+        pcm.extend_from_slice(&[0u8; 8]);
+        pcm
+    }
+
+    #[test]
+    fn remote_queue_enqueue_preserves_duplicate_local_rows_play_next_return_and_m3u_privacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let a = root.join("clip_a.mp4");
+        let b = root.join("clip_b.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        let (worker, profile_id, remote_key, index) = block_on(async {
+            let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let profile_id = client.profile_id();
+            let id = ResourceId {
+                profile: profile_id,
+                account: 0,
+                source: 42,
+                object: 9,
+                revision: 1,
+                representation: 0,
+            };
+            let (remote_key, index) = client
+                .submit(move |db| {
+                    let mut index = LibraryIndex::open(db).unwrap();
+                    let base = index.revision();
+                    let key = index
+                        .observe_remote(db, base, id, "remote_track.wav".into())
+                        .unwrap();
+                    (key, index)
+                })
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            (worker, profile_id, remote_key, index)
+        });
+
+        // Main local queue with duplicate rows [A, B, A].
+        let batch = LocalBatch::route([
+            LocalInput::File(a.clone()),
+            LocalInput::File(b.clone()),
+            LocalInput::File(a.clone()),
+        ]);
+        let mut player = Player::default();
+        let first = player.open_batch(&batch, 0).unwrap();
+        assert!(player.observe(first.id(), State::default()));
+        assert_eq!(player.queue_row(), Some(0));
+
+        // Authorized remote grant stored in RemoteQueue and inserted via play_next.
+        let mut rq = RemoteQueue::default();
+        let scope = (profile_id, 1);
+        let cancel = rq.source_token(scope, 42);
+        let wav = wav_bytes();
+        let source = Rc::new(
+            ReadSource::from_bytes(
+                ResourceId {
+                    profile: profile_id,
+                    account: 0,
+                    source: 42,
+                    object: 9,
+                    revision: 1,
+                    representation: 0,
+                },
+                wav.clone().into(),
+            )
+            .no_store(),
+        );
+        source.revoke_with(&cancel).unwrap();
+        let expires = Instant::now() + Duration::from_secs(60);
+        assert!(rq.insert(
+            scope,
+            remote_key,
+            QueuedRemote {
+                source: source.clone(),
+                size: wav.len() as u64,
+                expires,
+                title: "remote_track.wav".into(),
+                source_id: 42,
+                cancel,
+            },
+        ));
+        player
+            .play_next(first.id(), ProfileId(profile_id), &[remote_key])
+            .unwrap();
+
+        // Advance from row 0 (A) -> resolves the remote interlude!
+        let Some(QueueAction::Resolve(req)) = player.step_queue(QueueStep::Next) else {
+            panic!("expected remote Play Next resolution");
+        };
+        assert_eq!(req.media(), remote_key);
+        let queued = rq.lookup(scope, remote_key).unwrap();
+        let run_scope = crate::startup::Scope::acquire(Mode::Normal).unwrap();
+        let scratch = SourceRoot::capture(&run_scope)
+            .for_window(Mode::Normal)
+            .unwrap();
+        let staged = media::prepare_direct(scratch, queued.grant().unwrap()).unwrap();
+        let open_remote = player
+            .resolve_playlist(
+                req,
+                index.view(),
+                PlaylistGrant::Materialized {
+                    identity: *source.identity(),
+                    path: staged.path.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(open_remote.path(), staged.path);
+        assert!(player.observe(open_remote.id(), State::default()));
+
+        // Stepping Next after the remote track returns to row 1 (B), then row 2 (duplicate A)!
+        let Some(QueueAction::Open(row1)) = player.step_queue(QueueStep::Next) else {
+            panic!("expected return to main local queue row 1");
+        };
+        assert_eq!(row1.path(), b);
+        assert!(player.observe(row1.id(), State::default()));
+        assert_eq!(player.queue_row(), Some(1));
+
+        let Some(QueueAction::Open(row2)) = player.step_queue(QueueStep::Next) else {
+            panic!("expected duplicate row 2 preserved");
+        };
+        assert_eq!(row2.path(), a);
+        assert!(player.observe(row2.id(), State::default()));
+        assert_eq!(player.queue_row(), Some(2));
+
+        // Exporting a playlist containing the remote key or staged temp file strips
+        // remote/temp/credentialed URLs from M3U8.
+        let mut list = iris_app::playlist::Playlist::new(
+            ProfileId(profile_id),
+            iris_app::playlist::PlaylistId(1),
+            "Mixed".into(),
+        )
+        .unwrap();
+        let version = list.version();
+        list.insert_before(
+            version,
+            None,
+            vec![iris_app::playlist::Track {
+                media: remote_key,
+                title: Some("remote_track.wav".into()),
+            }],
+        )
+        .unwrap();
+        let out_m3u = root.join("mixed.m3u8");
+        let export_temp = m3u::export_m3u8(&out_m3u, &list, |_| {
+            Some(m3u::PlaylistLocation::File(staged.path.clone()))
+        })
+        .unwrap();
+        assert_eq!(export_temp.exported, 0);
+        assert_eq!(export_temp.skipped, 1);
+        assert!(export_temp.bytes.is_empty());
+
+        let export_creds = m3u::export_m3u8(&out_m3u, &list, |_| {
+            Some(m3u::PlaylistLocation::PublicHttp(
+                "https://user:secret@cdn.example.invalid/clip.wav?sig=1".into(),
+            ))
+        })
+        .unwrap();
+        assert_eq!(export_creds.exported, 0);
+        assert!(export_creds.bytes.is_empty());
+
+        // Disconnecting source or switching profile immediately revokes remote queue grants.
+        rq.revoke_source(42);
+        assert!(rq.lookup(scope, remote_key).is_none());
+        assert_eq!(
+            source
+                .grant(ReadPurpose::Open, 0..wav.len() as u64, expires)
+                .err(),
+            Some(ReadError::Revoked)
+        );
+        drop(staged);
+        run_scope.finish().unwrap();
+        worker.shutdown().unwrap();
+    }
+}

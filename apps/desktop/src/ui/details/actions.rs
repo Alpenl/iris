@@ -58,17 +58,25 @@ impl Action {
         }
     }
 
-    pub(super) fn choices(normal: bool, photo: bool, system: bool, wallpaper: bool) -> Vec<Self> {
+    pub(super) fn choices(
+        normal: bool,
+        photo: bool,
+        copy_file: bool,
+        trash: bool,
+        wallpaper: bool,
+    ) -> Vec<Self> {
         let mut choices = Vec::new();
         if normal {
             choices.extend([Self::Copy, Self::Export]);
             if photo {
                 choices.extend([Self::CopyPixels, Self::SavePixels, Self::SaveOriginal]);
-                if system {
+                if copy_file {
                     choices.push(Self::CopyFile);
-                    if wallpaper {
-                        choices.push(Self::Wallpaper);
-                    }
+                }
+                if wallpaper {
+                    choices.push(Self::Wallpaper);
+                }
+                if trash {
                     choices.push(Self::Trash);
                 }
             }
@@ -83,7 +91,7 @@ mod tests {
 
     #[test]
     fn confirmation_is_not_a_menu_item_and_cannot_be_chained() {
-        let choices = Action::choices(true, true, true, true);
+        let choices = Action::choices(true, true, true, true, true);
         for action in [Wallpaper, Trash, CopyFile] {
             assert!(choices.contains(&action));
             let (confirm, _) = action.review().unwrap();
@@ -96,14 +104,22 @@ mod tests {
 
     #[test]
     fn restricted_mode_and_unverified_sources_offer_no_photo_action() {
-        assert!(Action::choices(false, true, true, true).is_empty());
-        assert_eq!(Action::choices(true, false, true, true), [Copy, Export]);
-        let local = Action::choices(true, true, false, true);
-        assert!(!local.contains(&Trash));
-        assert!(!local.contains(&Wallpaper));
-        assert!(!local.contains(&CopyFile));
-        assert!(local.contains(&CopyPixels));
-        assert!(local.contains(&SaveOriginal));
-        assert!(local.contains(&SavePixels));
+        assert!(Action::choices(false, true, true, true, true).is_empty());
+        assert_eq!(
+            Action::choices(true, false, true, true, true),
+            [Copy, Export]
+        );
+        let linux_profile = Action::choices(true, true, false, true, false);
+        assert!(linux_profile.contains(&Trash));
+        assert!(!linux_profile.contains(&Wallpaper));
+        assert!(!linux_profile.contains(&CopyFile));
+        assert!(linux_profile.contains(&CopyPixels));
+        assert!(linux_profile.contains(&SaveOriginal));
+        assert!(linux_profile.contains(&SavePixels));
+
+        let fallback = Action::choices(true, true, false, false, false);
+        assert!(!fallback.contains(&Trash));
+        assert!(!fallback.contains(&Wallpaper));
+        assert!(!fallback.contains(&CopyFile));
     }
 }

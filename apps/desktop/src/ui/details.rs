@@ -12,7 +12,7 @@ mod stats;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, controls::command_button};
 use crate::{
-    platform::photo_actions::{HAS_SYSTEM_ACTIONS, Photo},
+    platform::photo_actions::{CAN_TRASH, HAS_SYSTEM_ACTIONS, Photo},
     startup::Mode,
 };
 use access::Access;
@@ -173,6 +173,7 @@ impl Desktop {
             normal,
             photo.is_some(),
             HAS_SYSTEM_ACTIONS,
+            photo.is_some_and(Photo::can_trash),
             photo.is_some_and(Photo::can_set_wallpaper),
         );
         if screenshot {
@@ -202,6 +203,8 @@ impl Desktop {
                 READ_ONLY
             } else if screenshot {
                 "截图取点击时的画面。字幕开关只影响 Iris 叠加的字幕。"
+            } else if photo.is_some() && !HAS_SYSTEM_ACTIONS && CAN_TRASH {
+                "此平台支持复制像素、另存与 XDG 回收站，不支持文件剪贴板和壁纸设置。"
             } else if photo.is_some() && !HAS_SYSTEM_ACTIONS {
                 "此平台仅支持复制预览像素和另存，不支持文件剪贴板、壁纸和回收站。"
             } else if photo.is_some() {

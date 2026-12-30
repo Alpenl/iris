@@ -32,7 +32,7 @@ pub(in crate::ui) struct Inputs {
     pending: Option<Task<()>>,
     checking: Option<Task<()>>,
     pub(in crate::ui) library_scan: Option<crate::library::Request>,
-    resolving: Option<crate::library::Request>,
+    pub(in crate::ui) resolving: Option<crate::library::Request>,
     previous: FocusHandle,
     next: FocusHandle,
     play: FocusHandle,
@@ -104,6 +104,11 @@ impl Inputs {
         self.request();
         self.checking = None;
         self.resolving = None;
+    }
+
+    pub(in crate::ui) fn clear_pending_resolution(&mut self) {
+        self.resolving = None;
+        self.checking = None;
     }
 
     pub(in crate::ui) fn gallery_batch(&self) -> &LocalBatch {
@@ -459,6 +464,13 @@ impl Desktop {
             return;
         };
         let session = client.session_id();
+        if let Some(entry) = self
+            .remote_queue
+            .lookup((client.profile_id(), session), key)
+        {
+            self.resolve_remote_queue(request, entry, explicit_user, window, cx);
+            return;
+        }
         let Some(path) = self
             .inputs
             .navigation

@@ -6,7 +6,7 @@ use async_channel::{Receiver, Sender};
 use gpui::Global;
 use iris_app::resources::{
     MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose,
-    hls::{MAX_VOD_BYTES, Vod},
+    hls::{LiveWindow, MAX_VOD_BYTES, Vod},
 };
 use iris_base::fs_util::{
     FileStamp, is_symlink_or_reparse,
@@ -24,11 +24,23 @@ pub(in crate::ui::sources) struct Progress {
 }
 
 impl Progress {
-    pub(in crate::ui::sources) fn description(self) -> String {
+    pub(in crate::ui::sources) fn description(self, english: bool) -> String {
         if self.read == self.total {
+            if english {
+                format!(
+                    "Read {} bytes; verifying temporary file. Cancel cleans up this read.",
+                    self.total
+                )
+            } else {
+                format!(
+                    "已读取 {} 字节，正在核对临时文件。取消会清理本次读取。",
+                    self.total
+                )
+            }
+        } else if english {
             format!(
-                "已读取 {} 字节，正在核对临时文件。取消会清理本次读取。",
-                self.total
+                "Read {} / {} bytes. Cancel cleans up this temporary file.",
+                self.read, self.total
             )
         } else {
             format!(
@@ -47,7 +59,7 @@ impl SourceRoot {
         Self(scope.source_root().and_then(Scratch::capture))
     }
 
-    pub(super) fn for_window(&self, mode: Mode) -> Option<Scratch> {
+    pub(in crate::ui::sources) fn for_window(&self, mode: Mode) -> Option<Scratch> {
         if mode != Mode::Normal {
             return None;
         }
@@ -56,7 +68,7 @@ impl SourceRoot {
 }
 
 #[derive(Clone)]
-pub(super) struct Scratch {
+pub(in crate::ui::sources) struct Scratch {
     root: PathBuf,
     lock: FileStamp,
     updates: Option<Sender<Progress>>,
@@ -104,8 +116,8 @@ impl Scratch {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Failure {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui::sources) enum Failure {
     Read(ReadError),
     Storage(io::ErrorKind),
     Format,
@@ -135,19 +147,40 @@ impl Failure {
         }
     }
 
-    pub(super) fn message(self) -> &'static str {
-        match self {
-            Self::Read(ReadError::Changed | ReadError::InvalidResponse) => {
+    pub(in crate::ui::sources) fn message(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Read(ReadError::Changed | ReadError::InvalidResponse), false) => {
                 "来源未确认同一版本和范围，已停止读取。请刷新后重试。"
             }
-            Self::Read(ReadError::Transport) => "无法读取此来源。请检查网络和服务状态。",
-            Self::Read(_) => "点播授权已失效或文件超出限制。请重新选择。",
-            Self::Storage(io::ErrorKind::StorageFull) => "临时空间不足，已停止点播。",
-            Self::Storage(_) => "无法核对或写入本次会话的临时目录，已停止点播。",
-            Self::Hls => {
+            (Self::Read(ReadError::Changed | ReadError::InvalidResponse), true) => {
+                "Source did not confirm the same revision and byte range. Refresh and try again."
+            }
+            (Self::Read(ReadError::Transport), false) => "无法读取此来源。请检查网络和服务状态。",
+            (Self::Read(ReadError::Transport), true) => {
+                "Could not read from this source. Check your network and service status."
+            }
+            (Self::Read(_), false) => "点播授权已失效或文件超出限制。请重新选择。",
+            (Self::Read(_), true) => {
+                "Playback authorization expired or file exceeds limits. Select again."
+            }
+            (Self::Storage(io::ErrorKind::StorageFull), false) => "临时空间不足，已停止点播。",
+            (Self::Storage(io::ErrorKind::StorageFull), true) => {
+                "Not enough temporary disk space. Playback stopped."
+            }
+            (Self::Storage(_), false) => "无法核对或写入本次会话的临时目录，已停止点播。",
+            (Self::Storage(_), true) => {
+                "Could not verify or write to this session's temporary directory. Playback stopped."
+            }
+            (Self::Hls, false) => {
                 "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有限 TS 点播，已停止读取。"
             }
-            Self::Format => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
+            (Self::Hls, true) => {
+                "Could not verify the HLS manifest or segments. Only bounded same-directory SHA-256 TS streams with strong revisions are supported."
+            }
+            (Self::Format, false) => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
+            (Self::Format, true) => {
+                "Only standard 16-bit PCM WAV and self-contained MP4 media are supported."
+            }
         }
     }
 }
@@ -155,6 +188,7 @@ impl Failure {
 pub(super) enum Grant {
     Single(ReadHandle),
     Hls(Box<Vod>),
+    Live(Box<LiveWindow>),
 }
 
 impl Grant {
@@ -162,6 +196,7 @@ impl Grant {
         match self {
             Self::Single(file) => file.check(),
             Self::Hls(vod) => vod.check(),
+            Self::Live(live) => live.check(),
         }
     }
 
@@ -169,14 +204,15 @@ impl Grant {
         match self {
             Self::Single(file) => file.revoke(),
             Self::Hls(vod) => vod.cancel(),
+            Self::Live(live) => live.cancel(),
         }
     }
 }
 
-pub(super) struct Input {
+pub(in crate::ui::sources) struct Input {
     pub(super) grant: Grant,
     pub(super) stage: PendingFile,
-    pub(super) path: PathBuf,
+    pub(in crate::ui::sources) path: PathBuf,
     stamp: FileStamp,
     session: Scratch,
 }
@@ -192,7 +228,7 @@ impl Input {
     }
 }
 
-pub(super) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure> {
+pub(in crate::ui::sources) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure> {
     grant.check()?;
     let size = grant.size();
     if !matches!(size, 1..=MAX_BYTES) {
@@ -250,6 +286,34 @@ pub(super) fn prepare_vod(root: Scratch, vod: Box<Vod>) -> Result<Input, Failure
     }
     drop(bytes);
     finish(root, stage, Grant::Hls(vod), size)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn prepare_live(root: Scratch, live: Box<LiveWindow>) -> Result<Input, Failure> {
+    live.check()?;
+    let size = live.total_bytes();
+    if !(1..=MAX_VOD_BYTES as u64).contains(&size) {
+        return Err(Failure::Hls);
+    }
+    let mut stage = create(&root, size)?;
+    let result = live.read_window(
+        || root.check().is_ok() && stage.check().is_ok(),
+        |verified| root.report(verified, size),
+    );
+    root.check()?;
+    stage.check()?;
+    let bytes = result.map_err(Failure::hls)?;
+    if bytes.len() as u64 != size {
+        return Err(Failure::Hls);
+    }
+    for chunk in bytes.chunks(MAX_READ_BYTES) {
+        live.check()?;
+        root.check()?;
+        stage.check()?;
+        stage.append(chunk)?;
+    }
+    drop(bytes);
+    finish(root, stage, Grant::Live(live), size)
 }
 
 fn create(root: &Scratch, size: u64) -> Result<PendingFile, Failure> {
@@ -357,9 +421,40 @@ mod tests {
                 total: size as u64
             }
         );
-        assert!(last.description().contains("核对临时文件"));
+        assert!(last.description(false).contains("核对临时文件"));
+        assert!(last.description(true).contains("verifying temporary file"));
         assert!(updates.is_closed());
         assert!(input.check().is_ok());
+    }
+
+    #[test]
+    fn progress_and_failure_messages_are_localized_in_chinese_and_english() {
+        let partial = Progress {
+            read: 512,
+            total: 1024,
+        };
+        assert_eq!(
+            partial.description(false),
+            "已读取 512 / 1024 字节。取消会清理本次临时文件。"
+        );
+        assert_eq!(
+            partial.description(true),
+            "Read 512 / 1024 bytes. Cancel cleans up this temporary file."
+        );
+        for fail in [
+            Failure::Read(ReadError::Changed),
+            Failure::Read(ReadError::InvalidResponse),
+            Failure::Read(ReadError::Transport),
+            Failure::Read(ReadError::Revoked),
+            Failure::Storage(io::ErrorKind::StorageFull),
+            Failure::Storage(io::ErrorKind::PermissionDenied),
+            Failure::Hls,
+            Failure::Format,
+        ] {
+            assert!(!fail.message(false).is_empty());
+            assert!(fail.message(true).is_ascii());
+            assert!(!fail.message(true).contains(['/', '\\']));
+        }
     }
 
     #[test]

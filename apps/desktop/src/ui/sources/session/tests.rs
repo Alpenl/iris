@@ -244,3 +244,142 @@ fn a_new_session_never_accepts_an_old_listing_even_for_the_same_endpoint() {
     ));
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
+
+#[test]
+fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
+    use iris_app::resources::related::RenewingReader;
+    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
+
+    let (server, review) = listener();
+    let mut session = review.approve(7).unwrap();
+    let tex_bytes = b"TEXTURE-DATA-V1";
+    let tex_digest = hex_encode(&content_sha256(tex_bytes));
+    let xml = format!(
+        r#"<multistatus xmlns="DAV:">
+        <response><href>/dav/model.gltf</href><propstat><prop>
+        <getcontentlength>16</getcontentlength><getetag>"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        <response><href>/dav/albedo.png</href><propstat><prop>
+        <getcontentlength>{}</getcontentlength><getetag>"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        <response><href>/dav/secret.png</href><propstat><prop>
+        <getcontentlength>10</getcontentlength><getetag>"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#,
+        tex_bytes.len()
+    );
+    let reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let request = session.request(session.folder.clone()).unwrap();
+    let listing = exchange(&server, "", &reply, || request.run()).unwrap();
+    session.receive(listing).unwrap();
+
+    // Approve root (0) + albedo (1), explicitly decline secret (None).
+    let selection = session
+        .open_related(
+            0,
+            &[(Some(1), tex_digest.clone()), (None, tex_digest.clone())],
+            1024,
+        )
+        .unwrap();
+    let mut tex_wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
+        tex_bytes.len() - 1,
+        tex_bytes.len(),
+        tex_bytes.len()
+    )
+    .into_bytes();
+    tex_wire.extend_from_slice(tex_bytes);
+    let range = format!("0-{}", tex_bytes.len() - 1);
+    let parts = exchange_series(
+        &server,
+        &[("albedo.png", &range, &tex_wire)],
+        || {},
+        || selection.read_all(|| Ok(())),
+    )
+    .unwrap();
+    assert_eq!(parts, vec![Some(tex_bytes.to_vec()), None]);
+
+    // Version-swapped texture fails closed with Changed.
+    let swapped_selection = session
+        .open_related(0, &[(Some(1), tex_digest)], 1024)
+        .unwrap();
+    let err = exchange_series(
+        &server,
+        &[(
+            "albedo.png",
+            &range,
+            b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+        )],
+        || {},
+        || swapped_selection.read_all(|| Ok(())),
+    )
+    .err();
+    assert_eq!(err, Some(ReadError::Changed));
+
+    // Dual-window RenewingReader independence over short-lived WebDAV grants.
+    let win_a = CancelToken::new();
+    let win_b = CancelToken::new();
+    let f_a = session.open(1).unwrap();
+    let f_b = session.open(1).unwrap();
+    let short_a = f_a
+        .source
+        .grant(
+            ReadPurpose::Open,
+            0..f_a.size,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+    let short_b = f_b
+        .source
+        .grant(
+            ReadPurpose::Open,
+            0..f_b.size,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+    let mut reader_a =
+        RenewingReader::new(short_a, win_a.clone(), Duration::from_secs(5), 2).unwrap();
+    let mut reader_b = RenewingReader::new(short_b, win_b, Duration::from_secs(5), 2).unwrap();
+
+    // Closing window A cancels only reader A.
+    win_a.cancel();
+    let mut a_calls = 0;
+    assert_eq!(
+        reader_a.read_at(0, 4, |_| {
+            a_calls += 1;
+            Err(ReadError::Denied)
+        }),
+        Err(ReadError::Revoked)
+    );
+    assert_eq!(a_calls, 0);
+
+    // Window B renews its short lease and reads cleanly.
+    let renewed_file = session.open(1).unwrap();
+    let mut b_calls = 0;
+    let chunk_wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-3/{}\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\r\nTEXT",
+        tex_bytes.len()
+    );
+    let data = exchange_series(
+        &server,
+        &[("albedo.png", "0-3", chunk_wire.as_bytes())],
+        || {},
+        || {
+            reader_b.read_at(0, 4, |_| {
+                b_calls += 1;
+                renewed_file.source.grant(
+                    ReadPurpose::Open,
+                    0..renewed_file.size,
+                    Instant::now() + Duration::from_secs(60),
+                )
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(b_calls, 1);
+    assert_eq!(reader_b.renewals(), 1);
+    assert_eq!(data, b"TEXT");
+}

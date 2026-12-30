@@ -799,6 +799,23 @@ impl LibraryIndex {
             Ok(library.mark(key, mark)?)
         })
     }
+
+    /// Rebind a remote record after a provider object ID or short-link target
+    /// change within the same profile, account and source. Advances revision
+    /// to keep earlier cut progress isolated, without merging across accounts.
+    pub fn relink_remote(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        key: MediaKey,
+        new_id: ResourceId,
+        title: Option<String>,
+        cancel: &CancelToken,
+    ) -> Result<MediaKey, IndexError> {
+        self.update(db, base, Some(cancel), None, |library| {
+            Ok(library.relink_remote(key, new_id, title)?)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1010,5 +1027,110 @@ mod relink_tests {
         let row = restored.view().get(key).unwrap();
         assert!(row.available && row.favorite);
         assert!(matches!(&row.location,Location::Local(local) if local.path==original));
+    }
+
+    #[test]
+    fn remote_relink_preserves_marks_isolates_revision_and_blocks_cross_account_merge() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let mut index = LibraryIndex::open(&db).unwrap();
+        let pid = db.profile_id();
+        let live = CancelToken::new();
+
+        let original_id = ResourceId {
+            profile: pid,
+            account: 7,
+            source: 3,
+            object: 100,
+            revision: 1,
+            representation: 0,
+        };
+        let other_id = ResourceId {
+            object: 200,
+            ..original_id
+        };
+        let key_a = index
+            .observe_remote(&mut db, index.revision(), original_id, "Episode 1".into())
+            .unwrap();
+        let _key_b = index
+            .observe_remote(&mut db, index.revision(), other_id, "Episode 2".into())
+            .unwrap();
+        index
+            .mark(&mut db, index.revision(), key_a, Mark::Favorite(true))
+            .unwrap();
+        index
+            .mark(&mut db, index.revision(), key_a, Mark::Bookmarked(true))
+            .unwrap();
+
+        // Cross-account, cross-source, and occupied-target relinks must fail closed.
+        for (bad, expected) in [
+            (
+                ResourceId {
+                    account: 8,
+                    object: 300,
+                    revision: 2,
+                    ..original_id
+                },
+                LibraryError::Invalid,
+            ),
+            (
+                ResourceId {
+                    source: 9,
+                    object: 300,
+                    revision: 2,
+                    ..original_id
+                },
+                LibraryError::Invalid,
+            ),
+            (
+                ResourceId {
+                    object: 200,
+                    revision: 2,
+                    ..original_id
+                },
+                LibraryError::Occupied,
+            ),
+        ] {
+            assert_eq!(
+                index.relink_remote(&mut db, index.revision(), key_a, bad, None, &live),
+                Err(IndexError::Library(expected))
+            );
+        }
+
+        // Valid same-account/same-source short-URL / object rotation succeeds
+        // and advances revision so previous cut progress does not mix.
+        let rotated = ResourceId {
+            object: 305,
+            revision: 1, // same raw revision still advances ContentRevision
+            ..original_id
+        };
+        let updated = index
+            .relink_remote(
+                &mut db,
+                index.revision(),
+                key_a,
+                rotated,
+                Some("Episode 1 (Remastered)".into()),
+                &live,
+            )
+            .unwrap();
+        assert_eq!(updated.content, key_a.content);
+        assert_ne!(updated.revision, key_a.revision);
+        assert!(index.view().get(key_a).is_none());
+
+        let reopened = LibraryIndex::open(&db).unwrap();
+        let entry = reopened.view().get(updated).unwrap();
+        assert!(entry.favorite && entry.bookmarked && entry.available);
+        assert_eq!(entry.title, "Episode 1 (Remastered)");
+        assert!(matches!(
+            entry.location,
+            Location::Remote {
+                source: 3,
+                account: 7,
+                object: 305
+            }
+        ));
     }
 }

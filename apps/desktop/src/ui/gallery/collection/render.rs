@@ -56,6 +56,20 @@ impl Collection {
                 "切换资料库筛选",
                 "Switch library filter",
             ),
+            BookmarksFilter if self.bookmarks_only => (
+                "bookmarks",
+                "全部",
+                "All",
+                "显示全部而非仅书签",
+                "Show all instead of bookmarks only",
+            ),
+            BookmarksFilter => (
+                "bookmarks",
+                "书签",
+                "Bookmarks",
+                "仅显示书签项目",
+                "Show bookmarked items only",
+            ),
             Favorite => (
                 "favorite",
                 "收藏",
@@ -69,6 +83,20 @@ impl Collection {
                 "Unstar",
                 "取消收藏",
                 "Unstar this item",
+            ),
+            Bookmark => (
+                "bookmark",
+                "书签",
+                "Bookmark",
+                "加入书签",
+                "Bookmark this item",
+            ),
+            Unbookmark => (
+                "unbookmark",
+                "取消书签",
+                "Unbookmark",
+                "取消书签",
+                "Remove bookmark",
             ),
             Open => (
                 "open",
@@ -134,8 +162,13 @@ impl Collection {
         } else {
             ""
         };
+        let bookmarked = if row.bookmarked {
+            a.label("书签 · ", "Bookmarked · ")
+        } else {
+            ""
+        };
         let title = format!(
-            "{offline}{favorite}{}",
+            "{offline}{favorite}{bookmarked}{}",
             crate::startup::file_title(&row.path)
         );
         let dir = display(row.path.parent()?);

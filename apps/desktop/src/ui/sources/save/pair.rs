@@ -27,17 +27,26 @@ pub(in crate::ui::sources) enum PairAction {
 }
 
 impl PairAction {
-    pub(in crate::ui::sources) fn label(self) -> String {
-        match self {
-            Self::Add => "再选一个保存目录…".into(),
-            Self::AddRestore => "再选一个已有断点…".into(),
-            Self::Restore => "确认恢复两个目标".into(),
-            Self::Keep => "保留暂停项的断点并断开".into(),
-            Self::Remove => "只保留目标 1".into(),
-            Self::Confirm => "确认下载到两个位置".into(),
-            Self::Pause(i) => format!("暂停目标 {}", i + 1),
-            Self::Resume(i) => format!("继续目标 {}", i + 1),
-            Self::Cancel(i) => format!("取消目标 {}", i + 1),
+    pub(in crate::ui::sources) fn label(self, en: bool) -> String {
+        match (self, en) {
+            (Self::Add, false) => "再选一个保存目录…".into(),
+            (Self::Add, true) => "Add a second folder…".into(),
+            (Self::AddRestore, false) => "再选一个已有断点…".into(),
+            (Self::AddRestore, true) => "Add a second checkpoint…".into(),
+            (Self::Restore, false) => "确认恢复两个目标".into(),
+            (Self::Restore, true) => "Confirm resume both targets".into(),
+            (Self::Keep, false) => "保留暂停项的断点并断开".into(),
+            (Self::Keep, true) => "Keep paused checkpoints & disconnect".into(),
+            (Self::Remove, false) => "只保留目标 1".into(),
+            (Self::Remove, true) => "Keep target 1 only".into(),
+            (Self::Confirm, false) => "确认下载到两个位置".into(),
+            (Self::Confirm, true) => "Confirm download to both".into(),
+            (Self::Pause(i), false) => format!("暂停目标 {}", i + 1),
+            (Self::Pause(i), true) => format!("Pause target {}", i + 1),
+            (Self::Resume(i), false) => format!("继续目标 {}", i + 1),
+            (Self::Resume(i), true) => format!("Resume target {}", i + 1),
+            (Self::Cancel(i), false) => format!("取消目标 {}", i + 1),
+            (Self::Cancel(i), true) => format!("Cancel target {}", i + 1),
         }
     }
 }
@@ -157,9 +166,25 @@ impl Running {
         }
     }
 
-    pub fn description(&self, total: u64) -> String {
+    pub fn description(&self, total: u64, en: bool) -> String {
         let line = |i: usize| {
             let p = self.progress[i];
+            if en {
+                let state = match (p.status, self.intent(i)) {
+                    (Status::Finished(Ok(())), _) => "Saved",
+                    (Status::Retained, _) => "Checkpoint kept",
+                    (_, Op::Keep) => "Verifying & keeping checkpoint",
+                    (Status::Finished(Err(_)), Op::Cancel) => "Cancelled",
+                    (Status::Finished(Err(_)), _) => "Failed",
+                    (_, Op::Pause) => "Pausing after segment",
+                    (_, Op::Resume) => "Re-verifying checkpoint",
+                    (_, Op::Cancel) => "Cancelling",
+                    (Status::Writing(_), _) => "Downloading",
+                    (Status::Paused(None), _) => "Paused",
+                    (Status::Paused(Some(_)), _) => "Paused (waiting)",
+                };
+                return format!("Target {}  {state}  {} / {total} bytes", i + 1, p.confirmed);
+            }
             let state = match (p.status, self.intent(i)) {
                 (Status::Finished(Ok(())), _) => "已保存",
                 (Status::Retained, _) => "已保留断点",
@@ -266,11 +291,14 @@ impl Save {
         }
     }
 
-    pub(in crate::ui::sources) fn cancel_label(&self) -> &'static str {
-        match &self.stage {
-            Stage::Pair(jobs, _) if jobs.finished() => "返回目录",
-            Stage::Pair(..) => "取消未完成项",
-            _ => "取消另存",
+    pub(in crate::ui::sources) fn cancel_label(&self, en: bool) -> &'static str {
+        match (&self.stage, en) {
+            (Stage::Pair(jobs, _), false) if jobs.finished() => "返回目录",
+            (Stage::Pair(jobs, _), true) if jobs.finished() => "Back to folder",
+            (Stage::Pair(..), false) => "取消未完成项",
+            (Stage::Pair(..), true) => "Cancel unfinished",
+            (_, false) => "取消另存",
+            (_, true) => "Cancel save",
         }
     }
 }
@@ -476,7 +504,7 @@ impl Panel {
         if !selection.current(Some(session), Some(index)) {
             return Err(LOST);
         }
-        let file = session.select(index).map_err(message)?;
+        let file = session.select(index).map_err(|e| message(e, false))?;
         file.source.revoke_with(&save.token).map_err(|_| LOST)?;
         let slots = [save.slot.take(), slot];
         let (send, commands) = async_channel::bounded(1);

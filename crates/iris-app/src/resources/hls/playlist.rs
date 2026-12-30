@@ -11,6 +11,17 @@ pub(super) struct Playlist {
     pub duration: Duration,
 }
 
+/// Bounded sliding window for a live HLS playlist (no `#EXT-X-ENDLIST`).
+pub(super) const MAX_LIVE_WINDOW_SEGMENTS: usize = 6;
+pub(super) const MAX_LIVE_WINDOW_SECS: u64 = 120;
+
+pub(super) struct LivePlaylist {
+    pub sequence: u64,
+    pub target_duration: Duration,
+    pub names: Vec<String>,
+    pub duration: Duration,
+}
+
 fn integer(text: &str) -> Result<u64> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Invalid);
@@ -119,6 +130,87 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
         return Err(Invalid);
     }
     Ok(Playlist { names, duration })
+}
+
+/// Parse a finite live-window HLS media playlist (no `#EXT-X-ENDLIST` and no
+/// `#EXT-X-PLAYLIST-TYPE:VOD`). Enforces strict SHA-256 leaf names, finite
+/// segment count (`<= MAX_LIVE_WINDOW_SEGMENTS`), and finite duration so a live
+/// stream can never buffer unboundedly or implicitly record.
+pub(super) fn parse_live(bytes: &[u8]) -> Result<LivePlaylist> {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(Limit);
+    }
+    let mut lines = std::str::from_utf8(bytes).map_err(|_| Invalid)?.lines();
+    if lines.next() != Some("#EXTM3U") {
+        return Err(Invalid);
+    }
+    let mut names = Vec::new();
+    let mut duration = Duration::ZERO;
+    let mut target = None;
+    let mut version = None;
+    let mut sequence = None;
+    let mut independent = false;
+    let mut pending = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        if line.len() > 1024 {
+            return Err(Limit);
+        }
+        if has_control_or_bidi(line) || line.contains(['\u{2028}', '\u{2029}']) {
+            return Err(Invalid);
+        }
+        if let Some(length) = pending.take() {
+            if !line.strip_suffix(".ts").is_some_and(valid_digest) {
+                return Err(Denied);
+            }
+            if names.len() == MAX_LIVE_WINDOW_SEGMENTS {
+                return Err(Limit);
+            }
+            if names.iter().any(|name| name == line) {
+                return Err(Invalid);
+            }
+            duration += length;
+            if duration > Duration::from_secs(MAX_LIVE_WINDOW_SECS) {
+                return Err(Limit);
+            }
+            names.push(line.to_owned());
+        } else if let Some(info) = line.strip_prefix("#EXTINF:") {
+            pending = Some(interval(info, target.ok_or(Invalid)?, version.is_some())?);
+        } else if !names.is_empty() {
+            return Err(Denied);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            let seconds = integer(value)?;
+            if !(1..=30).contains(&seconds) || target.replace(seconds).is_some() {
+                return Err(Invalid);
+            }
+        } else if let Some(value) = line.strip_prefix("#EXT-X-VERSION:") {
+            let n = integer(value)?;
+            if !matches!(n, 3 | 6) || version.replace(n).is_some() {
+                return Err(Denied);
+            }
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if sequence.replace(integer(value)?).is_some() {
+                return Err(Invalid);
+            }
+        } else if line == "#EXT-X-INDEPENDENT-SEGMENTS" && !independent {
+            independent = true;
+        } else {
+            return Err(Denied);
+        }
+    }
+    let target = target.ok_or(Invalid)?;
+    let sequence = sequence.ok_or(Invalid)?;
+    if pending.is_some()
+        || names.is_empty()
+        || sequence.checked_add(names.len() as u64 - 1).is_none()
+    {
+        return Err(Invalid);
+    }
+    Ok(LivePlaylist {
+        sequence,
+        target_duration: Duration::from_secs(target),
+        names,
+        duration,
+    })
 }
 
 #[cfg(test)]

@@ -4,10 +4,7 @@ use super::*;
 use crate::startup;
 use gpui::{App, ObjectFit, RenderImage, WeakEntity, img, svg};
 use iris_base::fs_util::FileStamp;
-use iris_media::{
-    Error,
-    thumbnail::{self, Thumbnail},
-};
+use iris_media::{Error, thumbnail};
 use queue::{Job, PARALLEL, Queue};
 use std::{
     ops::Range,
@@ -21,7 +18,7 @@ mod queue;
 mod retry;
 
 use cache::Cache;
-use grant::Grant;
+use grant::{Grant, Loaded, TilePixels};
 use retry::Retry;
 
 const PHOTO: &[u8] = include_bytes!("../../../../../Resources/Icons/photo.svg");
@@ -41,14 +38,15 @@ impl Drop for Slot {
     }
 }
 
-type Loaded = Result<Option<Thumbnail>, Error>;
-
 async fn read(job: Job, path: PathBuf, grant: Grant, known: Option<FileStamp>) -> Loaded {
     if job.stop.is_cancelled() {
         return Err(Error::Closed);
     }
     SLOTS.0.send(()).await.map_err(|_| Error::Closed)?;
     let _slot = Slot;
+    if matches!(grant, Grant::Remote(_)) {
+        return grant.load(&path, None, &job.stop);
+    }
     let valid = || {
         !job.stop.is_cancelled() && startup::resolve_local(&path).as_deref() == Some(path.as_path())
     };
@@ -64,12 +62,12 @@ async fn read(job: Job, path: PathBuf, grant: Grant, known: Option<FileStamp>) -
 }
 
 struct Tile {
-    revision: FileStamp,
+    revision: Option<FileStamp>,
     image: Arc<RenderImage>,
 }
 
 impl Tile {
-    fn upload(tile: Thumbnail) -> Result<Self, Error> {
+    fn upload(tile: TilePixels) -> Result<Self, Error> {
         // The worker has already converted to GPUI's BGRA byte order.
         let pixels =
             image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra).ok_or(Error::Render)?;
@@ -260,16 +258,27 @@ impl Desktop {
         }
         while let Some(job) = self.gallery.previews.queue.claim() {
             let stamps = self.gallery.source.map(|_| &self.gallery.source_stamps);
-            let Some((path, grant)) = self
-                .inputs
-                .gallery_batch()
-                .items()
-                .get(job.row.slot)
-                .filter(|item| item.intent().can_play())
-                .and_then(|item| item.path())
-                .map(PathBuf::from)
-                .zip(Grant::for_slot(stamps, job.row.slot))
-            else {
+            let remote = self
+                .source_profile()
+                .zip(self.inputs.gallery_source())
+                .and_then(|(scope, browser)| {
+                    let key = browser.row(job.row.slot.checked_sub(1)?)?.media();
+                    let entry = self.remote_queue.lookup(scope, key)?;
+                    entry
+                        .grant()
+                        .ok()
+                        .map(|handle| (PathBuf::new(), Grant::Remote(handle)))
+                });
+            let Some((path, grant)) = remote.or_else(|| {
+                self.inputs
+                    .gallery_batch()
+                    .items()
+                    .get(job.row.slot)
+                    .filter(|item| item.intent().can_play())
+                    .and_then(|item| item.path())
+                    .map(PathBuf::from)
+                    .zip(Grant::for_slot(stamps, job.row.slot))
+            }) else {
                 if self
                     .gallery
                     .previews
@@ -285,7 +294,7 @@ impl Desktop {
                 .previews
                 .tiles
                 .get(job.row.id)
-                .map(|tile| tile.revision);
+                .and_then(|tile| tile.revision);
             let worker = cx
                 .background_executor()
                 .spawn(read(job.clone(), path, grant, known));

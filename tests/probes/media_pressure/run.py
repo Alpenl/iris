@@ -789,12 +789,12 @@ DIAGNOSE_SCRIPT = r"""
         }
         $rect = $image.Current.BoundingRectangle
         $proj = [IrisForward.Frame]::ProjectCenter($live, $player.Id, $rect.Left, $rect.Top, $rect.Width, $rect.Height)
-        # Wait for +0.25s inside a stable Blue odd-second interval (floor(t) % 2 == 1).
+        # Wait for an early offset inside a stable Blue odd-second interval (floor(t) % 2 == 1).
         $closeClock = Wait-Iris 'diag-blue-slot' {
             $s = Read-Frame $live
             $sec = [int][math]::Floor($s.Value)
             $frac = $s.Value - $sec
-            if (($sec % 2) -eq 1 -and $frac -ge 0.20 -and $frac -le 0.30) { return $s.Value }
+            if (($sec % 2) -eq 1 -and $frac -ge 0.15 -and $frac -le 0.45) { return $s.Value }
         }
         $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
         $t0 = $watch.ElapsedMilliseconds

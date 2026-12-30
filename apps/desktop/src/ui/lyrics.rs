@@ -132,19 +132,20 @@ impl Desktop {
             .h(px(edge))
             .overflow_hidden()
             .bg(rgb(0x1e2026));
+        let a = self.appearance;
         let cover = if song.cover {
             div()
                 .id("music-cover")
                 .accessibility_id("music-cover")
                 .role(Role::Image)
-                .aria_label("内嵌专辑封面")
+                .aria_label(a.label("内嵌专辑封面", "Embedded album cover"))
                 .flex_none()
                 .child(self.video.compose(square))
         } else {
             div()
                 .id("music-no-cover")
                 .role(Role::Group)
-                .aria_label("无专辑封面")
+                .aria_label(a.label("无专辑封面", "No album cover"))
                 .flex_none()
                 .child(
                     square
@@ -191,7 +192,7 @@ impl Desktop {
             .id("music-lyrics")
             .accessibility_id("music-lyrics")
             .role(Role::Group)
-            .aria_label("歌词")
+            .aria_label(a.label("歌词", "Lyrics"))
             .flex()
             .flex_col()
             .flex_1()
@@ -202,15 +203,17 @@ impl Desktop {
             .overflow_y_scroll()
             .track_scroll(&self.lyrics.scroll);
         let words = if !self.subtitles.visible {
-            words.child(div().text_color(rgb(SECONDARY)).child("歌词已隐藏"))
+            words.child(
+                div()
+                    .text_color(rgb(SECONDARY))
+                    .child(a.label("歌词已隐藏", "Lyrics hidden")),
+            )
         } else if song.rows.is_empty() && song.plain.iter().all(Option::is_none) {
-            let label = if self.subtitles.snapshot.tracks.is_empty() {
-                "暂无歌词，可选择本地 LRC、SRT、VTT 或 TXT"
-            } else if source.delay_ms < 0 && source.selected.iter().any(Option::is_some) {
-                "歌词已提前至音频开始前，请调整字幕延迟"
-            } else {
-                "歌词已关闭，可在字幕面板选择轨道"
-            };
+            let label = empty_lyrics_label(
+                a,
+                self.subtitles.snapshot.tracks.is_empty(),
+                source.delay_ms < 0 && source.selected.iter().any(Option::is_some),
+            );
             words.child(div().text_color(rgb(SECONDARY)).child(label))
         } else {
             words
@@ -226,7 +229,7 @@ impl Desktop {
                         let line = if self.player.state().duration.is_some_and(|total| at < total) {
                             command_button(
                                 id,
-                                format!("定位到 {} 秒，{label}", at.as_secs_f64()),
+                                seek_lyric_label(a, at, &label),
                                 focus,
                                 cx,
                                 move |view, _, cx| view.play_lyric(source, at, cx),
@@ -286,7 +289,7 @@ impl Desktop {
         };
         let load = command_button(
             "music-load",
-            "选择本地歌词文件",
+            a.label("选择本地歌词文件", "Choose local lyrics file"),
             &self.lyrics.load,
             cx,
             move |view, window, cx| {
@@ -303,7 +306,7 @@ impl Desktop {
         .border_color(rgb(LINE))
         .hover(|v| v.bg(rgb(HOVER)))
         .focus_visible(|v| v.border_color(rgb(ACCENT)))
-        .child("加载歌词");
+        .child(a.label("加载歌词", "Load lyrics"));
         let body = div()
             .flex()
             .flex_col()
@@ -320,7 +323,7 @@ impl Desktop {
                 .id("music-card")
                 .accessibility_id("music-card")
                 .role(Role::Group)
-                .aria_label("音频信息与歌词")
+                .aria_label(a.label("音频信息与歌词", "Audio info and lyrics"))
                 .flex()
                 .items_center()
                 .min_h_0()
@@ -336,6 +339,37 @@ impl Desktop {
                 .child(heading)
                 .child(body),
         )
+    }
+}
+
+fn empty_lyrics_label(
+    a: super::kit::Appearance,
+    no_tracks: bool,
+    shifted_early: bool,
+) -> &'static str {
+    if no_tracks {
+        a.label(
+            "暂无歌词，可选择本地 LRC、SRT、VTT 或 TXT",
+            "No lyrics yet. Choose a local LRC, SRT, VTT, or TXT file.",
+        )
+    } else if shifted_early {
+        a.label(
+            "歌词已提前至音频开始前，请调整字幕延迟",
+            "Lyrics shifted before the start of audio. Adjust subtitle delay.",
+        )
+    } else {
+        a.label(
+            "歌词已关闭，可在字幕面板选择轨道",
+            "Lyrics are off. Choose a track in the Subtitles panel.",
+        )
+    }
+}
+
+fn seek_lyric_label(a: super::kit::Appearance, at: Duration, label: &str) -> String {
+    if a.english() {
+        format!("Seek to {} s, {label}", at.as_secs_f64())
+    } else {
+        format!("定位到 {} 秒，{label}", at.as_secs_f64())
     }
 }
 
@@ -376,5 +410,37 @@ mod tests {
         assert!(!source.permits(Some(source), target, total, std::iter::empty()));
         assert!(!source.permits(Some(source), target, Some(target), visible()));
         assert!(!source.permits(Some(source), target, None, visible()));
+    }
+
+    #[test]
+    fn lyrics_labels_preserve_default_chinese_and_provide_english() {
+        let zh = crate::ui::kit::Appearance::default();
+        let mut en = zh;
+        en.apply(crate::ui::kit::Change::Language);
+
+        assert_eq!(
+            empty_lyrics_label(zh, true, false),
+            "暂无歌词，可选择本地 LRC、SRT、VTT 或 TXT"
+        );
+        assert_eq!(
+            empty_lyrics_label(en, true, false),
+            "No lyrics yet. Choose a local LRC, SRT, VTT, or TXT file."
+        );
+        assert_eq!(
+            empty_lyrics_label(en, false, true),
+            "Lyrics shifted before the start of audio. Adjust subtitle delay."
+        );
+        assert_eq!(
+            empty_lyrics_label(en, false, false),
+            "Lyrics are off. Choose a track in the Subtitles panel."
+        );
+        assert_eq!(
+            seek_lyric_label(zh, Duration::from_millis(12_500), "第一句"),
+            "定位到 12.5 秒，第一句"
+        );
+        assert_eq!(
+            seek_lyric_label(en, Duration::from_millis(12_500), "First line"),
+            "Seek to 12.5 s, First line"
+        );
     }
 }

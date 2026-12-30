@@ -141,3 +141,48 @@ fn sibling_paths_require_index_resolution_and_cannot_traverse_unknown_directorie
     assert_eq!(result.skipped, 1);
     assert!(import_m3u(&file, "a.mp4\n\u{feff}b.mp4".as_bytes(), |_| None).is_err());
 }
+
+#[test]
+fn export_omits_temporary_staged_files_and_remote_credentials() {
+    let out = dir().join("exported.m3u8");
+    let mut list = Playlist::new(ProfileId(1), PlaylistId(9), "Mixed".into()).unwrap();
+    list.insert_before(
+        list.version(),
+        None,
+        vec![
+            Track {
+                media: key(1),
+                title: Some("Local".into()),
+            },
+            Track {
+                media: key(2),
+                title: Some("Staged Temp".into()),
+            },
+            Track {
+                media: key(3),
+                title: Some("Remote Short Link".into()),
+            },
+            Track {
+                media: key(4),
+                title: Some("Unexportable Remote".into()),
+            },
+        ],
+    )
+    .unwrap();
+    let exported = export_m3u8(&out, &list, |media| match media.content.0 {
+        1 => Some(PlaylistLocation::File(dir().join("keep.mp4"))),
+        2 => Some(PlaylistLocation::File(
+            dir().join(".source-playback-1234.mp4"),
+        )),
+        3 => Some(PlaylistLocation::PublicHttp(
+            "https://cdn.example.org/stream.mp4?token=ephemeral".into(),
+        )),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!((exported.exported, exported.skipped), (1, 3));
+    let text = std::str::from_utf8(&exported.bytes).unwrap();
+    assert_eq!(text, "#EXTM3U\n#EXTINF:-1,Local\nkeep.mp4\n");
+    assert!(!text.contains("source-playback"));
+    assert!(!text.contains("token="));
+}

@@ -147,3 +147,18 @@ fn oversized_invalid_and_redirected_inputs_have_no_preview() {
         assert!(matches!(load(&link, None, &stop), Err(Error::Open)));
     }
 }
+
+#[test]
+fn decode_bytes_bounds_and_reduces_in_memory_stills_without_filesystem_io() {
+    let stop = CancelToken::new();
+    let (w, h, bgra) = decode_bytes(&alpha_pair(), &stop).unwrap();
+    assert_eq!((w, h), (160, 1));
+    assert_eq!(bgra, [0, 0, 255, 128].repeat(160));
+    assert_eq!(
+        decode_bytes(b"\xff\x0a\x00\x00", &stop),
+        Err(Error::ImageUnsupported)
+    );
+    assert_eq!(decode_bytes(b"not an image", &stop), Err(Error::Open));
+    stop.cancel();
+    assert_eq!(decode_bytes(&alpha_pair(), &stop), Err(Error::Closed));
+}

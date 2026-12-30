@@ -254,3 +254,307 @@ impl Vod {
         Ok(bytes)
     }
 }
+
+/// Verified pairing of separate approved video and audio track handles bound to
+/// the same session, origin, representation and narrowed expiry. Revoking or
+/// expiring either handle immediately revokes both.
+pub struct SplitTracks {
+    video: ReadHandle,
+    audio: ReadHandle,
+    cancel: CancelToken,
+}
+
+impl SplitTracks {
+    pub fn approve(mut video: ReadHandle, mut audio: ReadHandle) -> Result<Self> {
+        video.check()?;
+        audio.check()?;
+        let vid = video.identity();
+        let aid = audio.identity();
+        if vid.profile != aid.profile
+            || vid.account != aid.account
+            || vid.source != aid.source
+            || vid.representation != aid.representation
+            || vid.object == aid.object
+            || vid.revision == 0
+            || aid.revision == 0
+            || video.purpose() != ReadPurpose::Open
+            || audio.purpose() != ReadPurpose::Open
+            || video.cacheable()
+            || audio.cacheable()
+            || video.range() != (0..video.size())
+            || audio.range() != (0..audio.size())
+            || video.size() == 0
+            || audio.size() == 0
+        {
+            return Err(ReadError::Denied);
+        }
+        if matches!(&video.source.data, Data::Http(_))
+            || matches!(&audio.source.data, Data::Http(_))
+        {
+            let (v_url, v_peer) = target(&video)?;
+            let (a_url, a_peer) = target(&audio)?;
+            if v_peer != a_peer || v_url.origin() != a_url.origin() {
+                return Err(ReadError::Denied);
+            }
+        }
+        let total = video
+            .size()
+            .checked_add(audio.size())
+            .ok_or(ReadError::LimitExceeded)?;
+        if total > MAX_VOD_BYTES as u64 {
+            return Err(ReadError::LimitExceeded);
+        }
+        let expires = video.scope.expires().min(audio.scope.expires());
+        let cancel = CancelToken::new();
+        for handle in [&video, &audio] {
+            handle
+                .cancel
+                .link(&cancel)
+                .map_err(|_| ReadError::Revoked)?;
+            cancel
+                .link(&handle.cancel)
+                .map_err(|_| ReadError::Revoked)?;
+        }
+        let now = Instant::now();
+        video.scope = ReadScope::new(video.size(), video.purpose(), video.range(), expires, now)?;
+        audio.scope = ReadScope::new(audio.size(), audio.purpose(), audio.range(), expires, now)?;
+        Ok(Self {
+            video,
+            audio,
+            cancel,
+        })
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.video.size() + self.audio.size()
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.video.check()?;
+        self.audio.check()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Read and digest-verify both tracks into memory. Fails closed with zero
+    /// partial output if either track fails verification, expires, or revokes.
+    pub fn read_verified(
+        &self,
+        video_digest: &str,
+        audio_digest: &str,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.check()?;
+        let mut video_bytes = Vec::new();
+        let mut audio_bytes = Vec::new();
+        let result = (|| {
+            related::append_verified(
+                &self.audio,
+                &self.video,
+                video_digest,
+                &mut video_bytes,
+                MAX_VOD_BYTES,
+                &check,
+            )?;
+            let remaining = MAX_VOD_BYTES.saturating_sub(video_bytes.len());
+            related::append_verified(
+                &self.video,
+                &self.audio,
+                audio_digest,
+                &mut audio_bytes,
+                remaining,
+                &check,
+            )?;
+            self.check()?;
+            check()
+        })();
+        if result.is_err() {
+            self.cancel();
+        }
+        result.map(|()| (video_bytes, audio_bytes))
+    }
+}
+
+/// Bounded live-window HLS plan. Enforces a finite sliding window (`<= 6`
+/// segments, `<= 16 MiB`, `<= 120 s`), stops immediately on revocation or
+/// expiry, and never records or buffers unboundedly.
+pub struct LivePlan {
+    root: ReadHandle,
+    playlist: playlist::LivePlaylist,
+}
+
+impl LivePlan {
+    pub fn open(root: ReadHandle) -> Result<Self> {
+        let (url, _) = target(&root)?;
+        if !url.path().rsplit('/').next().is_some_and(|leaf| {
+            leaf.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("m3u8"))
+        }) {
+            return Err(ReadError::Denied);
+        }
+        if root.size() > MAX_MANIFEST_BYTES as u64 {
+            return Err(ReadError::LimitExceeded);
+        }
+        let playlist = playlist::parse_live(&root.read_at(0, root.size() as usize)?)?;
+        root.check()?;
+        Ok(Self { root, playlist })
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.playlist.sequence
+    }
+
+    pub fn target_duration(&self) -> Duration {
+        self.playlist.target_duration
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.playlist.duration
+    }
+
+    pub fn names(&self) -> &[String] {
+        if self.root.check().is_ok() {
+            &self.playlist.names
+        } else {
+            &[]
+        }
+    }
+
+    pub fn approve_window(self, mut segments: Vec<ReadHandle>) -> Result<LiveWindow> {
+        let (root, peer) = target(&self.root)?;
+        let id = self.root.identity();
+        let (folder, _) = root.path().rsplit_once('/').ok_or(ReadError::Denied)?;
+        if segments.len() != self.playlist.names.len() {
+            return Err(ReadError::Denied);
+        }
+        let mut expires = self.root.scope.expires();
+        let mut total = 0u64;
+        for (index, (segment, name)) in segments.iter().zip(&self.playlist.names).enumerate() {
+            let (url, addr) = target(segment)?;
+            let item = segment.identity();
+            if addr != peer
+                || url.origin() != root.origin()
+                || url.path().rsplit_once('/') != Some((folder, name.as_str()))
+                || item.profile != id.profile
+                || item.source != id.source
+                || item.representation != id.representation
+                || item.object == id.object
+                || segments[..index]
+                    .iter()
+                    .any(|prior| prior.identity().object == item.object)
+            {
+                return Err(ReadError::Denied);
+            }
+            let size = segment.size();
+            if size > MAX_SEGMENT_BYTES as u64 {
+                return Err(ReadError::LimitExceeded);
+            }
+            if size == 0 || !size.is_multiple_of(transport::PACKET as u64) {
+                return Err(ReadError::InvalidResponse);
+            }
+            total += size;
+            if total > MAX_VOD_BYTES as u64 {
+                return Err(ReadError::LimitExceeded);
+            }
+            expires = expires.min(segment.scope.expires());
+        }
+        let cancel = CancelToken::new();
+        for handle in std::iter::once(&self.root).chain(&segments) {
+            handle
+                .cancel
+                .link(&cancel)
+                .map_err(|_| ReadError::Revoked)?;
+            cancel
+                .link(&handle.cancel)
+                .map_err(|_| ReadError::Revoked)?;
+        }
+        let now = Instant::now();
+        for segment in &mut segments {
+            segment.scope = ReadScope::new(
+                segment.size(),
+                segment.purpose(),
+                segment.range(),
+                expires,
+                now,
+            )?;
+        }
+        Ok(LiveWindow {
+            plan: self,
+            segments,
+            total,
+            cancel,
+            consumed: AtomicBool::new(false),
+        })
+    }
+}
+
+/// One finite, non-recorded live window. Stops on revocation, expiry, or once
+/// its bounded segments finish; never persists or records offline.
+pub struct LiveWindow {
+    plan: LivePlan,
+    segments: Vec<ReadHandle>,
+    total: u64,
+    cancel: CancelToken,
+    consumed: AtomicBool,
+}
+
+impl LiveWindow {
+    pub fn sequence(&self) -> u64 {
+        self.plan.sequence()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.plan.root.check()?;
+        self.segments.iter().try_for_each(ReadHandle::check)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn read_window(
+        &self,
+        available: impl Fn() -> bool,
+        mut verified: impl FnMut(u64),
+    ) -> Result<Vec<u8>> {
+        self.check()?;
+        if self.consumed.swap(true, Ordering::AcqRel) {
+            return Err(ReadError::Denied);
+        }
+        let check = || {
+            self.check()?;
+            available().then_some(()).ok_or(ReadError::Revoked)
+        };
+        let mut bytes = Vec::with_capacity(self.total as usize);
+        let mut transport = transport::Transport::default();
+        let result = (|| {
+            for (segment, name) in self.segments.iter().zip(&self.plan.playlist.names) {
+                let start = bytes.len();
+                let digest = name.strip_suffix(".ts").ok_or(ReadError::Changed)?;
+                related::append_verified(
+                    &self.plan.root,
+                    segment,
+                    digest,
+                    &mut bytes,
+                    MAX_VOD_BYTES,
+                    check,
+                )?;
+                transport.segment(&bytes[start..], || self.check())?;
+                check()?;
+                verified(bytes.len() as u64);
+            }
+            check()
+        })();
+        if let Err(err) = result {
+            self.cancel();
+            return Err(err);
+        }
+        Ok(bytes)
+    }
+}

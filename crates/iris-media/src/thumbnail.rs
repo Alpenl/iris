@@ -140,6 +140,45 @@ pub fn reference(path: &Path, stop: &CancelToken) -> Result<Thumbnail, Error> {
     read(path, None, None, stop, false)?.ok_or(Error::Open)
 }
 
+/// Decode and downscale already-bounded in-memory still image bytes (e.g., an
+/// authorized remote `ReadHandle` snapshot) to a 160px BGRA thumbnail without
+/// touching the local filesystem or falling back to an unbounded decoder.
+pub fn decode_bytes(bytes: &[u8], stop: &CancelToken) -> Result<(u32, u32, Vec<u8>), Error> {
+    checkpoint(stop)?;
+    if bytes.is_empty() {
+        return Err(Error::Open);
+    }
+    if bytes.len() > MAX_INPUT {
+        return Err(Error::ImageLimit);
+    }
+    if super::is_jxl_signature(bytes) {
+        return Err(Error::ImageUnsupported);
+    }
+    let decode: Decoder = if let Some(d) = decoder(bytes) {
+        d
+    } else if super::tiff::signature(bytes) {
+        super::tiff::decode
+    } else {
+        return Err(Error::Open);
+    };
+    let mut pixels = decode(bytes, stop)?.ok_or(Error::Open)?;
+    let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled()) else {
+        checkpoint(stop)?;
+        return Err(Error::Open);
+    };
+    pixels.size = size;
+    pixels.raw = raw;
+    match pixels.into_frame(stop)? {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => Ok((width, height, bgra)),
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => Err(Error::Render),
+    }
+}
+
 fn read(
     path: &Path,
     observed: Option<FileStamp>,

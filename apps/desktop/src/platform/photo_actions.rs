@@ -1,5 +1,9 @@
 //! Native photo actions deliberately expose no arbitrary-path delete API.
 //! Only decoded, still-current local photos may reach a system operation.
+#[cfg(any(test, target_os = "linux"))]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as native;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -27,9 +31,17 @@ pub(crate) use source::Photo;
 
 use iris_base::rt::CancelToken;
 
+/// Platform capability split: macOS/Windows support file clipboard, wallpaper,
+/// and system trash; Linux supports freedesktop XDG Trash while leaving file
+/// clipboard and compositor-dependent wallpaper explicitly disabled.
 pub(crate) const HAS_SYSTEM_ACTIONS: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub(crate) const CAN_TRASH: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod native {
     use super::{CancelToken, Photo};
 
@@ -78,6 +90,10 @@ pub(crate) fn clipboard_epoch() -> Option<u64> {
 }
 
 impl Photo {
+    pub(crate) fn can_trash(&self) -> bool {
+        CAN_TRASH
+    }
+
     pub(crate) fn can_set_wallpaper(&self) -> bool {
         HAS_SYSTEM_ACTIONS && matches!(self.extension(), "jpg" | "jpeg" | "png")
     }
@@ -85,7 +101,7 @@ impl Photo {
     /// Called only after a separate interactive confirmation. The system
     /// callback performs a final identity check at the handoff boundary.
     pub(crate) fn trash(&self, cancel: &CancelToken) -> bool {
-        HAS_SYSTEM_ACTIONS && self.apply(cancel, native::trash)
+        self.can_trash() && self.apply(cancel, native::trash)
     }
 
     /// NSWorkspace requires a main-thread call.

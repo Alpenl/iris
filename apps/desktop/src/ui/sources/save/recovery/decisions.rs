@@ -54,10 +54,10 @@ fn discarding_requires_a_distinct_confirmation_and_default_focus_stays_on_cancel
         save.review_discard();
         assert!(actions(&save) == [Action::CancelSave, Action::DiscardSave]);
         assert!(
-            save.description(TOTAL)
+            save.description(TOTAL, false)
                 .contains(&MAX_READ_BYTES.to_string())
         );
-        assert!(save.description(TOTAL).contains("无法撤销"));
+        assert!(save.description(TOTAL, false).contains("无法撤销"));
         assert!(save.target().unwrap().ends_with("selected.bin"));
         assert!(save.take_target(Start::Restore).is_none());
         assert!(save.take_target(Start::New).is_none());
@@ -112,7 +112,7 @@ fn temporary_and_read_only_profiles_cannot_retain_or_reopen_external_prefixes() 
                 Action::Pair(PairAction::Add)
             ]
     );
-    assert!(save.description(TOTAL).contains("本次会话"));
+    assert!(save.description(TOTAL, false).contains("本次会话"));
     save.review_discard();
     assert!(save.take_target(Start::Discard).is_none());
     assert!(save.take_target(Start::Restore).is_none());

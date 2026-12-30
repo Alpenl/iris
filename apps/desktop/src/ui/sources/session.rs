@@ -1,7 +1,9 @@
 //! One anonymous, memory-only browser session. A directory listing conveys
 //! names and validators, never a reader. Approval of a file is a separate step.
 use iris_app::resources::{
-    HttpDestination, HttpSelection, ReadSource, ResourceId, http_scope, strong_http_revision,
+    HttpDestination, HttpSelection, ReadError, ReadPurpose, ReadSource, ResourceId, http_scope,
+    related::{RelatedMember, RelatedSelection},
+    strong_http_revision,
 };
 use iris_base::{
     net::http_client::{AddressKind, NetworkScope, address_kind},
@@ -59,13 +61,22 @@ impl Review {
         })
     }
 
-    pub fn warning(&self) -> &'static str {
-        match self.destination {
-            HttpDestination::Public => "此地址只允许连接到公网 HTTPS 服务。",
-            _ if self.folder.url().scheme() == "http" => {
+    pub fn warning(&self, english: bool) -> &'static str {
+        match (self.destination, english) {
+            (HttpDestination::Public, false) => "此地址只允许连接到公网 HTTPS 服务。",
+            (HttpDestination::Public, true) => {
+                "This address may connect only to public HTTPS services."
+            }
+            (_, false) if self.folder.url().scheme() == "http" => {
                 "本地直连，HTTP 未加密。仅在可信网络中继续。"
             }
-            _ => "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
+            (_, true) if self.folder.url().scheme() == "http" => {
+                "Direct local HTTP connection (unencrypted). Continue only on a trusted network."
+            }
+            (_, false) => "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
+            (_, true) => {
+                "Connects directly to this local address and port; valid HTTPS certificate required."
+            }
         }
     }
 
@@ -251,6 +262,54 @@ impl Session {
         Ok(selection)
     }
 
+    /// Issue a `.no_store()` selection bound to an explicit revocation token
+    /// owned by the window's remote queue, independent of dialog dismissal.
+    pub fn open_with_cancel(
+        &mut self,
+        index: usize,
+        cancel: &CancelToken,
+    ) -> Result<Selection, Error> {
+        self.check(&self.folder)?;
+        let item = self.rows.get(index).ok_or(Error::Denied)?;
+        let Target::File {
+            url,
+            size: Some(size),
+            etag: Some(tag),
+        } = &item.target
+        else {
+            return Err(Error::Response);
+        };
+        let (object, revision) =
+            identity::bind(&mut self.objects, url.as_str(), *size, tag).ok_or(Error::Limit)?;
+        let source = ReadSource::from_http(
+            ResourceId {
+                profile: self.profile,
+                account: 0,
+                source: self.id,
+                object,
+                revision,
+                representation: 0,
+            },
+            HttpSelection {
+                mode: ProfileMode::Normal,
+                destination: self.destination,
+                url: url.as_str(),
+                size: *size,
+                etag: tag,
+                authorization: None,
+            },
+        )
+        .map_err(|_| Error::Response)?
+        .no_store();
+        source.revoke_with(cancel).map_err(|_| Error::Cancelled)?;
+        Ok(Selection {
+            title: item.name.clone(),
+            source,
+            size: *size,
+            expires: self.expires,
+        })
+    }
+
     /// The save worker retains this selection only for one approved output.
     /// Reuse and pausing remain subject to each response's cache directives.
     pub fn select(&mut self, index: usize) -> Result<Selection, Error> {
@@ -294,5 +353,40 @@ impl Session {
             size: *size,
             expires: self.expires,
         })
+    }
+
+    /// Explicitly authorize a reviewed root file and a caller-approved subset
+    /// of listed dependency rows (e.g. model textures). Declined entries carry
+    /// `None` and never grant directory-wide or sibling access.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn open_related(
+        &mut self,
+        root_index: usize,
+        dependencies: &[(Option<usize>, String)],
+        limit: usize,
+    ) -> Result<RelatedSelection, ReadError> {
+        let root_file = self.open(root_index).map_err(|_| ReadError::Denied)?;
+        let root_handle =
+            root_file
+                .source
+                .grant(ReadPurpose::Open, 0..root_file.size, root_file.expires)?;
+        let mut members = Vec::with_capacity(dependencies.len());
+        for (row, expected_digest) in dependencies {
+            let handle = match *row {
+                Some(index) => {
+                    let dep = self.open(index).map_err(|_| ReadError::Denied)?;
+                    Some(
+                        dep.source
+                            .grant(ReadPurpose::Open, 0..dep.size, dep.expires)?,
+                    )
+                }
+                None => None,
+            };
+            members.push(RelatedMember {
+                expected_digest: expected_digest.clone(),
+                handle,
+            });
+        }
+        RelatedSelection::approve(root_handle, members, limit)
     }
 }

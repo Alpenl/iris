@@ -115,7 +115,84 @@ impl Save {
         (!matches!(self.stage, Stage::Picking)).then_some(&self.name)
     }
 
-    pub fn description(&self, total: u64) -> String {
+    pub fn description(&self, total: u64, en: bool) -> String {
+        if en {
+            let label = match self.stage {
+                Stage::Picking => "Choose a file name and save destination",
+                Stage::Adding if self.restore_matches => {
+                    return "Select the original file name of the second checkpoint in another folder. Cancelling returns to the first checkpoint."
+                        .into();
+                }
+                Stage::Adding => {
+                    return "Choose a second new file in another folder. Cancelling returns to the first target."
+                        .into();
+                }
+                Stage::PairReady(ref review) if review.restoring() => {
+                    let [first, second] = review.confirmed(self.slot.as_ref());
+                    return format!(
+                        "{total} bytes each. Target 1 kept {first} bytes; Target 2 kept {second} bytes. Confirming verifies both temp files and downloads only missing ranges."
+                    );
+                }
+                Stage::PairReady(_) => {
+                    return format!(
+                        "Save the same file to both targets ({total} bytes each). New files only; no overwrite."
+                    );
+                }
+                Stage::Pair(ref jobs, _) => return jobs.description(total, en),
+                Stage::Ready { discard: true, .. } => {
+                    let retained = self
+                        .slot
+                        .as_ref()
+                        .and_then(Slot::saved)
+                        .map_or(0, |receipt| receipt.confirmed());
+                    let scope = if self.restore_matches {
+                        "This checkpoint belongs to the current file."
+                    } else {
+                        "This checkpoint belongs to another source or revision."
+                    };
+                    return format!(
+                        "{scope} Confirming deletes the {retained} bytes of retained temp data and local checkpoint record. Saved files are unaffected."
+                    );
+                }
+                Stage::Ready { .. } => {
+                    if let Some(receipt) = self.slot.as_ref().and_then(Slot::saved) {
+                        if !self.restore_matches {
+                            return "This destination has a checkpoint from another source or revision. Choose the original file or discard the checkpoint.".to_owned();
+                        }
+                        return format!(
+                            "{} bytes previously kept here (file is {total} bytes). You may resume alone or add a second matching checkpoint.",
+                            receipt.confirmed()
+                        );
+                    }
+                    if self.slot.is_none() {
+                        "New file only; never overwrites existing files. Current profile supports pause/resume within this session only."
+                    } else {
+                        "Confirm to download to this location. New file only; never overwrites existing files."
+                    }
+                }
+                Stage::Writing { can_pause: true } => {
+                    "Saving; you may pause after the current segment"
+                }
+                Stage::Writing { can_pause: false } => {
+                    "Saving; pause unavailable on the final segment (cancel remains available)"
+                }
+                Stage::Pausing => "Pausing after the current segment finishes",
+                Stage::Paused { can_retain: true } => {
+                    "Paused. Keeping the checkpoint retains the temp file and verification record for a future re-authorized resume"
+                }
+                Stage::Paused { can_retain: false } => {
+                    "Paused. Resuming re-verifies the local file and source revision"
+                }
+                Stage::Keeping => "Verifying and keeping checkpoint",
+                Stage::Discarding => "Verifying and discarding previous checkpoint",
+                Stage::Cancelling => "Stopping and cleaning up temporary file",
+            };
+            return if matches!(self.stage, Stage::Picking | Stage::Ready { .. }) {
+                format!("{label} ({total} bytes).")
+            } else {
+                format!("{label}. Confirmed {} / {total} bytes.", self.confirmed)
+            };
+        }
         let label = match self.stage {
             Stage::Picking => "请选择文件名和保存位置",
             Stage::Adding if self.restore_matches => {
@@ -136,7 +213,7 @@ impl Save {
                     "将同一文件分别另存到以上位置，每份 {total} 字节。只新建，不覆盖。仅在允许时共用读取，否则分别下载。"
                 );
             }
-            Stage::Pair(ref jobs, _) => return jobs.description(total),
+            Stage::Pair(ref jobs, _) => return jobs.description(total, en),
             Stage::Ready { discard: true, .. } => {
                 let retained = self
                     .slot
@@ -475,7 +552,7 @@ impl Panel {
             .as_mut()
             .ok_or(LOST)?
             .select(index)
-            .map_err(message)?;
+            .map_err(|e| message(e, false))?;
         file.source.revoke_with(&save.token).map_err(|_| LOST)?;
         if start != Start::Discard {
             save.confirmed = slot

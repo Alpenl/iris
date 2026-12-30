@@ -463,3 +463,112 @@ fn aggregate_cost_is_checked_before_any_segment_and_deadlines_cannot_expand() {
     assert_eq!(vod.read(), Err(ReadError::Revoked));
     assert_eq!(grant(&first).check(), Ok(()));
 }
+
+#[test]
+fn split_audio_video_tracks_enforce_shared_session_expiry_and_digest_verification() {
+    let video_payload: std::sync::Arc<[u8]> = b"synthetic-video-track-payload".as_slice().into();
+    let audio_payload: std::sync::Arc<[u8]> = b"synthetic-audio-track-payload".as_slice().into();
+    let video_hash = hex_encode(&content_sha256(&video_payload));
+    let audio_hash = hex_encode(&content_sha256(&audio_payload));
+
+    let v_id = ResourceId { object: 10, ..ID };
+    let a_id = ResourceId { object: 11, ..ID };
+    let v_src = ReadSource::from_bytes(v_id, std::sync::Arc::clone(&video_payload)).no_store();
+    let a_src = ReadSource::from_bytes(a_id, std::sync::Arc::clone(&audio_payload)).no_store();
+
+    let soon = Instant::now() + Duration::from_secs(5);
+    let later = Instant::now() + Duration::from_secs(30);
+    let v_handle = v_src
+        .grant(ReadPurpose::Open, 0..v_src.size(), later)
+        .unwrap();
+    let a_handle = a_src
+        .grant(ReadPurpose::Open, 0..a_src.size(), soon)
+        .unwrap();
+    let tracks = SplitTracks::approve(v_handle, a_handle).unwrap();
+    assert_eq!(tracks.video.expires(), soon);
+    assert_eq!(tracks.audio.expires(), soon);
+    let (v, a) = tracks
+        .read_verified(&video_hash, &audio_hash, || Ok(()))
+        .unwrap();
+    assert_eq!(v.as_slice(), &*video_payload);
+    assert_eq!(a.as_slice(), &*audio_payload);
+
+    // Cross-account, same-object, or wrong-digest track pairings must fail closed.
+    let foreign_src = ReadSource::from_bytes(
+        ResourceId { account: 9, ..a_id },
+        std::sync::Arc::clone(&audio_payload),
+    )
+    .no_store();
+    assert_eq!(
+        SplitTracks::approve(grant(&v_src), grant(&foreign_src)).err(),
+        Some(ReadError::Denied)
+    );
+    assert_eq!(
+        SplitTracks::approve(grant(&v_src), grant(&v_src)).err(),
+        Some(ReadError::Denied)
+    );
+    let paired = SplitTracks::approve(grant(&v_src), grant(&a_src)).unwrap();
+    assert_eq!(
+        paired.read_verified(&audio_hash, &audio_hash, || Ok(())),
+        Err(ReadError::Changed)
+    );
+    assert!(paired.check().is_err());
+
+    // Revoking audio source revokes the paired SplitTracks immediately.
+    let linked = SplitTracks::approve(grant(&v_src), grant(&a_src)).unwrap();
+    a_src.revoke_all();
+    assert_eq!(linked.check(), Err(ReadError::Revoked));
+}
+
+#[test]
+fn bounded_live_hls_window_reads_once_stops_on_revocation_and_rejects_unbounded_lists() {
+    let listener = listener();
+    let addr = listener.local_addr().unwrap();
+    let live_manifest = std::str::from_utf8(MANIFEST)
+        .unwrap()
+        .replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+        .replace("#EXT-X-ENDLIST\n", "")
+        .replace("#EXT-X-ENDLIST", "");
+    let root = source(addr, "live.m3u8", live_manifest.len(), ID).no_store();
+    let first = source(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID }).no_store();
+    let second = source(addr, &name(TWO), TWO.len(), ResourceId { object: 3, ..ID }).no_store();
+
+    // VOD parse rejects open-ended live playlists, while LivePlan::open accepts bounded ones.
+    assert!(playlist::parse(live_manifest.as_bytes()).is_err());
+    let plan = serve(
+        &listener,
+        &[("live.m3u8", live_manifest.as_bytes(), Reply::Exact)],
+        || LivePlan::open(grant(&root)),
+    )
+    .unwrap();
+    assert_eq!(plan.sequence(), 0);
+    assert_eq!(plan.names().len(), 2);
+
+    let window = plan
+        .approve_window(vec![grant(&first), grant(&second)])
+        .unwrap();
+    let bytes = serve(
+        &listener,
+        &[
+            (&name(ONE), ONE, Reply::Exact),
+            (&name(TWO), TWO, Reply::Exact),
+        ],
+        || window.read_window(|| true, |_| {}),
+    )
+    .unwrap();
+    assert_eq!(bytes.len(), ONE.len() + TWO.len());
+    // Finite single-use window cannot silently re-buffer or record a second time.
+    assert_eq!(window.read_window(|| true, |_| {}), Err(ReadError::Denied));
+
+    // Over-limit segment count (> MAX_LIVE_WINDOW_SEGMENTS) is rejected upfront.
+    let mut oversized = String::from(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n",
+    );
+    for i in 0..=playlist::MAX_LIVE_WINDOW_SEGMENTS {
+        oversized.push_str(&format!("#EXTINF:2.000000,\n{i:064x}.ts\n"));
+    }
+    assert_eq!(
+        playlist::parse_live(oversized.as_bytes()).err(),
+        Some(ReadError::LimitExceeded)
+    );
+}
