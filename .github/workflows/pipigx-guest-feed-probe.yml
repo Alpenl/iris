@@ -111,6 +111,13 @@ jobs:
                   StringObject signature = crypto.callStaticJniMethodObject(
                       emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
                       new StringObject(vm, url), encrypted);
+                  StringObject generated = crypto.callStaticJniMethodObject(
+                      emulatorRef, "generateSign([B)Ljava/lang/String;", encrypted);
+                  String rawMd5 = "v2-" + java.util.HexFormat.of().formatHex(
+                      java.security.MessageDigest.getInstance("MD5").digest(enc));
+                  System.out.println("SIGN_URL_" + path + "=" + (signature == null ? "null" : signature.getValue()));
+                  System.out.println("GENERATE_SIGN_" + path + "=" + (generated == null ? "null" : generated.getValue()));
+                  System.out.println("RAW_MD5_" + path + "=" + rawMd5);
                   if (protocol == null || signature == null) throw new IllegalStateException("protocol/signature missing");
                   HttpURLConnection c = (HttpURLConnection) new URL(url + "?sign=" + signature.getValue()).openConnection();
                   c.setRequestMethod("POST");
