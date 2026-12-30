@@ -344,7 +344,18 @@ impl Plugin {
                     )]);
                 }
             };
-            let body = feed::guest_request_body(&identity, feed::timestamp_ms());
+            let timestamp = match feed::timestamp_ms(host) {
+                Ok(timestamp) => timestamp,
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        request_id,
+                        format!("读取 Iris 系统时间失败：{error:?}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            };
+            let body = feed::guest_request_body(&identity, timestamp);
             return Self::begin_encrypted_http(
                 host,
                 state,
@@ -404,11 +415,22 @@ impl Plugin {
             )]);
         };
         let session_id = state.feed_session_id.as_deref().ok_or(ErrorCode::BadState)?;
+        let timestamp = match feed::timestamp_ms(host) {
+            Ok(timestamp) => timestamp,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("读取 Iris 系统时间失败：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         let body = feed::recommend_request_body(
             &guest,
             session_id,
             direction,
-            feed::timestamp_ms(),
+            timestamp,
         );
         Self::begin_encrypted_http(
             host,
@@ -455,7 +477,7 @@ impl Plugin {
             .crypto
             .as_ref()
             .ok_or(ErrorCode::BadState)?
-            .protocol_header()
+            .protocol_header(host)?
             .to_owned();
         let body_blob = match host.blob(&encrypted) {
             Ok(blob) => blob,
@@ -713,7 +735,7 @@ impl Plugin {
                 .crypto
                 .as_mut()
                 .ok_or(ErrorCode::BadState)?
-                .decode_api_response(&pending.body, response_protocol, gzip)
+                .decode_api_response(host, &pending.body, response_protocol, gzip)
             {
                 Ok(bytes) => bytes,
                 Err(error) => {
