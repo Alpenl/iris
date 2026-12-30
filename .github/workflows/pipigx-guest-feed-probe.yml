@@ -218,6 +218,7 @@ jobs:
                       + "\"token\":\"\",\"h_abi\":\"arm64\","
                       + "\"android_id\":\"0123456789abcdef\"}";
                   byte[] plain = body.getBytes(StandardCharsets.UTF_8);
+                  System.out.println("JAVA_GUEST_PLAIN_LEN=" + plain.length);
                   int prefixLen = 16 - (plain.length % 16);
                   byte[] prefix = new byte[prefixLen];
                   random.nextBytes(prefix);
@@ -435,6 +436,7 @@ jobs:
                           + "\"h_ch\":\"none\",\"h_ts\":" + timestamp + ","
                           + "\"token\":\"\",\"h_abi\":\"arm64\","
                           + "\"android_id\":\"0123456789abcdef\"}";
+                      System.out.println("NATIVE_GUEST_PLAIN_LEN=" + guestBody.getBytes(StandardCharsets.UTF_8).length);
                       System.out.println("GUEST_UUID_CREATED=true");
                       String guest = post(vm, crypto, "/account/register_guest", 0, guestBody);
                       String midText = numeric(guest, "mid");
