@@ -13,7 +13,6 @@ description = "Anonymous Pipi Gaoxiao media source and share-link resolver for I
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-iris-base = { path = "../../crates/iris-base" }
 iris-plugin-sdk = "0.8"
 url = "2"
 aes = "0.8"
@@ -24,6 +23,9 @@ rand_chacha = { version = "0.3", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 rsa = { version = "0.9", default-features = false, features = ["pem"] }
 sha2 = { version = "0.10", features = ["oid"] }
+
+[dev-dependencies]
+iris-base = { path = "../../crates/iris-base" }
 
 [profile.release]
 debug = 0
