@@ -281,6 +281,7 @@ pub fn build_feed_page(posts: Vec<ParsedPost>) -> (SourcePage, Vec<(String, Feed
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use super::{GuestIdentity, PendingIdentity, build_feed_page, guest_request_body, parse_guest_response, recommend_request_body};
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
@@ -366,7 +367,8 @@ mod tests {
         let encoded = super::encode_feed_session_id(bytes);
         assert_eq!(encoded.len(), 24);
         assert!(encoded.ends_with("=="));
-        assert_eq!(super::STANDARD.decode(encoded).unwrap().as_slice(), &bytes);
+        let decoded = super::STANDARD.decode(encoded).unwrap();
+        assert_eq!(decoded.as_slice(), &bytes[..]);
     }
 
 }
