@@ -2,7 +2,6 @@
 //! The app creates a fresh AES-128 key per process, sends it as an RSA-OAEP
 //! envelope, then frames each payload as IV || AES-128-CBC(PKCS#7).
 use std::io::Read;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -67,36 +66,49 @@ impl CryptoSession {
 
     /// Return the server-provided protocol header while it is valid, then fall
     /// back to the original cat-prefixed key, matching NetCrypto.getProtocolKey.
-    pub fn protocol_header(&self) -> &str {
-        match (
+    pub fn protocol_header(&self, host: &mut impl Host) -> Result<&str, ErrorCode> {
+        let now = unix_seconds(host)?;
+        Ok(match (
             self.response_protocol_header.as_deref(),
             self.response_protocol_expires_at,
         ) {
-            (Some(header), Some(expires_at)) if unix_seconds() <= expires_at => header,
+            (Some(header), Some(expires_at)) if now <= expires_at => header,
             _ => &self.default_protocol_header,
-        }
+        })
     }
 
     /// NetCrypto.setProtocolKey accepts response headers shaped like
     /// 1-duck-<unix-expiry>-<opaque-token>. The AES session key is unchanged;
     /// this value is used for subsequent X-Xc-Proto-Req headers.
-    pub fn set_protocol_key(&mut self, header: &str) {
+    pub fn set_protocol_key(
+        &mut self,
+        host: &mut impl Host,
+        header: &str,
+    ) -> Result<(), ErrorCode> {
         let mut parts = header.splitn(4, '-');
         let version = parts.next().unwrap_or_default();
         let algorithm = parts.next().unwrap_or_default();
         let expires_at = parts.next().and_then(|value| value.parse::<u64>().ok());
         let token = parts.next().unwrap_or_default();
 
-        match (version.is_empty(), algorithm.is_empty(), expires_at, token.is_empty()) {
-            (false, false, Some(expires_at), false) if unix_seconds() <= expires_at => {
-                self.response_protocol_header = Some(header.split_once('-').map(|(_, value)| value).unwrap_or(header).to_owned());
-                self.response_protocol_expires_at = Some(expires_at);
-            }
-            _ => {
-                self.response_protocol_header = None;
-                self.response_protocol_expires_at = None;
-            }
+        let valid_shape = !version.is_empty() && !algorithm.is_empty() && !token.is_empty();
+        if valid_shape
+            && let Some(expires_at) = expires_at
+            && unix_seconds(host)? <= expires_at
+        {
+            self.response_protocol_header = Some(
+                header
+                    .split_once('-')
+                    .map(|(_, value)| value)
+                    .unwrap_or(header)
+                    .to_owned(),
+            );
+            self.response_protocol_expires_at = Some(expires_at);
+        } else {
+            self.response_protocol_header = None;
+            self.response_protocol_expires_at = None;
         }
+        Ok(())
     }
 
     /// Public Pipi API requests use v2- plus the app-specific MD5 variant
@@ -126,13 +138,14 @@ impl CryptoSession {
     /// and then AES-decrypt (and optionally GZIP-decompress) the body.
     pub fn decode_api_response(
         &mut self,
+        host: &mut impl Host,
         body: &[u8],
         response_protocol_header: Option<&str>,
         gzip: bool,
     ) -> Result<Vec<u8>, ErrorCode> {
         match response_protocol_header.filter(|header| !header.trim().is_empty()) {
             Some(header) => {
-                self.set_protocol_key(header);
+                self.set_protocol_key(host, header)?;
                 self.decode_response(body, gzip)
             }
             None => Ok(body.to_vec()),
@@ -140,11 +153,10 @@ impl CryptoSession {
     }
 }
 
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
+/// Iris host clock kind=0 is Unix milliseconds; SystemTime::now() panics in
+/// wasm32-unknown-unknown, so time must always come through the host import.
+fn unix_seconds(host: &mut impl Host) -> Result<u64, ErrorCode> {
+    Ok(host.clock(false)?.0 / 1000)
 }
 
 // The Android libnet_crypto implementation uses the MD5 compression function and
@@ -344,6 +356,9 @@ mod tests {
             }
             Ok(())
         }
+        fn clock(&mut self, _monotonic: bool) -> Result<Id, ErrorCode> {
+            Ok(Id(1_798_500_000_000))
+        }
     }
 
     #[test]
@@ -374,9 +389,9 @@ mod tests {
     fn protocol_header_uses_cat_prefix_and_rsa_2048_envelope() {
         let mut host = DeterministicHost(31);
         let session = CryptoSession::new(&mut host).unwrap();
-        assert!(session.protocol_header().starts_with("cat-"));
+        assert!(session.protocol_header(&mut host).unwrap().starts_with("cat-"));
         let encrypted_key = STANDARD
-            .decode(&session.protocol_header()[4..])
+            .decode(&session.protocol_header(&mut host).unwrap()[4..])
             .unwrap();
         assert_eq!(encrypted_key.len(), 256);
     }
@@ -387,7 +402,7 @@ mod tests {
         let mut session = CryptoSession::new(&mut host).unwrap();
         let plain = br#"{"ret":1}"#;
         assert_eq!(
-            session.decode_api_response(plain, None, true).unwrap(),
+            session.decode_api_response(&mut host, plain, None, true).unwrap(),
             plain
         );
     }
@@ -396,24 +411,29 @@ mod tests {
     fn response_protocol_header_updates_and_expires() {
         let mut host = DeterministicHost(21);
         let mut session = CryptoSession::new(&mut host).unwrap();
-        let initial_header = session.protocol_header().to_owned();
+        let initial_header = session.protocol_header(&mut host).unwrap().to_owned();
         let response_header = format!(
             "1-duck-{}-opaque-token",
-            super::unix_seconds() + 60
+            super::unix_seconds(&mut host).unwrap() + 60
         );
         let plain = br#"{"ret":1}"#;
         let encrypted = encode_aes128_cbc(&mut host, &session.aes_key, plain).unwrap();
 
         assert_eq!(
             session
-                .decode_api_response(&encrypted, Some(&response_header), false)
+                .decode_api_response(&mut host, &encrypted, Some(&response_header), false)
                 .unwrap(),
             plain
         );
-        assert_eq!(session.protocol_header(), response_header.strip_prefix("1-").unwrap());
+        assert_eq!(
+            session.protocol_header(&mut host).unwrap(),
+            response_header.strip_prefix("1-").unwrap()
+        );
 
-        session.set_protocol_key("1-duck-1-expired-token");
-        assert_eq!(session.protocol_header(), initial_header);
+        session
+            .set_protocol_key(&mut host, "1-duck-1-expired-token")
+            .unwrap();
+        assert_eq!(session.protocol_header(&mut host).unwrap(), initial_header);
     }
 
     #[test]
