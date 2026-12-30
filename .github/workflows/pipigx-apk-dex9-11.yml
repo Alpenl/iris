@@ -1,0 +1,56 @@
+name: Decompile Pipi recommendation and network DEX
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-dex9-11.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download APK artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 \
+            https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile recommendation and network DEX files
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          for n in 9 11 12; do unzip -p pipigx.apk "classes${n}.dex" > "classes${n}.dex"; done
+          mkdir -p decompiled9 decompiled11 decompiled12 review
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled9 classes9.dex || true
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled11 classes11.dex || true
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled12 classes12.dex || true
+          grep -RInE 'index/recommend|recommendPostListJson|RecommendPostListJson|c_types|next_cb|filter|offset|direction|tab' decompiled9/sources decompiled12/sources \
+            > review/recommend-hits.txt || true
+          grep -RInE 'generateSign|class NetCrypto|h_av|h_did|h_ts|token|sign=|ippzone' decompiled11/sources \
+            > review/network-hits.txt || true
+          echo '--- Candidate files ---' > review/candidate-files.txt
+          grep -RIlE 'index/recommend|RecommendPostListJson|c_types|generateSign|class NetCrypto|h_av|h_did|h_ts|ippzone|next_cb' decompiled9/sources decompiled11/sources decompiled12/sources \
+            >> review/candidate-files.txt || true
+          find review decompiled9/sources decompiled11/sources decompiled12/sources -type f | wc -l
+          tar -czf pipigx-dex-review.tar.gz review decompiled9/sources decompiled11/sources decompiled12/sources
+      - name: Upload recommendation and network sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-dex-review
+          path: pipigx-dex-review.tar.gz
+          retention-days: 2

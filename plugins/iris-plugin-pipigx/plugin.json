@@ -1,0 +1,102 @@
+{
+  "id": "community.pipigx",
+  "name": "皮皮搞笑",
+  "version": "0.9.9",
+  "author": "ecco2005",
+  "description": "皮皮搞笑推荐流和分享链接播放插件：自动浏览推荐视频和图片，并交给 Iris 原生播放器。",
+  "protocol": 2,
+  "abi": 2,
+  "api_version": "0.1.8",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "media_source",
+    "url_resolver",
+    "net_http"
+  ],
+  "network": {
+    "net_public": true,
+    "public_ports": [
+      80,
+      443
+    ],
+    "net_hosts": [
+      {
+        "host": "h5.ippzone.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "*.ippzone.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "h5.pipigx.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "*.pipigx.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      },
+      {
+        "host": "*.szsttkj.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
+      }
+    ]
+  },
+  "url_patterns": [
+    "https://h5.ippzone.com/pp/post/*",
+    "https://h5.ippzone.com/spacey/post/*",
+    "https://share.ippzone.com/pp/post/*",
+    "https://share.ippzone.com/spacey/post/*",
+    "https://h5.pipigx.com/pp/post/*",
+    "https://h5.pipigx.com/spacey/post/*"
+  ],
+  "sources": [
+    {
+      "id": "recommend",
+      "name": "皮皮搞笑 · 推荐",
+      "subtitle": "自动加载推荐视频和图片，滚动获取更多内容",
+      "supports_search": false
+    },
+    {
+      "id": "share",
+      "name": "皮皮搞笑 · 分享播放",
+      "subtitle": "粘贴皮皮搞笑分享链接，播放视频或浏览图集",
+      "supports_search": true
+    }
+  ]
+}

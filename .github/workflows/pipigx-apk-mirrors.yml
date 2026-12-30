@@ -1,0 +1,41 @@
+name: Check Pipi APK mirrors
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-mirrors.yml
+permissions:
+  contents: read
+jobs:
+  mirror-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Probe mirror pages and extract download links
+        shell: bash
+        run: |
+          set -u
+          mkdir -p pages
+          urls=(
+            'https://www.2265.com/soft/594863.html'
+            'https://www.uzzf.com/ydapp/802720.html'
+            'https://www.liqucn.com/rj/12453.shtml'
+            'https://www.syxxr.net/yard/app/2247.html'
+            'https://www.pipigx.com/'
+          )
+          i=0
+          for url in "${urls[@]}"; do
+            i=$((i+1))
+            echo "===== $url ====="
+            code=$(curl --silent --show-error --location --max-time 18 \
+              --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36' \
+              --output "pages/$i.html" --write-out '%{http_code}' "$url" 2>&1)
+            rc=$?
+            echo "curl_rc=$rc status=$code"
+            if [ -s "pages/$i.html" ]; then
+              wc -c "pages/$i.html"
+              grep -Eoi 'https?[^"<> ]+\.apk[^"<> ]*|https?[^"<> ]+(download|down)[^"<> ]*' "pages/$i.html" | head -30 || true
+              grep -Eoi '.{0,80}(download|apk|二维码|下载地址).{0,120}' "pages/$i.html" | head -20 || true
+            fi
+          done

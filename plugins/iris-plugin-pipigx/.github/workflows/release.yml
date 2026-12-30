@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the verified .irisplugin packages to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      plugin_id: ${{ steps.meta.outputs.plugin_id }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate release tag and manifest
+        id: meta
+        shell: bash
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 -B package.py --manifest-only-check
+          PLUGIN_ID="$(python3 -B -c 'import json, pathlib; print(json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["id"])')"
+          VERSION="$(python3 -B -c 'import json, pathlib; print(json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["version"])')"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            [[ "$TAG_VERSION" == "$VERSION" ]] || { echo "Tag and manifest version differ" >&2; exit 1; }
+            PUBLISH=true
+          else
+            PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+          {
+            echo "plugin_id=$PLUGIN_ID"
+            echo "version=$VERSION"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.0
+          rustup target add wasm32-unknown-unknown
+      - name: Test with the committed lockfile
+        run: cargo test --locked
+      - name: Build and smoke-test Wasm
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown
+          node tests/wasm_smoke.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm
+      - name: Package reproducible .irisplugin files and SHA256SUMS
+        run: python3 -B package.py --locked --verify-reproducible --versioned-copy --output "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.plugin_id }}-v${{ steps.meta.outputs.version }}
+          path: |
+            ${{ runner.temp }}/dist/*.irisplugin
+            ${{ runner.temp }}/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: needs.build.outputs.publish == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PLUGIN_ID: ${{ needs.build.outputs.plugin_id }}
+      PLUGIN_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.plugin_id }}-v${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/release-assets
+      - name: Verify checksums and publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum -c SHA256SUMS
+          TAG="v${PLUGIN_VERSION}"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          python3 -B - "$GITHUB_WORKSPACE/plugin.json" "$RUNNER_TEMP/release-assets/SHA256SUMS" "$NOTES" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          sums = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+          permissions = ", ".join(f"`{item}`" for item in manifest.get("permissions", []))
+          repository = __import__("os").environ["GITHUB_REPOSITORY"]
+          notes = [
+              f"## {manifest['name']} (`{manifest['id']}`) v{manifest['version']}",
+              "",
+              manifest.get("description", ""),
+              "",
+              "### 兼容与沙箱信息",
+              f"- **插件 ID**: `{manifest['id']}`",
+              f"- **协议 / ABI / API**: Protocol `{manifest['protocol']}` / ABI `{manifest['abi']}` / API `{manifest['api_version']}`",
+              f"- **申请权限**: {permissions}",
+              "",
+              "### 安装方式",
+              f"1. **GitHub 自动校验**：在 Iris → 设置 → 插件 → 发现 → 手动安装 → GitHub 仓库… 中输入 `{repository}`。",
+              f"2. **手动安装**：下载 `{manifest['id']}.irisplugin` 或版本化安装包。",
+              "",
+              "### SHA-256 校验和",
+              "```text",
+              sums,
+              "```",
+          ]
+          Path(sys.argv[3]).write_text("\n".join(notes) + "\n", encoding="utf-8")
+          PY
+          gh release create "$TAG" --latest ./*.irisplugin ./SHA256SUMS --title "${PLUGIN_ID} ${TAG}" --notes-file "$NOTES"

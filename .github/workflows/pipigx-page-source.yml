@@ -1,0 +1,51 @@
+name: Inspect Pipi page-source request metadata
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-page-source.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile helper classes
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          mkdir -p review
+          for spec in             'd1.a:d1-a'             'e1.a:e1-a'             'yt.g:yt-g'             'cn.xiaochuankeji.zuiyouLite.data.navtag.NavigatorTag:NavigatorTag' \
+            'cn.xiaochuan.report.cache.PageSourceBean:PageSourceBean' \
+            'wx.f:wx-f' \
+            'tv.b:tv-b' \
+            'rf.c:rf-c' \
+            'com.thefrodo.leak.canary.v:channel-provider'; do
+            cls="${spec%%:*}"
+            out="${spec##*:}"
+            jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
+          done
+          for f in review/*.java; do echo "===== $f ====="; sed -n '1,400p' "$f"; done > review/sources.txt
+          tar -czf pipigx-page-source-review.tar.gz review
+      - name: Upload helper class sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-page-source-review
+          path: pipigx-page-source-review.tar.gz
+          retention-days: 2

@@ -1,0 +1,33 @@
+name: Fetch Pipi APK for protocol inspection
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-fetch.yml
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download provided APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL='https://download-apk.ippzone.com/download/zuiyou_lite.latest_b64.yingyongbao.apk'
+          curl --fail --location --retry 3 --retry-delay 3 --connect-timeout 30 \
+            --user-agent 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36' \
+            "$URL" -o pipigx.apk
+          ls -lh pipigx.apk
+          sha256sum pipigx.apk
+          file pipigx.apk
+          unzip -tq pipigx.apk
+          echo '--- Native libraries ---'
+          unzip -Z1 pipigx.apk | grep -E '(^|/)libnet_crypto\.so$|^lib/[^/]+/.*\.so$' | head -100 || true
+      - name: Retain APK temporarily
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          path: pipigx.apk
+          retention-days: 3

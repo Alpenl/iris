@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.0
+          rustup target add wasm32-unknown-unknown
+      - name: Validate manifest and locked dependencies
+        run: python3 -B package.py --manifest-only-check
+      - name: Run locked Rust tests
+        run: cargo test --locked
+      - name: Build Wasm
+        run: cargo build --locked --release --target wasm32-unknown-unknown
+      - name: Smoke-test actual Wasm callback
+        run: node tests/wasm_smoke.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm
+      - name: Probe live Pipi API from Wasm
+        continue-on-error: true
+        run: node tests/wasm_live_probe.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm 2>&1 | tee pipigx-wasm-live-probe.txt
+      - name: Upload redacted network diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-wasm-live-probe
+          path: pipigx-wasm-live-probe.txt
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Build reproducible release packages
+        run: python3 -B package.py --locked --verify-reproducible --versioned-copy --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: community.pipigx-ci-package
+          path: |
+            dist/*.irisplugin
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

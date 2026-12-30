@@ -1,0 +1,92 @@
+name: Pipi Gaoxiao Iris plugin
+
+permissions:
+  contents: write
+
+# Build and package the share-playback plugin on its development branch.
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - "plugins/iris-plugin-pipigx/**"
+      - ".github/workflows/pipigx-plugin.yml"
+  pull_request:
+    paths:
+      - "plugins/iris-plugin-pipigx/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PIPIGX_PLUGIN_VALIDATION_VERSION: "0.9.9"
+    defaults:
+      run:
+        working-directory: plugins/iris-plugin-pipigx
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-unknown-unknown
+      - name: Validate plugin manifest
+        run: python -m json.tool plugin.json > /dev/null
+      - name: Generate standalone Cargo.lock
+        run: cargo generate-lockfile
+      - name: Export standalone Cargo.lock for repository split
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-standalone-cargo-lock
+          path: plugins/iris-plugin-pipigx/Cargo.lock
+          if-no-files-found: error
+          retention-days: 3
+      - name: Commit pinned dependency lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          if git diff --cached --quiet; then
+            echo "Cargo.lock is already committed"
+          else
+            git commit -m "Pin Pipi plugin dependency versions"
+            git push
+          fi
+      - name: Run parser and state-machine tests
+        run: cargo test
+      - name: Build Wasm plugin
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Validate standalone GitHub distribution metadata
+        run: python3 -B package.py --manifest-only-check
+      - name: Produce standalone GitHub Release assets
+        run: python3 -B package.py --no-build --versioned-copy --output ../../dist/pipigx-standalone
+      - name: Smoke-test actual Wasm callback path
+        run: node tests/wasm_smoke.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm
+      - name: Probe real Pipi response decryption from Wasm
+        continue-on-error: true
+        run: node tests/wasm_live_probe.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm 2>&1 | tee ../../pipigx-wasm-live-probe.txt
+      - name: Upload redacted Wasm network diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-wasm-live-probe
+          path: pipigx-wasm-live-probe.txt
+          retention-days: 3
+      - name: Package and canonically validate .irisplugin
+        run: |
+          python3 ../../scripts/iris-plugin.py pack . --out ../../dist/pipigx --no-build --require-verified
+      - name: Upload installable plugin package
+        uses: actions/upload-artifact@v4
+        with:
+          name: iris-plugin-pipigx
+          path: dist/pipigx/
+          if-no-files-found: error
+      - name: Upload standalone GitHub Release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-github-release-assets
+          path: dist/pipigx-standalone/*
+          if-no-files-found: error

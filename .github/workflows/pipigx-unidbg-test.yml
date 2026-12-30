@@ -1,0 +1,266 @@
+name: Run Pipi native crypto with unidbg
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-unidbg-test.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  unidbg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract native library
+        run: |
+          unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
+      - name: Install Java and Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create unidbg harness
+        shell: bash
+        run: |
+          cat > pom.xml <<'EOF'
+          <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>local.pipi</groupId><artifactId>pipi-native-test</artifactId><version>1.0</version>
+            <properties><maven.compiler.source>17</maven.compiler.source><maven.compiler.target>17</maven.compiler.target><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+            <dependencies>
+              <dependency><groupId>com.github.zhkl0228</groupId><artifactId>unidbg-android</artifactId><version>0.9.9</version></dependency>
+              <dependency><groupId>com.github.zhkl0228</groupId><artifactId>unidbg-unicorn2</artifactId><version>0.9.9</version></dependency>
+            </dependencies>
+            <build><plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>exec-maven-plugin</artifactId><version>3.3.0</version><configuration><mainClass>local.pipi.NativeCryptoProbe</mainClass></configuration></plugin></plugins></build>
+          </project>
+          EOF
+          mkdir -p src/main/java/local/pipi
+          cat > src/main/java/local/pipi/NativeCryptoProbe.java <<'EOF'
+          package local.pipi;
+
+          import com.github.unidbg.AndroidEmulator;
+          import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
+          import com.github.unidbg.linux.android.AndroidResolver;
+          import com.github.unidbg.linux.android.dvm.AbstractJni;
+          import com.github.unidbg.linux.android.dvm.DalvikModule;
+          import com.github.unidbg.linux.android.dvm.DvmClass;
+          import com.github.unidbg.linux.android.dvm.VM;
+          import com.github.unidbg.linux.android.dvm.BaseVM;
+          import com.github.unidbg.linux.android.dvm.DvmObject;
+          import com.github.unidbg.linux.android.dvm.VaList;
+          import com.github.unidbg.linux.android.dvm.VarArg;
+          import com.github.unidbg.linux.android.dvm.array.ByteArray;
+          import com.github.unidbg.linux.android.dvm.StringObject;
+          import com.github.unidbg.memory.Memory;
+          import com.github.unidbg.arm.backend.Unicorn2Factory;
+          import java.io.File;
+          import java.nio.charset.StandardCharsets;
+          import java.util.UUID;
+
+          public final class NativeCryptoProbe {
+              private static String hex(byte[] bytes) {
+                  StringBuilder out = new StringBuilder();
+                  for (int i = 0; i < Math.min(bytes.length, 128); i++) out.append(String.format("%02x", bytes[i] & 255));
+                  return out.toString();
+              }
+              public static void main(String[] args) throws Exception {
+                  AndroidEmulator emulator = AndroidEmulatorBuilder.for64Bit()
+                      .addBackendFactory(new Unicorn2Factory(true))
+                      .setProcessName("cn.xiaochuankeji.zuiyouLite")
+                      .build();
+                  try {
+                      Memory memory = emulator.getMemory();
+                      memory.setLibraryResolver(new AndroidResolver(23));
+                      VM vm = emulator.createDalvikVM(new File("pipigx.apk"));
+                      vm.setJni(new AbstractJni() {
+                          @Override
+                          public boolean callStaticBooleanMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("android/os/Debug->isDebuggerConnected()Z".equals(signature)) return false;
+                              return super.callStaticBooleanMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
+                          public void callStaticVoidMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("cn/xiaochuankeji/tieba/common/debug/AppLogReporter->reportAppRuntime(Ljava/lang/String;Ljava/lang/String;)V".equals(signature)) return;
+                              super.callStaticVoidMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
+                          public int callStaticIntMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("android/os/Process->myPid()I".equals(signature)) return 12345;
+                              return super.callStaticIntMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
+                          public DvmObject<?> callStaticObjectMethodV(BaseVM baseVm, DvmClass dvmClass, String signature, VaList vaList) {
+                              if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(signature)) {
+                                  return baseVm.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController").newObject(null);
+                              }
+                              return super.callStaticObjectMethodV(baseVm, dvmClass, signature, vaList);
+                          }
+                          @Override
+                          public DvmObject<?> callObjectMethod(BaseVM baseVm, DvmObject<?> object, String signature, VarArg varArg) {
+                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageName()Ljava/lang/String;".equals(signature)) {
+                                  return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
+                              }
+                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getClass()Ljava/lang/Class;".equals(signature)) {
+                                  return object.getObjectType();
+                              }
+                              if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
+                                  String className = ((DvmClass) object).getName();
+                                  int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
+                                  return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
+                              }
+                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
+                                  return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
+                              }
+                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getApplicationContext()Landroid/content/Context;".equals(signature)) {
+                                  return object;
+                              }
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getFilesDir()Ljava/io/File;".equals(signature)) {
+                                  File filesDir = new File("target/pipi-files");
+                                  filesDir.mkdirs();
+                                  return baseVm.resolveClass("java/io/File").newObject(filesDir);
+                              }
+                              return super.callObjectMethod(baseVm, object, signature, varArg);
+                          }
+                          @Override
+                          public DvmObject<?> callObjectMethodV(BaseVM baseVm, DvmObject<?> object, String signature, VaList vaList) {
+                              if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageName()Ljava/lang/String;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageName()Ljava/lang/String;".equals(signature)) {
+                                  return new StringObject(baseVm, "cn.xiaochuankeji.zuiyouLite");
+                              }
+                              if ("android/content/Context->getClass()Ljava/lang/Class;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getClass()Ljava/lang/Class;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getClass()Ljava/lang/Class;".equals(signature)) {
+                                  return baseVm.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController");
+                              }
+                              if ("java/lang/Class->getSimpleName()Ljava/lang/String;".equals(signature)) {
+                                  String className = ((DvmClass) object).getName();
+                                  int separator = Math.max(className.lastIndexOf('/'), className.lastIndexOf('.'));
+                                  return new StringObject(baseVm, separator >= 0 ? className.substring(separator + 1) : className);
+                              }
+                              if ("android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getPackageManager()Landroid/content/pm/PackageManager;".equals(signature)) {
+                                  return baseVm.resolveClass("android/content/pm/PackageManager").newObject(null);
+                              }
+                              if ("android/content/Context->getApplicationContext()Landroid/content/Context;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getApplicationContext()Landroid/content/Context;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getApplicationContext()Landroid/content/Context;".equals(signature)) {
+                                  return object;
+                              }
+                              if ("android/content/Context->getFilesDir()Ljava/io/File;".equals(signature) || "com/izuiyou/common/base/BaseApplication->getFilesDir()Ljava/io/File;".equals(signature) || "cn/xiaochuankeji/zuiyouLite/app/AppController->getFilesDir()Ljava/io/File;".equals(signature)) {
+                                  File filesDir = new File("target/pipi-files");
+                                  filesDir.mkdirs();
+                                  return baseVm.resolveClass("java/io/File").newObject(filesDir);
+                              }
+                              return super.callObjectMethodV(baseVm, object, signature, vaList);
+                          }
+                      });
+                      vm.setVerbose(true);
+                      DvmClass netCrypto = vm.resolveClass("com/izuiyou/network/NetCrypto");
+                      DalvikModule dm = vm.loadLibrary(new File("libnet_crypto.so"), false);
+                      dm.callJNI_OnLoad(emulator);
+                      System.out.println("JNI_ONLOAD_OK");
+                      netCrypto.callStaticJniMethod(emulator, "native_init()V");
+                      System.out.println("NATIVE_INIT_OK");
+                      String did = "0123456789abcdef";
+                      boolean didOk = netCrypto.callStaticJniMethodBoolean(
+                          emulator, "registerDID([B)Z",
+                          new ByteArray(vm, did.getBytes(StandardCharsets.UTF_8)));
+                      System.out.println("REGISTER_DID=" + didOk);
+                      StringObject before = netCrypto.callStaticJniMethodObject(
+                          emulator, "getProtocolKey()Ljava/lang/String;");
+                      System.out.println("PROTO_BEFORE=" + (before == null ? "null" : before.getValue()));
+                      String body = "{\"filter\":\"all\",\"auto\":0,\"tab\":\"推荐\",\"direction\":\"down\",\"c_types\":[211,213,1,2,111,101,103,104,105,215,401,501,220,27],\"audio\":1,\"buss_name\":\"global_rec\",\"h_ua\":\"Mozilla/5.0 (Linux; Android; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/55.0.2883.91 Mobile Safari/537.36 \",\"manufacturer\":\"Google\",\"scenes_type\":1,\"output_volume\":0.5,\"h_av\":\"5.99.425\",\"h_pipi\":\"2.99.425\",\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\",\"h_model\":\"Pixel 6\",\"youth_mode\":0,\"h_did\":\"" + did + "\",\"h_nt\":1,\"h_m\":0,\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ",\"token\":\"\",\"h_abi\":\"arm64\",\"android_id\":\"0123456789abcdef\",\"session_id\":\"" + UUID.randomUUID() + "\",\"from_page\":\"other\",\"cur_page\":\"other\"}";
+                      byte[] plain = body.getBytes(StandardCharsets.UTF_8);
+                      System.out.println("BODY=" + body);
+                      ByteArray encrypted = netCrypto.callStaticJniMethodObject(
+                          emulator, "encodeAES([B)[B", new ByteArray(vm, plain));
+                      if (encrypted == null) throw new IllegalStateException("encodeAES returned null");
+                      byte[] enc = encrypted.getValue();
+                      System.out.println("ENC_LEN=" + enc.length);
+                      System.out.println("ENC_HEX=" + hex(enc));
+                      StringObject protocol = netCrypto.callStaticJniMethodObject(
+                          emulator, "getProtocolKey()Ljava/lang/String;");
+                      System.out.println("PROTO_AFTER_ENCODE=" + (protocol == null ? "null" : protocol.getValue()));
+                      String url = "https://api.ippzone.com/index/recommend";
+                      StringObject signature = netCrypto.callStaticJniMethodObject(
+                          emulator, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
+                          new StringObject(vm, url), encrypted);
+                      System.out.println("AES_SIGN=" + (signature == null ? "null" : signature.getValue()));
+                      System.out.println("SIGNED_URL=" + url + "?sign=" + (signature == null ? "" : signature.getValue()));
+                      if (signature != null && protocol != null) {
+                          java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL(url + "?sign=" + signature.getValue()).openConnection();
+                          connection.setRequestMethod("POST");
+                          connection.setConnectTimeout(30000);
+                          connection.setReadTimeout(30000);
+                          connection.setDoOutput(true);
+                          connection.setRequestProperty("Content-Type", "application/xcp");
+                          connection.setRequestProperty("X-Xc-Proto-Req", protocol.getValue());
+                          connection.setRequestProperty("Request-Type", "text/json");
+                          connection.setRequestProperty("User-Agent", "okhttp/3.12.2 Zuiyou_lite/2.99.425 (Android/35)");
+                          connection.setRequestProperty("X-Xc-Agent", "av=2.99.425,dt=0");
+                          connection.setRequestProperty("ZYP", "mid=0");
+                          connection.setRequestProperty("Accept", "application/json, text/plain, */*");
+                          connection.setRequestProperty("Accept-Encoding", "identity");
+                          try (java.io.OutputStream output = connection.getOutputStream()) {
+                              output.write(enc);
+                          }
+                          int status = connection.getResponseCode();
+                          String responseContentType = connection.getHeaderField("Content-Type");
+                          String responseProto = connection.getHeaderField("X-Xc-Proto-Res");
+                          java.io.InputStream responseStream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                          byte[] responseBytes;
+                          try (java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream()) {
+                              if (responseStream != null) {
+                                  byte[] chunk = new byte[8192];
+                                  int count;
+                                  while ((count = responseStream.read(chunk)) >= 0) buffer.write(chunk, 0, count);
+                              }
+                              responseBytes = buffer.toByteArray();
+                          }
+                          System.out.println("HTTP_STATUS=" + status);
+                          System.out.println("HTTP_CONTENT_TYPE=" + responseContentType);
+                          System.out.println("HTTP_PROTO_RES=" + responseProto);
+                          byte[] printableResponse = responseBytes;
+                          if (responseProto != null && !responseProto.isEmpty()) {
+                              netCrypto.callStaticJniMethod(
+                                  emulator,
+                                  "setProtocolKey(Ljava/lang/String;)V",
+                                  new StringObject(vm, responseProto)
+                              );
+                              boolean xcp = responseContentType != null && responseContentType.contains("application/xcp");
+                              ByteArray decrypted = netCrypto.callStaticJniMethodObject(
+                                  emulator,
+                                  "decodeAES([BZ)[B",
+                                  new ByteArray(vm, responseBytes),
+                                  xcp
+                              );
+                              if (decrypted != null) printableResponse = decrypted.getValue();
+                          }
+                          String responseText = new String(printableResponse, StandardCharsets.UTF_8);
+                          System.out.println("HTTP_RESPONSE_BYTES=" + responseBytes.length);
+                          System.out.println("HTTP_RESPONSE=" + responseText.substring(0, Math.min(responseText.length(), 24000)));
+                          connection.disconnect();
+                      }
+                  } finally {
+                      emulator.close();
+                  }
+              }
+          }
+          EOF
+      - name: Execute native library under ARM64 emulation
+        shell: bash
+        run: |
+          set -o pipefail
+          mvn -B -DskipTests compile exec:java 2>&1 | tee unidbg-output.txt
+      - name: Upload native probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-unidbg-output
+          path: unidbg-output.txt
+          retention-days: 2

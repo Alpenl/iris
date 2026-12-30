@@ -1,0 +1,179 @@
+name: Inspect Pipi native crypto and feed bootstrap
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-native-analysis.yml
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download retained APK
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52501021014
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
+      - name: Install disassembly tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm binutils
+      - name: Inspect native crypto exports and imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          file libnet_crypto.so > review/file.txt
+          readelf -h -Ws -r libnet_crypto.so > review/readelf.txt
+          nm -C libnet_crypto.so > review/nm.txt 2>&1 || true
+          objdump -T libnet_crypto.so > review/objdump-symbols.txt 2>&1 || true
+          strings -a -n 4 libnet_crypto.so > review/strings.txt
+          llvm-objdump -d --triple=aarch64-linux-android libnet_crypto.so > review/disassembly.txt 2>&1 || true
+          llvm-objdump -d --triple=aarch64-linux-android --disassemble-symbols=JNI_OnLoad libnet_crypto.so > review/jni-onload.txt 2>&1 || true
+          cp libnet_crypto.so review/libnet_crypto.so
+          grep -nEi 'Java_com_izuiyou_network_NetCrypto|AES|SHA|HMAC|MD5|EVP|crypto|protocol|sign|did|register' review/{readelf,nm,objdump-symbols,strings}.txt > review/crypto-hits.txt || true
+      - name: Decompile request identity and API classes
+        if: false # Reuse the already uploaded JADX output; this workflow iteration targets native helpers.
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+          for spec in \
+            'cn.xiaochuankeji.zuiyouLite.api.account.AccountService:AccountService' \
+            'com.izuiyou.network.NetCrypto:NetCrypto' \
+            'cn.xiaochuankeji.zuiyouLite.json.account.GuestRegisterJson:GuestRegisterJson' \
+            'x8.a:FeedSessionId' \
+            'e7.b:RequestMetadata' \
+            'd1.a:RequestExtra' \
+            'cn.xiaochuankeji.zuiyouLite.api.post.PostListService:PostListService' \
+            'cu.a:NetworkRetryInterceptor' \
+            'cu.b:NetworkInterceptorB' \
+            'cu.c:RequestCryptoInterceptor' \
+            'cu.d:ResponseCryptoInterceptor' \
+            'yt.f:OkHttpClientBuilder'; do
+            cls="${spec%%:*}"; out="${spec##*:}"
+            jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
+          done
+          grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|decodeAES|encodeAES|application/xcp|sign' review > review/source-hits.txt || true
+      - name: Install JDK for Ghidra
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Decompile native crypto JNI functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 300 \
+            https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.3.2_build/ghidra_11.3.2_PUBLIC_20250415.zip -o ghidra.zip
+          unzip -q ghidra.zip -d ghidra-dist
+          GHIDRA_DIR="$(find ghidra-dist -maxdepth 1 -type d -name 'ghidra_*' | head -1)"
+          mkdir -p scripts ghidra-project review
+          cat > scripts/DumpNative.java <<'JAVA'
+          // Ghidra headless post-script: decompile the JNI registration and native entrypoints.
+          import ghidra.app.decompiler.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.address.Address;
+          import ghidra.program.model.listing.Function;
+          import ghidra.program.model.listing.Instruction;
+          import java.io.File;
+          import java.io.PrintWriter;
+          public class DumpNative extends GhidraScript {
+              @Override
+              public void run() throws Exception {
+                  DecompInterface decomp = new DecompInterface();
+                  decomp.openProgram(currentProgram);
+                  File output = new File(getScriptArgs()[0]);
+                  try (PrintWriter out = new PrintWriter(output, "UTF-8")) {
+                      // ELF shared objects are rebased by Ghidra (this binary is mapped at 0x100000).
+                      // The values below are ELF virtual addresses from readelf/nm, not absolute
+                      // Ghidra addresses. Add the image base or every lookup silently misses.
+                      out.println("IMAGE_BASE=" + currentProgram.getImageBase());
+                      String[] addresses = {"0x762b4","0x76424","0x76438","0x76ce0","0x77118","0x77630","0x776b0","0x7774c","0x77838",
+                          // JNI entrypoint callees and crypto helpers discovered in the first corrected pass.
+                          "0x7c094","0x90044","0xa3934","0x936c0","0x77a34","0xa3754",
+                          "0x941ec","0x77edc","0xa51a0","0x78118","0x9fe48","0xa3da0",
+                          "0x7e968","0x8250c","0xa344c","0x920f8","0xa2450","0x922f8",
+                          "0x8a800","0x7cea4",
+                          // Actual AES-CBC primitives and the per-process key/bootstrap helpers.
+                          "0x936dc","0x94208","0x9095c","0x90c30","0x912fc","0x917dc",
+                          "0x7cc94","0x7d45c","0x7d93c","0x7e054","0x7e1b8","0x7e330","0x7e5dc","0x7e7f0",
+                          // Protocol key rotation, RSA envelope decoding, and AES framing helpers.
+                          "0x90830","0x919e4","0x934f8","0x94984","0x951ec","0x96154","0x9a424",
+                          "0x9aae8","0x9b030","0x9baa0","0x9b550","0x94bf0","0xa10a8",
+                          // Random-prefix generation, string insertion, RSA/header assembly, and request-sign helpers.
+                          "0x91db4","0x9a1e0","0x1792bc","0x9fd9c","0x9f960","0x7906c",
+                          "0x17c4f4","0x17cc94","0x17e968","0x1a004c","0x1a1e84",
+                          // ELF .init_array constructors (may decode obfuscated protocol strings).
+                          "0x7470c","0x748b0","0x74a98","0x76088","0x76108","0x76144",
+                          // Request-sign URL matcher, string conversion, legacy signature and response gzip helper.
+                          "0x89500","0x9c6a0","0x9f51c",
+                          "0x8e08c","0x81aa8","0x8cfdc","0x81cf4","0x8d310","0x8d9dc",
+                          "0x17dca0","0x17def0","0x17e054","0x17e1b8","0x17e330","0x17e5dc","0x17e7f0","0x17d45c","0x17d93c",
+                          "0x7c4f4","0x7cea4","0x7cc94","0x7cfdc"};
+                      // Dump the raw JNI registration area (8 JNINativeMethod records at ELF VA 0x1fb010).
+                      // This remains useful even when Ghidra cannot recover obfuscated names/functions.
+                      Address table = currentProgram.getImageBase().add(0x1fb010L);
+                      out.println("\n===== JNI REGISTRATION DATA (ELF 0x1fb010) =====");
+                      for (int offset = 0; offset < 0x1b0; offset += 16) {
+                          Address row = table.add(offset);
+                          out.print(row + ": ");
+                          for (int j = 0; j < 16; j++) {
+                              out.printf("%02x ", currentProgram.getMemory().getByte(row.add(j)) & 0xff);
+                          }
+                          out.println();
+                      }
+                      for (String value : addresses) {
+                          Address address = currentProgram.getImageBase().add(Long.decode(value));
+                          Function function = getFunctionAt(address);
+                          if (function == null) function = getFunctionContaining(address);
+                          if (function == null) {
+                              disassemble(address);
+                              function = createFunction(address, null);
+                          }
+                          if (function == null) function = getFunctionContaining(address);
+                          out.println("\n===== ELF " + value + " / Ghidra " + address + " " + (function == null ? "UNKNOWN" : function.getName()) + " =====");
+                          if (function != null) {
+                              DecompileResults result = decomp.decompileFunction(function, 120, monitor);
+                              if (result.decompileCompleted() && result.getDecompiledFunction() != null) {
+                                  out.println(result.getDecompiledFunction().getC());
+                              } else {
+                                  out.println("DECOMPILE_FAILED: " + result.getErrorMessage());
+                              }
+                          }
+                          Address cursor = address;
+                          for (int i = 0; i < 48; i++) {
+                              Instruction instruction = currentProgram.getListing().getInstructionAt(cursor);
+                              if (instruction == null) break;
+                              out.println(instruction.getAddress() + ": " + instruction);
+                              cursor = instruction.getAddress().add(instruction.getLength());
+                          }
+                      }
+                  }
+                  decomp.dispose();
+              }
+          }
+          JAVA
+          "$GHIDRA_DIR/support/analyzeHeadless" ghidra-project PipiCrypto \
+            -import libnet_crypto.so -scriptPath scripts -postScript DumpNative.java review/native-functions.c
+          cp libnet_crypto.so review/libnet_crypto.so
+      - name: Upload native and request analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-native-analysis
+          path: review/
+          retention-days: 3

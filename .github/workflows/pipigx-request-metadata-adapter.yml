@@ -1,0 +1,53 @@
+name: Find Pipi common request metadata adapter
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-request-metadata-adapter.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile application DEX and find adapter
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx6G
+        run: |
+          set -uo pipefail
+          unzip -p pipigx.apk classes12.dex > classes12.dex
+          mkdir -p decompiled12 review
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled12 classes12.dex || true
+          grep -RIlE 'cu\.c\.a|implements.*c\.a|X-Xc-Agent|getAppVersion\(\)|h_av|h_pipi|h_did' decompiled12/sources > review/metadata-candidate-files.txt || true
+          grep -RInE 'cu\.c\.a|X-Xc-Agent|getAppVersion\(\)|h_av|h_pipi|h_did' decompiled12/sources > review/metadata-hits.txt || true
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            echo "===== $f ====="
+            sed -n '1,1000p' "$f"
+          done < review/metadata-candidate-files.txt > review/metadata-candidate-source.txt
+          tar -czf pipigx-metadata-adapter.tar.gz review
+      - name: Upload metadata adapter source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-metadata-adapter-review
+          path: pipigx-metadata-adapter.tar.gz
+          retention-days: 3

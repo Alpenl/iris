@@ -1,0 +1,45 @@
+name: Decompile Pipi network protocol DEX
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-apk-network-dex.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  network:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile network DEX and collect signer
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          unzip -p pipigx.apk classes2.dex > classes2.dex
+          mkdir -p decompiled2 review
+          jadx/bin/jadx --show-bad-code -r -j 8 -d decompiled2 classes2.dex || true
+          grep -RInE 'NetCrypto|generateSign|X-Xc-Proto-Req|X-Xc-Proto|sign=|application/xcp|Request-Type|Dev-Type|h_did|h_ts|index/recommend|Interceptor' decompiled2/sources > review/network-matches.txt || true
+          grep -RIlE 'NetCrypto|generateSign|X-Xc-Proto-Req|sign=|application/xcp' decompiled2/sources > review/network-candidate-files.txt || true
+          while IFS= read -r f; do echo "===== $f ====="; sed -n '1,420p' "$f"; done < review/network-candidate-files.txt > review/network-candidate-source.txt
+          tar -czf pipigx-network-dex-review.tar.gz review decompiled2/sources
+      - name: Upload network source report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-network-dex-review
+          path: pipigx-network-dex-review.tar.gz
+          retention-days: 2

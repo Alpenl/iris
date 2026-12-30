@@ -1,0 +1,43 @@
+name: Inspect Pipi home recommendation caller
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-home-feed-caller.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  caller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile recommendation UI caller
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.ui.recommend.FragmentRecommend --single-class-output review/FragmentRecommend.java pipigx.apk || true
+          grep -nE 'loadRecommend|loadPartitionRecommend|feedStream|feed_stream|postListApi|\.d\(' review/FragmentRecommend.java > review/recommend-caller-hits.txt || true
+          sed -n '1,520p' review/FragmentRecommend.java
+          tar -czf pipigx-home-feed-caller.tar.gz review
+      - name: Upload recommendation UI source
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-home-feed-caller
+          path: pipigx-home-feed-caller.tar.gz
+          retention-days: 2

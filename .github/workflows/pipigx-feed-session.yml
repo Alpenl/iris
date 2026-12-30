@@ -1,0 +1,46 @@
+name: Inspect Pipi feed session metadata
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-feed-session.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        run: |
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile AppController and NavigatorTag
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -uo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.app.AppController --single-class-output review/AppController.java pipigx.apk || true
+          jadx/bin/jadx -r -j 8 --single-class cn.xiaochuankeji.zuiyouLite.data.navtag.NavigatorTag --single-class-output review/NavigatorTag.java pipigx.apk || true
+          grep -nE 'feedSessionId|session|feed' review/AppController.java > review/session-hits.txt || true
+          sed -n '1,560p' review/AppController.java
+          echo '--- NavigatorTag ---'
+          sed -n '1,260p' review/NavigatorTag.java
+          tar -czf pipigx-feed-session.tar.gz review
+      - name: Upload feed session sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-feed-session
+          path: pipigx-feed-session.tar.gz
+          retention-days: 2
