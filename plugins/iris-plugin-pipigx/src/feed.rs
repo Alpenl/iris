@@ -1,6 +1,8 @@
 //! Anonymous guest bootstrap and recommendation-feed request/page helpers.
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
 use iris_plugin_sdk::{
     api::{RemoteResource, SourceEntryKind},
     api::v2::source::{MediaDetails, SourceEntry, SourcePage},
@@ -64,8 +66,14 @@ pub fn random_uuid_and_did(host: &mut impl Host) -> Result<PendingIdentity, iris
     Ok(PendingIdentity { uuid, did })
 }
 
-pub fn random_uuid(host: &mut impl Host) -> Result<String, iris_plugin_sdk::api::v2::ErrorCode> {
-    Ok(random_uuid_and_did(host)?.uuid)
+/// Generate the recommendation-session identifier in the same wire format as the Android app:
+/// 16 bytes encoded with standard Base64 without line wrapping (Android Base64.NO_WRAP).
+pub fn random_feed_session_id(
+    host: &mut impl Host,
+) -> Result<String, iris_plugin_sdk::api::v2::ErrorCode> {
+    let mut bytes = [0u8; 16];
+    host.random(&mut bytes)?;
+    Ok(STANDARD.encode(bytes))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -348,4 +356,13 @@ mod tests {
         assert_eq!(media[0].0, "feed:123:9001:0");
         assert_eq!(media[0].1.url, "http://video03.szsttkj.com/video/test.mp4");
     }
+    #[test]
+    fn feed_session_id_uses_android_base64_no_wrap_format() {
+        let bytes = [0x42u8; 16];
+        let encoded = super::STANDARD.encode(bytes);
+        assert_eq!(encoded.len(), 24);
+        assert!(encoded.ends_with("=="));
+        assert_eq!(super::STANDARD.decode(encoded).unwrap(), bytes);
+    }
+
 }
