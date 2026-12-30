@@ -99,10 +99,10 @@ impl CryptoSession {
         }
     }
 
-    /// The normal Pipi API signing mode is v2- followed by lowercase MD5
-    /// of the already AES-framed request bytes. The URL is used by the native
-    /// library only for a special internal marker path; public API endpoints
-    /// use the plain v2 form.
+    /// Public Pipi API requests use v2- plus the app-specific MD5 variant
+    /// of the AES-framed bytes. This matches NetCrypto.sign for guest/register
+    /// and recommendation endpoints; URL-specific legacy marker paths are
+    /// outside the plugin's public request flow.
     pub fn sign_request(&self, _url: &str, encrypted_body: &[u8]) -> String {
         native_v2_signature(encrypted_body)
     }
