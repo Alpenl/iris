@@ -36,6 +36,16 @@ jobs:
         run: cargo build --release --target wasm32-unknown-unknown
       - name: Smoke-test actual Wasm callback path
         run: node tests/wasm_smoke.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm
+      - name: Probe real Pipi response decryption from Wasm
+        continue-on-error: true
+        run: node tests/wasm_live_probe.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm 2>&1 | tee ../../pipigx-wasm-live-probe.txt
+      - name: Upload redacted Wasm network diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-wasm-live-probe
+          path: pipigx-wasm-live-probe.txt
+          retention-days: 3
       - name: Package and canonically validate .irisplugin
         run: |
           python3 ../../scripts/iris-plugin.py pack . --out ../../dist/pipigx --no-build --require-verified
