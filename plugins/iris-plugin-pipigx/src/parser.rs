@@ -456,7 +456,7 @@ mod tests {
         let raw = "标题\u{202e}\u{0001}\n内容\r\t后续";
         assert_eq!(super::sanitize_source_text(raw, 64, false), "标题\n内容\t后续");
         assert_eq!(super::sanitize_source_text(raw, 64, true), "标题内容后续");
-        assert_eq!(super::sanitize_source_text("中".repeat(20).as_str(), 10, true), "中文中");
+        assert_eq!(super::sanitize_source_text("中".repeat(20).as_str(), 10, true), "中中中");
     }
 
     #[test]
