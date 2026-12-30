@@ -402,13 +402,13 @@ impl Library {
         {
             return Err(LibraryError::Occupied);
         }
-        let next_revision = if new_id.revision == key.revision.0 {
+        let next_revision = if new_id.revision > key.revision.0 {
+            new_id.revision
+        } else {
             key.revision
                 .0
                 .checked_add(1)
                 .ok_or(LibraryError::Exhausted)?
-        } else {
-            new_id.revision
         };
         let row = self.rows.get_mut(&key.content).unwrap();
         row.location = target_location;

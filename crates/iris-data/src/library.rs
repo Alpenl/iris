@@ -1117,11 +1117,35 @@ mod relink_tests {
             )
             .unwrap();
         assert_eq!(updated.content, key_a.content);
-        assert_ne!(updated.revision, key_a.revision);
+        assert_eq!(updated.revision.0, 2);
         assert!(index.view().get(key_a).is_none());
 
+        // A second rotation supplying a lower raw revision (e.g. 1 <= 2) must
+        // advance monotonically (2 -> 3) and never rewind to collide with key_a.
+        let rotated_again = ResourceId {
+            object: 306,
+            revision: 1,
+            ..original_id
+        };
+        let third = index
+            .relink_remote(
+                &mut db,
+                index.revision(),
+                updated,
+                rotated_again,
+                None,
+                &live,
+            )
+            .unwrap();
+        assert_eq!(third.content, key_a.content);
+        assert_eq!(third.revision.0, 3);
+        assert_ne!(third, key_a);
+        assert_ne!(third, updated);
+        assert!(index.view().get(key_a).is_none());
+        assert!(index.view().get(updated).is_none());
+
         let reopened = LibraryIndex::open(&db).unwrap();
-        let entry = reopened.view().get(updated).unwrap();
+        let entry = reopened.view().get(third).unwrap();
         assert!(entry.favorite && entry.bookmarked && entry.available);
         assert_eq!(entry.title, "Episode 1 (Remastered)");
         assert!(matches!(
@@ -1129,7 +1153,7 @@ mod relink_tests {
             Location::Remote {
                 source: 3,
                 account: 7,
-                object: 305
+                object: 306
             }
         ));
     }
