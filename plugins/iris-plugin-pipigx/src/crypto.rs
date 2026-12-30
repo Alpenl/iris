@@ -90,7 +90,7 @@ impl CryptoSession {
 
         match (version.is_empty(), algorithm.is_empty(), expires_at, token.is_empty()) {
             (false, false, Some(expires_at), false) if unix_seconds() <= expires_at => {
-                self.response_protocol_header = Some(header.to_owned());
+                self.response_protocol_header = Some(header.split_once('-').map(|(_, value)| value).unwrap_or(header).to_owned());
                 self.response_protocol_expires_at = Some(expires_at);
             }
             _ => {
@@ -323,7 +323,7 @@ mod tests {
                 .unwrap(),
             plain
         );
-        assert_eq!(session.protocol_header(), response_header);
+        assert_eq!(session.protocol_header(), response_header.strip_prefix("1-").unwrap());
 
         session.set_protocol_key("1-duck-1-expired-token");
         assert_eq!(session.protocol_header(), initial_header);
