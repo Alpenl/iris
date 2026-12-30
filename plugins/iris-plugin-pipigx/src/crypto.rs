@@ -314,7 +314,7 @@ mod tests {
             "1-duck-{}-opaque-token",
             super::unix_seconds() + 60
         );
-        let plain = b"{"ret":1}";
+        let plain = br#"{"ret":1}"#;
         let encrypted = encode_aes128_cbc(&mut host, &session.aes_key, plain).unwrap();
 
         assert_eq!(
