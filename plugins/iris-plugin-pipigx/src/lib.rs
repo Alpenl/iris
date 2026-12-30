@@ -1010,9 +1010,9 @@ mod tests {
     #[test]
     fn browse_guest_and_recommend_events_roundtrip_through_the_typed_reply_codec() {
         use iris_plugin_sdk::{
-            api::v2::{Generation, HostCommand, HostEvent, Id, Reply, task::Task},
-            json::encode,
-            testing::MockHost,
+            api::v2::{Generation, HostCommand, HostEvent, Id, Reply, Role, MESSAGE_LIMIT, task::Task},
+            json::{decode, encode},
+            testing::{MockHost, init_event},
         };
         use iris_plugin_sdk::serde_json::json;
 
@@ -1024,6 +1024,19 @@ mod tests {
                 generation,
                 body: Box::new(body),
             }
+        }
+
+
+        // Exercise the SDK's real event JSON decoder before plugin dispatch.
+        fn dispatch_event(
+            plugin: &mut super::Plugin,
+            host: &mut MockHost,
+            event: HostEvent<iris_plugin_sdk::serde_json::Value>,
+        ) -> Vec<HostCommand> {
+            let input = encode(&event, MESSAGE_LIMIT).unwrap();
+            let decoded: HostEvent<iris_plugin_sdk::serde_json::Value> =
+                decode(&input, MESSAGE_LIMIT).unwrap();
+            plugin.on_event(host, decoded).unwrap()
         }
 
         fn complete_response(
@@ -1048,7 +1061,7 @@ mod tests {
                     "written": null
                 }}),
             };
-            let commands = plugin.on_event(host, scoped(window, generation, response)).unwrap();
+            let commands = dispatch_event(plugin, host, scoped(window, generation, response));
             assert!(commands.is_empty());
 
             let (read_op, read_task) = host.pop();
@@ -1063,13 +1076,16 @@ mod tests {
                     "blob": blob_id.0.to_string()
                 }}),
             };
-            plugin.on_event(host, scoped(window, generation, read)).unwrap()
+            dispatch_event(plugin, host, scoped(window, generation, read))
         }
 
         let mut plugin = super::Plugin::default();
         let mut host = MockHost::with_random_fill(7);
         let window = 42;
         let generation = Generation::default();
+        let init = init_event(Role::Control);
+        assert!(dispatch_event(&mut plugin, &mut host, init).is_empty());
+
         let browse = HostEvent::SourceBrowse {
             request_id: Id(100),
             source_id: "recommend".into(),
@@ -1078,7 +1094,7 @@ mod tests {
             query: None,
             filters: Default::default(),
         };
-        let commands = plugin.on_event(&mut host, scoped(window, generation, browse)).unwrap();
+        let commands = dispatch_event(&mut plugin, &mut host, scoped(window, generation, browse));
         assert!(commands.is_empty());
         let (guest_op, guest_task) = host.pop();
         assert!(matches!(guest_task, Task::HttpStart { method, .. } if method == "POST"));
