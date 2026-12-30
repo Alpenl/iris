@@ -8,6 +8,7 @@ fn snapshot(revision: u64) -> OutputSnapshot {
         .into_iter()
         .enumerate()
         .map(|(index, name)| OutputDevice {
+            fingerprint: (index != 0).then_some([index as u8; 32]),
             choice: DeviceChoice {
                 revision,
                 index: index as u8,
@@ -409,4 +410,73 @@ fn incompatible_format_reports_real_pcm_and_requires_explicit_recovery() {
             policy: OutputPolicy::default(),
         }))
     );
+}
+
+#[test]
+fn routes_are_saved_only_from_the_matching_successful_worker_receipt() {
+    let mut snap = snapshot(8);
+    let (player, id, mut model) = started(&snap);
+    let action = model.action(Item::Device(snap.devices[1].choice)).unwrap();
+    let request = player.command(action).unwrap();
+    model.submitted(request);
+    assert!(model.routing());
+    assert!(model.confirmed_route().is_none());
+    snap.selected = Some(snap.devices[1].choice);
+    model.observe(id, &snap, &[Receipt::Rejected(request)]);
+    assert!(model.confirmed_route().is_none());
+    let command = player.command(action).unwrap();
+    model.submitted(command);
+    model.observe(id, &snap, &[Receipt::Applied(command)]);
+    assert_eq!(model.confirmed_route().unwrap().device, Some([1; 32]));
+    model.submitted(player.command(action).unwrap());
+    model.observe(id, &snapshot(9), &[Receipt::Applied(command)]);
+    assert!(model.confirmed_route().is_none());
+}
+
+#[test]
+fn automatic_output_passthrough_is_stripped_for_next_load_while_named_device_preserves_it() {
+    let mut snap = snapshot(10);
+    snap.policy.channels = Channels::Surround51;
+    let (player, id, mut model) = started(&snap);
+    let enable = model.action(Item::Pass(Passthrough::All)).unwrap();
+    let cmd = player.command(enable).unwrap();
+    model.submitted(cmd);
+    snap.policy.passthrough = Passthrough::All;
+    model.observe(id, &snap, &[Receipt::Applied(cmd)]);
+    let auto_route = model.confirmed_route().unwrap();
+    assert_eq!(auto_route.device, None);
+    assert_eq!(auto_route.policy.channels, Channels::Surround51);
+    assert_eq!(auto_route.policy.passthrough, Passthrough::Off);
+
+    // Switching from automatic+passthrough to a named device strips passthrough.
+    let pick_named = model.action(Item::Device(snap.devices[1].choice)).unwrap();
+    let Action::AudioOutput(req) = pick_named else {
+        panic!();
+    };
+    assert_eq!(req.policy.passthrough, Passthrough::Off);
+    let cmd = player.command(pick_named).unwrap();
+    model.submitted(cmd);
+    snap.selected = Some(snap.devices[1].choice);
+    snap.policy.passthrough = Passthrough::Off;
+    model.observe(id, &snap, &[Receipt::Applied(cmd)]);
+    let named_pcm = model.confirmed_route().unwrap();
+    assert_eq!(named_pcm.device, Some([1; 32]));
+    assert_eq!(named_pcm.policy.passthrough, Passthrough::Off);
+
+    // Explicitly opting into passthrough on the named device preserves it.
+    let named_pass = model.action(Item::Pass(Passthrough::Ac3Dts)).unwrap();
+    let cmd = player.command(named_pass).unwrap();
+    model.submitted(cmd);
+    snap.policy.passthrough = Passthrough::Ac3Dts;
+    model.observe(id, &snap, &[Receipt::Applied(cmd)]);
+    let named_route = model.confirmed_route().unwrap();
+    assert_eq!(named_route.device, Some([1; 32]));
+    assert_eq!(named_route.policy.passthrough, Passthrough::Ac3Dts);
+
+    // Switching back to automatic from that named device clears passthrough.
+    let back_to_auto = model.action(Item::Device(snap.devices[0].choice)).unwrap();
+    let Action::AudioOutput(req) = back_to_auto else {
+        panic!();
+    };
+    assert_eq!(req.policy.passthrough, Passthrough::Off);
 }

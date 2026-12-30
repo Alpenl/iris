@@ -286,6 +286,7 @@ pub fn launch(
                 .filter(|_| session.resume_playback())
                 .map(|client| Rc::new(RefCell::new(History::new(client))));
             let layout = session.take_layout();
+            let controls = session.take_controls();
             let plugin_trust = session.take_plugin_trust();
             let warning = match mode {
                 startup::Mode::Normal if profile.is_none() => {
@@ -299,6 +300,9 @@ pub fn launch(
                 {
                     Some("窗口位置恢复失败，已使用默认位置。本次不保存窗口布局，原文件已保留")
                 }
+                startup::Mode::Normal if controls.is_none() => {
+                    Some("无法读取播放设备和手势，已保留原文件。本次修改只用于当前窗口。")
+                }
                 _ => None,
             };
             let startup = session.startup.take();
@@ -309,6 +313,9 @@ pub fn launch(
                 return;
             }
             cx.set_global(source_root);
+            if let Some(controls) = controls {
+                cx.set_global(controls);
+            }
             cx.set_global(layout.unwrap_or_default());
             // Install the verified sibling PDF engine only in Normal mode.
             // Discovery hashes the sibling executable without spawning a worker.

@@ -124,6 +124,7 @@ impl WindowKeys {
             return Decision::Blocked;
         }
         let canonical = match cmd {
+            ZoomIn | ZoomOut if content == Content::Video => return Decision::Command(cmd),
             HoldSpeedBoost => "d",
             SeekForward if !key.bare("right") => return Decision::Command(cmd),
             // These commands already have specialized GPUI handlers for
@@ -377,5 +378,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn video_zoom_shortcuts_dispatch_commands_while_image_keeps_photo_controls() {
+        let map = Keymap::default();
+        let mut keys = WindowKeys::default();
+        assert_eq!(
+            press(&mut keys, &map, Content::Video, "="),
+            Decision::Command(Command::ZoomIn)
+        );
+        assert_eq!(
+            press(&mut keys, &map, Content::Video, "-"),
+            Decision::Command(Command::ZoomOut)
+        );
+        assert_eq!(
+            press(&mut keys, &map, Content::Image, "="),
+            Decision::Control("=")
+        );
+        assert_eq!(
+            press(&mut keys, &map, Content::Image, "-"),
+            Decision::Control("-")
+        );
     }
 }

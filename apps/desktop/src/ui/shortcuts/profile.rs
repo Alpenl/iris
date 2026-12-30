@@ -29,8 +29,18 @@ struct Document {
     overrides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     extra_bindings: BTreeMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    gestures: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "explicit_gestures")]
+    gestures: Option<GestureRows>,
+}
+
+pub(in crate::ui) type GestureRows = BTreeMap<String, BTreeMap<String, String>>;
+
+// Absence leaves the chosen scope on its factory defaults. An explicitly
+// empty map disables all its gestures. Null is not a valid assignment.
+fn explicit_gestures<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<GestureRows>, D::Error> {
+    GestureRows::deserialize(de).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,13 +59,12 @@ impl From<BoundedJsonError> for FileError {
     }
 }
 
-fn parse(bytes: &[u8], target: Option<Content>) -> Result<Bindings, FileError> {
-    let data: Document = bounded_json::decode_exact(bytes, MAX_BYTES)?;
-    if !data.scope.is_empty() && target.map(scope_id) != Some(data.scope.as_str()) {
-        return Err(FileError::Binding(Error::Scoped));
-    }
+fn decode_gestures(
+    rows: GestureRows,
+    target: Option<Content>,
+) -> Result<BTreeMap<(Content, Gesture), GestureAction>, FileError> {
     let mut gestures = BTreeMap::new();
-    for (scope, rows) in data.gestures {
+    for (scope, rows) in rows {
         let content = Content::ALL
             .into_iter()
             .find(|&item| scope_id(item) == scope)
@@ -72,6 +81,43 @@ fn parse(bytes: &[u8], target: Option<Content>) -> Result<Bindings, FileError> {
             gestures.insert((content, gesture), action);
         }
     }
+    Ok(gestures)
+}
+
+pub(in crate::ui) fn recorded_gestures(rows: GestureRows) -> Result<Bindings, FileError> {
+    let bindings = Bindings {
+        gestures: decode_gestures(rows, None)?,
+        ..Bindings::default()
+    };
+    Keymap::default()
+        .import(bindings.clone())
+        .map_err(FileError::Binding)?;
+    Ok(bindings)
+}
+
+pub(in crate::ui) fn gesture_rows(bindings: &Bindings) -> GestureRows {
+    let mut rows = GestureRows::new();
+    for (&(content, gesture), action) in &bindings.gestures {
+        rows.entry(scope_id(content).into())
+            .or_default()
+            .insert(gesture.id().into(), action.id().into());
+    }
+    rows
+}
+
+fn parse(bytes: &[u8], target: Option<Content>) -> Result<Bindings, FileError> {
+    let data: Document = bounded_json::decode_exact(bytes, MAX_BYTES)?;
+    if !data.scope.is_empty() && target.map(scope_id) != Some(data.scope.as_str()) {
+        return Err(FileError::Binding(Error::Scoped));
+    }
+    let gestures = match data.gestures {
+        Some(rows) => decode_gestures(rows, target)?,
+        None => {
+            let mut defaults = Bindings::default().gestures;
+            defaults.retain(|(scope, _), _| target.is_none_or(|t| t == *scope));
+            defaults
+        }
+    };
     let profile = Bindings {
         scheme: Scheme::from_id(&data.scheme).ok_or(FileError::Invalid)?,
         overrides: data.overrides,
@@ -114,20 +160,13 @@ pub fn export_for_json(current: &Keymap, content: Content) -> Result<Vec<u8>, Fi
 }
 
 fn encode(profile: Bindings, scope: Option<Content>) -> Result<Vec<u8>, FileError> {
-    let mut document = Document {
+    let document = Document {
+        gestures: Some(gesture_rows(&profile)),
         scheme: profile.scheme.id().into(),
         scope: scope.map_or("", scope_id).into(),
         overrides: profile.overrides,
         extra_bindings: profile.extra_bindings,
-        gestures: BTreeMap::new(),
     };
-    for ((content, gesture), action) in profile.gestures {
-        document
-            .gestures
-            .entry(scope_id(content).into())
-            .or_default()
-            .insert(gesture.id().into(), action.id().into());
-    }
     Ok(bounded_json::encode(&document, MAX_BYTES)?)
 }
 
@@ -189,13 +228,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_files_stay_sparse_and_only_an_explicit_import_restores_window_gestures() {
+    fn gesture_documents_roundtrip_scope_defaults_and_explicit_disabling() {
         let mut map = Keymap::default();
-        let legacy = export_json(&map).unwrap();
-        assert!(!std::str::from_utf8(&legacy).unwrap().contains("gestures"));
+        let legacy = br#"{"scheme":"iris_default","overrides":{}}"#;
+        let disabled = br#"{"scheme":"iris_default","overrides":{},"gestures":{}}"#;
+        let unbound = preview_json(&map, disabled).unwrap();
+        assert_eq!(
+            unbound.candidate().gesture(Content::Video, Gesture::Click),
+            None
+        );
+        let encoded = export_json(unbound.candidate()).unwrap();
+        assert_eq!(
+            preview_json(&map, &encoded).unwrap().candidate().export(),
+            unbound.candidate().export()
+        );
+        assert!(
+            preview_json(
+                &map,
+                br#"{"scheme":"iris_default","overrides":{},"gestures":null}"#
+            )
+            .is_err()
+        );
         let sample = br#"{"scheme":"iris_default","overrides":{},"gestures":{"video":{"middle_click":"toggle_mute","side_buttons":"media_prev_next"},"audio":{"ctrl_wheel":"volume"}}}"#;
         let preview = preview_json(&map, sample).unwrap();
-        assert_eq!(preview.gesture_changes().len(), 3);
+        assert_eq!(preview.gesture_changes().len(), 14);
         assert_eq!(map.export(), Ok(Bindings::default()));
         map.confirm(preview).unwrap();
         let saved = export_json(&map).unwrap();
@@ -208,10 +264,13 @@ mod tests {
             preview_for_json(&next, Content::Audio, &video),
             Err(FileError::Binding(Error::Scoped))
         ));
-        let reset = preview_for_json(&map, Content::Video, &legacy).unwrap();
-        assert_eq!(reset.gesture_changes().len(), 2);
+        let reset = preview_for_json(&map, Content::Video, legacy).unwrap();
+        assert_eq!(reset.gesture_changes().len(), 6);
         map.confirm(reset).unwrap();
-        assert_eq!(map.gesture(Content::Video, Gesture::Middle), None);
+        assert_eq!(
+            map.gesture(Content::Video, Gesture::Middle),
+            Some(GestureAction::Fullscreen)
+        );
         assert_eq!(
             map.gesture(Content::Audio, Gesture::ControlWheel),
             Some(GestureAction::Volume)
@@ -221,6 +280,18 @@ mod tests {
     #[test]
     fn a_file_cannot_bind_quit_privacy_or_a_duplicate_mouse_action() {
         let current = Keymap::default();
+        let both = br#"{"scheme":"iris_default","overrides":{},"gestures":{"video":{"single_click_pause":"toggle_playback","video_double_click":"toggle_fullscreen"}}}"#;
+        let proposal = preview_json(&current, both).unwrap();
+        assert_eq!(
+            proposal.candidate().gesture(Content::Video, Gesture::Click),
+            Some(GestureAction::Pause)
+        );
+        assert_eq!(
+            proposal
+                .candidate()
+                .gesture(Content::Video, Gesture::DoubleClick),
+            Some(GestureAction::Fullscreen)
+        );
         for rows in [
             r#"{"video":{"middle_click":"quit"}}"#,
             r#"{"video":{"middle_click":"toggle_privacy_mode"}}"#,
@@ -228,7 +299,6 @@ mod tests {
             r#"{"video":{"middle_click":"open_file"}}"#,
             r#"{"video":{"side_buttons":"open_palette"}}"#,
             r#"{"video":{"video_wheel":"volume","video_\u0077heel":"speed"}}"#,
-            r#"{"video":{"single_click_pause":"toggle_playback","video_double_click":"toggle_fullscreen"}}"#,
             r#"{"document":{"side_buttons":"media_prev_next"}}"#,
         ] {
             let bytes =

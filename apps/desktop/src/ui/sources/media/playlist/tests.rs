@@ -173,7 +173,7 @@ fn manifest_alone_never_reads_siblings_or_stages_and_refresh_invalidates_approva
 }
 
 #[test]
-fn foreign_urls_live_playlists_and_segment_redirects_are_never_followed() {
+fn foreign_urls_truncated_vod_and_segment_redirects_are_never_followed() {
     let (scope, root) = scratch();
     let (foreign, _) = listener();
     let addr = foreign.local_addr().unwrap();
@@ -317,8 +317,6 @@ fn approved_segments_play_locally_and_release_only_after_the_decoder_has_stopped
 
 #[test]
 fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
-    use iris_app::resources::hls::LivePlan;
-
     let (scope, root) = scratch();
     let count = || fs::read_dir(scope.temporary_root()).unwrap().count();
     let before = count();
@@ -348,10 +346,10 @@ fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
         &server,
         &[(ROOT, &m_range, &m_wire)],
         || {},
-        || LivePlan::open(manifest_grant),
+        || Plan::open(manifest_grant),
     )
     .unwrap();
-    assert_eq!(plan.sequence(), 7);
+    assert_eq!(plan.live_sequence(), Some(7));
     assert_eq!(
         plan.names(),
         &[FIRST_NAME.to_owned(), SECOND_NAME.to_owned()]
@@ -368,14 +366,14 @@ fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
         .source
         .grant(ReadPurpose::Open, 0..seg2.size, seg2.expires)
         .unwrap();
-    let live = plan.approve_window(vec![h1, h2]).unwrap();
+    let live = plan.approve(vec![h1, h2]).unwrap();
     let (r1, w1) = response(FIRST);
     let (r2, w2) = response(SECOND);
     let staged = exchange_series(
         &server,
         &[(FIRST_NAME, &r1, &w1), (SECOND_NAME, &r2, &w2)],
         || {},
-        || super::super::input::prepare_live(root, Box::new(live)),
+        || super::super::input::prepare_segments(root, Box::new(live)),
     )
     .unwrap();
     let path = staged.path.clone();

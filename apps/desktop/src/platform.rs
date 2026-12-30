@@ -17,6 +17,31 @@ mod video;
 pub(crate) mod window_placement;
 pub(crate) use video::Video;
 
+/// Match the platform which sets GPUI's click_count. Called on mouse up
+/// on the main thread, so changes to system preferences apply immediately.
+pub(crate) fn double_click_interval() -> std::time::Duration {
+    use std::time::Duration;
+    #[cfg(target_os = "macos")]
+    {
+        use objc::{class, msg_send, sel, sel_impl};
+        // SAFETY: NSEvent's class method has no arguments and returns NSTimeInterval.
+        let seconds: f64 = unsafe { msg_send![class!(NSEvent), doubleClickInterval] };
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_millis(500))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: GetDoubleClickTime has no arguments or ownership requirements.
+        let millis =
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+        Duration::from_millis(u64::from(millis))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        // gpui_platform_linux 0.3 uses this interval in both X11 and Wayland.
+        Duration::from_millis(400)
+    }
+}
+
 #[cfg(feature = "devtools")]
 pub(crate) fn simulate(mode: &str) -> bool {
     std::env::var_os("IRIS_PROBE_OUTPUT").as_deref() == Some(std::ffi::OsStr::new(mode))

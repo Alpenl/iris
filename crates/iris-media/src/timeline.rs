@@ -71,11 +71,16 @@ fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
         muted: true,
         volume_boost: false,
     };
-    let player =
-        Playback::start_with_output(id, file, levels, super::VideoOutput::Software, move || {
+    let player = Playback::start_with_output(
+        id,
+        file,
+        levels,
+        crate::PlaybackOptions::new(super::VideoOutput::Software),
+        move || {
             let _ = tx.try_send(());
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let loaded = wait(&player, &rx, |u| {
         u.state.audio.is_some_and(|t| t.count == 2)
     });

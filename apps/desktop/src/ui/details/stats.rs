@@ -234,6 +234,7 @@ mod tests {
                 vo_dropped_frames: Some(1),
                 decoder_dropped_frames: Some(0),
                 audio_active: true,
+                av_sync_ms: None,
             },
             preview_active: 2,
             preview_pending: 5,

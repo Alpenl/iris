@@ -14,12 +14,12 @@ const MAX_BINDINGS: usize = 4;
 
 /// The existing keymap fields. Unknown and unavailable targets are retained
 /// for a lossless handoff, never looked up as executable commands.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bindings {
     pub scheme: Scheme,
     pub overrides: BTreeMap<String, String>,
     pub extra_bindings: BTreeMap<String, Vec<String>>,
-    /// Pointer assignments are opt-in, scoped and independent of keyboard defaults.
+    /// Each scope has a complete map. A missing gesture in it is disabled.
     pub gestures: BTreeMap<(Content, Gesture), GestureAction>,
 }
 

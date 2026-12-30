@@ -6,7 +6,7 @@ use async_channel::{Receiver, Sender};
 use gpui::Global;
 use iris_app::resources::{
     MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose,
-    hls::{LiveWindow, MAX_VOD_BYTES, Vod},
+    hls::{LiveCursor, MAX_VOD_BYTES, Segments, SplitTracks},
 };
 use iris_base::fs_util::{
     FileStamp, is_symlink_or_reparse,
@@ -122,6 +122,7 @@ pub(in crate::ui::sources) enum Failure {
     Storage(io::ErrorKind),
     Format,
     Hls,
+    Split,
 }
 
 impl From<ReadError> for Failure {
@@ -172,10 +173,16 @@ impl Failure {
                 "Could not verify or write to this session's temporary directory. Playback stopped."
             }
             (Self::Hls, false) => {
-                "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有限 TS 点播，已停止读取。"
+                "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有界 TS 流，已停止读取。"
             }
             (Self::Hls, true) => {
                 "Could not verify the HLS manifest or segments. Only bounded same-directory SHA-256 TS streams with strong revisions are supported."
+            }
+            (Self::Split, false) => {
+                "分轨校验未通过。需要同目录、摘要匹配的单视频 MP4 和单音轨 M4A 或 PCM WAV，合计不超过 16 MiB。"
+            }
+            (Self::Split, true) => {
+                "Split verification failed. Use same-folder video-only MP4 and single-track M4A or PCM WAV with matching digests, up to 16 MiB total."
             }
             (Self::Format, false) => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
             (Self::Format, true) => {
@@ -185,26 +192,42 @@ impl Failure {
     }
 }
 
+pub(super) struct Pair {
+    pub tracks: SplitTracks,
+    stage: PendingFile,
+    pub audio: PathBuf,
+    stamp: FileStamp,
+}
+
 pub(super) enum Grant {
+    Split(Box<Pair>),
     Single(ReadHandle),
-    Hls(Box<Vod>),
-    Live(Box<LiveWindow>),
+    Photo(ReadHandle),
+    Hls {
+        group: Box<Segments>,
+        live: Option<(iris_media::LiveStream, Option<Box<super::playlist::Feed>>)>,
+    },
 }
 
 impl Grant {
     pub(super) fn check(&self) -> Result<(), ReadError> {
         match self {
-            Self::Single(file) => file.check(),
-            Self::Hls(vod) => vod.check(),
-            Self::Live(live) => live.check(),
+            Self::Single(file) | Self::Photo(file) => file.check(),
+            Self::Hls { group, .. } => group.check(),
+            Self::Split(pair) => pair.tracks.check(),
         }
     }
 
     pub(super) fn revoke(&self) {
         match self {
-            Self::Single(file) => file.revoke(),
-            Self::Hls(vod) => vod.cancel(),
-            Self::Live(live) => live.cancel(),
+            Self::Single(file) | Self::Photo(file) => file.revoke(),
+            Self::Split(pair) => pair.tracks.cancel(),
+            Self::Hls { group, live } => {
+                group.cancel();
+                if let Some((stream, _)) = live {
+                    stream.cancel();
+                }
+            }
         }
     }
 }
@@ -223,12 +246,30 @@ impl Input {
         self.session.check()?;
         self.stage.check()?;
         FileStamp::verify(&self.path, Some(&self.stamp))?;
+        if let Grant::Split(pair) = &self.grant {
+            pair.stage.check()?;
+            FileStamp::verify(&pair.audio, Some(&pair.stamp))?;
+        }
         self.grant.check()?;
         Ok(())
     }
 }
 
 pub(in crate::ui::sources) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure> {
+    stage_file(root, grant, false)
+}
+
+pub(in crate::ui::sources) fn prepare_photo(
+    root: Scratch,
+    grant: ReadHandle,
+) -> Result<Input, Failure> {
+    if grant.size() > crate::ui::sources::MAX_REMOTE_THUMBNAIL_BYTES {
+        return Err(Failure::Format);
+    }
+    stage_file(root, grant, true)
+}
+
+fn stage_file(root: Scratch, grant: ReadHandle, photo: bool) -> Result<Input, Failure> {
     grant.check()?;
     let size = grant.size();
     if !matches!(size, 1..=MAX_BYTES) {
@@ -249,71 +290,110 @@ pub(in crate::ui::sources) fn prepare(root: Scratch, grant: ReadHandle) -> Resul
         let length = (size - offset).min(MAX_READ_BYTES as u64) as usize;
         let bytes = grant.read_at(offset, length)?;
         root.check()?;
-        if offset == 0 && !format::header(&bytes) {
+        if offset == 0 && !photo && !format::header(&bytes) {
             return Err(Failure::Format);
         }
         grant.check()?;
         stage.append(&bytes)?;
         root.report(stage.confirmed(), size);
     }
-    finish(root, stage, Grant::Single(grant), size)
+    finish(
+        root,
+        stage,
+        if photo {
+            Grant::Photo(grant)
+        } else {
+            Grant::Single(grant)
+        },
+        size,
+    )
 }
 
-pub(super) fn prepare_vod(root: Scratch, vod: Box<Vod>) -> Result<Input, Failure> {
-    vod.check()?;
-    let size = vod.total_bytes();
+pub(super) fn prepare_split(
+    root: Scratch,
+    tracks: SplitTracks,
+    video_digest: String,
+    audio_digest: String,
+) -> Result<Input, Failure> {
+    let total = tracks.total_bytes();
+    root.check()?;
+    let bytes = tracks.read_verified(&video_digest, &audio_digest, || {
+        root.check().map_err(|_| ReadError::Revoked)
+    });
+    root.check()?;
+    let (mut video, mut audio) = bytes.map_err(|error| match error {
+        ReadError::Changed | ReadError::InvalidResponse => Failure::Split,
+        _ => error.into(),
+    })?;
+    let size = video.len() as u64;
+    let length = audio.len() as u64;
+    if format::inspect(&mut io::Cursor::new(&mut video), size) != Some(format::Tracks::Video)
+        || format::inspect(&mut io::Cursor::new(&mut audio), length) != Some(format::Tracks::Audio)
+    {
+        return Err(Failure::Split);
+    }
+    let write = |bytes: &[u8], base: u64| -> Result<PendingFile, Failure> {
+        let mut stage = create(&root, bytes.len() as u64)?;
+        for chunk in bytes.chunks(MAX_READ_BYTES) {
+            tracks.check()?;
+            root.check()?;
+            stage.check()?;
+            stage.append(chunk)?;
+            root.report(base + stage.confirmed(), total);
+        }
+        Ok(stage)
+    };
+    let stage = write(&video, 0)?;
+    let mut second = write(&audio, size)?;
+    let (path, stamp) = second.verified_input(|| tracks.check().is_ok())?;
+    let audio = path.to_owned();
+    let pair = Pair {
+        tracks,
+        stage: second,
+        audio,
+        stamp,
+    };
+    finish(root, stage, Grant::Split(Box::new(pair)), size)
+}
+
+pub(super) fn prepare_segments(root: Scratch, group: Box<Segments>) -> Result<Input, Failure> {
+    group.check()?;
+    let size = group.total_bytes();
     if !(1..=MAX_VOD_BYTES as u64).contains(&size) {
         return Err(Failure::Hls);
     }
     let mut stage = create(&root, size)?;
-    // Vod::read verifies the content hash, exact TS structure and program
-    // of every segment. Neither a manifest nor unchecked bytes reach disk.
-    let result = vod.read_checked(
-        || root.check().is_ok() && stage.check().is_ok(),
-        |verified| root.report(verified, size),
-    );
+    let available = || root.check().is_ok() && stage.check().is_ok();
+    let verified = |n| root.report(n, size);
+    let result = if group.is_live() {
+        LiveCursor::start(&group, available, verified).map(|(cursor, bytes)| (Some(cursor), bytes))
+    } else {
+        group
+            .read_checked(available, verified)
+            .map(|bytes| (None, bytes))
+    };
     root.check()?;
     stage.check()?;
-    let bytes = result.map_err(Failure::hls)?;
+    let (cursor, bytes) = result.map_err(Failure::hls)?;
     if bytes.len() as u64 != size {
         return Err(Failure::Hls);
     }
+    // Only the approved initial window is staged. Follow-up bytes stay in
+    // the bounded decoder pipe. The manifest itself is never a decoder input.
     for chunk in bytes.chunks(MAX_READ_BYTES) {
-        vod.check()?;
+        group.check()?;
         root.check()?;
         stage.check()?;
         stage.append(chunk)?;
     }
-    drop(bytes);
-    finish(root, stage, Grant::Hls(vod), size)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn prepare_live(root: Scratch, live: Box<LiveWindow>) -> Result<Input, Failure> {
-    live.check()?;
-    let size = live.total_bytes();
-    if !(1..=MAX_VOD_BYTES as u64).contains(&size) {
-        return Err(Failure::Hls);
-    }
-    let mut stage = create(&root, size)?;
-    let result = live.read_window(
-        || root.check().is_ok() && stage.check().is_ok(),
-        |verified| root.report(verified, size),
-    );
-    root.check()?;
-    stage.check()?;
-    let bytes = result.map_err(Failure::hls)?;
-    if bytes.len() as u64 != size {
-        return Err(Failure::Hls);
-    }
-    for chunk in bytes.chunks(MAX_READ_BYTES) {
-        live.check()?;
-        root.check()?;
-        stage.check()?;
-        stage.append(chunk)?;
-    }
-    drop(bytes);
-    finish(root, stage, Grant::Live(live), size)
+    let live = cursor.map(|cursor| {
+        let (stream, writer) = iris_media::LiveStream::channel(bytes);
+        (
+            stream,
+            Some(Box::new(super::playlist::Feed { cursor, writer })),
+        )
+    });
+    finish(root, stage, Grant::Hls { group, live }, size)
 }
 
 fn create(root: &Scratch, size: u64) -> Result<PendingFile, Failure> {
@@ -449,6 +529,7 @@ mod tests {
             Failure::Storage(io::ErrorKind::StorageFull),
             Failure::Storage(io::ErrorKind::PermissionDenied),
             Failure::Hls,
+            Failure::Split,
             Failure::Format,
         ] {
             assert!(!fail.message(false).is_empty());

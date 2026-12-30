@@ -3,6 +3,8 @@
 mod format;
 mod input;
 mod playlist;
+mod split;
+pub(super) use split::Split;
 #[cfg(test)]
 mod tests;
 
@@ -10,26 +12,26 @@ use super::{Desktop, Mode, Panel, Session, http_url, message};
 use futures::{FutureExt, channel::oneshot};
 use gpui::{Context, Task, Window};
 pub(in crate::ui) use input::SourceRoot;
+#[cfg(test)]
+pub(super) use input::prepare_photo;
 pub(super) use input::{Failure, Input, MAX_BYTES, Progress, prepare as prepare_direct};
-use input::{Scratch, prepare, prepare_vod};
+use input::{Scratch, prepare, prepare_segments};
 use iris_app::{
     LoadId, OpenRequest, Phase,
     resources::{
         ReadError, ReadHandle, ReadPurpose, ReadSource,
-        hls::{Plan, Vod},
+        hls::{Plan, Segments, SplitTracks},
     },
     resume::MediaKey,
 };
-use iris_base::{
-    fs_util::new_file::PendingFile,
-    rt::{CancelCallbackRegistration, CancelToken},
-};
+use iris_base::rt::{CancelCallbackRegistration, CancelToken};
 pub(super) use playlist::{Playlist, offered};
 use std::{rc::Rc, time::Instant};
 
 enum Owner {
     Session(Box<Session>),
     Token(CancelToken),
+    Photo(crate::library::Request),
 }
 
 enum DirectOutcome {
@@ -43,6 +45,7 @@ impl Owner {
     fn revoke(self) {
         match self {
             Self::Session(session) => drop(session),
+            Self::Photo(request) => drop(request),
             Self::Token(token) => {
                 token.cancel();
             }
@@ -60,12 +63,27 @@ pub(in crate::ui) struct Playing {
 }
 
 impl Playing {
+    pub(in crate::ui) fn live(&self) -> bool {
+        matches!(self.input.grant, input::Grant::Hls { live: Some(_), .. })
+    }
+
+    pub(in crate::ui) fn kind(&self) -> iris_media::PlaybackInput {
+        match &self.input.grant {
+            input::Grant::Photo(_) => iris_media::PlaybackInput::Photo,
+            input::Grant::Split(pair) => iris_media::PlaybackInput::Split(pair.audio.clone()),
+            input::Grant::Hls {
+                live: Some((stream, _)),
+                ..
+            } => iris_media::PlaybackInput::Live(stream.clone()),
+            _ => iris_media::PlaybackInput::File,
+        }
+    }
     // Retire the permission and UI watcher immediately. The existing
     // shutdown join holds the stage until Windows releases its read handle.
-    pub(in crate::ui) fn retire(self) -> PendingFile {
+    pub(in crate::ui) fn retire(self) -> impl Send + use<> {
         self.input.grant.revoke();
         self.owner.revoke();
-        self.input.stage
+        self.input
     }
 }
 
@@ -82,7 +100,8 @@ fn withdrawal(
 enum Job {
     File(ReadHandle),
     Manifest(ReadHandle),
-    Segments(Box<Vod>),
+    Segments(Box<Segments>),
+    Split(Box<SplitTracks>, String, String),
 }
 
 enum Prepared {
@@ -99,7 +118,8 @@ impl Job {
                     .map(Prepared::Manifest)
                     .map_err(Failure::hls);
             }
-            Self::Segments(vod) => prepare_vod(root, vod)?,
+            Self::Segments(group) => prepare_segments(root, group)?,
+            Self::Split(tracks, video, audio) => input::prepare_split(root, *tracks, video, audio)?,
         };
         Ok(Prepared::Input(Box::new(input)))
     }
@@ -371,9 +391,135 @@ impl Desktop {
         self.begin_progress(request, Some(key), explicit_user, window, cx);
     }
 
+    pub(in crate::ui) fn open_album_photo(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.source_profile() else {
+            return;
+        };
+        let Some(album) = self
+            .gallery
+            .album
+            .as_ref()
+            .filter(|a| a.current(Some(profile)))
+        else {
+            return;
+        };
+        let Some(file) = album.photo(slot) else {
+            return;
+        };
+        let Some(root) = cx
+            .try_global::<SourceRoot>()
+            .and_then(|s| s.for_window(self.mode))
+        else {
+            return;
+        };
+        let Ok(grant) = album.grant(slot) else { return };
+        let rev = self.inputs.request();
+        let pending = crate::library::Request::default();
+        let token = pending.token();
+        if grant.cancel_with(&token).is_err() {
+            return;
+        }
+        self.inputs.resolving = Some(pending);
+        let (owner, drained) = oneshot::channel::<()>();
+        let work = cx
+            .background_executor()
+            .spawn(async move { (input::prepare_photo(root, grant), owner) });
+        let earlier = self.retiring.take();
+        self.retiring = Some(
+            cx.spawn(async move |_, _| {
+                let _ = drained.await;
+                if let Some(task) = earlier {
+                    task.await?;
+                }
+                Ok(())
+            })
+            .shared(),
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let (result, owner) = work.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                if !view
+                    .inputs
+                    .resolving
+                    .as_ref()
+                    .is_some_and(|r| r.owns(&token))
+                {
+                    return;
+                }
+                let Some(pending) = view.inputs.resolving.take() else {
+                    return;
+                };
+                if !view.inputs.current(rev)
+                    || view.source_profile() != Some(profile)
+                    || view.mode != Mode::Normal
+                    || view.player.phase() == Phase::Closed
+                    || view.modal_open()
+                    || view.choosing
+                    || !view
+                        .gallery
+                        .album
+                        .as_ref()
+                        .and_then(|a| a.photo(slot))
+                        .is_some_and(|p| Rc::ptr_eq(&file, &p))
+                {
+                    return;
+                }
+                let a = view.appearance;
+                let Ok(input) = result.and_then(|input| {
+                    input.check()?;
+                    Ok(input)
+                }) else {
+                    view.message = Some(a.label(
+                        "图片已更改或访问已到期，请重新选择。",
+                        "Photo changed or access expired. Select again.",
+                    ));
+                    cx.notify();
+                    return;
+                };
+                let Ok((revoke, withdrawn)) = withdrawal(&file.source) else {
+                    return;
+                };
+                view.finish_progress(cx);
+                let Some(request) = view.player.open(input.path.clone()) else {
+                    return;
+                };
+                let id = request.id();
+                view.prepare_request(&request, false, window, cx);
+                view.details.clear();
+                view.title = format!("{} · {}", file.title, a.label("远端图片", "Remote photo"));
+                view.gallery.follow(Some(slot));
+                let watch = cx.spawn_in(window, async move |weak, cx| {
+                    let _ = withdrawn.recv().await;
+                    let _ = weak.update_in(cx, |host, window, cx| {
+                        let status = host
+                            .appearance
+                            .label("已断开图库。", "Gallery disconnected.");
+                        host.stop_source_media(id, status, window, cx);
+                    });
+                });
+                view.source_playback = Some(Playing {
+                    id,
+                    profile,
+                    input,
+                    owner: Owner::Photo(pending),
+                    _revoke: revoke,
+                    _wake: watch,
+                });
+                view.start_request(request, window, cx);
+            });
+            drop(owner);
+        })
+        .detach();
+    }
+
     pub(super) fn begin_source_media(
         &mut self,
-        approve_segments: bool,
+        action: super::Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -397,7 +543,19 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let (source, job) = if approve_segments {
+        let (source, job) = if action == super::Action::ApproveSplit {
+            let Some(split) = panel.split.take() else {
+                return;
+            };
+            match split.approve(session, index) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    panel.notice = Some(error.message(a.english()));
+                    panel.mount(window, cx);
+                    return;
+                }
+            }
+        } else if action == super::Action::ApprovePlaylist {
             let (Some(playlist), Some(source)) = (panel.playlist.take(), panel.reading.clone())
             else {
                 return;
@@ -559,7 +717,7 @@ impl Desktop {
             panel.mount(window, cx);
             return;
         }
-        let input = match result {
+        let mut input = match result {
             Ok(Prepared::Input(input)) => *input,
             Ok(Prepared::Manifest(plan)) => {
                 let Some(row) = panel.selected else {
@@ -585,8 +743,16 @@ impl Desktop {
                 return;
             }
         };
-        let Some((revoke, withdrawn)) = withdrawal(&source).ok().filter(|_| input.check().is_ok())
-        else {
+        let (wake, withdrawn) = async_channel::bounded(1);
+        let notify = move || {
+            let _ = wake.try_send(());
+        };
+        let registration = match &input.grant {
+            input::Grant::Hls { group, .. } => group.on_revoke(notify),
+            input::Grant::Split(pair) => pair.tracks.on_revoke(notify),
+            _ => source.on_revoke(notify),
+        };
+        let Some(revoke) = registration.ok().filter(|_| input.check().is_ok()) else {
             panel.notice = Some(a.label(
                 "点播授权或临时文件已更改，已停止。",
                 "Playback authorization or temporary file changed. Stopped.",
@@ -618,13 +784,43 @@ impl Desktop {
         let timeout = cx
             .background_executor()
             .timer(session.expires.saturating_duration_since(Instant::now()));
+        let executor = cx.background_executor().clone();
+        let (owner, feed) = match &mut input.grant {
+            input::Grant::Hls {
+                live: Some((_, next)),
+                ..
+            } => {
+                let Some(feed) = next.take() else { return };
+                (
+                    Owner::Token(session.cancellation()),
+                    Some(feed.run(session, executor)),
+                )
+            }
+            _ => (Owner::Session(Box::new(session)), None),
+        };
         let watch = cx.spawn_in(window, async move |weak, cx| {
-            let _ = futures::future::select(Box::pin(withdrawn.recv()), timeout).await;
+            let revoked = futures::future::select(Box::pin(withdrawn.recv()), timeout);
+            let interrupted = if let Some(feed) = feed {
+                matches!(
+                    futures::future::select(revoked, Box::pin(feed)).await,
+                    futures::future::Either::Right(_)
+                )
+            } else {
+                let _ = revoked.await;
+                false
+            };
             let _ = weak.update_in(cx, |host, window, cx| {
-                let status = host.appearance.label(
-                    "来源授权已到期或撤销，已停止点播。",
-                    "Source authorization expired or was revoked. Playback stopped.",
-                );
+                let status = if interrupted {
+                    host.appearance.label(
+                        "直播更新中断或窗口不连续，已停止。请重新连接。",
+                        "Live update stopped or sequence changed. Reconnect to resume.",
+                    )
+                } else {
+                    host.appearance.label(
+                        "来源授权已到期或撤销，已停止播放。",
+                        "Source authorization expired or was revoked. Playback stopped.",
+                    )
+                };
                 host.stop_source_media(id, status, window, cx);
             });
         });
@@ -632,7 +828,7 @@ impl Desktop {
             id,
             profile,
             input,
-            owner: Owner::Session(Box::new(session)),
+            owner,
             _revoke: revoke,
             _wake: watch,
         });
@@ -682,6 +878,17 @@ impl Desktop {
             || !self.player.failed(id)
         {
             return;
+        }
+        if let Some(Playing {
+            input:
+                Input {
+                    grant: input::Grant::Photo(file),
+                    ..
+                },
+            ..
+        }) = &self.source_playback
+        {
+            self.disconnect_album(file.identity().source, window);
         }
         // Invalidate the generation first, without reporting a user stop as
         // a decoder failure. Never let a late timeout stop a replacement load.

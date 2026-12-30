@@ -201,6 +201,8 @@ impl VideoAdjustments {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoAction {
+    ZoomIn,
+    ZoomOut,
     RotateClockwise,
     RotateCounterclockwise,
     FlipHorizontal,
@@ -581,6 +583,7 @@ mod tests {
         };
         let mut snapshot = OutputSnapshot {
             devices: vec![OutputDevice {
+                fingerprint: None,
                 choice: auto,
                 label: String::new(),
             }]

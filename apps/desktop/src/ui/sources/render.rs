@@ -1,6 +1,9 @@
 //! Render only the current page. Never start a network request from render.
 use super::{Action, Desktop, PAGE, Panel, Target, archive, media};
-use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button, kit::Appearance};
+use crate::ui::{
+    ACCENT, HOVER, LINE, SECONDARY, TEXT,
+    kit::{Appearance, command_button},
+};
 use gpui::{Context, Div, Role, div, prelude::*, px, relative, rgb, rgba};
 use std::rc::Rc;
 
@@ -31,6 +34,8 @@ impl Panel {
             a.label("正在准备直链点播", "Preparing direct URL playback")
         } else if self.direct_review.is_some() {
             a.label("确认直链点播", "Confirm direct URL playback")
+        } else if self.split.is_some() {
+            a.label("分轨播放", "Split playback")
         } else if self.playlist.is_some() {
             a.label("核对 HLS 分片", "Review HLS segments")
         } else if self.reading.is_some() {
@@ -134,14 +139,35 @@ impl Panel {
             } = &item.target
         {
             let body = body.child(address(url.as_str()));
+            if let Some(split) = &self.split {
+                let body = body.child(hint(if en {
+                    format!("Video · {size} bytes")
+                } else {
+                    format!("视频 · {size} 字节")
+                }));
+                if let Some(Target::File {
+                    url,
+                    size: Some(len),
+                    ..
+                }) = split
+                    .audio
+                    .and_then(|i| session.rows().get(i))
+                    .map(|row| &row.target)
+                {
+                    return body.child(address(url.as_str())).child(hint(if en {format!("Audio · {len} bytes")}else{format!("音频 · {len} 字节")}))
+                        .child(a.label("同意后才读取并校验这两个文件，合计最多 16 MiB。临时文件仅供本次播放，任一轨撤权即一起停止并清理。","Approval reads and verifies both files, up to 16 MiB total. These temporary files are for this playback only. Revoking either stops both and cleans up."));
+                }
+                return body.child(a.label("选择同目录的单音轨 M4A 或 PCM WAV，文件名须为内容的 SHA-256。核对前不会读取。","Select a single-track M4A or PCM WAV named by its SHA-256 digest in this folder. No media read before review."));
+            }
             if let Some(playlist) = &self.playlist {
                 let mut body = body
                     .child(playlist.summary(en))
                     .child(address(session.folder().url().as_str()))
-                    .child(hint(a.label(
-                        "确认后逐段读取并核对 SHA-256，最多将 16 MiB 媒体写入本次会话的私有临时目录后播放。在来源中停止并断开、换片、退出或授权到期后清理。",
-                        "After approval, each segment is read and SHA-256 verified (up to 16 MiB total) in this session's private temp directory. Cleaned up on stop/disconnect, track change, exit, or expiry.",
-                    )));
+                    .child(hint(if playlist.live() {
+                        a.label("直播会定期重读此目录和同一清单，只读取并校验连续的新分片。每窗最多 6 段、120 秒、16 MiB，首次窗口临时写盘，后续不录制。会话最多 30 分钟、512 个对象，停止或断开即清理。","Live refreshes this folder and manifest and verifies only consecutive new segments. Up to 6 segments, 120 s and 16 MiB per window. Only the first window is staged. Session limit 30 min and 512 objects. Stop or disconnect to clean up.")
+                    } else {
+                        a.label("确认后逐段核验 SHA-256 并写入会话私有临时目录，最多 16 MiB。停止、断开、换片、退出或到期后清理。","Verify SHA-256 for each segment and stage up to 16 MiB in private temporary storage. Cleaned up on stop, disconnect, track change, exit or expiry.")
+                    }));
                 for (index, (name, bytes)) in playlist.entries().enumerate() {
                     let seg = if en {
                         format!("Segment {} · {bytes} bytes", index + 1)
@@ -218,8 +244,8 @@ impl Panel {
                     .is_some_and(|index| media::offered(session, index))
                 {
                     a.label(
-                        "首次仅读取清单，确认分片后才读取媒体。仅支持本地直连的 HLS 点播。清单最多 64 KiB，声明时长最多 30 分钟。最多 32 个同目录、按 SHA-256 命名的 TS 分片（H.264 或 AAC），每段最多 8 MiB，合计最多 16 MiB。不支持直播、加密或外部地址。",
-                        "First reads only the manifest; segments require a second approval. Supports confirmed-local HLS VOD up to 64 KiB manifest, 30 min duration, and 32 same-directory SHA-256 TS segments (8 MiB each, 16 MiB total).",
+                        "首次仅读取清单，确认后才读取分片。仅限本地直连 HLS，清单最多 64 KiB。点播最多 32 段、30 分钟，直播每窗最多 6 段、120 秒。仅同目录 SHA-256 命名的 TS，每段最多 8 MiB，合计最多 16 MiB。拒绝加密和外部地址。",
+                        "Read manifest only (64 KiB). Segments require separate approval. Local HLS VOD up to 32 segments and 30 min, live up to 6 and 120 s per window. Same-folder SHA-256 TS only, 8 MiB each and 16 MiB total. No encryption or external URLs.",
                     )
                 } else {
                     a.label(
@@ -299,8 +325,19 @@ impl Panel {
             Action::Play if self.manifest_selected() => {
                 a.label("仅读取 HLS 清单", "Read HLS manifest only")
             }
+            Action::ChooseAudio => a.label("选择独立音轨…", "Choose separate audio…"),
+            Action::ApproveSplit => a.label("允许读取两轨并播放", "Allow both tracks & play"),
             Action::Play => a.label("允许临时读取并播放", "Allow temporary playback"),
+            Action::Gallery => a.label(
+                "允许图库按需读取本目录图片（每张最多 4 MiB）",
+                "Allow on-demand gallery photos from this folder (4 MiB each)",
+            ),
             Action::Enqueue => a.label("加入下一首播放", "Queue play next"),
+            Action::ApprovePlaylist
+                if self.playlist.as_ref().is_some_and(media::Playlist::live) =>
+            {
+                a.label("允许定期刷新并播放直播", "Allow refresh & play live")
+            }
             Action::ApprovePlaylist => {
                 a.label("允许读取列出的分片并播放", "Allow listed segments & play")
             }
@@ -328,7 +365,7 @@ impl Panel {
             Action::Disconnect => a.label("断开", "Disconnect"),
             Action::Close if self.playing.is_some() => a.label("返回播放", "Return to playback"),
             Action::Close => a.label("关闭", "Close"),
-            Action::Row(index) => {
+            Action::Row(index) | Action::Audio(index) => {
                 let Some(item) = self.session.as_ref().and_then(|s| s.rows().get(index)) else {
                     return String::new();
                 };
@@ -396,14 +433,16 @@ impl Desktop {
             let controls = panel.controls.clone();
             let row = matches!(
                 action,
-                Action::Row(_) | Action::Archive(archive::Action::Row(_))
+                Action::Row(_) | Action::Audio(_) | Action::Archive(archive::Action::Row(_))
             );
             let primary = matches!(
                 action,
                 Action::Open
                     | Action::Archive(archive::Action::Approve | archive::Action::Preview)
                     | Action::Play
+                    | Action::Gallery
                     | Action::Enqueue
+                    | Action::ApproveSplit
                     | Action::ApprovePlaylist
                     | Action::Approve
                     | Action::ApproveDirectUrl

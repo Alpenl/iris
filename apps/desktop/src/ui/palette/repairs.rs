@@ -95,6 +95,7 @@ impl Review {
         let mut incomplete = false;
         for damaged in [
             DamagedFile::settings(&profile),
+            crate::ui::devices::Controls::damaged(&profile),
             crate::ui::window_placement::Layout::damaged(&profile),
             RepairTarget::damaged_startup(&profile),
         ] {
@@ -193,8 +194,8 @@ impl Desktop {
             self.appearance.label("正在检查资料", "Checking profile"),
             self.appearance
                 .label(
-                    "仅检查偏好、布局、启动记录和安装选择…",
-                    "Checking settings, layout, startup record and selections only…",
+                    "仅检查偏好、设备和手势、布局、启动记录和安装选择…",
+                    "Checking settings, devices and gestures, layout, startup record and selections only…",
                 )
                 .into(),
             Intent::Transfer(Transfer(token.clone())),

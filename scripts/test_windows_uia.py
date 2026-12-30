@@ -208,7 +208,7 @@ class WindowsUIATests(unittest.TestCase):
         for expected in ["GetForegroundWindow() == hwnd", "GetWindowThreadProcessId(hwnd, out owner)",
                          "GetClientRect(hwnd, out current)", "owner == pid", "rect.bottom < 320",
                          "Send-IrisKey 37", "Test-IrisRetired 'conflict'", "主题 OLED",
-                         "单击画面    播放或暂停 → 未设置（替换原手势）", "双击画面    未设置 → 打开命令面板",
+                         "单击画面    播放或暂停 → 未设置", "双击画面    切换全屏 → 打开命令面板（替换原手势）",
                          "Test-IrisRetired 'gesture'", "Test-IrisRange 'position'", "Wait-Iris 'advancing'",
                          "Get-ProfileResult", "Stop-Clip", "Click-Stage 1", "Click-Stage 2"]:
             self.assertIn(expected, code)
@@ -325,7 +325,7 @@ class WindowsUIATests(unittest.TestCase):
             self.assertEqual(expected.count("retired conflict rejected"), int(not importing))
             self.assertEqual(expected.count("text 主题 OLED"), int(not importing))
             self.assertEqual(expected.count("text 中键 切换静音"), int(importing))
-            self.assertEqual(expected.count("palette-apply ControlType.Button 确认应用 focus=True"), 2)
+            self.assertEqual(expected.count("palette-apply ControlType.Button 确认应用 focus=True"), 2 if importing else 3)
             probe._compare(73, "\n".join(rows), expected)
             for i in range(len(rows)):
                 for bad in (rows[:i] + rows[i + 1:], rows[:i] + rows[i:i + 1] + rows[i:],
@@ -746,6 +746,31 @@ class WindowsUIATests(unittest.TestCase):
         self.player.kill.assert_called_once_with()
         self.player.wait.assert_called()
         self.assertFalse(self.root.exists())
+
+    def test_source_probe_helper_uses_exact_zoom_palette_ids_and_bounded_window_input(self):
+        if __package__:
+            from . import probe_sources_uia as sources
+        else:
+            import probe_sources_uia as sources
+        code = sources.helper()
+        self.assertNotRegex(code, r"(?i)SendKeys|SendInput|keybd_event|RootElement|FocusedElement|"
+                                  r"SetForegroundWindow|AttachThreadInput|GetDesktopWindow|CopyFromScreen|"
+                                  r"mouse_event|SetCursorPos|GetCursorPos|EnumWindows|GetDC\(")
+        for expected in (
+            "Get-ProfileResult $page 'zoom_in' 'palette-zoom_in' '放大画面'",
+            "Get-ProfileResult $page 'zoom_out' 'palette-zoom_out' '缩小画面'",
+            "Find-IrisNode 'video-geometry'",
+            "画面 原始比例 · 119%",
+            "(Find-IrisNode 'open-palette') -and !(Find-IrisNode 'video-geometry')",
+            "Find-IrisNode 'live-elapsed'",
+            "^直播 +00:0[5-9]$",
+            "Source-Button 'stop' '^停止点播并断开$'",
+            "Wait-Iris 'photos-stopped'",
+            "throw 'album retained'",
+        ):
+            self.assertIn(expected, code)
+        self.assertNotIn("palette-row-0", code)
+        self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code]).encode("utf-16-le")) // 2, 32000)
 
 
 if __name__ == "__main__":

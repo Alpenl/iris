@@ -141,16 +141,16 @@ impl Desktop {
                 "Select a row to cycle its value in this window.",
             ),
             Page::Schemes => a.label(
-                "完整导入会替换本窗口的全部键位和手势。要保留设置，请在关闭窗口前导出。",
-                "Import replaces all shortcuts and gestures in this window. Export to keep them after closing it.",
+                "完整导入会替换本窗口的全部键位和手势。普通资料会保存手势，键位请另行导出。",
+                "Import replaces this window’s shortcuts and gestures. Regular profiles save gestures. Export to keep key assignments.",
             ),
             Page::Keys(_) => a.label(
-                "导入和导出仅限此类别。键位和手势只在本窗口生效，关闭前可导出保存。",
-                "Import and export apply to this category. Shortcuts and gestures last until this window closes. Export to keep them.",
+                "导入和导出仅限此类别。普通资料会保存手势，键位请另行导出。",
+                "Import and export apply to this category. Regular profiles save gestures. Export to keep key assignments.",
             ),
             Page::Gesture(_, _) => a.label(
-                "手势仅作用于当前窗口的媒体画面。单击和双击只能选一种。更改前可预览冲突。",
-                "Gestures apply to this window’s media area. Choose single or double click. Review conflicts before applying.",
+                "手势用于媒体画面。单击和双击可同时设置，双击时只执行双击动作。",
+                "Media gestures can include both single and double clicks. A double click runs only the double-click action.",
             ),
             Page::Editor(scope, command) => {
                 let keys = self.keymap.keys(command, scope);

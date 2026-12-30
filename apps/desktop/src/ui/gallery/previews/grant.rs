@@ -10,7 +10,7 @@ use std::{collections::HashMap, path::Path};
 
 /// Hard cap on a single remote thumbnail fetch (4 MiB). Prevents a remote
 /// source from exhausting memory or bandwidth during gallery browsing.
-pub(super) const MAX_REMOTE_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+use crate::ui::sources::MAX_REMOTE_THUMBNAIL_BYTES;
 
 pub(super) struct TilePixels {
     pub revision: Option<FileStamp>,
@@ -65,6 +65,7 @@ pub(super) fn load_remote(handle: ReadHandle, stop: &CancelToken) -> Result<Tile
     if handle.check().is_err() {
         return Err(Error::Open);
     }
+    handle.cancel_with(stop).map_err(|_| Error::Closed)?;
     let size = handle.size();
     if handle.purpose() != ReadPurpose::Open || handle.range() != (0..size) || size == 0 {
         return Err(Error::Open);
@@ -357,5 +358,67 @@ mod tests {
         queue.show(std::iter::empty());
         assert!(job_b.stop.is_cancelled() && job_c.stop.is_cancelled());
         assert!(!queue.finish(&job_c, || panic!("scrolled-out remote tile published")));
+    }
+
+    #[test]
+    fn disconnecting_remote_album_aborts_in_flight_thumbnail_get_and_blocks_follow_up_reads() {
+        use std::{
+            io::{BufRead, BufReader, ErrorKind},
+            time::{Duration, Instant},
+        };
+
+        let (server, album) = crate::ui::sources::loopback_album(&[
+            ("photo-00.png", 1024, "\"v1\""),
+            ("photo-01.png", 1024, "\"v1\""),
+        ]);
+        let in_flight = album.grant(0).unwrap();
+        let retained = album.grant(1).unwrap();
+        let stop = CancelToken::new();
+        let mut live = Some(album);
+
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| load_remote(in_flight, &stop));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        assert!(!worker.is_finished() && Instant::now() < deadline);
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("loopback accept failed: {err}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("GET /dav/photo-00.png HTTP/1.1\r\n"));
+            assert!(headers.contains("\r\nRange: bytes=0-1023\r\n"));
+
+            // Disconnect the gallery album while the GET is still open and stalled.
+            drop(live.take());
+            let started = Instant::now();
+            while !worker.is_finished() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "in-flight thumbnail GET did not cancel on album disconnect"
+                );
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            drop(reader);
+            drop(socket);
+            worker.join().unwrap()
+        });
+        assert!(matches!(result, Err(Error::Open)));
+        // Retained thumbnail handle from the disconnected album must fail
+        // immediately without contacting the server again.
+        assert!(matches!(load_remote(retained, &stop), Err(Error::Open)));
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 }

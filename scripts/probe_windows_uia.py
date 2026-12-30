@@ -100,7 +100,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
 }
 '@
 
-    function Wait-Iris($step, $read) {
+    function Wait-Iris($step, $read, $limit = 6000) {
         $script:stage = $step
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -108,7 +108,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
             $result = & $read
             if ($result) { return $result }
             Start-Sleep -Milliseconds 60
-        } while ($timer.ElapsedMilliseconds -lt 6000)
+        } while ($timer.ElapsedMilliseconds -lt $limit)
         throw 'timed out'
     }
 
@@ -942,6 +942,13 @@ SHORTCUT_ACTIONS = r"""
     $single = '视频 · 单击画面'
     $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
     $entry = Enter-Binding $keys '单击' 'gesture-single_click_pause' $single $single
+    $row = Get-ProfileResult $entry '清除此手势' 'gesture-clear' '清除此手势'
+    Invoke-IrisButton $row
+    $review = Read-KeyReview '预览快捷键更改' @(
+        '方案  Iris → Iris   ·   0 项冲突', '视频 · 单击画面    播放或暂停 → 未设置')
+    Commit-KeyReview $review
+    $entry = Get-ProfileDialog $single
+    # Clearing removes the action itself, so focus returns to search.
     $row = Get-ProfileResult $entry '播放或暂停' 'gesture-assign-toggle_playback' '播放或暂停'
     Invoke-IrisButton $row
     $review = Read-KeyReview '预览快捷键更改' @(
@@ -969,8 +976,7 @@ SHORTCUT_ACTIONS = r"""
         Invoke-IrisButton $row
         $review = Read-KeyReview '预览快捷键更改' @(
             '方案  Iris → Iris   ·   1 项冲突',
-            '视频 · 单击画面    播放或暂停 → 未设置（替换原手势）',
-            '视频 · 双击画面    未设置 → 打开命令面板')
+            '视频 · 双击画面    切换全屏 → 打开命令面板（替换原手势）')
         if ($apply) {
             Commit-KeyReview $review
         } else {
@@ -1183,8 +1189,14 @@ IMPORT_ACTIONS = r"""
         Select-Keymap $keys '视频快捷键'
         $review = Read-KeyReview '预览导入' @(
             '导入将替换视频快捷键和手势。',
-            '方案  Iris → Iris   ·   2 项冲突',
-            '视频 · 鼠标中键    未设置 → 切换静音',
+            '方案  Iris → Iris   ·   3 项冲突',
+            '视频 · 鼠标中键    切换全屏 → 切换静音（替换原手势）',
+            '视频 · 鼠标侧键    上一个或下一个媒体 → 未设置',
+            '视频 · 鼠标滚轮    调节音量 → 未设置',
+            '视频 · Ctrl / ⌘ + 滚轮    缩放画面 → 未设置',
+            '视频 · Shift + 滚轮    快退或快进 → 未设置',
+            '视频 · 单击画面    播放或暂停 → 未设置',
+            '视频 · 双击画面    切换全屏 → 未设置',
             '视频 · 显示或隐藏目录    tab    系统或界面保留',
             '视频 · 快退    left    由「播放 / 暂停」使用',
             '视频 · 播放 / 暂停    Space → ←',
@@ -1398,6 +1410,9 @@ def shortcut_observations(*, importing):
         position(2)
         start()
         result("单击", "gesture-single_click_pause", single)
+        dialog(single)
+        result("清除此手势", "gesture-clear", "清除此手势")
+        review()
         dialog(single)
         result("播放或暂停", "gesture-assign-toggle_playback", "播放或暂停")
         review()

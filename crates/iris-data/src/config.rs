@@ -548,15 +548,23 @@ impl Restore<'_> {
 
 /// One device-local checkpoint. A failing or lossy decode blocks the next
 /// publication, even if the caller still has a default layout in memory.
-pub struct WindowLayout<'a> {
+pub struct DeviceFile<'a> {
     file: Slot<'a>,
     loaded: Option<TypeId>,
 }
 
-impl<'a> WindowLayout<'a> {
-    pub fn open(profile: &'a Profile) -> io::Result<Self> {
+impl<'a> DeviceFile<'a> {
+    pub fn layout(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, LAYOUT)
+    }
+
+    pub fn controls(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, "playback-controls.json")
+    }
+
+    fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
         Ok(Self {
-            file: Slot::open(profile, LAYOUT)?,
+            file: Slot::open(profile, name)?,
             loaded: None,
         })
     }

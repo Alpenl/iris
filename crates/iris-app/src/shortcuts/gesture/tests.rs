@@ -28,20 +28,20 @@ fn private_and_reopened_windows_never_inherit_a_gesture_or_its_confirmation() {
     assert_eq!(private.confirm(proposal), Err(Error::Stale));
     let preview = normal.edit_gesture(Video, Middle, Some(Mute)).unwrap();
     normal.confirm(preview).unwrap();
-    assert_eq!(private.gesture(Video, Middle), None);
-    assert_eq!(normal.gesture(Audio, Middle), None);
+    assert_eq!(private.gesture(Video, Middle), Some(Fullscreen));
+    assert_eq!(normal.gesture(Audio, Middle), Some(Fullscreen));
     assert_eq!(normal.gesture(Video, Middle), Some(Mute));
     let pending = normal
         .edit_gesture(Video, Middle, Some(Fullscreen))
         .unwrap();
     drop(normal);
     let mut reopened = Keymap::default();
-    assert_eq!(reopened.gesture(Video, Middle), None);
+    assert_eq!(reopened.gesture(Video, Middle), Some(Fullscreen));
     assert_eq!(reopened.confirm(pending), Err(Error::Stale));
 }
 
 #[test]
-fn conflicting_clicks_require_review_and_local_reset_keeps_keyboard_and_neighboring_edits() {
+fn independent_click_edits_and_local_reset_keep_keyboard_and_neighboring_edits() {
     let mut map = Keymap::default();
     let keyboard = map
         .edit(
@@ -59,15 +59,10 @@ fn conflicting_clicks_require_review_and_local_reset_keeps_keyboard_and_neighbor
         map.confirm(map.edit_gesture(scope, slot, Some(action)).unwrap())
             .unwrap();
     }
-    let replace = map
-        .edit_gesture(Video, DoubleClick, Some(Fullscreen))
-        .unwrap();
+    let replace = map.edit_gesture(Video, DoubleClick, Some(Mute)).unwrap();
     assert_eq!(map.gesture(Video, Click), Some(Pause));
-    assert_eq!(replace.candidate().gesture(Video, Click), None);
-    assert_eq!(
-        replace.candidate().gesture(Video, DoubleClick),
-        Some(Fullscreen)
-    );
+    assert_eq!(replace.candidate().gesture(Video, Click), Some(Pause));
+    assert_eq!(replace.candidate().gesture(Video, DoubleClick), Some(Mute));
     assert_eq!(
         replace
             .gesture_changes()
@@ -101,7 +96,7 @@ fn scope_projection_cannot_retarget_or_clear_a_different_content_type() {
                 .unwrap();
         }
         let projection = map.export_for(Video).unwrap();
-        assert_eq!(projection.gestures.len(), 1);
+        assert_eq!(projection.gestures.len(), 7);
         assert!(matches!(
             map.import_for(Audio, projection.clone()),
             Err(Error::Scoped)
@@ -116,7 +111,7 @@ fn scope_projection_cannot_retarget_or_clear_a_different_content_type() {
         assert_eq!(map.gesture(Audio, Wheel), Some(Volume));
         assert_eq!(map.gesture(Image, SideButtons), Some(Media));
         let complete = map.export().unwrap();
-        assert_eq!(complete.gestures.len(), 3);
+        assert_eq!(complete.gestures.len(), 14);
         assert_eq!(
             map.import(complete.clone()).unwrap().candidate().export(),
             Ok(complete)
@@ -143,7 +138,7 @@ fn import_cannot_replace_the_photo_pinch_drag_or_bind_incompatible_actions() {
     let mut data = Bindings::default();
     data.gestures.insert((Video, Click), Pause);
     data.gestures.insert((Video, DoubleClick), Fullscreen);
-    assert!(map.import(data).is_err());
+    assert!(map.import(data).is_ok());
     assert_eq!(map.export(), Ok(Bindings::default()));
 }
 
@@ -165,4 +160,27 @@ fn every_editor_choice_maps_to_an_available_direction_without_escaping_its_scope
     assert_eq!(Seek.command(false), Command::SeekBack);
     assert_eq!(Volume.command(true), Command::VolumeUp);
     assert_eq!(Speed.command(false), Command::SpeedDown);
+}
+
+#[test]
+fn fresh_video_defaults_coexist_and_replacing_double_click_does_not_delete_pause() {
+    let mut map = Keymap::default();
+    for (gesture, action) in [
+        (Click, Pause),
+        (DoubleClick, Fullscreen),
+        (Wheel, Volume),
+        (ShiftWheel, Seek),
+        (Middle, Fullscreen),
+        (SideButtons, Media),
+    ] {
+        assert_eq!(map.gesture(Video, gesture), Some(action));
+    }
+    map.confirm(map.edit_gesture(Video, DoubleClick, Some(Mute)).unwrap())
+        .unwrap();
+    assert_eq!(map.gesture(Video, Click), Some(Pause));
+    let saved = map.export().unwrap();
+    let mut reopened = Keymap::default();
+    reopened.confirm(reopened.import(saved).unwrap()).unwrap();
+    assert_eq!(reopened.gesture(Video, Click), Some(Pause));
+    assert_eq!(reopened.gesture(Video, DoubleClick), Some(Mute));
 }

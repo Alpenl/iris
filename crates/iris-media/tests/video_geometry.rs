@@ -111,6 +111,21 @@ fn paused_transforms_redraw_real_pixels_without_moving_the_clock() {
         assert!(frame.state.paused);
         assert_eq!(frame.state.position, paused.state.position);
     }
+    send(Action::Video(ZoomIn));
+    let zoomed = wait(&|u| u.frame.is_some() && u.video.is_some_and(|v| v.zoom() > 1.));
+    let z = zoomed.video.unwrap();
+    assert_eq!(z.aspect(), Original);
+    assert!(z.adjusted());
+    let (zw, zh) = z.fit(160., 90.).unwrap();
+    assert!((zw - 150. * z.zoom()).abs() < 0.01 && (zh - 90. * z.zoom()).abs() < 0.01);
+    assert!(zoomed.state.paused);
+    assert_eq!(zoomed.state.position, paused.state.position);
+
+    send(Action::Video(ZoomOut));
+    let reset = wait(&|u| u.frame.is_some() && u.video.is_some_and(|v| !v.adjusted()));
+    assert_eq!(reset.video.unwrap().zoom(), 1.);
+    assert!(reset.state.paused);
+    assert_eq!(reset.state.position, paused.state.position);
     player.shutdown().unwrap();
     dir.close().unwrap();
 }

@@ -12,6 +12,8 @@ use std::sync::Mutex;
 mod event;
 pub mod render;
 mod reply;
+mod stream;
+pub use stream::{LiveStream, LiveWriter, Push};
 pub(crate) mod sys;
 
 pub use event::{EndReason, Event, Format, RawFrame, Value};
@@ -144,6 +146,7 @@ pub struct Mpv {
     handle: *mut sys::mpv_handle,
     wait_lock: Mutex<()>,
     event_thread: Option<Box<std::thread::Thread>>,
+    stream: Option<LiveStream>,
 }
 
 // SAFETY: libmpv documents `mpv_handle` as thread-safe across threads.
@@ -166,6 +169,7 @@ impl Mpv {
             handle,
             wait_lock: Mutex::new(()),
             event_thread: None,
+            stream: None,
         })
     }
 
@@ -623,6 +627,9 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        if let Some(stream) = &self.stream {
+            stream.cancel();
+        }
         if self.event_thread.is_some() {
             // SAFETY: unregister on the live handle before the allocation drops.
             unsafe { sys::mpv_set_wakeup_callback(self.handle, None, ptr::null_mut()) };

@@ -16,6 +16,7 @@ pub enum VideoAspect {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Transform {
     turns: u8,
+    zoom_steps: i8,
     horizontal: bool,
     vertical: bool,
     aspect: VideoAspect,
@@ -26,6 +27,8 @@ impl Transform {
         use VideoAction::*;
         use VideoAspect::*;
         match action {
+            ZoomIn => self.zoom_steps = (self.zoom_steps + 1).min(8),
+            ZoomOut => self.zoom_steps = (self.zoom_steps - 1).max(-8),
             RotateClockwise | RotateCounterclockwise => {
                 self.turns = (self.turns + if action == RotateClockwise { 1 } else { 3 }) % 4;
                 // Mirrors are chosen in display coordinates. Rotate an existing
@@ -74,7 +77,8 @@ impl VideoLayout {
         } else {
             (w as f64, h as f64)
         };
-        let (w, h) = self.fit(raw.0, raw.1).unwrap_or(raw);
+        // Viewport zoom does not change native pixels or window placement.
+        let (w, h) = self.fit_aspect(raw.0, raw.1).unwrap_or(raw);
         (w as f32, h as f32)
     }
 
@@ -104,7 +108,18 @@ impl VideoLayout {
 
     /// Center this size in the viewport and clip it for fill-crop. Overrides
     /// describe the picture before rotation, just like video-aspect-override.
+    pub fn zoom(self) -> f64 {
+        2f64.powf(f64::from(self.transform.zoom_steps) / 4.)
+    }
+
     pub fn fit(self, width: f64, height: f64) -> Option<(f64, f64)> {
+        let (w, h) = self.fit_aspect(width, height)?;
+        let factor = self.zoom();
+        let size = (w * factor, h * factor);
+        (size.0.is_finite() && size.1.is_finite()).then_some(size)
+    }
+
+    pub fn fit_aspect(self, width: f64, height: f64) -> Option<(f64, f64)> {
         use VideoAspect::*;
         if !(width.is_finite() && height.is_finite() && width > 0. && height > 0.) {
             return None;
@@ -237,6 +252,23 @@ mod tests {
             pixels(edit.layout(3, 2, -90).unwrap()),
             (2, 3, vec![6, 3, 5, 2, 4, 1])
         );
+    }
+
+    #[test]
+    fn zoom_changes_both_presentations_without_resizing_the_native_source() {
+        let mut t = Transform::default();
+        for _ in 0..4 {
+            t.apply(VideoAction::ZoomIn);
+        }
+        let layout = t.layout(160, 90, 0).unwrap();
+        assert_eq!(layout.fit(320., 180.), Some((640., 360.)));
+        assert_eq!(layout.fit_aspect(320., 180.), Some((320., 180.)));
+        assert_eq!(layout.layer(320., 180.).unwrap().0, (640., 360.));
+        assert_eq!(layout.display_pixels(), (160., 90.));
+        for _ in 0..4 {
+            t.apply(VideoAction::ZoomOut);
+        }
+        assert_eq!(t, Transform::default());
     }
 
     #[test]

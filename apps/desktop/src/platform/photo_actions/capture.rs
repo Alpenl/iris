@@ -217,7 +217,7 @@ fn frame_geometry(raster: Raster, layout: VideoLayout, viewport: [f32; 2]) -> io
         VideoAspect::FillCrop => crop_size(w, h, viewport).ok_or(ErrorKind::InvalidData)?,
         _ => {
             let (x, y) = layout
-                .fit(f64::from(w), f64::from(h))
+                .fit_aspect(f64::from(w), f64::from(h))
                 .ok_or(ErrorKind::InvalidData)?;
             (
                 x.round().clamp(1., f64::from(w)) as u32,

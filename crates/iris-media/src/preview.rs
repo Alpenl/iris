@@ -163,12 +163,24 @@ impl SoftwareResume {
         id: LoadId,
         path: PathBuf,
         levels: iris_core::AudioLevels,
+        audio: crate::AudioRoute,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Playback, Error> {
         if self.0.load == id || self.0.source.path != path {
             return Err(Error::Open);
         }
-        Playback::start_inner::<false>(id, path, levels, VideoOutput::Software, Some(self), notify)
+        Playback::start_inner::<false>(
+            id,
+            path,
+            levels,
+            crate::PlaybackOptions {
+                video: VideoOutput::Software,
+                audio,
+                input: Default::default(),
+            },
+            Some(self),
+            notify,
+        )
     }
 
     pub(super) fn position(&self) -> Duration {

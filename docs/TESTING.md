@@ -316,6 +316,46 @@ python -B scripts/probe_feedback_uia.py --bin "$dev"
 - [本机笔记与导出](ACCEPTANCE.md#m2-1f)。用含正常、缺失和损坏帧图的笔记导出至资料目录外的新 ZIP。将“未能导出的附件”中每条完整引用与 `note.json` 核对，缺失和损坏须可区分。返回后原文仍在。
 - [离线反馈](ACCEPTANCE.md#m4-2b)。确认文字和合成截图预览后，用同尺寸的另一张图替换原文件。取消导出，再次选择目录。`iris-feedback.zip` 应仅含 `iris-feedback.txt` 和 `screenshot.png`，文字与可见像素均应匹配先前预览。显式保存草稿，重启后只可恢复作者原文，不能恢复截图或附加诊断的授权。
 
+### 受控流媒体、音频路由、指针手势与远端图库
+
+以下离线单测在仓库根运行，覆盖受控 HLS 直播与分轨、音频输出策略与具名设备恢复、默认及自定义鼠标手势、作用域导入导出、视频缩放及远端图库缩略图与撤权路径。桌面目标需要对应平台的媒体依赖。
+
+```sh
+cargo test --locked --offline -p iris-app --lib -- resources::hls:: shortcuts::gesture::
+cargo test --locked --offline -p iris-media --lib -- geometry:: worker::audio_output::
+cargo test --locked --offline -p iris-media --test device_restart --test video_adjustment --test video_geometry
+cargo test --locked --offline -p iris-data --test config
+cargo test --locked --offline -p iris --bin iris -- ui::devices:: ui::output:: ui::shortcuts:: ui::sources:: ui::gallery::
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_windows_uia.py
+```
+
+本地带 `libx264` 与 `aac` 编码器的 FFmpeg 及可用音频输出（`device_restart` 另需至少一个可选非默认输出设备）可运行以下专项集成测试，全程零音量静音样本且不改动系统设置：
+
+```sh
+base="$(mktemp -d "${TMPDIR:-/tmp}/iris-stream-samples.XXXXXXXX")"
+python3 -B scripts/probe_source_samples.py "$base/media"
+IRIS_MEDIA_TEST_SAMPLES="$base/media" cargo test --locked --offline -p iris-media --test controlled_stream -- --ignored --nocapture
+cargo test --locked --offline -p iris-media --test device_restart -- --ignored --nocapture
+```
+
+- `controlled_stream` 实测两项：其一验证单视频 MP4 配对含空格、逗号与方括号路径的独立 M4A 音频共用时钟、音画偏差小于 100 毫秒且精确定位至 8 秒后仍同步；其二验证 `irislive://media` 只读管道跨过初始两段窗口继续推进至 4 段与 5.5 秒以上，关闭在 3 秒内中断等待读取并关闭写端。
+- `device_restart` 非忽略用例核对自动输出在下次加载前清除直通偏好；忽略用例核对选定具名设备与直通（在 48 kHz 静音 WAV 上进入 `PcmFallback`）跨两次独立加载保持一致，以及记住的设备失联时以静音、关闭直通与可重选菜单启动。
+
+Windows 空闲交互桌面用普通构建 `$ordinary` 运行以下六项 UIA 探针，自建临时资料与本地回环 WebDAV，不触碰真实资料、剪贴板或公网地址：
+
+```powershell
+python -B scripts/probe_sources_uia.py --bin "$ordinary" pointer
+python -B scripts/probe_sources_uia.py --bin "$ordinary" photos
+python -B scripts/probe_sources_uia.py --bin "$ordinary" split
+python -B scripts/probe_sources_uia.py --bin "$ordinary" live
+python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcuts
+python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcut-import
+```
+
+- `pointer` 核对默认单击暂停、滚轮调音量、双击全屏且不额外触发单击暂停、退出全屏，以及通过命令面板执行视频 `zoom_in` / `zoom_out`（`video-geometry` 呈现 `画面 原始比例 · 119%` 并在缩小后清除）；`--shortcuts` 与 `--shortcut-import` 另核对清除与重绑单击、保留双击并预览冲突及单类别键位/手势导入。
+- `photos` 在 96 张合成 PNG 的回环 WebDAV 目录中授权按需图库，核对首项缩略图就绪、回车打开完整图片、跳至末项 `photo-95.png` 时未预取中段 `photo-48.png` 或全目录，随后在来源页执行“停止点播并断开”（验证完整图片清除、远端图库条目归零并拒绝后续请求），最后收起图库并清理会话目录。
+- `split` 与 `live` 分别在回环 WebDAV 目录核对按 SHA-256 命名的双轨显式确认与定位、受控直播清单先读后确认与无进度条/跳转的连续推进，以及“停止点播并断开”后拒绝后续请求与临时目录清理。真实公网/NAS、物理扬声器与功放直通、非 Windows 实窗及真人读屏仍按各自平台单独留证。
+
 ### Linux 最小窗首样
 
 在 Linux x86_64 开发环境使用上文的 `$dev`。每次采集独立启动 Xvfb 和 D-Bus，Wayland 另启动嵌套 Weston。对每个后端保留两份新文件，已有文件不会被替换。

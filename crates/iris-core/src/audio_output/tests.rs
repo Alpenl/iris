@@ -29,6 +29,7 @@ fn stale_or_foreign_choices_never_resolve_by_index_alone() {
     let state = OutputSnapshot {
         devices: vec![
             OutputDevice {
+                fingerprint: None,
                 choice: DeviceChoice {
                     revision: 6,
                     index: 0,
@@ -36,6 +37,7 @@ fn stale_or_foreign_choices_never_resolve_by_index_alone() {
                 label: String::new(),
             },
             OutputDevice {
+                fingerprint: None,
                 choice,
                 label: "Speakers".into(),
             },

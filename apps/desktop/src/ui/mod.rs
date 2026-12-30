@@ -15,6 +15,7 @@ mod controls;
 use controls::inputs;
 mod culling;
 mod details;
+mod devices;
 mod document;
 mod feed;
 mod feedback;
@@ -74,6 +75,8 @@ pub(crate) struct Desktop {
     placement: window_placement::Placement,
     pub(crate) player: Player,
     media: Option<Playback>,
+    route: iris_media::AudioRoute,
+    device_controls: Option<devices::Controls>,
     #[cfg(feature = "devtools")]
     pub(crate) toggles: u32,
     #[cfg(feature = "devtools")]
@@ -139,6 +142,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Self {
         let appearance = kit::install_fonts(cx);
+        let device_controls = devices::Controls::for_window(mode, profile.as_ref(), cx);
+        let (keymap, route) = device_controls
+            .as_ref()
+            .and_then(devices::Controls::restore)
+            .unwrap_or_default();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let handle = cx.weak_entity();
@@ -194,6 +202,8 @@ impl Desktop {
             placement,
             player: Player::default(),
             media: None,
+            device_controls,
+            route,
             #[cfg(feature = "devtools")]
             toggles: 0,
             #[cfg(feature = "devtools")]
@@ -227,7 +237,7 @@ impl Desktop {
             viewer_bookmark: None,
             palette: None,
             palette_focus: tab(24),
-            keymap: Default::default(),
+            keymap,
             shortcut_keys: Default::default(),
             focus,
             open_focus: tab(0),
@@ -248,6 +258,12 @@ impl Desktop {
             diagnostics: feedback::diagnostics(mode),
             new_window_focus: tab(12),
         }
+    }
+
+    pub(super) fn live_playback(&self) -> bool {
+        self.source_playback
+            .as_ref()
+            .is_some_and(sources::Playing::live)
     }
 
     fn modal_open(&self) -> bool {
@@ -329,6 +345,7 @@ impl Desktop {
         self.transport_detach(cx);
         self.close_references(cx);
         self.gallery.cancel_previews();
+        self.gallery.album = None;
         self.document = None;
         self.sources = None;
         self.remote_queue.clear();
@@ -509,9 +526,23 @@ impl Desktop {
             recovery
                 .take(id)
                 .ok_or(Error::Open)
-                .and_then(|ticket| ticket.start(id, path, levels, notify))
+                .and_then(|ticket| ticket.start(id, path, levels, self.route, notify))
         } else {
-            Playback::start_with_output(id, path, levels, self.video.output(), notify)
+            Playback::start_with_output(
+                id,
+                path,
+                levels,
+                iris_media::PlaybackOptions {
+                    video: self.video.output(),
+                    audio: self.route,
+                    input: self
+                        .source_playback
+                        .as_ref()
+                        .map(sources::Playing::kind)
+                        .unwrap_or_default(),
+                },
+                notify,
+            )
         };
         match opened {
             Ok(media) => {

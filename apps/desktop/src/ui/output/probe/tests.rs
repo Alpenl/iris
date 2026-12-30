@@ -7,6 +7,7 @@ use iris_app::{
 fn live(revision: u64, selected: u8, count: u8) -> OutputSnapshot {
     let devices = (0..count)
         .map(|index| OutputDevice {
+            fingerprint: None,
             choice: DeviceChoice { revision, index },
             label: "private-device-name".to_owned(),
         })

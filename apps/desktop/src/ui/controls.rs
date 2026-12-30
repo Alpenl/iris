@@ -69,6 +69,19 @@ impl Slider {
     }
 }
 
+fn live_clock(a: super::kit::Appearance, elapsed: &str) -> gpui::Stateful<gpui::Div> {
+    let caption = format!("{}  {elapsed}", a.label("直播", "Live"));
+    div()
+        .id("live-elapsed")
+        .font_family(a.mono())
+        .accessibility_id("live-elapsed")
+        .role(Role::Label)
+        // AccessKit maps Role::Label's platform name (UIA Name, AT-SPI name,
+        // macOS AXValue) from `value`, ignoring `label`.
+        .aria_value(caption.clone())
+        .child(caption)
+}
+
 fn time_label(time: Duration) -> String {
     let seconds = time.as_secs();
     if seconds < 3600 {
@@ -849,26 +862,31 @@ impl Render for Desktop {
             }
         };
         let weak = cx.weak_entity();
-        let clock = div()
-            .id("jump-time")
-            .font_family(a.mono())
-            .child(elapsed.clone())
-            .when_some(state.duration, |v, _| {
-                v.role(Role::Button)
-                    .accessibility_id("jump-time")
-                    .aria_label(a.label("跳转到指定时间", "Jump to time"))
-                    .aria_value(elapsed)
-                    .track_focus(&self.timeline.jump)
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(rgba(0))
-                    .hover(|s| s.text_color(rgb(p.accent)))
-                    .focus_visible(|s| s.border_color(rgb(p.accent)))
-                    .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| jump(view, window, cx));
-                    })
-            });
+        let live = self.live_playback();
+        let clock = if live {
+            live_clock(a, &elapsed)
+        } else {
+            div()
+                .id("jump-time")
+                .font_family(a.mono())
+                .child(elapsed.clone())
+                .when_some(state.duration, |v, _| {
+                    v.role(Role::Button)
+                        .accessibility_id("jump-time")
+                        .aria_label(a.label("跳转到指定时间", "Jump to time"))
+                        .aria_value(elapsed)
+                        .track_focus(&self.timeline.jump)
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgba(0))
+                        .hover(|s| s.text_color(rgb(p.accent)))
+                        .focus_visible(|s| s.border_color(rgb(p.accent)))
+                        .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| jump(view, window, cx));
+                        })
+                })
+        };
         let navigation = self.chapter_bar(window, cx);
         let timeline = div()
             .id(&self.timeline.focus)
@@ -1097,5 +1115,26 @@ mod tests {
         invalid.size.width = px(f32::INFINITY);
         assert_eq!(fraction(px(150.), invalid), None);
         assert_eq!(time_label(Duration::from_secs(3730)), "1:02:10");
+    }
+
+    #[test]
+    fn live_clock_exposes_elapsed_text_through_accesskit_value_for_role_label() {
+        use crate::ui::kit::{Appearance, Change};
+        use gpui::Element;
+
+        let zh = Appearance::default();
+        let mut en = Appearance::default();
+        assert!(en.apply(Change::Language));
+
+        for (appearance, expected) in [(zh, "直播  00:05"), (en, "Live  00:05")] {
+            let element = live_clock(appearance, &time_label(Duration::from_secs(5)));
+            let role = element.a11y_role().expect("live-elapsed role");
+            assert_eq!(role, Role::Label);
+            let mut node = accesskit::Node::new(role);
+            element.write_a11y_info(&mut node);
+            assert_eq!(node.author_id(), Some("live-elapsed"));
+            assert_eq!(node.value(), Some(expected));
+            assert_eq!(node.label(), None);
+        }
     }
 }

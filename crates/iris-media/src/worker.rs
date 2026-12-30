@@ -25,12 +25,13 @@ use transport::Receipts;
 
 #[cfg(test)]
 fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
-    open_with_sink::<true>(levels, None)
+    open_with_sink::<true>(levels, None, &crate::PlaybackInput::File)
 }
 
 fn open_with_sink<const TIMED_NULL: bool>(
     levels: AudioLevels,
     resume: Option<Duration>,
+    input: &crate::PlaybackInput,
 ) -> iris_mpv::Result<Mpv> {
     let mut client = super::local::local_client()?;
     if let Some(position) = resume {
@@ -57,7 +58,34 @@ fn open_with_sink<const TIMED_NULL: bool>(
         // last 400 ms of a one-second loop, even with 8 kHz PCM bursts.
         client.set_option("ao-null-buffer", "0.08")?;
     }
+    match input {
+        crate::PlaybackInput::Split(audio) => {
+            // Autoload remains off. mpv lists explicitly added external files
+            // but leaves them unselected in that mode. Admission has checked
+            // that the main file has no audio and the companion has one track.
+            client.set_audio_file(audio.as_os_str())?;
+            client.set_option("aid", "1")?;
+        }
+        crate::PlaybackInput::Live(_) => {
+            for (key, value) in [
+                ("cache", "no"),
+                ("demuxer-lavf-format", "mpegts"),
+                ("demuxer-lavf-analyzeduration", "0.5"),
+                ("demuxer-lavf-probesize", "65536"),
+                ("demuxer-max-bytes", "8388608"),
+                ("demuxer-max-back-bytes", "0"),
+                ("demuxer-readahead-secs", "1"),
+                ("stream-buffer-size", "65536"),
+            ] {
+                client.set_option(key, value)?;
+            }
+        }
+        _ => {}
+    }
     client.initialize()?;
+    if let crate::PlaybackInput::Live(stream) = input {
+        client.install_live(stream.clone())?;
+    }
     client.bind_event_thread()?;
     for (i, (name, format)) in [
         ("pause", Format::Flag),
@@ -90,6 +118,12 @@ fn open_with_sink<const TIMED_NULL: bool>(
     .enumerate()
     {
         client.observe_property(i as u64 + 1, name, format)?;
+    }
+    if matches!(
+        input,
+        crate::PlaybackInput::Live(_) | crate::PlaybackInput::Split(_)
+    ) {
+        client.observe_property(1001, "avsync", Format::Double)?;
     }
     audio_output::register(&client)?;
     decoder::register(&client);
@@ -126,6 +160,9 @@ struct Observed {
     chapter_ordinal: Option<usize>,
     audio_output: bool,
     audio_samples: bool,
+    split: bool,
+    live: bool,
+    av_sync_ms: Option<i32>,
     vo_dropped_frames: Option<u64>,
     decoder_dropped_frames: Option<u64>,
     published_stats: PlaybackStats,
@@ -146,7 +183,7 @@ impl Observed {
     fn ready(&self) -> bool {
         // Album art never proves that audio started. A missing cover frame
         // must not prevent an otherwise playable song from opening.
-        if !self.loaded {
+        if !self.loaded || (self.split && (!self.had_output || self.audio_presentation())) {
             return false;
         }
         if self.audio_presentation() {
@@ -156,13 +193,20 @@ impl Observed {
         }
     }
 
-    fn refresh_output(&mut self, snapshot: OutputSnapshot) {
+    fn refresh_output(&mut self, mut snapshot: OutputSnapshot) {
         // Never offer an enumerated name or a null sink as a working route.
         self.had_output |= self.loaded
             && self.aid.is_some()
             && self.audio_samples
             && self.audio_output
-            && snapshot.actual.is_some();
+            && (snapshot.actual.is_some() || snapshot.status == OutputStatus::Reselect);
+        // The command pump rejects output writes while seeking (including
+        // the initial seek). Do not present an actionable stale menu.
+        if self.seeking && snapshot.menu().is_some() {
+            snapshot.status = OutputStatus::Waiting;
+            snapshot.selected = None;
+            snapshot.actual = None;
+        }
         if self.had_output && self.output != snapshot {
             self.state.output_menu = snapshot.menu();
             self.output = snapshot;
@@ -174,7 +218,8 @@ impl Observed {
         // After a verified audio-only load, keep its device selector live
         // through a disconnect. Opening still needs a usable first output.
         self.ready()
-            || (self.loaded
+            || (!self.split
+                && self.loaded
                 && self.audio_presentation()
                 && self.had_output
                 && matches!(
@@ -187,6 +232,7 @@ impl Observed {
         PlaybackStats {
             vo_dropped_frames: self.vo_dropped_frames,
             decoder_dropped_frames: self.decoder_dropped_frames,
+            av_sync_ms: self.av_sync_ms,
             audio_active: self.aid.is_some() && self.audio_output && self.audio_samples,
         }
     }
@@ -252,7 +298,7 @@ impl Observed {
         } else if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(15) {
             return Err(if !self.loaded {
                 Error::Open
-            } else if self.audio_presentation() {
+            } else if self.audio_presentation() || (self.split && !self.had_output) {
                 Error::Audio
             } else {
                 Error::Render
@@ -323,11 +369,18 @@ impl Observed {
                     self.state.audio_delay_ms = ms;
                 }
             }
+            ("avsync", Value::Double(v)) if v.is_finite() => {
+                self.av_sync_ms = Some((v * 1000.).round() as i32)
+            }
+            ("avsync", _) => self.av_sync_ms = None,
             ("time-pos", Value::Double(v)) => {
                 if let Ok(time) = Duration::try_from_secs_f64(v) {
                     self.state.position = time;
                 }
             }
+            // An estimated duration never enables seek or A-B on a
+            // non-seekable live pipe.
+            ("duration", _) if self.live => self.state.duration = None,
             ("duration", Value::Double(v)) => {
                 self.state.duration = Duration::try_from_secs_f64(v).ok()
             }
@@ -522,20 +575,32 @@ pub(super) fn run<const TIMED_NULL: bool>(
     }
     if let Some(resume) = &shared.resume {
         resume.verify()?;
-    } else if let Some(image) = still::load(file, &shared.stop)? {
+    } else if matches!(shared.input, crate::PlaybackInput::Photo) {
+        return still::photo(file, &shared.stop)?
+            .present(id, file, levels, shared, commands, notify);
+    } else if matches!(shared.input, crate::PlaybackInput::File)
+        && let Some(image) = still::load(file, &shared.stop)?
+    {
         return image.present(id, file, levels, shared, commands, notify);
     }
     if shared.stop.is_cancelled() {
         return Ok(());
     }
-    let path = file.to_str().ok_or(Error::Open)?;
-    if let Some(grant) = super::preview::Grant::capture(file) {
+    let path = if matches!(shared.input, crate::PlaybackInput::Live(_)) {
+        iris_mpv::LiveStream::URI
+    } else {
+        file.to_str().ok_or(Error::Open)?
+    };
+    if matches!(shared.input, crate::PlaybackInput::File)
+        && let Some(grant) = super::preview::Grant::capture(file)
+    {
         let _ = shared.preview_source.set(grant);
     }
     let client = Arc::new(
         open_with_sink::<TIMED_NULL>(
             levels,
             shared.resume.as_ref().map(|resume| resume.position()),
+            &shared.input,
         )
         .map_err(|_| Error::Decoder)?,
     );
@@ -565,9 +630,16 @@ fn pump(
     if let Some(resume) = recovery {
         resume.verify()?;
     }
+    let mut receipts = Receipts::default();
+    receipts
+        .output
+        .restore(&client, shared.audio)
+        .map_err(|_| Error::Audio)?;
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
+        split: matches!(shared.input, crate::PlaybackInput::Split(_)),
+        live: matches!(shared.input, crate::PlaybackInput::Live(_)),
         decoder: decoder::Settings::new(!software),
         adjustments: color::adjustment::Controls::open(&client, software),
         subtitles: subtitles::Subtitles::new(id, shared.subtitle_input.clone()),
@@ -576,7 +648,6 @@ fn pump(
     current.state.volume = levels.volume;
     current.state.muted = levels.muted;
     current.state.volume_boost = levels.volume_boost;
-    let mut receipts = Receipts::default();
     let mut was_visible = false;
     while !shared.stop.is_cancelled() {
         let before = (current.can_publish(), current.state);
@@ -1284,6 +1355,7 @@ mod tests {
                 vo_dropped_frames: Some(2),
                 decoder_dropped_frames: Some(5),
                 audio_active: true,
+                av_sync_ms: None,
             }
         );
         assert!(

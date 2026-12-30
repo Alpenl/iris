@@ -85,6 +85,8 @@ pub struct OutputRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutputDevice {
     pub choice: DeviceChoice,
+    /// Device-local lookup only. Never a grant, log field, label or remote ID.
+    pub fingerprint: Option<[u8; 32]>,
     /// Local menu text. Use the localized automatic label for index zero.
     pub label: String,
 }

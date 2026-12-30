@@ -395,3 +395,46 @@ fn reconfiguration_during_a_clock_read_requires_a_new_observation_batch() {
     );
     assert!(read_driver);
 }
+
+#[test]
+fn restore_strips_passthrough_on_automatic_and_mutes_missing_named_device() {
+    let client = super::super::open(0.into()).unwrap();
+    let mut auto = AudioOutput::default();
+    auto.restore(
+        &client,
+        crate::AudioRoute {
+            device: None,
+            policy: OutputPolicy {
+                channels: Channels::Surround51,
+                passthrough: Passthrough::All,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(auto.committed.policy.channels, Channels::Surround51);
+    assert_eq!(auto.committed.policy.passthrough, Passthrough::Off);
+    assert_eq!(client.get_property_string("audio-channels").unwrap(), "5.1");
+    assert_eq!(client.get_property_string("audio-spdif").unwrap(), "");
+
+    let client = super::super::open(0.into()).unwrap();
+    let mut missing = AudioOutput::default();
+    missing
+        .restore(
+            &client,
+            crate::AudioRoute {
+                device: Some([0xee; 32]),
+                policy: OutputPolicy {
+                    channels: Channels::Surround51,
+                    passthrough: Passthrough::Ac3Dts,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(missing.lost);
+    assert_eq!(missing.snapshot().status, OutputStatus::Reselect);
+    assert_eq!(missing.snapshot().policy.passthrough, Passthrough::Off);
+    assert_eq!(client.get_property_string("mute").unwrap(), "yes");
+    assert_eq!(client.get_property_string("audio-spdif").unwrap(), "");
+}

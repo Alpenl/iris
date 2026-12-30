@@ -141,6 +141,8 @@ impl Target {
             ResetSpeed => Perform(Action::SpeedPercent(100)),
             CyclePlaybackMode if queued => Operation::CycleMode,
             ToggleLoop if queued => Operation::ToggleLoop,
+            ZoomIn if video => Perform(Action::Video(VideoAction::ZoomIn)),
+            ZoomOut if video => Perform(Action::Video(VideoAction::ZoomOut)),
             CycleAspect if video => Perform(Action::Video(VideoAction::CycleAspect)),
             RotateCw if video => Perform(Action::Video(VideoAction::RotateClockwise)),
             RotateCcw if video => Perform(Action::Video(VideoAction::RotateCounterclockwise)),
@@ -239,6 +241,14 @@ mod tests {
         };
         assert!(player.observe(id, state));
         assert!(video.plan(PhotoTrash, &player, 5).is_none());
+        assert!(matches!(
+            video.plan(ZoomIn, &player, 5),
+            Some(Operation::Perform(Action::Video(VideoAction::ZoomIn)))
+        ));
+        assert!(matches!(
+            video.plan(ZoomOut, &player, 5),
+            Some(Operation::Perform(Action::Video(VideoAction::ZoomOut)))
+        ));
         assert!(matches!(
             video.plan(TakeScreenshot, &player, 5),
             Some(Operation::Screenshot)

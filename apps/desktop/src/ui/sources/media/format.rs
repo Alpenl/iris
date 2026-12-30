@@ -21,7 +21,14 @@ pub(super) fn supported(input: &mut (impl Read + Seek), size: u64) -> bool {
     inspect(input, size).is_some()
 }
 
-fn inspect(input: &mut (impl Read + Seek), size: u64) -> Option<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tracks {
+    Video,
+    Audio,
+    Multiple,
+}
+
+pub(super) fn inspect(input: &mut (impl Read + Seek), size: u64) -> Option<Tracks> {
     if input.seek(SeekFrom::End(0)).ok()? != size {
         return None;
     }
@@ -46,14 +53,14 @@ fn inspect(input: &mut (impl Read + Seek), size: u64) -> Option<()> {
             && data > 0
             && data.is_multiple_of(u32::from(channels) * 2)
             && u64::from(data) + 44 == size)
-            .then_some(());
+            .then_some(Tracks::Audio);
     }
 
     // Skip the media payload without allocating it. One bounded movie index
     // is sufficient for an ordinary, non-fragmented MP4 in either order.
     let mut offset = 0;
     let mut data = false;
-    let mut movie = false;
+    let mut movie = None;
     for _ in 0..32 {
         input.seek(SeekFrom::Start(offset)).ok()?;
         let mut head = [0; 8];
@@ -67,17 +74,16 @@ fn inspect(input: &mut (impl Read + Seek), size: u64) -> Option<()> {
             b"ftyp" if offset == 0 && (16..=256).contains(&n) && n.is_multiple_of(4) => {}
             b"mdat" if !data && n > 8 => data = true,
             b"free" | b"skip" => {}
-            b"moov" if !movie && n <= 2 * 1024 * 1024 => {
+            b"moov" if movie.is_none() && n <= 2 * 1024 * 1024 => {
                 let mut index = vec![0; n as usize - 8];
                 input.read_exact(&mut index).ok()?;
-                check_movie(&index)?;
-                movie = true;
+                movie = Some(check_movie(&index)?);
             }
             _ => return None,
         }
         offset = end;
         if offset == size {
-            return (data && movie).then_some(());
+            return movie.filter(|_| data);
         }
     }
     None
@@ -105,8 +111,9 @@ fn unique<'a>(parts: &[Atom<'a>], tag: &[u8; 4]) -> Option<&'a [u8]> {
     values.next().is_none().then_some(value)
 }
 
-fn check_movie(index: &[u8]) -> Option<()> {
+fn check_movie(index: &[u8]) -> Option<Tracks> {
     let mut tracks = 0;
+    let mut kind = None;
     for (tag, body) in atoms(index)? {
         match tag {
             b"mvhd" | b"free" | b"udta" => {}
@@ -142,10 +149,17 @@ fn check_movie(index: &[u8]) -> Option<()> {
                 {
                     return None;
                 }
+                kind = Some(if tracks > 0 {
+                    Tracks::Multiple
+                } else if handler == b"vide" {
+                    Tracks::Video
+                } else {
+                    Tracks::Audio
+                });
                 tracks += 1;
             }
             _ => return None,
         }
     }
-    (tracks > 0).then_some(())
+    kind
 }

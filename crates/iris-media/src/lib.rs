@@ -5,6 +5,7 @@
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 pub use iris_core::Receipt;
 use iris_core::{AudioLevels, Command, LoadId, State};
+pub use iris_mpv::{LiveStream, LiveWriter, Push};
 use std::{
     path::PathBuf,
     sync::{
@@ -41,6 +42,51 @@ pub enum VideoOutput {
     PreferSurface,
 }
 
+/// A preference cannot select an output by itself. A manual choice must
+/// resolve against this new client's current menu before the first sample.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioRoute {
+    pub device: Option<[u8; 32]>,
+    pub policy: iris_core::audio_output::OutputPolicy,
+}
+
+impl AudioRoute {
+    /// A system default can point to a different physical receiver at any
+    /// time. Its bitstream opt-in belongs only to the current playback.
+    pub fn for_next_load(mut self) -> Self {
+        if self.device.is_none() {
+            self.policy.passthrough = iris_core::audio_output::Passthrough::Off;
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+pub enum PlaybackInput {
+    #[default]
+    File,
+    /// A private, extensionless stage. Reject non-images without libmpv.
+    Photo,
+    Split(PathBuf),
+    Live(LiveStream),
+}
+
+pub struct PlaybackOptions {
+    pub input: PlaybackInput,
+    pub video: VideoOutput,
+    pub audio: AudioRoute,
+}
+
+impl PlaybackOptions {
+    pub fn new(video: VideoOutput) -> Self {
+        Self {
+            video,
+            audio: Default::default(),
+            input: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Frame {
     /// Packed BGRA for GPUI's single-frame image upload.
@@ -59,6 +105,8 @@ pub struct PlaybackStats {
     pub vo_dropped_frames: Option<u64>,
     pub decoder_dropped_frames: Option<u64>,
     pub audio_active: bool,
+    /// Last decoder A/V clock difference, in ms. Unknown while initializing.
+    pub av_sync_ms: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -109,6 +157,8 @@ struct Shared {
     // channel, deferred work and all unconsumed receipts together.
     outstanding: AtomicUsize,
     output: VideoOutput,
+    audio: AudioRoute,
+    input: PlaybackInput,
     resume: Option<SoftwareResume>,
     subtitle_input: worker::subtitles::SubtitleInput,
     latest: Mutex<Option<Delivery>>,
@@ -122,6 +172,8 @@ impl Shared {
     fn new(output: VideoOutput) -> Self {
         Self {
             output,
+            audio: Default::default(),
+            input: Default::default(),
             resume: None,
             subtitle_input: Default::default(),
             outstanding: AtomicUsize::new(0),
@@ -210,7 +262,13 @@ impl Playback {
         volume: u8,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_with_output(id, path, volume.into(), VideoOutput::Software, notify)
+        Self::start_with_output(
+            id,
+            path,
+            volume.into(),
+            PlaybackOptions::new(VideoOutput::Software),
+            notify,
+        )
     }
 
     /// As with `start`, notifications may only post a wakeup. Native presentation
@@ -219,10 +277,10 @@ impl Playback {
         id: LoadId,
         path: PathBuf,
         levels: AudioLevels,
-        output: VideoOutput,
+        options: PlaybackOptions,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_inner::<false>(id, path, levels, output, None, notify)
+        Self::start_inner::<false>(id, path, levels, options, None, notify)
     }
 
     /// Exercise real demux, decoding and time on builders without a device.
@@ -233,23 +291,37 @@ impl Playback {
         path: PathBuf,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_inner::<true>(id, path, 0.into(), VideoOutput::Software, None, notify)
+        Self::start_inner::<true>(
+            id,
+            path,
+            0.into(),
+            PlaybackOptions::new(VideoOutput::Software),
+            None,
+            notify,
+        )
     }
 
     fn start_inner<const TIMED_NULL: bool>(
         id: LoadId,
         path: PathBuf,
         levels: AudioLevels,
-        output: VideoOutput,
+        options: PlaybackOptions,
         resume: Option<SoftwareResume>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
         if !path.is_absolute() || path.to_str().is_none() {
             return Err(Error::Open);
         }
+        if let PlaybackInput::Split(audio) = &options.input
+            && (!audio.is_absolute() || audio.to_str().is_none() || audio == &path)
+        {
+            return Err(Error::Open);
+        }
         let shared = Arc::new(Shared {
             resume,
-            ..Shared::new(output)
+            audio: options.audio,
+            input: options.input,
+            ..Shared::new(options.video)
         });
         let inner = Arc::clone(&shared);
         let (commands, incoming) = sync_channel(COMMAND_LIMIT);
@@ -303,6 +375,9 @@ impl Playback {
     }
 
     pub fn cancel(&self) {
+        if let PlaybackInput::Live(stream) = &self.shared.input {
+            stream.cancel();
+        }
         self.shared.stop.cancel();
         self.wake();
     }
@@ -313,10 +388,7 @@ impl Playback {
     }
 
     fn join(&mut self) -> Result<(), Error> {
-        self.shared.stop.cancel();
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
-        }
+        self.cancel();
         let mut result = Ok(());
         for worker in [self.thread.take(), self.preview_worker.take()]
             .into_iter()

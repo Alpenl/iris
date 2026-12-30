@@ -142,9 +142,15 @@ impl Video {
         let mut session = Session::default();
         let id = session.begin().unwrap();
         let (tx, wake) = mpsc::sync_channel(1);
-        let player = Playback::start_with_output(id, path, 0.into(), output, move || {
-            let _ = tx.try_send(());
-        })
+        let player = Playback::start_with_output(
+            id,
+            path,
+            0.into(),
+            iris_media::PlaybackOptions::new(output),
+            move || {
+                let _ = tx.try_send(());
+            },
+        )
         .unwrap();
         let mut video = Self {
             player,

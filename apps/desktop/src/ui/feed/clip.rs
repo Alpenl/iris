@@ -211,7 +211,11 @@ impl Desktop {
             id,
             request.path().to_owned(),
             levels,
-            VideoOutput::Software,
+            iris_media::PlaybackOptions {
+                video: VideoOutput::Software,
+                audio: self.route,
+                input: Default::default(),
+            },
             move || {
                 let _ = notify.try_send(());
             },

@@ -1,6 +1,6 @@
 //! An explicit offline repair moves only a reviewed, unreadable input into
 //! a fresh private folder. Neither a failed parse nor cancellation may write.
-use super::{Config, SETTINGS, Slot, StartupFile, WindowLayout, conflict};
+use super::{Config, DeviceFile, SETTINGS, Slot, StartupFile, conflict};
 use crate::Profile;
 use iris_base::fs_util::{self, FileStamp};
 use std::{fs, io, path::PathBuf};
@@ -11,7 +11,7 @@ pub struct DamagedFile {
     original: (Vec<u8>, FileStamp),
 }
 
-impl WindowLayout<'_> {
+impl DeviceFile<'_> {
     pub fn damaged<T: serde::de::DeserializeOwned + serde::Serialize + 'static>(
         mut self,
         valid: impl FnOnce(T) -> bool,

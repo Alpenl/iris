@@ -35,6 +35,9 @@ pub(super) fn status(layout: VideoLayout) -> Option<String> {
         VideoAspect::FillCrop => "填充裁剪",
     }
     .to_owned();
+    if layout.zoom() != 1. {
+        label.push_str(&format!(" · {:.0}%", layout.zoom() * 100.));
+    }
     if layout.rotation() != 0 {
         label.push_str(&format!(" · {}°", layout.rotation()));
     }

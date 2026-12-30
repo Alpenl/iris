@@ -1,4 +1,4 @@
-//! Finite HLS playback from already approved local resources. Only the host
+//! Bounded HLS playback from already approved local resources. Only the host
 //! sees the playlist and selects each separate grant. No URL resolution,
 //! retries, speculative segment requests, cache or offline rights.
 use super::{CancelToken, Data, ReadError, ReadHandle, ReadPurpose, ReadScope, related};
@@ -87,6 +87,10 @@ impl Plan {
         }
     }
 
+    pub fn live_sequence(&self) -> Option<u64> {
+        self.playlist.live.map(|window| window.sequence)
+    }
+
     /// Declared time only. Actual media duration comes from the decoder.
     pub fn duration(&self) -> Duration {
         self.playlist.duration
@@ -94,7 +98,7 @@ impl Plan {
 
     /// After independent confirmation of every selected object and byte
     /// count. Checks the whole set before any segment can be requested.
-    pub fn approve(self, mut segments: Vec<ReadHandle>) -> Result<Vod> {
+    pub fn approve(self, mut segments: Vec<ReadHandle>) -> Result<Segments> {
         let (root, peer) = target(&self.root)?;
         let id = self.root.identity();
         let (folder, _) = root.path().rsplit_once('/').ok_or(ReadError::Denied)?;
@@ -157,7 +161,7 @@ impl Plan {
                 Instant::now(),
             )?;
         }
-        let vod = Vod {
+        let vod = Segments {
             plan: self,
             segments,
             total,
@@ -170,7 +174,7 @@ impl Plan {
 }
 
 /// Keep this guard for as long as any of the delivered bytes are in use.
-pub struct Vod {
+pub struct Segments {
     plan: Plan,
     segments: Vec<ReadHandle>,
     total: u64,
@@ -178,7 +182,11 @@ pub struct Vod {
     started: AtomicBool,
 }
 
-impl Vod {
+impl Segments {
+    pub fn is_live(&self) -> bool {
+        self.plan.playlist.live.is_some()
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.total
     }
@@ -190,6 +198,15 @@ impl Vod {
 
     pub fn is_active(&self) -> bool {
         self.check().is_ok()
+    }
+
+    pub fn on_revoke(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<iris_base::rt::CancelCallbackRegistration> {
+        self.cancel
+            .register_callback(std::sync::Arc::new(wake))
+            .map_err(|_| ReadError::Revoked)
     }
 
     pub fn cancel(&self) {
@@ -210,6 +227,24 @@ impl Vod {
         available: impl Fn() -> bool,
         mut verified: impl FnMut(u64),
     ) -> Result<Vec<u8>> {
+        if self.is_live() {
+            return Err(ReadError::Denied);
+        }
+        self.transfer(
+            0,
+            &mut transport::Transport::default(),
+            available,
+            &mut verified,
+        )
+    }
+
+    fn transfer(
+        &self,
+        skip: usize,
+        transport: &mut transport::Transport,
+        available: impl Fn() -> bool,
+        verified: &mut impl FnMut(u64),
+    ) -> Result<Vec<u8>> {
         self.check()?;
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(ReadError::Denied);
@@ -218,7 +253,7 @@ impl Vod {
             self.check()?;
             available().then_some(()).ok_or(ReadError::Revoked)
         };
-        let result = self.read_all(check, &mut verified);
+        let result = self.read_all(skip, transport, check, verified);
         if result.is_err() {
             self.cancel();
         }
@@ -227,13 +262,24 @@ impl Vod {
 
     fn read_all(
         &self,
+        skip: usize,
+        transport: &mut transport::Transport,
         check: impl Fn() -> Result<()>,
         verified: &mut impl FnMut(u64),
     ) -> Result<Vec<u8>> {
         check()?;
-        let mut bytes = Vec::with_capacity(self.total as usize);
-        let mut transport = transport::Transport::default();
-        for (segment, name) in self.segments.iter().zip(&self.plan.playlist.names) {
+        let mut bytes = Vec::with_capacity(
+            self.segments[skip..]
+                .iter()
+                .map(|s| s.size() as usize)
+                .sum(),
+        );
+        for (segment, name) in self
+            .segments
+            .iter()
+            .zip(&self.plan.playlist.names)
+            .skip(skip)
+        {
             let start = bytes.len();
             // Only the already-approved playlist supplies this digest.
             let digest = name.strip_suffix(".ts").ok_or(ReadError::Changed)?;
@@ -246,7 +292,7 @@ impl Vod {
                 &check,
             )?;
             let data = &bytes[start..];
-            transport.segment(data, || self.check())?;
+            transport.segment(data, &check)?;
             check()?;
             verified(bytes.len() as u64);
         }
@@ -265,6 +311,18 @@ pub struct SplitTracks {
 }
 
 impl SplitTracks {
+    /// Only literal content-addressed siblings, never user display names.
+    pub fn digest(leaf: &str, audio: bool) -> Option<&str> {
+        let (digest, ext) = leaf.rsplit_once('.')?;
+        (iris_core::history::valid_digest(digest)
+            && if audio {
+                matches!(ext, "m4a" | "wav")
+            } else {
+                ext == "mp4"
+            })
+        .then_some(digest)
+    }
+
     pub fn approve(mut video: ReadHandle, mut audio: ReadHandle) -> Result<Self> {
         video.check()?;
         audio.check()?;
@@ -293,7 +351,11 @@ impl SplitTracks {
         {
             let (v_url, v_peer) = target(&video)?;
             let (a_url, a_peer) = target(&audio)?;
-            if v_peer != a_peer || v_url.origin() != a_url.origin() {
+            if v_peer != a_peer
+                || v_url.origin() != a_url.origin()
+                || v_url.path().rsplit_once('/').map(|v| v.0)
+                    != a_url.path().rsplit_once('/').map(|a| a.0)
+            {
                 return Err(ReadError::Denied);
             }
         }
@@ -332,6 +394,15 @@ impl SplitTracks {
     pub fn check(&self) -> Result<()> {
         self.video.check()?;
         self.audio.check()
+    }
+
+    pub fn on_revoke(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<iris_base::rt::CancelCallbackRegistration> {
+        self.cancel
+            .register_callback(std::sync::Arc::new(wake))
+            .map_err(|_| ReadError::Revoked)
     }
 
     pub fn cancel(&self) {
@@ -377,184 +448,114 @@ impl SplitTracks {
     }
 }
 
-/// Bounded live-window HLS plan. Enforces a finite sliding window (`<= 6`
-/// segments, `<= 16 MiB`, `<= 120 s`), stops immediately on revocation or
-/// expiry, and never records or buffers unboundedly.
-pub struct LivePlan {
-    root: ReadHandle,
-    playlist: playlist::LivePlaylist,
+/// The first reviewed window owns the grant. Refreshes may only extend the
+/// same object's verified TS sequence within its original session deadline.
+/// No URL or network authority is exposed to the decoder.
+pub struct LiveCursor {
+    url: Url,
+    peer: SocketAddr,
+    id: super::ResourceId,
+    expires: Instant,
+    authority: CancelToken,
+    window: playlist::Live,
+    names: Vec<String>,
+    transport: transport::Transport,
 }
 
-impl LivePlan {
-    pub fn open(root: ReadHandle) -> Result<Self> {
-        let (url, _) = target(&root)?;
-        if !url.path().rsplit('/').next().is_some_and(|leaf| {
-            leaf.rsplit_once('.')
-                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("m3u8"))
-        }) {
-            return Err(ReadError::Denied);
-        }
-        if root.size() > MAX_MANIFEST_BYTES as u64 {
-            return Err(ReadError::LimitExceeded);
-        }
-        let playlist = playlist::parse_live(&root.read_at(0, root.size() as usize)?)?;
-        root.check()?;
-        Ok(Self { root, playlist })
-    }
-
-    pub fn sequence(&self) -> u64 {
-        self.playlist.sequence
-    }
-
-    pub fn target_duration(&self) -> Duration {
-        self.playlist.target_duration
-    }
-
-    pub fn duration(&self) -> Duration {
-        self.playlist.duration
-    }
-
-    pub fn names(&self) -> &[String] {
-        if self.root.check().is_ok() {
-            &self.playlist.names
-        } else {
-            &[]
-        }
-    }
-
-    pub fn approve_window(self, mut segments: Vec<ReadHandle>) -> Result<LiveWindow> {
-        let (root, peer) = target(&self.root)?;
-        let id = self.root.identity();
-        let (folder, _) = root.path().rsplit_once('/').ok_or(ReadError::Denied)?;
-        if segments.len() != self.playlist.names.len() {
-            return Err(ReadError::Denied);
-        }
-        let mut expires = self.root.scope.expires();
-        let mut total = 0u64;
-        for (index, (segment, name)) in segments.iter().zip(&self.playlist.names).enumerate() {
-            let (url, addr) = target(segment)?;
-            let item = segment.identity();
-            if addr != peer
-                || url.origin() != root.origin()
-                || url.path().rsplit_once('/') != Some((folder, name.as_str()))
-                || item.profile != id.profile
-                || item.source != id.source
-                || item.representation != id.representation
-                || item.object == id.object
-                || segments[..index]
-                    .iter()
-                    .any(|prior| prior.identity().object == item.object)
-            {
-                return Err(ReadError::Denied);
-            }
-            let size = segment.size();
-            if size > MAX_SEGMENT_BYTES as u64 {
-                return Err(ReadError::LimitExceeded);
-            }
-            if size == 0 || !size.is_multiple_of(transport::PACKET as u64) {
-                return Err(ReadError::InvalidResponse);
-            }
-            total += size;
-            if total > MAX_VOD_BYTES as u64 {
-                return Err(ReadError::LimitExceeded);
-            }
-            expires = expires.min(segment.scope.expires());
-        }
-        let cancel = CancelToken::new();
-        for handle in std::iter::once(&self.root).chain(&segments) {
-            handle
-                .cancel
-                .link(&cancel)
-                .map_err(|_| ReadError::Revoked)?;
-            cancel
-                .link(&handle.cancel)
-                .map_err(|_| ReadError::Revoked)?;
-        }
-        let now = Instant::now();
-        for segment in &mut segments {
-            segment.scope = ReadScope::new(
-                segment.size(),
-                segment.purpose(),
-                segment.range(),
+impl LiveCursor {
+    pub fn start(
+        group: &Segments,
+        available: impl Fn() -> bool,
+        mut verified: impl FnMut(u64),
+    ) -> Result<(Self, Vec<u8>)> {
+        let plan = &group.plan;
+        let window = plan.playlist.live.ok_or(ReadError::Denied)?;
+        let (url, peer) = target(&plan.root)?;
+        let mut transport = transport::Transport::default();
+        let bytes = group.transfer(0, &mut transport, available, &mut verified)?;
+        let expires = group.segments[0].expires();
+        Ok((
+            Self {
+                url: url.clone(),
+                peer,
+                id: *plan.root.identity(),
                 expires,
-                now,
-            )?;
-        }
-        Ok(LiveWindow {
-            plan: self,
-            segments,
-            total,
-            cancel,
-            consumed: AtomicBool::new(false),
-        })
-    }
-}
-
-/// One finite, non-recorded live window. Stops on revocation, expiry, or once
-/// its bounded segments finish; never persists or records offline.
-pub struct LiveWindow {
-    plan: LivePlan,
-    segments: Vec<ReadHandle>,
-    total: u64,
-    cancel: CancelToken,
-    consumed: AtomicBool,
-}
-
-impl LiveWindow {
-    pub fn sequence(&self) -> u64 {
-        self.plan.sequence()
+                authority: group.cancel.clone(),
+                window,
+                names: plan.playlist.names.clone(),
+                transport,
+            },
+            bytes,
+        ))
     }
 
-    pub fn total_bytes(&self) -> u64 {
-        self.total
+    pub fn interval(&self) -> Duration {
+        self.window.target
+    }
+
+    pub fn matches_manifest(&self, url: &str) -> bool {
+        url == self.url.as_str()
     }
 
     pub fn check(&self) -> Result<()> {
-        self.plan.root.check()?;
-        self.segments.iter().try_for_each(ReadHandle::check)
+        if self.authority.is_cancelled() {
+            return Err(ReadError::Revoked);
+        }
+        if Instant::now() >= self.expires {
+            return Err(ReadError::Expired);
+        }
+        Ok(())
     }
 
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    pub fn advance(&mut self, group: &Segments) -> Result<Vec<u8>> {
+        let result = self.read_next(group);
+        if result.is_err() {
+            self.authority.cancel();
+        }
+        result
     }
 
-    pub fn read_window(
-        &self,
-        available: impl Fn() -> bool,
-        mut verified: impl FnMut(u64),
-    ) -> Result<Vec<u8>> {
+    fn read_next(&mut self, group: &Segments) -> Result<Vec<u8>> {
         self.check()?;
-        if self.consumed.swap(true, Ordering::AcqRel) {
-            return Err(ReadError::Denied);
+        let plan = &group.plan;
+        let (url, peer) = target(&plan.root)?;
+        let next = plan.playlist.live.ok_or(ReadError::Changed)?;
+        let id = *plan.root.identity();
+        let names = &plan.playlist.names;
+        if url != &self.url
+            || peer != self.peer
+            || self.id.revision > id.revision
+            || (super::ResourceId {
+                revision: id.revision,
+                ..self.id
+            }) != id
+            || next.target != self.window.target
+            || group.segments[0].expires() != self.expires
+        {
+            return Err(ReadError::Changed);
         }
-        let check = || {
-            self.check()?;
-            available().then_some(()).ok_or(ReadError::Revoked)
-        };
-        let mut bytes = Vec::with_capacity(self.total as usize);
-        let mut transport = transport::Transport::default();
-        let result = (|| {
-            for (segment, name) in self.segments.iter().zip(&self.plan.playlist.names) {
-                let start = bytes.len();
-                let digest = name.strip_suffix(".ts").ok_or(ReadError::Changed)?;
-                related::append_verified(
-                    &self.plan.root,
-                    segment,
-                    digest,
-                    &mut bytes,
-                    MAX_VOD_BYTES,
-                    check,
-                )?;
-                transport.segment(&bytes[start..], || self.check())?;
-                check()?;
-                verified(bytes.len() as u64);
-            }
-            check()
-        })();
-        if let Err(err) = result {
-            self.cancel();
-            return Err(err);
+        let drop = next
+            .sequence
+            .checked_sub(self.window.sequence)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(ReadError::Changed)?;
+        let overlap = self.names.get(drop..).ok_or(ReadError::Changed)?;
+        if !names.starts_with(overlap)
+            || (id.revision == self.id.revision && (drop != 0 || names != &self.names))
+            || names[overlap.len()..]
+                .iter()
+                .any(|n| self.names.contains(n))
+        {
+            return Err(ReadError::Changed);
         }
+        self.authority
+            .link(&group.cancel)
+            .map_err(|_| ReadError::Revoked)?;
+        let bytes = group.transfer(overlap.len(), &mut self.transport, || true, &mut |_| {})?;
+        self.check()?;
+        self.id = id;
+        self.window = next;
+        self.names.clone_from(names);
         Ok(bytes)
     }
 }

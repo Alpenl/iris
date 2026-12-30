@@ -89,6 +89,33 @@ impl Model {
         self.feedback = Some(Feedback::NotQueued);
     }
 
+    pub(super) fn routing(&self) -> bool {
+        self.pending
+            .is_some_and(|c| matches!(c.action(), Action::AudioOutput(_)))
+    }
+
+    pub(super) fn confirmed_route(&self) -> Option<iris_media::AudioRoute> {
+        if !matches!(self.feedback, Some(Feedback::Confirmed)) {
+            return None;
+        }
+        let choice = self.live_device()?;
+        let device = self
+            .snapshot
+            .devices
+            .get(usize::from(choice.index))?
+            .fingerprint;
+        if device.is_some() != (choice.index != 0) {
+            return None;
+        }
+        Some(
+            iris_media::AudioRoute {
+                device,
+                policy: self.snapshot.policy,
+            }
+            .for_next_load(),
+        )
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
     }

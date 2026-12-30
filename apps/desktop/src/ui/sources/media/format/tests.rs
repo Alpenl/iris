@@ -105,3 +105,61 @@ fn both_tracks_of_the_repository_silent_aac_fixture_must_be_local() {
         assert!(!playable(&changed));
     }
 }
+
+#[test]
+fn split_stages_are_single_track_and_are_retired_as_a_pair() {
+    use super::super::input::{Failure, Grant, prepare_split};
+    use iris_app::resources::{ReadError, ReadPurpose, ReadSource, ResourceId, hls::SplitTracks};
+    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
+    use std::time::{Duration, Instant};
+    let (scope, root) = super::super::tests::scratch();
+    let local = atom(b"url ", &[0, 0, 0, 1]);
+    let make = |object, bytes: Vec<u8>| {
+        let digest = hex_encode(&content_sha256(&bytes));
+        let id = ResourceId {
+            profile: 7,
+            source: 4,
+            object,
+            revision: 1,
+            account: 0,
+            representation: 0,
+        };
+        (ReadSource::from_bytes(id, bytes.into()).no_store(), digest)
+    };
+    let grant = |file: &ReadSource| {
+        file.grant(
+            ReadPurpose::Open,
+            0..file.size(),
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap()
+    };
+    let (video, vd) = make(10, movie(&local, b"vide", b"avc1", 1));
+    let (audio, ad) = make(11, movie(&local, b"soun", b"mp4a", 1));
+    let together = SplitTracks::approve(grant(&audio), grant(&video)).unwrap();
+    assert_eq!(
+        prepare_split(root.clone(), together, ad.clone(), vd.clone()).err(),
+        Some(Failure::Split)
+    );
+    let together = SplitTracks::approve(grant(&video), grant(&audio)).unwrap();
+    let input = prepare_split(root, together, vd, ad).unwrap();
+    let Grant::Split(pair) = &input.grant else {
+        panic!()
+    };
+    let a = pair.audio.clone();
+    let v = input.path.clone();
+    assert!(a.is_file() && v.is_file() && a != v);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _wake = pair
+        .tracks
+        .on_revoke(move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+    audio.revoke_all();
+    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(input.check(), Err(Failure::Read(ReadError::Revoked)));
+    drop(input);
+    assert!(!a.exists() && !v.exists());
+    scope.finish().unwrap();
+}

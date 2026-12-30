@@ -259,17 +259,16 @@ impl Desktop {
         while let Some(job) = self.gallery.previews.queue.claim() {
             let stamps = self.gallery.source.map(|_| &self.gallery.source_stamps);
             let remote = self
-                .source_profile()
-                .zip(self.inputs.gallery_source())
-                .and_then(|(scope, browser)| {
-                    let key = browser.row(job.row.slot.checked_sub(1)?)?.media();
-                    let entry = self.remote_queue.lookup(scope, key)?;
-                    entry
-                        .grant()
-                        .ok()
-                        .map(|handle| (PathBuf::new(), Grant::Remote(handle)))
-                });
+                .gallery
+                .album
+                .as_ref()
+                .filter(|album| album.current(self.source_profile()))
+                .and_then(|album| album.grant(job.row.slot).ok())
+                .map(|handle| (PathBuf::new(), Grant::Remote(handle)));
             let Some((path, grant)) = remote.or_else(|| {
+                if self.gallery.album.is_some() {
+                    return None;
+                }
                 self.inputs
                     .gallery_batch()
                     .items()
@@ -302,6 +301,7 @@ impl Desktop {
                 let result = worker.await;
                 let _ = weak.update_in(cx, |view, window, cx| {
                     if !view.previews_enabled(window)
+                        || view.gallery_stale()
                         || !view.gallery.mount.same(&mount)
                         || !mount.contains(job.index)
                     {

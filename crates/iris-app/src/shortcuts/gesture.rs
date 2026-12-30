@@ -36,6 +36,7 @@ choices! { GestureAction {
     Media, "media_prev_next", "上一个或下一个媒体", "Previous or next media";
     Seek, "seek", "快退或快进", "Seek backward or forward";
     Volume, "volume", "调节音量", "Adjust volume";
+    Zoom, "zoom", "缩放画面", "Zoom video";
     Speed, "speed", "调节播放速度", "Adjust playback speed";
 }}
 
@@ -63,6 +64,7 @@ impl Gesture {
             }
             (Video | Audio, Self::Click) => &[Pause],
             (Video | Audio, Self::SideButtons) => &[Media, Seek, Volume],
+            (Video, Self::ControlWheel) => &[Zoom, Volume, Seek, Speed],
             (Video | Audio, Self::Wheel | Self::ControlWheel | Self::ShiftWheel) => {
                 &[Volume, Seek, Speed]
             }
@@ -71,14 +73,33 @@ impl Gesture {
             _ => &[],
         }
     }
+}
 
-    // GPUI delivers the first click before it identifies a double-click.
-    // Keep a single owner instead of guessing the OS double-click timeout.
-    fn exclusive(self) -> Option<Self> {
-        match self {
-            Self::Click => Some(Self::DoubleClick),
-            Self::DoubleClick => Some(Self::Click),
-            _ => None,
+impl Default for Bindings {
+    fn default() -> Self {
+        use Content::*;
+        use Gesture::*;
+        use GestureAction::*;
+        let mut gestures = std::collections::BTreeMap::new();
+        for scope in [Video, Audio] {
+            for (slot, action) in [
+                (Click, Pause),
+                (DoubleClick, Fullscreen),
+                (Middle, Fullscreen),
+                (SideButtons, Media),
+                (Wheel, Volume),
+                (ShiftWheel, Seek),
+            ] {
+                gestures.insert((scope, slot), action);
+            }
+        }
+        gestures.insert((Video, ControlWheel), Zoom);
+        gestures.insert((Image, SideButtons), Media);
+        Self {
+            scheme: Default::default(),
+            overrides: Default::default(),
+            extra_bindings: Default::default(),
+            gestures,
         }
     }
 }
@@ -98,13 +119,15 @@ impl GestureAction {
             Self::Seek => SeekBack,
             Self::Volume if positive => VolumeUp,
             Self::Volume => VolumeDown,
+            Self::Zoom if positive => ZoomIn,
+            Self::Zoom => ZoomOut,
             Self::Speed if positive => SpeedUp,
             Self::Speed => SpeedDown,
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GestureChange {
     pub content: Content,
     pub gesture: Gesture,
@@ -116,11 +139,7 @@ pub struct GestureChange {
 impl Bindings {
     pub(super) fn validate_gestures(&self) -> Result<(), Error> {
         for (&(scope, gesture), action) in &self.gestures {
-            if !gesture.choices(scope).contains(action)
-                || gesture
-                    .exclusive()
-                    .is_some_and(|other| self.gestures.contains_key(&(scope, other)))
-            {
+            if !gesture.choices(scope).contains(action) {
                 return Err(Error::Invalid);
             }
         }
@@ -145,9 +164,6 @@ impl Keymap {
         }
         let mut next = self.clone();
         if let Some(action) = action {
-            if let Some(other) = gesture.exclusive() {
-                next.source.gestures.remove(&(content, other));
-            }
             next.source.gestures.insert((content, gesture), action);
         } else {
             next.source.gestures.remove(&(content, gesture));
@@ -162,15 +178,12 @@ impl Keymap {
                 let before = self.gesture(content, gesture);
                 let after = next.gesture(content, gesture);
                 if before != after {
-                    let displaced = gesture
-                        .exclusive()
-                        .is_some_and(|other| next.gesture(content, other).is_some());
                     changes.push(GestureChange {
                         content,
                         gesture,
                         before,
                         after,
-                        conflict: before.is_some() && (after.is_some() || displaced),
+                        conflict: before.is_some() && after.is_some(),
                     });
                 }
             }

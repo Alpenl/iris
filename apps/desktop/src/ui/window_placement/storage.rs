@@ -4,7 +4,7 @@ use crate::startup;
 use gpui::{Global, WindowId};
 use iris_data::{
     Profile,
-    config::{Change, Config, Preferences, Revision, WindowLayout},
+    config::{Change, Config, DeviceFile, Preferences, Revision},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -157,14 +157,14 @@ impl LayoutState {
 
 /// This borrow outlives GPUI. A load error never creates a writable handle.
 pub(crate) struct Layout<'profile> {
-    store: Option<WindowLayout<'profile>>,
+    store: Option<DeviceFile<'profile>>,
     base: Option<(u64, Revision)>,
     state: LayoutState,
 }
 
 impl<'profile> Layout<'profile> {
     pub(crate) fn damaged(profile: &Profile) -> io::Result<Option<iris_data::config::DamagedFile>> {
-        WindowLayout::open(profile)?.damaged::<Snapshot>(|value| Saved::try_from(value).is_ok())
+        DeviceFile::layout(profile)?.damaged::<Snapshot>(|value| Saved::try_from(value).is_ok())
     }
 
     fn disabled() -> Self {
@@ -189,7 +189,7 @@ impl<'profile> Layout<'profile> {
         let prefs = config.preferences();
         result.state.policy = Policy::from(prefs);
         if prefs.remember_window_size {
-            let mut store = WindowLayout::open(profile)?;
+            let mut store = DeviceFile::layout(profile)?;
             let original = store.read::<Snapshot>()?.map(Saved::try_from).transpose();
             match original {
                 Ok(saved) => result.state.original = saved,
@@ -362,7 +362,7 @@ mod tests {
             layout.finish(Some(&profile), Some(&mut config)).unwrap();
         }
         assert!(
-            WindowLayout::open(&profile)
+            DeviceFile::layout(&profile)
                 .unwrap()
                 .read::<Snapshot>()
                 .unwrap()
@@ -389,7 +389,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let profile = Profile::open(parent.path(), iris_data::ProfileMode::Normal).unwrap();
         let mut config = Config::open(&profile).unwrap();
-        let mut store = WindowLayout::open(&profile).unwrap();
+        let mut store = DeviceFile::layout(&profile).unwrap();
         assert!(store.read::<Snapshot>().unwrap().is_none());
         snapshot.normal[2] = -1.;
         store.commit(&snapshot).unwrap();
@@ -415,7 +415,7 @@ mod tests {
         layout.finish(Some(&profile), Some(&mut config)).unwrap();
         assert_eq!(config.preferences().always_on_top_mode, "always");
         assert_eq!(
-            WindowLayout::open(&profile)
+            DeviceFile::layout(&profile)
                 .unwrap()
                 .read::<Snapshot>()
                 .unwrap(),

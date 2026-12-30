@@ -20,6 +20,7 @@ struct Target {
 pub(super) struct Pointer {
     press: Option<Press>,
     first: Option<Target>,
+    deferred: Option<gpui::Task<()>>,
     scroll: Option<Scroll>,
 }
 
@@ -109,10 +110,19 @@ impl Pointer {
         Some(press.action.command(forward))
     }
 
+    fn single(&mut self, target: Target, map: &Keymap) -> Option<Command> {
+        if self.first.take() != Some(target) {
+            return None;
+        }
+        map.gesture(target.content, Gesture::Click)
+            .map(|action| action.command(false))
+    }
+
     fn wheel(&mut self, target: Target, map: &Keymap, event: &ScrollEvent) -> Option<Command> {
         let previous = self.scroll.take();
         self.press = None;
         self.first = None;
+        self.deferred = None;
         if event.source != ScrollSource::Pointer
             || event.touch_phase == TouchPhase::Cancelled
             || event.alt
@@ -256,6 +266,35 @@ impl Desktop {
                     && !(view.show_lyrics() && event.button == MouseButton::Left)
                 {
                     let command = view.shortcut_keys.pointer.up(target, &view.keymap, event);
+                    if view.shortcut_keys.pointer.first == Some(target)
+                        && view.shortcut_keys.pointer.deferred.is_none()
+                    {
+                        // The second press, drag to another owner, key input, loss of
+                        // focus or a menu change drops the sole pending task. Recheck
+                        // the actual stage before dispatch, outside the mouse event.
+                        let delay = cx
+                            .background_executor()
+                            .timer(crate::platform::double_click_interval());
+                        view.shortcut_keys.pointer.deferred =
+                            Some(cx.spawn_in(window, async move |weak, cx| {
+                                delay.await;
+                                let _ = weak.update_in(cx, |view, window, cx| {
+                                    let command =
+                                        view.shortcut_keys.pointer.single(target, &view.keymap);
+                                    if let Some(command) = command
+                                        && view.stage_active(target, window)
+                                        && !view.show_lyrics()
+                                    {
+                                        view.execute_command(
+                                            command,
+                                            Some(target.owner),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }));
+                    }
                     view.stage_command(target, command, window, cx);
                 } else {
                     view.shortcut_keys.pointer = Pointer::default();

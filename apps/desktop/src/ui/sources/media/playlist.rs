@@ -3,7 +3,7 @@
 use super::{Panel, Session, input::Failure};
 use iris_app::resources::{
     ReadError, ReadPurpose, ReadSource,
-    hls::{MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_VOD_BYTES, Plan, Vod},
+    hls::{MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_VOD_BYTES, Plan, Segments},
     strong_http_revision,
 };
 use iris_plugin_host::webdav::Target;
@@ -121,6 +121,10 @@ impl Playlist {
         })
     }
 
+    pub(in crate::ui::sources) fn live(&self) -> bool {
+        self.plan.live_sequence().is_some()
+    }
+
     pub(in crate::ui::sources) fn summary(&self, english: bool) -> String {
         if english {
             format!(
@@ -152,7 +156,7 @@ impl Playlist {
         session: &mut Session,
         row: usize,
         source: &ReadSource,
-    ) -> Result<Vod, Failure> {
+    ) -> Result<Segments, Failure> {
         self.plan.check()?;
         if session.listing_id() != self.listing
             || row != self.row
@@ -161,7 +165,7 @@ impl Playlist {
         {
             return Err(ReadError::Changed.into());
         }
-        // Each selection remains bound to this session. Vod links these
+        // Each selection remains bound to this session. Segments links these
         // exact grants to the manifest so cancellation also aborts a segment.
         let mut handles = Vec::with_capacity(self.segments.len());
         for segment in self.segments {
@@ -177,5 +181,88 @@ impl Playlist {
         }
         vod.check()?;
         Ok(vod)
+    }
+}
+
+/// Run each refresh on the I/O executor with the original, non-renewable
+/// session. Re-listing can reorder the directory, so never retain row indices.
+pub(super) struct Feed {
+    pub cursor: iris_app::resources::hls::LiveCursor,
+    pub writer: iris_media::LiveWriter,
+}
+
+impl Feed {
+    fn refresh(&mut self, session: &mut Session) -> Result<Vec<u8>, Failure> {
+        self.cursor.check()?;
+        let listing = session
+            .request(session.folder().clone())
+            .and_then(|r| r.run())
+            .map_err(|_| Failure::Hls)?;
+        session.receive(listing).map_err(|_| Failure::Hls)?;
+        let mut roots =
+            session
+                .rows()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| match &item.target {
+                    Target::File { url, .. } if self.cursor.matches_manifest(url.as_str()) => {
+                        Some(i)
+                    }
+                    _ => None,
+                });
+        let row = roots.next().ok_or(Failure::Hls)?;
+        if roots.next().is_some() || !offered(session, row) {
+            return Err(Failure::Hls);
+        }
+        let file = session.open(row).map_err(|_| Failure::Hls)?;
+        let plan = Plan::open(
+            file.source
+                .grant(ReadPurpose::Open, 0..file.size, file.expires)?,
+        )?;
+        let review = Playlist::review(session, row, plan, 0)?;
+        let group = review.approve(session, row, &file.source)?;
+        Ok(self.cursor.advance(&group)?)
+    }
+
+    pub(super) async fn run(
+        mut self: Box<Self>,
+        mut session: Session,
+        executor: gpui::BackgroundExecutor,
+    ) {
+        use iris_media::Push;
+        use std::time::Duration;
+        let mut idle = 0;
+        loop {
+            executor.timer(self.cursor.interval()).await;
+            let refreshed;
+            (self, session, refreshed) = executor
+                .spawn(async move {
+                    let result = self.refresh(&mut session);
+                    (self, session, result)
+                })
+                .await;
+            let Ok(mut bytes) = refreshed else { return };
+            if bytes.is_empty() {
+                idle += 1;
+                if idle >= 3 {
+                    return;
+                }
+                continue;
+            }
+            idle = 0;
+            loop {
+                if self.cursor.check().is_err() {
+                    return;
+                }
+                match self.writer.push(bytes) {
+                    Push::Queued => break,
+                    Push::Closed => return,
+                    Push::Full(pending) => {
+                        bytes = pending;
+                        executor.timer(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
     }
 }

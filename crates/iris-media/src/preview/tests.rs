@@ -94,9 +94,15 @@ fn real_preview_decodes_a_different_frame_without_moving_the_paused_player() {
     let next = session.begin().unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     let resumed = checked
-        .start(next, original.clone(), 50.into(), move || {
-            let _ = tx.try_send(());
-        })
+        .start(
+            next,
+            original.clone(),
+            50.into(),
+            Default::default(),
+            move || {
+                let _ = tx.try_send(());
+            },
+        )
         .unwrap();
     rx.recv_timeout(Duration::from_secs(4)).unwrap();
     let first = resumed.take().unwrap().unwrap();
@@ -125,17 +131,27 @@ fn recovery_cannot_start_a_replaced_original_or_reuse_its_load() {
             position: Duration::from_millis(3100),
         })
     };
-    assert!(offer().start(id, path.clone(), 50.into(), || {}).is_err());
+    assert!(
+        offer()
+            .start(id, path.clone(), 50.into(), Default::default(), || {})
+            .is_err()
+    );
     let next = session.begin().unwrap();
     assert!(
         offer()
-            .start(next, dir.path().join("other.mkv"), 50.into(), || {})
+            .start(
+                next,
+                dir.path().join("other.mkv"),
+                50.into(),
+                Default::default(),
+                || {}
+            )
             .is_err()
     );
     fs::write(&path, b"changed").unwrap();
     let (send, wake) = mpsc::sync_channel(1);
     let playback = offer()
-        .start(next, path, 50.into(), move || {
+        .start(next, path, 50.into(), Default::default(), move || {
             let _ = send.try_send(());
         })
         .unwrap();

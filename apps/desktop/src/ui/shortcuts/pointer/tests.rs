@@ -175,3 +175,128 @@ fn a_trackpad_swipe_is_one_step_only_after_uncancelled_release_on_the_same_targe
         assert_eq!(pointer.wheel(current, &map, &event(phase)), None);
     }
 }
+
+#[test]
+fn a_single_pause_waits_for_the_deadline_and_never_follows_fullscreen_or_cancellation() {
+    let mut player = Player::default();
+    let a = target(&mut player);
+    let b = target(&mut player);
+    let mut keys = super::super::WindowKeys::default();
+    let map = Keymap::default();
+    let (d1, u1) = click(MouseButton::Left, 1);
+    let (d2, u2) = click(MouseButton::Left, 2);
+    let first = |p: &mut Pointer| {
+        p.down(a, &map, &d1);
+        assert_eq!(p.up(a, &map, &u1), None);
+    };
+    first(&mut keys.pointer);
+    assert_eq!(keys.pointer.single(a, &map), Some(Command::TogglePause));
+    assert_eq!(keys.pointer.single(a, &map), None);
+    first(&mut keys.pointer);
+    keys.pointer.down(a, &map, &d2);
+    assert_eq!(keys.pointer.single(a, &map), None);
+    assert_eq!(
+        keys.pointer.up(a, &map, &u2),
+        Some(Command::ToggleFullscreen)
+    );
+    assert_eq!(keys.pointer.single(a, &map), None);
+    first(&mut keys.pointer);
+    keys.clear();
+    assert_eq!(keys.pointer.single(a, &map), None);
+    first(&mut keys.pointer);
+    assert_eq!(keys.pointer.single(b, &map), None);
+    let mut immediate = Keymap::default();
+    immediate
+        .confirm(
+            immediate
+                .edit_gesture(Content::Video, Gesture::DoubleClick, None)
+                .unwrap(),
+        )
+        .unwrap();
+    keys.pointer.down(a, &immediate, &d1);
+    assert_eq!(
+        keys.pointer.up(a, &immediate, &u1),
+        Some(Command::TogglePause)
+    );
+}
+
+#[test]
+fn default_ctrl_and_cmd_wheel_map_to_video_zoom_and_respect_host_and_content() {
+    use iris_app::shortcuts::{Host, Scheme};
+
+    let mut player = Player::default();
+    let owner = player.open("clip.mp4".into()).unwrap().id();
+    let video = Target {
+        owner,
+        content: Content::Video,
+    };
+    let audio = Target {
+        owner,
+        content: Content::Audio,
+    };
+    let mut pointer = Pointer::default();
+
+    for host in [Host::Other, Host::Mac] {
+        let map = Keymap::new(host, Scheme::Iris);
+        let ctrl_up = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ctrl_down = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..ctrl_up.clone()
+        };
+        assert_eq!(pointer.wheel(video, &map, &ctrl_up), Some(Command::ZoomIn));
+        assert_eq!(
+            pointer.wheel(video, &map, &ctrl_down),
+            Some(Command::ZoomOut)
+        );
+        // Audio has no default Ctrl/Cmd+wheel zoom binding.
+        assert_eq!(pointer.wheel(audio, &map, &ctrl_up), None);
+
+        let cmd_up = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let expected_cmd = (host == Host::Mac).then_some(Command::ZoomIn);
+        assert_eq!(pointer.wheel(video, &map, &cmd_up), expected_cmd);
+
+        // Both Ctrl and Cmd held together is ambiguous and ignored.
+        let both = ScrollEvent {
+            modifiers: Modifiers {
+                control: true,
+                platform: true,
+                ..Default::default()
+            },
+            ..ctrl_up.clone()
+        };
+        assert_eq!(pointer.wheel(video, &map, &both), None);
+    }
+
+    // Clearing the default ControlWheel gesture disables video zoom wheel.
+    let mut cleared = Keymap::default();
+    cleared
+        .confirm(
+            cleared
+                .edit_gesture(Content::Video, Gesture::ControlWheel, None)
+                .unwrap(),
+        )
+        .unwrap();
+    let ctrl_up = ScrollEvent {
+        delta: ScrollDelta::Lines(point(0., 1.)),
+        modifiers: Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(pointer.wheel(video, &cleared, &ctrl_up), None);
+}

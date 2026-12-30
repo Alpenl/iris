@@ -392,7 +392,7 @@ fn exporting_a_scoped_edit_never_changes_an_unrelated_window_or_content() {
     let mut map = Keymap::default();
     set(&mut map, TogglePause, Video, "f10");
     assert_eq!(map.export(), Err(Error::Scoped));
-    assert_eq!(map.export_for(Audio).unwrap(), Bindings::default());
+    assert_eq!(map.export_for(Audio), Keymap::default().export_for(Audio));
     let video = map.export_for(Video).unwrap();
     assert_eq!(video.overrides["toggle_pause"], "f10");
     assert_eq!(route(&map, Video, "f10"), Route::Command(TogglePause));
@@ -452,7 +452,7 @@ fn switching_schemes_never_grows_a_four_key_row_past_the_import_limit() {
 
 #[test]
 fn explicit_content_import_cannot_replace_unknown_targets_or_neighboring_edits() {
-    let mut imported = Bindings::default();
+    let mut imported = Keymap::default().export_for(Video).unwrap();
     imported
         .overrides
         .insert("toggle_pause".into(), "f8".into());

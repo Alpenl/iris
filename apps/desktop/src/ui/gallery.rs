@@ -100,6 +100,7 @@ pub(super) struct Gallery {
     rows: Rows,
     marks: marks::State,
     slides: slideshow::Slideshow,
+    pub(in crate::ui) album: Option<super::sources::Album>,
     source: Option<local::Source>,
     source_stamps: crate::library::PreviewStamps,
     next_id: u64,
@@ -125,6 +126,7 @@ impl Gallery {
             rows: Rows::default(),
             marks: marks::State::default(),
             slides: slideshow::Slideshow::default(),
+            album: None,
             source: None,
             source_stamps: Default::default(),
             next_id: 0,
@@ -192,6 +194,7 @@ impl Gallery {
         target: Option<usize>,
         window: &mut Window,
     ) {
+        self.album = None;
         self.lists.view = None;
         self.collection = None;
         self.marks = marks::State::default();
@@ -239,13 +242,25 @@ impl Gallery {
         }
     }
 
-    fn unmount(&mut self, reason: Hide, window: &mut Window) {
+    fn unmount(&mut self, reason: Hide, window: &mut Window) -> bool {
         self.lists.view = None;
         self.collection = None;
         self.mount = Mount::default();
         match reason {
-            Hide::Switch => self.previews.suspend(window),
-            Hide::Close => self.previews.clear(window),
+            Hide::Switch => {
+                self.previews.suspend(window);
+                false
+            }
+            Hide::Close => {
+                self.previews.clear(window);
+                if self.album.take().is_some() {
+                    self.rows = Rows::default();
+                    self.invalid = false;
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -320,6 +335,85 @@ impl Gallery {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn disconnect_album(&mut self, source: u64, window: &mut Window) {
+        if self
+            .gallery
+            .album
+            .as_ref()
+            .is_some_and(|a| a.id() == source)
+        {
+            self.inputs.stop();
+            self.gallery.bind(None, None, None, window);
+        }
+    }
+
+    pub(in crate::ui) fn present_album(
+        &mut self,
+        mut album: super::sources::Album,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != crate::startup::Mode::Normal
+            || !album.current(self.source_profile())
+            || !self.gallery_enabled()
+        {
+            return;
+        }
+        self.hide_filmstrip(Hide::Switch, window, cx);
+        self.inputs.stop();
+        // Discard the previous browsing grant only. In particular, no
+        // remote slot is a path, a local row or an automatic playback queue.
+        self.accept_inputs(LocalBatch::default(), window, cx);
+        let id = album.id();
+        let timer = cx.background_executor().timer(
+            album
+                .expires()
+                .saturating_duration_since(std::time::Instant::now()),
+        );
+        album.deadline = Some(cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                if view.gallery.album.as_ref().is_some_and(|a| a.id() == id) {
+                    view.disconnect_album(id, window);
+                    view.message = Some(view.appearance.label(
+                        "图库访问已到期，请重新选择来源。",
+                        "Gallery access expired. Select the source again.",
+                    ));
+                    cx.notify();
+                }
+            });
+        }));
+        let gallery = &mut self.gallery;
+        gallery.rows = Rows::default();
+        let rows = (0..album.len())
+            .map(|slot| {
+                gallery.next_id += 1;
+                Row {
+                    id: gallery.next_id,
+                    slot,
+                    photo: true,
+                }
+            })
+            .collect();
+        gallery.bind(
+            Some(local::Snapshot {
+                rows,
+                partial: false,
+            }),
+            None,
+            None,
+            window,
+        );
+        gallery.album = Some(album);
+        if let Some(panel) = &mut gallery.panel {
+            panel.preview = false;
+            window.focus(&panel.list, cx);
+        } else {
+            self.show_gallery(Show::Command, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn directory_available(&self) -> bool {
         !self.choosing && self.player.phase() != Phase::Closed
     }
@@ -330,6 +424,11 @@ impl Desktop {
 
     fn gallery_stale(&self) -> bool {
         self.gallery.invalid
+            || self
+                .gallery
+                .album
+                .as_ref()
+                .is_some_and(|a| !a.current(self.source_profile()))
             || match (self.gallery.source, self.inputs.gallery_source()) {
                 (None, None) => false,
                 (Some(grant), Some(browser)) => {
@@ -403,7 +502,9 @@ impl Desktop {
         let Some(panel) = self.gallery.panel.take() else {
             return;
         };
-        self.gallery.unmount(reason, window);
+        if self.gallery.unmount(reason, window) {
+            self.inputs.stop();
+        }
         self.gallery.cancel_drag(cx);
         if focused {
             self.gallery.resume_button = panel
@@ -591,7 +692,9 @@ impl Desktop {
         if !pick.opens() || self.pick_slide(row, window, cx) {
             return;
         }
-        if let Some(selected) = selection {
+        if self.gallery.album.is_some() {
+            self.open_album_photo(row.slot, window, cx);
+        } else if let Some(selected) = selection {
             self.open_source_row(row.slot, selected, window, cx);
         } else {
             self.open_gallery_row(row.slot, window, cx);

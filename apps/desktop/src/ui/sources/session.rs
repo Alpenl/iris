@@ -200,6 +200,10 @@ impl Session {
         matches!(self.destination, HttpDestination::ConfirmedLocal(_))
     }
 
+    pub(super) fn cancellation(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }

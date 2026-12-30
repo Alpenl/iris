@@ -235,6 +235,12 @@ impl ReadHandle {
         self.cancel.cancel();
     }
 
+    /// Withdraw only this read (e.g. a scrolled-out thumbnail). The
+    /// source and other grants remain live for a subsequent visible row.
+    pub fn cancel_with(&self, consumer: &CancelToken) -> Result<(), ReadError> {
+        consumer.link(&self.cancel).map_err(|_| ReadError::Revoked)
+    }
+
     pub(crate) fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
     }

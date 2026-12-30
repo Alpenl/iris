@@ -1,4 +1,4 @@
-use iris_base::text::has_control_or_bidi;
+use iris_base::{fs_util::new_file::content_sha256, text::has_control_or_bidi};
 use iris_core::audio_output::{DeviceChoice, OutputDevice};
 use std::sync::{
     Arc,
@@ -47,6 +47,18 @@ impl Devices {
         (self.menu.get(i)?.choice == token).then(|| self.names[i].as_str())
     }
 
+    pub(super) fn match_saved(&self, digest: [u8; 32]) -> Option<&str> {
+        let mut matches = self
+            .menu
+            .iter()
+            .filter(|row| row.fingerprint == Some(digest));
+        let row = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.resolve(row.choice)
+    }
+
     pub(super) fn find(&self, name: &str) -> Option<DeviceChoice> {
         self.names
             .iter()
@@ -90,6 +102,7 @@ impl Devices {
             .into_iter()
             .enumerate()
             .map(|(index, label)| OutputDevice {
+                fingerprint: (index != 0).then(|| content_sha256(self.names[index].as_bytes())),
                 choice: DeviceChoice {
                     revision,
                     index: index as u8,
@@ -147,4 +160,18 @@ mod tests {
         assert_eq!(devices.find(&oversized), None);
         assert_eq!(devices.find("alsa/63"), None);
     }
+}
+
+#[test]
+fn remembered_device_is_matched_in_the_new_menu_never_by_index_or_display_text() {
+    let mut devices = Devices::default();
+    devices.replace([("wasapi/one", "USB"), ("wasapi/two", "USB")].into_iter());
+    let key = devices.menu[1].fingerprint.unwrap();
+    let stale = devices.menu[1].choice;
+    assert_eq!(devices.menu[0].fingerprint, None);
+    devices.replace([("wasapi/two", "USB"), ("wasapi/one", "Renamed")].into_iter());
+    assert_eq!(devices.resolve(stale), None);
+    assert_eq!(devices.match_saved(key), Some("wasapi/one"));
+    devices.replace([("wasapi/two", "USB")].into_iter());
+    assert_eq!(devices.match_saved(key), None);
 }

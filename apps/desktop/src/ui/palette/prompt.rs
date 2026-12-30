@@ -238,11 +238,28 @@ impl Desktop {
             return;
         }
         if commit && let Intent::Review(preview) = prompt.intent {
+            let gestures = preview.gesture_changes().to_vec();
             status = Some(match self.keymap.confirm(preview) {
                 Ok(()) => {
                     self.shortcut_keys.clear();
-                    self.appearance
-                        .label("已应用到当前窗口。", "Applied to this window.")
+                    if !gestures.is_empty()
+                        && let Some(controls) = &self.device_controls
+                    {
+                        if controls.gestures(&gestures) {
+                            self.appearance.label(
+                                "已应用。普通窗口退出时保存手势。",
+                                "Applied. Gestures will be saved on normal exit.",
+                            )
+                        } else {
+                            self.appearance.label(
+                                "其他窗口已更改手势。本次只用于当前窗口。",
+                                "Gestures changed in another window. Applied here only.",
+                            )
+                        }
+                    } else {
+                        self.appearance
+                            .label("已应用到当前窗口。", "Applied to this window.")
+                    }
                 }
                 Err(error) => edit_error(self.appearance, error),
             });
@@ -387,8 +404,8 @@ impl Desktop {
                     )
                 } else {
                     a.label(
-                        "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
-                        "Use ↑ or ↓ to review. Tab to Apply. Changes affect this window only.",
+                        "上下键滚动，Tab 移至确认按钮。键位用于当前窗口，普通资料会保存手势。",
+                        "Use ↑ or ↓ to review. Tab to Apply. Keys are window-local. Regular profiles save gestures.",
                     )
                 };
                 v.child(div().text_color(rgb(colors.muted)).child(hint))

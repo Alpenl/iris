@@ -149,6 +149,14 @@ impl Still {
 }
 
 pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Error> {
+    inspect(path, stop, false)
+}
+
+pub(super) fn photo(path: &Path, stop: &CancelToken) -> Result<Still, Error> {
+    inspect(path, stop, true)?.ok_or(Error::ImageUnsupported)
+}
+
+fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still>, Error> {
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
@@ -157,7 +165,8 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     let is_dng = dng::accepts(path);
     let is_tiff = tiff::accepts(path);
     let is_unsupported_ext = is_unsupported_image_extension(path);
-    if !is_dng
+    if !staged
+        && !is_dng
         && !is_tiff
         && !is_unsupported_ext
         && let Some(ext) = path.extension()

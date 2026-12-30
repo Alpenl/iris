@@ -17,6 +17,7 @@ use iris_data::{
 #[derive(Default)]
 struct Settings {
     layout: Option<LayoutState>,
+    controls: Option<crate::ui::devices::Controls>,
     preferences: Option<Preferences>,
     base: Option<iris_data::config::Revision>,
     plugin_trust: iris_plugin_host::catalog::LocalTrust,
@@ -57,9 +58,18 @@ fn prepare<'p, const RECOVER_POSITION: bool>(
         return (state, None);
     };
     state.layout = Some(layout.state());
+    let controls = crate::ui::devices::Controls::open(profile)
+        .ok()
+        .map(|(controls, finish)| {
+            state.controls = Some(controls);
+            finish
+        });
     (
         state,
-        Some(Box::new(move |config| layout.finish(Some(profile), config))),
+        Some(Box::new(move |config| {
+            let playback = controls.map_or(Ok(()), |save| save(None));
+            layout.finish(Some(profile), config).and(playback)
+        })),
     )
 }
 
@@ -266,6 +276,10 @@ impl Session {
             .as_ref()
             .map(super::Playback::from)
             .unwrap_or_default()
+    }
+
+    pub(super) fn take_controls(&mut self) -> Option<crate::ui::devices::Controls> {
+        self.settings.controls.take()
     }
 
     pub(super) fn take_layout(&mut self) -> Option<LayoutState> {

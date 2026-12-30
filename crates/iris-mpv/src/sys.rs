@@ -58,6 +58,17 @@ pub struct mpv_node_list {
     pub keys: *mut *mut c_char,
 }
 
+// mpv/stream_cb.h, client API 2.x. Optional callbacks are null.
+#[repr(C)]
+pub struct mpv_stream_cb_info {
+    pub cookie: *mut c_void,
+    pub read_fn: unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64,
+    pub seek_fn: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    pub size_fn: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    pub close_fn: unsafe extern "C" fn(*mut c_void),
+    pub cancel_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
 pub type mpv_event_id = c_int;
 pub const MPV_EVENT_NONE: mpv_event_id = 0;
 pub const MPV_EVENT_SHUTDOWN: mpv_event_id = 1;
@@ -207,6 +218,18 @@ unsafe extern "C" {
     pub fn mpv_create() -> *mut mpv_handle;
     pub fn mpv_initialize(ctx: *mut mpv_handle) -> c_int;
     pub fn mpv_terminate_destroy(ctx: *mut mpv_handle);
+    pub fn mpv_stream_cb_add_ro(
+        ctx: *mut mpv_handle,
+        protocol: *const c_char,
+        user_data: *mut c_void,
+        open: unsafe extern "C" fn(*mut c_void, *mut c_char, *mut mpv_stream_cb_info) -> c_int,
+    ) -> c_int;
+    pub fn mpv_set_option(
+        ctx: *mut mpv_handle,
+        name: *const c_char,
+        format: mpv_format,
+        data: *mut c_void,
+    ) -> c_int;
     pub fn mpv_set_option_string(
         ctx: *mut mpv_handle,
         name: *const c_char,

@@ -1,6 +1,6 @@
 use iris_data::{
     Profile, ProfileMode,
-    config::{Change, Config, WindowLayout},
+    config::{Change, Config, DeviceFile},
 };
 use std::fs;
 
@@ -231,7 +231,7 @@ fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
     let scratch = tempfile::tempdir().unwrap();
     let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
     let path = profile.root().unwrap().join("window-layout.json");
-    let mut layout = WindowLayout::open(&profile).unwrap();
+    let mut layout = DeviceFile::layout(&profile).unwrap();
     let geometry = Geometry { width: 720 };
     assert!(layout.commit(&geometry).is_err());
     assert_eq!(layout.read::<Geometry>().unwrap(), None);
@@ -244,7 +244,7 @@ fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
     ] {
         fs::write(&path, bytes).unwrap();
         assert!(layout.commit(&geometry).is_err());
-        let mut current = WindowLayout::open(&profile).unwrap();
+        let mut current = DeviceFile::layout(&profile).unwrap();
         assert!(current.read::<Geometry>().is_err());
         assert!(current.commit(&geometry).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);

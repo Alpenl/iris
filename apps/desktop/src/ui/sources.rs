@@ -1,6 +1,10 @@
 //! Per-window, one-session source browser. A directory permission permits
 //! listing one level at a time. Opening an individual file needs a second
 //! decision and the viewer sees only its bounded, revocable byte reader.
+mod album;
+#[cfg(test)]
+pub(in crate::ui) use album::tests::loopback_album;
+pub(in crate::ui) use album::{Album, MAX_REMOTE_THUMBNAIL_BYTES};
 mod archive;
 mod http_url;
 mod media;
@@ -43,6 +47,7 @@ pub(super) struct Panel {
     reading: Option<Rc<ReadSource>>,
     media_progress: Option<media::Progress>,
     playlist: Option<media::Playlist>,
+    split: Option<media::Split>,
     playing: Option<LoadId>,
     archive: Option<archive::Browser>,
     notice: Option<&'static str>,
@@ -62,7 +67,11 @@ enum Action {
     Open,
     Viewers,
     Play,
+    ChooseAudio,
+    Audio(usize),
+    ApproveSplit,
     Enqueue,
+    Gallery,
     ApprovePlaylist,
     CancelPlay,
     Stop,
@@ -126,6 +135,7 @@ impl Panel {
 
     fn disconnect(&mut self) {
         self.cancel_reading();
+        self.split = None;
         if let Some(cancel) = self.direct_cancel.take() {
             cancel.cancel();
         }
@@ -164,12 +174,17 @@ impl Panel {
             } else if self.loading.is_none() {
                 if let Some(save) = &self.save {
                     save.controls(&mut add);
+                } else if let Some(split) = &self.split {
+                    split.controls(&mut add);
                 } else if let Some(index) = self.selected {
                     add(Action::Back);
                     add(Action::Open);
                     add(Action::Viewers);
                     if media::offered(session, index) {
                         add(Action::Play);
+                        if media::Split::offer(session, index).is_some() {
+                            add(Action::ChooseAudio);
+                        }
                         if !self.manifest_selected() {
                             add(Action::Enqueue);
                         }
@@ -189,6 +204,9 @@ impl Panel {
                     }
                     if session.folder().parent().is_some() {
                         add(Action::Up)
+                    }
+                    if Album::offered(session) {
+                        add(Action::Gallery);
                     }
                     add(Action::Refresh);
                 }
@@ -294,6 +312,7 @@ impl Desktop {
             reading: None,
             media_progress: None,
             playlist: None,
+            split: None,
             playing: self.source_playback.as_ref().map(|active| active.id),
             notice: None,
             controls: Rc::default(),
@@ -342,8 +361,36 @@ impl Desktop {
                 panel.archive_action(command, window, cx);
                 return;
             }
-            Action::Play | Action::ApprovePlaylist => {
-                self.begin_source_media(action == Action::ApprovePlaylist, window, cx);
+            Action::ChooseAudio => {
+                if let (Some(session), Some(video)) = (&panel.session, panel.selected) {
+                    panel.split = media::Split::offer(session, video);
+                }
+            }
+            Action::Audio(row) => {
+                if let Some(split) = &mut panel.split {
+                    split.audio = Some(row);
+                }
+            }
+            Action::Play | Action::ApprovePlaylist | Action::ApproveSplit => {
+                self.begin_source_media(action, window, cx);
+                return;
+            }
+            Action::Gallery => {
+                let Some(scope) = profile else { return };
+                let Some(session) = panel.session.take() else {
+                    return;
+                };
+                match Album::new(session, scope) {
+                    Ok(album) => {
+                        self.sources = None;
+                        self.present_album(album, window, cx);
+                    }
+                    Err(error) => {
+                        panel.disconnect();
+                        panel.notice = Some(message(error, a.english()));
+                        panel.mount(window, cx);
+                    }
+                }
                 return;
             }
             Action::Enqueue => {
@@ -430,6 +477,13 @@ impl Desktop {
                         panel.session = Some(session);
                     }
                     Err(error) => panel.notice = Some(message(error, a.english())),
+                }
+            }
+            Action::Back if panel.split.is_some() => {
+                if let Some(split) = &mut panel.split
+                    && split.audio.take().is_none()
+                {
+                    panel.split = None;
                 }
             }
             Action::Back => {
@@ -524,6 +578,15 @@ impl Desktop {
                         ))
                     }
                     Err(error) => panel.notice = Some(message(error, a.english())),
+                }
+            }
+            Action::Previous | Action::Next if panel.split.is_some() => {
+                if let Some(split) = &mut panel.split {
+                    split.offset = if action == Action::Next {
+                        split.offset + PAGE
+                    } else {
+                        split.offset.saturating_sub(PAGE)
+                    };
                 }
             }
             Action::Previous => panel.offset = panel.offset.saturating_sub(PAGE),

@@ -1,5 +1,5 @@
-//! Per-load audio output. The desktop keeps no native device IDs or
-//! playback preferences outside the current player.
+//! Only a completed, verified route is remembered. Neither menu tokens
+//! nor a pending choice may be reused on the next load.
 mod menu;
 mod model;
 #[cfg(feature = "devtools")]
@@ -165,9 +165,18 @@ impl Desktop {
         if let Some(probe) = &mut panel.probe {
             probe.observe(id, self.player.state(), snapshot, receipts);
         }
-        if panel.model.observe(id, snapshot, receipts)
-            && let Some(dialog) = &mut panel.dialog
+        let routing = panel.model.routing();
+        let changed = panel.model.observe(id, snapshot, receipts);
+        if routing
+            && !panel.model.pending()
+            && let Some(route) = panel.model.confirmed_route()
         {
+            self.route = route;
+            if let Some(controls) = &self.device_controls {
+                controls.output(route);
+            }
+        }
+        if changed && let Some(dialog) = &mut panel.dialog {
             let target =
                 if snapshot.status == OutputStatus::Reselect && dialog.page != Page::Devices {
                     dialog.page = Page::Devices;

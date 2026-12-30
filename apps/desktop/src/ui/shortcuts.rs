@@ -4,6 +4,7 @@ mod dispatch;
 mod hints;
 mod pointer;
 mod profile;
+pub(in crate::ui) use profile::{GestureRows, gesture_rows, recorded_gestures};
 
 use super::Desktop;
 use dispatch::Decision;
@@ -51,6 +52,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<KeyDownEvent> {
+        self.shortcut_keys.pointer = Default::default();
         if owner != self.command_owner()
             || self.modal_open()
             || self.choosing

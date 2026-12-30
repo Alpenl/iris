@@ -63,6 +63,37 @@ pub(super) struct AudioOutput {
 }
 
 impl AudioOutput {
+    /// The renderer has not loaded any media. Start only on a current
+    /// match. If it disappeared, allow re-selection with muted stereo,
+    /// never send a bitstream or an audible first sample to the default.
+    pub(super) fn restore(
+        &mut self,
+        client: &Mpv,
+        saved: crate::AudioRoute,
+    ) -> iris_mpv::Result<()> {
+        let saved = saved.for_next_load();
+        if saved == crate::AudioRoute::default() {
+            return Ok(());
+        }
+        if let Some(digest) = saved.device {
+            let raw = client
+                .get_property_string("audio-device-list")
+                .unwrap_or_default();
+            device_list::update(&mut self.devices, &raw);
+            let Some(name) = self.devices.match_saved(digest) else {
+                client.set_property_string("mute", "yes")?;
+                self.lost = true;
+                return Ok(());
+            };
+            self.committed.device = name.to_owned();
+        }
+        self.committed.policy = saved.policy;
+        for field in OPTIONS {
+            client.set_property_string(field.name(), &self.committed.option(field))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn snapshot(&self) -> OutputSnapshot {
         let actual = (!self.lost)
             .then(|| self.live.actual(&self.committed))

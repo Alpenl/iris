@@ -78,7 +78,9 @@ impl Desktop {
         let Some(strip) = self.gallery.strip.take() else {
             return;
         };
-        self.gallery.unmount(reason, window);
+        if self.gallery.unmount(reason, window) {
+            self.inputs.stop();
+        }
         // Returning without a change preserves a manually scrolled sidebar.
         // A new selection needs a visible keyboard target on first paint.
         if self.gallery.rows.selected() != strip.initial

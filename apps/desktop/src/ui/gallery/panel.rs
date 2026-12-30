@@ -210,8 +210,12 @@ impl Desktop {
         };
         let rows = &gallery.rows;
         let row = rows.at(index)?;
-        let input = self.inputs.gallery_batch().items().get(row.slot)?;
-        let title = crate::startup::file_title(input.path()?);
+        let title = if let Some(album) = &gallery.album {
+            album.title(row.slot)?.to_owned()
+        } else {
+            let input = self.inputs.gallery_batch().items().get(row.slot)?;
+            crate::startup::file_title(input.path()?)
+        };
         let current = rows.target() == Some(row.slot);
         let selected = rows.cursor == Some(index);
         let a = self.appearance;

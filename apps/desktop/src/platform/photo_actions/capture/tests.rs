@@ -130,3 +130,70 @@ fn jpeg_has_correct_color_and_picker_conflicts_do_not_overwrite() {
     assert!(save(chosen, &bytes, &token).is_err());
     assert!(!late.exists());
 }
+
+#[test]
+fn viewport_zoom_does_not_distort_non_original_aspect_screenshot_geometry() {
+    use iris_app::{Action, Player, VideoAction};
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aspect-zoom.y4m");
+    let mut y4m = b"YUV4MPEG2 W32 H32 F1:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..2 {
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend_from_slice(&[128; 32 * 32 + 32 * 32 / 2]);
+    }
+    fs::write(&file, y4m).unwrap();
+    let mut player = Player::default();
+    let id = player.open(file.clone()).unwrap().id();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let media = iris_media::Playback::start(id, file, 0, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let wait = |accept: &dyn Fn(&iris_media::Update) -> bool| loop {
+        assert!(Instant::now() < deadline);
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if let Some(delivery) = media.take() {
+            let update = delivery.unwrap();
+            if accept(&update) {
+                break update;
+            }
+        }
+    };
+    let first = wait(&|u| u.video.is_some());
+    assert!(player.observe(id, first.state));
+    media
+        .send(
+            player
+                .command(Action::Video(VideoAction::CycleAspect))
+                .unwrap(),
+        )
+        .unwrap();
+    for _ in 0..4 {
+        media
+            .send(player.command(Action::Video(VideoAction::ZoomIn)).unwrap())
+            .unwrap();
+    }
+    let layout = wait(&|u| {
+        u.video
+            .is_some_and(|v| v.aspect() == VideoAspect::Ratio16x9 && v.zoom() >= 2.)
+    })
+    .video
+    .unwrap();
+    media.shutdown().unwrap();
+
+    // A 32x32 square raster forced to 16:9 must capture as 32x18 even at 200% zoom.
+    let square = Raster {
+        width: 32,
+        height: 32,
+        bgra: [0, 0, 240, 255].repeat(32 * 32),
+    };
+    let captured = frame_geometry(square, layout, [320., 180.]).unwrap();
+    assert_eq!((captured.width, captured.height), (32, 18));
+}
