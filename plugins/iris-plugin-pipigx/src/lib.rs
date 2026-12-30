@@ -568,14 +568,16 @@ impl Plugin {
             PendingKind::GuestRegister { .. } | PendingKind::RecommendFeed { .. }
         );
         let response_bytes = if encrypted {
-            let content_type = response_header(&pending.response_headers, "content-type")
-                .unwrap_or("application/xcp");
+            let content_type =
+                response_header(&pending.response_headers, "content-type").unwrap_or("");
             let gzip = content_type.to_ascii_lowercase().contains("application/xcp");
+            let response_protocol =
+                response_header(&pending.response_headers, "x-xc-proto-res");
             match state
                 .crypto
-                .as_ref()
+                .as_mut()
                 .ok_or(ErrorCode::BadState)?
-                .decode_response(&pending.body, gzip)
+                .decode_api_response(&pending.body, response_protocol, gzip)
             {
                 Ok(bytes) => bytes,
                 Err(error) => {
