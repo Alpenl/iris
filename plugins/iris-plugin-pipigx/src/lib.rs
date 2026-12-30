@@ -1011,7 +1011,7 @@ mod tests {
     fn browse_guest_and_recommend_events_roundtrip_through_the_typed_reply_codec() {
         use iris_plugin_sdk::{
             api::v2::{Generation, HostCommand, HostEvent, Id, Reply, task::Task},
-            json::{decode, encode},
+            json::encode,
             testing::MockHost,
         };
         use iris_plugin_sdk::serde_json::json;
@@ -1122,7 +1122,7 @@ mod tests {
 
         // Exercise the same Reply<HostCommand> JSON boundary used by iris_on_event.
         let bytes = encode(&Reply::Ok { ok: commands }, 64 * 1024).unwrap();
-        let decoded: Reply<HostCommand> = decode(&bytes, 64 * 1024).unwrap();
+        let decoded: Reply<HostCommand> = iris_base::bounded_json::decode_exact(&bytes, 64 * 1024).unwrap();
         assert!(matches!(decoded, Reply::Ok { ok }
             if matches!(ok.as_slice(), [HostCommand::ProvideSourcePage { page, .. }] if page.entries.len() == 2)));
     }
