@@ -52,9 +52,11 @@ struct PendingRequest {
 enum PendingKind {
     GuestRegister {
         identity: feed::PendingIdentity,
+        direction: String,
+        next_cursor: String,
     },
     RecommendFeed {
-        direction: String,
+        next_cursor: String,
     },
     Resolve {
         referer: String,
@@ -105,8 +107,17 @@ impl Plugin {
                                     None,
                                 )]);
                             }
-                            let direction = if page.as_deref() == Some("down") { "down" } else { "up" };
-                            Self::begin_feed_browse(host, state, request_id, direction)
+                            match feed::recommend_page_request(page.as_deref()) {
+                                Ok((direction, next_cursor)) => {
+                                    Self::begin_feed_browse(host, state, request_id, direction, next_cursor)
+                                }
+                                Err(message) => Ok(vec![source_error(
+                                    request_id,
+                                    message,
+                                    SourceErrorKind::Config,
+                                    None,
+                                )]),
+                            }
                         } else if source_id != SOURCE_ID {
                             Ok(vec![source_error(
                                 request_id,
@@ -306,6 +317,7 @@ impl Plugin {
         state: &mut WindowState,
         request_id: Id,
         direction: &str,
+        next_cursor: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         if state.crypto.is_none() {
             state.crypto = Some(crypto::CryptoSession::new(host)?);
@@ -319,11 +331,15 @@ impl Plugin {
                 request_id,
                 &format!("{}/account/register_guest", feed::API_BASE),
                 body,
-                PendingKind::GuestRegister { identity },
+                PendingKind::GuestRegister {
+                    identity,
+                    direction: direction.to_owned(),
+                    next_cursor,
+                },
                 0,
             );
         }
-        Self::begin_recommend_feed(host, state, request_id, direction)
+        Self::begin_recommend_feed(host, state, request_id, direction, next_cursor)
     }
 
     fn begin_recommend_feed<H: Host>(
@@ -331,6 +347,7 @@ impl Plugin {
         state: &mut WindowState,
         request_id: Id,
         direction: &str,
+        next_cursor: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         if state.crypto.is_none() {
             state.crypto = Some(crypto::CryptoSession::new(host)?);
@@ -352,9 +369,7 @@ impl Plugin {
             request_id,
             &format!("{}/index/recommend", feed::API_BASE),
             body,
-            PendingKind::RecommendFeed {
-                direction: direction.to_owned(),
-            },
+            PendingKind::RecommendFeed { next_cursor },
             guest.mid,
         )
     }
@@ -606,7 +621,7 @@ impl Plugin {
         };
 
         match pending.kind {
-            PendingKind::GuestRegister { identity } => {
+            PendingKind::GuestRegister { identity, direction, next_cursor } => {
                 let guest = match feed::parse_guest_response(&value, identity) {
                     Ok(guest) => guest,
                     Err(message) => {
@@ -619,9 +634,9 @@ impl Plugin {
                     }
                 };
                 state.guest = Some(guest);
-                Self::begin_recommend_feed(host, state, pending.request_id, "up")
+                Self::begin_recommend_feed(host, state, pending.request_id, &direction, next_cursor)
             }
-            PendingKind::RecommendFeed { direction: _ } => {
+            PendingKind::RecommendFeed { next_cursor } => {
                 let posts = match parser::parse_recommend_response(&value) {
                     Ok(posts) => posts,
                     Err(message) => {
@@ -633,7 +648,7 @@ impl Plugin {
                         )]);
                     }
                 };
-                let (page, cached) = feed::build_feed_page(posts);
+                let (page, cached) = feed::build_feed_page(posts, next_cursor);
                 for (entry_id, media) in cached {
                     state.feed_media.insert(entry_id, media);
                 }
