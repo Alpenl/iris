@@ -173,6 +173,17 @@ jobs:
                   return result;
               }
 
+              private static void probeSign(VM vm, DvmClass crypto, String label, String url, byte[] payload) {
+                  ByteArray input = new ByteArray(vm, payload);
+                  StringObject signed = crypto.callStaticJniMethodObject(
+                      emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
+                      new StringObject(vm, url), input);
+                  StringObject generated = crypto.callStaticJniMethodObject(
+                      emulatorRef, "generateSign([B)Ljava/lang/String;", input);
+                  System.out.println("FIXED_SIGN_" + label + "=" + (signed == null ? "null" : signed.getValue()));
+                  System.out.println("FIXED_GENERATE_" + label + "=" + (generated == null ? "null" : generated.getValue()));
+              }
+
               private static AndroidEmulator emulatorRef;
 
               public static void main(String[] args) throws Exception {
@@ -239,6 +250,12 @@ jobs:
                       dm.callJNI_OnLoad(emulatorRef);
                       crypto.callStaticJniMethod(emulatorRef, "native_init()V");
                       System.out.println("NATIVE_INIT_OK");
+
+                      byte[] fixedPayload = "pipi-signature-vector-2026".getBytes(StandardCharsets.UTF_8);
+                      probeSign(vm, crypto, "A", "https://api.ippzone.com/index/recommend", fixedPayload);
+                      probeSign(vm, crypto, "B", "https://api.ippzone.com/account/register_guest", fixedPayload);
+                      probeSign(vm, crypto, "C", "https://example.invalid/other", fixedPayload);
+                      probeSign(vm, crypto, "D", "https://api.ippzone.com/index/recommend", "different-vector".getBytes(StandardCharsets.UTF_8));
 
                       String uuid = UUID.randomUUID().toString();
                       String localDid = UUID.randomUUID().toString().replace("-", "");
