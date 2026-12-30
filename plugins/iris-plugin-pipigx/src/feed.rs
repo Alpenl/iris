@@ -50,31 +50,34 @@ pub fn random_uuid_and_did(host: &mut impl Host) -> Result<PendingIdentity, iris
     use iris_plugin_sdk::api::v2::ErrorCode;
     let mut bytes = [0u8; 32];
     host.random(&mut bytes)?;
-    let mut uuid_bytes: [u8; 16] = bytes[..16].try_into().map_err(|_| ErrorCode::Internal)?;
-    // Match java.util.UUID.randomUUID(): RFC 4122 version 4 and variant bits.
-    uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
-    uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
-    let uuid = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3],
-        uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7],
-        uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11],
-        uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]
-    );
+    let uuid_bytes: [u8; 16] = bytes[..16].try_into().map_err(|_| ErrorCode::Internal)?;
+    let uuid = format_uuid(uuid_bytes);
     let did_bytes: [u8; 16] = bytes[16..].try_into().map_err(|_| ErrorCode::Internal)?;
     let did = encode_16_byte_identifier(did_bytes);
     bytes.fill(0);
     Ok(PendingIdentity { uuid, did })
 }
 
-/// Generate the recommendation-session identifier in the same wire format as the Android app:
-/// 16 bytes encoded with standard Base64 without line wrapping (Android Base64.NO_WRAP).
-pub fn random_feed_session_id(
+/// The app's recommendation session identifier is a java.util.UUID v4 string.
+pub fn random_session_id(
     host: &mut impl Host,
 ) -> Result<String, iris_plugin_sdk::api::v2::ErrorCode> {
     let mut bytes = [0u8; 16];
     host.random(&mut bytes)?;
-    Ok(encode_16_byte_identifier(bytes))
+    Ok(format_uuid(bytes))
+}
+
+fn format_uuid(mut bytes: [u8; 16]) -> String {
+    // Match java.util.UUID.randomUUID(): RFC 4122 version 4 and variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    )
 }
 
 fn encode_16_byte_identifier(bytes: [u8; 16]) -> String {
@@ -353,7 +356,15 @@ mod tests {
         assert_eq!(media[0].1.url, "http://video03.szsttkj.com/video/test.mp4");
     }
     #[test]
-    fn feed_session_id_uses_android_base64_no_wrap_format() {
+    fn session_id_matches_java_uuid_v4_format() {
+        assert_eq!(
+            super::format_uuid([0u8; 16]),
+            "00000000-0000-4000-8000-000000000000"
+        );
+    }
+
+    #[test]
+    fn device_id_uses_android_base64_no_wrap_format() {
         let bytes = [0x42u8; 16];
         let encoded = super::encode_16_byte_identifier(bytes);
         assert_eq!(encoded.len(), 24);
