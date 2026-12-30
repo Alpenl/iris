@@ -2,6 +2,7 @@
 //! The app creates a fresh AES-128 key per process, sends it as an RSA-OAEP
 //! envelope, then frames each payload as IV || AES-128-CBC(PKCS#7).
 use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -32,7 +33,9 @@ const MAX_GZIP_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct CryptoSession {
     aes_key: [u8; 16],
-    protocol_header: String,
+    default_protocol_header: String,
+    response_protocol_header: Option<String>,
+    response_protocol_expires_at: Option<u64>,
 }
 
 impl CryptoSession {
@@ -53,16 +56,48 @@ impl CryptoSession {
         let encrypted_key = public_key
             .encrypt(&mut rng, Oaep::new::<Sha256>(), &aes_key)
             .map_err(|_| ErrorCode::Internal)?;
-        let protocol_header = format!("cat-{}", STANDARD.encode(encrypted_key));
+        let default_protocol_header = format!("cat-{}", STANDARD.encode(encrypted_key));
 
         Ok(Self {
             aes_key,
-            protocol_header,
+            default_protocol_header,
+            response_protocol_header: None,
+            response_protocol_expires_at: None,
         })
     }
 
+    /// Return the server-provided protocol header while it is valid, then fall
+    /// back to the original cat-prefixed key, matching NetCrypto.getProtocolKey.
     pub fn protocol_header(&self) -> &str {
-        &self.protocol_header
+        match (
+            self.response_protocol_header.as_deref(),
+            self.response_protocol_expires_at,
+        ) {
+            (Some(header), Some(expires_at)) if unix_seconds() <= expires_at => header,
+            _ => &self.default_protocol_header,
+        }
+    }
+
+    /// NetCrypto.setProtocolKey accepts response headers shaped like
+    /// 1-duck-<unix-expiry>-<opaque-token>. The AES session key is unchanged;
+    /// this value is used for subsequent X-Xc-Proto-Req headers.
+    pub fn set_protocol_key(&mut self, header: &str) {
+        let mut parts = header.splitn(4, '-');
+        let version = parts.next().unwrap_or_default();
+        let algorithm = parts.next().unwrap_or_default();
+        let expires_at = parts.next().and_then(|value| value.parse::<u64>().ok());
+        let token = parts.next().unwrap_or_default();
+
+        match (version.is_empty(), algorithm.is_empty(), expires_at, token.is_empty()) {
+            (false, false, Some(expires_at), false) if unix_seconds() <= expires_at => {
+                self.response_protocol_header = Some(header.to_owned());
+                self.response_protocol_expires_at = Some(expires_at);
+            }
+            _ => {
+                self.response_protocol_header = None;
+                self.response_protocol_expires_at = None;
+            }
+        }
     }
 
     /// The normal Pipi API signing mode is v2- followed by lowercase MD5
@@ -86,6 +121,31 @@ impl CryptoSession {
     pub fn decode_response(&self, body: &[u8], gzip: bool) -> Result<Vec<u8>, ErrorCode> {
         decode_aes128_cbc(&self.aes_key, body, gzip)
     }
+
+    /// Match the Android response interceptor: a missing X-Xc-Proto-Res means
+    /// the body is already plaintext; with the header, update protocol state
+    /// and then AES-decrypt (and optionally GZIP-decompress) the body.
+    pub fn decode_api_response(
+        &mut self,
+        body: &[u8],
+        response_protocol_header: Option<&str>,
+        gzip: bool,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        match response_protocol_header.filter(|header| !header.trim().is_empty()) {
+            Some(header) => {
+                self.set_protocol_key(header);
+                self.decode_response(body, gzip)
+            }
+            None => Ok(body.to_vec()),
+        }
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 fn native_v2_signature(encrypted_body: &[u8]) -> String {
@@ -232,6 +292,41 @@ mod tests {
             .decode(&session.protocol_header()[4..])
             .unwrap();
         assert_eq!(encrypted_key.len(), 256);
+    }
+
+    #[test]
+    fn missing_response_protocol_header_means_plaintext() {
+        let mut host = DeterministicHost(17);
+        let mut session = CryptoSession::new(&mut host).unwrap();
+        let plain = br#"{"ret":1}"#;
+        assert_eq!(
+            session.decode_api_response(plain, None, true).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn response_protocol_header_updates_and_expires() {
+        let mut host = DeterministicHost(21);
+        let mut session = CryptoSession::new(&mut host).unwrap();
+        let initial_header = session.protocol_header().to_owned();
+        let response_header = format!(
+            "1-duck-{}-opaque-token",
+            super::unix_seconds() + 60
+        );
+        let plain = b"{"ret":1}";
+        let encrypted = encode_aes128_cbc(&mut host, &session.aes_key, plain).unwrap();
+
+        assert_eq!(
+            session
+                .decode_api_response(&encrypted, Some(&response_header), false)
+                .unwrap(),
+            plain
+        );
+        assert_eq!(session.protocol_header(), response_header);
+
+        session.set_protocol_key("1-duck-1-expired-token");
+        assert_eq!(session.protocol_header(), initial_header);
     }
 
     #[test]
