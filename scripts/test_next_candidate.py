@@ -24,6 +24,7 @@ import iris_tasks
 import next_candidate as candidate
 import redelivery
 import preview as site_preview
+import site_delivery
 
 GATE = runpy.run_path(str(ROOT / "scripts/release/check-release-gate.py"))
 PREVIEW_CHECKS = runpy.run_path(str(ROOT / "scripts/preview-next-checks.py"))
@@ -406,7 +407,50 @@ class NextCandidateGateTests(unittest.TestCase):
                     dict(pub_approval, **p_ov),
                 )
 
+    def test_export_desktop_packages_and_redelivery_inventory_verification(self):
+        _, sources, deltas = self._populate_stage()
+        doc = candidate.build_candidate(
+            self.stage,
+            version=VERSION,
+            build=BUILD,
+            commit=COMMIT,
+            repository=REPO,
+            tag=TAG,
+            runs_snapshot=self.runs,
+            jobs_snapshot=self.jobs,
+            run_id=RUN_ID,
+            coverage_sha256=self.coverage,
+            source_files=sources,
+            deltas=deltas,
+        )
+        # Export the verified 7-artifact set into a clean package dir & independent inventory
+        # and verify through site_delivery.package_files (works on shallow checkouts too).
+        packages_dir = candidate.export_desktop_packages(self.stage, doc, self.root / "seven-packages-standalone")
+        inv_obj = candidate.to_redelivery_inventory(doc)
+        inv_path = self.root / "standalone-inventory.json"
+        inv_bytes = (json.dumps(inv_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        inv_path.write_bytes(inv_bytes)
+        inv_sha = hashlib.sha256(inv_bytes).hexdigest()
+
+        identity, checked, manifest = site_delivery.package_files(
+            (str(packages_dir), str(inv_path), inv_sha),
+            legacy_revision="a0453e7320117f7a67bff1612b89a83cf6a1cd97",
+            check_manifest=False,
+        )
+        self.assertEqual(identity, (VERSION, BUILD, COMMIT, "stable"))
+        self.assertEqual(set(checked.keys()), iris_tasks.RELEASE_FILES)
+        self.assertIsNone(manifest)
+
     def test_end_to_end_seven_artifact_site_preview_pause_erratum_and_switchback(self):
+        if site_preview.legacy.git(
+            site_preview.docs.ROOT,
+            "cat-file",
+            "-e",
+            site_preview.docs.BASELINE["source"],
+            optional=True,
+        ) is None:
+            self.skipTest("missing frozen baseline commit in shallow checkout; full site preview requires full git history")
+
         _, sources, deltas = self._populate_stage()
         doc = candidate.build_candidate(
             self.stage,
