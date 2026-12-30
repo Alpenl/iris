@@ -30,6 +30,15 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Validate plugin manifest
         run: python -m json.tool plugin.json > /dev/null
+      - name: Generate standalone Cargo.lock
+        run: cargo generate-lockfile
+      - name: Export standalone Cargo.lock for repository split
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-standalone-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 3
       - name: Run parser and state-machine tests
         run: cargo test
       - name: Build Wasm plugin
