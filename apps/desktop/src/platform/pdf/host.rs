@@ -291,7 +291,7 @@ mod win_sandbox {
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
             PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-            TerminateProcess, UpdateProcThreadAttribute,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     };
 
@@ -435,8 +435,14 @@ mod win_sandbox {
     struct AcProfile {
         name: Vec<u16>,
         sid: *mut c_void,
-        disarmed: bool,
+        granted_paths: Vec<PathBuf>,
     }
+
+    // SAFETY: AcProfile exclusively owns its Win32 SID allocation and profile name;
+    // it is moved once into `WorkerProcess` and dropped on worker teardown.
+    unsafe impl Send for AcProfile {}
+    // SAFETY: Only accessed via `&mut` or single ownership.
+    unsafe impl Sync for AcProfile {}
 
     impl AcProfile {
         fn create() -> io::Result<Self> {
@@ -466,25 +472,26 @@ mod win_sandbox {
             Ok(Self {
                 name,
                 sid,
-                disarmed: false,
+                granted_paths: Vec::new(),
             })
-        }
-
-        fn take_name(&mut self) -> Vec<u16> {
-            self.disarmed = true;
-            std::mem::take(&mut self.name)
         }
     }
 
     impl Drop for AcProfile {
         fn drop(&mut self) {
+            const REVOKE_ACCESS: u32 = 4;
             if !self.sid.is_null() {
+                // Revoke any temporary per-page NTFS ACEs in reverse order (worker, then parent)
+                // before freeing the SID and deleting the disposable profile.
+                for path in self.granted_paths.drain(..).rev() {
+                    let _ = update_sid_ace(&path, self.sid, 0, REVOKE_ACCESS);
+                }
                 // SAFETY: SID allocated by CreateAppContainerProfile.
                 unsafe {
                     FreeSid(self.sid);
                 }
             }
-            if !self.disarmed && !self.name.is_empty() {
+            if !self.name.is_empty() {
                 // SAFETY: valid profile name created by this process.
                 unsafe {
                     let _ = DeleteAppContainerProfile(self.name.as_ptr());
@@ -637,14 +644,14 @@ mod win_sandbox {
         verify_no_loopback_exemption(sid)
     }
 
-    fn grant_non_inheritable_ace(
+    fn update_sid_ace(
         path: &Path,
         sid: *mut c_void,
         permissions: u32,
+        mode: u32,
     ) -> io::Result<()> {
         const SE_FILE_OBJECT: u32 = 1;
         const DACL_SECURITY_INFORMATION: u32 = 4;
-        const GRANT_ACCESS: u32 = 1;
         const NO_INHERITANCE: u32 = 0;
         const TRUSTEE_IS_SID: u32 = 0;
         const TRUSTEE_IS_UNKNOWN: u32 = 0;
@@ -670,7 +677,7 @@ mod win_sandbox {
         }
         let ea = ExplicitAccessW {
             permissions,
-            mode: GRANT_ACCESS,
+            mode,
             inheritance: NO_INHERITANCE,
             trustee: TrusteeW {
                 multiple_trustee: null_mut(),
@@ -681,7 +688,7 @@ mod win_sandbox {
             },
         };
         let mut new_dacl: *mut ACL = null_mut();
-        // SAFETY: merges one non-inheritable ACE for the disposable SID.
+        // SAFETY: applies GRANT_ACCESS or REVOKE_ACCESS for the disposable SID only.
         let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
         if !sd.is_null() {
             unsafe {
@@ -691,7 +698,7 @@ mod win_sandbox {
         if rc2 != 0 || new_dacl.is_null() {
             return Err(io::Error::from_raw_os_error(rc2 as i32));
         }
-        // SAFETY: applies updated DACL to ONLY the single target object.
+        // SAFETY: writes updated DACL back to ONLY the single target object.
         let rc3 = unsafe {
             SetNamedSecurityInfoW(
                 path_w.as_mut_ptr(),
@@ -712,20 +719,70 @@ mod win_sandbox {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn dacl_ace_count(path: &Path) -> io::Result<u16> {
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 4;
+
+        let path_w = wide_path(path);
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: reads DACL header of target file/directory.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let count = if dacl.is_null() {
+            0
+        } else {
+            // SAFETY: valid ACL pointer returned inside `sd` by GetNamedSecurityInfoW.
+            unsafe { (*dacl).AceCount }
+        };
+        if !sd.is_null() {
+            unsafe {
+                LocalFree(sd);
+            }
+        }
+        Ok(count)
+    }
+
     /// Grant non-inheritable READ+EXECUTE on ONLY the single worker executable
     /// and its immediate directory object (never inheritable, so sibling files
     /// remain denied) when running from a developer/temp tree lacking
     /// ALL APPLICATION PACKAGES access — matching `probe_component_windows.py`.
-    fn grant_worker_rx_only(worker: &Path, sid: *mut c_void) -> io::Result<()> {
+    /// Records every granted path on `profile` so `AcProfile::drop` always
+    /// revokes the temporary ACEs on both failure and worker exit.
+    fn grant_worker_rx_only(worker: &Path, profile: &mut AcProfile) -> io::Result<()> {
         const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
+        const GRANT_ACCESS: u32 = 1;
 
         let clean = win32_path(worker);
         if let Some(parent) = clean.parent() {
-            grant_non_inheritable_ace(parent, sid, FILE_GENERIC_READ_EXECUTE)
-                .map_err(|e| step_err("grant_non_inheritable_ace(parent)", e))?;
+            let parent_buf = parent.to_path_buf();
+            update_sid_ace(
+                &parent_buf,
+                profile.sid,
+                FILE_GENERIC_READ_EXECUTE,
+                GRANT_ACCESS,
+            )
+            .map_err(|e| step_err("grant_non_inheritable_ace(parent)", e))?;
+            profile.granted_paths.push(parent_buf);
         }
-        grant_non_inheritable_ace(&clean, sid, FILE_GENERIC_READ_EXECUTE)
-            .map_err(|e| step_err("grant_non_inheritable_ace(worker)", e))
+        update_sid_ace(&clean, profile.sid, FILE_GENERIC_READ_EXECUTE, GRANT_ACCESS)
+            .map_err(|e| step_err("grant_non_inheritable_ace(worker)", e))?;
+        profile.granted_paths.push(clean);
+        Ok(())
     }
 
     fn spawn_once(
@@ -920,7 +977,7 @@ mod win_sandbox {
                     Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_DIRECTORY
                 ) =>
             {
-                grant_worker_rx_only(worker, profile.sid)?;
+                grant_worker_rx_only(worker, &mut profile)?;
                 spawn_once(worker, &mut handles, job.raw(), profile.sid)
                     .map_err(|(step, e)| step_err(step, e))?
             }
@@ -933,24 +990,32 @@ mod win_sandbox {
         let process = OwnedHandle(info.hProcess);
         let thread = OwnedHandle(info.hThread);
         if let Err(err) = verify_suspended(process.raw(), job.raw(), profile.sid) {
-            // SAFETY: terminate suspended unverified process before returning error.
+            // SAFETY: terminate suspended unverified process and wait before profile cleanup.
             unsafe {
                 TerminateProcess(process.raw(), 1067);
+                WaitForSingleObject(process.raw(), 3000);
             }
+            drop(thread);
+            drop(process);
+            drop(job);
             return Err(err);
         }
         // SAFETY: resume the verified suspended main thread.
         if unsafe { ResumeThread(thread.raw()) } != 1 {
             unsafe {
                 TerminateProcess(process.raw(), 1067);
+                WaitForSingleObject(process.raw(), 3000);
             }
+            drop(thread);
+            drop(process);
+            drop(job);
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         drop(thread);
         Ok(WorkerProcess::from_handles(
             process,
             Some(job),
-            Some(profile.take_name()),
+            Some(Box::new(profile)),
             info.dwProcessId,
         ))
     }
@@ -1083,6 +1148,9 @@ mod tests {
         let digest = hex_encode(&content_sha256(&fs::read(&staged).unwrap()));
         fs::write(root.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
         let host = verify_sibling(&fake_exe).expect("verify_sibling failed");
+        let before_dir_aces = win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root)");
+        let before_worker_aces =
+            win_sandbox::dacl_ace_count(&staged).expect("dacl_ace_count(staged)");
 
         let (mut chan, endpoint) =
             WorkerChannel::pair(Duration::from_millis(15)).expect("WorkerChannel::pair failed");
@@ -1164,5 +1232,17 @@ mod tests {
             reply.len()
         );
         assert!(reply.len() >= 20, "short reply: {}", reply.len());
+        drop(chan);
+        drop(child);
+        assert_eq!(
+            win_sandbox::dacl_ace_count(&staged).expect("dacl_ace_count(staged) after"),
+            before_worker_aces,
+            "worker executable leaked temporary AppContainer ACE"
+        );
+        assert_eq!(
+            win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root) after"),
+            before_dir_aces,
+            "worker parent directory leaked temporary AppContainer ACE"
+        );
     }
 }

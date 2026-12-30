@@ -119,15 +119,10 @@ mod imp {
         ) -> i32;
     }
 
-    #[link(name = "userenv")]
-    unsafe extern "system" {
-        fn DeleteAppContainerProfile(name: *const u16) -> i32;
-    }
-
     pub(crate) struct WorkerProcess {
-        process: OwnedHandle,
+        process: Option<OwnedHandle>,
         _job: Option<OwnedHandle>,
-        ac_profile: Option<Vec<u16>>,
+        ac_cleanup: Option<Box<dyn std::any::Any + Send + Sync>>,
         exit_code: Option<i32>,
     }
 
@@ -135,13 +130,13 @@ mod imp {
         pub(crate) fn from_handles(
             process: OwnedHandle,
             job: Option<OwnedHandle>,
-            ac_profile: Option<Vec<u16>>,
+            ac_cleanup: Option<Box<dyn std::any::Any + Send + Sync>>,
             _pid: u32,
         ) -> Self {
             Self {
-                process,
+                process: Some(process),
                 _job: job,
-                ac_profile,
+                ac_cleanup,
                 exit_code: None,
             }
         }
@@ -150,11 +145,14 @@ mod imp {
             if let Some(code) = self.exit_code {
                 return Ok(Some(code));
             }
+            let Some(process) = self.process.as_ref() else {
+                return Ok(Some(ABORTED as i32));
+            };
             // SAFETY: non-blocking wait on owned process handle.
-            if unsafe { WaitForSingleObject(self.process.raw(), 0) } == WAIT_OBJECT_0 {
+            if unsafe { WaitForSingleObject(process.raw(), 0) } == WAIT_OBJECT_0 {
                 let mut code: u32 = 1;
                 // SAFETY: process has exited; query its exit code.
-                if unsafe { GetExitCodeProcess(self.process.raw(), &mut code) } == 0 {
+                if unsafe { GetExitCodeProcess(process.raw(), &mut code) } == 0 {
                     return Err(io::Error::last_os_error());
                 }
                 self.exit_code = Some(code as i32);
@@ -164,14 +162,15 @@ mod imp {
         }
 
         pub(crate) fn memory_bytes(&self) -> io::Result<u64> {
+            let Some(process) = self.process.as_ref() else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
             let mut counters = ProcessMemoryCounters {
                 cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
                 ..Default::default()
             };
             // SAFETY: counters struct matches PROCESS_MEMORY_COUNTERS ABI.
-            if unsafe { K32GetProcessMemoryInfo(self.process.raw(), &mut counters, counters.cb) }
-                == 0
-            {
+            if unsafe { K32GetProcessMemoryInfo(process.raw(), &mut counters, counters.cb) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(counters.working_set_size.max(counters.pagefile_usage) as u64)
@@ -180,30 +179,29 @@ mod imp {
 
     impl Drop for WorkerProcess {
         fn drop(&mut self) {
-            if !matches!(self.try_wait(), Ok(Some(_))) {
+            if !matches!(self.try_wait(), Ok(Some(_)))
+                && let Some(process) = self.process.as_ref()
+            {
                 // SAFETY: terminate and wait on owned process handle.
-                let ok = unsafe { TerminateProcess(self.process.raw(), ABORTED) };
+                let ok = unsafe { TerminateProcess(process.raw(), ABORTED) };
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
                     if err == ERROR_ACCESS_DENIED {
                         unsafe {
-                            WaitForSingleObject(self.process.raw(), 1000);
+                            WaitForSingleObject(process.raw(), 1000);
                         }
                     }
                 } else {
                     unsafe {
-                        WaitForSingleObject(self.process.raw(), 3000);
+                        WaitForSingleObject(process.raw(), 3000);
                     }
                 }
             }
-            // Drop job handle before deleting the disposable AppContainer profile.
+            // Close process & job handles BEFORE revoking disposable NTFS ACEs,
+            // freeing the SID, and deleting the AppContainer profile.
+            self.process = None;
             self._job = None;
-            if let Some(profile) = self.ac_profile.take() {
-                // SAFETY: NUL-terminated profile name created by CreateAppContainerProfile.
-                unsafe {
-                    let _ = DeleteAppContainerProfile(profile.as_ptr());
-                }
-            }
+            self.ac_cleanup = None;
         }
     }
 }

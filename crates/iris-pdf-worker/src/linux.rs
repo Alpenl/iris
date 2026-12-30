@@ -503,7 +503,12 @@ impl Backend {
             let text = if !text_ptr.is_null() {
                 let raw = CStr::from_ptr(text_ptr).to_bytes();
                 let owned = if raw.len() <= MAX_CHUNK {
-                    raw.to_vec()
+                    std::str::from_utf8(raw)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.as_bytes().to_vec())
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
