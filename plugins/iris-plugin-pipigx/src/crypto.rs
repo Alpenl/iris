@@ -446,15 +446,23 @@ mod tests {
     }
 
     #[test]
-    fn invalid_frames_and_modified_ciphertext_are_rejected() {
+    fn invalid_frames_are_rejected_and_cbc_tampering_is_not_mistaken_for_authentication() {
         let key = [0x7a; 16];
         assert_eq!(
             decode_aes128_cbc(&key, b"too short", false),
             Err(ErrorCode::InvalidArgument)
         );
         let mut host = DeterministicHost(9);
-        let mut encrypted = encode_aes128_cbc(&mut host, &key, b"payload").unwrap();
-        encrypted[16] ^= 0x80;
-        assert!(decode_aes128_cbc(&key, &encrypted, false).is_err());
+        let encrypted = encode_aes128_cbc(&mut host, &key, b"payload").unwrap();
+        let clear = decode_aes128_cbc(&key, &encrypted, false).unwrap();
+        assert_eq!(clear, b"payload");
+
+        // Native AES-CBC/NoPadding has no authentication tag. A modified ciphertext
+        // can decrypt to modified bytes; the protocol relies on its outer response
+        // framing and upstream transport, not PKCS#7 padding failure as a MAC.
+        let mut modified = encrypted;
+        modified[16] ^= 0x80;
+        let modified_clear = decode_aes128_cbc(&key, &modified, false).unwrap();
+        assert_ne!(modified_clear, b"payload");
     }
 }
