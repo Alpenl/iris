@@ -257,6 +257,17 @@ jobs:
                       probeSign(vm, crypto, "C", "https://example.invalid/other", fixedPayload);
                       probeSign(vm, crypto, "D", "https://api.ippzone.com/index/recommend", "different-vector".getBytes(StandardCharsets.UTF_8));
 
+                      // Multi-block vectors: real AES request bodies are much longer than the
+                      // earlier short signature vectors. Verify every padding/block boundary.
+                      for (int length : new int[] {0, 1, 55, 56, 63, 64, 65, 127, 255, 256, 352, 1024}) {
+                          byte[] vector = new byte[length];
+                          for (int index = 0; index < length; index++) {
+                              vector[index] = (byte) (index * 37 + 11);
+                          }
+                          probeSign(vm, crypto, "LEN_" + length,
+                              "https://api.ippzone.com/index/recommend", vector);
+                      }
+
                       String uuid = UUID.randomUUID().toString();
                       String localDid = UUID.randomUUID().toString().replace("-", "");
                       long timestamp = System.currentTimeMillis();
