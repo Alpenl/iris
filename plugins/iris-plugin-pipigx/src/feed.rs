@@ -187,7 +187,30 @@ pub fn recommend_request_body(
     }).to_string()
 }
 
-pub fn build_feed_page(posts: Vec<ParsedPost>) -> (SourcePage, Vec<(String, FeedMedia)>) {
+/// Convert the Iris page cursor into an upstream direction and a fresh Iris cursor.
+—/// The upstream API only accepts "up"/"down", but Iris requires every next_page token
+////// to be different from the cursor that produced the page.
+pub fn recommend_page_request(cursor: Option<&str>) -> Result<(&'static str, String), &'static str> {
+    match cursor {
+        None => Ok(("up", "down:1".to_owned())),
+        // Recover a view created by 0.9.4, which used the static "down" cursor.
+        Some("down") => Ok(("down", "down:2".to_owned())),
+        Some(value) => {
+            let current = value
+                .strip_prefix("down:")
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .filter(|page| *page > 0)
+                .ok_or("推荐页码游标无效")?;
+            let next = current.checked_add(1).ok_or("推荐页码已超出范围")?;
+            Ok(("down", format!("down:{next}")))
+        }
+    }
+}
+
+pub fn build_feed_page(
+    posts: Vec<ParsedPost>,
+    next_cursor: String,
+) -> (SourcePage, Vec<(String, FeedMedia)>) {
     let mut entries = Vec::new();
     let mut cached = Vec::new();
 
@@ -264,7 +287,7 @@ pub fn build_feed_page(posts: Vec<ParsedPost>) -> (SourcePage, Vec<(String, Feed
         entries,
         // Pipi's recommendation endpoint advances using direction=down while
         // keeping the same session_id for the entire feed session.
-        next_page: Some("down".to_owned()),
+        next_page: Some(next_cursor),
         authenticated: true,
         auth_hint: None,
         filters: Vec::new(),
@@ -276,7 +299,7 @@ pub fn build_feed_page(posts: Vec<ParsedPost>) -> (SourcePage, Vec<(String, Feed
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use super::{GuestIdentity, PendingIdentity, build_feed_page, guest_request_body, parse_guest_response, recommend_request_body};
+    use super::{GuestIdentity, PendingIdentity, build_feed_page, guest_request_body, parse_guest_response, recommend_page_request, recommend_request_body};
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
@@ -347,14 +370,50 @@ mod tests {
                 },
             ],
         };
-        let (page, media) = build_feed_page(vec![post]);
+        let (page, media) = build_feed_page(vec![post], "down:1".to_owned());
         assert_eq!(page.source_id, "recommend");
         assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.next_page.as_deref(), Some("down:1"));
         assert_eq!(page.entries[0].kind, SourceEntryKind::Video);
         assert_eq!(page.entries[1].kind, SourceEntryKind::Photo);
         assert_eq!(media[0].0, "feed:123:9001:0");
         assert_eq!(media[0].1.url, "http://video03.szsttkj.com/video/test.mp4");
     }
+
+    #[test]
+    fn recommendation_page_cursors_advance_and_never_repeat() {
+        let (first_direction, first_cursor) = recommend_page_request(None).unwrap();
+        assert_eq!(first_direction, "up");
+        assert_eq!(first_cursor, "down:1");
+
+        let (second_direction, second_cursor) =
+            recommend_page_request(Some(&first_cursor)).unwrap();
+        assert_eq!(second_direction, "down");
+        assert_eq!(second_cursor, "down:2");
+
+        let (third_direction, third_cursor) =
+            recommend_page_request(Some(&second_cursor)).unwrap();
+        assert_eq!(third_direction, "down");
+        assert_eq!(third_cursor, "down:3");
+        assert_ne!(first_cursor, second_cursor);
+        assert_ne!(second_cursor, third_cursor);
+    }
+
+    #[test]
+    fn recommendation_page_cursor_recovers_legacy_static_down_token() {
+        assert_eq!(
+            recommend_page_request(Some("down")).unwrap(),
+            ("down", "down:2".to_owned())
+        );
+    }
+
+    #[test]
+    fn recommendation_page_cursor_rejects_invalid_tokens() {
+        for cursor in ["", "up", "down:0", "down:abc", "down:-1"] {
+            assert!(recommend_page_request(Some(cursor)).is_err(), "{cursor}");
+        }
+    }
+
     #[test]
     fn session_id_matches_java_uuid_v4_format() {
         assert_eq!(
