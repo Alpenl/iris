@@ -315,7 +315,8 @@ jobs:
             libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-xkb-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev \
             mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston \
-            at-spi2-core libxtst6 libglib2.0-0t64 libx11-6 pulseaudio pulseaudio-utils
+            at-spi2-core libxtst6 libglib2.0-0t64 libx11-6 pulseaudio pulseaudio-utils \
+            libpoppler-glib8t64 libcairo2
       - name: Provide a private, clocked audio output for desktop tests
         shell: bash
         run: |
@@ -334,11 +335,19 @@ jobs:
           pkg-config --modversion mpv
           dpkg-query --show libmpv-dev
           cargo build --locked -p iris
+          cargo build --locked -p iris-pdf-worker
           ldd target/debug/iris | tee "$RUNNER_TEMP/iris-ldd.txt"
           grep -Eq 'libmpv\.so[^ ]* => /' "$RUNNER_TEMP/iris-ldd.txt"
           if grep -Fq 'not found' "$RUNNER_TEMP/iris-ldd.txt"; then exit 1; fi
+          ldd target/debug/iris-pdf-worker | tee "$RUNNER_TEMP/iris-pdf-worker-ldd.txt"
+          if grep -Fq 'not found' "$RUNNER_TEMP/iris-pdf-worker-ldd.txt"; then exit 1; fi
+          if grep -Eiq 'libmpv|libwayland|libX11|libvulkan' "$RUNNER_TEMP/iris-pdf-worker-ldd.txt"; then exit 1; fi
+          sha256sum target/debug/iris-pdf-worker | awk '{print $1}' > target/debug/iris-pdf-worker.sha256
           target/debug/iris --check-startup
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
           cargo test --locked -p iris -p iris-media -p iris-mpv
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          python3 -B scripts/test_component_probe.py
           python3 -B scripts/dev.py test playback
       - name: Verify development-only probes and control gallery
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
@@ -593,6 +602,14 @@ jobs:
             set -- --no-build
           fi
           python3 -B scripts/build-official-plugins.py --verify-embedded "$@"
+      - name: Verify isolated offline PDF worker and document tests
+        if: steps.workspace_tests.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p iris-pdf-worker
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
       - name: Verify non-empty Next playback tests using the workspace binaries
         id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
@@ -612,7 +629,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
-        run: cargo check --locked --release -p iris
+        run: cargo check --locked --release -p iris -p iris-pdf-worker
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         run: python3 -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save
@@ -804,6 +821,14 @@ jobs:
             set -- --no-build
           fi
           python -B scripts/build-official-plugins.py --verify-embedded "$@"
+      - name: Verify isolated offline PDF worker and document tests
+        if: steps.workspace_tests.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p iris-pdf-worker
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
+          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
       - name: Verify non-empty Next playback tests using the workspace binaries
         id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
@@ -814,10 +839,14 @@ jobs:
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
-      - name: Build the standalone updater for DLL import checks
+      - name: Build the standalone updater and PDF worker for DLL import checks
         id: build_updater
         if: steps.workspace_tests.outcome == 'success'
-        run: cargo build --locked -p iris-updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p iris-updater
+          cargo build --locked -p iris-pdf-worker
       - name: Check Windows DLL imports with the release packager
         if: steps.build_updater.outcome == 'success'
         shell: bash
@@ -832,6 +861,7 @@ jobs:
           target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
           exe = target_dir / "debug/iris.exe"
           updater = target_dir / "debug/iris-updater.exe"
+          pdf_worker = target_dir / "debug/iris-pdf-worker.exe"
           with tempfile.TemporaryDirectory() as stage:
               try:
                   graph = windows_dependencies(
@@ -840,14 +870,16 @@ jobs:
                       manifest,
                       Path(stage),
                       debug_executable=True,
-                      standalone_executables=(updater,),
+                      standalone_executables=(updater, pdf_worker),
                   )
               except RuntimeError:
                   print("Debug executable imports:", sorted(set(imports_pe(exe))))
                   if updater.is_file():
                       print("Debug updater imports:", sorted(set(imports_pe(updater))))
+                  if pdf_worker.is_file():
+                      print("Debug PDF worker imports:", sorted(set(imports_pe(pdf_worker))))
                   raise
-              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
+              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host, iris-updater.exe, and iris-pdf-worker.exe.")
           PYTHON
       - name: Verify the Windows Gallery starts before display initialization
         if: steps.workspace_tests.outcome == 'success'
@@ -861,7 +893,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
-        run: cargo check --locked --release -p iris -p iris-updater
+        run: cargo check --locked --release -p iris -p iris-updater -p iris-pdf-worker
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save

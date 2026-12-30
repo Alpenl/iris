@@ -247,11 +247,12 @@ class RebuildTests(unittest.TestCase):
         triple = command[command.index("--target") + 1]
         windows = "windows" in triple
         self.assertEqual("iris-updater" in command, windows)
+        self.assertIn("iris-pdf-worker", command)
         self.assertIn("+crt-static" if windows else "headerpad_max_install_names", env["RUSTFLAGS"])
         self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
         output = self.out / "target" / triple / "release"
         output.mkdir(parents=True)
-        for name in (("iris.exe", "iris-updater.exe") if windows else ("iris",)):
+        for name in (("iris.exe", "iris-updater.exe", "iris-pdf-worker.exe") if windows else ("iris", "iris-pdf-worker")):
             (output / name).write_bytes(b"test double")
         return subprocess.CompletedProcess(command, 0)
 
@@ -572,7 +573,7 @@ class VerifyPayload(unittest.TestCase):
             "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
             "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
             "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
-            "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
+            "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/probes/pdf_component/fixture.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
             "tests/fixtures/sdk/0.0.3/plugin.json",
             "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
             "crates/iris-plugin-sdk/examples/viewer/src/lib.rs", "crates/iris-plugin-sdk/examples/viewer/plugin.json",
@@ -649,14 +650,20 @@ class VerifyPayload(unittest.TestCase):
     def test_inno_must_match_portable_except_for_its_generated_uninstaller(self):
         folder = self.root / "Iris"
         folder.mkdir()
+        worker_bytes = b"pdf-worker"
+        worker_sha = hashlib.sha256(worker_bytes).hexdigest().encode() + b"\n"
         with zipfile.ZipFile(self.zip, "w") as z:
             z.writestr("Iris/iris.exe", b"app")
             z.writestr("Iris/iris-updater.exe", b"helper")
+            z.writestr("Iris/iris-pdf-worker.exe", worker_bytes)
+            z.writestr("Iris/iris-pdf-worker.sha256", worker_sha)
             z.writestr("Iris/mpv.dll", b"media")
             for name in ("iris-thumbnails.exe", "IrisThumbnail.dll"):
                 z.writestr("Iris/" + name, b"shell")
                 (folder / name).write_bytes(b"shell")
-        for f, body in (("iris.exe", b"app"), ("iris-updater.exe", b"helper"), ("mpv.dll", b"media"),
+        for f, body in (("iris.exe", b"app"), ("iris-updater.exe", b"helper"),
+                        ("iris-pdf-worker.exe", worker_bytes), ("iris-pdf-worker.sha256", worker_sha),
+                        ("mpv.dll", b"media"),
                         ("unins000.exe", b"u"), ("unins000.dat", b"u")):
             (folder / f).write_bytes(body)
         payload.verify_installed(self.zip, folder, windows=True)
@@ -674,6 +681,8 @@ class VerifyPayload(unittest.TestCase):
     def test_windows_archive_requires_native_updater_helper(self):
         folder = self.root / "Iris"
         folder.mkdir()
+        worker_bytes = b"pdf-worker"
+        worker_sha = hashlib.sha256(worker_bytes).hexdigest().encode() + b"\n"
         with zipfile.ZipFile(self.zip, "w") as z:
             z.writestr("Iris/iris.exe", b"app")
         (folder / "iris.exe").write_bytes(b"app")
@@ -682,6 +691,16 @@ class VerifyPayload(unittest.TestCase):
 
         with zipfile.ZipFile(self.zip, "a") as z:
             z.writestr("Iris/iris-updater.exe", b"helper")
+        with self.assertRaisesRegex(ValueError, "iris-pdf-worker\\.exe"):
+            payload.verify_installed(self.zip, folder, windows=True)
+
+        with zipfile.ZipFile(self.zip, "a") as z:
+            z.writestr("Iris/iris-pdf-worker.exe", worker_bytes)
+        with self.assertRaisesRegex(ValueError, "iris-pdf-worker\\.sha256"):
+            payload.verify_installed(self.zip, folder, windows=True)
+
+        with zipfile.ZipFile(self.zip, "a") as z:
+            z.writestr("Iris/iris-pdf-worker.sha256", worker_sha)
         with self.assertRaisesRegex(ValueError, "Explorer thumbnail"):
             payload.verify_installed(self.zip, folder, windows=True)
 
@@ -703,11 +722,19 @@ class VerifyPayload(unittest.TestCase):
     def test_mac_executable_mode_matches(self):
         folder = self.root / "Iris.app"
         binary = folder / "Contents/MacOS/iris"
+        worker = folder / "Contents/MacOS/iris-pdf-worker"
+        digest_file = folder / "Contents/Resources/iris-pdf-worker.sha256"
         binary.parent.mkdir(parents=True)
+        digest_file.parent.mkdir(parents=True)
         binary.write_bytes(b"app")
         binary.chmod(0o755)
+        worker.write_bytes(b"pdf-worker")
+        worker.chmod(0o755)
+        digest_file.write_text(hashlib.sha256(b"pdf-worker").hexdigest() + "\n", encoding="utf-8")
         with zipfile.ZipFile(self.zip, "w") as z:
             z.write(binary, "Iris.app/Contents/MacOS/iris")
+            z.write(worker, "Iris.app/Contents/MacOS/iris-pdf-worker")
+            z.write(digest_file, "Iris.app/Contents/Resources/iris-pdf-worker.sha256")
             z.writestr("__MACOSX/._metadata", b"fork")
         with self.assertRaisesRegex(ValueError, "Quick Look extension"):
             payload.verify_installed(self.zip, folder, windows=False)

@@ -13,6 +13,7 @@ members = [
     "crates/iris-app",
     "crates/iris-data",
     "crates/iris-plugin-host",
+    "crates/iris-pdf-worker",
     "tools/cli",
     "apps/desktop",
     "examples/plugins/culling",

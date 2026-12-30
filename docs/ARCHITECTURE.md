@@ -26,6 +26,8 @@ M0-3c/d 的桌面还直接装配 `iris-media`，引用 `iris-base` 的共享文�
 
 本仓承载三个桌面平台、公共契约、SDK、开发与发行工具、随附插件、示例和文档。其他插件由作者仓库独立发布，可信原生组件在专用流程构建。插件目录只聚合元数据。大型二进制、模型和发行物放在带摘要的发布存储。
 
+- 桌面通过[独立离线 PDF 工作进程](../crates/iris-pdf-worker/src/main.rs)（`iris-pdf-worker`）按页隔离渲染 PDF，主进程不直接解析 PDF 字节。宿主只接受位于主可执行文件同目录的常规文件（不检索 `PATH`、当前目录或符号链接），核对 `FileStamp` 与 `iris-pdf-worker.sha256`（macOS `.app` 包封存于 `Contents/Resources/iris-pdf-worker.sha256`）后按页拉起隔离进程，缺失或校验失败一律关闭为不可用，启动阶段不预拉起子进程。macOS 使用 `sandbox-exec` 配合系统 PDFKit；Windows 使用零权限一次性 AppContainer 与 Job Object 配合系统 WinRT `Windows.Data.Pdf`；Linux 预加载系统 `libpoppler-glib.so.8` 与 `libcairo.so.2` 后立即启用 Landlock 空规则集、`PR_SET_NO_NEW_PRIVS`、seccomp-bpf 与 `setrlimit` 自封闭，验证读写与网络均被拒绝后才输出 `IRISPDF1` 就绪握手。
+
 ```text
 apps/desktop/                  iris，GPUI、平台桥接、原生画面与装配
 crates/iris-app/               窗口、会话编排、用户意图、账号、同步、反馈
@@ -34,6 +36,7 @@ crates/iris-media/             图片、播放与后台媒体处理
 crates/iris-mpv/               libmpv 原生绑定
 crates/iris-data/              SQLite、配置、作品索引、同步变更记录
 crates/iris-plugin-host/       清单索引、执行、授权执行点、服务与按需运行进程
+crates/iris-pdf-worker/        独立 OS 隔离离线 PDF 按页渲染进程（零 GPUI/libmpv/Wasmtime/领域依赖）
 crates/iris-updater/           独立更新及恢复
 crates/iris-base/              受管任务、取消、日志与脱敏
 contracts/                     公共契约源与兼容夹具
@@ -57,6 +60,7 @@ iris-data        iris-core, iris-base
 iris-plugin-host iris-core, iris-api, iris-base
 iris-api         —
 iris-updater     iris-base
+iris-pdf-worker  —
 iris-base        —
 iris-plugin-sdk  iris-api
 iris-cli         iris-api

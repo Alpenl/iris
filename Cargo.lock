@@ -2922,6 +2922,15 @@ name = "iris-mpv"
 version = "0.0.67"
 
 [[package]]
+name = "iris-pdf-worker"
+version = "0.0.67"
+dependencies = [
+ "libc",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "iris-plugin-guides"
 version = "0.0.7"
 dependencies = [

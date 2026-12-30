@@ -313,6 +313,7 @@ def _application_input_paths():
             "tests/fixtures/sdk/0.0.10/bindings.rs",
             "tests/fixtures/sdk/0.0.10/bindings.d.ts",
             "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs",
+            "tests/probes/pdf_component/fixture.rs",
             "tests/probes/media/timeline.mkv",
             "tests/probes/media/generate.py",
             "tests/probes/plugin_ui/command.js",
@@ -465,7 +466,7 @@ def _mac_sdk_dylibs(prefix, files, arch):
     return paths, by_id, by_name, origins, identities
 
 
-def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source=None):
+def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source=None, standalone_executables=()):
     paths, by_id, by_name, origins, identities = _mac_sdk_dylibs(prefix, manifest["files"], arch)
     current = PurePosixPath(prefix.as_posix())
 
@@ -544,6 +545,22 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
         # Keep local function names for Iris's panic backtraces and leave both
         # the unsigned build checkpoint and the pinned media dylibs untouched.
         run(["strip", "-S", executable])
+    for standalone in standalone_executables:
+        standalone = Path(standalone)
+        archs = run(["lipo", "-archs", standalone]).strip().split()
+        if arch not in archs:
+            raise RuntimeError(f"Wrong architecture: {standalone}: {archs}")
+        deps = [line.strip().rsplit(" (compatibility version ", 1)[0]
+                for line in run(["otool", "-arch", arch, "-L", standalone]).splitlines()[1:]]
+        graph[standalone.name] = deps
+        for dep in dict.fromkeys(deps):
+            path = PurePosixPath(posixpath.normpath(dep))
+            if not path.as_posix().startswith(("/System/Library/", "/usr/lib/")):
+                raise RuntimeError(f"Standalone helper {standalone} must link only macOS system libraries: {dep}")
+        loads = run(["otool", "-arch", arch, "-l", standalone])
+        for rpath in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset", loads):
+            run(["install_name_tool", "-delete_rpath", rpath, standalone])
+        run(["strip", "-S", standalone])
     return graph
 
 
@@ -885,7 +902,9 @@ MEDIA_EXTENSIONS = (
 )
 
 
-def stage_payload(payload, built, windows, version, updater=None):
+def stage_payload(payload, built, windows, version, updater=None, pdf_worker=None):
+    if pdf_worker is None or not Path(pdf_worker).is_file():
+        raise RuntimeError(f"PDF worker binary missing: {pdf_worker}")
     if windows:
         if updater is None or not Path(updater).is_file():
             raise RuntimeError(f"Windows swap helper binary missing: {updater}")
@@ -893,6 +912,9 @@ def stage_payload(payload, built, windows, version, updater=None):
         executable = payload / "iris.exe"
         frameworks = payload
         shutil.copy2(updater, payload / "iris-updater.exe")
+        worker_dst = payload / "iris-pdf-worker.exe"
+        shutil.copy2(pdf_worker, worker_dst)
+        (payload / "iris-pdf-worker.sha256").write_text(f"{sha(worker_dst)}\n", encoding="utf-8", newline="\n")
     else:
         icon = ROOT / "Resources/AppIcon.icns"
         if not icon.is_file():
@@ -905,6 +927,12 @@ def stage_payload(payload, built, windows, version, updater=None):
         frameworks = contents / "Frameworks"
         frameworks.mkdir()
         executable = contents / "MacOS/iris"
+        worker_dst = contents / "MacOS/iris-pdf-worker"
+        shutil.copy2(pdf_worker, worker_dst)
+        # Apple codesign rejects non-Mach-O data files inside Contents/MacOS/,
+        # so the pinned worker digest lives in Contents/Resources/ and is sealed
+        # into _CodeSignature/CodeResources when signing Iris.app.
+        (resources / "iris-pdf-worker.sha256").write_text(f"{sha(worker_dst)}\n", encoding="utf-8", newline="\n")
         with (contents / "Info.plist").open("wb") as file:
             plistlib.dump({"CFBundleExecutable": "iris", "CFBundleIconFile": "AppIcon",
                            "CFBundleIdentifier": "io.github.alpenl.iris",
@@ -1140,6 +1168,11 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
         extra_exes = [p for p in sorted(frameworks.glob("*.exe")) if p.resolve() != exe_key]
         for file in [executable, *extra_exes, *sorted(frameworks.glob("*.dll"))]:
             run([*signer, file])
+        pdf_worker = frameworks / "iris-pdf-worker.exe"
+        if pdf_worker.is_file():
+            (frameworks / "iris-pdf-worker.sha256").write_text(
+                f"{sha(pdf_worker)}\n", encoding="utf-8", newline="\n"
+            )
         record["signing"] = "authenticode-verified"
     if not windows:
         if release:
@@ -1168,6 +1201,13 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
             for file in sorted(frameworks.glob("*.dylib")):
                 run(["codesign", "--force", *signing, file])
                 run(["codesign", "--verify", "--strict", file])
+            pdf_worker = payload / "Contents/MacOS/iris-pdf-worker"
+            if pdf_worker.is_file():
+                run(["codesign", "--force", *signing, "--entitlements", entitlements, pdf_worker])
+                run(["codesign", "--verify", "--strict", pdf_worker])
+                (payload / "Contents/Resources/iris-pdf-worker.sha256").write_text(
+                    f"{sha(pdf_worker)}\n", encoding="utf-8", newline="\n"
+                )
             extension = payload / "Contents/Helpers" / thumbnails.EXTENSION
             run(["codesign", "--force", *signing, "--entitlements",
                  thumbnails.SOURCE / "IrisThumbnails.entitlements", extension])
@@ -1286,7 +1326,7 @@ def release_build_command(target, prefix, env):
     """Use identical compiler and linker settings for preparation and offline comparison."""
     env["MPV_LIB_DIR"] = str(prefix / "lib")
     env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
-    cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+    cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris", "-p", "iris-pdf-worker"]
     if target == RUST_TARGETS["windows-x86_64"]:
         # Avoid shipping an untracked VCRUNTIME DLL and strip the host PDB path.
         env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
@@ -1443,12 +1483,15 @@ def main():
     verify_sdk_inputs(prefix, manifest)
     built = output / "unsigned" / ("iris.exe" if windows else "iris")
     built_updater = (output / "unsigned" / "iris-updater.exe") if windows else None
+    built_pdf_worker = output / "unsigned" / ("iris-pdf-worker.exe" if windows else "iris-pdf-worker")
     prepared = output / "unsigned"
     if args.verify_media_only or args.finalize_unsigned:
         if not built.is_file() or sha(built) != state["build"]:
             raise RuntimeError("Completed unsigned application changed or disappeared")
         if built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
             raise RuntimeError("Completed unsigned updater helper changed or disappeared")
+        if not built_pdf_worker.is_file() or sha(built_pdf_worker) != state.get("pdf_worker_build"):
+            raise RuntimeError("Completed unsigned PDF worker changed or disappeared")
         if tree_hashes(prepared) != state["prepared"]:
             raise RuntimeError("Completed unsigned package inputs changed or disappeared")
     output.mkdir(parents=True, exist_ok=args.resume)
@@ -1536,11 +1579,15 @@ def main():
         if built_updater is not None:
             shutil.copy2(cargo_target / target / "release" / built_updater.name, built_updater)
             state["updater_build"] = sha(built_updater)
+        shutil.copy2(cargo_target / target / "release" / built_pdf_worker.name, built_pdf_worker)
+        state["pdf_worker_build"] = sha(built_pdf_worker)
         save_checkpoint(checkpoint, state)
     elif not built.is_file() or sha(built) != state["build"]:
         raise RuntimeError("Completed unsigned application changed or disappeared")
     elif built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
         raise RuntimeError("Completed unsigned updater helper changed or disappeared")
+    elif not built_pdf_worker.is_file() or sha(built_pdf_worker) != state.get("pdf_worker_build"):
+        raise RuntimeError("Completed unsigned PDF worker changed or disappeared")
     notices = prepared / "compliance"
     archive_dir = prepared / "source"
     if not state.get("prepared"):
@@ -1635,7 +1682,9 @@ def main():
     else:
         if stage.exists():
             shutil.rmtree(stage)
-        executable, frameworks = stage_payload(payload, built, windows, args.version, updater=built_updater)
+        executable, frameworks = stage_payload(
+            payload, built, windows, args.version, updater=built_updater, pdf_worker=built_pdf_worker
+        )
         thumbnails.stage(prepared, payload, windows)
         shutil.copytree(notices, packaged_notices)
         (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
@@ -1649,9 +1698,16 @@ def main():
         )
         graph = windows_dependencies(
             executable, prefix, manifest, frameworks,
-            standalone_executables=(payload / "iris-updater.exe", payload / thumbnails.SERVER, payload / thumbnails.CONTROL),
+            standalone_executables=(
+                payload / "iris-updater.exe",
+                payload / "iris-pdf-worker.exe",
+                payload / thumbnails.SERVER,
+                payload / thumbnails.CONTROL,
+            ),
         ) if windows else mac_dependencies(
-            executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
+            executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"),
+            standalone_executables=(payload / "Contents/MacOS/iris-pdf-worker",),
+        )
         if windows:
             thumbnails.check_windows_media(prefix, payload)
         else:

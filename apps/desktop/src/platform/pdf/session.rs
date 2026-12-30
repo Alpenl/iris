@@ -2,15 +2,14 @@
 //! the process on every return path, including cancellation or bad output.
 use super::{
     ApprovedPdfHost,
+    channel::WorkerChannel,
+    process::WorkerProcess,
     record::{self, MAX_CHUNK, MAX_EDGE, MAX_PAGES, READY},
 };
 use iris_app::document::{DocumentError as Error, PageRequest, PageText, RenderedPage};
 use iris_base::rt::Deadline;
 use std::{
-    io::{self, Read, Write},
-    net::Shutdown,
-    os::unix::net::UnixStream,
-    process::Child,
+    io,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -20,7 +19,7 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 const POLL: Duration = Duration::from_millis(15);
-const MEMORY: u64 = 384 << 20;
+pub(super) const MEMORY: u64 = 384 << 20;
 const _: () = {
     assert!(MAX_EDGE == iris_app::document::MAX_PAGE_EDGE);
     assert!(MAX_PAGES == iris_app::document::MAX_PAGES);
@@ -71,13 +70,7 @@ impl Backend {
             return Err(Error::Render);
         }
         let deadline = Deadline::after(TIMEOUT);
-        let (stream, channel) = UnixStream::pair().map_err(|_| Error::Render)?;
-        stream
-            .set_read_timeout(Some(POLL))
-            .map_err(|_| Error::Render)?;
-        stream
-            .set_write_timeout(Some(POLL))
-            .map_err(|_| Error::Render)?;
+        let (stream, channel) = WorkerChannel::pair(POLL).map_err(|_| Error::Render)?;
         let child = self
             .host
             .launch(channel, deadline)
@@ -94,43 +87,18 @@ impl Backend {
 }
 
 struct Job<'a> {
-    child: Child,
+    child: WorkerProcess,
     request: &'a PageRequest,
     backend: &'a Backend,
     deadline: Deadline,
-    stream: UnixStream,
+    stream: WorkerChannel,
 }
 
 impl Drop for Job<'_> {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        self.stream.shutdown_both();
+        // WorkerProcess::drop guarantees kill + reap on every exit path.
     }
-}
-
-/// Darwin rusage_info_v0. Observe only the child we own, before reaping.
-fn memory(pid: u32) -> io::Result<u64> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Usage {
-        uuid: [u8; 16],
-        counters: [u64; 6],
-        resident: u64,
-        footprint: u64,
-        times: [u64; 2],
-    }
-    unsafe extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, usage: *mut Usage) -> i32;
-    }
-    let mut usage = Usage::default();
-    // SAFETY: RUSAGE_INFO_V0 writes exactly the SDK structure above.
-    if unsafe { proc_pid_rusage(pid as i32, 0, &mut usage) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(usage.resident.max(usage.footprint))
 }
 
 impl Job<'_> {
@@ -139,9 +107,9 @@ impl Job<'_> {
         if !self.backend.active() || self.deadline.is_expired() {
             return Err(Error::Render);
         }
-        let status = match self.child.try_wait().map_err(|_| Error::Render)? {
-            Some(status) => status,
-            None => match memory(self.child.id()) {
+        let code = match self.child.try_wait().map_err(|_| Error::Render)? {
+            Some(code) => code,
+            None => match self.child.memory_bytes() {
                 Ok(bytes) if bytes <= MEMORY => return Ok(false),
                 Ok(_) => return Err(Error::Size),
                 // Exit can race the resource query. Only accept a confirmed exit.
@@ -152,11 +120,11 @@ impl Job<'_> {
                     .ok_or(Error::Render)?,
             },
         };
-        match status.code() {
-            Some(0) => Ok(true),
-            Some(code) if code == i32::from(record::PASSWORD) => Err(Error::Password),
-            Some(code) if code == i32::from(record::PAGE_NUMBER) => Err(Error::PageNumber),
-            Some(code) if code == i32::from(record::SIZE) => Err(Error::Size),
+        match code {
+            0 => Ok(true),
+            c if c == i32::from(record::PASSWORD) => Err(Error::Password),
+            c if c == i32::from(record::PAGE_NUMBER) => Err(Error::PageNumber),
+            c if c == i32::from(record::SIZE) => Err(Error::Size),
             _ => Err(Error::Render),
         }
     }
@@ -174,7 +142,7 @@ impl Job<'_> {
 
     fn io(
         &mut self,
-        mut operation: impl FnMut(&mut UnixStream) -> io::Result<usize>,
+        mut operation: impl FnMut(&mut WorkerChannel) -> io::Result<usize>,
     ) -> Result<usize, Error> {
         loop {
             self.check()?;
@@ -240,9 +208,7 @@ impl Job<'_> {
             self.send(&bytes)?;
             offset += len as u64;
         }
-        self.stream
-            .shutdown(Shutdown::Write)
-            .map_err(|_| Error::Render)?;
+        self.stream.shutdown_write().map_err(|_| Error::Render)?;
         let mut words = [[0; 4]; 5];
         self.receive(words.as_flattened_mut())?;
         let [number, count, width, height, len] = record::decode(words);
@@ -294,6 +260,7 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::pdf::channel::WorkerEndpoint;
     use iris_base::rt::CancelToken;
 
     #[test]
@@ -303,7 +270,7 @@ mod tests {
             fn revocation(&self) -> &CancelToken {
                 &self.0
             }
-            fn launch(&self, _: UnixStream, _: Deadline) -> io::Result<Child> {
+            fn launch(&self, _: WorkerEndpoint, _: Deadline) -> io::Result<WorkerProcess> {
                 panic!("reservation must not start a process");
             }
         }
@@ -334,6 +301,153 @@ mod tests {
                 validate(3, number, count, w, h, len),
                 Err(Error::InvalidResult)
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fault_handshake_partial_extra_password_and_stall_cancel_reap_child() {
+        use iris_app::{
+            document::{DocumentView, PageTarget},
+            resources::{ReadError, ReadPurpose, ReadSource, ResourceId},
+        };
+        use std::{
+            process::{Command, Stdio},
+            sync::atomic::AtomicU32,
+            time::Instant,
+        };
+
+        struct ShellFault {
+            script: &'static str,
+            revoke: CancelToken,
+            child_pid: AtomicU32,
+        }
+
+        impl ApprovedPdfHost for ShellFault {
+            fn revocation(&self) -> &CancelToken {
+                &self.revoke
+            }
+            fn launch(
+                &self,
+                channel: WorkerEndpoint,
+                deadline: Deadline,
+            ) -> io::Result<WorkerProcess> {
+                if self.revoke.is_cancelled() || deadline.is_expired() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                let (stdin, stdout) = channel.into_stdio()?;
+                let child = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(self.script)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                self.child_pid.store(child.id(), Ordering::Release);
+                Ok(WorkerProcess::from_child(child))
+            }
+        }
+
+        let make_view = || {
+            let bytes = b"%PDF-1.7\nfault-test".to_vec();
+            let size = bytes.len() as u64;
+            let src = ReadSource::from_bytes(
+                ResourceId {
+                    profile: 1,
+                    account: 0,
+                    source: 1,
+                    object: 1,
+                    revision: 1,
+                    representation: 0,
+                },
+                bytes.into(),
+            );
+            let grant = src
+                .grant(
+                    ReadPurpose::Open,
+                    0..size,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            (src, DocumentView::open(grant).unwrap())
+        };
+
+        for (script, expected) in [
+            ("printf 'UNKNOWN!'", Error::InvalidResult),
+            (
+                "printf 'IRISPDF1'; cat >/dev/null; printf '\\0\\0\\0\\0\\0\\0\\0\\0'; exit 17",
+                Error::Render,
+            ),
+            ("printf 'IRISPDF1'; cat >/dev/null; exit 3", Error::Password),
+            (
+                "printf 'IRISPDF1'; cat >/dev/null; exit 4",
+                Error::PageNumber,
+            ),
+            ("printf 'IRISPDF1'; cat >/dev/null; exit 5", Error::Size),
+            (
+                "printf 'IRISPDF1'; cat >/dev/null; printf '\\001\\0\\0\\0\\001\\0\\0\\0\\001\\0\\0\\0\\001\\0\\0\\0\\0\\0\\0\\0\\377\\377\\377\\377\\377'",
+                Error::InvalidResult,
+            ),
+        ] {
+            let (_src, mut view) = make_view();
+            let host = Arc::new(ShellFault {
+                script,
+                revoke: CancelToken::new(),
+                child_pid: AtomicU32::new(0),
+            });
+            let backend = Backend::new(host.clone());
+            let req = view.request(PageTarget::First).unwrap();
+            let result = backend.render(&req);
+            assert_eq!(result.err(), Some(expected), "script: {script}");
+            let pid = host.child_pid.load(Ordering::Acquire);
+            assert_ne!(pid, 0);
+            unsafe extern "C" {
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            let mut st = 0;
+            // WNOHANG = 1 -> already reaped -> -1 with ECHILD.
+            assert_eq!(unsafe { waitpid(pid as i32, &mut st, 1) }, -1);
+            assert!(view.page().is_none());
+        }
+
+        // Stalled child is killed and reaped immediately on either source or host revocation.
+        for (revoke_source, expected) in [
+            (true, Error::Read(ReadError::Revoked)),
+            (false, Error::Render),
+        ] {
+            let (src, mut view) = make_view();
+            let host = Arc::new(ShellFault {
+                script: "printf 'IRISPDF1'; cat >/dev/null; sleep 30",
+                revoke: CancelToken::new(),
+                child_pid: AtomicU32::new(0),
+            });
+            let backend = Backend::new(host.clone());
+            let req = view.request(PageTarget::First).unwrap();
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while host.child_pid.load(Ordering::Acquire) == 0
+                        && started.elapsed() < Duration::from_secs(2)
+                    {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    std::thread::park_timeout(Duration::from_millis(80));
+                    if revoke_source {
+                        src.revoke_all();
+                    } else {
+                        host.revoke.cancel();
+                    }
+                });
+                assert_eq!(backend.render(&req).err(), Some(expected));
+            });
+            assert!(started.elapsed() < Duration::from_secs(3));
+            let pid = host.child_pid.load(Ordering::Acquire);
+            assert_ne!(pid, 0);
+            unsafe extern "C" {
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            let mut st = 0;
+            assert_eq!(unsafe { waitpid(pid as i32, &mut st, 1) }, -1);
         }
     }
 }

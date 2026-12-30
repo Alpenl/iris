@@ -893,13 +893,14 @@ HOST_EDGES = {
     "iris-data": {"iris-base", "iris-core"},
     "iris-plugin-host": {"iris-core", "iris-api", "iris-base"},
     "iris-cli": {"iris-api"},
+    "iris-pdf-worker": set(),
 }
 WORKSPACE_EDGES = {**HOST_EDGES, "iris-api": set(), "iris-plugin-sdk": {"iris-api"}}
 
 
 # Prepare the shared cache in batches, but audit each rooted tree separately.
 # Cargo elides duplicate branches across roots in a combined tree.
-ADAPTER_TREES = ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater")
+ADAPTER_TREES = ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker")
 TREE_ARGS = {owner: ["-p", owner, *TREE_OPTIONS] for owner in ("iris-app", "iris-media", *ADAPTER_TREES)}
 IRIS_APP_TREE_ARGS = TREE_ARGS["iris-app"]
 IRIS_MEDIA_TREE_ARGS = TREE_ARGS["iris-media"]
@@ -917,6 +918,7 @@ FORBIDDEN_BACKENDS = {
 LAYER_BACKENDS = {
     "iris-data": {"image", "rusqlite", "libsqlite3-sys"},
     "iris-plugin-host": {"wasmtime"},
+    "iris-pdf-worker": {"windows"},
 }
 
 

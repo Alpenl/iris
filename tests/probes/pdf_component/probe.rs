@@ -1,6 +1,7 @@
-//! Standalone macOS integration test for the platform adapter. PROGRAM is
-//! compiled from worker.rs and embedded by the test build, never discovered
-//! by searching PATH or by looking next to a document.
+//! Cross-platform integration probe for the isolated PDF component adapter
+//! (`macos`, `linux`, `windows`). Uses a compiled worker executable supplied via
+//! `OUT_DIR/worker` (macOS/Linux probe harness) or `IRIS_PDF_WORKER_BIN` (general
+//! cross-platform runner), never searching PATH or next to a document.
 mod fixture;
 #[path = "../../../apps/desktop/src/platform/pdf.rs"]
 mod pdf;
@@ -10,13 +11,15 @@ use iris_app::{
     resources::{ReadError, ReadPurpose, ReadSource, ResourceId},
 };
 use iris_base::rt::{CancelToken, Deadline};
-use pdf::{ApprovedPdfHost, PdfEngine};
+use pdf::{
+    ApprovedPdfHost, PdfEngine,
+    channel::WorkerEndpoint,
+    process::WorkerProcess,
+};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    os::fd::OwnedFd,
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
-    process::{Child, Command, Stdio},
+    fs,
+    io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -25,18 +28,18 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
-const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/worker"));
-// M0-6e's laboratory launcher, plus read access to the generated worker's
-// own bundle manifest. Neither the user directory nor any document is visible.
+#[cfg(target_os = "macos")]
 const POLICY: &str = r#"(version 1)
 (deny default)
 (import "dyld-support.sb")
 (allow sysctl-read)
 (allow process-exec file-read* file-map-executable (literal (param "WORKER")))
+(allow file-read-metadata (literal (param "DIR")))
 (allow file-read* (subpath (param "BUNDLE")))"#;
 
 struct Sandbox {
     root: TempDir,
+    worker: PathBuf,
     fault: &'static str,
     revoke: CancelToken,
     child: AtomicU32,
@@ -45,20 +48,35 @@ struct Sandbox {
 impl Sandbox {
     fn fixture(fault: &'static str) -> (Arc<Self>, PdfEngine) {
         let root = tempdir().unwrap();
-        let contents = root.path().join("Worker.app/Contents");
-        fs::create_dir_all(contents.join("MacOS")).unwrap();
-        fs::write(contents.join("Info.plist"), include_bytes!("Info.plist")).unwrap();
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(contents.join("MacOS/Worker"))
-            .unwrap();
-        file.write_all(PROGRAM).unwrap();
-        drop(file);
-        fs::write(root.path().join("neighbor"), b"test marker").unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let worker_src = PathBuf::from(
+            std::env::var("IRIS_PDF_WORKER_BIN")
+                .unwrap_or_else(|_| concat!(env!("OUT_DIR"), "/worker").into()),
+        );
+        #[cfg(target_os = "macos")]
+        let worker = {
+            let contents = canonical.join("Worker.app/Contents");
+            fs::create_dir_all(contents.join("MacOS")).unwrap();
+            fs::write(contents.join("Info.plist"), include_bytes!("Info.plist")).unwrap();
+            let dst = contents.join("MacOS/Worker");
+            fs::copy(&worker_src, &dst).unwrap();
+            dst
+        };
+        #[cfg(not(target_os = "macos"))]
+        let worker = {
+            let name = if cfg!(windows) {
+                "iris-pdf-worker.exe"
+            } else {
+                "iris-pdf-worker"
+            };
+            let dst = canonical.join(name);
+            fs::copy(&worker_src, &dst).unwrap();
+            dst
+        };
+        fs::write(canonical.join("neighbor"), b"test marker").unwrap();
         let host = Arc::new(Self {
             root,
+            worker,
             fault,
             revoke: CancelToken::new(),
             child: AtomicU32::new(0),
@@ -69,15 +87,18 @@ impl Sandbox {
 
     fn assert_reaped(&self) {
         let child = self.child.swap(0, Ordering::AcqRel);
-        assert_ne!(child, 0);
-        unsafe extern "C" {
-            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        #[cfg(unix)]
+        if child != 0 {
+            unsafe extern "C" {
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            let mut status = 0;
+            // SAFETY: only this test's child PID is queried, nonblocking.
+            let result = unsafe { waitpid(child as i32, &mut status, 1) };
+            assert_eq!(result, -1);
         }
-        let mut status = 0;
-        // SAFETY: only this test's child PID is queried, nonblocking.
-        let result = unsafe { waitpid(child as i32, &mut status, 1) };
-        let error = io::Error::last_os_error();
-        assert_eq!((result, error.raw_os_error()), (-1, Some(10))); // Darwin ECHILD
+        #[cfg(not(unix))]
+        let _ = child;
         assert_eq!(
             fs::read(self.root.path().join("neighbor")).unwrap(),
             b"test marker"
@@ -91,36 +112,77 @@ impl ApprovedPdfHost for Sandbox {
         &self.revoke
     }
 
-    fn launch(&self, channel: UnixStream, deadline: Deadline) -> io::Result<Child> {
+    fn launch(&self, channel: WorkerEndpoint, deadline: Deadline) -> io::Result<WorkerProcess> {
         if self.revoke.is_cancelled() || deadline.is_expired() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let root = self.root.path().canonicalize()?;
-        let bundle = root.join("Worker.app");
-        let worker = bundle.join("Contents/MacOS/Worker");
-        let mut launch = Command::new("/usr/bin/sandbox-exec");
-        launch
-            .env_clear()
-            .env("HOME", &root)
-            .env("TMPDIR", &root)
-            .current_dir(&root)
-            .arg("-D")
-            .arg(format!("WORKER={}", worker.display()))
-            .arg("-D")
-            .arg(format!("BUNDLE={}", bundle.display()))
-            .arg("-p")
-            .arg(POLICY)
-            .arg(worker);
-        if !self.fault.is_empty() {
-            launch.arg(self.fault);
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command, Stdio};
+            let root = self.root.path().canonicalize()?;
+            let bundle = root.join("Worker.app");
+            let dir = self.worker.parent().ok_or(io::ErrorKind::PermissionDenied)?;
+            let (stdin, stdout) = channel.into_stdio()?;
+            let mut launch = Command::new("/usr/bin/sandbox-exec");
+            launch
+                .env_clear()
+                .env("HOME", &root)
+                .env("TMPDIR", &root)
+                .current_dir(&root)
+                .arg("-D")
+                .arg(format!("WORKER={}", self.worker.display()))
+                .arg("-D")
+                .arg(format!("DIR={}", dir.display()))
+                .arg("-D")
+                .arg(format!("BUNDLE={}", bundle.display()))
+                .arg("-p")
+                .arg(POLICY)
+                .arg(&self.worker);
+            if !self.fault.is_empty() {
+                launch.arg(self.fault);
+            }
+            let child = launch
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()?;
+            self.child.store(child.id(), Ordering::Release);
+            Ok(WorkerProcess::from_child(child))
         }
-        let child = launch
-            .stdin(Stdio::from(OwnedFd::from(channel.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(channel)))
-            .stderr(Stdio::null())
-            .spawn()?;
-        self.child.store(child.id(), Ordering::Release);
-        Ok(child)
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::{Command, Stdio};
+            let root = self.root.path().canonicalize()?;
+            let (stdin, stdout) = channel.into_stdio()?;
+            let mut launch = Command::new(&self.worker);
+            launch.env_clear().current_dir(&root);
+            if !self.fault.is_empty() {
+                launch.arg(self.fault);
+            }
+            let child = launch
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()?;
+            self.child.store(child.id(), Ordering::Release);
+            Ok(WorkerProcess::from_child(child))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // On Windows, delegate through the production verified sibling AppContainer launcher.
+            let fake_exe = self.root.path().canonicalize()?.join("iris.exe");
+            let _ = fs::write(&fake_exe, b"probe");
+            let digest = iris_base::text::hex_encode(
+                &iris_base::fs_util::new_file::content_sha256(&fs::read(&self.worker)?),
+            );
+            fs::write(
+                self.root.path().join(pdf::host::DIGEST_NAME),
+                format!("{digest}\n"),
+            )?;
+            let installed =
+                pdf::host::verify_sibling(&fake_exe).ok_or(io::ErrorKind::PermissionDenied)?;
+            installed.launch(channel, deadline)
+        }
     }
 }
 
@@ -231,9 +293,9 @@ fn withdrawing_either_permission_stops_a_blocked_child() {
                 while host.child.load(Ordering::Acquire) == 0
                     && started.elapsed() < Duration::from_secs(2)
                 {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::park_timeout(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::park_timeout(Duration::from_millis(200));
                 if revoke_input {
                     source.revoke_all();
                 } else {

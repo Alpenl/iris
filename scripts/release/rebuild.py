@@ -368,7 +368,7 @@ def build_unsigned(source, lock, env, target, sdk, digest):
     subprocess.run([*command, "--offline"], check=True, cwd=source, env=env)
     if (source / "Cargo.lock").read_bytes() != lock:
         raise ValueError("Cargo.lock changed during rebuild")
-    for name in (("iris.exe", "iris-updater.exe") if windows else ("iris",)):
+    for name in (("iris.exe", "iris-updater.exe", "iris-pdf-worker.exe") if windows else ("iris", "iris-pdf-worker")):
         path = Path(env["CARGO_TARGET_DIR"]) / triple / "release" / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing unsigned build output: {name}")

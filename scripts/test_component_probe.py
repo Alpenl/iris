@@ -1,10 +1,14 @@
 """M0-6e / V06. Synthetic subprocess exercise, never a production sandbox or PPTX sign-off."""
 from contextlib import ExitStack, contextmanager
+import ctypes
+import errno
 import os
 from pathlib import Path
+import platform
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,8 +31,167 @@ if os.name == "nt":
         import probe_component_windows as windows
 
 
+SYS_LANDLOCK_CREATE_RULESET = 444
+SYS_LANDLOCK_ADD_RULE = 445
+SYS_LANDLOCK_RESTRICT_SELF = 446
+LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+LANDLOCK_RULE_PATH_BENEATH = 1
+LANDLOCK_ACCESS_FS_EXECUTE = 1 << 0
+LANDLOCK_ACCESS_FS_READ_FILE = 1 << 2
+LANDLOCK_ACCESS_FS_V1_ALL = 0x1FFF
+PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_SET_MODE_FILTER = 1
+
+LINUX_ARCH = {
+    "x86_64": (
+        0xC000003E,  # AUDIT_ARCH_X86_64
+        317,         # SYS_seccomp
+        # socket, connect, bind, listen, accept, accept4, sendto, recvfrom,
+        # sendmsg, recvmsg, socketpair, fork, vfork, clone, clone3, ptrace
+        (41, 42, 49, 50, 43, 288, 44, 45, 46, 47, 53, 57, 58, 56, 435, 101),
+    ),
+    "aarch64": (
+        0xC00000B7,  # AUDIT_ARCH_AARCH64
+        277,         # SYS_seccomp
+        # socket, connect, bind, listen, accept, accept4, sendto, recvfrom,
+        # sendmsg, recvmsg, socketpair, clone, clone3, ptrace
+        (198, 203, 200, 201, 202, 242, 206, 207, 211, 212, 199, 220, 435, 117),
+    ),
+}
+
+
+def linux_bpf_program(machine):
+    """Build a seccomp-bpf program denying network, ptrace, and fork/clone with EACCES."""
+    if machine not in LINUX_ARCH:
+        raise PermissionError(f"unsupported Linux seccomp arch: {machine}")
+    audit_arch, _, denied = LINUX_ARCH[machine]
+    bpf_ld_w_abs = 0x20
+    bpf_jmp_jeq_k = 0x15
+    bpf_ret_k = 0x06
+    ret_kill = 0x80000000
+    ret_errno_eacces = 0x00050000 | errno.EACCES
+    ret_allow = 0x7FFF0000
+    insns = [
+        struct.pack("HBBI", bpf_ld_w_abs, 0, 0, 4),        # load seccomp_data.arch
+        struct.pack("HBBI", bpf_jmp_jeq_k, 1, 0, audit_arch),
+        struct.pack("HBBI", bpf_ret_k, 0, 0, ret_kill),
+        struct.pack("HBBI", bpf_ld_w_abs, 0, 0, 0),        # load seccomp_data.nr
+    ]
+    total = len(denied)
+    for idx, nr in enumerate(denied):
+        insns.append(struct.pack("HBBI", bpf_jmp_jeq_k, total - idx, 0, nr))
+    insns.append(struct.pack("HBBI", bpf_ret_k, 0, 0, ret_allow))
+    insns.append(struct.pack("HBBI", bpf_ret_k, 0, 0, ret_errno_eacces))
+    return b"".join(insns), len(insns)
+
+
+def linux_landlock_abi():
+    if not sys.platform.startswith("linux"):
+        return 0
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    abi = libc.syscall(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.c_void_p(0),
+        ctypes.c_size_t(0),
+        ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
+    )
+    return int(abi) if abi >= 1 else 0
+
+
+def linux_supported():
+    return platform.machine() in LINUX_ARCH and linux_landlock_abi() >= 1
+
+
+def linux_preexec(worker):
+    """Apply Landlock (allow only worker + system loader RO/EX), seccomp-bpf, and rlimits."""
+    import resource
+
+    machine = platform.machine()
+    _, sys_seccomp, _ = LINUX_ARCH[machine]
+    bpf_bytes, bpf_len = linux_bpf_program(machine)
+    abi = linux_landlock_abi()
+    if abi < 1:
+        raise PermissionError("Linux Landlock LSM unavailable")
+    allow_paths = [str(worker)]
+    for sys_dir in ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache"):
+        if os.path.exists(sys_dir):
+            allow_paths.append(sys_dir)
+
+    def _seal():
+        for res, val in (
+            (resource.RLIMIT_CPU, 6),
+            (resource.RLIMIT_FSIZE, 0),
+            (resource.RLIMIT_CORE, 0),
+            (resource.RLIMIT_NOFILE, 64),
+        ):
+            soft, hard = resource.getrlimit(res)
+            limit = min(soft, val) if soft != resource.RLIM_INFINITY else val
+            hlimit = min(hard, val) if hard != resource.RLIM_INFINITY else val
+            resource.setrlimit(res, (limit, hlimit))
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        libc.prctl.restype = ctypes.c_int
+        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise PermissionError("PR_SET_NO_NEW_PRIVS failed")
+
+        handled = LANDLOCK_ACCESS_FS_V1_ALL
+        if abi >= 2:
+            handled |= 1 << 13  # LANDLOCK_ACCESS_FS_REFER
+        if abi >= 3:
+            handled |= 1 << 14  # LANDLOCK_ACCESS_FS_TRUNCATE
+        attr = ctypes.create_string_buffer(struct.pack("<Q", handled))
+        ruleset_fd = libc.syscall(
+            ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+            ctypes.byref(attr),
+            ctypes.c_size_t(8),
+            ctypes.c_uint32(0),
+        )
+        if ruleset_fd < 0:
+            raise PermissionError("landlock_create_ruleset failed")
+        try:
+            o_path = getattr(os, "O_PATH", 0o10000000)
+            allowed_access = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE
+            for path in allow_paths:
+                fd = os.open(path, o_path | os.O_CLOEXEC)
+                try:
+                    # struct landlock_path_beneath_attr { __u64 allowed_access; __s32 parent_fd; } (packed)
+                    rule = ctypes.create_string_buffer(struct.pack("<Qi", allowed_access, fd))
+                    rc = libc.syscall(
+                        ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+                        ctypes.c_int(ruleset_fd),
+                        ctypes.c_uint32(LANDLOCK_RULE_PATH_BENEATH),
+                        ctypes.byref(rule),
+                        ctypes.c_uint32(0),
+                    )
+                    if rc != 0:
+                        raise PermissionError(f"landlock_add_rule failed for {path}")
+                finally:
+                    os.close(fd)
+            if libc.syscall(ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF), ctypes.c_int(ruleset_fd), ctypes.c_uint32(0)) != 0:
+                raise PermissionError("landlock_restrict_self failed")
+        finally:
+            os.close(ruleset_fd)
+
+        buf = ctypes.create_string_buffer(bpf_bytes, len(bpf_bytes))
+
+        class SockFprog(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+        prog = SockFprog(bpf_len, ctypes.addressof(buf))
+        if libc.syscall(ctypes.c_long(sys_seccomp), ctypes.c_uint32(SECCOMP_SET_MODE_FILTER), ctypes.c_uint32(0), ctypes.byref(prog)) != 0:
+            raise PermissionError("seccomp filter install failed")
+
+    return _seal
+
+
 def supported():
-    return sys.platform == "win32" or (sys.platform == "darwin" and SANDBOX.is_file())
+    return (
+        sys.platform == "win32"
+        or (sys.platform == "darwin" and SANDBOX.is_file())
+        or (sys.platform.startswith("linux") and linux_supported())
+    )
 
 
 def command(worker):
@@ -76,6 +239,11 @@ def start_worker(worker, args, *, control, sid=None):
                    LOCALAPPDATA=home, APPDATA=home)
         if not control:
             return windows.process(worker, args, env, sid)
+    if sys.platform.startswith("linux"):
+        preexec = None if control else linux_preexec(worker)
+        return subprocess.Popen([worker, *args], cwd=home, env=env, close_fds=True,
+                                preexec_fn=preexec, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
     argv = [worker] if control else command(worker)
     return subprocess.Popen([*argv, *args], cwd=home, env=env, close_fds=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -158,6 +326,21 @@ class AdmissionTests(unittest.TestCase):
             for pixels in (b"", RGB + b"x"):
                 with self.assertRaisesRegex(ValueError, "input size"):
                     convert(Path("unused"), "convert", pixels)
+            start.assert_not_called()
+
+    def test_linux_landlock_and_seccomp_bpf_policy_admission(self):
+        for arch in ("x86_64", "aarch64"):
+            raw, count = linux_bpf_program(arch)
+            self.assertEqual(len(raw), count * 8)
+            self.assertGreaterEqual(count, 18)
+        with self.assertRaisesRegex(PermissionError, "unsupported Linux seccomp arch"):
+            linux_bpf_program("riscv64")
+        with (patch.object(sys, "platform", "linux"),
+              patch(f"{__name__}.linux_landlock_abi", return_value=0),
+              patch.object(subprocess, "Popen") as start):
+            self.assertFalse(supported())
+            with self.assertRaisesRegex(PermissionError, "no tested isolation"):
+                convert(Path("unused"), "convert")
             start.assert_not_called()
 
     def test_windows_launch_failure_never_retries_unconfined(self):

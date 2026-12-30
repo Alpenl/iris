@@ -383,3 +383,123 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
     assert_eq!(reader_b.renewals(), 1);
     assert_eq!(data, b"TEXT");
 }
+
+#[test]
+fn m0_6c_webdav_authorized_pdf_opens_renders_and_revokes_cleanly() {
+    use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host};
+    use iris_app::document::PageText;
+    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let mut cur = exe.parent()?;
+            for _ in 0..5 {
+                let candidate = cur.join(host::WORKER_NAME);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                cur = cur.parent()?;
+            }
+            None
+        });
+    let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
+        assert!(
+            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
+            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker missing"
+        );
+        return;
+    };
+    let stage = tempfile::tempdir().unwrap();
+    let stage_root = stage.path().canonicalize().unwrap();
+    let fake_exe = stage_root.join(if cfg!(windows) { "iris.exe" } else { "iris" });
+    let staged_worker = stage_root.join(host::WORKER_NAME);
+    fs::write(&fake_exe, b"host").unwrap();
+    fs::copy(&worker_bin, &staged_worker).unwrap();
+    let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
+    fs::write(
+        stage_root.join(host::DIGEST_NAME),
+        format!("{digest}  {}\n", host::WORKER_NAME),
+    )
+    .unwrap();
+    let installed = host::verify_sibling(&fake_exe).unwrap();
+    let engine = PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>);
+
+    let pdf_bytes = pdf_fixture::sample(3);
+    let pdf_len = pdf_bytes.len();
+    let (server, review) = listener();
+    let mut session = review.approve(7).unwrap();
+    let xml = format!(
+        r#"<multistatus xmlns="DAV:">
+        <response><href>/dav/report.pdf</href><propstat><prop>
+        <getcontentlength>{pdf_len}</getcontentlength><getetag>"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#
+    );
+    let list_reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let list_req = session.request(session.folder.clone()).unwrap();
+    let listing = exchange(&server, "", &list_reply, || list_req.run()).unwrap();
+    session.receive(listing).unwrap();
+
+    let file = session.open(0).unwrap();
+    assert_eq!(file.size, pdf_len as u64);
+    let grant = file
+        .source
+        .grant(ReadPurpose::Open, 0..file.size, file.expires)
+        .unwrap();
+
+    // DocumentView::open reads up to the first 1024 bytes; engine.render reads the full range.
+    let head_len = pdf_len.min(1024);
+    let head_range = format!("0-{}", head_len - 1);
+    let mut head_wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {head_range}/{pdf_len}\r\nContent-Length: {head_len}\r\nCache-Control: no-store\r\n\r\n"
+    )
+    .into_bytes();
+    head_wire.extend_from_slice(&pdf_bytes[..head_len]);
+    let mut full_wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-{}/{pdf_len}\r\nContent-Length: {pdf_len}\r\nCache-Control: no-store\r\n\r\n",
+        pdf_len - 1
+    )
+    .into_bytes();
+    full_wire.extend_from_slice(&pdf_bytes);
+    let full_range = format!("0-{}", pdf_len - 1);
+
+    let result = exchange_series(
+        &server,
+        &[
+            ("report.pdf", &head_range, &head_wire),
+            ("report.pdf", &full_range, &full_wire),
+        ],
+        || {},
+        || {
+            let mut view = DocumentView::open(grant).unwrap();
+            let req = view.request(PageTarget::Number(3)).unwrap();
+            let rendered = engine.render(&req);
+            (view, req, rendered)
+        },
+    );
+    let (mut view, req, rendered) = result;
+    if let Err(err) = rendered {
+        if err == DocumentError::Render && host::allow_missing_system_pdf_backend_in_tests() {
+            return;
+        }
+        panic!("WebDAV PDF render failed: {err:?}");
+    }
+    view.commit(req.finish(rendered)).unwrap();
+    let page = view.page().unwrap();
+    assert_eq!((page.page, page.count), (3, 3));
+    assert_eq!(page.text, PageText::Extracted("Page 3".into()));
+
+    // Disconnecting WebDAV session immediately revokes the open DocumentView.
+    drop(session);
+    assert!(view.page().is_none());
+    assert_eq!(
+        view.request(PageTarget::First).err(),
+        Some(DocumentError::Read(ReadError::Revoked))
+    );
+}

@@ -31,6 +31,7 @@ EXPECTED_EDGES = {
     "iris-plugin-host": {"iris-core", "iris-base", "iris-api"},
     "iris-cli": {"iris-api"},
     "iris-updater": {"iris-base"},
+    "iris-pdf-worker": set(),
     "iris-api": set(),
     "iris-plugin-sdk": {"iris-api"},
 }
@@ -81,15 +82,19 @@ class LayerBoundaryTests(unittest.TestCase):
                             checks.check_workspace_edges(self.packages)
 
     def test_headless_adapters_do_not_import_each_other_or_a_desktop(self):
-        for owner in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater"):
+        for owner in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker"):
             tree = f"{owner} v0.0.67\n" + "".join(f"|-- {dep} v0.0.1\n" for dep in sorted(EXPECTED_EDGES[owner]))
             if owner == "iris-data":
                 tree += "|-- image v0.25.0\n|-- rusqlite v0.42.0\n|   `-- libsqlite3-sys v0.1.0\n"
+            elif owner == "iris-pdf-worker":
+                tree += "|-- libc v0.2.177\n|-- windows v0.62.2\n"
             checks.check_no_transitive_gpui(tree, owner)
             forbidden = EXPECTED_EDGES.keys() - EXPECTED_EDGES[owner] - {owner}
             forbidden.update({"gpui_platform_windows", "accesskit"})
             if owner != "iris-data":
                 forbidden.update({"rusqlite", "libsqlite3-sys"})
+            if owner == "iris-pdf-worker":
+                forbidden.update({"wasmtime", "reqwest", "image", "objc2", "cocoa"})
             for name in sorted(forbidden):
                 with self.subTest(owner=owner, name=name):
                     prefix = tree + "`-- helper v1\n    [build-dependencies]\n"
@@ -110,7 +115,7 @@ class LayerBoundaryTests(unittest.TestCase):
                 patch.object(checks.subprocess, "run") as run:
             checks.main()
         prepared = [call.args[0] for call in run.call_args_list]
-        for owner in ("iris-app", "iris-media", "iris-data", "iris-plugin-host", "iris-cli", "iris-updater"):
+        for owner in ("iris-app", "iris-media", "iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker"):
             with self.subTest(owner=owner):
                 offline = checks.TREE_ARGS[owner]
                 self.assertEqual(offline[:2], ["-p", owner])
@@ -128,9 +133,9 @@ class LayerBoundaryTests(unittest.TestCase):
         crates = changes.official_crates((ROOT / changes.PLUGIN_BUILDER).read_bytes())
         scripts = ["scripts/check-project.py", "scripts/test_next_workspace.py"]
         self.assertTrue(changes.classify(scripts, crates).scripts_only)
-        for owner in ("iris-app", "iris-data", "iris-plugin-host", "iris-cli"):
+        for owner in ("iris-app", "iris-data", "iris-plugin-host", "iris-cli", "iris-pdf-worker"):
             manifest = Path(self.packages[owner]["manifest_path"]).relative_to(ROOT)
-            entry = manifest.parent / "src" / ("main.rs" if owner == "iris-cli" else "lib.rs")
+            entry = manifest.parent / "src" / ("main.rs" if owner in {"iris-cli", "iris-pdf-worker"} else "lib.rs")
             for path in (manifest, entry):
                 with self.subTest(path=path):
                     selection = changes.classify([*scripts, path.as_posix()], crates)
@@ -155,7 +160,7 @@ class LayerBoundaryTests(unittest.TestCase):
         checks.check_devtools_gates(self.packages, ROOT)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-api"):
+            for name in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker", "iris-api"):
                 with self.subTest(name=name):
                     features = {"default": ["first"], "first": ["second"], "second": ["devtools"], "devtools": []}
                     with patch.dict(self.packages[name]["features"], features):
@@ -355,6 +360,14 @@ class WorkspaceTests(unittest.TestCase):
         for name in ("iris-app", "gpui_platform_macos", "gpui", "accesskit", "accesskit_macos", "image", "iris-updater", "rusqlite"):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-media.*{name}"):
                 checks.check_no_transitive_gpui(f"iris-media v1\n|-- helper v1\n|   `-- {name} v1", "iris-media")
+
+    def test_pdf_worker_is_isolated_from_desktop_media_storage_and_plugin_runtime(self):
+        tree = checks.run_cargo_tree(checks.TREE_ARGS["iris-pdf-worker"])
+        checks.check_no_transitive_gpui(tree, "iris-pdf-worker")
+        for name in ("gpui", "accesskit", "iris", "iris-app", "iris-core", "iris-data",
+                     "iris-media", "iris-mpv", "iris-plugin-host", "wasmtime", "rusqlite", "libsqlite3-sys"):
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-pdf-worker.*{name}"):
+                checks.check_no_transitive_gpui(f"iris-pdf-worker v0.0.67\n|-- helper v1\n|   `-- {name} v1", "iris-pdf-worker")
 
     def test_desktop_examples_require_devtools_and_cannot_be_removed_or_duplicated(self):
         for name in ("plugin_ui_probe", "ui_gallery"):

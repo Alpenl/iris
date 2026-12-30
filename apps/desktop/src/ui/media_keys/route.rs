@@ -262,4 +262,48 @@ mod tests {
         assert!(!route.accepts(event(Key::Play, fallback), &targets));
         assert!(!local_action(&targets, Key::Toggle, false, false));
     }
+
+    #[test]
+    fn m3_2e_background_music_keeps_media_key_ownership_while_pdf_view_is_open() {
+        use iris_app::{
+            document::{DocumentView, PageTarget},
+            resources::{ReadPurpose, ReadSource, ResourceId},
+        };
+        use std::time::{Duration, Instant};
+
+        // Background music playback owns system media keys.
+        let mut targets = TransportTargets::default();
+        let mut route = Route::default();
+        let music = active(&mut targets);
+        let pub_music = route.update(&targets).unwrap();
+        assert_eq!(pub_music.playing, Some(true));
+
+        // Opening an independent PDF view and requesting a page does not
+        // alter TransportTargets or steal media-key ownership from music.
+        let pdf_src = ReadSource::from_bytes(
+            ResourceId {
+                profile: 1,
+                account: 0,
+                source: 2,
+                object: 3,
+                revision: 1,
+                representation: 0,
+            },
+            b"%PDF-1.7\nbody".as_slice().into(),
+        );
+        let grant = pdf_src
+            .grant(
+                ReadPurpose::Open,
+                0..13,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        let mut doc = DocumentView::open(grant).unwrap();
+        let _req = doc.request(PageTarget::First).unwrap();
+
+        assert!(route.update(&targets).is_none());
+        assert!(route.accepts(event(Key::Toggle, pub_music), &targets));
+        assert!(route.accepts(event(Key::Pause, pub_music), &targets));
+        assert!(music.command(Action::Toggle).is_some());
+    }
 }

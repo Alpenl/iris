@@ -297,6 +297,13 @@ pub fn launch(
             }
             cx.set_global(source_root);
             cx.set_global(layout.unwrap_or_default());
+            // Install the verified sibling PDF engine only in Normal mode.
+            // Discovery hashes the sibling executable without spawning a worker.
+            cx.set_global(if mode == startup::Mode::Normal {
+                platform::pdf::discover_installed()
+            } else {
+                platform::pdf::PdfEngine::default()
+            });
             super::feed::MediaTargets::install(mode, cx);
             let plugin_center =
                 (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
@@ -327,6 +334,7 @@ pub fn launch(
                 }
                 cx.global_mut::<LayoutState>().freeze();
                 cx.global_mut::<super::feed::MediaTargets>().quit();
+                cx.set_global(platform::pdf::PdfEngine::default());
                 let windows = cx.global_mut::<Windows>();
                 windows.quitting = true;
                 let failed = windows.cleanup_failed;

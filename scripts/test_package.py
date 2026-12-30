@@ -1435,18 +1435,29 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             root = Path(directory)
             built = root / "unsigned/iris.exe"
             updater_src = root / "unsigned/iris-updater.exe"
+            worker_src = root / "unsigned/iris-pdf-worker.exe"
             built.parent.mkdir()
             built.write_bytes(b"MZ-app")
             updater_src.write_bytes(b"MZ-updater")
+            worker_src.write_bytes(b"MZ-pdf-worker")
 
+            with self.assertRaisesRegex(RuntimeError, "PDF worker binary missing"):
+                package.stage_payload(root / "bad-worker", built, True, "0.0.54", updater=updater_src)
             with self.assertRaisesRegex(RuntimeError, "Windows swap helper binary missing"):
-                package.stage_payload(root / "bad-payload", built, True, "0.0.54")
+                package.stage_payload(root / "bad-payload", built, True, "0.0.54", pdf_worker=worker_src)
 
             payload = root / "Iris"
-            exe, frameworks = package.stage_payload(payload, built, True, "0.0.54", updater=updater_src)
+            exe, frameworks = package.stage_payload(
+                payload, built, True, "0.0.54", updater=updater_src, pdf_worker=worker_src
+            )
             self.assertEqual(exe, payload / "iris.exe")
             self.assertEqual(frameworks, payload)
             self.assertEqual((payload / "iris-updater.exe").read_bytes(), b"MZ-updater")
+            self.assertEqual((payload / "iris-pdf-worker.exe").read_bytes(), b"MZ-pdf-worker")
+            self.assertEqual(
+                (payload / "iris-pdf-worker.sha256").read_text(encoding="utf-8").strip(),
+                package.sha(payload / "iris-pdf-worker.exe"),
+            )
 
             prefix = root / "sdk"
             prefix.mkdir()
@@ -2989,9 +3000,17 @@ class GuestPolicyDriftTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             built = root / "iris-bin"
+            worker = root / "iris-pdf-worker"
             built.write_bytes(b"mach-o")
+            worker.write_bytes(b"mach-o-pdf-worker")
             payload = root / "Iris.app"
-            package.stage_payload(payload, built, False, "0.0.6")
+            package.stage_payload(payload, built, False, "0.0.6", pdf_worker=worker)
+            self.assertEqual((payload / "Contents/MacOS/iris-pdf-worker").read_bytes(), b"mach-o-pdf-worker")
+            self.assertFalse((payload / "Contents/MacOS/iris-pdf-worker.sha256").exists())
+            self.assertEqual(
+                (payload / "Contents/Resources/iris-pdf-worker.sha256").read_text(encoding="utf-8").strip(),
+                package.sha(payload / "Contents/MacOS/iris-pdf-worker"),
+            )
             plist = plistlib.loads((payload / "Contents/Info.plist").read_bytes())
             self.assertEqual(plist["CFBundleIconFile"], "AppIcon")
             bundled_icon = payload / "Contents/Resources/AppIcon.icns"
@@ -3018,11 +3037,13 @@ class GuestPolicyDriftTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             built = root / "iris-bin"
+            worker = root / "iris-pdf-worker"
             built.write_bytes(b"mach-o")
+            worker.write_bytes(b"mach-o-pdf-worker")
             payload = root / "Iris.app"
             with patch.object(package, "ROOT", root):
                 with self.assertRaisesRegex(RuntimeError, "macOS application icon missing"):
-                    package.stage_payload(payload, built, False, "0.0.6")
+                    package.stage_payload(payload, built, False, "0.0.6", pdf_worker=worker)
 
     def test_app_icons_are_valid_transparent_rgba_multi_resolution_assets(self):
         import struct
@@ -3220,8 +3241,10 @@ class GuestPolicyDriftTests(unittest.TestCase):
             new_stage = root / "new"
             new_app = new_stage / "Iris.app"
             built = root / "iris-new"
+            worker = root / "iris-pdf-worker"
             built.write_bytes(b"mach-o-binary-" * 8000 + b"v20")
-            package.stage_payload(new_app, built, False, "0.0.20")
+            worker.write_bytes(b"mach-o-pdf-worker")
+            package.stage_payload(new_app, built, False, "0.0.20", pdf_worker=worker)
             (new_app / "Contents/Frameworks/libmpv.2.dylib").write_bytes(dylib_bytes)
             (new_app / "Contents/Resources/compliance").mkdir()
             (new_app / "Contents/Resources/compliance/LICENSE-MIT").write_text("mit\n", encoding="utf-8")
@@ -5034,7 +5057,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 finally:
                     events.append("closed")
 
-            def dependencies(executable, prefix, manifest, frameworks, arch):
+            def dependencies(executable, prefix, manifest, frameworks, arch, standalone_executables=()):
                 for name in ("a.dylib", "b.dylib"):
                     (frameworks / name).write_bytes(b"library")
                 return {}
@@ -5045,9 +5068,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     return fake_media_report(args)
                 if args[:2] == ["cargo", "build"]:
                     target = args[args.index("--target") + 1]
-                    binary = Path(env["CARGO_TARGET_DIR"]) / target / "release/iris"
-                    binary.parent.mkdir(parents=True)
-                    binary.write_bytes(b"host")
+                    out_dir = Path(env["CARGO_TARGET_DIR"]) / target / "release"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "iris").write_bytes(b"host")
+                    (out_dir / "iris-pdf-worker").write_bytes(b"pdf-worker")
                 elif args[:2] == ["codesign", "--force"]:
                     signed.append(args)
                 elif args[:3] == ["codesign", "--display", "--entitlements"]:
@@ -5076,7 +5100,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 shutil.copytree(dist, fallback)
                 invoke(fallback, *phase)
                 self.assertEqual(events, ["smoke"])
-                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 4)
+                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 5)
                 with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
                     invoke(fallback, *phase, material=credentials)
 
@@ -5090,7 +5114,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 invoke(dist, *phase, material=credentials)
                 self.assertEqual(events, ["open", "closed", "verify", "smoke"])
                 verify.assert_called_once_with(app, pin)
-                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "IrisThumbnails.appex", "Iris.app"])
+                self.assertEqual(
+                    [cmd[-1].name for cmd in signed],
+                    ["a.dylib", "b.dylib", "iris-pdf-worker", "IrisThumbnails.appex", "Iris.app"],
+                )
                 self.assertEqual(signed[-2][-2].name, "IrisThumbnails.entitlements")
                 self.assertEqual(signed[-2][-1].parent, app / "Contents/Helpers")
                 for cmd in signed:
@@ -5146,9 +5173,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
-                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
-                    built.parent.mkdir(parents=True, exist_ok=True)
-                    built.write_bytes(b"fake-iris-x86_64")
+                    out_dir = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "iris").write_bytes(b"fake-iris-x86_64")
+                    (out_dir / "iris-pdf-worker").write_bytes(b"fake-pdf-worker-x86_64")
                 return ""
 
             clean_env = {k: v for k, v in os.environ.items() if k not in package.SIGNING_ENV}
@@ -5288,9 +5316,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
-                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
-                    built.parent.mkdir(parents=True, exist_ok=True)
-                    built.write_bytes(b"fake-iris-x86_64")
+                    out_dir = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "iris").write_bytes(b"fake-iris-x86_64")
+                    (out_dir / "iris-pdf-worker").write_bytes(b"fake-pdf-worker-x86_64")
                 return ""
 
             clean_env = {k: v for k, v in os.environ.items() if k not in package.SIGNING_ENV}
@@ -6030,9 +6059,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
-                    built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
-                    built.parent.mkdir(parents=True, exist_ok=True)
-                    built.write_bytes(b"fake-iris-arm64")
+                    out_dir = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "iris").write_bytes(b"fake-iris-arm64")
+                    (out_dir / "iris-pdf-worker").write_bytes(b"fake-pdf-worker-arm64")
                 return ""
 
             def fake_verify_plugins(env, output=None, *, no_build=False):
