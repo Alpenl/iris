@@ -1,13 +1,14 @@
 //! Pipi Gaoxiao's native request framing, reimplemented for the Iris Wasm guest.
 //! The app creates a fresh AES-128 key per process, sends it as an RSA-OAEP
-//! envelope, then frames each payload as IV || AES-128-CBC(PKCS#7).
+//! envelope, then frames each payload as IV || AES-128-CBC(random-prefix || payload).
+//! The random prefix aligns plaintext to 16 bytes; native AES uses NoPadding.
 use std::io::Read;
 
 use aes::Aes128;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cbc::{
     Decryptor, Encryptor,
-    cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7},
+    cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::NoPadding},
 };
 use flate2::read::GzDecoder;
 use iris_plugin_sdk::{api::v2::ErrorCode, client::Host};
@@ -277,10 +278,15 @@ fn encode_aes128_cbc(
     let mut framed = Vec::with_capacity(prefix_len + plain.len());
     framed.extend_from_slice(&prefix);
     framed.extend_from_slice(plain);
+    if framed.len() % 16 != 0 {
+        return Err(ErrorCode::InvalidArgument);
+    }
 
+    // The native library's output length is exactly IV(16) + the aligned frame.
+    // Do not add PKCS#7: that would append a spurious 16-byte block when aligned.
     let ciphertext = Encryptor::<Aes128>::new_from_slices(key, &iv)
         .map_err(|_| ErrorCode::InvalidArgument)?
-        .encrypt_padded_vec_mut::<Pkcs7>(&framed);
+        .encrypt_padded_vec_mut::<NoPadding>(&framed);
 
     let mut output = Vec::with_capacity(16 + ciphertext.len());
     output.extend_from_slice(&iv);
@@ -306,7 +312,7 @@ fn decode_aes128_cbc(
 
     let decrypted = Decryptor::<Aes128>::new_from_slices(key, &iv)
         .map_err(|_| ErrorCode::InvalidArgument)?
-        .decrypt_padded_vec_mut::<Pkcs7>(&body[16..])
+        .decrypt_padded_vec_mut::<NoPadding>(&body[16..])
         .map_err(|_| ErrorCode::AuthFailed)?;
     if prefix_len > decrypted.len() {
         return Err(ErrorCode::InvalidArgument);
@@ -380,7 +386,10 @@ mod tests {
             let plain: Vec<u8> = (0..len).map(|n| (n & 0xff) as u8).collect();
             let mut host = DeterministicHost(1);
             let encrypted = encode_aes128_cbc(&mut host, &key, &plain).unwrap();
-            assert_eq!(encrypted[1], (16 - (len % 16)) as u8);
+            let prefix_len = 16 - (len % 16);
+            assert_eq!(encrypted[1], prefix_len as u8);
+            assert_eq!(encrypted.len(), 16 + prefix_len + len,
+                "native NoPadding framing must not append an extra block");
             assert_eq!(decode_aes128_cbc(&key, &encrypted, false).unwrap(), plain);
         }
     }
