@@ -188,8 +188,8 @@ pub fn recommend_request_body(
 }
 
 /// Convert the Iris page cursor into an upstream direction and a fresh Iris cursor.
-—/// The upstream API only accepts "up"/"down", but Iris requires every next_page token
-////// to be different from the cursor that produced the page.
+/// The upstream API only accepts "up"/"down", but Iris requires every next_page token
+/// to be different from the cursor that produced the page.
 pub fn recommend_page_request(cursor: Option<&str>) -> Result<(&'static str, String), &'static str> {
     match cursor {
         None => Ok(("up", "down:1".to_owned())),
