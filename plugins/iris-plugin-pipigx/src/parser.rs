@@ -296,6 +296,38 @@ fn cover_url(id: &str) -> Option<String> {
     Some(format!("https://file.ippzone.com/img/frame/id/{id}"))
 }
 
+
+/// Match Iris' remote URL path policy before a URL is embedded in a SourcePage.
+/// Reject dot segments and percent-encoded traversal, separators or controls.
+fn has_unsafe_remote_path(path: &str) -> bool {
+    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return true;
+        }
+        let Some(high) = (bytes[index + 1] as char).to_digit(16) else {
+            return true;
+        };
+        let Some(low) = (bytes[index + 2] as char).to_digit(16) else {
+            return true;
+        };
+        let decoded = ((high << 4) | low) as u8;
+        if matches!(decoded, b'.' | b'/' | b'\\\\' | 0x00..=0x1f | 0x7f) {
+            return true;
+        }
+        index += 3;
+    }
+    false
+}
+
 fn normalize_share_media_url(raw: &str) -> Result<String, String> {
     let mut parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
     if parsed.scheme() != "https"
@@ -307,6 +339,9 @@ fn normalize_share_media_url(raw: &str) -> Result<String, String> {
     }
     // Store Url's canonical representation: spaces are percent-encoded and
     // fragments are omitted before Iris validates and fetches the resource.
+    if has_unsafe_remote_path(parsed.path()) {
+        return Err("媒体地址路径不符合 Iris 安全规则".to_owned());
+    }
     parsed.set_fragment(None);
     Ok(parsed.to_string())
 }
@@ -440,6 +475,9 @@ fn normalize_feed_media_url(raw: &str) -> Result<String, String> {
     {
         return Err("拒绝不可信的媒体地址".to_owned());
     }
+    if has_unsafe_remote_path(parsed.path()) {
+        return Err("媒体地址路径不符合 Iris 安全规则".to_owned());
+    }
     parsed.set_fragment(None);
     Ok(parsed.to_string())
 }
@@ -450,6 +488,22 @@ mod tests {
     use iris_plugin_sdk::serde_json::json;
 
 
+
+
+    #[test]
+    fn remote_media_urls_reject_iris_forbidden_path_encodings() {
+        for path in [
+            "/a/../b.mp4",
+            "/a/%2e%2e/b.mp4",
+            "/a%2fb.mp4",
+            "/a%5cb.mp4",
+            "/a%00b.mp4",
+            "/a/%zz/b.mp4",
+        ] {
+            assert!(super::has_unsafe_remote_path(path), "{path}");
+        }
+        assert!(!super::has_unsafe_remote_path("/video/a%20b.mp4"));
+    }
 
     #[test]
     fn source_text_sanitization_matches_iris_validation_and_utf8_budget() {
