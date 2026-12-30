@@ -36,7 +36,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pipigx-standalone-cargo-lock
-          path: Cargo.lock
+          path: plugins/iris-plugin-pipigx/Cargo.lock
           if-no-files-found: error
           retention-days: 3
       - name: Run parser and state-machine tests
