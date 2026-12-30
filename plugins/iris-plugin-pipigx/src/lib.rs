@@ -336,7 +336,7 @@ impl Plugin {
             state.crypto = Some(crypto::CryptoSession::new(host)?);
         }
         if state.feed_session_id.is_none() {
-            state.feed_session_id = Some(feed::random_uuid(host)?);
+            state.feed_session_id = Some(feed::random_feed_session_id(host)?);
         }
         let guest = state.guest.as_ref().ok_or(ErrorCode::BadState)?.clone();
         let session_id = state.feed_session_id.as_deref().ok_or(ErrorCode::BadState)?;
