@@ -11,7 +11,7 @@ use iris_plugin_host::webdav::Target;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn manifest(session: &Session, row: usize) -> bool {
+pub(in crate::ui::sources) fn manifest(session: &Session, row: usize) -> bool {
     session.rows().get(row).is_some_and(|item| {
         matches!(&item.target, Target::File { url, .. } if url.path().rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8")))

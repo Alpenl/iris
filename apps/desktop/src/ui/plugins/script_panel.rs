@@ -7,13 +7,19 @@
 //! late callback with zero side effects on this window or sibling windows.
 use super::{Desktop, catalog::Lease};
 use crate::ui::{
-    kit::command_button,
+    kit::{
+        BadgeTone, BannerTone, Glyph, badge, command_button, ellipsis_text, hstack, status_banner,
+        style_icon_button, vstack,
+    },
     semantic_control::{
         ControlError, ControlKind, SemanticControlDescriptor, SemanticControlSet,
         render_semantic_button, render_semantic_text,
     },
 };
-use gpui::{Context, FocusHandle, Role, Subscription, Task, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FocusHandle, FontWeight, MouseButton, Role, Subscription, Task, Window, div,
+    prelude::*, px,
+};
 use iris_app::{Action as PlaybackAction, Phase};
 use iris_base::{rt::CancelToken, text::has_control_or_bidi};
 use iris_plugin_host::{
@@ -611,36 +617,84 @@ impl Desktop {
         let live = self.script_panel_current(panel, cx);
         let appearance = self.workspace_appearance(cx);
         let colors = appearance.colors();
+        let t = appearance.tokens();
         let [left, right] = self.gallery.insets(window);
         let size = window.viewport_size();
-        let width = (f32::from(size.width) - left - right - 24.).clamp(180., 280.);
+        let width = (f32::from(size.width) - left - right - 24.).clamp(196., 304.);
         let expected_window = panel.window_id;
         let expected_gen = panel.mount_generation;
 
-        let close_button = command_button(
-            "script-panel-close",
-            appearance.label("关闭脚本面板", "Close script panel"),
-            &panel.close_focus,
-            cx,
-            move |view, window, cx| {
-                if view.script_panel.as_ref().is_some_and(|active| {
-                    active.window_id == expected_window && active.mount_generation == expected_gen
-                }) {
-                    view.close_script_panel(window, cx);
-                }
-            },
-        )
-        .flex_none()
-        .cursor_pointer()
-        .px(px(6.))
-        .py(px(3.))
-        .border_1()
-        .border_color(rgb(colors.line))
-        .hover(move |s| s.bg(rgb(colors.hover)))
-        .focus_visible(move |s| s.border_color(rgb(colors.accent)))
-        .child(appearance.label("关闭", "Close"));
+        let close_button = style_icon_button(
+            command_button(
+                "script-panel-close",
+                appearance.label("关闭脚本面板", "Close script panel"),
+                &panel.close_focus,
+                cx,
+                move |view, window, cx| {
+                    if view.script_panel.as_ref().is_some_and(|active| {
+                        active.window_id == expected_window
+                            && active.mount_generation == expected_gen
+                    }) {
+                        view.close_script_panel(window, cx);
+                    }
+                },
+            ),
+            Glyph::Close,
+            true,
+            false,
+            false,
+            false,
+            t,
+        );
 
-        let mut container = div()
+        let header = div()
+            .w_full()
+            .flex_none()
+            .px(px(10.))
+            .py(px(6.))
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                hstack(6.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().flex_none().size(px(6.)).bg(if live {
+                        t.accent
+                    } else {
+                        t.danger
+                    }))
+                    .child(
+                        ellipsis_text(panel.title.clone())
+                            .flex_1()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_sm)
+                            .text_color(t.text),
+                    ),
+            )
+            .child(
+                hstack(4.)
+                    .flex_none()
+                    .when(panel.busy && live, |row| {
+                        row.child(badge(
+                            appearance.label("运行中", "Busy"),
+                            BadgeTone::Accent,
+                            t,
+                        ))
+                    })
+                    .child(
+                        badge(panel.lease.owner.id().to_owned(), BadgeTone::Muted, t)
+                            .max_w(px(96.))
+                            .overflow_hidden(),
+                    )
+                    .child(close_button),
+            );
+
+        let container = div()
             .id(&panel.close_focus)
             .role(Role::Group)
             .accessibility_id("script-panel")
@@ -650,63 +704,50 @@ impl Desktop {
             .bottom(px(68.))
             .left(px(left + 10.))
             .w(px(width))
-            .p(px(8.))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .rounded(t.r_lg)
             .border_1()
-            .border_color(rgb(colors.line))
-            .bg(rgb(colors.panel))
-            .text_color(rgb(colors.text))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(panel.title.clone()),
-                    )
-                    .child(close_button),
-            );
+            .border_color(if live { t.line_strong } else { t.danger })
+            .bg(t.overlay)
+            .shadow(t.elevation_shadow())
+            .overflow_hidden()
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(header);
+
+        let mut body = vstack(8.).w_full().p(px(10.));
 
         if !live {
             let notice = appearance.label(
                 "脚本权限、安装或媒体已变化，请关闭面板。",
                 "Script permission, installation, or media changed.",
             );
-            return Some(
-                container.child(
-                    div()
-                        .id("script-panel-stale")
-                        .accessibility_id("script-panel-stale")
-                        .role(Role::Status)
-                        .aria_label(notice)
-                        .text_color(rgb(colors.muted))
-                        .child(notice),
-                ),
-            );
+            return Some(container.child(body.child(status_banner(
+                "script-panel-stale",
+                notice,
+                BannerTone::Danger,
+                t,
+            ))));
         }
 
         if let Some(toast) = panel.last_toast.as_ref() {
-            container = container.child(
-                div()
-                    .id("script-panel-toast")
-                    .accessibility_id("script-panel-toast")
-                    .role(Role::Status)
-                    .aria_label(toast.clone())
-                    .text_color(rgb(colors.accent))
-                    .child(toast.clone()),
-            );
+            let tone = if toast.contains("拒绝") || toast.contains("未完成") {
+                BannerTone::Danger
+            } else {
+                BannerTone::Accent
+            };
+            body = body.child(status_banner("script-panel-toast", toast.clone(), tone, t));
         }
 
+        let mut controls_col = vstack(6.).w_full();
         for descriptor in panel.control_set.controls() {
             let a11y_id = format!("script-control-{}", descriptor.id);
             if descriptor.kind == ControlKind::Text {
-                container = container.child(render_semantic_text(descriptor, a11y_id, colors));
+                controls_col =
+                    controls_col.child(render_semantic_text(descriptor, a11y_id, colors));
                 continue;
             }
             let Some(binding) = panel.bindings.iter().find(|b| b.id == descriptor.id) else {
@@ -717,7 +758,7 @@ impl Desktop {
             if panel.busy {
                 render_desc.disabled = true;
             }
-            container = container.child(render_semantic_button(
+            controls_col = controls_col.child(render_semantic_button(
                 &render_desc,
                 a11y_id,
                 descriptor.label.clone(),
@@ -735,7 +776,7 @@ impl Desktop {
                 },
             ));
         }
-        Some(container)
+        Some(container.child(body.child(controls_col)))
     }
 }
 

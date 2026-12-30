@@ -123,6 +123,7 @@ pub(super) struct Confirmation {
     pub(super) summary: String,
     pub(super) title: &'static str,
     pub(super) confirm: &'static str,
+    pub(super) destructive: bool,
 }
 
 enum Finished {
@@ -445,10 +446,14 @@ impl Desktop {
         let Some(panel) = self.plugins.as_mut() else {
             return;
         };
-        let ((title, confirm), summary) = match &review {
-            Review::Package(package) => (package.labels(), package.summary()),
+        let ((title, confirm), summary, destructive) = match &review {
+            Review::Package(package) => (
+                package.labels(),
+                package.summary(),
+                package.is_destructive(),
+            ),
             #[cfg(feature = "devtools")]
-            Review::Fixture(test) => (("审核离线测试包", "仅安装，不授权"), test.summary()),
+            Review::Fixture(test) => (("审核离线测试包", "仅安装，不授权"), test.summary(), false),
         };
         panel.install = Some(Confirmation {
             target,
@@ -456,6 +461,7 @@ impl Desktop {
             summary,
             title,
             confirm,
+            destructive,
         });
         panel.page = Page::run_page(
             panel.page.snapshot.clone(),

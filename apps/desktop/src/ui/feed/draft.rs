@@ -3,11 +3,14 @@
 use super::Desktop;
 use crate::ui::{
     input::{Purpose, SingleLine},
-    kit::{Appearance, command_button},
+    kit::{
+        self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button,
+        icons,
+    },
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Role, Window, div,
-    prelude::*, px, relative, rgb,
+    AnyElement, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Window, div, prelude::*,
+    px, relative,
 };
 use iris_app::feed::{Locator, Version};
 
@@ -28,40 +31,99 @@ impl Editor {
         } else {
             format!("第 {} 条的临时草稿", self.target.occurrence)
         };
-        let colors = a.colors();
-        let button = |handle: &FocusHandle, id: &'static str, label: &'static str| {
+        let t = a.tokens();
+        let scale = t.ui_scale.max(1.);
+        let button = |handle: &FocusHandle,
+                      id: &'static str,
+                      label: &'static str,
+                      variant: ButtonVariant,
+                      glyph: Glyph| {
             let origin = handle.clone();
-            command_button(id, label, handle, cx, move |host, window, cx| {
-                host.finish_feed_draft(&origin, window, cx);
-            })
-            .border_1()
-            .border_color(rgb(colors.line))
-            .focus_visible(move |v| v.border_color(rgb(colors.accent)))
-            .hover(move |v| v.bg(rgb(colors.hover)))
-            .px(px(9.))
-            .py(px(6.))
-            .rounded_md()
-            .cursor_pointer()
+            let icon_color = if variant == ButtonVariant::Primary {
+                t.on_accent
+            } else {
+                t.text_dim
+            };
+            kit::style_button(
+                command_button(id, label, handle, cx, move |host, window, cx| {
+                    host.finish_feed_draft(&origin, window, cx);
+                }),
+                ButtonStyle::new(variant, ButtonSize::Md),
+                t,
+            )
+            .child(icons::render(glyph, IconSize::Sm, icon_color, t))
             .child(label)
         };
-        div().absolute().inset_0().occlude().flex().items_center().justify_center()
-            .bg(rgb(colors.window)).text_color(rgb(colors.text)).text_size(px(a.metrics().text))
-            .child(div().id("feed-draft-dialog")
-                .role(Role::Dialog).aria_label(title.clone())
+        kit::modal_backdrop("feed-draft-backdrop", px(0.), t)
+            .on_pinch(|_, _, cx| cx.stop_propagation())
+            .child(
+                kit::modal_card(
+                    "feed-draft-dialog",
+                    title.clone(),
+                    (540. * scale).round(),
+                    (420. * scale).round(),
+                    false,
+                    t,
+                )
+                .max_h(relative(0.96))
                 .accessibility_id("feed-draft-dialog")
-                .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                .w(relative(0.92)).max_w(px(560.)).max_h(relative(0.96))
-                .p(px(16.)).gap(px(10.)).rounded_lg().bg(rgb(colors.panel))
-                .overflow_y_scroll().flex().flex_col()
-                .child(title)
-                .child(a.label(
-                    "草稿只在本窗口的当前视图中保留。移除此行或关闭窗口会清除草稿。清空文字后保留可删除草稿。",
-                    "Drafts stay in this view of this window. Removing the row or closing the window clears its draft. Keep an empty draft to delete it.",
+                .font_family(t.font_ui)
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .child(kit::modal_header(
+                    title,
+                    None,
+                    Some(kit::keycap("Esc", t).into_any_element()),
+                    t,
                 ))
-                .child(self.field.clone())
-                .child(div().flex().flex_wrap().gap(px(8.))
-                    .child(button(&self.keep, "feed-draft-keep", a.label("保留草稿", "Keep draft")))
-                    .child(button(&self.discard, "feed-draft-discard", a.label("放弃本次修改", "Discard changes")))))
+                .child(
+                    div()
+                        .id("feed-draft-body")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(t.sp_3)
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(t.r_sm)
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.line)
+                                .text_size(t.text_sm)
+                                .line_height(relative(1.4))
+                                .text_color(t.text_dim)
+                                .child(a.label(
+                                    "草稿只在本窗口的当前视图中保留。移除此行或关闭窗口会清除草稿。清空文字后保留可删除草稿。",
+                                    "Drafts stay in this view of this window. Removing the row or closing the window clears its draft. Keep an empty draft to delete it.",
+                                )),
+                        )
+                        .child(self.field.clone()),
+                )
+                .child(
+                    kit::modal_footer(t)
+                        .child(button(
+                            &self.keep,
+                            "feed-draft-keep",
+                            a.label("保留草稿", "Keep draft"),
+                            ButtonVariant::Primary,
+                            Glyph::Check,
+                        ))
+                        .child(button(
+                            &self.discard,
+                            "feed-draft-discard",
+                            a.label("放弃本次修改", "Discard changes"),
+                            ButtonVariant::Secondary,
+                            Glyph::Close,
+                        )),
+                ),
+            )
             .into_any_element()
     }
 }

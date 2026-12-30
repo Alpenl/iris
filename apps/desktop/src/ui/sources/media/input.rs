@@ -24,6 +24,10 @@ pub(in crate::ui::sources) struct Progress {
 }
 
 impl Progress {
+    pub(in crate::ui::sources) fn counts(self) -> (u64, u64) {
+        (self.read, self.total)
+    }
+
     pub(in crate::ui::sources) fn description(self, english: bool) -> String {
         if self.read == self.total {
             if english {

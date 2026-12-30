@@ -791,7 +791,17 @@ fn schedule_dev_snapshot(
                 let _ = handle.update(cx, |view, window, cx| match panel_kind {
                     "palette" => view.begin_palette(false, window, cx),
                     "settings" => view.begin_palette(true, window, cx),
+                    "help" => view.begin_help(window, cx),
                     "gallery" => view.toggle_directory(window, cx),
+                    "feedback" => view.begin_feedback(window, cx),
+                    "plugins" => view.begin_plugins(window, cx),
+                    "sources" => view.begin_sources(window, cx),
+                    "feed" => view.begin_feed(window, cx),
+                    "notes" => view.begin_notes(window, cx),
+                    "details" => view.begin_details(window, cx),
+                    "study" => {
+                        let _ = view.begin_study(window, cx);
+                    }
                     _ => {}
                 });
             });

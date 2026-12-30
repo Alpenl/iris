@@ -53,6 +53,8 @@ pub(super) enum AuthMode {
 }
 
 impl AuthMode {
+    pub(super) const ALL: [Self; 4] = [Self::Anonymous, Self::Auto, Self::Digest, Self::Basic];
+
     pub(super) fn next(self) -> Self {
         match self {
             Self::Anonymous => Self::Auto,
@@ -64,6 +66,17 @@ impl AuthMode {
 
     pub(super) fn requires_credentials(self) -> bool {
         self != Self::Anonymous
+    }
+
+    pub(super) fn short_label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Anonymous, false) => "匿名",
+            (Self::Anonymous, true) => "Anonymous",
+            (Self::Auto, false) => "自动",
+            (Self::Auto, true) => "Auto",
+            (Self::Digest, _) => "Digest",
+            (Self::Basic, _) => "Basic",
+        }
     }
 
     pub(super) fn label(self, english: bool) -> &'static str {
@@ -481,10 +494,10 @@ impl Desktop {
             .focused(cx)
             .unwrap_or_else(|| self.focus.clone())
             .downgrade();
-        let english = self.appearance.english();
+        let appearance = self.appearance;
         let field = cx.new(|cx| SingleLine::new(Purpose::Source, cx));
-        let username = cx.new(|cx| AuthField::new(AuthFieldKind::Username, english, cx));
-        let password = cx.new(|cx| AuthField::new(AuthFieldKind::Password, english, cx));
+        let username = cx.new(|cx| AuthField::new(AuthFieldKind::Username, appearance, cx));
+        let password = cx.new(|cx| AuthField::new(AuthFieldKind::Password, appearance, cx));
         let mut panel = Panel {
             prior,
             field,

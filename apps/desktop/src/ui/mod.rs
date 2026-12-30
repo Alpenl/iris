@@ -54,11 +54,6 @@ pub use windows::launch;
 
 const TIMELINE_HEIGHT: f32 = 20.;
 const TRANSPORT_HEIGHT: f32 = 36.;
-const TEXT: u32 = 0xe5e6e8;
-const SECONDARY: u32 = 0x9c9ea4;
-const ACCENT: u32 = 0xeb713f;
-const LINE: u32 = 0x303238;
-const HOVER: u32 = 0x272a30;
 pub(super) const PPTX_DISABLED: &str =
     "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
 
@@ -1142,12 +1137,7 @@ impl Desktop {
                         .text_size(t.text_xs)
                         .text_color(pill_fg)
                         .whitespace_nowrap()
-                        .when(is_safe, |p| {
-                            p.child(kit::icons::render(Glyph::Info, IconSize::Sm, pill_fg, t))
-                        })
-                        .when(!is_safe, |p| {
-                            p.child(div().flex_none().size(px(5.)).rounded(t.r_pill).bg(pill_fg))
-                        })
+                        .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(pill_fg))
                         .child(if narrow { short } else { full }),
                 )
             })
@@ -1581,7 +1571,11 @@ impl Render for Desktop {
             .gap(t.sp_3)
             .overflow_hidden()
             .bg(if video_canvas { rgb(0x000000) } else { t.bg })
-            .text_color(if video_canvas { rgb(TEXT) } else { t.text });
+            .text_color(if video_canvas {
+                kit::tokens::rgb_opaque(0xf5f7fa)
+            } else {
+                t.text
+            });
         let stage = if still {
             self.photo_stage(stage, window, cx)
         } else if self.show_lyrics() {
@@ -1623,9 +1617,7 @@ impl Render for Desktop {
             .flex_col()
             .overflow_hidden()
             .text_size(t.text_md)
-            // Legacy dialogs in Waves 2-4 still provide a dark surface. Keep a readable
-            // foreground there until they migrate to ThemeTokens.
-            .text_color(rgb(TEXT))
+            .text_color(t.text)
             .font_family(a.font())
             .bg(t.bg)
             .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))

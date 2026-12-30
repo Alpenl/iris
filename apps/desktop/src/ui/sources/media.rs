@@ -25,7 +25,7 @@ use iris_app::{
     resume::MediaKey,
 };
 use iris_base::rt::{CancelCallbackRegistration, CancelToken};
-pub(super) use playlist::{Playlist, offered};
+pub(super) use playlist::{Playlist, manifest as is_manifest, offered};
 use std::{rc::Rc, time::Instant};
 
 enum Owner {

@@ -318,6 +318,19 @@ impl Controller {
         self.phase
     }
 
+    pub(super) fn provider(&self) -> Option<&LocalProvider> {
+        self.provider.as_ref()
+    }
+
+    pub(super) fn confirmed_progress(&self) -> Option<(usize, i64)> {
+        let pts_ms = self.confirmed_pts_ms?;
+        matches!(
+            self.phase,
+            Phase::Running | Phase::Paused | Phase::Completed
+        )
+        .then_some((self.segments, pts_ms))
+    }
+
     #[cfg(test)]
     pub(super) fn confirmed_pts_ms(&self) -> Option<i64> {
         self.confirmed_pts_ms

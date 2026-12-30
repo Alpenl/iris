@@ -115,6 +115,25 @@ impl Save {
         (!matches!(self.stage, Stage::Picking)).then_some(&self.name)
     }
 
+    pub(in crate::ui::sources) fn is_discard_review(&self) -> bool {
+        matches!(self.stage, Stage::Ready { discard: true, .. })
+    }
+
+    pub(in crate::ui::sources) fn progress_counts(&self, total: u64) -> Option<(u64, u64)> {
+        if total == 0 {
+            return None;
+        }
+        matches!(
+            self.stage,
+            Stage::Writing { .. }
+                | Stage::Pausing
+                | Stage::Paused { .. }
+                | Stage::Keeping
+                | Stage::Cancelling
+        )
+        .then_some((self.confirmed.min(total), total))
+    }
+
     pub fn description(&self, total: u64, en: bool) -> String {
         if en {
             let label = match self.stage {

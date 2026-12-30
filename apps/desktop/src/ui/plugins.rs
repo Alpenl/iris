@@ -13,7 +13,7 @@ mod presentation;
 mod script_panel;
 pub(super) mod viewers;
 
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit::command_button};
+use super::{Desktop, kit::command_button};
 use crate::startup::Mode;
 pub(super) use catalog::PluginCenter;
 use catalog::{Change, Filters, Grant, PAGE_SIZE, Snapshot, Status};

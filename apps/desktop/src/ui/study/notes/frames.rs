@@ -1,10 +1,13 @@
 //! A frame belongs to one occurrence in an immutable note revision. The
 //! export may deduplicate files, but this view keeps every source position.
 use super::{Appearance, Context, Desktop, Selection, Window, source::Document};
+use crate::ui::kit::{
+    BadgeTone, Glyph, IconSize, badge, ellipsis_text, hbetween, hstack, icons, keycap, panel_card,
+};
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, FocusHandle, ObjectFit, RenderImage, Role, ScrollHandle, div, img, prelude::*, px,
-    rgb,
+    AnyElement, FocusHandle, FontWeight, ObjectFit, RenderImage, Role, ScrollHandle, div, img,
+    prelude::*, px,
 };
 use iris_base::text::is_control_or_bidi;
 use iris_data::annotations::FrameIssue;
@@ -231,13 +234,45 @@ impl Picture {
                 "Arrow keys pan. Enter changes zoom.",
             )
         };
-        let p = a.colors();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
+        let t = a.tokens();
+        let nav_key = if self.scale == Scale::Fit {
+            "←/→"
+        } else {
+            "↑↓←→"
+        };
+        panel_card(8., t)
             .flex_none()
-            .child(info.clone())
+            .child(
+                hbetween(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(
+                        hstack(6.)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(icons::accent(Glyph::Photo, IconSize::Sm, t))
+                            .child(
+                                ellipsis_text(label)
+                                    .flex_1()
+                                    .text_size(t.text_sm)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text),
+                            ),
+                    )
+                    .child(
+                        hstack(6.)
+                            .child(badge(format!("{width} × {height}"), BadgeTone::Neutral, t))
+                            .child(badge(
+                                zoom,
+                                if self.scale == Scale::Fit {
+                                    BadgeTone::Neutral
+                                } else {
+                                    BadgeTone::Accent
+                                },
+                                t,
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .id(focus)
@@ -251,13 +286,25 @@ impl Picture {
                     .h(px(246.))
                     .w_full()
                     .flex_none()
+                    .rounded(t.r_sm)
                     .border_1()
-                    .border_color(rgb(p.line))
-                    .focus_visible(|s| s.border_color(rgb(p.accent)))
-                    .bg(rgb(p.window))
+                    .border_color(t.line)
+                    .focus_visible(move |s| s.border_color(t.accent))
+                    .bg(t.bg)
                     .child(image),
             )
-            .child(hint)
+            .child(
+                hstack(6.)
+                    .flex_wrap()
+                    .child(keycap(nav_key, t))
+                    .child(keycap("↵", t))
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(hint),
+                    ),
+            )
             .into_any_element()
     }
 }

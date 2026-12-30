@@ -4,13 +4,14 @@ use super::{
     Action, CHANGED, Desktop, Picker,
     reading::{self, Control},
 };
-use crate::ui::{
-    ACCENT, HOVER, LINE, TEXT,
-    kit::{Appearance, command_button},
+use crate::ui::kit::{
+    Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
+    badge, command_button, ellipsis_text, hbetween, hstack, icons, inset_card, modal_backdrop,
+    style_button, vstack,
 };
 use gpui::{
-    Context, Div, HighlightStyle, KeyDownEvent, Role, ScrollHandle, StyledText, Window, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, Context, Div, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, Role,
+    ScrollHandle, StyledText, Window, div, prelude::*, px, relative,
 };
 use iris_base::text::hex_encode;
 use iris_plugin_host::{
@@ -136,6 +137,317 @@ impl Picker {
             cx,
         );
         cx.notify();
+    }
+
+    fn verification_card(
+        &self,
+        host: &Desktop,
+        fallback: &str,
+        t: ThemeTokens,
+        cx: &Context<Desktop>,
+    ) -> Div {
+        let Some(list) = &self.candidates else {
+            let is_error = self.notice.contains("没有")
+                || self.notice.contains("无法")
+                || self.notice.contains("变化");
+            return inset_card(6., t)
+                .border_color(if is_error { t.danger } else { t.line })
+                .bg(if is_error { t.danger_tint } else { t.bg })
+                .child(
+                    hstack(8.)
+                        .child(div().flex_none().size(px(6.)).bg(if is_error {
+                            t.danger
+                        } else {
+                            t.accent
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(t.text_sm)
+                                .text_color(if is_error { t.danger } else { t.text })
+                                .child(fallback.to_owned()),
+                        ),
+                );
+        };
+        if !host.viewer_current(self, cx) {
+            return inset_card(6., t)
+                .border_color(t.danger)
+                .bg(t.danger_tint)
+                .child(
+                    hstack(8.)
+                        .child(div().flex_none().size(px(6.)).bg(t.danger))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(t.text_sm)
+                                .text_color(t.danger)
+                                .child(CHANGED),
+                        ),
+                );
+        }
+        if list.checking {
+            return inset_card(6., t)
+                .border_color(t.accent)
+                .bg(t.accent_tint)
+                .child(
+                    hstack(8.)
+                        .child(div().flex_none().size(px(6.)).bg(t.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(t.text_sm)
+                                .text_color(t.text)
+                                .child("正在复核所选插件的安装记录和包摘要…"),
+                        ),
+                );
+        }
+        if self.active.is_some() {
+            return inset_card(6., t)
+                .border_color(t.accent)
+                .bg(t.accent_tint)
+                .child(
+                    hstack(8.)
+                        .child(div().flex_none().size(px(6.)).bg(t.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(t.text_sm)
+                                .text_color(t.text)
+                                .child("正在核验所选文件并请求本页内容…"),
+                        ),
+                );
+        }
+        let Some((_, selected, _)) = list.current(host.plugin_center.read(cx), self.target.profile)
+        else {
+            return inset_card(6., t)
+                .border_color(t.danger)
+                .bg(t.danger_tint)
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.danger)
+                        .child(CHANGED),
+                );
+        };
+        let offer = &list.offers[list.row];
+        let surface = match offer.surface() {
+            Some(ViewerSurface::Sidebar) => "侧栏",
+            Some(ViewerSurface::Dock) => "停靠面板",
+            Some(ViewerSurface::Modal) => "对话框",
+            None => "单文件查看器（实验）",
+        };
+        let can_open = offer.viewer().is_some();
+
+        let identity_card = inset_card(8., t)
+            .border_color(if list.checked { t.accent } else { t.line })
+            .child(
+                hbetween(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .gap_y(px(4.))
+                    .child(
+                        hstack(8.)
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(28.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(t.r_sm)
+                                    .bg(t.surface)
+                                    .border_1()
+                                    .border_color(if list.checked { t.accent } else { t.line })
+                                    .child(icons::render(
+                                        Glyph::FilePath,
+                                        IconSize::Sm,
+                                        if list.checked { t.accent } else { t.text_dim },
+                                        t,
+                                    )),
+                            )
+                            .child(
+                                vstack(2.)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        hstack(6.)
+                                            .w_full()
+                                            .child(
+                                                ellipsis_text(selected.id().to_owned())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(t.text_md)
+                                                    .text_color(t.text),
+                                            )
+                                            .child(badge(
+                                                format!("v{}", selected.version()),
+                                                BadgeTone::Neutral,
+                                                t,
+                                            )),
+                                    )
+                                    .child(
+                                        ellipsis_text(list.selection.description())
+                                            .text_size(t.text_xs)
+                                            .text_color(t.text_dim),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        hstack(4.)
+                            .flex_none()
+                            .child(badge(
+                                format!("候选 {} / {}", list.row + 1, list.offers.len()),
+                                BadgeTone::Neutral,
+                                t,
+                            ))
+                            .child(badge(surface, BadgeTone::Muted, t)),
+                    ),
+            );
+
+        let mut cards = vstack(8.).w_full().child(identity_card);
+
+        if list.checked {
+            let hash = hex_encode(&selected.sha256());
+            let grouped = hash
+                .as_bytes()
+                .chunks(16)
+                .map(String::from_utf8_lossy)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut verify_card = inset_card(6., t)
+                .child(
+                    hbetween(6.)
+                        .w_full()
+                        .flex_wrap()
+                        .child(
+                            hstack(6.)
+                                .child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+                                .child(
+                                    div()
+                                        .text_size(t.text_sm)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child("已核对安装包"),
+                                ),
+                        )
+                        .child(badge(
+                            selected.source().repository.clone(),
+                            BadgeTone::Neutral,
+                            t,
+                        )),
+                )
+                .child(
+                    hstack(6.)
+                        .w_full()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(t.text_xs)
+                                .text_color(t.text_faint)
+                                .child("SHA-256"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(t.font_mono)
+                                .text_size(t.text_xs)
+                                .text_color(t.text_dim)
+                                .child(grouped),
+                        ),
+                );
+
+            if let Some(spec) = offer.viewer() {
+                let check = if spec.prefix_len() == 0 {
+                    "扩展名符合声明，实际内容仍需查看器确认。"
+                } else {
+                    "授权后，应用会先核对文件开头是否符合声明。"
+                };
+                verify_card = verify_card
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .border_t_1()
+                            .border_color(t.line)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(badge("单文件只读", BadgeTone::Accent, t))
+                            .child(badge(
+                                format!("≤ {VIEWER_MAX_READS} 块"),
+                                BadgeTone::Neutral,
+                                t,
+                            ))
+                            .child(badge(
+                                format!("≤ {} MiB/块", CHUNK_LIMIT / 1_048_576),
+                                BadgeTone::Neutral,
+                                t,
+                            ))
+                            .child(badge(
+                                format!("≤ {} MiB 总计", VIEWER_MAX_BYTES / 1_048_576),
+                                BadgeTone::Neutral,
+                                t,
+                            ))
+                            .child(badge("逐页授权", BadgeTone::Muted, t)),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_muted)
+                            .child(format!(
+                                "{check} 仅允许插件读取所选文件，不授予目录、网络或写入权限。退出或到期即撤销。"
+                            )),
+                    );
+            } else {
+                verify_card = verify_card.border_color(t.danger).child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.danger)
+                        .child("此内容入口未声明单文件查看功能，不能打开所选文件。"),
+                );
+            }
+            cards = cards.child(verify_card);
+        } else {
+            cards = cards.child(
+                inset_card(4., t).child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_muted)
+                        .child("此插件声明了内容入口。能否处理所选格式尚未确认。"),
+                ),
+            );
+        }
+
+        cards.child(
+            hstack(6.)
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(t.r_sm)
+                .bg(t.bg)
+                .border_1()
+                .border_color(if list.checked && !can_open {
+                    t.danger
+                } else {
+                    t.line
+                })
+                .child(div().flex_none().size(px(6.)).bg(t.text_dim))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child("尚未运行插件或读取文件内容。"),
+                ),
+        )
     }
 
     fn summary(&self, host: &Desktop, cx: &Context<Desktop>) -> String {
@@ -375,8 +687,10 @@ impl Desktop {
         &self,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<impl IntoElement + use<>> {
         let picker = self.viewer_picker.as_ref()?;
+        // Host-controlled verification and viewer dialog always uses host appearance.
+        let t = self.appearance.tokens();
         let text = picker.summary(self, cx);
         let document = picker.showing_page() && self.viewer_current(picker, cx);
         let heading = if picker.active.is_some() {
@@ -384,7 +698,21 @@ impl Desktop {
         } else {
             "核对内容查看器"
         };
-        let mut row = div().flex().flex_wrap().gap(px(6.));
+        let checked = picker.candidates.as_ref().is_some_and(|list| list.checked);
+        let checking = picker.candidates.as_ref().is_some_and(|list| list.checking);
+
+        let mut row = div()
+            .w_full()
+            .flex_none()
+            .px(px(14.))
+            .py(px(10.))
+            .bg(t.bg)
+            .border_t_1()
+            .border_color(t.line)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
         for &(action, ref focus) in picker.controls.iter() {
             let controls = picker.controls.clone();
             let (id, label) = action.label(
@@ -392,22 +720,49 @@ impl Desktop {
                 self.appearance,
                 picker.reading.remembered,
             );
-            row = row.child(
+            let (variant, leading) = match action {
+                Action::Open | Action::Check => (ButtonVariant::Primary, Some(Glyph::Check)),
+                Action::Back if picker.active.is_some() => {
+                    (ButtonVariant::Danger, Some(Glyph::Close))
+                }
+                Action::Back => (ButtonVariant::Secondary, None),
+                Action::Previous | Action::PreviousPage => {
+                    (ButtonVariant::Secondary, Some(Glyph::Prev))
+                }
+                Action::Next | Action::NextPage => (ButtonVariant::Secondary, Some(Glyph::Next)),
+                Action::LocatePage => (ButtonVariant::Secondary, Some(Glyph::Bookmark)),
+                Action::Read(Control::Find) => (ButtonVariant::Chip, Some(Glyph::Search)),
+                Action::Read(Control::CloseFind) => (ButtonVariant::Secondary, Some(Glyph::Close)),
+                Action::Read(Control::Smaller) => (ButtonVariant::Chip, Some(Glyph::Minus)),
+                Action::Read(Control::Larger) => (ButtonVariant::Chip, Some(Glyph::Plus)),
+                Action::Read(Control::Remember | Control::Save | Control::Locate) => {
+                    (ButtonVariant::Chip, Some(Glyph::Bookmark))
+                }
+                Action::Read(Control::Forget) => (ButtonVariant::Danger, None),
+                Action::Read(_) => (ButtonVariant::Chip, None),
+            };
+            let btn = style_button(
                 command_button(id, label, focus, cx, move |host, window, cx| {
                     host.viewer_action(&controls, action, window, cx);
-                })
-                .cursor_pointer()
-                .px(px(10.))
-                .py(px(5.))
-                .border_1()
-                .border_color(rgb(LINE))
-                .hover(|s| s.bg(rgb(HOVER)))
-                .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                .child(label),
+                }),
+                ButtonStyle::new(variant, ButtonSize::Sm),
+                t,
             );
+            let icon_color = match variant {
+                ButtonVariant::Primary => t.on_accent,
+                ButtonVariant::Danger => t.danger,
+                _ => t.text_dim,
+            };
+            let btn = if let Some(glyph) = leading {
+                btn.child(icons::render(glyph, IconSize::Sm, icon_color, t))
+                    .child(label)
+            } else {
+                btn.child(label)
+            };
+            row = row.child(btn);
         }
         let size = window.viewport_size();
-        let width = (f32::from(size.width) - 20.).clamp(260., 720.);
+        let width = (f32::from(size.width) - 24.).clamp(280., (740. * t.ui_scale).min(800.));
         let page = picker
             .active
             .as_ref()
@@ -415,13 +770,13 @@ impl Desktop {
             .and_then(|active| active.page.as_ref());
         let field = page.and_then(|_| picker.reading.find_field()).cloned();
         let reserve = if field.is_some() {
-            342.
+            348.
         } else if document {
-            280.
+            284.
         } else {
-            180.
+            196.
         };
-        let height = (f32::from(size.height) - reserve).clamp(64., 600.);
+        let height = (f32::from(size.height) - reserve).clamp(72., 600.);
         let feedback = page.and_then(|page| {
             picker
                 .reading
@@ -449,8 +804,8 @@ impl Desktop {
             literal = literal.with_highlights([(
                 range.clone(),
                 HighlightStyle {
-                    background_color: Some(rgb(ACCENT).into()),
-                    color: Some(rgb(0x101113).into()),
+                    background_color: Some(t.accent.into()),
+                    color: Some(t.on_accent.into()),
                     ..Default::default()
                 },
             )]);
@@ -459,24 +814,74 @@ impl Desktop {
         let source = page.and_then(|page| picker.reading.source_range(page));
         let scroll = picker.scroll.clone();
         let viewport = picker.reading.viewport.clone();
-        let dialog = div()
-            .id(&picker.controls[0].1)
-            .role(Role::Dialog)
-            .accessibility_id("viewer-dialog")
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .aria_label(heading)
-            .w(px(width))
-            .max_h(px((f32::from(size.height) - 16.).max(80.)))
-            .overflow_y_scroll()
+
+        let header = div()
+            .w_full()
+            .flex_none()
+            .px(px(14.))
+            .py(t.sp_2)
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.line)
             .flex()
-            .flex_col()
-            .p(px(16.))
-            .gap(px(10.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(0x191a1d))
-            .text_color(rgb(TEXT))
-            .child(div().text_size(px(16.)).child(heading))
+            .items_center()
+            .justify_between()
+            .gap(t.sp_2)
+            .child(
+                hstack(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().flex_none().size(px(6.)).bg(t.accent))
+                    .child(
+                        ellipsis_text(heading)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_lg)
+                            .text_color(t.text),
+                    ),
+            )
+            .child(
+                hstack(4.)
+                    .flex_none()
+                    .when(document, |badges| {
+                        badges
+                            .child(badge("只读正文", BadgeTone::Accent, t))
+                            .when(picker.reading.remembered, |b| {
+                                b.child(badge("已设书签", BadgeTone::Neutral, t))
+                            })
+                    })
+                    .when(!document, |badges| {
+                        badges.when_some(picker.candidates.as_ref(), |b, list| {
+                            b.child(badge(
+                                format!("{} / {}", list.row + 1, list.offers.len()),
+                                BadgeTone::Neutral,
+                                t,
+                            ))
+                            .child(if checking {
+                                badge("核对中…", BadgeTone::Accent, t)
+                            } else if checked {
+                                badge("已核对安装包", BadgeTone::Accent, t)
+                            } else {
+                                badge("待核对", BadgeTone::Muted, t)
+                            })
+                        })
+                    }),
+            );
+
+        let summary_content: AnyElement = if document {
+            literal.into_any_element()
+        } else {
+            picker
+                .verification_card(self, &text, t, cx)
+                .into_any_element()
+        };
+
+        let body = vstack(10.)
+            .id("viewer-body")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(14.))
             .when_some(field, |card, input| {
                 card.child(div().id(("viewer-find", input.entity_id())).child(input))
             })
@@ -490,6 +895,14 @@ impl Desktop {
                             tree.parent_node().set_live(accesskit::Live::Polite)
                         })
                         .aria_label(message.clone())
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(t.r_sm)
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_muted)
                         .child(message),
                 )
             })
@@ -504,15 +917,18 @@ impl Desktop {
                     .accessibility_id("viewer-summary")
                     .when(document, |body| {
                         body.when_some(picker.reading.size(), |b, size| b.text_size(px(size)))
+                            .line_height(relative(1.55))
                             .track_focus(&picker.document)
                             .role(Role::Document)
                             .aria_label(self.appearance.label("查看器正文", "Viewer text"))
                             .aria_description(description)
                             .aria_value(text.clone())
+                            .rounded(t.r_md)
+                            .bg(t.bg)
                             .border_1()
-                            .border_color(rgb(LINE))
-                            .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                            .p(px(8.))
+                            .border_color(t.line)
+                            .focus_visible(move |s| s.border_color(t.accent))
+                            .p(px(12.))
                     })
                     .when(!document, |body| {
                         body.role(Role::Status).aria_label(text.clone())
@@ -520,7 +936,7 @@ impl Desktop {
                     .max_h(px(height))
                     .overflow_y_scroll()
                     .track_scroll(&picker.scroll)
-                    .child(literal),
+                    .child(summary_content),
             )
             .when_some(
                 picker.reading.notice(self.appearance).filter(|_| document),
@@ -531,21 +947,47 @@ impl Desktop {
                             .role(Role::Status)
                             .accessibility_id("viewer-reading-status")
                             .aria_label(message)
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(t.r_sm)
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.line)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_muted)
                             .child(message),
                     )
                 },
-            )
+            );
+
+        let dialog = div()
+            .id(&picker.controls[0].1)
+            .role(Role::Dialog)
+            .accessibility_id("viewer-dialog")
+            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+            .aria_label(heading)
+            .w(px(width))
+            .max_h(px((f32::from(size.height) - 20.).max(120.)))
+            .flex()
+            .flex_col()
+            .rounded(t.r_lg)
+            .border_1()
+            .border_color(if !document && checked {
+                t.accent
+            } else {
+                t.line_strong
+            })
+            .bg(t.surface)
+            .shadow(t.elevation_shadow())
+            .overflow_hidden()
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(body)
             .child(row);
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000070))
-                .child(dialog),
-        )
+
+        Some(modal_backdrop("viewer-backdrop", px(0.), t).child(dialog))
     }
 }

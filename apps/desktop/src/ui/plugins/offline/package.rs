@@ -151,6 +151,13 @@ impl Review {
         matches!(self.operation, Operation::Manage(Management::Revoke))
     }
 
+    pub(super) fn is_destructive(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Manage(Management::Uninstall | Management::Revoke)
+        )
+    }
+
     pub(super) fn labels(&self) -> (&'static str, &'static str) {
         match &self.operation {
             Operation::Install(..) if self.prior.is_some() => ("核对离线更新", "仅更新，不授权"),
