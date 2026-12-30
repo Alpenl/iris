@@ -129,6 +129,8 @@ pub fn application() -> Result<Application, &'static str> {
     Ok(app)
 }
 
+pub const IS_MACOS: bool = cfg!(target_os = "macos");
+
 pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") {
     86.0
 } else {
@@ -139,6 +141,22 @@ pub const TITLE_HEIGHT: f32 = if cfg!(target_os = "windows") {
 } else {
     36.0
 };
+
+#[cfg(feature = "devtools")]
+pub(crate) fn capture_window_png(
+    window: &gpui::Window,
+    path: &std::path::Path,
+) -> Result<std::sync::mpsc::Receiver<Result<(), &'static str>>, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_sample::capture_png(window, path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, path);
+        Err("own-window PNG snapshot is only supported on macOS")
+    }
+}
 
 // On Windows GPUI creates AccessKit after constructing the HWND. If the
 // thread becomes active before the window is foreground, UIA can miss its

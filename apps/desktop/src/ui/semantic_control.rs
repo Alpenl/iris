@@ -6,10 +6,8 @@
 //! All surfaces pass identical accessible-name validation, ARIA roles, focus
 //! handles, keyboard activation (`Enter`/`Space`), permission refusal, and
 //! window-close / unmount / revocation staleness checks.
-use crate::ui::kit::{Colors, command_button};
-use gpui::{
-    Context, Div, FocusHandle, Role, SharedString, Stateful, Window, div, prelude::*, px, rgb,
-};
+use crate::ui::kit::{Appearance, Colors, ThemeTokens, command_button};
+use gpui::{Context, Div, FocusHandle, Role, SharedString, Stateful, Window, div, prelude::*, px};
 use iris_base::text::has_control_or_bidi;
 use iris_plugin_host::{Capability, script::ControlDescriptor as ScriptControlDescriptor};
 
@@ -298,12 +296,14 @@ pub(crate) fn render_semantic_button<T: 'static>(
     cx: &Context<T>,
     invoke: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> Stateful<Div> {
+    let t = ThemeTokens::from_appearance(Appearance::default().with_palette(colors));
     let accessibility_id = accessibility_id.into();
     let visible_label = visible_label.into();
     let aria_label: SharedString = descriptor.label.clone().into();
     let description = descriptor.description.clone();
     let toggle_value = (descriptor.kind == ControlKind::Toggle)
         .then(|| descriptor.value.as_deref() == Some("true"));
+    let active_toggle = toggle_value == Some(true);
 
     let button = if descriptor.disabled || !descriptor.is_interactive() {
         div()
@@ -313,24 +313,55 @@ pub(crate) fn render_semantic_button<T: 'static>(
             .aria_label(aria_label)
             .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             .flex_none()
-            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_h(t.control_h_sm)
+            .px(px(10.))
             .py(px(3.))
-            .text_color(rgb(colors.muted))
+            .rounded(t.r_sm)
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line)
+            .cursor_default()
+            .opacity(0.6)
+            .text_size(t.text_sm)
+            .text_color(t.text_dim)
     } else {
+        let rest_bg = if active_toggle { t.selected } else { t.surface };
+        let rest_border = if active_toggle {
+            t.accent
+        } else {
+            t.line_strong
+        };
+        let rest_fg = if active_toggle { t.text } else { t.text_muted };
         command_button(accessibility_id, aria_label, focus, cx, invoke)
             .flex_none()
-            .cursor_pointer()
-            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_h(t.control_h_sm)
+            .px(px(10.))
             .py(px(3.))
+            .rounded(t.r_sm)
+            .cursor_pointer()
+            .bg(rest_bg)
             .border_1()
-            .border_color(rgb(colors.line))
-            .hover(move |s| s.bg(rgb(colors.hover)))
-            .focus_visible(move |s| s.border_color(rgb(colors.accent)))
+            .border_color(rest_border)
+            .text_size(t.text_sm)
+            .text_color(rest_fg)
+            .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+            .active(move |s| s.bg(t.selected).text_color(t.text))
+            .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
     };
 
     button
         .when_some(description, |v, desc| v.aria_description(desc))
-        .when_some(toggle_value, |v, on| v.aria_toggled(on.into()))
+        .when_some(toggle_value, |v, on| {
+            let dot = if on { t.accent } else { t.text_faint };
+            v.aria_toggled(on.into())
+                .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(dot))
+        })
         .child(visible_label)
 }
 
@@ -341,6 +372,7 @@ pub(crate) fn render_semantic_text(
     accessibility_id: impl Into<SharedString>,
     colors: Colors,
 ) -> Stateful<Div> {
+    let t = ThemeTokens::from_appearance(Appearance::default().with_palette(colors));
     let accessibility_id = accessibility_id.into();
     let text: SharedString = descriptor.label.clone().into();
     div()
@@ -351,6 +383,13 @@ pub(crate) fn render_semantic_text(
         .when_some(descriptor.description.clone(), |v, desc| {
             v.aria_description(desc)
         })
-        .text_color(rgb(colors.muted))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(t.r_sm)
+        .bg(t.bg)
+        .border_1()
+        .border_color(t.line)
+        .text_size(t.text_sm)
+        .text_color(t.text_muted)
         .child(text)
 }

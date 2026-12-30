@@ -1,18 +1,49 @@
 //! Shared single-line editing for navigation, time jumps and guest feedback.
 mod draft;
 
-use crate::ui::{ACCENT, LINE, SECONDARY, TEXT};
+use crate::ui::kit::{self, Appearance};
 use accesskit::{
     Action as AccessibilityAction, ActionData, Node, NodeId, TextPosition, TextSelection,
 };
 use draft::{Draft, grapheme_selection};
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, ShapedLine, TextRun,
-    UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Global, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, ShapedLine, TextRun,
+    UTF16Selection, Window, WindowId, canvas, div, fill, point, prelude::*, px, size,
 };
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Default)]
+struct WindowAppearances(HashMap<WindowId, Appearance>);
+impl Global for WindowAppearances {}
+
+/// Track each window's active appearance so standalone `SingleLine` inputs
+/// automatically follow the hosting window's theme and UI scale across dark
+/// and light themes without leaking across peers.
+pub(super) fn sync_window_appearance(window: &Window, appearance: Appearance, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if !cx.has_global::<WindowAppearances>() {
+        cx.set_global(WindowAppearances::default());
+    }
+    cx.global_mut::<WindowAppearances>()
+        .0
+        .insert(id, appearance);
+}
+
+pub(super) fn forget_window_appearance(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if cx.has_global::<WindowAppearances>() {
+        cx.global_mut::<WindowAppearances>().0.remove(&id);
+    }
+}
+
+fn window_appearance(window: &Window, cx: &App) -> Appearance {
+    let id = window.window_handle().window_id();
+    cx.try_global::<WindowAppearances>()
+        .and_then(|map| map.0.get(&id).copied())
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Purpose {
@@ -138,19 +169,21 @@ impl SingleLine {
             ElementInputHandler::new(bounds, cx.entity()),
             cx,
         );
+        let appearance = window_appearance(window, cx);
+        let t = appearance.tokens();
         let style = window.text_style();
         let text = &self.draft.text;
         let run = TextRun {
             len: text.len(),
             font: style.font(),
-            color: rgb(TEXT).into(),
+            color: t.text.into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         let line = window
             .text_system()
-            .shape_line(text.clone().into(), px(15.), &[run], None);
+            .shape_line(text.clone().into(), t.text_md, &[run], None);
         let at = line.x_for_index(self.draft.caret);
         let offset = (at + px(2.) - bounds.size.width).max(px(0.));
         let origin = point(bounds.left() - offset, bounds.top());
@@ -162,16 +195,14 @@ impl SingleLine {
         };
         let height = bounds.size.height;
         if !selection.is_empty() {
-            window.paint_quad(fill(span(selection, origin.y, height), rgba(0xeb713f55)));
+            let sel_fill = kit::tokens::with_alpha(t.accent, if t.is_light { 0.24 } else { 0.34 });
+            window.paint_quad(fill(span(selection, origin.y, height), sel_fill));
         }
         if !text.is_empty() {
             let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         }
         if let Some(mark) = self.draft.mark.clone() {
-            window.paint_quad(fill(
-                span(mark, bounds.bottom() - px(1.), px(1.)),
-                rgb(ACCENT),
-            ));
+            window.paint_quad(fill(span(mark, bounds.bottom() - px(1.), px(1.)), t.accent));
         }
         let caret = self
             .focus
@@ -179,7 +210,7 @@ impl SingleLine {
             .then(|| Bounds::new(point(origin.x + at, origin.y), size(px(1.), height)));
         self.layout = Some((line, origin));
         if let Some(bounds) = caret {
-            window.paint_quad(fill(bounds, rgb(TEXT)));
+            window.paint_quad(fill(bounds, t.text));
             // GPUI queries the current input handler on the next frame. Wait
             // for a laid-out caret, and don't enqueue work on each video tick.
             if self.ime_caret != caret {
@@ -249,7 +280,9 @@ fn select_text(draft: &mut Draft, id: NodeId, selection: TextSelection) -> bool 
 }
 
 impl Render for SingleLine {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = window_appearance(window, cx);
+        let t = appearance.tokens();
         let field = cx.entity();
         let target = cx.weak_entity();
         let editor = target.clone();
@@ -419,13 +452,21 @@ impl Render for SingleLine {
                         });
                     })
                     .track_focus(&self.focus)
-                    .h(px(34.))
-                    .px(px(8.))
+                    .h(t.control_h_md + px(4.))
+                    .px(px(10.))
                     .py(px(5.))
+                    .rounded(t.r_sm)
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x101113))
-                    .focus(|v| v.border_color(rgb(ACCENT)))
+                    .border_color(if self.draft.error.is_some() {
+                        t.danger
+                    } else {
+                        t.line_strong
+                    })
+                    .bg(t.bg)
+                    .font_family(appearance.font())
+                    .text_size(t.text_md)
+                    .text_color(t.text)
+                    .focus(move |v| v.border_color(t.accent))
                     .cursor_text()
                     .on_key_down(cx.listener(Self::key))
                     .on_mouse_down(
@@ -468,12 +509,12 @@ impl Render for SingleLine {
                             })
                         },
                     )
-                    .text_size(px(12.))
-                    .text_color(rgb(if self.draft.error.is_some() {
-                        ACCENT
+                    .text_size(t.text_sm)
+                    .text_color(if self.draft.error.is_some() {
+                        t.danger
                     } else {
-                        SECONDARY
-                    }))
+                        t.text_dim
+                    })
                     .child(message),
             )
     }

@@ -8,7 +8,6 @@ pub(super) use audio::AudioControls;
 pub(super) use timeline::Timeline;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit};
-use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, Orientation, Pixels, Role,
@@ -19,8 +18,6 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 const PLAY: &[u8] = include_bytes!("../../../../Resources/Icons/play.svg");
 const PAUSE: &[u8] = include_bytes!("../../../../Resources/Icons/pause.svg");
-const OPEN: &[u8] = include_bytes!("../../../../Resources/Icons/folder-open.svg");
-const NEW_WINDOW: &[u8] = include_bytes!("../../../../Resources/Icons/plus.svg");
 const ENTER_FULL: &[u8] = include_bytes!("../../../../Resources/Icons/fullscreen.svg");
 const EXIT_FULL: &[u8] = include_bytes!("../../../../Resources/Icons/fullscreen-exit.svg");
 const AUDIO: &[u8] = include_bytes!("../../../../Resources/Icons/audio.svg");
@@ -29,8 +26,6 @@ const SILENT: &[u8] = include_bytes!("../../../../Resources/Icons/volume-mute.sv
 
 #[derive(Clone, Copy)]
 enum Button {
-    Open,
-    NewWindow,
     Toggle,
     Audio,
     Mute,
@@ -82,7 +77,7 @@ fn live_clock(a: super::kit::Appearance, elapsed: &str) -> gpui::Stateful<gpui::
         .child(caption)
 }
 
-fn time_label(time: Duration) -> String {
+pub(super) fn time_label(time: Duration) -> String {
     let seconds = time.as_secs();
     if seconds < 3600 {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -117,8 +112,6 @@ impl Desktop {
         }
         self.gallery.cancel_drag(cx);
         match button {
-            Button::Open => self.choose(false, window, cx),
-            Button::NewWindow => self.new_window(window, cx),
             Button::Toggle => self.perform(Action::Toggle, cx),
             Button::Audio => self.show_audio(window, cx),
             Button::Mute => self.perform(self.player.toggle_mute(), cx),
@@ -134,18 +127,6 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let a = self.workspace_appearance(cx);
         let (id, label, icon, focus) = match button {
-            Button::Open => (
-                "open",
-                a.label("打开文件", "Open file"),
-                OPEN,
-                &self.open_focus,
-            ),
-            Button::NewWindow => (
-                "new-window",
-                a.label("新建窗口", "New window"),
-                NEW_WINDOW,
-                &self.new_window_focus,
-            ),
             Button::Toggle if self.player.state().can_toggle_animation() => {
                 let (label, icon) = if self.player.state().paused {
                     (a.label("播放动图", "Play animation"), PLAY)
@@ -205,8 +186,6 @@ impl Desktop {
                 &self.screen_focus,
             ),
         };
-        let large = matches!(button, Button::Open)
-            && matches!(self.player.phase(), Phase::Empty | Phase::Failed);
         let owner = self.media.as_ref().map(|media| media.id());
         let button_el = command_button(id, label, focus, cx, move |view, window, cx| {
             if !matches!(button, Button::Toggle | Button::Mute | Button::Audio)
@@ -218,16 +197,7 @@ impl Desktop {
         .when(matches!(button, Button::Audio), |el| {
             el.aria_expanded(self.audio_controls.is_open())
         });
-        let style = if large {
-            kit::Icon::Open(label)
-        } else if matches!(button, Button::NewWindow)
-            && !kit::compact(window.viewport_size().width.into(), a)
-        {
-            kit::Icon::Named(label)
-        } else {
-            kit::Icon::Plain
-        };
-        kit::icon(a, button_el, icon, style)
+        kit::icon(a, button_el, icon, kit::Icon::Plain)
     }
 
     fn adjust(&mut self, slider: Slider, increase: bool, cx: &mut Context<Self>) {
@@ -479,7 +449,7 @@ impl Desktop {
         true
     }
 
-    fn key(
+    pub(super) fn key(
         &mut self,
         owner: Option<LoadId>,
         key: &KeyDownEvent,
@@ -682,178 +652,37 @@ impl Desktop {
         window.prevent_default();
         cx.stop_propagation();
     }
-}
+    pub(super) fn handle_drop_files(
+        &mut self,
+        files: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_files(files, window, cx);
+    }
 
-impl Render for Desktop {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_input_bar(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        self.input_bar(cx)
+    }
+
+    pub(super) fn render_audio_overlay(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.audio_overlay(cx)
+    }
+
+    pub(super) fn render_playback_dock(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let state = self.player.state();
-        let phase = self.player.phase();
-        let owner = self.media.as_ref().map(|media| media.id());
-        let empty = matches!(phase, Phase::Empty | Phase::Failed);
-        let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
-        let still = active && state.still_image;
-        let hide_chrome = self.hide_chrome(window);
         let a = self.workspace_appearance(cx);
         let m = a.metrics();
         let p = a.colors();
         let width = f32::from(window.viewport_size().width);
         let narrow = kit::compact(width, a);
-        let indicator = self
-            .mode
-            .indicator()
-            .or_else(|| self.reference.map(|role| role.indicator(a)));
-        let header = div()
-            .flex_none()
-            .h(px(TITLE_HEIGHT))
-            .when(width < 520., |v| v.text_size(px(m.small)))
-            .flex()
-            .items_center()
-            .gap(px(if narrow { 4. } else { 12. }))
-            .pl(px(TITLE_INSET))
-            .pr(px(8.))
-            .bg(rgb(p.panel))
-            .border_b_1()
-            .border_color(rgb(p.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-                    .when(!narrow || indicator.is_none(), |v| v.child("IRIS"))
-                    .when_some(indicator, |v, label| {
-                        let (full, short) = if self.reference.is_some() {
-                            (label, label)
-                        } else if self.mode == crate::startup::Mode::Safe {
-                            (
-                                a.label(label, "Safe mode (playback only)"),
-                                a.label("安全模式", "Safe mode"),
-                            )
-                        } else {
-                            (
-                                a.label(label, "Private window (experimental)"),
-                                a.label("隐私窗口", "Private"),
-                            )
-                        };
-                        v.child(
-                            div()
-                                .id("launch-mode")
-                                .accessibility_id("launch-mode")
-                                .role(Role::Status)
-                                .aria_label(full)
-                                .flex_none()
-                                .text_color(rgb(p.accent))
-                                .child(if narrow { short } else { full }),
-                        )
-                    })
-                    .when(!self.title.is_empty(), |v| {
-                        v.child(div().h(px(14.)).w(px(1.)).bg(rgb(p.line))).child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.title.clone()),
-                        )
-                    }),
-            )
-            .when_some(
-                self.video
-                    .layout()
-                    .filter(|_| !narrow)
-                    .and_then(super::video::status),
-                |v, label| {
-                    v.child(
-                        div()
-                            .id("video-geometry")
-                            .accessibility_id("video-geometry")
-                            .role(Role::Status)
-                            .aria_label(format!("{} {label}", a.label("画面", "Video")))
-                            .text_color(rgb(p.muted))
-                            .child(label),
-                    )
-                },
-            )
-            .when(!empty, |v| v.child(self.button(Button::Open, window, cx)))
-            .child(self.gallery_button(cx))
-            .child(self.palette_button(cx))
-            .child(
-                command_button(
-                    "help-feedback",
-                    a.label("帮助与反馈", "Help and feedback"),
-                    &self.help_focus,
-                    cx,
-                    Self::begin_help,
-                )
-                .px(px(6.))
-                .py(px(3.))
-                .border_1()
-                .border_color(rgba(0))
-                .cursor_pointer()
-                .hover(|v| v.bg(rgb(p.hover)))
-                .focus_visible(|v| v.border_color(rgb(p.accent)))
-                .child(if width < 520. {
-                    "?"
-                } else if narrow {
-                    a.label("帮助", "Help")
-                } else {
-                    a.label("帮助与反馈", "Help and feedback")
-                }),
-            )
-            .when(phase != Phase::Closed, |v| {
-                v.child(self.button(Button::NewWindow, window, cx))
-            });
-        let stage = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.))
-            .overflow_hidden()
-            .bg(rgb(0x000000))
-            .text_color(rgb(TEXT));
-        let stage = if still {
-            self.photo_stage(stage, window, cx)
-        } else if self.show_lyrics() {
-            self.lyrics_stage(stage, window, cx)
-        } else {
-            self.video
-                .compose_capture(stage, self.capture_cues(window, a.font()))
-        };
-        let stage = self
-            .stage_gestures(stage, cx)
-            .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
-            .when(active && !still && !self.show_lyrics(), |v| {
-                v.child(self.subtitle_lines())
-            })
-            .when(phase == Phase::Opening, |v| {
-                v.child(a.label("正在打开…", "Opening…"))
-            })
-            .when_some(self.message, |v, message| {
-                v.child(
-                    div()
-                        .id("media-status")
-                        .accessibility_id("media-status")
-                        .when(active, |el| {
-                            el.absolute()
-                                .top(px(12.))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .bg(rgba(0x101113ee))
-                        })
-                        .role(Role::Status)
-                        .aria_label(message)
-                        .text_color(rgb(SECONDARY))
-                        .child(message),
-                )
-            })
-            .when(empty, |v| v.child(self.button(Button::Open, window, cx)));
         let elapsed = time_label(state.position);
         let range = self.timeline_range();
         let jump = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
@@ -974,93 +803,25 @@ impl Render for Desktop {
             })
             .child(self.button(Button::Screen, window, cx));
         div()
-            .id("player")
-            .tab_group()
-            .relative()
-            .track_focus(&self.focus)
-            .size_full()
+            .flex_none()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .text_size(px(m.text))
-            // Legacy dialogs provide a dark surface. Keep a readable
-            // foreground there even when the main controls use a light theme.
-            .text_color(rgb(TEXT))
-            .font_family(a.font())
-            .bg(rgb(p.window))
-            .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))
-            .on_mouse_move(cx.listener(|view, _, window, cx| view.window_activity(window, cx)))
-            .when(!self.modal_open() && !self.choosing, |v| {
-                v.on_drop(cx.listener(Self::drop_files))
+            .bg(rgb(p.panel))
+            .child(timeline)
+            .child(footer)
+    }
+
+    pub(super) fn render_photo_dock(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = self.player.state();
+        self.photo_toolbar(window, cx)
+            .when(state.can_toggle_animation(), |toolbar| {
+                toolbar.child(self.button(Button::Toggle, window, cx))
             })
-            .capture_key_up(cx.listener(Self::shortcut_up))
-            .child(
-                div()
-                    .id("playback-content")
-                    .text_color(rgb(p.text))
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .when(self.modal_open(), |body| {
-                        // The scrim occludes pointer input. Exclude the same
-                        // subtree from assistive navigation until focus returns.
-                        body.role(Role::Group)
-                            .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
-                    })
-                    .when(!hide_chrome, |body| {
-                        body.child(header)
-                            .when_some(self.input_bar(cx), |body, bar| body.child(bar))
-                    })
-                    .child(self.gallery_stage(stage, window, cx))
-                    .when(active && !still && !hide_chrome, |v| {
-                        v.child(timeline).child(footer)
-                    })
-                    .when(still, |v| {
-                        v.child(
-                            self.photo_toolbar(window, cx)
-                                .when(state.can_toggle_animation(), |toolbar| {
-                                    toolbar.child(self.button(Button::Toggle, window, cx))
-                                })
-                                .child(self.button(Button::Screen, window, cx)),
-                        )
-                    })
-                    .when_some(self.workspace_bar(window, cx, time_label), |v, bar| {
-                        v.child(bar)
-                    })
-                    .when_some(self.script_panel_overlay(window, cx), |v, panel| {
-                        v.child(panel)
-                    }),
-            )
-            .when_some(self.speed.menu.as_ref(), |v, menu| {
-                v.child(self.speed_menu(menu, cx))
-            })
-            .when_some(self.audio_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.output_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.subtitle_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.culling_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.study_panel(cx), |v, panel| v.child(panel))
-            .when_some(self.marker_panel_overlay(window, cx), |v, panel| {
-                v.child(panel)
-            })
-            .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
-            .when_some(self.sources_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))
-            .when_some(self.viewer_picker_overlay(window, cx), |v, panel| {
-                v.child(panel)
-            })
-            .when_some(self.jump.as_ref(), |v, jump| {
-                v.child(self.jump_overlay(jump, cx))
-            })
-            .when_some(self.feedback.as_ref(), |v, feedback| {
-                v.child(self.feedback_overlay(feedback, cx))
-            })
-            .when_some(self.feed_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.plugins.as_ref(), |v, panel| {
-                v.child(self.plugins_overlay(panel, window, cx))
-            })
-            .when_some(self.palette.as_ref(), |v, panel| {
-                v.child(self.palette_overlay(panel, window, cx))
-            })
+            .child(self.button(Button::Screen, window, cx))
     }
 }
 

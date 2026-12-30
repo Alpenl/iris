@@ -368,9 +368,10 @@ impl Desktop {
 
     fn scaled(&self, scale: Scale, current: Rect, output: Output) -> Option<Rect> {
         let (_, picture) = self.placement.source?;
-        let chrome = platform::TITLE_HEIGHT
+        let t = self.appearance.tokens_for_titlebar(platform::TITLE_HEIGHT);
+        let chrome = f32::from(t.titlebar_h)
             + super::TIMELINE_HEIGHT
-            + super::TRANSPORT_HEIGHT
+            + f32::from(t.dock_h)
             + self.inputs.bar_height();
         target(
             scale,

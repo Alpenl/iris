@@ -2,7 +2,10 @@
 #![cfg(all(target_os = "macos", feature = "devtools"))]
 
 use std::ffi::{c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::{OnceLock, mpsc};
 
 use block2::RcBlock;
@@ -15,11 +18,10 @@ type Id = *mut Object;
 pub(crate) type Colors = [[u8; 3]; 3];
 type Sample = Result<Colors, &'static str>;
 
-/// Call on the main thread and poll the receiver with a deadline on subsequent frames.
-pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'static str> {
+fn window_number(window: &gpui::Window) -> Result<u32, &'static str> {
     // SAFETY: The borrowed AppKit handle keeps its NSView alive on the main thread.
-    // Only the positive window number and a channel enter the asynchronous block.
-    let number = unsafe {
+    // Only the positive window number escapes this function.
+    unsafe {
         let main: BOOL = msg_send![class!(NSThread), isMainThread];
         if main == NO || !supported() {
             return Err("current-process window sampling unavailable");
@@ -42,9 +44,13 @@ pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'
         let Ok(number @ 1..) = u32::try_from(number) else {
             return Err("missing window number");
         };
-        number
-    };
+        Ok(number)
+    }
+}
 
+/// Call on the main thread and poll the receiver with a deadline on subsequent frames.
+pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'static str> {
+    let number = window_number(window)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let ready = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
         let result = guarded(|| {
@@ -59,6 +65,35 @@ pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'
         }
     });
     // SAFETY: The selector was checked below. SCK retains the copied completion block.
+    unsafe {
+        let _: () = msg_send![class!(SCShareableContent),
+            getCurrentProcessShareableContentWithCompletionHandler: std::ptr::from_ref(&*ready).cast::<c_void>()];
+    }
+    Ok(rx)
+}
+
+/// Capture this process's live GPUI window as a full-resolution Retina PNG without
+/// requesting Screen Recording permission (macOS 14.4+ current-process ScreenCaptureKit).
+pub(crate) fn capture_png(
+    window: &gpui::Window,
+    path: &Path,
+) -> Result<mpsc::Receiver<Result<(), &'static str>>, &'static str> {
+    let number = window_number(window)?;
+    let path = path.to_path_buf();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ready = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
+        let result = guarded(|| {
+            if content.is_null() || !error.is_null() {
+                return Err("own-window lookup failed");
+            }
+            // SAFETY: SCK lends this process's content for this callback only.
+            unsafe { request_png(content.cast(), number, path.clone(), tx.clone()) }
+        });
+        if let Err(error) = result {
+            let _ = tx.try_send(Err(error));
+        }
+    });
+    // SAFETY: The selector was checked by `supported()`. SCK retains the copied completion block.
     unsafe {
         let _: () = msg_send![class!(SCShareableContent),
             getCurrentProcessShareableContentWithCompletionHandler: std::ptr::from_ref(&*ready).cast::<c_void>()];
@@ -92,14 +127,10 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static
     })
 }
 
-unsafe fn request(
-    content: Id,
-    number: u32,
-    tx: mpsc::SyncSender<Sample>,
-) -> Result<(), &'static str> {
+unsafe fn find_own_window(content: Id, number: u32) -> Result<Id, &'static str> {
     // SAFETY: Only borrow SCWindow objects from this live current-process list.
     // Verify both identifiers before creating any filter.
-    let item = unsafe {
+    unsafe {
         let windows: Id = msg_send![content, windows];
         if windows.is_null() {
             return Err("no probe windows");
@@ -122,8 +153,17 @@ unsafe fn request(
                 let pid: i32 = msg_send![owner, processID];
                 (pid > 0 && pid as u32 == std::process::id()).then_some(item)
             })
-            .ok_or("probe window unavailable")?
-    };
+            .ok_or("probe window unavailable")
+    }
+}
+
+unsafe fn request(
+    content: Id,
+    number: u32,
+    tx: mpsc::SyncSender<Sample>,
+) -> Result<(), &'static str> {
+    // SAFETY: Caller passes a live current-process SCShareableContent.
+    let item = unsafe { find_own_window(content, number)? };
 
     let finished = RcBlock::new(move |image: *mut c_void, error: *mut c_void| {
         let result = guarded(|| {
@@ -170,6 +210,108 @@ unsafe fn request(
             captureImageWithFilter: *filter configuration: *config completionHandler: std::ptr::from_ref(&*finished).cast::<c_void>()];
     }
     Ok(())
+}
+
+unsafe fn request_png(
+    content: Id,
+    number: u32,
+    path: PathBuf,
+    tx: mpsc::SyncSender<Result<(), &'static str>>,
+) -> Result<(), &'static str> {
+    // SAFETY: Caller passes a live current-process SCShareableContent.
+    let item = unsafe { find_own_window(content, number)? };
+
+    let finished = RcBlock::new(move |image: *mut c_void, error: *mut c_void| {
+        let result = guarded(|| {
+            if image.is_null() || !error.is_null() {
+                return Err("window screenshot unavailable");
+            }
+            // SAFETY: ImageIO borrows the CGImage before this completion returns.
+            unsafe { write_png(image, &path) }
+        });
+        let _ = tx.try_send(result);
+    });
+    // SAFETY: Single-window filter scoped strictly to this process's live window.
+    unsafe {
+        let filter: Id = msg_send![class!(SCContentFilter), alloc];
+        if filter.is_null() {
+            return Err("missing window filter");
+        }
+        let filter: Id = msg_send![filter, initWithDesktopIndependentWindow: item];
+        if filter.is_null() {
+            return Err("window filter unavailable");
+        }
+        let filter = StrongPtr::new(filter);
+        let config: Id = msg_send![class!(SCStreamConfiguration), new];
+        if config.is_null() {
+            return Err("missing window configuration");
+        }
+        let config = StrongPtr::new(config);
+        let bounds: Rect = msg_send![*filter, contentRect];
+        let scale: f32 = msg_send![*filter, pointPixelScale];
+        let factor = if scale.is_finite() && scale > 0.0 {
+            f64::from(scale)
+        } else {
+            1.0
+        };
+        let w = (bounds.w * factor).round() as usize;
+        let h = (bounds.h * factor).round() as usize;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err("invalid screenshot dimensions");
+        }
+        let _: () = msg_send![*config, setWidth: w];
+        let _: () = msg_send![*config, setHeight: h];
+        let _: () = msg_send![*config, setIgnoreShadowsSingleWindow: YES];
+        let _: () = msg_send![*config, setIncludeChildWindows: NO];
+        let _: () = msg_send![*config, setShowsCursor: NO];
+        let _: () = msg_send![class!(SCScreenshotManager),
+            captureImageWithFilter: *filter configuration: *config completionHandler: std::ptr::from_ref(&*finished).cast::<c_void>()];
+    }
+    Ok(())
+}
+
+unsafe fn write_png(image: *mut c_void, path: &Path) -> Result<(), &'static str> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `image` is a valid borrowed CGImageRef; every created CF object
+    // is checked for null and released via CFRelease before return.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            false,
+        );
+        let ty = CFStringCreateWithCString(ptr::null(), c"public.png".as_ptr(), 0x0800_0100);
+        if url.is_null() || ty.is_null() {
+            if !url.is_null() {
+                CFRelease(url);
+            }
+            if !ty.is_null() {
+                CFRelease(ty);
+            }
+            return Err("creating PNG destination failed");
+        }
+        let dest = CGImageDestinationCreateWithURL(url, ty, 1, ptr::null());
+        let ok = !dest.is_null() && {
+            CGImageDestinationAddImage(dest, image, ptr::null());
+            CGImageDestinationFinalize(dest)
+        };
+        if !dest.is_null() {
+            CFRelease(dest);
+        }
+        CFRelease(ty);
+        CFRelease(url);
+        if ok {
+            Ok(())
+        } else {
+            Err("writing PNG failed")
+        }
+    }
 }
 
 const SIDE: usize = 8;
@@ -227,6 +369,34 @@ struct Rect {
     y: f64,
     w: f64,
     h: f64,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const c_void,
+        buffer: *const u8,
+        buf_len: isize,
+        is_directory: bool,
+    ) -> *const c_void;
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageDestinationCreateWithURL(
+        url: *const c_void,
+        ty: *const c_void,
+        count: usize,
+        opts: *const c_void,
+    ) -> *mut c_void;
+    fn CGImageDestinationAddImage(dest: *mut c_void, image: *mut c_void, props: *const c_void);
+    fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

@@ -431,6 +431,8 @@ pub fn launch(
             let options = window_placement::initial(mode, cx);
             Windows::open(cx, options, mode, None, move |root, window, cx| {
                 launched.set(Ok(()));
+                #[cfg(feature = "devtools")]
+                let has_initial_media = !batch.items().is_empty();
                 if !batch.items().is_empty() {
                     #[cfg(feature = "devtools")]
                     let trial = probe.zip(batch.playback().map(PathBuf::from));
@@ -458,6 +460,8 @@ pub fn launch(
                         cx.notify();
                     });
                 }
+                #[cfg(feature = "devtools")]
+                schedule_dev_snapshot(root, window, has_initial_media, cx);
                 if let Some(inbox) = forwarded {
                     cx.spawn(async move |cx| {
                         while let Ok(open) = inbox.recv().await {
@@ -728,6 +732,111 @@ impl Desktop {
             }
         }
     }
+}
+
+#[cfg(feature = "devtools")]
+fn schedule_dev_snapshot(
+    root: &Entity<Desktop>,
+    window: &mut Window,
+    has_media: bool,
+    cx: &mut App,
+) {
+    let Some(path) = std::env::var_os("IRIS_DEV_SNAPSHOT").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let theme_steps: usize = std::env::var("IRIS_DEV_SNAPSHOT_THEME")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "graphite" => Some(0),
+            "1" | "oled" => Some(1),
+            "2" | "studio" | "warm-film" => Some(2),
+            "3" | "glacier" => Some(3),
+            "4" | "daylight" | "light" => Some(4),
+            "5" | "paper" | "warm-paper" => Some(5),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let english = std::env::var("IRIS_DEV_SNAPSHOT_LANG")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("en"));
+    let panel = std::env::var("IRIS_DEV_SNAPSHOT_PANEL")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase());
+    let delay_ms: u64 = std::env::var("IRIS_DEV_SNAPSHOT_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(if has_media { 900 } else { 400 });
+    let keep_open = std::env::var_os("IRIS_DEV_SNAPSHOT_KEEP_OPEN").is_some_and(|v| v == "1");
+    let Some(handle) = window.window_handle().downcast::<Desktop>() else {
+        return;
+    };
+    if theme_steps > 0 || english {
+        root.update(cx, |view, cx| {
+            for _ in 0..theme_steps {
+                let _ = view.appearance.apply(super::kit::Change::Theme);
+            }
+            if english {
+                let _ = view.appearance.apply(super::kit::Change::Language);
+            }
+            cx.notify();
+        });
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(delay_ms))
+            .await;
+        if let Some(panel_kind) = panel.as_deref() {
+            cx.update(|cx| {
+                let _ = handle.update(cx, |view, window, cx| match panel_kind {
+                    "palette" => view.begin_palette(false, window, cx),
+                    "settings" => view.begin_palette(true, window, cx),
+                    "gallery" => view.toggle_directory(window, cx),
+                    _ => {}
+                });
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+        }
+        let started = cx.update(|cx| {
+            handle.update(cx, |_, window, _| {
+                window.refresh();
+                platform::capture_window_png(window, &path)
+            })
+        });
+        let result = match started {
+            Ok(Ok(rx)) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+                loop {
+                    match rx.try_recv() {
+                        Ok(outcome) => break outcome,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            break Err("snapshot channel closed");
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if std::time::Instant::now() >= deadline {
+                                break Err("snapshot timed out");
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(25))
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("snapshot window closed"),
+        };
+        match result {
+            Ok(()) => println!("iris-snapshot: ok {}", path.display()),
+            Err(err) => eprintln!("iris-snapshot: err {err}"),
+        }
+        if !keep_open {
+            let _ = cx.update(|cx| handle.update(cx, Desktop::request_close));
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

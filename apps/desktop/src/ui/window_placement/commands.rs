@@ -317,12 +317,15 @@ impl Desktop {
         {
             return false;
         }
+        let t = self
+            .appearance
+            .tokens_for_titlebar(crate::platform::TITLE_HEIGHT);
         let y = f32::from(window.mouse_position().y);
         !window.is_window_hovered()
-            || (y > crate::platform::TITLE_HEIGHT + self.inputs.bar_height()
+            || (y > f32::from(t.titlebar_h) + self.inputs.bar_height()
                 && y < f32::from(window.viewport_size().height)
                     - crate::ui::TIMELINE_HEIGHT
-                    - crate::ui::TRANSPORT_HEIGHT)
+                    - f32::from(t.dock_h))
     }
 
     pub(in crate::ui) fn hide_chrome(&self, window: &Window) -> bool {

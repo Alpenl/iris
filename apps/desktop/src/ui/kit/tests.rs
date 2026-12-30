@@ -1,4 +1,8 @@
+use super::icons::Glyph;
+use super::model::fraction;
+use super::tokens::{composite, contrast_ratio, relative_luminance};
 use super::*;
+use gpui::{Overflow, SharedString, Styled, TextOverflow, WhiteSpace, px};
 
 fn luminance(rgb: u32) -> f64 {
     let channel = |shift: u32| {
@@ -172,4 +176,318 @@ fn a_timeline_style_is_a_preference_and_reset_restores_the_plain_track() {
     assert!(overlay.timeline_curve());
     a.apply(Change::Reset);
     assert!(!a.timeline_curve());
+}
+
+#[test]
+fn theme_tokens_verify_wcag_aa_and_monotonic_tiers_across_all_six_builtin_themes() {
+    let expected_ids = ["graphite", "oled", "studio", "glacier", "daylight", "paper"];
+    let themes = builtin_themes();
+    let ids: Vec<&str> = themes.iter().map(|t| t.id).collect();
+    assert_eq!(ids, expected_ids);
+
+    for info in themes {
+        assert_eq!(builtin_theme_id(info.id), Some(info.id));
+        assert_eq!(
+            builtin_theme_id(&info.id.to_ascii_uppercase()),
+            Some(info.id)
+        );
+        let a = Appearance::default()
+            .with_theme(info.id)
+            .expect("built-in theme must resolve");
+        assert_eq!(a.theme_id(), info.id);
+        assert!(!a.has_custom_palette());
+
+        let t = a.tokens();
+        assert_eq!(t.bg.a, 1.0, "{}: bg must stay opaque", info.id);
+        assert_eq!(t.is_light, matches!(info.id, "daylight" | "paper"));
+        assert_eq!(t.is_dark(), !t.is_light);
+        assert_eq!(
+            (t.r_xs, t.r_sm, t.r_md, t.r_lg),
+            (px(0.), px(0.), px(0.), px(0.))
+        );
+        assert_eq!(t.r_pill, px(999.));
+        assert_eq!(t.timeline_end_radius(), px(1.));
+
+        let surfaces = [
+            ("bg", t.bg),
+            ("surface", t.surface),
+            ("surface_raised", t.surface_raised),
+            ("hover", t.hover),
+            ("selected", t.selected),
+            ("overlay", composite(t.overlay, t.bg)),
+            ("badge_bg", t.badge_bg),
+        ];
+        let text_tiers = [
+            ("text", t.text),
+            ("text_muted", t.text_muted),
+            ("text_dim", t.text_dim),
+            ("text_faint", t.text_faint),
+        ];
+        for (surface_name, bg) in surfaces {
+            for (tier_name, fg) in text_tiers {
+                let cr = contrast_ratio(fg, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{}: {tier_name} on {surface_name} contrast {cr:.2} < 4.5",
+                    info.id
+                );
+            }
+        }
+
+        // Accent and danger contrast across interactive surfaces.
+        for bg in [t.bg, t.surface, t.selected] {
+            let cr = contrast_ratio(t.accent, bg);
+            assert!(cr >= 4.5, "{}: accent contrast {cr:.2} < 4.5", info.id);
+        }
+        for bg in [t.bg, t.surface] {
+            let cr = contrast_ratio(t.danger, bg);
+            assert!(cr >= 4.5, "{}: danger contrast {cr:.2} < 4.5", info.id);
+        }
+
+        // Primary CTA text on accent & accent_hover.
+        assert!(
+            contrast_ratio(t.on_accent, t.accent) >= 4.5,
+            "{}: on_accent on accent < 4.5",
+            info.id
+        );
+        assert!(
+            contrast_ratio(t.on_accent, t.accent_hover) >= 4.5,
+            "{}: on_accent on accent_hover < 4.5",
+            info.id
+        );
+        assert_eq!(
+            t.on_accent, t.bg,
+            "{}: Direction C primary CTA ink matches window bg",
+            info.id
+        );
+
+        // Tinted badges/banners remain legible with primary text.
+        assert!(
+            contrast_ratio(t.text, composite(t.accent_tint, t.surface)) >= 4.5,
+            "{}: text on accent_tint < 4.5",
+            info.id
+        );
+        assert!(
+            contrast_ratio(t.text, composite(t.danger_tint, t.surface)) >= 4.5,
+            "{}: text on danger_tint < 4.5",
+            info.id
+        );
+
+        // Strictly monotonic text luminance hierarchy.
+        let (l0, l1, l2, l3) = (
+            relative_luminance(t.text),
+            relative_luminance(t.text_muted),
+            relative_luminance(t.text_dim),
+            relative_luminance(t.text_faint),
+        );
+        if t.is_dark() {
+            assert!(
+                l0 > l1 && l1 > l2 && l2 > l3,
+                "{}: dark text tiers not strictly monotonic",
+                info.id
+            );
+        } else {
+            assert!(
+                l0 < l1 && l1 < l2 && l2 < l3,
+                "{}: light text tiers not strictly monotonic",
+                info.id
+            );
+        }
+
+        // Timeline track & buffer contrast across bg, surface, and overlay.
+        assert_eq!(t.timeline_track, t.track);
+        assert_eq!(t.timeline_fill, t.accent);
+        assert_eq!(t.timeline_ab, t.text);
+        assert_eq!(t.timeline_marker, t.accent);
+        for (surface_name, bg) in [
+            ("bg", t.bg),
+            ("surface", t.surface),
+            ("overlay", composite(t.overlay, t.bg)),
+        ] {
+            let track_cr = contrast_ratio(t.timeline_track, bg);
+            let buf_cr = contrast_ratio(t.timeline_buffer, bg);
+            assert!(
+                track_cr >= 2.2,
+                "{}: timeline_track on {surface_name} {track_cr:.2} < 2.2",
+                info.id
+            );
+            assert!(
+                buf_cr > track_cr,
+                "{}: timeline_buffer ({buf_cr:.2}) must exceed timeline_track ({track_cr:.2}) on {surface_name}",
+                info.id
+            );
+        }
+    }
+
+    // OLED surface separation invariant from main's contrast.rs.
+    let oled = ThemeTokens::for_theme("oled");
+    assert!(contrast_ratio(oled.selected, oled.surface) >= 1.25);
+    assert!(contrast_ratio(oled.hover, oled.surface) >= 1.12);
+    assert_eq!(builtin_theme_id("nonexistent"), None);
+}
+
+#[test]
+fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
+    let expected = [
+        (
+            UiSize::Small,
+            (10., 11., 12., 13.),
+            (12., 16., 20.),
+            (24., 28., 28., 36., 36., 30.),
+            (4., 8., 12., 16.),
+        ),
+        (
+            UiSize::Standard,
+            (11., 12., 13., 15.),
+            (14., 16., 20.),
+            (24., 28., 28., 36., 36., 32.),
+            (4., 8., 12., 16.),
+        ),
+        (
+            UiSize::Large,
+            (12., 13., 15., 17.),
+            (16., 18., 22.),
+            (28., 32., 32., 40., 40., 36.),
+            (5., 9., 14., 18.),
+        ),
+        (
+            UiSize::XLarge,
+            (13., 15., 17., 20.),
+            (18., 20., 24.),
+            (32., 36., 36., 44., 44., 40.),
+            (5., 10., 16., 21.),
+        ),
+    ];
+
+    for (
+        size,
+        (xs, sm, md, lg),
+        (ism, imd, ilg),
+        (csm, cmd, row, dock, mac, win),
+        (sp1, sp2, sp3, sp4),
+    ) in expected
+    {
+        let a = Appearance::default().with_size(size);
+        assert_eq!(a.ui_size(), size);
+        let t = a.tokens();
+        assert_eq!(
+            (t.text_xs, t.text_sm, t.text_md, t.text_lg),
+            (px(xs), px(sm), px(md), px(lg))
+        );
+        assert_eq!(
+            (t.icon_sm, t.icon_md, t.icon_lg),
+            (px(ism), px(imd), px(ilg))
+        );
+        assert_eq!(
+            (
+                t.control_h_sm,
+                t.control_h_md,
+                t.row_h,
+                t.dock_h,
+                t.titlebar_h_macos,
+                t.titlebar_h_windows,
+                t.titlebar_height(MACOS_TITLEBAR_H),
+                t.titlebar_height(WINDOWS_TITLEBAR_H),
+            ),
+            (
+                px(csm),
+                px(cmd),
+                px(row),
+                px(dock),
+                px(mac),
+                px(win),
+                px(mac),
+                px(win),
+            )
+        );
+        assert_eq!(
+            a.tokens_for_titlebar(WINDOWS_TITLEBAR_H).titlebar_h,
+            px(win)
+        );
+        assert_eq!(a.tokens_for_titlebar(MACOS_TITLEBAR_H).titlebar_h, px(mac));
+        assert_eq!(
+            (t.sp_1, t.sp_2, t.sp_3, t.sp_4),
+            (px(sp1), px(sp2), px(sp3), px(sp4))
+        );
+        assert_eq!(
+            (t.timeline_idle, t.timeline_active, t.timeline_hit),
+            (px(4.), px(6.), px(18.))
+        );
+        assert_eq!(t.font_ui, FONT_UI);
+        assert_eq!(t.font_mono, FONT_MONO);
+    }
+}
+
+#[test]
+fn custom_palette_derives_safe_contrast_tokens_and_rounded_override() {
+    let base = Appearance::default();
+    let mut custom = base.colors();
+    custom.accent = 0x112233;
+    let t = base.with_palette(custom).tokens();
+    assert_eq!(t.bg.a, 1.0);
+    assert!(contrast_ratio(t.on_accent, t.accent) >= 4.5);
+    assert!(contrast_ratio(t.on_accent, t.accent_hover) >= 4.5);
+    assert!(t.overlay.a > 0.85 && t.overlay.a < 1.0);
+
+    let rounded = t.with_corner_radius(10.);
+    assert_eq!(
+        (rounded.r_lg, rounded.r_md, rounded.r_sm, rounded.r_xs),
+        (px(10.), px(7.), px(4.), px(3.))
+    );
+    assert_eq!(rounded.timeline_end_radius(), px(99.));
+    assert_eq!(rounded.timeline_thumb_geometry(false), (10., 10., px(99.)));
+    assert_eq!(rounded.timeline_thumb_geometry(true), (12., 12., px(99.)));
+    assert_eq!(t.timeline_thumb_geometry(false), (4., 10., px(1.)));
+    assert_eq!(t.timeline_thumb_geometry(true), (6., 12., px(1.)));
+}
+
+#[test]
+fn bundled_svg_glyphs_cover_all_63_icons_and_round_trip_names() {
+    assert_eq!(Glyph::ALL.len(), 63);
+    for &g in Glyph::ALL {
+        let name = g.name();
+        assert_eq!(Glyph::from_name(name), Some(g), "lookup failed for {name}");
+        assert_eq!(
+            Glyph::from_name(&name.to_ascii_uppercase()),
+            Some(g),
+            "case-insensitive lookup failed for {name}"
+        );
+        let raw = std::str::from_utf8(g.bytes())
+            .expect("valid utf-8 svg")
+            .trim();
+        assert!(
+            raw.starts_with("<svg ") && raw.ends_with("</svg>"),
+            "invalid svg wrapper for {name}"
+        );
+    }
+    assert_eq!(Glyph::from_name("star_fill"), Some(Glyph::StarFill));
+    assert_eq!(Glyph::from_name(""), None);
+    assert_eq!(Glyph::from_name("nonexistent-glyph"), None);
+}
+
+#[test]
+fn ellipsis_helpers_configure_single_and_multi_line_truncation_safely() {
+    let clean = SharedString::from("山脊线 S01E02 暮色.mkv");
+    assert_eq!(normalize_single_line(clean.clone()), clean);
+    assert_eq!(
+        normalize_single_line(SharedString::from("a\nb\r\nc\u{2028}d")).as_ref(),
+        "a b c d"
+    );
+
+    let mut single = ellipsis_text("single");
+    assert_eq!(single.style().text.white_space, Some(WhiteSpace::Nowrap));
+    assert_eq!(single.style().text.line_clamp, None);
+    assert_eq!(
+        single.style().text.text_overflow,
+        Some(TextOverflow::Truncate(SharedString::new_static("…")))
+    );
+    assert_eq!(single.style().overflow.x, Some(Overflow::Hidden));
+
+    let mut multi = ellipsis_text_lines("line 1\nline 2", 2);
+    assert_eq!(multi.style().text.white_space, None);
+    assert_eq!(multi.style().text.line_clamp, Some(2));
+    assert_eq!(
+        multi.style().text.text_overflow,
+        Some(TextOverflow::Truncate(SharedString::new_static("…")))
+    );
 }

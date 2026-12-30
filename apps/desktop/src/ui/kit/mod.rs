@@ -1,15 +1,70 @@
-//! Shared Iris controls. The window owns values, focus and authorization.
-//! The developer gallery mounts the same components as the live window.
+//! Shared Iris controls, visual theme tokens, and embedded monochrome icons.
+//!
+//! The window owns values, focus and authorization. The developer gallery
+//! mounts this exact module directly as a standalone example submodule, so
+//! `kit` stays strictly self-contained with zero imports from sibling `ui/*`
+//! modules.
+#![allow(dead_code)]
+
+pub(crate) mod button;
 #[path = "../controls/command_button.rs"]
 mod command_button;
+pub(crate) mod form;
+pub(crate) mod icons;
+pub(crate) mod list;
+pub(crate) mod modal;
 mod model;
+pub(crate) mod surface;
+pub(crate) mod tokens;
 
+#[allow(unused_imports)]
+pub(crate) use button::{
+    Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, style_button,
+    style_chip_button, style_icon_button, style_mono_button, style_pill_button,
+};
 pub(crate) use command_button::command_button;
-pub(crate) use model::{Appearance, Change, Colors, ControlState, compact, panel_bounds};
+#[allow(unused_imports)]
+pub(crate) use form::{
+    StepAvailability, check_indicator, checkbox, field_label_row, input_box, input_frame,
+    segmented, segmented_bar, segmented_visual, setting_card, setting_row, stepper, stepper_frame,
+    stepper_value, stepper_with_reset, style_segment, toggle, toggle_indicator,
+    with_check_indicator,
+};
+#[allow(unused_imports)]
+pub(crate) use icons::{Glyph, IconSize};
+#[allow(unused_imports)]
+pub(crate) use list::{
+    LIST_ROW_GROUP, ListRowStyle, RowDensity, active_accent_bar, breadcrumb_bar, breadcrumb_chip,
+    breadcrumb_sep, kb_focus_ring_overlay, list_row_body, middle_ellipsis_title, row_action_icon,
+    scrollbar_geometry, split_filename_tail, style_list_row, style_select_row, with_hover_actions,
+    with_kb_focus_ring,
+};
+#[allow(unused_imports)]
+pub(crate) use modal::{
+    ModalShell, menu_backdrop, menu_divider, menu_panel, menu_row, modal_backdrop, modal_body,
+    modal_card, modal_error_banner, modal_footer, modal_header, modal_status_banner,
+};
+#[allow(unused_imports)]
+pub(crate) use model::{
+    Appearance, BuiltinThemeInfo, Change, Colors, ControlState, Metrics, PanelBounds, UiSize,
+    builtin_theme_id, builtin_themes, compact, panel_bounds,
+};
+#[allow(unused_imports)]
+pub(crate) use surface::{
+    BadgeTone, BannerTone, badge, badge_pill, color_dot, divider_h, dock_sep, empty_state_card,
+    floating_dock, floating_surface, inset_card, keycap, keycap_hint, panel_card, panel_header,
+    popover_surface, raised_card, section_header, section_label, stats_hud_surface, status_banner,
+    style_tab_item, tab_strip, theme_swatch, toast_pill, tooltip_view,
+};
+#[allow(unused_imports)]
+pub(crate) use tokens::{
+    DOCK_H, FLOAT_GAP, FONT_MONO, FONT_UI, MACOS_TITLEBAR_H, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XS, TIMELINE_ACTIVE_H, TIMELINE_HIT_H, TIMELINE_IDLE_H, ThemeTokens, WINDOWS_TITLEBAR_H,
+};
 
 use gpui::{
-    App, Context, Div, FocusHandle, Global, Role, SharedString, Stateful, Window, div, prelude::*,
-    px, relative, rgb, rgba, svg,
+    App, Context, Div, ElementId, FocusHandle, Global, Role, SharedString, Stateful, Window, div,
+    prelude::*, px, relative, rgba, svg,
 };
 use std::borrow::Cow;
 
@@ -49,6 +104,97 @@ pub(crate) fn install_fonts(cx: &mut App) -> Appearance {
     Appearance::new(alternate)
 }
 
+/// Process-local hash for dynamic UI keys so element IDs never embed raw paths or URLs.
+pub(crate) fn stable_ui_hash(key: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    HASHER.hash_one(key)
+}
+
+/// Builds a stable GPUI [`ElementId`] from a static prefix and any hashable key.
+pub(crate) fn stable_element_id(prefix: &'static str, key: impl std::hash::Hash) -> ElementId {
+    (prefix, stable_ui_hash(key)).into()
+}
+
+#[inline]
+fn is_line_break_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\x0B' | '\x0C' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Flattens embedded line breaks into single spaces so external metadata labels
+/// never split onto unexpected lines.
+pub(crate) fn normalize_single_line(text: SharedString) -> SharedString {
+    let has_candidate = text
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\n' | b'\r' | 0x0B | 0x0C | 0xC2 | 0xE2));
+    if !has_candidate || !text.contains(is_line_break_char) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            c if is_line_break_char(c) => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    SharedString::from(out)
+}
+
+/// Shrink-safe single-line truncated text container using GPUI's native `.truncate()`.
+pub(crate) fn ellipsis_text(text: impl Into<SharedString>) -> Div {
+    ellipsis_text_lines(text, 1)
+}
+
+/// Shrink-safe single- or multi-line truncated text container.
+///
+/// Single-line (`max_lines <= 1`) uses `.truncate()`; multi-line (`max_lines >= 2`)
+/// keeps normal wrapping with `.text_ellipsis().line_clamp(max_lines)` without
+/// chaining `.truncate()` (which would disable wrapping).
+pub(crate) fn ellipsis_text_lines(text: impl Into<SharedString>, max_lines: usize) -> Div {
+    let text = normalize_single_line(text.into());
+    if max_lines <= 1 {
+        div().min_w(px(0.)).overflow_hidden().truncate().child(text)
+    } else {
+        div()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .text_ellipsis()
+            .line_clamp(max_lines)
+            .child(text)
+    }
+}
+
+/// Horizontal centered flex row with `gap` in logical pixels.
+#[inline]
+pub(crate) fn hstack(gap: f32) -> Div {
+    div().flex().items_center().gap(px(gap))
+}
+
+/// Vertical flex column with `gap` in logical pixels.
+#[inline]
+pub(crate) fn vstack(gap: f32) -> Div {
+    div().flex().flex_col().gap(px(gap))
+}
+
+/// Space-between horizontal centered flex row with `gap` in logical pixels.
+#[inline]
+pub(crate) fn hbetween(gap: f32) -> Div {
+    div().flex().items_center().justify_between().gap(px(gap))
+}
+
 pub(crate) enum Icon {
     Plain,
     Named(&'static str),
@@ -61,51 +207,58 @@ pub(crate) fn icon(
     image: &'static [u8],
     kind: Icon,
 ) -> Stateful<Div> {
-    let m = a.metrics();
-    let p: Colors = a.colors();
+    let t = a.tokens();
     let button = button
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .h(px(m.icon_hit()))
-        .min_w(px(m.icon_hit()))
+        .h(t.icon_hit)
+        .min_w(t.icon_hit)
+        .rounded(t.r_sm)
         .border_1()
         .border_color(rgba(0))
         .cursor_pointer()
-        .text_color(rgb(p.text))
-        .hover(|s| s.bg(rgb(p.hover)))
-        .active(|s| s.bg(rgb(p.selected)))
-        .focus_visible(|s| s.border_color(rgb(p.accent)).bg(rgb(p.hover)))
-        .child(svg().data(image).size(px(m.icon)).text_color(rgb(p.text)));
+        .text_color(t.text)
+        .hover(move |s| s.bg(t.hover))
+        .active(move |s| s.bg(t.selected))
+        .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
+        .child(svg().data(image).size(t.icon_md).text_color(t.text));
     match kind {
         Icon::Plain => button,
-        Icon::Named(label) => button.gap(px(4.)).px(px(6.)).child(label),
+        Icon::Named(label) => button.gap(t.sp_1).px(px(6.)).child(label),
         Icon::Open(label) => button
             .px(px(14.))
-            .gap(px(8.))
-            .h(px(m.dock))
-            .border_color(rgb(p.line))
-            .bg(rgb(p.panel))
+            .gap(t.sp_2)
+            .h(t.dock_h)
+            .border_color(t.line)
+            .bg(t.surface)
             .child(label),
     }
 }
 
 /// Its parent owns hit testing, focus, accessible value and actions.
 pub(crate) fn track(a: Appearance, group: &'static str, progress: f32, timeline: bool) -> Div {
-    let p = a.colors();
-    let color = if timeline { p.accent } else { p.muted };
+    let t = a.tokens();
+    let color = if timeline {
+        t.timeline_fill
+    } else {
+        t.text_muted
+    };
+    let end_r = t.timeline_end_radius();
     div()
         .relative()
         .w_full()
-        .h(px(4.))
-        .bg(rgb(p.track))
-        .group_hover(group, |s| s.h(px(6.)))
+        .h(t.timeline_idle)
+        .rounded(end_r)
+        .bg(t.timeline_track)
+        .group_hover(group, move |s| s.h(t.timeline_active))
         .child(
             div()
                 .h_full()
                 .w(relative(model::fraction(progress)))
-                .bg(rgb(color)),
+                .rounded(end_r)
+                .bg(color),
         )
 }
 
@@ -131,14 +284,14 @@ pub(crate) fn row<T: 'static>(
         mut hint,
         state,
     } = row;
-    let p = a.colors();
+    let t = a.tokens();
     let m = a.metrics();
     let button = if state.enabled() {
         command_button(id, name.clone(), focus, cx, invoke)
             .cursor_pointer()
-            .hover(|v| v.bg(rgb(p.hover)))
-            .active(|v| v.bg(rgb(p.selected)))
-            .focus_visible(|v| v.border_color(rgb(p.accent)))
+            .hover(move |v| v.bg(t.hover))
+            .active(move |v| v.bg(t.selected))
+            .focus_visible(move |v| v.border_color(t.accent))
     } else {
         let busy = state.busy.is_some();
         hint = state.reason().unwrap_or_default().into();
@@ -159,8 +312,7 @@ pub(crate) fn row<T: 'static>(
     // remains an invocable button on Windows, independent of its focus.
     button
         .when_some(state.selected, |v, on| {
-            v.aria_toggled(on.into())
-                .when(on, |v| v.bg(rgb(p.selected)))
+            v.aria_toggled(on.into()).when(on, |v| v.bg(t.selected))
         })
         .when(show_hint && hint != "›", |v| {
             v.aria_description(hint.clone())
@@ -168,20 +320,21 @@ pub(crate) fn row<T: 'static>(
         .flex()
         .flex_none()
         .min_w_0()
-        .h(px(m.row))
-        .min_h(px(m.row))
+        .h(t.row_h)
+        .min_h(t.row_h)
+        .rounded(t.r_sm)
         // Leave the 4px padding and 1px border on each side inside the
         // row. GPUI's inherited line height would grow the 28px layout.
-        .text_size(px(m.text))
+        .text_size(t.text_md)
         .line_height(px(m.row - 10.))
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(t.sp_2)
         .px(px(10.))
         .py(px(4.))
         .border_1()
         .border_color(rgba(0))
-        .text_color(rgb(if state.enabled() { p.text } else { p.dim }))
+        .text_color(if state.enabled() { t.text } else { t.text_dim })
         .child(
             div()
                 .flex_1()
@@ -195,10 +348,17 @@ pub(crate) fn row<T: 'static>(
                 div()
                     .max_w(px(216.))
                     .truncate()
-                    .text_size(px(m.small))
+                    .text_size(t.text_sm)
                     .line_height(px(m.row - 10.))
-                    .text_color(rgb(if state.enabled() { p.muted } else { p.faint }))
+                    .text_color(if state.enabled() {
+                        t.text_muted
+                    } else {
+                        t.text_faint
+                    })
                     .child(hint),
             )
         })
 }
+
+#[cfg(test)]
+mod tests;

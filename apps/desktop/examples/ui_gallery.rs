@@ -1,5 +1,5 @@
 //! Isolated development preview. The devtools-only Cargo example mounts the
-//! same button, command row, slider track and appearance as the desktop.
+//! same button, command row, slider track, tokens, and kit primitives as the desktop.
 #[path = "ui_gallery/check.rs"]
 mod check;
 #[path = "../src/ui/kit/mod.rs"]
@@ -12,17 +12,20 @@ mod model;
 
 use accesskit::ActionData;
 use gpui::{
-    AccessibleAction, Application, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
-    Orientation, Pixels, QuitMode, Role, ScrollHandle, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, rgba, size,
+    AccessibleAction, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Orientation, Pixels, QuitMode, Role, ScrollHandle, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, relative, rgba, size,
 };
-use kit::{Appearance, Change, command_button};
+use kit::{
+    Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Change, Glyph,
+    IconSize, ListRowStyle, RowDensity, ThemeTokens, UiSize, badge, badge_pill, builtin_themes,
+    check_indicator, command_button, divider_h, dock_sep, ellipsis_text, floating_dock, hbetween,
+    hstack, icons, input_box, keycap, keycap_hint, panel_header, section_label, segmented_visual,
+    status_banner, stepper_frame, stepper_value, style_button, style_icon_button, style_list_row,
+    theme_swatch, toggle_indicator, vstack,
+};
 use model::{Control, Key, LENGTH, STEP, Sample};
 use std::{cell::Cell, rc::Rc};
-
-const RESET: &[u8] = include_bytes!("../../../Resources/Icons/refresh.svg");
-const SOUND: &[u8] = include_bytes!("../../../Resources/Icons/volume.svg");
-const MUTED: &[u8] = include_bytes!("../../../Resources/Icons/volume-mute.svg");
 
 struct Gallery {
     sample: Sample,
@@ -46,6 +49,7 @@ impl Gallery {
             unnamed_submit: false,
         }
     }
+
     fn handle(&self, control: Control) -> &FocusHandle {
         &self
             .controls
@@ -54,6 +58,7 @@ impl Gallery {
             .expect("registered gallery control")
             .1
     }
+
     fn focused(&self, window: &Window) -> Option<Control> {
         self.controls
             .iter()
@@ -147,8 +152,9 @@ impl Gallery {
     ) -> impl IntoElement + use<> {
         use Control::*;
         let a = self.sample.appearance;
+        let t = a.tokens();
         let state = self.sample.state(control);
-        let toggle = if state.selected == Some(true) {
+        let toggle_label = if state.selected == Some(true) {
             a.label("开启", "On")
         } else {
             a.label("关闭", "Off")
@@ -159,10 +165,13 @@ impl Gallery {
                 a.label("窗口宽度", "Window width"),
                 format!("{width:.0} px"),
             ),
-            Floating => (a.label("悬浮控制栏", "Floating controls"), toggle.into()),
-            Account => (a.label("模拟账号", "Mock sign-in"), toggle.into()),
-            Granted => (a.label("模拟授权", "Mock permission"), toggle.into()),
-            Busy => (a.label("模拟忙碌", "Mock busy state"), toggle.into()),
+            Floating => (
+                a.label("悬浮控制栏", "Floating controls"),
+                toggle_label.into(),
+            ),
+            Account => (a.label("模拟账号", "Mock sign-in"), toggle_label.into()),
+            Granted => (a.label("模拟授权", "Mock permission"), toggle_label.into()),
+            Busy => (a.label("模拟忙碌", "Mock busy state"), toggle_label.into()),
             Submit => (
                 a.label("提交样例", "Submit sample"),
                 a.label("仅计数", "Count only").into(),
@@ -185,14 +194,17 @@ impl Gallery {
             v.aria_label("")
         })
         .when(control == Control::Width, |v| {
-            v.border_t_1().border_color(rgb(a.colors().line))
+            v.border_t_1().border_color(t.line)
         })
     }
 
     fn slider(&self, clock: String, cx: &Context<Self>) -> impl IntoElement + use<> {
         let a = self.sample.appearance;
+        let t = a.tokens();
         let focus = self.handle(Control::Position);
         let id = Control::Position.id();
+        let progress = f32::from(self.sample.seconds) / f32::from(LENGTH);
+        let (thumb_w, thumb_h, thumb_r) = t.timeline_thumb_geometry(false);
         let measured = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let hit = measured.clone();
         let origin = focus.clone();
@@ -216,13 +228,13 @@ impl Gallery {
             .aria_orientation(Orientation::Horizontal)
             .flex_1()
             .min_w(px(64.))
-            .h(px(18.))
+            .h(t.timeline_hit)
             .flex()
             .items_center()
             .cursor_pointer()
             .border_1()
             .border_color(rgba(0))
-            .focus_visible(|v| v.border_color(rgb(a.colors().accent)))
+            .focus_visible(move |v| v.border_color(t.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
@@ -240,12 +252,19 @@ impl Gallery {
                     view.focus(Control::Position, window, cx);
                 }),
             )
-            .child(kit::track(
-                a,
-                id,
-                f32::from(self.sample.seconds) / f32::from(LENGTH),
-                true,
-            ));
+            .child(
+                kit::track(a, id, progress, true).child(
+                    div()
+                        .absolute()
+                        .left(relative(progress.clamp(0., 1.)))
+                        .ml(px(-thumb_w * 0.5))
+                        .top(px(-(thumb_h - f32::from(t.timeline_idle)) * 0.5))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .rounded(thumb_r)
+                        .bg(t.timeline_fill),
+                ),
+            );
         for action in [
             AccessibleAction::SetValue,
             AccessibleAction::Increment,
@@ -274,83 +293,537 @@ impl Gallery {
         }
         element
     }
+
+    /// Non-focusable live visual showcase of the restored Direction C design system.
+    /// Reflects live Theme, UiSize, Language, Floating, Granted, Account, and Busy state
+    /// without altering focus order or AccessKit control counts.
+    fn specimen_panel(&self, a: Appearance, t: ThemeTokens) -> Div {
+        let submit_blocked = !self.sample.state(Control::Submit).enabled();
+        let active_theme = a.theme_id();
+        let active_size = a.ui_size();
+        let clock = format!(
+            "{:02}:{:02}",
+            self.sample.seconds / 60,
+            self.sample.seconds % 60
+        );
+
+        let swatch_strip = hstack(6.)
+            .flex_wrap()
+            .children(builtin_themes().into_iter().map(|info| {
+                let selected = info.id == active_theme;
+                hstack(5.)
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(t.r_sm)
+                    .bg(if selected { t.selected } else { t.bg })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.line })
+                    .child(theme_swatch(info.window, info.accent, selected, t))
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(if selected { t.text } else { t.text_dim })
+                            .whitespace_nowrap()
+                            .child(info.display_name(a.english())),
+                    )
+            }));
+
+        let buttons_row = hstack(6.)
+            .flex_wrap()
+            .child(
+                style_button(
+                    div().id("spec-btn-primary"),
+                    ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Sm)
+                        .disabled(submit_blocked),
+                    t,
+                )
+                .child(a.label("主操作", "Primary")),
+            )
+            .child(
+                style_button(
+                    div().id("spec-btn-secondary"),
+                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
+                    t,
+                )
+                .child(a.label("次操作", "Secondary")),
+            )
+            .child(
+                style_button(
+                    div().id("spec-btn-ghost"),
+                    ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm),
+                    t,
+                )
+                .child(a.label("幽灵", "Ghost")),
+            )
+            .child(
+                style_button(
+                    div().id("spec-btn-danger"),
+                    ButtonStyle::new(ButtonVariant::Danger, ButtonSize::Sm),
+                    t,
+                )
+                .child(a.label("危险", "Danger")),
+            )
+            .child(
+                style_button(
+                    div().id("spec-btn-chip"),
+                    ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Sm).selected(true),
+                    t,
+                )
+                .child(a.label("筛选", "Chip")),
+            )
+            .child(
+                style_button(
+                    div().id("spec-btn-pill"),
+                    ButtonStyle::new(ButtonVariant::Pill, ButtonSize::Sm)
+                        .selected(self.sample.floating),
+                    t,
+                )
+                .child(a.label("胶囊", "Pill")),
+            )
+            .child(style_icon_button(
+                div().id("spec-btn-icon"),
+                Glyph::Play,
+                true,
+                true,
+                true,
+                false,
+                t,
+            ));
+
+        let size_options = [
+            ("S", active_size == UiSize::Small),
+            ("M", active_size == UiSize::Standard),
+            ("L", active_size == UiSize::Large),
+            ("XL", active_size == UiSize::XLarge),
+        ];
+
+        let form_strip = vstack(8.)
+            .child(
+                hstack(10.)
+                    .flex_wrap()
+                    .child(
+                        hstack(6.)
+                            .child(toggle_indicator(self.sample.floating, self.sample.busy, t))
+                            .child(
+                                div()
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_muted)
+                                    .child(a.label("悬浮", "Float")),
+                            ),
+                    )
+                    .child(
+                        hstack(6.)
+                            .child(check_indicator(self.sample.granted, t))
+                            .child(
+                                div()
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_muted)
+                                    .child(a.label("授权", "Grant")),
+                            ),
+                    )
+                    .child(segmented_visual(&size_options, t))
+                    .child(
+                        stepper_frame(t)
+                            .child(
+                                div()
+                                    .h(t.control_h_sm)
+                                    .px(px(6.))
+                                    .border_r_1()
+                                    .border_color(t.line)
+                                    .flex()
+                                    .items_center()
+                                    .child(icons::muted(Glyph::Minus, IconSize::Sm, t)),
+                            )
+                            .child(stepper_value(clock, t))
+                            .child(
+                                div()
+                                    .h(t.control_h_sm)
+                                    .px(px(6.))
+                                    .border_l_1()
+                                    .border_color(t.line)
+                                    .flex()
+                                    .items_center()
+                                    .child(icons::muted(Glyph::Plus, IconSize::Sm, t)),
+                            ),
+                    ),
+            )
+            .child(input_box(
+                true,
+                false,
+                false,
+                Some(Glyph::Command),
+                ellipsis_text(a.label(
+                    "输入命令、主题或媒体名称…",
+                    "Type a command, theme, or media…",
+                ))
+                .text_size(t.text_sm)
+                .text_color(t.text_dim),
+                Some(keycap("⌘P", t).into_any_element()),
+                t,
+            ));
+
+        let list_and_badges = vstack(6.)
+            .child(
+                style_list_row(
+                    div().id("spec-list-current"),
+                    ListRowStyle::new(RowDensity::Standard).current(true),
+                    t,
+                )
+                .child(icons::accent(Glyph::Play, IconSize::Sm, t))
+                .child(
+                    ellipsis_text("S01E02_DirectorCut_v2.mkv")
+                        .flex_1()
+                        .text_size(t.text_sm),
+                )
+                .child(badge_pill("LIVE", true, t)),
+            )
+            .child(
+                hstack(6.)
+                    .flex_wrap()
+                    .child(badge("4K HDR", BadgeTone::Neutral, t))
+                    .child(badge("WCAG AA", BadgeTone::Accent, t))
+                    .child(badge(
+                        if self.sample.busy { "BUSY" } else { "READY" },
+                        if self.sample.busy {
+                            BadgeTone::Danger
+                        } else {
+                            BadgeTone::Muted
+                        },
+                        t,
+                    ))
+                    .child(keycap("Space", t))
+                    .child(keycap("⇧⌘O", t)),
+            );
+
+        let mini_modal = div()
+            .w_full()
+            .rounded(t.r_md)
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line_strong)
+            .overflow_hidden()
+            .child(
+                hbetween(8.)
+                    .px(px(10.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(
+                        hstack(6.).child(div().size(px(6.)).bg(t.accent)).child(
+                            div()
+                                .text_size(t.text_xs)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text)
+                                .child(a.label("弹窗壳预览", "Modal Shell")),
+                        ),
+                    )
+                    .child(icons::muted(Glyph::Close, IconSize::Sm, t)),
+            )
+            .child(
+                hbetween(8.)
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(t.surface)
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(a.label("1px 细边与分层表面", "1px hairline & layered surface")),
+                    )
+                    .child(
+                        hstack(4.)
+                            .child(
+                                style_button(
+                                    div().id("spec-modal-cancel"),
+                                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Xs),
+                                    t,
+                                )
+                                .child(a.label("取消", "Cancel")),
+                            )
+                            .child(
+                                style_button(
+                                    div().id("spec-modal-ok"),
+                                    ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Xs),
+                                    t,
+                                )
+                                .child(a.label("确认", "Confirm")),
+                            ),
+                    ),
+            );
+
+        div()
+            .w_full()
+            .rounded(t.r_md)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line_strong)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(panel_header(
+                a.label("Direction C 控件样本", "Direction C Kit"),
+                Some(a.theme_info().id.into()),
+                Some(badge_pill(a.value(Change::Size), true, t).into_any_element()),
+                t,
+            ))
+            .child(
+                vstack(10.)
+                    .p(t.sp_3)
+                    .child(section_label(a.label("内置主题", "Built-in Themes"), t))
+                    .child(swatch_strip)
+                    .child(divider_h(t))
+                    .child(section_label(a.label("按钮与图标", "Buttons & Icons"), t))
+                    .child(buttons_row)
+                    .child(divider_h(t))
+                    .child(section_label(a.label("表单与输入", "Form & Input"), t))
+                    .child(form_strip)
+                    .child(divider_h(t))
+                    .child(section_label(a.label("列表与表面", "Rows & Surfaces"), t))
+                    .child(list_and_badges)
+                    .child(mini_modal),
+            )
+    }
 }
 
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let a = self.sample.appearance;
-        let m = a.metrics();
-        let p = a.colors();
+        let t = a.tokens();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
         let bounds = kit::panel_bounds(width, height);
         let narrow = kit::compact(width, a);
-        let reset = a.label("重置样例", "Reset demo");
-        let reset = kit::icon(
-            a,
+        let show_specimen = !narrow && width >= 760. && height >= 460.;
+
+        let reset_label = a.label("重置样例", "Reset demo");
+        let reset = style_button(
             command_button(
                 Control::Reset.id(),
-                reset,
+                reset_label,
                 self.handle(Control::Reset),
                 cx,
                 self.action(Control::Reset),
             ),
-            RESET,
-            if narrow {
-                kit::Icon::Named(reset)
-            } else {
-                kit::Icon::Open(reset)
-            },
-        );
-        let (mute, asset) = if self.sample.muted {
-            (a.label("取消静音", "Unmute"), MUTED)
+            ButtonStyle::new(
+                if narrow {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Sm,
+            ),
+            t,
+        )
+        .child(icons::primary(Glyph::Refresh, IconSize::Sm, t))
+        .child(reset_label);
+
+        let (mute_label, mute_glyph) = if self.sample.muted {
+            (a.label("取消静音", "Unmute"), Glyph::VolumeMute)
         } else {
-            (a.label("静音", "Mute"), SOUND)
+            (a.label("静音", "Mute"), Glyph::Volume)
         };
-        let mute = kit::icon(
-            a,
+        let mute = style_icon_button(
             command_button(
                 Control::Mute.id(),
-                mute,
+                mute_label,
                 self.handle(Control::Mute),
                 cx,
                 self.action(Control::Mute),
             ),
-            asset,
-            kit::Icon::Plain,
+            mute_glyph,
+            false,
+            self.sample.muted,
+            true,
+            false,
+            t,
         );
+
         let count = self.sample.submissions;
         let status = if a.english() {
             format!("Submissions  {count}")
         } else {
             format!("已提交 {count} 次")
         };
+        let status_tone = if self.sample.busy || count > 0 {
+            BannerTone::Accent
+        } else {
+            BannerTone::Info
+        };
         let time = self.sample.seconds;
         let clock = format!("{:02}:{:02} / 05:00", time / 60, time % 60);
-        let dock = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .h(px(m.dock))
-            .bg(rgb(p.panel))
-            .when(self.sample.floating, |v| {
-                v.mx(px(16.))
-                    .mb(px(16.))
-                    .rounded(px(m.dock / 2.))
-                    .border_1()
-                    .border_color(rgb(p.line))
-            })
-            .child(
+
+        let dock_inner = |base: Div| {
+            base.child(
                 div()
-                    .font_family(a.mono())
-                    .text_size(px(m.small))
+                    .font_family(t.font_mono)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .whitespace_nowrap()
                     .child(clock.clone()),
             )
-            .child(self.slider(clock, cx))
-            .child(mute);
+            .child(self.slider(clock.clone(), cx))
+            .child(dock_sep(t))
+            .child(mute)
+        };
+        let dock = if self.sample.floating {
+            div()
+                .w_full()
+                .flex_none()
+                .px(t.sp_4)
+                .pb(t.sp_3)
+                .flex()
+                .justify_center()
+                .child(dock_inner(floating_dock(t).w_full().max_w(px(760.))))
+        } else {
+            dock_inner(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .h(t.dock_h)
+                    .px(t.sp_3)
+                    .bg(t.surface)
+                    .border_t_1()
+                    .border_color(t.line)
+                    .flex()
+                    .items_center()
+                    .gap(t.sp_3),
+            )
+        };
+
+        let rows_list = div()
+            .id("gallery-rows")
+            .role(Role::Group)
+            .aria_label(a.label("外观与操作样例", "Appearance and sample actions"))
+            .w_full()
+            .max_h(px(bounds.height))
+            .flex_shrink_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .bg(t.surface)
+            .rounded(t.r_md)
+            .border_1()
+            .border_color(t.line_strong)
+            .children(
+                self.rows()
+                    .map(|(control, handle)| self.option(*control, handle, width, cx)),
+            );
+
+        let hint_strip = hstack(10.)
+            .w_full()
+            .overflow_hidden()
+            .child(keycap_hint("Tab", a.label("遍历控件", "Focus"), t))
+            .child(keycap_hint("F6", a.label("切换区域", "Regions"), t))
+            .child(keycap_hint("Esc", a.label("关闭", "Close"), t));
+
+        let status_el = status_banner("gallery-status", status, status_tone, t);
+
+        let body = if show_specimen {
+            let gap = 12.;
+            let avail = (width - 32. - gap).max(600.);
+            let left_w = (avail * 0.48).clamp(340., 500.);
+            let right_w = (avail - left_w).clamp(300., 520.);
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(t.sp_4)
+                .py(t.sp_3)
+                .flex()
+                .items_start()
+                .justify_center()
+                .gap(px(gap))
+                .child(
+                    div()
+                        .w(px(left_w))
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap(t.sp_2)
+                        .child(hint_strip)
+                        .child(rows_list)
+                        .child(status_el),
+                )
+                .child(
+                    div()
+                        .id("gallery-specimen-scroll")
+                        .w(px(right_w))
+                        .h_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.specimen_panel(a, t)),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .pt(px(bounds.top.min(12.)))
+                .pb(px(8.))
+                .gap(t.sp_2)
+                .child(div().w(px(bounds.width)).child(hint_strip))
+                .child(
+                    div()
+                        .w(px(bounds.width))
+                        .flex_shrink_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(rows_list),
+                )
+                .child(div().w(px(bounds.width)).child(status_el))
+        };
+
+        let theme_info = a.theme_info();
+        let header = div()
+            .flex()
+            .flex_none()
+            .h(t.titlebar_h)
+            .px(t.sp_3)
+            .items_center()
+            .gap(t.sp_2)
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.line)
+            .child(div().size(px(6.)).flex_none().bg(t.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(t.sp_2)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child("IRIS"),
+                    )
+                    .child(div().flex_none().text_color(t.text_faint).child("/"))
+                    .child(
+                        ellipsis_text("UI Gallery")
+                            .flex_1()
+                            .text_color(t.text_muted),
+                    ),
+            )
+            .when(!narrow, |v| {
+                v.child(theme_swatch(theme_info.window, theme_info.accent, true, t))
+                    .child(badge_pill(theme_info.display_name(a.english()), false, t))
+                    .child(badge(
+                        format!("{width:.0} × {height:.0}"),
+                        BadgeTone::Muted,
+                        t,
+                    ))
+            })
+            .child(reset);
 
         div()
             .id(&self.root)
@@ -359,93 +832,13 @@ impl Render for Gallery {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .font_family(a.font())
-            .text_size(px(m.text))
-            .bg(rgb(p.window))
-            .text_color(rgb(p.text))
+            .font_family(t.font_ui)
+            .text_size(t.text_md)
+            .bg(t.bg)
+            .text_color(t.text)
             .on_key_down(cx.listener(Self::key))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(4.))
-                    .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(rgb(p.line))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child("IRIS   /   UI Gallery"),
-                    )
-                    .when(!narrow, |v| {
-                        v.child(
-                            div()
-                                .font_family(a.mono())
-                                .text_size(px(m.small))
-                                .text_color(rgb(p.muted))
-                                .child(format!("{width:.0} × {height:.0}")),
-                        )
-                    })
-                    .child(reset),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .pt(px(bounds.top.min(12.)))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(bounds.width))
-                            .truncate()
-                            .text_size(px(m.small))
-                            .text_color(rgb(p.muted))
-                            .child(a.label(
-                                "Tab 遍历控件   F6 切换区域   Esc 关闭",
-                                "Tab moves focus    F6 changes regions    Esc closes",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("gallery-rows")
-                            .role(Role::Group)
-                            .aria_label(a.label("外观与操作样例", "Appearance and sample actions"))
-                            .w(px(bounds.width))
-                            .max_h(px(bounds.height))
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .bg(rgb(p.panel))
-                            .border_1()
-                            .border_color(rgb(p.line))
-                            .children(
-                                self.rows().map(|(control, handle)| {
-                                    self.option(*control, handle, width, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("gallery-status")
-                            .accessibility_id("gallery-status")
-                            .role(Role::Status)
-                            .aria_label(status.clone())
-                            .w(px(bounds.width))
-                            .pb(px(12.))
-                            .text_color(rgb(p.muted))
-                            .child(status),
-                    ),
-            )
+            .child(header)
+            .child(body)
             .child(dock)
     }
 }

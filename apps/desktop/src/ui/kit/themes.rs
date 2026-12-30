@@ -1,9 +1,18 @@
-//! Built-in colors from the frozen mainline theme table (a0453e73).
-use super::{Colors, Theme};
+//! Built-in Direction C theme palettes from the mainline theme table.
+//!
+//! All six themes maintain WCAG AA (4.5:1+) text legibility across every
+//! interactive surface (`window`, `panel`, `surface_raised`, `hover`,
+//! `selected`, and composited `overlay`), high-contrast accent/danger ink, and
+//! calibrated timeline track/buffer separation.
+use super::{Colors, Theme, ThemeExtras};
+
 pub(super) const THEMES: [Theme; 6] = [
     Theme {
+        id: "graphite",
         zh: "石墨模块",
         en: "Graphite Modular",
+        desc_zh: "方向 C 默认硬朗深灰与信号橙 #FF5B1F",
+        desc_en: "Crisp dark graphite panels with signal orange #FF5B1F accents",
         colors: Colors {
             window: 0x0e0f11,
             panel: 0x15171a,
@@ -18,10 +27,20 @@ pub(super) const THEMES: [Theme; 6] = [
             track: 0x5a616c,
             scrim: 0x00000099,
         },
+        extras: ThemeExtras {
+            surface_raised: 0x1a1d21,
+            line_strong: 0x3a3f46,
+            danger: 0xf05252,
+            overlay: 0x15171ae6,
+            track_buffer: 0x78808c,
+        },
     },
     Theme {
+        id: "oled",
         zh: "OLED 纯黑暗房",
         en: "OLED True Black",
+        desc_zh: "纯黑 #000000 零漏光背景，适合暗室沉浸观影",
+        desc_en: "True black #000000 background for zero-glow darkroom viewing",
         colors: Colors {
             window: 0x000000,
             panel: 0x08090b,
@@ -36,10 +55,20 @@ pub(super) const THEMES: [Theme; 6] = [
             track: 0x4f5663,
             scrim: 0x000000bb,
         },
+        extras: ThemeExtras {
+            surface_raised: 0x101216,
+            line_strong: 0x343a45,
+            danger: 0xf05252,
+            overlay: 0x08090beb,
+            track_buffer: 0x6e7787,
+        },
     },
     Theme {
+        id: "studio",
         zh: "胶片暖灰审片",
         en: "Warm Film Studio",
+        desc_zh: "中性暖灰 #141312 与琥珀强调色 #E59934，适合摄影选片与审片",
+        desc_en: "Neutral warm charcoal #141312 with amber #E59934 for culling & review",
         colors: Colors {
             window: 0x141312,
             panel: 0x1c1a18,
@@ -54,10 +83,20 @@ pub(super) const THEMES: [Theme; 6] = [
             track: 0x635d56,
             scrim: 0x09080799,
         },
+        extras: ThemeExtras {
+            surface_raised: 0x211f1c,
+            line_strong: 0x4a453f,
+            danger: 0xf05252,
+            overlay: 0x1c1a18e6,
+            track_buffer: 0x827b72,
+        },
     },
     Theme {
+        id: "glacier",
         zh: "冰川高对比",
         en: "Glacier Contrast",
+        desc_zh: "深海冷灰 #0B0E14 与冰蓝强调色 #38BDF8",
+        desc_en: "Cool deep slate #0B0E14 paired with ice blue #38BDF8 highlights",
         colors: Colors {
             window: 0x0b0e14,
             panel: 0x111620,
@@ -72,10 +111,20 @@ pub(super) const THEMES: [Theme; 6] = [
             track: 0x4d5e7a,
             scrim: 0x04070ca6,
         },
+        extras: ThemeExtras {
+            surface_raised: 0x151b27,
+            line_strong: 0x374661,
+            danger: 0xf05252,
+            overlay: 0x111620e6,
+            track_buffer: 0x6b7fa1,
+        },
     },
     Theme {
+        id: "daylight",
         zh: "明亮日间审片",
         en: "Daylight Studio",
+        desc_zh: "清透浅灰 #F5F6F8 与深橙强调色 #B83B0B，适合日间环境",
+        desc_en: "Clean light grey #F5F6F8 with burnt orange #B83B0B for bright rooms",
         colors: Colors {
             window: 0xf5f6f8,
             panel: 0xffffff,
@@ -90,10 +139,20 @@ pub(super) const THEMES: [Theme; 6] = [
             track: 0x919aa8,
             scrim: 0x0f172a66,
         },
+        extras: ThemeExtras {
+            surface_raised: 0xffffff,
+            line_strong: 0xbfc6d1,
+            danger: 0xc81e1e,
+            overlay: 0xffffffeb,
+            track_buffer: 0x747e8f,
+        },
     },
     Theme {
+        id: "paper",
         zh: "柔纸浅灰",
         en: "Warm Paper",
+        desc_zh: "低眩光暖白纸感 #EFECE6 与暖琥珀强调色 #9A4406",
+        desc_en: "Low-glare warm paper #EFECE6 with amber #9A4406 accents",
         colors: Colors {
             window: 0xefece6,
             panel: 0xf8f6f1,
@@ -107,6 +166,13 @@ pub(super) const THEMES: [Theme; 6] = [
             accent: 0x9a4406,
             track: 0x968e82,
             scrim: 0x1e1b1866,
+        },
+        extras: ThemeExtras {
+            surface_raised: 0xfcfbf8,
+            line_strong: 0xb8b0a2,
+            danger: 0xc81e1e,
+            overlay: 0xf8f6f1eb,
+            track_buffer: 0x787065,
         },
     },
 ];
