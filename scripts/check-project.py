@@ -87,6 +87,133 @@ def _require(condition: bool, message: str):
         raise AssertionError(message)
 
 
+def _line_number(src: str, offset: int) -> int:
+    return src.count("\n", 0, max(0, offset)) + 1
+
+
+RULE_CATALOG: tuple[dict[str, object], ...] = (
+    {
+        "code": "IRIS-ARCH-001",
+        "enforcement": "static",
+        "summary": "Workspace manifest layer edges, forbidden backends/UI crates, and workspace-path pins",
+        "hint": "Keep crate dependencies strictly one-way (iris -> iris-app -> iris-core -> iris-base) and resolve workspace members by local path.",
+        "targets": ["Cargo.toml", "apps/desktop/Cargo.toml", "crates/"],
+    },
+    {
+        "code": "IRIS-ARCH-002",
+        "enforcement": "static",
+        "summary": "Transitive crate graph isolation (zero GPUI/AccessKit/forbidden backends outside host)",
+        "hint": "Remove the dependency edge or feature flag pulling native UI or backend crates into non-host targets.",
+        "targets": ["crates/iris-app/Cargo.toml", "crates/iris-media/Cargo.toml"],
+    },
+    {
+        "code": "IRIS-ARCH-003",
+        "enforcement": "static",
+        "summary": "Top-level crate module and UI submodule zero-cycle ratchets",
+        "hint": "Break the cycle by extracting shared types or moving the reverse dependency to the caller.",
+        "targets": ["crates/", "apps/desktop/src/ui/"],
+    },
+    {
+        "code": "IRIS-ARCH-004",
+        "enforcement": "static",
+        "summary": "No lock-poisoning .unwrap()/.expect() in production code (including split local bindings)",
+        "hint": "Recover poisoned locks explicitly with `.unwrap_or_else(PoisonError::into_inner)`.",
+        "targets": ["crates/", "apps/desktop/src/"],
+    },
+    {
+        "code": "IRIS-ARCH-005",
+        "enforcement": "static",
+        "summary": "No unregistered OS thread spawns (including std::thread module/item aliases)",
+        "hint": "Spawn managed OS threads via `iris_base::rt::{spawn_thread, spawn_thread_named}` with a registered `ThreadRole`.",
+        "targets": ["crates/iris-base/src/rt/mod.rs"],
+    },
+    {
+        "code": "IRIS-ARCH-006",
+        "enforcement": "static",
+        "summary": "Clippy disallowed_methods/disallowed_types config and zero unauthorized disallowed_* suppressions",
+        "hint": "Keep workspace clippy disallowed lints denied and remove unauthorized `#[allow(clippy::disallowed_*)]` attributes.",
+        "targets": ["Cargo.toml", "crates/iris-core/clippy.toml", "crates/iris-app/clippy.toml", "apps/desktop/clippy.toml"],
+    },
+    {
+        "code": "IRIS-ARCH-007",
+        "enforcement": "static",
+        "summary": "Zero target_os cfg scatter inside the UI layer",
+        "hint": "Move OS-specific logic into `apps/desktop/src/platform/` and expose a platform-neutral helper to UI.",
+        "targets": ["apps/desktop/src/ui/", "apps/desktop/src/platform/"],
+    },
+    {
+        "code": "IRIS-ARCH-008",
+        "enforcement": "static",
+        "summary": "Release devtools cfg gating, default feature isolation, and release debug-assertions guard",
+        "hint": "Gate debug/probe control symbols behind `#[cfg(feature = \"devtools\")]` and keep devtools off by default.",
+        "targets": ["Cargo.toml", "apps/desktop/Cargo.toml"],
+    },
+    {
+        "code": "IRIS-ARCH-009",
+        "enforcement": "static",
+        "summary": "ThreadRole enum in crates/iris-base/src/rt/mod.rs synced 1-to-1 with docs/ARCHITECTURE.md section 6",
+        "hint": "Update section 6 of `docs/ARCHITECTURE.md` whenever adding, renaming, or retiring a `ThreadRole` variant.",
+        "targets": ["crates/iris-base/src/rt/mod.rs", "docs/ARCHITECTURE.md"],
+    },
+    {
+        "code": "IRIS-ARCH-010",
+        "enforcement": "static",
+        "summary": "bounded_json validator and Unicode Bidi sanitization single-source parity",
+        "hint": "Keep `iris-base`, `iris-api`, and `iris-plugin-sdk` JSON depth/validation and Bidi codepoint tables identical.",
+        "targets": ["crates/iris-base/src/bounded_json.rs", "crates/iris-plugin-sdk/src/json.rs", "crates/iris-base/src/text.rs", "crates/iris-api/src/manifest.rs"],
+    },
+    {
+        "code": "IRIS-UI-001",
+        "enforcement": "behavior",
+        "summary": "Every interactive control/button must expose valid semantic labels and pass UI fault-oracle checks",
+        "hint": "Build interactive controls through `semantic_control.rs` and verify with `apps/desktop/examples/ui_gallery/fault_oracle.rs`.",
+        "targets": ["apps/desktop/src/ui/semantic_control.rs", "apps/desktop/examples/ui_gallery/fault_oracle.rs"],
+    },
+    {
+        "code": "IRIS-TYPE-001",
+        "enforcement": "type",
+        "summary": "PlaybackView read-only playback snapshot boundary (UI reads snapshots without blocking media/mpv)",
+        "hint": "Expose immutable playback projections (`iris_core::State`, `iris_core::Session`, `iris_app::OpenRequest`) instead of raw paths or handles.",
+        "targets": ["crates/iris-core/src/lib.rs", "crates/iris-app/src/lib.rs"],
+    },
+    {
+        "code": "IRIS-TYPE-002",
+        "enforcement": "type",
+        "summary": "SelectedFile non-symlink regular-file handle with FileStamp identity verification",
+        "hint": "Pass user-selected files across boundaries as `iris_base::fs_util::selected_file::SelectedFile` rather than raw paths.",
+        "targets": ["crates/iris-base/src/fs_util/selected_file.rs"],
+    },
+    {
+        "code": "IRIS-TYPE-003",
+        "enforcement": "type",
+        "summary": "ReadHandle lease-scoped resource reader revoked on cancellation or host change",
+        "hint": "Route remote/archive media reads through `iris_app::resources::ReadHandle` instead of ambient network or filesystem handles.",
+        "targets": ["crates/iris-app/src/resources.rs"],
+    },
+)
+
+REQUIRED_STATIC_RULES: frozenset[str] = frozenset(
+    str(rule["code"]) for rule in RULE_CATALOG if rule["enforcement"] == "static"
+)
+
+
+def verify_rule_registry(active_rules) -> None:
+    """Fail closed if any required static architecture rule is omitted or unregistered."""
+    active = set(active_rules)
+    missing = sorted(REQUIRED_STATIC_RULES - active)
+    _require(
+        not missing,
+        f"IRIS-ARCH-REGISTRY missing required static architecture rules: {', '.join(missing)}\n"
+        "  Restore every required rule in scripts/check-project.py; silently omitting a rule is forbidden.",
+    )
+    unknown = sorted(active - REQUIRED_STATIC_RULES)
+    _require(
+        not unknown,
+        f"IRIS-ARCH-REGISTRY unknown static architecture rules: {', '.join(unknown)}\n"
+        "  Register every static rule in RULE_CATALOG in scripts/check-project.py.",
+    )
+
+
 # Dependencies with no released fix, and the exact (code, message) warnings
 # each one may report. A new package or a new warning still fails the gate.
 KNOWN_FUTURE_INCOMPATIBILITIES = {
@@ -303,6 +430,9 @@ def _strip_cfg_items(sanitized_src: str, attr: re.Pattern) -> str:
             elif ch == ";" and depth == 0:
                 end = delim.start() + 1
                 break
+        nl = sanitized_src.count("\n", start, end)
+        if nl:
+            chunks.append("\n" * nl)
         cursor = end
         match = attr.search(sanitized_src, cursor)
     chunks.append(sanitized_src[cursor:])
@@ -350,7 +480,11 @@ def check_workspace_manifests(root: Path, packages: dict):
     on_disk = {path.relative_to(root).as_posix() for path in project_sources(root, "Cargo.toml")}
     on_disk.difference_update(SDK_STANDALONE_MANIFESTS)
     members = {Path(pkg["manifest_path"]).relative_to(root).as_posix() for pkg in packages.values()}
-    _require(on_disk == members, f"Workspace manifest mismatch: {sorted(on_disk ^ members)}")
+    _require(
+        on_disk == members,
+        f"IRIS-ARCH-001 Cargo.toml: Workspace manifest mismatch: {sorted(on_disk ^ members)}\n"
+        "  Register every local package in workspace.members or remove orphaned Cargo.toml files.",
+    )
 
 
 TOP_MOD_DECL_RE = re.compile(r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|\{)")
@@ -556,7 +690,7 @@ def check_module_cycle_ratchet(
             resolved = expected - cycle_edges
             scc_desc = "; ".join("[" + ", ".join(scc) + "]" for scc in sccs) if sccs else "none"
             lines = [
-                f"Module cycle ratchet mismatch in `{crate_name}`:",
+                f"IRIS-ARCH-003 {crate_name}: Module cycle ratchet mismatch in `{crate_name}`:",
                 f"  SCCs ({len(sccs)}): {scc_desc}",
                 f"  Current cycle edges ({len(cycle_edges)}): {_format_edges(cycle_edges)}",
             ]
@@ -565,12 +699,13 @@ def check_module_cycle_ratchet(
             if resolved:
                 source = "FROZEN_WEBDAV_CYCLE_EDGES" if legacy else "KNOWN_MODULE_CYCLE_EDGES"
                 lines.append(f"  Resolved cycle edges (remove from {source}): {_format_edges(resolved)}")
+            lines.append("  Break the cycle by extracting shared types or moving the reverse dependency to the caller.")
             raise AssertionError("\n".join(lines))
 
     stale_crates = sorted(name for name, edges in baseline.items() if edges and name not in seen_crates)
     _require(
         not stale_crates,
-        f"KNOWN_MODULE_CYCLE_EDGES references missing crates: {', '.join(stale_crates)}",
+        f"IRIS-ARCH-003 scripts/check-project.py: KNOWN_MODULE_CYCLE_EDGES references missing crates: {', '.join(stale_crates)}",
     )
 
 
@@ -670,7 +805,7 @@ def check_ui_submodule_cycles(
         resolved = baseline - cycle_edges
         scc_desc = "; ".join("[" + ", ".join(scc) + "]" for scc in sccs) if sccs else "none"
         lines = [
-            "UI submodule cycle ratchet mismatch in `apps/desktop/src/ui/`:",
+            "IRIS-ARCH-003 apps/desktop/src/ui/: UI submodule cycle ratchet mismatch in `apps/desktop/src/ui/`:",
             f"  SCCs ({len(sccs)}): {scc_desc}",
             f"  Current cycle edges ({len(cycle_edges)}): {_format_edges(cycle_edges)}",
         ]
@@ -680,6 +815,7 @@ def check_ui_submodule_cycles(
             lines.append(
                 f"  Resolved UI cycle edges (remove from KNOWN_UI_CYCLE_EDGES): {_format_edges(resolved)}"
             )
+        lines.append("  Break the UI submodule cycle by moving shared types up or keeping dependencies one-way.")
         raise AssertionError("\n".join(lines))
 
 
@@ -696,20 +832,23 @@ RAW_THREAD_SPAWN_RE = re.compile(
 _THREAD_TOKENS = re.compile(USE_STMT_RE.pattern + r"|[{}]|\b(\w+)\s*::\s*(?:spawn|Builder|scope)\b")
 
 
-def _unwraps_lock_local(code: str) -> bool:
-    """Track simple let bindings in lexical blocks only, without inferring types or following moves."""
+def _unwraps_lock_local_offset(code: str) -> int | None:
+    """Track simple let bindings in lexical blocks only and return the exact offending offset."""
     if not _LOCAL_UNWRAP.search(code):
-        return False
+        return None
     scopes = [set()]
     start = 0
     for end in _CFG_ITEM_DELIM_RE.finditer(code):
-        statement = code[start:end.start()].strip()
+        raw_stmt = code[start:end.start()]
+        leading = len(raw_stmt) - len(raw_stmt.lstrip())
+        stmt_offset = start + leading
+        statement = raw_stmt.strip()
         start = end.end()
         names = scopes[-1]
         if names:
             for call in _LOCAL_UNWRAP.finditer(statement):
                 if call[1] in names and not statement[:call.start()].rstrip().endswith((".", "::")):
-                    return True
+                    return stmt_offset + call.start()
         if end[0] == "{":
             scopes.append(names.copy())
         elif end[0] == "}":
@@ -719,7 +858,11 @@ def _unwraps_lock_local(code: str) -> bool:
             names.discard(binding[1])
             if _LOCK_RHS.fullmatch(statement, binding.end()):
                 names.add(binding[1])
-    return False
+    return None
+
+
+def _unwraps_lock_local(code: str) -> bool:
+    return _unwraps_lock_local_offset(code) is not None
 
 
 def _thread_via_alias(code: str) -> re.Match | None:
@@ -752,10 +895,13 @@ def check_lock_poisoning(rel: Path, text: str, *, prod_code: str | None = None):
     """Production code recovers a poisoned lock instead of cascading one panic into every later caller."""
     code = prod_code_only(text) if prod_code is None else prod_code
     match = POISON_UNWRAP_RE.search(code)
-    _require(
-        match is None and not _unwraps_lock_local(code),
-        f"{rel} unwraps a lock result in production code; use `.unwrap_or_else(PoisonError::into_inner)`",
-    )
+    offset = match.start() if match is not None else _unwraps_lock_local_offset(code)
+    if offset is not None:
+        line = _line_number(code, offset)
+        raise AssertionError(
+            f"IRIS-ARCH-004 {rel.as_posix()}:{line}: {rel} unwraps a lock result in production code; "
+            "use `.unwrap_or_else(PoisonError::into_inner)`"
+        )
 
 
 # Register an exact tool path only with tests for bounds, cancellation, cleanup and redaction.
@@ -774,12 +920,98 @@ def check_thread_spawns(rel: Path, text: str, *, prod_code: str | None = None):
     match = RAW_THREAD_SPAWN_RE.search(code)
     if match is None and "thread" in code:
         match = _thread_via_alias(code)
+    if match is not None:
+        line = _line_number(code, match.start())
+        hint = (
+            "use a single `std::thread::scope` in a reviewed tool entry (TOOL_THREAD_ENTRIES)"
+            if tool
+            else "use `iris_base::rt::{spawn_thread, spawn_thread_named}`"
+        )
+        raise AssertionError(
+            f"IRIS-ARCH-005 {path}:{line}: {rel} spawns an unregistered OS thread via `{match.group(0)}`; {hint}"
+        )
+
+
+_THREAD_ROLE_ENTRY_RE = re.compile(r"([A-Z][A-Za-z0-9_]*)\s*=>\s*\(\s*\"([^\"]+)\"")
+_ARCH_THREAD_ROW_RE = re.compile(r"^\|\s*`([A-Z][A-Za-z0-9_]*)`\s*\|\s*`([^`]+)`")
+
+
+def check_thread_role_registry_sources(rt_src: str, arch_doc: str):
+    """Verify every ThreadRole variant in iris-base/rt/mod.rs matches docs/ARCHITECTURE.md section 6."""
+    stripped_rt = strip_comments(rt_src)
+    macro_start = stripped_rt.find("thread_roles!")
     _require(
-        match is None,
-        f"{rel} spawns an unregistered OS thread via `{match.group(0) if match else ''}`; "
-        + ("use a single `std::thread::scope` in a reviewed tool entry (TOOL_THREAD_ENTRIES)"
-           if tool else "use `iris_base::rt::{spawn_thread, spawn_thread_named}`"),
+        macro_start != -1,
+        "IRIS-ARCH-009 crates/iris-base/src/rt/mod.rs:1: missing `thread_roles!` registry macro",
     )
+    open_brace = stripped_rt.find("{", macro_start)
+    close_brace = find_matching_brace(stripped_rt, open_brace)
+    body = stripped_rt[open_brace + 1:close_brace]
+    registered: dict[str, str] = {}
+    for match in _THREAD_ROLE_ENTRY_RE.finditer(body):
+        role, base_name = match.group(1), match.group(2)
+        _require(
+            role not in registered,
+            f"IRIS-ARCH-009 crates/iris-base/src/rt/mod.rs: duplicate ThreadRole `{role}`",
+        )
+        registered[role] = base_name
+    _require(
+        bool(registered),
+        "IRIS-ARCH-009 crates/iris-base/src/rt/mod.rs: empty ThreadRole registry",
+    )
+
+    section_match = re.search(r"(?m)^## 6\.", arch_doc)
+    _require(
+        section_match is not None,
+        "IRIS-ARCH-009 docs/ARCHITECTURE.md:1: missing section 6 thread registry table",
+    )
+    next_section = re.search(r"(?m)^## 7\.", arch_doc[section_match.end():])
+    section_text = (
+        arch_doc[section_match.start():section_match.end() + next_section.start()]
+        if next_section is not None
+        else arch_doc[section_match.start():]
+    )
+    section_start_line = _line_number(arch_doc, section_match.start())
+    documented: dict[str, tuple[str, int]] = {}
+    for rel_idx, line_text in enumerate(section_text.splitlines()):
+        row = _ARCH_THREAD_ROW_RE.match(line_text.strip())
+        if row:
+            role, doc_name = row.group(1), row.group(2)
+            line_no = section_start_line + rel_idx
+            _require(
+                role not in documented,
+                f"IRIS-ARCH-009 docs/ARCHITECTURE.md:{line_no}: duplicate ThreadRole `{role}` row",
+            )
+            documented[role] = (doc_name, line_no)
+
+    missing_in_docs = sorted(registered.keys() - documented.keys())
+    extra_in_docs = sorted(documented.keys() - registered.keys())
+    name_mismatches = sorted(
+        f"{role} (rt={registered[role]!r}, doc={documented[role][0]!r} at line {documented[role][1]})"
+        for role in registered.keys() & documented.keys()
+        if registered[role] != documented[role][0]
+    )
+    if missing_in_docs or extra_in_docs or name_mismatches:
+        parts = []
+        if missing_in_docs:
+            parts.append(f"undocumented roles: {', '.join(missing_in_docs)}")
+        if extra_in_docs:
+            parts.append(f"retired/extra roles in docs: {', '.join(extra_in_docs)}")
+        if name_mismatches:
+            parts.append(f"thread name mismatches: {', '.join(name_mismatches)}")
+        raise AssertionError(
+            f"IRIS-ARCH-009 docs/ARCHITECTURE.md:{section_start_line}: ThreadRole registry out of sync ({'; '.join(parts)})\n"
+            "  Update section 6 of `docs/ARCHITECTURE.md` to match `thread_roles!` in `crates/iris-base/src/rt/mod.rs`."
+        )
+
+
+def check_thread_role_registry(root: Path, *, raw_code_reader=None):
+    rt_path = root / "crates/iris-base/src/rt/mod.rs"
+    arch_path = root / "docs/ARCHITECTURE.md"
+    if not rt_path.is_file() or not arch_path.is_file():
+        return
+    read_raw = raw_code_reader or (lambda p: p.read_text(encoding="utf-8"))
+    check_thread_role_registry_sources(read_raw(rt_path), read_raw(arch_path))
 
 
 def check_clippy_disallowed_configs(root: Path):
@@ -789,7 +1021,8 @@ def check_clippy_disallowed_configs(root: Path):
     for lint in ("disallowed_methods", "disallowed_types"):
         _require(
             clippy_lints.get(lint) == "deny",
-            f"Workspace Cargo.toml must deny `clippy::{lint}`",
+            f"IRIS-ARCH-006 Cargo.toml: Workspace Cargo.toml must deny `clippy::{lint}`\n"
+            "  Restore `[workspace.lints.clippy]` disallowed lint denials in root `Cargo.toml`.",
         )
 
     def configured_section_paths(rel_toml: str, key: str) -> set[str]:
@@ -807,26 +1040,53 @@ def check_clippy_disallowed_configs(root: Path):
         types = configured_section_paths(rel, "disallowed-types")
         methods = configured_section_paths(rel, "disallowed-methods")
         for name in ("std::fs::File", "std::net::TcpStream", "std::net::UdpSocket", "std::process::Command"):
-            _require(name in types, f"{rel} must disallow type `{name}`")
+            _require(
+                name in types,
+                f"IRIS-ARCH-006 {rel}: {rel} must disallow type `{name}`\n"
+                f"  Restore `{name}` in `{rel}` under `disallowed-types`.",
+            )
         for name in ("std::fs::read", "std::fs::read_to_string", "std::fs::write",
                      "std::thread::sleep", "std::process::exit"):
-            _require(name in methods, f"{rel} must disallow method `{name}`")
+            _require(
+                name in methods,
+                f"IRIS-ARCH-006 {rel}: {rel} must disallow method `{name}`\n"
+                f"  Restore `{name}` in `{rel}` under `disallowed-methods`.",
+            )
 
     ui = "apps/desktop/clippy.toml"
     methods = configured_section_paths(ui, "disallowed-methods")
     for name in ("std::thread::sleep", "std::process::exit", "std::env::set_var", "std::env::remove_var",
                  "std::sync::mpsc::Receiver::recv"):
-        _require(name in methods, f"{ui} must disallow method `{name}`")
+        _require(
+            name in methods,
+            f"IRIS-ARCH-006 {ui}: {ui} must disallow method `{name}`\n"
+            f"  Restore `{name}` in `{ui}` under `disallowed-methods`.",
+        )
 
 
 def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: str | None = None):
     sanitized_src = strip_comments_and_literals(raw_text) if sanitized is None else sanitized
     offending = DISALLOWED_LINT_SUPPRESSION_RE.search(sanitized_src)
-    _require(
-        offending is None,
-        f"{rel} suppresses `clippy::disallowed_*` (or group style/all) without authorization: "
-        f"`{offending.group(0) if offending else ''}`",
-    )
+    if offending is not None:
+        line = _line_number(sanitized_src, offending.start())
+        raise AssertionError(
+            f"IRIS-ARCH-006 {rel.as_posix()}:{line}: {rel} suppresses `clippy::disallowed_*` "
+            f"(or group style/all) without authorization: `{offending.group(0)}`\n"
+            "  Remove the disallowed lint suppression and route through the approved boundary."
+        )
+
+
+def check_ui_target_os(rel: Path, raw_text: str):
+    if "target_os" not in raw_text:
+        return
+    no_comments = strip_comments(raw_text)
+    match = re.search(r"\btarget_os\b", no_comments)
+    if match is not None:
+        line = _line_number(no_comments, match.start())
+        raise AssertionError(
+            f"IRIS-ARCH-007 {rel.as_posix()}:{line}: {rel} scatters target_os cfg in UI layer\n"
+            "  Move OS-specific logic into `apps/desktop/src/platform/` and expose a platform-neutral helper to UI."
+        )
 
 
 def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read_prod=None) -> list[Path]:
@@ -837,8 +1097,8 @@ def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read
         raw = read_raw(path) if read_raw else path.read_text(encoding="utf-8")
         sanitized = read_no_literals(path) if read_no_literals else strip_comments_and_literals(raw)
         check_disallowed_lint_suppressions(rel, raw, sanitized=sanitized)
-        if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")) and "target_os" in raw:
-            _require(not re.search(r"\btarget_os\b", strip_comments(raw)), f"{rel} scatters target_os cfg in UI layer")
+        if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")):
+            check_ui_target_os(rel, raw)
         if is_standalone_test_file(path, rel):
             continue
         if CONTROL_SYMBOLS.search(raw):
@@ -927,7 +1187,10 @@ def _forbidden_backend(owner: str, dependency: str) -> bool:
 
 
 def _manifest_label(pkg: dict) -> str:
-    path = Path(pkg["manifest_path"])
+    raw = pkg.get("manifest_path")
+    if not raw:
+        return str(pkg.get("name", "Cargo.toml"))
+    path = Path(raw)
     return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
 
 
@@ -1068,9 +1331,17 @@ def check_default_devtools(pkgs: dict):
         if active == previous:
             break
     for name, enabled in active.items():
-        _require("devtools" not in enabled, f"{name} enables devtools by default")
+        _require(
+            "devtools" not in enabled,
+            f"IRIS-ARCH-008 {_manifest_label(pkgs[name])}: {name} enables devtools by default\n"
+            "  Remove `devtools` from default features and transitive default dependencies.",
+        )
         if name == "iris-media":
-            _require("test-audio-clock" not in enabled, "iris-media enables test-audio-clock by default")
+            _require(
+                "test-audio-clock" not in enabled,
+                f"IRIS-ARCH-008 {_manifest_label(pkgs[name])}: iris-media enables test-audio-clock by default\n"
+                "  Keep `test-audio-clock` gated to dev-dependencies only.",
+            )
 
 
 # Protect the channel wherever a module moves, including future service adapters.
@@ -1099,8 +1370,13 @@ def check_control_gate(rel: str, src: str):
     if code.lstrip().startswith("#!") and _DISABLED_CFG.match(code.lstrip().replace("#!", "#", 1)):
         return
     release = _strip_cfg_items(code, _DISABLED_CFG)
-    _require(not CONTROL_SYMBOLS.search(release),
-             f"{rel} missing devtools cfg gate on the release control path")
+    match = CONTROL_SYMBOLS.search(release)
+    if match is not None:
+        line = _line_number(release, match.start())
+        raise AssertionError(
+            f"IRIS-ARCH-008 {rel}:{line}: {rel} missing devtools cfg gate on the release control path\n"
+            f"  Gate control/probe symbol `{match.group(0)}` behind `#[cfg(feature = \"devtools\")]`."
+        )
 
 
 def check_devtools_gates(pkgs: dict, root: Path):
@@ -1110,15 +1386,18 @@ def check_devtools_gates(pkgs: dict, root: Path):
     release = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")).get("profile", {}).get("release", {})
     for name in CONTROL_CRATES:
         override = release.get("package", {}).get(name, {})
-        _require(not override.get("debug-assertions", release.get("debug-assertions", False)),
-                 f"{name} enables debug assertions in the release profile")
+        _require(
+            not override.get("debug-assertions", release.get("debug-assertions", False)),
+            f"IRIS-ARCH-008 Cargo.toml: {name} enables debug assertions in the release profile\n"
+            "  Keep `debug-assertions = false` in `[profile.release]`.",
+        )
     # Plugin dev-folder sideload is a runtime setting (DECISIONS 4.18), not a build
     # feature: iris-plugin-host must not grow a devtools feature again.
     if "iris-plugin-host" in pkgs:
         _require(
             "devtools" not in pkgs["iris-plugin-host"]["features"],
-            "iris-plugin-host must not define a devtools feature; gate dev sideload on "
-            "Settings::plugin_developer_mode in iris-app",
+            "IRIS-ARCH-008 crates/iris-plugin-host/Cargo.toml: iris-plugin-host must not define a devtools feature; "
+            "gate dev sideload on Settings::plugin_developer_mode in iris-app",
         )
 
 
@@ -1217,10 +1496,14 @@ def _bounded_json_validator(src: str, error_names: dict[str, str]) -> str:
 def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
     base_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", base_src)
     api_depth = re.search(r"pub const JSON_DEPTH_LIMIT: usize = (\d+);", api_wire)
-    _require(base_depth and api_depth, "JSON_DEPTH_LIMIT must be defined in iris-base and iris-api")
+    _require(
+        base_depth and api_depth,
+        "IRIS-ARCH-010 crates/iris-base/src/bounded_json.rs: JSON_DEPTH_LIMIT must be defined in iris-base and iris-api",
+    )
     _require(
         base_depth.group(1) == api_depth.group(1),
-        f"iris-base JSON_DEPTH_LIMIT {base_depth.group(1)} != iris-api {api_depth.group(1)}",
+        f"IRIS-ARCH-010 crates/iris-base/src/bounded_json.rs: iris-base JSON_DEPTH_LIMIT {base_depth.group(1)} != iris-api {api_depth.group(1)}\n"
+        "  Synchronize JSON_DEPTH_LIMIT between iris-base and iris-api.",
     )
     base = _bounded_json_validator(
         base_src,
@@ -1234,7 +1517,11 @@ def check_bounded_json_in_sync(base_src: str, sdk_src: str, api_wire: str):
         diff = "\n".join(
             difflib.unified_diff(base.splitlines(), sdk.splitlines(), "iris-base", "iris-plugin-sdk", lineterm="", n=1)
         )
-        _require(False, f"bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}")
+        _require(
+            False,
+            f"IRIS-ARCH-010 crates/iris-plugin-sdk/src/json.rs: bounded JSON validators drifted between iris-base and iris-plugin-sdk:\n{diff}\n"
+            "  Keep crates/iris-base/src/bounded_json.rs and crates/iris-plugin-sdk/src/json.rs identical.",
+        )
 
 
 _UNICODE_CHAR_ITEM_RE = re.compile(
@@ -1317,9 +1604,11 @@ def check_bidi_parity_sources(base_text_src: str, api_manifest_src: str):
         base_only = ", ".join(f"U+{cp:04X}" for cp in sorted(base_cps - api_cps)) or "none"
         api_only = ", ".join(f"U+{cp:04X}" for cp in sorted(api_cps - base_cps)) or "none"
         raise AssertionError(
+            "IRIS-ARCH-010 crates/iris-base/src/text.rs: "
             "Bidi control-character sets drifted between `iris-base::text::is_bidi_format` "
             "and `iris-api::manifest::is_bidi_control`: "
-            f"base-only=[{base_only}], api-only=[{api_only}]"
+            f"base-only=[{base_only}], api-only=[{api_only}]\n"
+            "  Keep the Unicode Bidi control-character sets identical in iris-base and iris-api."
         )
 
 
@@ -1344,17 +1633,24 @@ def check_bidi_parity(root: Path, *, prod_code_reader=None, raw_code_reader=None
         posix = rel.as_posix()
         if posix in canonical or "/src/" not in posix or is_standalone_test_file(path, rel):
             continue
-        match = _BIDI_FN_DEF_RE.search(read_prod(path))
+        prod_src = read_prod(path)
+        match = _BIDI_FN_DEF_RE.search(prod_src)
         if match is not None:
-            duplicates.append(f"{posix} (`fn {match.group(1)}`)")
+            line = _line_number(prod_src, match.start())
+            duplicates.append(f"{posix}:{line} (`fn {match.group(1)}`)")
             continue
         raw_src = read_raw(path)
-        if "\\u{" in raw_src and _BIDI_INLINE_RANGE_RE.search(_prod_code_with_unicode_char_tokens(raw_src)):
-            duplicates.append(f"{posix} (inline Bidi range literal)")
+        if "\\u{" in raw_src:
+            tok_src = _prod_code_with_unicode_char_tokens(raw_src)
+            inline_match = _BIDI_INLINE_RANGE_RE.search(tok_src)
+            if inline_match is not None:
+                line = _line_number(tok_src, inline_match.start())
+                duplicates.append(f"{posix}:{line} (inline Bidi range literal)")
     _require(
         not duplicates,
-        "Duplicate Bidi filter definitions found outside canonical `iris-base`/`iris-api` sources: "
-        + ", ".join(duplicates),
+        "IRIS-ARCH-010 Duplicate Bidi filter definitions found outside canonical `iris-base`/`iris-api` sources: "
+        + ", ".join(duplicates)
+        + "\n  Reuse `iris_base::text::is_bidi_format` or `iris_api::manifest::is_bidi_control`.",
     )
 
 
@@ -1543,7 +1839,14 @@ def main():
     mode.add_argument("--future-incompat-report", metavar="PATH", help="Only check the Cargo report")
     mode.add_argument("--python-unit-suite", metavar="FILE", help="Only run one scripts/test_*.py suite")
     mode.add_argument("--prepare", action="store_true", help="Fetch locked dependencies for offline checks only")
+    mode.add_argument("--list-rules", action="store_true", help="Print machine-readable Iris architecture rule catalog as JSON")
     args = parser.parse_args()
+    if args.list_rules:
+        print(json.dumps({
+            "rules": list(RULE_CATALOG),
+            "required_static_rules": sorted(REQUIRED_STATIC_RULES),
+        }, indent=2, sort_keys=True))
+        return
     if args.prepare:
         adapters = ["-p", "iris-plugin-sdk"]
         for owner in ADAPTER_TREES:
@@ -1620,6 +1923,7 @@ def main():
             ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
 
         # 2. Clippy boundaries, UI platform isolation, lock poisoning & registered OS threads
+        active_rules: set[str] = set()
         iris_src = ROOT / "apps/desktop/src"
         ui_dir = iris_src / "ui"
 
@@ -1628,10 +1932,14 @@ def main():
         rust_paths = check_rust_sources(
             ROOT, read_raw=read_raw, read_no_literals=read_no_literals, read_prod=read_prod,
         )
+        active_rules.update({"IRIS-ARCH-004", "IRIS-ARCH-005", "IRIS-ARCH-006", "IRIS-ARCH-007"})
+        check_thread_role_registry(ROOT, raw_code_reader=read_raw)
+        active_rules.add("IRIS-ARCH-009")
 
         # 3. Module cycles & guest policy sync
         check_module_cycle_ratchet(ROOT / "crates", prod_code_reader=read_prod)
         check_ui_submodule_cycles(ui_dir, prod_code_reader=read_prod)
+        active_rules.add("IRIS-ARCH-003")
         check_vendored_d3d11_patch(ROOT)
 
         resources = json.loads(read_raw(ROOT / "scripts/fixtures/iris-next-resources.json"))
@@ -1650,6 +1958,7 @@ def main():
             read_raw(ROOT / "crates/iris-api/src/v2/mod.rs"),
         )
         check_bidi_parity(ROOT, prod_code_reader=read_prod, raw_code_reader=read_raw)
+        active_rules.add("IRIS-ARCH-010")
 
         # 4. Frozen visual reference set & live asset names
         check_icons(ROOT, resources["icons"])
@@ -1804,6 +2113,7 @@ def main():
                 f"{manifest_path}: version ({plugin_data.get('version')}) != {name} Cargo.toml ({pkgs[name]['version']})",
             )
         check_devtools_gates(pkgs, ROOT)
+        active_rules.add("IRIS-ARCH-008")
 
         for name, pkg in pkgs.items():
             manifest_text = Path(pkg["manifest_path"]).read_text(encoding="utf-8")
@@ -1814,6 +2124,7 @@ def main():
 
         check_workspace_edges(pkgs)
         check_workspace_manifests(ROOT, pkgs)
+        active_rules.add("IRIS-ARCH-001")
 
         # 7. Rust toolchain version sync across CI workflows & standalone fixtures
         tc_text = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
@@ -1845,6 +2156,8 @@ def main():
         # 8. Collect background verification gates
         for owner, tree in tree_futs.items():
             check_no_transitive_gpui(tree.result(), owner)
+        active_rules.add("IRIS-ARCH-002")
+        verify_rule_registry(active_rules)
         official_fut.result()
         failed = []
         for suite, fut in zip(unit_suites, suite_futs):

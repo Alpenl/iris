@@ -580,12 +580,13 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`；Issue #269（API `0.0.3`）**未新增任何 OS 线程**（`ThreadRole::COUNT = 22` 保持不变：安全模式只读盘查零后台线程，懒激活/待机回收/宿主中介字幕翻译均复用既有受管 `PluginCoordinator` 与 `PluginPoolWorker`）。下表按 `AGENTS.md` §2 同步记录全部 22 类受管线程的名称、预算与回收所有权：
+所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`，并通过 `IRIS-ARCH-009` 核对本表与 `crates/iris-base/src/rt/mod.rs` 的全部 `ThreadRole` 登记保持一一对应。下表按 `AGENTS.md` §2 同步记录全部 23 类受管线程的名称、预算与回收所有权：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
-| `ControlPipe` | `iris-control` | 1 | 1 | `WouldBlock` 拒绝重复监听 | 仅 debug / `devtools` 启动；进程退出结束 |
 | `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | Windows 使用本机命名管道，macOS 与 Linux 使用 Unix 域套接字。释放资料锁前结束 |
+| `ProfileWriter` | `iris-profile` | 1 / 普通资料 | 已打开普通资料数 | 通道排队上限 16，满时立即报告失败 | 同一进程窗口共享客户端；正常关闭先排空已接受工作、提交退出状态并 `join`，再释放资料锁 |
+| `PhotoRecycle` | `iris-recycle` | 1 | 1 | 并发回收请求受单槽全局上限约束，超限立即返回失败 | 仅 Windows 将用户选定照片移入回收站时按需启动，完成后退出并归还槽位 |
 | `VideoSurface` | `iris-video` | 1 / 视口 | 视口数 | 每视口单实例构造 | 视口关闭时先释放 render context 并同步 `join` |
 | `MpvEventPump` | `iris-mpv-events` | 1 / `Session` | `Session` 数 | 每会话单实例构造；严禁在泵线程执行网络 I/O 或无界等待（`on_load` HLS 探测卸载至 `HlsProbeWorker`） | 唯一调用 `mpv_hook_continue` 的线程；`EventPump::stop` 先取消 `shutdown` 令牌与在途探测、异步发送 `quit` 并 `wakeup` 泵线程排空全部待续 hook 后同步 `join` |
 | `HlsProbeWorker` | `iris-hls-probe` | 按需短生命周期 | 16 | `WouldBlock` 或起线程失败立即回退非 HLS 并由 `MpvEventPump` 续行 hook | 仅执行单次 `Service::playlist_url_cancellable` HTTP 探测，经 `mpsc` + `mpv.wakeup()` 回传结果；同时受中继 `Service` 与 `EventPump` `shutdown` 双重 `CancelToken` 约束，探测结束或取消后自动退出（不 `join`） |
