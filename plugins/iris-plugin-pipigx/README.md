@@ -48,8 +48,6 @@ Iris 的本地插件安装器接收 `.irisplugin` 包，而不是单独的 `plug
 
 ```powershell
 rustup target add wasm32-unknown-unknown
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release --target wasm32-unknown-unknown
 python3 -B package.py --locked --verify-reproducible --versioned-copy
