@@ -16,6 +16,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      PIPIGX_PLUGIN_VALIDATION_VERSION: "0.9.6"
     defaults:
       run:
         working-directory: plugins/iris-plugin-pipigx
