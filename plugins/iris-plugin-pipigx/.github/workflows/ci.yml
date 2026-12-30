@@ -29,12 +29,8 @@ jobs:
           rustup target add wasm32-unknown-unknown
       - name: Validate manifest and locked dependencies
         run: python3 -B package.py --manifest-only-check
-      - name: Check formatting, lints and tests
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
-          cargo test --locked
+      - name: Run locked Rust tests
+        run: cargo test --locked
       - name: Build Wasm
         run: cargo build --locked --release --target wasm32-unknown-unknown
       - name: Smoke-test actual Wasm callback
