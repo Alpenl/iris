@@ -707,9 +707,9 @@ impl Plugin {
                     ..MediaDetails::default()
                 };
                 let title = if post.text.is_empty() {
-                    post.title
+                    parser::sanitize_source_text(&post.title, 1024, true)
                 } else {
-                    post.text.chars().take(200).collect()
+                    parser::sanitize_source_text(&post.text, 1024, true)
                 };
                 Ok(vec![StreamBuilder::direct_http(resource)
                     .title(title)
@@ -807,6 +807,15 @@ fn build_share_page(
     mid: Option<&str>,
     referer: &str,
 ) -> SourcePage {
+    let description = parser::sanitize_source_text(&post.text, 512, false);
+    let author = post.author.as_deref()
+        .map(|value| parser::sanitize_source_text(value, 512, true))
+        .filter(|value| !value.is_empty());
+    let page_title = if description.is_empty() {
+        parser::sanitize_source_text(&post.title, 1024, false)
+    } else {
+        parser::sanitize_source_text(&post.text, 1024, false)
+    };
     let mut entries = Vec::with_capacity(post.media.len());
     for (index, media) in post.media.iter().enumerate() {
         let (kind, name, badge) = match media.kind {
@@ -835,7 +844,7 @@ fn build_share_page(
             size: None,
             modified_secs: None,
             duration: None,
-            subtitle: post.author.clone(),
+            subtitle: author.clone(),
             variants: Vec::new(),
             thumbnail: Some(RemoteResource {
                 url: thumb.to_owned(),
@@ -843,7 +852,7 @@ fn build_share_page(
                 origin_grant: None,
             }),
             badge: Some(badge.to_owned()),
-            description: (!post.text.is_empty()).then(|| post.text.clone()),
+            description: (!description.is_empty()).then(|| description.clone()),
             watched_ratio: None,
             actions: Vec::new(),
             playable_folder: false,
@@ -855,11 +864,7 @@ fn build_share_page(
         source_id: SOURCE_ID.to_owned(),
         folder_id: None,
         parent_id: None,
-        title: if post.text.is_empty() {
-            post.title.clone()
-        } else {
-            post.text.chars().take(100).collect()
-        },
+        title: page_title,
         entries,
         next_page: None,
         authenticated: false,
