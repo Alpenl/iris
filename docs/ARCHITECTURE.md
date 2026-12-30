@@ -28,6 +28,7 @@ M0-3c/d 的桌面还直接装配 `iris-media`，引用 `iris-base` 的共享文�
 
 - 桌面通过[独立离线 PDF 工作进程](../crates/iris-pdf-worker/src/main.rs)（`iris-pdf-worker`）按页隔离渲染 PDF，主进程不直接解析 PDF 字节。应用启动仅初始化空的 `PdfEngine::default()`（零启动期 `discover_installed()` 或进程拉起）；本地与 WebDAV 打开均无宿主硬编码 PDF 旁路或包 ID 特判，`.pdf` 与无后缀 `%PDF-` 统一走查看器核对流程（`.pptx` 保持 `PPTX_DISABLED`）。仅当经 `InstallStore` + Ed25519 `LocalTrust` 核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）并经 `Runner::submit_viewer` 校验后，才将 `(PluginLease, ReadSource)` 交接给 `Desktop::open_plugin_pdf(...)` 按需探测 `iris-pdf-worker`：宿主只接受位于主可执行文件同目录的常规文件（不检索 `PATH`、当前目录或符号链接），核对 `FileStamp` 与 `iris-pdf-worker.sha256`（macOS `.app` 包封存于 `Contents/Resources/iris-pdf-worker.sha256`）后按页拉起隔离进程，缺失或校验失败一律关闭为不可用；停用、卸载或撤销权限/版本信任时通过 `PluginLease` 与双向 `ReadSource` 取消立即终止在途进程、释放图像并关闭文档视图。macOS 使用 `sandbox-exec` 配合系统 PDFKit；Windows 使用零权限一次性 AppContainer 与 Job Object 配合系统 WinRT `Windows.Data.Pdf`；Linux 预加载系统 `libpoppler-glib.so.8` 与 `libcairo.so.2` 后立即启用 Landlock 空规则集、`PR_SET_NO_NEW_PRIVS`、seccomp-bpf 与 `setrlimit` 自封闭，验证读写与网络均被拒绝后才输出 `IRISPDF1` 就绪握手。
 - [沙箱脚本引擎](../crates/iris-script/src/lib.rs)（`iris-script`，`#![forbid(unsafe_code)]`，仅依赖 `serde`/`serde_json`）以纯 Rust 虚拟机执行 `PackageEntry::Script`（`"entry": "plugin.js"`，与 `"plugin.wasm"` 互斥，共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验；Deno 2.9.9 仅用于离线构建/转译 TS/JSX/TSX，宿主运行期零 Deno 依赖）。[插件宿主](../crates/iris-plugin-host/src/runner/script.rs)在既有 `Lane`（`ThreadRole::PluginPoolWorker` 与 `ThreadRole::WasmEpochTimer`，纯 JS 包不初始化 Wasmtime，不新增 OS 线程）上执行脚本命令、面板与查看器，并按 `(plugin_id, window_id, load_gen)` 维护有界 `MediaStateStore`（同次加载跳转保留、重开复位、多窗隔离、关窗或撤权清空）；声明式工作区预设（`workspace-*`）与已验证脚本面板（`script-panel` / `script-control-*`）共用实时 [`SemanticControlSet`](../apps/desktop/src/ui/semantic_control.rs) 执行一致的无障碍名称、ARIA 角色、焦点、键盘、权限与失效窗口守卫。
+- [受控只读认证 WebDAV 栈](../crates/iris-base/src/net/http_auth.rs)跨三层协作且不新增包依赖边或 OS 线程：`iris_base::net::http_auth`（`#[forbid(unsafe_code)]`）提供 `SecretString`（销毁清零、`Debug` 输出 `"[REDACTED]"`）、`HttpAuth::{Anonymous, Basic, Digest, Auto}`（RFC 7617 Basic 与 RFC 7616 Digest，优先 `SHA-256`/`SHA-256-sess`、回退纯 Rust `MD5`/`MD5-sess`，拒绝 `qop=auth-int` 与注入头）、`account_fingerprint` 及日志/URL 脱敏函数；公网严格限制 `https://`，仅 `HttpDestination::ConfirmedLocal` 允许明文 `http://` 认证。[`iris-plugin-host::webdav::Folder::list_authenticated`](../crates/iris-plugin-host/src/webdav.rs) 与 [`iris-app::resources::http::Remote`](../crates/iris-app/src/resources/http.rs) 均在同一 `NetworkScope` 上最多执行一次 `401` 质询重试（维护 Digest `nc` 并响应 `stale=true` 刷新 nonce，不重发被拒 Basic），严禁重定向（`3xx` 返回 `Denied`）且零后缀预筛，认证来源对 `local_vod_target()` 与 `resume_binding()` 保持 fail-closed。桌面[会话层](../apps/desktop/src/ui/sources/session.rs)将不透明凭据信封写入 `CredentialVault`/`SystemVault`（`Authority::External(External::Source { .. })`），仅在 `VaultError::Unavailable` 时退回会话内存（`ChangedOrUnreadable` 拒绝），绝不暴露明文至磁盘、URL、日志、ARIA、书签或 M3U8；断开、切换账号、关闭、30 分钟到期或 `Drop` 立即取消 `CancelToken`、清零内存凭据并按槽位比对删除凭据库记录。[`Session::open_related`](../apps/desktop/src/ui/sources/session.rs) 负责逐项显式授权同目录 SHA-256 命名关联依赖；[查看器读取器](../apps/desktop/src/ui/plugins/viewers/input.rs)通过 `iris_app::resources::related::RenewingReader` 在总有效期内有界续租（120 秒切片、15 秒余量、最多 16 次，全程守卫 `!source.is_revoked()`），插件始终隔离于地址与凭据之外。
 
 ```text
 apps/desktop/                  iris，GPUI、平台桥接、原生画面与装配
@@ -40,7 +41,7 @@ crates/iris-script/            纯 Rust 沙箱 ES JS 与轻量 JSX（createEleme
 crates/iris-plugin-host/       清单索引、执行、授权执行点、服务与按需运行进程
 crates/iris-pdf-worker/        独立 OS 隔离离线 PDF 按页渲染进程（零 GPUI/libmpv/Wasmtime/领域依赖）
 crates/iris-updater/           独立更新及恢复
-crates/iris-base/              受管任务、取消、日志与脱敏
+crates/iris-base/              受管任务、取消、受控 HTTP 认证、日志与脱敏
 contracts/                     公共契约源与兼容夹具
 sdk/{api,rust,typescript}/     iris-api、iris-plugin-sdk 和 TS 绑定
 tools/{cli,import}/            iris-cli 和 iris-import
@@ -90,7 +91,7 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 1. **处理输入。** 键盘、控件、系统媒体键与授权插件共享命令语义。决定作用域后生成操作。触发时和异步执行前都复核目标、版本、用户意图、会话和权限，不能依靠焦点猜测播放目标。用户显式改动优先于旧自动化。
 2. **提交结果。** 只让匹配当前请求代次的结果进入状态。A→B→A 时第一次 A 的结束消息不能推进新队列。失败或取消保持最后一次成功内容和清晰的失败状态。旧画面、字幕、封面和歌词不可混入下一项。视图只读已提交快照，渲染时无 IO、命令分发或写入。
 3. **维持队列。** 行 ID、内容 ID、修订与位置分别建模。同一内容可以在列表出现多次。按明确行与列表修订提交，失效索引丢弃。手选来源后优先播完临时插播，再返回原位置。主动选择队列行、替换整队和浏览目录分别处理。持久列表与状态由新资料层写入。
-4. **区分阅读与播放。** 文档翻页、图片切换与媒体切集按前台内容和意图裁决。阅读时可继续听音乐。主动播放帖子附件，可临时暂停音乐并保存来源锚点。只有本次操作自动暂停且之后用户没有修改的会话才可恢复。禁止误恢复被用户暂停或替换的队列。
+4. **区分阅读与播放。** 文档翻页、图片切换与媒体切集按前台内容和意图裁决。阅读时可继续听音乐。原生信息流与音频附件交接（[`ui/feed/clip.rs`](../apps/desktop/src/ui/feed/clip.rs)、[`ui/feed/transport.rs`](../apps/desktop/src/ui/feed/transport.rs)）完全离线且零 WebView 依赖：附件读取经有界 `.no_store()` `pulse_reader`/`prepare` 并随取消立即撤权，`Trip::matches` 严格绑定 `(lane, occurrence, post, attachment)` 身份，`MediaTargets::release` 守卫退出状态 `state.stops`；主动播放帖子附件时自动暂停后台音乐并保存来源锚点，返回后仅恢复本次自动暂停且此后未经用户修改或手动暂停的会话，禁止误恢复被用户提前暂停、播放附件期间手动暂停或已替换的队列。
 5. **退出和恢复。** 先收集未保存作品、活跃音频、授权后台任务与草稿，区分关页、关窗和退出。最后一窗默认停在可恢复点，可由用户选择本次后台继续。安全模式只加载原生播放器与修复界面，不恢复第三方实例、工作流或账号任务。
 
 ### 系统媒体键与续播位置
@@ -147,6 +148,8 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 
 定位请求受理、解码到达和画面实际显示分别报告。跳转、换轨、重开后丢弃失效的预览与回调。独立分析任务只处理启动时固定的输入，完成后不得自动附加到另一条轨道。缺少可靠时间映射时允许独立查看，并说明联动不可用。
 
+普通构建的[学习转写控制器](../apps/desktop/src/ui/study/transcription.rs)已接入单调递增的音轨绑定代次 `TrackGeneration { track: Option<AudioTrack>, generation: u64 }`，并通过[`study_tick`](../apps/desktop/src/ui/study/playback.rs) 的 `observe_study_transcription_tick` 实时消费播放回执：同一音轨上的定位、逐帧与倍速回执调用 `Controller::observe_playback_seek_or_speed` 保留按媒体 PTS 锚定的活跃进度；任何切轨（`CycleAudio`/`SelectAudio`）、音轨列表重排（`AudioTrack::revision` 变更）、启动、取消或切换本地提供者均递增代次并取消在途任务；`Controller::confirm_progress` 对旧音轨、重排修订、过期代次、非运行态或回退进度以 `ErrorCode::StaleHandle`（负 PTS 为 `ErrorCode::RangeInvalid`）零修改拒收。`LocalProvider` 默认缺省且拒绝全零摘要，`CloudTranslationApproval`/`request_cloud_translation` 在三项必需权限与显式外发确认缺失时一律 fail-closed 拒绝。
+
 **同步组另行启用。** [M3-2l](ACCEPTANCE.md#m3-2l) 先验证双路视频和 RGB 视频配 C3D 动作捕捉数据。用户显式选主时钟及跟随对象，宿主管理播放、暂停、定位、对齐偏移、速率差与退出。插件提供采样时间、数据解读和呈现。记录每路有效区间、对齐依据及缺口。跟随端迟到、断段或失效时标出不同步，不能让过期画面冒充当前样本或阻塞主播放。解除联动保留各自位置，不改变普通多窗和媒体键规则。基础时序验证不依赖同步组实现。
 
 ## 用户资料与持久化
@@ -180,11 +183,11 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 
 ### 网络、下载与虚拟文件系统
 
-- **文件与内容来源**　分开 Source 的信息流、播放列表和搜索语义，与虚拟文件系统的目录和节点语义。两者可产出受控 Resource。文件节点用来源内稳定标识和修订号，支持按能力列目录、查询元数据、打开、区间读取和关联文件解析。来源不根据宿主支持的媒体后缀丢弃文件，宿主按查看器和打开意图过滤。延续分页、目录与内存预算。原生本地访问保留直接路径，首版虚拟挂载只读，写入使用显式授权的目标操作。ZIP/CBZ 先做受限只读容器，远端具备随机读取能力时按目录与条目取数，整包暂存需考虑成本和授权。
-- **网络职责**　来源插件处理账号、目录、业务和续期。宿主处理代理、连接、目的地校验、凭据隔离、超时、重试、限流和流量计量。网络授权按资料、账号、安装身份、用途及目标约束，跨源重定向、字幕、缩略图和每个分片重新检查，网盘凭据不交给查看器。提供离线、按系统网络和受限网络策略，模型自动更新与预取默认让位。保留[不同播放器中继的独立生命周期](https://github.com/Alpenl/iris/blob/a0453e73/docs/ARCHITECTURE.md#L352-L365)。
+- **文件与内容来源**　分开 Source 的信息流、播放列表和搜索语义，与虚拟文件系统的目录和节点语义。两者可产出受控 Resource。文件节点用来源内稳定标识和修订号，支持按能力列目录、查询元数据、打开、区间读取和关联文件解析。宿主只读 WebDAV 适配器（`Folder::list_authenticated`）不根据宿主支持的媒体后缀丢弃文件，`.pdf`、无后缀文件及 `.cards` 等未知格式均交由宿主按查看器和打开意图过滤。延续分页、目录与内存预算。原生本地访问保留直接路径，首版虚拟挂载只读，写入使用显式授权的目标操作。ZIP/CBZ 先做受限只读容器，远端具备随机读取能力时按目录与条目取数，整包暂存需考虑成本和授权。
+- **网络职责**　来源插件处理账号、目录、业务和续期。宿主处理代理、连接、目的地校验、凭据隔离、超时、重试、限流和流量计量。网络授权按资料、账号（认证 WebDAV 绑定 `account_fingerprint` 到 `ResourceId.account`）、安装身份、用途及目标约束：`HttpAuth::{Anonymous, Basic, Digest, Auto}` 强制公网 `https://` 或显式 `ConfirmedLocal` 本地 HTTP，同一 `NetworkScope` 最多一次 `401` 重试并严禁重定向（`3xx` 直接拒绝），认证凭据由 `CredentialVault`/`SystemVault` 保管（不可用时仅存本会话内存，零明文落盘/URL/日志/ARIA/书签/M3U8），网盘凭据绝不交给查看器。提供离线、按系统网络和受限网络策略，模型自动更新与预取默认让位。保留[不同播放器中继的独立生命周期](https://github.com/Alpenl/iris/blob/a0453e73/docs/ARCHITECTURE.md#L352-L365)。
 - **共享读取**　仅在授权域、来源实例、稳定资源、版本、字节表示、范围和响应缓存规则均匹配时合并读取。每个消费者独立持有权限、游标与取消权。播放跳转抢占预取。按资源和用途计算仍有权使用它的读者。最后一位退出或失去授权时取消该项请求，释放共用的临时缓存、续期状态与锁。其他视图仍开着也不能保留失权项。不把临时凭据、URL 或文件大小当作长期身份。尊重 Vary 与 no-store。预览缓存不能自动转为可保存副本。
-- **关联文件**　宿主以已授权根资源、修订、用途和请求方为上下文解析依赖。核实来源、账号、容器与路径边界，再对所需子资源逐项判定，可汇总展示给用户确认。只返回获准对象的限时只读句柄。外部来源另验，不传递原始凭据。限制层数、文件数、累计字节与展开成本，检测循环引用。依赖同一版本的文件须由根文件绑定的修订清单或可信快照证明一致。逐个核对 ETag 无法排除枚举或最后一次核对途中的替换。只验证已获准集合，无法确认时停止组合并说明原因，可选项可标明缺失后省略。打开单个模型不授予目录浏览权。
-- **续期与取消**　传输地址到期时，宿主沿原来源绑定重新解析并验权。仍为同一表示与修订才能继续。来源不可用或身份改变时停止旧请求，不能自动切换账号。来源负责续期细节，查看器和转换器只读宿主交付的资源。按[服务边界](PLUGINS.md#按功能声明依赖)处理需要完整输入或可能循环等待的调用。
+- **关联文件**　宿主以已授权根资源、修订、用途和请求方为上下文解析依赖。核实来源、账号、容器与路径边界，再对所需子资源逐项判定，可汇总展示给用户确认（如 WebDAV 会话中通过 `Session::open_related` 逐项勾选同级 SHA-256 命名依赖，未勾选条目传 `None` 保持未授权）。只返回获准对象的限时只读句柄。外部来源另验，不传递原始凭据。限制层数、文件数、累计字节与展开成本，检测循环引用。依赖同一版本的文件须由根文件绑定的修订清单或可信快照证明一致。逐个核对 ETag 无法排除枚举或最后一次核对途中的替换。只验证已获准集合，无法确认时停止组合并说明原因，可选项可标明缺失后省略。打开单个模型不授予目录浏览权。
+- **续期与取消**　传输地址或短期读租约到期时，宿主沿原来源绑定重新解析并验权（查看器对已授权远端资源经 `RenewingReader` 在总有效期内有界续租，每次核对 `!source.is_revoked()` 与对象/修订一致性）。仍为同一表示与修订才能继续。断开、切换账号、会话到期、服务端返回 `401` 或修订不匹配时立即停止旧请求并清理认证缓存，不能自动切换账号。来源负责续期细节，查看器和转换器只读宿主交付的资源。按[服务边界](PLUGINS.md#按功能声明依赖)处理需要完整输入或可能循环等待的调用。
 - **断点与交付**　下载前确认保存权、空间、目标和冲突策略。普通 HTTP 续接验证同一表示的强验证器、206 与准确 Content-Range。等长 200 不接到旧尾部，412、416、来源修订变化或重新登录后先复核。不能确认同版时完整重新获取。先写独立临时文件，再核对完整性、已承诺的摘要及最终目标，同卷安全提交。重启时核对实际落盘区间和已交付结果。默认保留原有文件。网络限流与磁盘不足分别进入等待状态。
 - **点播与直播**　HTTP 单文件、分段点播和直播使用不同下载策略。只在来源许可和实现支持时为 HLS 点播创建固定版本的离线包，保存所选画质、音轨、字幕、初始化段、分片、时间线和必要的离线授权。单独验证断网播放。导出通用文件需独立保存授权及兼容性检查。直播录制需用户主动启动，指定时长或空间边界，记录断档，不声称可以回补已消失的片段。
 - **缓存、离线与用户文件**　自动缓存有预算且可淘汰，离线副本经用户选择并按来源授权使用，另存为生成独立用户文件。离线资源、已安装模型、任务临时空间和用户作品分类计量。断网或凭据过期按有效离线许可处理。主动退出账号停止关联任务并撤权，清理会话缓存，离线内容按来源规则锁定或在退出前说明删除影响。独立导出文件和作品不随账号或插件删除。普通清理不静默删除受保护内容。

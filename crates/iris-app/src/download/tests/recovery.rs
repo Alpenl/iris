@@ -38,7 +38,7 @@ fn selected(server: &TcpListener, id: ResourceId, size: u64) -> ReadSource {
             destination: HttpDestination::ConfirmedLocal(addr),
             size,
             etag: "\"v1\"",
-            authorization: None,
+            auth: crate::resources::HttpAuth::Anonymous,
         },
     )
     .unwrap()

@@ -434,14 +434,14 @@ impl Desktop {
                 }
                 if let Some(status) = panel
                     .transcription
-                    .status_line(entry.auth.contains(Capability::TranscribeAudio))
+                    .status_detail(entry.auth.contains(Capability::TranscribeAudio))
                 {
                     card = card.child(
                         div()
                             .id("study-transcription-status")
                             .role(Role::Status)
                             .accessibility_id("study-transcription-status")
-                            .aria_label(status)
+                            .aria_label(status.clone())
                             .child(status),
                     );
                 }

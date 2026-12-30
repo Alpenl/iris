@@ -155,7 +155,7 @@ impl MediaTargets {
     /// Invoke on the foreground after releasing the caller's borrow.
     pub(super) fn release(cx: &mut App, command: Command) {
         let state = cx.global_mut::<Self>();
-        if !state.targets.resume(command) {
+        if state.stops || !state.targets.resume(command) {
             return;
         }
         if let Some(owner) = state.owner(command.id()) {

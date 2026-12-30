@@ -1,8 +1,12 @@
 //! Selection retains the host's evidence. Only the explicit viewer action
 //! creates a reader, which opens the original object on the runner's worker.
+//! Authorized remote selections read through `RenewingReader` for bounded
+//! short-lease renewal without exposing URLs or credentials to viewer plugins.
 use super::{CHANGED, Result};
 use crate::startup;
-use iris_app::resources::{ReadError, ReadHandle, ReadPurpose, ReadSource, ResourceId};
+use iris_app::resources::{
+    ReadError, ReadHandle, ReadPurpose, ReadSource, ResourceId, related::RenewingReader,
+};
 use iris_base::{
     fs_util::{FileStamp, open_regular_file, selected_file::SelectedFile},
     rt::{CancelCallbackRegistration, CancelToken},
@@ -14,10 +18,13 @@ use iris_plugin_host::{
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const INVALID: &str = "文件不可用或身份无法核对。请返回来源重新选择。";
+const RENEW_SLICE: Duration = Duration::from_secs(120);
+const RENEW_MARGIN: Duration = Duration::from_secs(15);
+const MAX_RENEWALS: usize = 16;
 
 pub(super) enum Origin {
     Local(PathBuf),
@@ -160,7 +167,7 @@ impl Origin {
                 })
             }
             Self::Authorized(source, title) => {
-                if source.profile_id() != profile || source.size() == 0 {
+                if source.profile_id() != profile || source.size() == 0 || source.is_revoked() {
                     return Err(CHANGED);
                 }
                 let extension = extension(Path::new(&title));
@@ -194,6 +201,11 @@ impl Prepared {
         cancel: &CancelToken,
     ) -> Result<Selection> {
         if cancel.is_cancelled() || Instant::now() >= expires {
+            return Err(CHANGED);
+        }
+        if let Evidence::Authorized(source) = &self.evidence
+            && source.is_revoked()
+        {
             return Err(CHANGED);
         }
         let directory = Directory::new(scope, [self.id]).map_err(|_| CHANGED)?;
@@ -235,14 +247,32 @@ impl Selection {
 
     pub(super) fn take_authorized_source(&mut self) -> Option<Arc<ReadSource>> {
         if let Evidence::Authorized(source) = &self.evidence {
+            if source.is_revoked() {
+                return None;
+            }
             self.handed_off = true;
             Some(Arc::clone(source))
         } else {
             None
         }
     }
+
     pub(super) fn reader(&self) -> Result<Reader> {
+        self.reader_with_renewal(RENEW_MARGIN, RENEW_SLICE, MAX_RENEWALS)
+    }
+
+    pub(super) fn reader_with_renewal(
+        &self,
+        renew_margin: Duration,
+        renew_slice: Duration,
+        max_renewals: usize,
+    ) -> Result<Reader> {
         if !self.input.current() {
+            return Err(CHANGED);
+        }
+        if let Evidence::Authorized(source) = &self.evidence
+            && source.is_revoked()
+        {
             return Err(CHANGED);
         }
         Ok(Reader {
@@ -250,8 +280,11 @@ impl Selection {
             size: self.input.size(),
             evidence: self.evidence.clone(),
             expires: self.input.expires(),
+            renew_margin,
+            renew_slice,
+            max_renewals,
             cancel: self.input.token().child().map_err(|_| CHANGED)?,
-            handle: None,
+            state: None,
         })
     }
 
@@ -271,18 +304,50 @@ impl Selection {
     }
 }
 
+enum ReaderState {
+    Local {
+        handle: Arc<ReadHandle>,
+        _registration: CancelCallbackRegistration,
+    },
+    Authorized(RenewingReader),
+}
+
 /// One decision, one reader. Cancelling an invocation revokes its own handle
 /// without cancelling the source session or another invocation.
+/// Authorized remote selections are backed by `RenewingReader` for bounded
+/// short-lease renewal while the source and invocation remain live.
 pub(super) struct Reader {
     id: ResourceId,
     size: u64,
     evidence: Evidence,
     expires: Instant,
+    renew_margin: Duration,
+    renew_slice: Duration,
+    max_renewals: usize,
     pub(super) cancel: CancelToken,
-    handle: Option<(Arc<ReadHandle>, CancelCallbackRegistration)>,
+    state: Option<ReaderState>,
 }
 
 impl Reader {
+    #[cfg(test)]
+    pub(super) fn renewals(&self) -> usize {
+        match &self.state {
+            Some(ReaderState::Authorized(reader)) => reader.renewals(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_active(&self) -> bool {
+        match &self.state {
+            Some(ReaderState::Authorized(reader)) => reader.is_active(),
+            Some(ReaderState::Local { handle, .. }) => {
+                !self.cancel.is_cancelled() && handle.check().is_ok()
+            }
+            None => self.verify().is_ok(),
+        }
+    }
+
     fn verify(&self) -> std::result::Result<(), ReadError> {
         if self.cancel.is_cancelled() {
             return Err(ReadError::Revoked);
@@ -290,17 +355,61 @@ impl Reader {
         if Instant::now() >= self.expires {
             return Err(ReadError::Expired);
         }
-        if let Evidence::Local(local) = &self.evidence {
-            local.verify().map_err(|_| ReadError::Changed)?;
+        match &self.evidence {
+            Evidence::Local(local) => local.verify().map_err(|_| ReadError::Changed)?,
+            Evidence::Authorized(source) => {
+                if source.is_revoked() {
+                    return Err(ReadError::Revoked);
+                }
+            }
         }
         Ok(())
     }
 
-    fn grant(
-        &self,
-    ) -> std::result::Result<(Arc<ReadHandle>, CancelCallbackRegistration), ReadError> {
-        let source = match &self.evidence {
-            Evidence::Authorized(source) => Arc::clone(source),
+    fn grant_authorized(&self, source: &ReadSource) -> std::result::Result<ReadHandle, ReadError> {
+        if self.cancel.is_cancelled() || source.is_revoked() {
+            return Err(ReadError::Revoked);
+        }
+        let now = Instant::now();
+        if now >= self.expires {
+            return Err(ReadError::Expired);
+        }
+        if source.identity() != &self.id || source.size() != self.size {
+            return Err(ReadError::Changed);
+        }
+        let slice_expires = (now + self.renew_slice).min(self.expires);
+        let handle = source.grant(ReadPurpose::Open, 0..self.size, slice_expires)?;
+        if handle.identity() != &self.id
+            || handle.size() != self.size
+            || handle.purpose() != ReadPurpose::Open
+            || handle.range() != (0..self.size)
+        {
+            return Err(ReadError::Denied);
+        }
+        Ok(handle)
+    }
+
+    fn open_state(&self) -> std::result::Result<ReaderState, ReadError> {
+        match &self.evidence {
+            Evidence::Authorized(source) => {
+                let handle = self.grant_authorized(source)?;
+                let now = Instant::now();
+                // Only use a proactive renewal margin when the current slice
+                // ends strictly before the hard authorization deadline; if the
+                // grant already covers all remaining time, avoid churn.
+                let effective_margin = if now + self.renew_slice < self.expires {
+                    self.renew_margin
+                } else {
+                    Duration::ZERO
+                };
+                let renewing = RenewingReader::new(
+                    handle,
+                    self.cancel.clone(),
+                    effective_margin,
+                    self.max_renewals,
+                )?;
+                Ok(ReaderState::Authorized(renewing))
+            }
             Evidence::Local(local) => {
                 let file = open_regular_file(&local.path)
                     .map_err(|_| ReadError::Changed)?
@@ -309,26 +418,30 @@ impl Reader {
                 if file.stamp() != local.stamp {
                     return Err(ReadError::Changed);
                 }
-                Arc::new(ReadSource::from_file(self.id, file)?.no_store())
+                let source = Arc::new(ReadSource::from_file(self.id, file)?.no_store());
+                if source.identity() != &self.id || source.size() != self.size {
+                    return Err(ReadError::Changed);
+                }
+                let handle =
+                    Arc::new(source.grant(ReadPurpose::Open, 0..self.size, self.expires)?);
+                if handle.identity() != &self.id
+                    || handle.size() != self.size
+                    || handle.purpose() != ReadPurpose::Open
+                    || handle.range() != (0..self.size)
+                {
+                    return Err(ReadError::Denied);
+                }
+                let revoke = Arc::clone(&handle);
+                let registration = self
+                    .cancel
+                    .register_callback(Arc::new(move || revoke.revoke()))
+                    .map_err(|_| ReadError::Revoked)?;
+                Ok(ReaderState::Local {
+                    handle,
+                    _registration: registration,
+                })
             }
-        };
-        if source.identity() != &self.id || source.size() != self.size {
-            return Err(ReadError::Changed);
         }
-        let handle = Arc::new(source.grant(ReadPurpose::Open, 0..self.size, self.expires)?);
-        if handle.identity() != &self.id
-            || handle.size() != self.size
-            || handle.purpose() != ReadPurpose::Open
-            || handle.range() != (0..self.size)
-        {
-            return Err(ReadError::Denied);
-        }
-        let revoke = Arc::clone(&handle);
-        let registration = self
-            .cancel
-            .register_callback(Arc::new(move || revoke.revoke()))
-            .map_err(|_| ReadError::Revoked)?;
-        Ok((handle, registration))
     }
 
     pub(super) fn read_at(
@@ -337,11 +450,49 @@ impl Reader {
         len: usize,
     ) -> std::result::Result<Vec<u8>, ReadError> {
         self.verify()?;
-        if self.handle.is_none() {
-            self.handle = Some(self.grant()?);
+        if self.state.is_none() {
+            self.state = Some(self.open_state()?);
         }
-        let (handle, _) = self.handle.as_ref().ok_or(ReadError::Denied)?;
-        let bytes = handle.read_at(offset, len)?;
+        let bytes = match self.state.as_mut().ok_or(ReadError::Denied)? {
+            ReaderState::Local { handle, .. } => handle.read_at(offset, len)?,
+            ReaderState::Authorized(renewing) => {
+                let Evidence::Authorized(source) = &self.evidence else {
+                    return Err(ReadError::Denied);
+                };
+                let renew_source = Arc::clone(source);
+                let expected_id = self.id;
+                let expected_size = self.size;
+                let hard_expires = self.expires;
+                let renew_slice = self.renew_slice;
+                let view_cancel = self.cancel.clone();
+                renewing.read_at(offset, len, move |resource_id| {
+                    if view_cancel.is_cancelled() || renew_source.is_revoked() {
+                        return Err(ReadError::Revoked);
+                    }
+                    let now = Instant::now();
+                    if now >= hard_expires {
+                        return Err(ReadError::Expired);
+                    }
+                    if resource_id != &expected_id
+                        || renew_source.identity() != &expected_id
+                        || renew_source.size() != expected_size
+                    {
+                        return Err(ReadError::Changed);
+                    }
+                    let next_expires = (now + renew_slice).min(hard_expires);
+                    let next =
+                        renew_source.grant(ReadPurpose::Open, 0..expected_size, next_expires)?;
+                    if next.identity() != &expected_id
+                        || next.size() != expected_size
+                        || next.purpose() != ReadPurpose::Open
+                        || next.range() != (0..expected_size)
+                    {
+                        return Err(ReadError::Denied);
+                    }
+                    Ok(next)
+                })?
+            }
+        };
         self.verify()?;
         Ok(bytes)
     }

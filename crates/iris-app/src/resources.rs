@@ -15,6 +15,7 @@ use std::{
 };
 
 pub use http::{HttpDestination, HttpSelection, http_scope, strong_http_revision};
+pub use iris_base::net::http_auth::{AuthError, HttpAuth, SecretString};
 use iris_base::{fs_util::selected_file::SelectedFile, rt::CancelToken};
 use iris_core::resource::ReadScope;
 pub use iris_core::resource::{MAX_READ_BYTES, ReadError, ReadPurpose, ResourceId};
@@ -159,6 +160,10 @@ impl ReadSource {
 
     pub fn revoke_all(&self) {
         self.0.cancel.cancel();
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.cancel.is_cancelled()
     }
 
     /// Tie this exact selection to the granting session or the owning window.

@@ -114,7 +114,7 @@ fn http(url: &str, destination: HttpDestination) -> HttpSelection<'_> {
         destination,
         size: 5,
         etag: "\"v1\"",
-        authorization: None,
+        auth: HttpAuth::Anonymous,
     }
 }
 
@@ -124,6 +124,9 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
     let local = HttpDestination::ConfirmedLocal("127.0.0.1:9100".parse().unwrap());
     let other = HttpDestination::ConfirmedLocal("127.0.0.1:9101".parse().unwrap());
     let different_ip = HttpDestination::ConfirmedLocal("127.0.0.2:9100".parse().unwrap());
+    let basic = HttpAuth::basic("alice", "s3cr3t").unwrap();
+    let digest = HttpAuth::digest("alice", "s3cr3t").unwrap();
+    let auto = HttpAuth::auto("alice", "s3cr3t").unwrap();
     for denied in [
         http(url, HttpDestination::Public),
         http(url, other),
@@ -145,9 +148,27 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
             etag: "W/\"weak\"",
             ..http(url, local)
         },
+        // Plaintext public HTTP with credentials is strictly refused before I/O.
         HttpSelection {
-            authorization: Some("Bearer synthetic"),
-            ..http(url, local)
+            auth: basic.clone(),
+            ..http(
+                "http://fixture.invalid/dav/untitled",
+                HttpDestination::Public,
+            )
+        },
+        HttpSelection {
+            auth: digest.clone(),
+            ..http(
+                "http://fixture.invalid/dav/untitled",
+                HttpDestination::Public,
+            )
+        },
+        HttpSelection {
+            auth: auto.clone(),
+            ..http(
+                "http://fixture.invalid/dav/untitled",
+                HttpDestination::Public,
+            )
         },
     ] {
         assert!(matches!(
@@ -156,6 +177,37 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
         ));
     }
     assert!(ReadSource::from_http(ID, http(url, local)).is_ok());
+    // Authenticated HTTPS on public hosts and explicitly confirmed local HTTP are accepted.
+    for allowed in [
+        HttpSelection {
+            auth: basic.clone(),
+            ..http(
+                "https://fixture.invalid/dav/untitled",
+                HttpDestination::Public,
+            )
+        },
+        HttpSelection {
+            auth: digest.clone(),
+            ..http(
+                "https://fixture.invalid/dav/untitled",
+                HttpDestination::Public,
+            )
+        },
+        HttpSelection {
+            auth: basic,
+            ..http(url, local)
+        },
+        HttpSelection {
+            auth: digest,
+            ..http(url, local)
+        },
+        HttpSelection {
+            auth: auto,
+            ..http(url, local)
+        },
+    ] {
+        assert!(ReadSource::from_http(ID, allowed).is_ok());
+    }
 }
 
 /// Real HTTP framing, one explicitly authorized ephemeral loopback address. No
@@ -297,8 +349,32 @@ fn restart_needs_an_ordinary_profile_anonymous_endpoint_and_exact_representation
         (
             normal,
             HttpSelection {
-                authorization: Some("Bearer synthetic"),
+                auth: HttpAuth::basic("alice", "s3cr3t").unwrap(),
                 ..http(url, scope)
+            },
+        ),
+        (
+            normal,
+            HttpSelection {
+                auth: HttpAuth::digest("alice", "s3cr3t").unwrap(),
+                ..http(url, scope)
+            },
+        ),
+        (
+            normal,
+            HttpSelection {
+                auth: HttpAuth::auto("alice", "s3cr3t").unwrap(),
+                ..http(url, scope)
+            },
+        ),
+        (
+            normal,
+            HttpSelection {
+                auth: HttpAuth::basic("alice", "s3cr3t").unwrap(),
+                ..http(
+                    "http://127.0.0.1:9100/object",
+                    HttpDestination::ConfirmedLocal("127.0.0.1:9100".parse().unwrap()),
+                )
             },
         ),
     ] {
@@ -331,4 +407,278 @@ fn restart_needs_an_ordinary_profile_anonymous_endpoint_and_exact_representation
     ] {
         assert_ne!(get(identity, selection), Some(binding));
     }
+}
+
+fn serve_one_http(
+    listener: &TcpListener,
+    end: Instant,
+    done: &impl Fn() -> bool,
+    respond: impl FnOnce(&str) -> Vec<u8>,
+) {
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    !done() && Instant::now() < end,
+                    "timed out waiting for HTTP request"
+                );
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            Err(e) => panic!("loopback accept failed: {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut input = BufReader::new(&socket);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert!(request.len() < 8192 && input.read_line(&mut request).unwrap() > 0);
+    }
+    drop(input);
+    let reply = respond(&request);
+    socket.write_all(&reply).unwrap();
+}
+
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+#[test]
+fn http_basic_auth_range_read_and_bad_credentials_fail_closed() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/dav/untitled");
+
+    // 1. Valid Basic credentials succeed in 1 request.
+    let source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::basic("alice", "s3cr3t").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let reader = source.grant(ReadPurpose::Open, 1..4, expires()).unwrap();
+    let ok = std::thread::scope(|scope| {
+        let task = scope.spawn(|| reader.read_at(1, 3));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req| {
+            assert!(req.starts_with("GET /dav/untitled HTTP/1.1\r\n"));
+            assert_eq!(
+                header_value(req, "Authorization"),
+                Some("Basic YWxpY2U6czNjcjN0")
+            );
+            b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nPDF".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(ok.unwrap(), b"PDF");
+    assert!(!source.is_revoked());
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    // 2. Rejected Basic credentials fail closed without retrying identical Basic header.
+    let bad_source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::basic("alice", "wrong").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let bad_reader = bad_source
+        .grant(ReadPurpose::Open, 1..4, expires())
+        .unwrap();
+    let sibling = bad_source
+        .grant(ReadPurpose::Open, 0..5, expires())
+        .unwrap();
+    let err = std::thread::scope(|scope| {
+        let task = scope.spawn(|| bad_reader.read_at(1, 3));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req| {
+            assert!(header_value(req, "Authorization").is_some_and(|v| v.starts_with("Basic ")));
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(err, Err(ReadError::Denied));
+    assert!(bad_source.is_revoked());
+    assert_eq!(sibling.check(), Err(ReadError::Revoked));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn http_digest_sha256_caches_nc_refreshes_stale_nonce_and_supports_md5_fallback() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/dav/untitled");
+
+    // Part A: Auto prefers Digest SHA-256 over Basic/MD5, caches nonce across reads,
+    // increments nc, and refreshes on stale=true.
+    let source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::auto("alice", "s3cr3t").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let reader = source.grant(ReadPurpose::Open, 0..5, expires()).unwrap();
+
+    // Read 1: initial unauthenticated -> 401 multi-challenge -> retry with SHA-256 nc=00000001.
+    let first = std::thread::scope(|scope| {
+        let task = scope.spawn(|| reader.read_at(0, 2));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req1| {
+            assert!(header_value(req1, "Authorization").is_none());
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=MD5, nonce=\"n1\"\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=SHA-256, nonce=\"n1\", opaque=\"op1\"\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req2| {
+            let auth2 = header_value(req2, "Authorization").expect("digest retry auth");
+            assert!(auth2.starts_with("Digest "), "got {auth2}");
+            assert!(auth2.contains(r#"username="alice""#));
+            assert!(auth2.contains(r#"realm="NAS""#));
+            assert!(auth2.contains(r#"nonce="n1""#));
+            assert!(auth2.contains(r#"uri="/dav/untitled""#));
+            assert!(auth2.contains("algorithm=SHA-256"));
+            assert!(auth2.contains("nc=00000001"));
+            assert!(auth2.contains(r#"opaque="op1""#));
+            b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 0-1/5\r\nContent-Length: 2\r\n\r\n%P".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(first.unwrap(), b"%P");
+
+    // Read 2: reuses cached Digest challenge in 1 RTT with nc=00000002.
+    let second = std::thread::scope(|scope| {
+        let task = scope.spawn(|| reader.read_at(2, 2));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req3| {
+            let auth3 = header_value(req3, "Authorization").expect("cached digest auth");
+            assert!(auth3.contains(r#"nonce="n1""#));
+            assert!(auth3.contains("algorithm=SHA-256"));
+            assert!(auth3.contains("nc=00000002"));
+            b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 2-3/5\r\nContent-Length: 2\r\n\r\nDF".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(second.unwrap(), b"DF");
+
+    // Read 3: server rotates nonce with stale=true -> single refresh retry with new nonce n2.
+    let third = std::thread::scope(|scope| {
+        let task = scope.spawn(|| reader.read_at(4, 1));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req4| {
+            let auth4 = header_value(req4, "Authorization").expect("cached digest auth");
+            assert!(auth4.contains("nc=00000003"));
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=SHA-256, nonce=\"n2\", stale=true\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req5| {
+            let auth5 = header_value(req5, "Authorization").expect("refreshed digest auth");
+            assert!(auth5.contains(r#"nonce="n2""#));
+            assert!(auth5.contains("nc=00000001"));
+            b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 4-4/5\r\nContent-Length: 1\r\n\r\n-".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(third.unwrap(), b"-");
+    assert!(!source.is_revoked());
+
+    // Part B: MD5-only Digest server interop + bad credentials fail-closed without retry loop.
+    let md5_source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::digest("alice", "s3cr3t").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let md5_reader = md5_source
+        .grant(ReadPurpose::Open, 1..4, expires())
+        .unwrap();
+    let md5_ok = std::thread::scope(|scope| {
+        let task = scope.spawn(|| md5_reader.read_at(1, 3));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req1| {
+            assert!(header_value(req1, "Authorization").is_none());
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=MD5, nonce=\"m1\"\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req2| {
+            let auth2 = header_value(req2, "Authorization").expect("md5 digest retry");
+            assert!(auth2.contains("algorithm=MD5"));
+            assert!(auth2.contains(r#"nonce="m1""#));
+            b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nPDF".to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert_eq!(md5_ok.unwrap(), b"PDF");
+
+    // Repeated 401 on Digest revokes ReadSource after single retry.
+    let fail_source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::digest("alice", "wrong").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let fail_reader = fail_source
+        .grant(ReadPurpose::Open, 1..4, expires())
+        .unwrap();
+    let fail_res = std::thread::scope(|scope| {
+        let task = scope.spawn(|| fail_reader.read_at(1, 3));
+        for _ in 0..2 {
+            serve_one_http(&listener, expires(), &|| task.is_finished(), |_| {
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=SHA-256, nonce=\"bad\"\r\nContent-Length: 0\r\n\r\n".to_vec()
+            });
+        }
+        task.join().unwrap()
+    });
+    assert_eq!(fail_res, Err(ReadError::Denied));
+    assert!(fail_source.is_revoked());
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn authenticated_http_redirect_never_forwards_credentials() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    other.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/dav/untitled");
+    let source = ReadSource::from_http(
+        ID,
+        HttpSelection {
+            auth: HttpAuth::basic("alice", "s3cr3t").unwrap(),
+            ..http(&url, HttpDestination::ConfirmedLocal(addr))
+        },
+    )
+    .unwrap();
+    let reader = source.grant(ReadPurpose::Open, 1..4, expires()).unwrap();
+    let reply = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{}/steal\r\nContent-Length: 0\r\n\r\n",
+        other.local_addr().unwrap()
+    );
+    let result = std::thread::scope(|scope| {
+        let task = scope.spawn(|| reader.read_at(1, 3));
+        serve_one_http(&listener, expires(), &|| task.is_finished(), |req| {
+            assert_eq!(
+                header_value(req, "Authorization"),
+                Some("Basic YWxpY2U6czNjcjN0")
+            );
+            reply.as_bytes().to_vec()
+        });
+        task.join().unwrap()
+    });
+    assert!(matches!(
+        result,
+        Err(ReadError::InvalidResponse | ReadError::Denied)
+    ));
+    assert!(source.is_revoked());
+    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }

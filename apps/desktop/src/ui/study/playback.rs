@@ -1,7 +1,9 @@
-use super::{Capability, Command, Contribution, Desktop, Invocation, Mode, Scene, Target};
+use super::{
+    Capability, Command, Contribution, Desktop, Invocation, Mode, Scene, Target, transcription,
+};
 use gpui::{Context, Window};
 use iris_app::{
-    Action, Receipt,
+    Action, AudioTrack, Receipt,
     shortcuts::{
         Chord, Focus,
         extension::{Availability, Status},
@@ -234,19 +236,18 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn study_tick(&mut self, receipts: &[Receipt], cx: &mut Context<Self>) {
+        let current_track = self.player.state().audio;
         if self
             .study
             .audio_track
-            .is_some_and(|previous| Some(previous) != self.player.state().audio)
+            .is_some_and(|previous| Some(previous) != current_track)
         {
             self.timeline.highlights = None;
             self.study.audio_track = None;
             self.study.pending_seek = None;
         }
         if let Some(panel) = self.study.panel.as_mut()
-            && panel
-                .transcription
-                .reset_on_track_change(self.player.state().audio)
+            && observe_study_transcription_tick(&mut panel.transcription, current_track, receipts)
         {
             panel.status = "音轨已切换，原本地转写任务已取消。";
         }
@@ -375,6 +376,41 @@ impl Desktop {
             });
         })
         .detach();
+    }
+}
+
+/// Apply live playback receipts and audio-track observations to the study
+/// panel's local transcription controller. Seek and playback speed changes keep
+/// an active task running when the audio track identity is unchanged, while any
+/// track switch or track-list reorder bumps `TrackGeneration` and cancels
+/// in-flight work cleanly. Returns `true` when an active task was interrupted.
+pub(super) fn observe_study_transcription_tick(
+    controller: &mut transcription::Controller,
+    current_track: Option<AudioTrack>,
+    receipts: &[Receipt],
+) -> bool {
+    let was_active = matches!(
+        controller.phase(),
+        transcription::Phase::Running | transcription::Phase::Paused
+    );
+    let seek_or_speed = receipts.iter().any(|receipt| {
+        matches!(
+            receipt.command().action(),
+            Action::Seek(_)
+                | Action::SeekBy(_)
+                | Action::FrameBack
+                | Action::FrameForward
+                | Action::NextChapter
+                | Action::PrevChapter
+                | Action::Replay
+                | Action::SpeedPercent(_)
+        )
+    });
+    if seek_or_speed {
+        let still_active = controller.observe_playback_seek_or_speed(current_track);
+        was_active && !still_active
+    } else {
+        controller.reset_on_track_change(current_track)
     }
 }
 

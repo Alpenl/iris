@@ -190,3 +190,324 @@ fn malformed_or_over_budget_responses_are_not_partial_successes() {
     let overflow = row("first", "") + &row(&"x".repeat(1025), "");
     assert!(matches!(parse(&dir, &overflow), Err(Error::Limit)));
 }
+
+fn loopback_folder_and_scope(addr: std::net::SocketAddr) -> (Folder, NetworkScope) {
+    let url = format!("http://{addr}/dav/");
+    let dir = Folder::review(ProfileMode::Normal, &url).unwrap();
+    let scope = NetworkScope::new(dir.url().clone());
+    (dir, scope)
+}
+
+fn accept_propfind(
+    listener: &std::net::TcpListener,
+    end: Instant,
+    done: &impl Fn() -> bool,
+) -> (std::net::TcpStream, String) {
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    !done() && Instant::now() < end,
+                    "timed out waiting for PROPFIND"
+                );
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            Err(e) => panic!("loopback accept failed: {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(&socket);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(head.len() < 8192 && reader.read_line(&mut head).unwrap() > 0);
+    }
+    let content_len = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if content_len > 0 {
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+    }
+    drop(reader);
+    (socket, head)
+}
+
+fn req_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(input);
+    iris_base::text::hex_encode(ctx.finish().as_ref())
+}
+
+fn digest_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let rest = header.strip_prefix("Digest ")?;
+    for part in rest.split(',') {
+        let trimmed = part.trim();
+        let (k, v) = trimmed.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(key) {
+            return Some(v.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+#[test]
+fn webdav_plaintext_public_auth_denied_and_anonymous_401_requires_auth() {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let public_http = Folder::review(ProfileMode::Normal, "http://fixture.invalid/dav").unwrap();
+    let public_scope = NetworkScope::new(public_http.url().clone());
+    let cancel = HttpCancel::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    for auth in [
+        WebDavAuth::basic("alice", "s3cr3t").unwrap(),
+        WebDavAuth::digest("alice", "s3cr3t").unwrap(),
+        WebDavAuth::auto("alice", "s3cr3t").unwrap(),
+    ] {
+        assert_eq!(
+            public_http
+                .list_authenticated(&public_scope, &auth, false, &cancel, expiry)
+                .err(),
+            Some(Error::Denied)
+        );
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (dir, scope) = loopback_folder_and_scope(addr);
+    let res = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list(&scope, &cancel, expiry));
+        let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        assert!(head.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
+        assert!(req_header(&head, "Authorization").is_none());
+        sock.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        drop(sock);
+        task.join().unwrap()
+    });
+    assert_eq!(res.err(), Some(Error::AuthRequired));
+}
+
+#[test]
+fn webdav_basic_lists_unknown_extensions_and_rejects_bad_creds_without_retry() {
+    use std::io::{ErrorKind, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = HttpCancel::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let (dir, scope) = loopback_folder_and_scope(addr);
+
+    let xml = format!(
+        r#"<multistatus xmlns="DAV:">{}{}{}{}</multistatus>"#,
+        row(
+            "/dav/manual.pdf",
+            r#"<getetag>"p1"</getetag><getcontentlength>100</getcontentlength>"#,
+        ),
+        row(
+            "/dav/deck.cards",
+            r#"<getetag>"c1"</getetag><getcontentlength>64</getcontentlength>"#,
+        ),
+        row(
+            "/dav/notes",
+            r#"<getetag>"n1"</getetag><getcontentlength>12</getcontentlength>"#,
+        ),
+        row("/dav/sub/", "<resourcetype><collection/></resourcetype>"),
+    );
+    let reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let basic = WebDavAuth::basic("alice", "s3cr3t").unwrap();
+    let entries = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &basic, true, &cancel, expiry));
+        let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        assert!(head.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
+        assert_eq!(req_header(&head, "Depth"), Some("1"));
+        assert_eq!(
+            req_header(&head, "Authorization"),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+        drop(sock);
+        task.join().unwrap()
+    })
+    .unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["manual.pdf", "deck.cards", "notes", "sub"]);
+
+    // Bad Basic credentials return AuthRequired in 1 request (no duplicate Basic retry).
+    let wrong = WebDavAuth::basic("alice", "wrong").unwrap();
+    let err = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &wrong, true, &cancel, expiry));
+        let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        sock.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        drop(sock);
+        task.join().unwrap()
+    });
+    assert_eq!(err.err(), Some(Error::AuthRequired));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn webdav_digest_sha256_md5_auto_and_bad_credentials() {
+    use std::io::{ErrorKind, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = HttpCancel::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let (dir, scope) = loopback_folder_and_scope(addr);
+
+    let xml = format!(
+        r#"<multistatus xmlns="DAV:">{}</multistatus>"#,
+        row("/dav/opaque.bin", r#"<getetag>"v1"</getetag>"#),
+    );
+    let ok_reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+
+    // 1. Auto prefers Digest SHA-256 over Basic/MD5 and independently verifies SHA-256 response hash.
+    let auto = WebDavAuth::auto("alice", "s3cr3t").unwrap();
+    let entries = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &auto, true, &cancel, expiry));
+        let (mut s1, h1) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        assert!(req_header(&h1, "Authorization").is_none());
+        s1.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=MD5, nonce=\"n-dav\"\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=SHA-256, nonce=\"n-dav\", opaque=\"o1\"\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        drop(s1);
+
+        let (mut s2, h2) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        let auth = req_header(&h2, "Authorization").expect("digest retry");
+        assert_eq!(digest_param(auth, "username"), Some("alice"));
+        assert_eq!(digest_param(auth, "realm"), Some("NAS"));
+        assert_eq!(digest_param(auth, "nonce"), Some("n-dav"));
+        assert_eq!(digest_param(auth, "uri"), Some("/dav/"));
+        assert_eq!(digest_param(auth, "algorithm"), Some("SHA-256"));
+        assert_eq!(digest_param(auth, "nc"), Some("00000001"));
+        assert_eq!(digest_param(auth, "opaque"), Some("o1"));
+        let cnonce = digest_param(auth, "cnonce").expect("cnonce");
+        let ha1 = sha256_hex(b"alice:NAS:s3cr3t");
+        let ha2 = sha256_hex(b"PROPFIND:/dav/");
+        let expected = sha256_hex(format!("{ha1}:n-dav:00000001:{cnonce}:auth:{ha2}").as_bytes());
+        assert_eq!(digest_param(auth, "response"), Some(expected.as_str()));
+
+        s2.write_all(ok_reply.as_bytes()).unwrap();
+        drop(s2);
+        task.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "opaque.bin");
+
+    // 2. Digest MD5 fallback succeeds when server advertises MD5-only.
+    let digest = WebDavAuth::digest("alice", "s3cr3t").unwrap();
+    let entries_md5 = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &digest, true, &cancel, expiry));
+        let (mut s1, h1) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        assert!(req_header(&h1, "Authorization").is_none());
+        s1.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=MD5, nonce=\"m-dav\"\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        drop(s1);
+
+        let (mut s2, h2) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        let auth = req_header(&h2, "Authorization").expect("md5 digest retry");
+        assert_eq!(digest_param(auth, "algorithm"), Some("MD5"));
+        assert_eq!(digest_param(auth, "nonce"), Some("m-dav"));
+        assert_eq!(digest_param(auth, "response").map(str::len), Some(32));
+        s2.write_all(ok_reply.as_bytes()).unwrap();
+        drop(s2);
+        task.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(entries_md5.len(), 1);
+
+    // 3. Repeated 401 stops after single retry and returns AuthRequired.
+    let bad = WebDavAuth::digest("alice", "wrong").unwrap();
+    let err = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &bad, true, &cancel, expiry));
+        for _ in 0..2 {
+            let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
+            sock.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"NAS\", qop=\"auth\", algorithm=SHA-256, nonce=\"bad\"\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+            drop(sock);
+        }
+        task.join().unwrap()
+    });
+    assert_eq!(err.err(), Some(Error::AuthRequired));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn webdav_redirect_is_denied_and_never_forwards_credentials() {
+    use std::io::{ErrorKind, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    other.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = HttpCancel::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let (dir, scope) = loopback_folder_and_scope(addr);
+
+    let reply = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/steal/\r\nContent-Length: 0\r\n\r\n",
+        other.local_addr().unwrap()
+    );
+    let basic = WebDavAuth::basic("alice", "s3cr3t").unwrap();
+    let err = std::thread::scope(|s| {
+        let task = s.spawn(|| dir.list_authenticated(&scope, &basic, true, &cancel, expiry));
+        let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        assert_eq!(
+            req_header(&head, "Authorization"),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+        drop(sock);
+        task.join().unwrap()
+    });
+    assert_eq!(err.err(), Some(Error::Denied));
+    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}

@@ -6,8 +6,8 @@
 //! `.no_store()` `ReadSource` to the verified temporary-stage playback path.
 use super::media::MAX_BYTES;
 use iris_app::resources::{
-    HttpDestination, HttpSelection, ReadError, ReadHandle, ReadPurpose, ReadSource, ResourceId,
-    http_scope, strong_http_revision,
+    HttpAuth, HttpDestination, HttpSelection, ReadError, ReadHandle, ReadPurpose, ReadSource,
+    ResourceId, http_scope, strong_http_revision,
 };
 use iris_base::{
     net::http_client::{
@@ -404,7 +404,7 @@ fn probe_with_headers(
                 destination: cur_dest,
                 size,
                 etag: &etag,
-                authorization: None,
+                auth: HttpAuth::Anonymous,
             },
         )
         .map_err(|_| DirectError::Response)?

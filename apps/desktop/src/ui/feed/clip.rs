@@ -34,7 +34,9 @@ impl Trip {
     pub fn matches(&self, lane: usize, selected: Option<Locator>) -> bool {
         lane == self.lane
             && selected.is_some_and(|s| {
-                s.occurrence == self.selected.occurrence && s.attachment == self.selected.attachment
+                s.occurrence == self.selected.occurrence
+                    && s.post == self.selected.post
+                    && s.attachment == self.selected.attachment
             })
     }
     pub fn id(&self) -> Option<LoadId> {
@@ -396,5 +398,252 @@ impl Desktop {
             gpui::App::defer(cx, move |cx| MediaTargets::release(cx, command));
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kit::Appearance;
+    use iris_app::{
+        LocalBatch, LocalInput, OpenIntent, QueueAction, QueueStep, Receipt, State,
+        document::{DocumentView, PageTarget},
+        feed::{Edit, Feed},
+        transport_target::{PauseState, TransportTargets},
+    };
+    use std::fs;
+
+    #[test]
+    fn pulse_reader_and_prepare_are_bounded_offline_and_revoked_on_cancel() {
+        let feed = Feed::new(1, 5);
+        let item = feed.rows()[0].attachments[0];
+        let owner = CancelToken::new();
+
+        let handle = pulse_reader(item, ReadPurpose::Open, &owner).unwrap();
+        assert_eq!(*handle.identity(), item);
+        assert_eq!(handle.purpose(), ReadPurpose::Open);
+        assert!(!handle.cacheable());
+        let expected_bytes = signal::wave(item.object);
+        assert_eq!(handle.size(), expected_bytes.len() as u64);
+
+        let temp = prepare(item, &owner).unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), expected_bytes);
+        let path = temp.to_path_buf();
+        drop(temp);
+        assert!(!path.exists());
+
+        owner.cancel();
+        assert!(handle.check().is_err());
+        assert!(pulse_reader(item, ReadPurpose::Open, &owner).is_none());
+        assert!(prepare(item, &owner).is_none());
+    }
+
+    #[test]
+    fn trip_matches_requires_exact_lane_occurrence_post_and_attachment_and_formats_labels() {
+        let feed = Feed::new(2, 9);
+        let mut view = View::new(&feed);
+        view.select(feed.rows()[7]);
+        view.next_attachment(&feed);
+        let selected = view.locator(&feed).unwrap();
+        let origin = view.return_point();
+
+        let mut trip = Trip {
+            owner: CancelToken::new(),
+            lane: 1,
+            selected,
+            origin,
+            pause: None,
+            player: Player::default(),
+            media: None,
+        };
+        assert_eq!(trip.occurrence(), selected.occurrence);
+        assert!(trip.matches(1, Some(selected)));
+        assert!(!trip.matches(0, Some(selected)));
+        assert!(!trip.matches(1, None));
+        let mut wrong_post = selected;
+        wrong_post.post.object += 99;
+        assert!(!trip.matches(1, Some(wrong_post)));
+        let mut wrong_attachment = selected;
+        wrong_attachment.attachment = feed.rows()[7].attachments[0];
+        assert!(!trip.matches(1, Some(wrong_attachment)));
+
+        let zh = Appearance::default();
+        assert_eq!(trip.label(zh), "正在准备附件…");
+        let load = trip.player.open("pulse.wav".into()).unwrap().id();
+        assert!(trip.player.observe(
+            load,
+            State {
+                position: Duration::from_secs(3),
+                ..State::default()
+            }
+        ));
+        assert!(trip.label(zh).contains("暂停附件"));
+        assert!(trip.label(zh).contains("#8 B · 3 秒"));
+        assert!(trip.player.observe(
+            load,
+            State {
+                paused: true,
+                position: Duration::from_secs(3),
+                ..State::default()
+            }
+        ));
+        assert!(trip.label(zh).contains("继续附件"));
+        assert!(trip.player.observe(
+            load,
+            State {
+                ended: true,
+                position: Duration::from_secs(12),
+                ..State::default()
+            }
+        ));
+        assert_eq!(trip.label(zh), "重播附件");
+    }
+
+    #[test]
+    fn feed_attachment_handoff_preserves_locator_auto_resumes_or_respects_manual_pause() {
+        for mode in ["auto_resume", "manual_pause_before", "manual_pause_during"] {
+            let mut targets = TransportTargets::default();
+            let queue = LocalBatch::route(
+                ["music-a.wav", "music-b.wav"].map(|p| LocalInput::File(p.into())),
+            );
+            let mut music = Player::default();
+            let music_id = music.open_batch(&queue, 0).unwrap().id();
+            targets.selected(music_id);
+            let mut music_state = State {
+                position: Duration::from_secs(19),
+                duration: Some(Duration::from_secs(240)),
+                ..State::default()
+            };
+            assert!(music.observe(music_id, music_state));
+            targets.observe(music_id, music.phase(), &[]);
+
+            // Separate document reading window leaves media-key ownership on music.
+            let reading = LocalBatch::route([LocalInput::File("notes.pdf".into())]);
+            assert_eq!(reading.items()[0].intent(), OpenIntent::Document);
+            let pdf = ReadSource::from_bytes(
+                ResourceId {
+                    profile: 1,
+                    account: 0,
+                    source: 3,
+                    object: 11,
+                    revision: 1,
+                    representation: 0,
+                },
+                b"%PDF-1.7\nfeed-test".as_slice().into(),
+            )
+            .no_store();
+            let grant = pdf
+                .grant(
+                    ReadPurpose::Open,
+                    0..18,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            let mut doc = DocumentView::open(grant).unwrap();
+            let _ = doc.request(PageTarget::First).unwrap();
+            assert_eq!(targets.target(), Some(music_id));
+
+            // Native synthetic feed without WebView: prepend & reorder keep exact locator.
+            let mut feed = Feed::new(1, 3);
+            let mut panes = [View::new(&feed), View::new(&feed)];
+            panes[0].select(feed.rows()[7]);
+            panes[0].next_attachment(&feed);
+            panes[0].remember_top(&feed, 7, 12.);
+            let origin = panes[0].return_point();
+            let selected = origin.locator(&feed).unwrap();
+            panes[0].save(&feed);
+            for edit in [Edit::Prepend, Edit::Reverse, Edit::SwapAttachments] {
+                feed.edit(feed.version(), edit, &mut panes).unwrap();
+            }
+
+            let owner = CancelToken::new();
+            let prepared = prepare(selected.attachment, &owner).unwrap();
+            assert!(prepared.exists());
+
+            let pause = if mode == "manual_pause_before" {
+                let manual = music.command(Action::Toggle).unwrap();
+                targets.submitted(manual);
+                music_state.paused = true;
+                assert!(music.observe(music_id, music_state));
+                targets.observe(music_id, music.phase(), &[Receipt::Applied(manual)]);
+                assert_eq!(targets.playing_target(), None);
+                None
+            } else {
+                let cmd = music.command(Action::Toggle).unwrap();
+                assert!(targets.interrupt(cmd));
+                music_state.paused = true;
+                assert!(music.observe(music_id, music_state));
+                targets.observe(music_id, music.phase(), &[Receipt::Applied(cmd)]);
+                assert_eq!(targets.pause_state(cmd), PauseState::Confirmed);
+                Some(cmd)
+            };
+
+            let mut clip = Player::default();
+            let clip_id = clip.open(prepared.to_path_buf()).unwrap().id();
+            targets.selected(clip_id);
+            assert!(clip.observe(clip_id, State::default()));
+            targets.observe(clip_id, clip.phase(), &[]);
+            assert_eq!(targets.target(), Some(clip_id));
+
+            if mode == "manual_pause_during" {
+                let cmd = clip.command(Action::Toggle).unwrap();
+                targets.submitted(cmd);
+                if let Some(original) = pause {
+                    targets.abandon(original);
+                }
+                assert!(clip.observe(
+                    clip_id,
+                    State {
+                        paused: true,
+                        ..State::default()
+                    }
+                ));
+                targets.observe(clip_id, clip.phase(), &[Receipt::Applied(cmd)]);
+            }
+
+            // Return from attachment restores exact post occurrence and attachment.
+            feed.edit(feed.version(), Edit::Prepend, &mut panes)
+                .unwrap();
+            let restored_idx = panes[0].back(&feed, selected, &origin).unwrap();
+            assert_eq!(feed.rows()[restored_idx].occurrence, selected.occurrence);
+            assert_eq!(
+                panes[0].locator(&feed).unwrap().attachment,
+                selected.attachment
+            );
+            assert_eq!(panes[0].restore(&feed), Ok(restored_idx));
+
+            owner.cancel();
+            assert!(clip.close());
+            targets.retire(clip_id);
+            drop(prepared);
+
+            match (mode, pause) {
+                ("auto_resume", Some(cmd)) => {
+                    assert!(targets.resume(cmd));
+                    let restore = music.command(Action::Toggle).unwrap();
+                    targets.resuming(restore);
+                    music_state.paused = false;
+                    assert!(music.observe(music_id, music_state));
+                    targets.observe(music_id, music.phase(), &[Receipt::Applied(restore)]);
+                    assert_eq!(music.phase(), Phase::Playing);
+                    assert_eq!(targets.target(), Some(music_id));
+                }
+                ("manual_pause_during", Some(cmd)) => {
+                    assert!(!targets.resume(cmd));
+                    assert_eq!(music.phase(), Phase::Paused);
+                }
+                ("manual_pause_before", None) => {
+                    assert_eq!(music.phase(), Phase::Paused);
+                    assert_eq!(targets.playing_target(), None);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(music.state().position, Duration::from_secs(19));
+            let Some(QueueAction::Open(next)) = music.step_queue(QueueStep::Next) else {
+                panic!("music queue lost");
+            };
+            assert_eq!(next.path(), std::path::Path::new("music-b.wav"));
+        }
     }
 }

@@ -13,17 +13,16 @@ use crate::profile::{
 use futures::executor::block_on;
 use iris_app::AudioTrack;
 #[cfg(test)]
-use iris_base::{
-    fs_util::new_file::{NewFile, PendingFile, checkpoint_digest, content_sha256},
-    text::has_control_or_bidi,
-};
+use iris_base::fs_util::new_file::{NewFile, PendingFile, checkpoint_digest, content_sha256};
+use iris_base::text::has_control_or_bidi;
 #[cfg(test)]
 use iris_data::ProfileMode;
+use iris_plugin_host::highlights::{Capability, ErrorCode};
 #[cfg(test)]
 use iris_plugin_host::{
     grants::{Access, Requester},
     highlights::{
-        Capability, ErrorCode, Host, Invocation,
+        Host, Invocation,
         study::{LocalPlan, LocalTranscription, ProcessedBlock},
     },
     jobs::{Error, Journal},
@@ -47,8 +46,8 @@ pub(super) struct LocalProvider {
     pub license: String,
 }
 
-#[cfg(test)]
 impl LocalProvider {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validated(
         id: impl Into<String>,
         version: impl Into<String>,
@@ -65,7 +64,11 @@ impl LocalProvider {
                 && trimmed.chars().count() <= max
                 && !has_control_or_bidi(trimmed)
         };
-        if !valid_text(&id, 80) || !valid_text(&version, 32) || !valid_text(&license, 128) {
+        if !valid_text(&id, 80)
+            || !valid_text(&version, 32)
+            || !valid_text(&license, 128)
+            || sha256 == [0; 32]
+        {
             return Err(ErrorCode::InvalidArgument);
         }
         Ok(Self {
@@ -104,18 +107,30 @@ pub(super) enum Phase {
     Idle,
     Running,
     Paused,
-    #[cfg(test)]
     Completed,
     Cancelled,
 }
 
+/// Track-bound monotonic generation token attached to every local
+/// transcription run. Switching audio tracks, reordering the track list
+/// (changing `AudioTrack::revision`), cancelling, or starting a new run bumps
+/// `generation` so late callbacks from prior runs fail closed with zero state
+/// mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TrackGeneration {
+    pub track: Option<AudioTrack>,
+    pub generation: u64,
+}
+
 /// Host-owned study-panel controller for explicit local transcription tasks.
 /// Bound to the active local audio track and media PTS; resilient to seek and
-/// playback speed changes, while invalidating cleanly on audio track switches.
+/// playback speed changes, while invalidating cleanly on audio track switches
+/// or track-list reorders.
 pub(super) struct Controller {
     provider: Option<LocalProvider>,
     phase: Phase,
     bound_track: Option<AudioTrack>,
+    generation: u64,
     confirmed_pts_ms: Option<i64>,
     segments: usize,
 }
@@ -126,8 +141,16 @@ impl Controller {
             provider: None,
             phase: Phase::Idle,
             bound_track: audio_track,
+            generation: 1,
             confirmed_pts_ms: None,
             segments: 0,
+        }
+    }
+
+    pub(super) fn current_generation(&self) -> TrackGeneration {
+        TrackGeneration {
+            track: self.bound_track,
+            generation: self.generation,
         }
     }
 
@@ -145,8 +168,14 @@ impl Controller {
                 }
                 out
             }
-            #[cfg(test)]
-            Phase::Completed => vec![Control::ExportSrt, Control::Start],
+            Phase::Completed => {
+                let mut out = Vec::new();
+                if self.segments > 0 {
+                    out.push(Control::ExportSrt);
+                }
+                out.push(Control::Start);
+                out
+            }
         }
     }
 
@@ -161,10 +190,36 @@ impl Controller {
             Phase::Idle => "已选本地转写模型，待手动开始，音频仅在本机处理。",
             Phase::Running => "正在按媒体时间轴本地转写当前音轨，快进或倍速不会中断进度。",
             Phase::Paused => "本地转写已暂停，保留已确认进度，可随时继续或导出 SRT。",
-            #[cfg(test)]
             Phase::Completed => "本地转写已完成，可通过原生保存对话框分块导出 SRT。",
             Phase::Cancelled => "本地转写已取消或因切换音轨重置，请重新确认后开始。",
         })
+    }
+
+    pub(super) fn status_detail(&self, authorized: bool) -> Option<String> {
+        let base = self.status_line(authorized)?;
+        let mut notes = Vec::new();
+        if let Some(provider) = &self.provider {
+            notes.push(format!("模型 {} {}", provider.id, provider.version));
+        }
+        if let Some(track) = self.current_generation().track {
+            notes.push(format!(
+                "音轨 {}/{} · 修订 {}",
+                track.ordinal, track.count, track.revision
+            ));
+        }
+        if let Some(pts_ms) = self.confirmed_pts_ms
+            && matches!(
+                self.phase,
+                Phase::Running | Phase::Paused | Phase::Completed
+            )
+        {
+            notes.push(format!("已确认 {} 段 · {} ms", self.segments, pts_ms));
+        }
+        if notes.is_empty() {
+            Some(base.to_owned())
+        } else {
+            Some(format!("{base}（{}）", notes.join(" · ")))
+        }
     }
 
     pub(super) fn apply(
@@ -172,16 +227,25 @@ impl Controller {
         action: Control,
         current_track: Option<AudioTrack>,
     ) -> &'static str {
-        if self.phase != Phase::Idle && self.bound_track != current_track {
+        if self.bound_track != current_track {
+            let active = self.phase != Phase::Idle;
             self.reset_on_track_change(current_track);
-            return "音轨已切换，原本地转写任务已取消，请重新开始。";
+            if active {
+                return "音轨已切换，原本地转写任务已取消，请重新开始。";
+            }
         }
         match action {
-            Control::Start => {
+            Control::Start
+                if matches!(
+                    self.phase,
+                    Phase::Idle | Phase::Cancelled | Phase::Completed
+                ) =>
+            {
                 if self.provider.is_none() {
                     return "尚未选择已核验的本地转写模型，未启动任务，也没有上传任何音频。";
                 }
                 self.bound_track = current_track;
+                self.generation = self.generation.saturating_add(1);
                 self.phase = Phase::Running;
                 self.confirmed_pts_ms = Some(0);
                 self.segments = 0;
@@ -193,21 +257,25 @@ impl Controller {
             }
             Control::Resume if self.phase == Phase::Paused => {
                 if self.provider.is_none() {
+                    self.generation = self.generation.saturating_add(1);
                     self.phase = Phase::Cancelled;
+                    self.confirmed_pts_ms = None;
+                    self.segments = 0;
                     return "本地转写模型不可用，已取消恢复。";
                 }
                 self.phase = Phase::Running;
                 "已按已确认的媒体时间点继续本地转写。"
             }
             Control::Cancel if matches!(self.phase, Phase::Running | Phase::Paused) => {
+                self.generation = self.generation.saturating_add(1);
                 self.phase = Phase::Cancelled;
+                self.confirmed_pts_ms = None;
+                self.segments = 0;
                 "已取消本地转写任务。"
             }
-            #[cfg(test)]
-            Control::ExportSrt if self.phase == Phase::Completed && self.segments > 0 => {
-                "请通过原生保存对话框选择尚不存在的 .srt 文件，按 16 KiB 分块写入。"
-            }
-            Control::ExportSrt if self.phase == Phase::Paused && self.segments > 0 => {
+            Control::ExportSrt
+                if matches!(self.phase, Phase::Paused | Phase::Completed) && self.segments > 0 =>
+            {
                 "请通过原生保存对话框选择尚不存在的 .srt 文件，按 16 KiB 分块写入。"
             }
             _ => "当前状态下无法执行该本地转写操作。",
@@ -218,39 +286,83 @@ impl Controller {
         if self.bound_track == current_track {
             return false;
         }
+        self.generation = self.generation.saturating_add(1);
         let interrupted = matches!(self.phase, Phase::Running | Phase::Paused);
         self.bound_track = current_track;
-        if interrupted {
+        if interrupted || self.phase == Phase::Completed {
             self.phase = Phase::Cancelled;
             self.confirmed_pts_ms = None;
+            self.segments = 0;
         }
         interrupted
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn select_provider(&mut self, provider: LocalProvider) {
+        if self.provider.as_ref() == Some(&provider) {
+            return;
+        }
+        if matches!(
+            self.phase,
+            Phase::Running | Phase::Paused | Phase::Completed
+        ) {
+            self.generation = self.generation.saturating_add(1);
+            self.phase = Phase::Cancelled;
+            self.confirmed_pts_ms = None;
+            self.segments = 0;
+        }
         self.provider = Some(provider);
     }
 
-    #[cfg(test)]
     pub(super) fn phase(&self) -> Phase {
         self.phase
     }
 
     #[cfg(test)]
-    pub(super) fn record_progress(&mut self, pts_ms: i64, segments: usize, completed: bool) {
-        if self.phase == Phase::Running {
-            self.confirmed_pts_ms = Some(pts_ms);
-            self.segments = segments;
-            if completed {
-                self.phase = Phase::Completed;
-            }
+    pub(super) fn confirmed_pts_ms(&self) -> Option<i64> {
+        self.confirmed_pts_ms
+    }
+
+    #[cfg(test)]
+    pub(super) fn segments(&self) -> usize {
+        self.segments
+    }
+
+    /// Rejects any late background callback from a prior track, reordered track
+    /// generation, or inactive/regressed task with `Err(ErrorCode::StaleHandle)`
+    /// (or `Err(ErrorCode::RangeInvalid)` for negative PTS) and zero state mutation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn confirm_progress(
+        &mut self,
+        expected: TrackGeneration,
+        current_track: Option<AudioTrack>,
+        pts_ms: i64,
+        segments: usize,
+        completed: bool,
+    ) -> Result<(), ErrorCode> {
+        if expected != self.current_generation()
+            || current_track != self.bound_track
+            || self.provider.is_none()
+            || self.phase != Phase::Running
+        {
+            return Err(ErrorCode::StaleHandle);
         }
+        if pts_ms < 0 {
+            return Err(ErrorCode::RangeInvalid);
+        }
+        if self.confirmed_pts_ms.is_some_and(|prev| pts_ms < prev) || segments < self.segments {
+            return Err(ErrorCode::StaleHandle);
+        }
+        self.confirmed_pts_ms = Some(pts_ms);
+        self.segments = segments;
+        if completed {
+            self.phase = Phase::Completed;
+        }
+        Ok(())
     }
 
     /// Seek and playback speed changes do not disturb a PTS-anchored local
     /// transcription task as long as the audio track identity is unchanged.
-    #[cfg(test)]
     pub(super) fn observe_playback_seek_or_speed(
         &mut self,
         current_track: Option<AudioTrack>,
@@ -267,7 +379,7 @@ impl Controller {
 /// unless all three capabilities (`SubtitleTranslate`, `NetHttp`,
 /// `UploadSelection`) are granted and the user explicitly approved the exact
 /// recipient, byte count, and paid-service disclosure.
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct CloudTranslationApproval {
     pub recipient: String,
     pub bytes: usize,
@@ -275,7 +387,7 @@ pub(super) struct CloudTranslationApproval {
     pub capabilities: Vec<Capability>,
 }
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn request_cloud_translation(
     approval: Option<&CloudTranslationApproval>,
     recipient: &str,
@@ -295,6 +407,7 @@ pub(super) fn request_cloud_translation(
         .all(|cap| approval.capabilities.contains(cap))
         || !approval.paid_service_acknowledged
         || approval.recipient.trim().is_empty()
+        || has_control_or_bidi(&approval.recipient)
         || approval.recipient != recipient
         || approval.bytes != payload.len()
         || payload.is_empty()

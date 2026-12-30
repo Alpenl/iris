@@ -175,10 +175,10 @@ python3 -B scripts/test_timeline_probe.py -v
 
 ```sh
 cargo test --locked --offline -p iris-plugin-host --lib highlights::study::
-cargo test --locked --offline -p iris --features devtools --bin iris -- ui::study::transcription:: profile::journal::
+cargo test --locked --offline -p iris --bin iris -- ui::study::transcription:: profile::journal::
 ```
 
-逐字节核对 SRT 的两段区间为 250–300 和 1500–1550 毫秒。撤权、旧会话、队列已满和同名文件被抢占时不覆盖目标。测试只恢复已确认的进度，未发布的字幕须重新选择目标。普通版没有此转写入口。真实语音模型、拒绝云翻译和写入结果未知时的处理按[验收行](ACCEPTANCE.md#m0-6h)另验。
+逐字节核对 SRT 的两段区间为 250–300 和 1500–1550 毫秒，并核对普通构建中已转正的音轨绑定代次（`TrackGeneration`）、`Controller::confirm_progress` 对旧音轨/重排修订/过期代次/回退进度的 `ErrorCode::StaleHandle` 零修改拒收，以及 `study_tick` 中定位与倍速保活、切轨与重排即时取消。撤权、旧会话、队列已满和同名文件被抢占时不覆盖目标。测试只恢复已确认的进度，未发布的字幕须重新选择目标；默认未显式选定已核验本地模型时不启动转写且绝不自动切云。真实语音识别模型、在线云翻译授权及写入结果未知时的端到端处理按[验收行](ACCEPTANCE.md#m0-6h)另验。
 
 分隔线前规定重写版的检查方法。分隔线后的[主线测试与历史记录](#主线测试与历史记录)保留 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 收录的实测、命令和限制。历史结果只对记录中的版本和环境有效。下列检查是工程目标，实际可运行的命令见[开发手册](DEVELOPMENT.md)。
 
@@ -562,6 +562,78 @@ python -B scripts/probe_batch3_plugins.py all `
 - 临时探针密钥对与测试签名仅作隔离演练，不授予正式信任，也不能替代[验收表](ACCEPTANCE.md)的正式签收。
 - **Linux 尚未在本地验证**（待在独立 Linux X11 / Wayland 会话与 Landlock / seccomp-bpf `iris-pdf-worker` 环境下补齐实测）。
 
+#### 认证 WebDAV、V03 单控件变更与 V10 联合场景探针
+
+Batch 4 新增三份纯 Python 标准库验证脚本（[认证 WebDAV 与冻结交接探针](../scripts/probe_batch4_webdav_v02.py)、[V03 与 V10 联合探针](../scripts/probe_batch4_v03_v10.py)及[离线单测套件](../scripts/test_probe_batch4.py)），均直接驱动**普通构建**的 `iris`、普通 `iris` 测试可执行文件、`iris-pdf-worker` 与 `iris-cli`（零 `devtools`、零修改实时工作树）。先运行离线单测校验探针逻辑与协议反例：
+
+```sh
+python3 -B -m unittest scripts.test_probe_batch4
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_probe_batch4.py
+```
+
+1. **V02 认证只读 WebDAV 与 M3-2j / V04 冻结交接（`scripts/probe_batch4_webdav_v02.py`）**：
+   - 内置真实本机回环 WebDAV 服务（`LoopbackWebDavServer`，也可通过 `serve` 子命令独立启动），覆盖 RFC 7617 Basic 与 RFC 7616 Digest（`SHA-256`、`MD5`、`multi`、单调 `nc` 防重放与 `stale=true` nonce 轮换），匿名或错密一律返回 `401` + `WWW-Authenticate`；`PROPFIND Depth: 1` 零后缀预筛返回 80 页合成 PDF（`manual.pdf`）、无后缀 `%PDF-`（`opaque-pdf`）与未知格式（默认 `deck.cards` 或 `--extra-file`/`--external-file`）；`GET` 校验 `Range` + `If-Match` + 强 `ETag` + `Cache-Control: no-store`，并审计零密码泄露与断开/撤权后零后续请求。
+   - `freeze-handoff`（拒绝仓库内 `--out`）在仓外准备 M3-2j / V04 规定的五项冻结输入（`host`、`sdk`、`webdav`、`author_tools`、`public_reference`），静态拦截一切宿主内部源码路径并写出 `FROZEN-INPUTS.json`；`verify-frozen` 挑战前后重新计算全部五项输入摘要并校验逐字节一致。
+   - `verify-webdav` 以真实 Basic + Digest 回环服务驱动普通 `iris`、`ui::plugins::viewers::execution::tests::probe_batch4_external_webdav_v02` 与真实 `iris-pdf-worker`（可选叠加 `--external-package`/`--external-file`/`--external-expect` 验证独立外部作者交付包，Windows 可加 `--windows-uia` 实窗核对 `source-auth-password` 的 UIA `IsPassword=true` 掩码与 `PROPFIND`/撤权审计）。
+2. **V03 单控件变更与 V10 联合场景（`scripts/probe_batch4_v03_v10.py`）**：
+   - `v03`（拒绝仓库内 `--work-dir`）在仓外一次性副本中对 `apps/desktop/src/ui/controls.rs` 做单行纯间距调整（`.px(px(8.))` → `.px(px(10.))`）并离线重编，核对全部公开契约、SDK 源码、参考文档与已签名包摘要 100% 逐字节不变、`api_version`/`min_iris_version`/权限未变（不重复索权）、变更前后行为与签名包执行一致，同时用 3 项破坏性语义反例确认被 `IRIS-PLUGIN-003` 拒收。
+   - `v10` 核对普通构建启动与二进制零 WebView 动态库链接（`otool -L` / `ldd` / 二进制扫描），运行全部 13 项精确 V10 用例（覆盖 `ui::study::transcription::tests::*` 音轨代次与 `StaleHandle` 迟到回调拒收、`ui::feed::clip::tests::*` 离线信息流定位与附件交接、`ui::media_keys::route::tests::*` 后台音乐媒体键归属与自动暂停/恢复及手动暂停保留），并支持叠加 `--pdf-worker` + `--packages-dir` 联跑认证 WebDAV PDF 与 `--windows-uia` 实窗核对原生信息流。
+
+**macOS 端到端命令**（先按上节编译普通 `iris`、`iris-pdf-worker`、`iris-cli`、`DESKTOP_TEST` 并准备 `$packages_dir`，`--out` 与 `--work-dir` 必须位于仓库外）：
+
+```sh
+cargo build --offline --locked -p iris --bin iris -p iris-pdf-worker -p iris-cli
+python3 -B scripts/probe_batch4_webdav_v02.py freeze-handoff \
+  --out "$handoff_dir" \
+  --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
+  --iris-cli "$CARGO_TARGET_DIR/debug/iris-cli" \
+  --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
+  --deno "$(command -v deno)" \
+  --cargo-target-dir "$CARGO_TARGET_DIR"
+python3 -B scripts/probe_batch4_webdav_v02.py verify-frozen --manifest "$handoff_dir/FROZEN-INPUTS.json"
+python3 -B scripts/probe_batch4_webdav_v02.py verify-webdav \
+  --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
+  --desktop-test "$DESKTOP_TEST" \
+  --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
+  --packages-dir "$packages_dir"
+python3 -B scripts/probe_batch4_v03_v10.py v03 \
+  --work-dir "$v03_work_dir" \
+  --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
+  --desktop-test "$DESKTOP_TEST" \
+  --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
+  --packages-dir "$packages_dir" \
+  --cargo-target-dir "$CARGO_TARGET_DIR"
+python3 -B scripts/probe_batch4_v03_v10.py v10 \
+  --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
+  --desktop-test "$DESKTOP_TEST" \
+  --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
+  --packages-dir "$packages_dir"
+```
+
+**Windows Vicon 复验**（使用同一修订编译的普通版 `iris.exe`、桌面测试程序、`iris-pdf-worker.exe` 与复制的 `$packages_dir`，按需传入 `--mpv-lib-dir` 与可选 `--external-package`）：
+
+```powershell
+python -B scripts/probe_batch4_webdav_v02.py verify-webdav `
+  --iris-bin <iris.exe> `
+  --desktop-test <iris-test.exe> `
+  --pdf-worker <iris-pdf-worker.exe> `
+  --packages-dir <COPIED_DIR> `
+  --mpv-lib-dir <MPV_LIB_DIR> `
+  --windows-uia
+python -B scripts/probe_batch4_v03_v10.py v10 `
+  --iris-bin <iris.exe> `
+  --desktop-test <iris-test.exe> `
+  --pdf-worker <iris-pdf-worker.exe> `
+  --packages-dir <COPIED_DIR> `
+  --mpv-lib-dir <MPV_LIB_DIR> `
+  --windows-uia
+```
+
+**验证边界与未覆盖项说明**：
+- **独立 Agent 外部作者净室挑战 ≠ 真实第三方社区作者独立交付**：使用 `freeze-handoff` / `verify-frozen` 仅向隔离 Agent 提供五项冻结公开输入（零宿主内部源码），可尽早检验公开 SDK、CLI、参考文档与冻结宿主的自洽性，但不能替代由真实独立第三方社区作者在仓外独立完成的 [M3-2j](ACCEPTANCE.md#m3-2j) 正式签收。
+- **本机回环认证 WebDAV 探针 ≠ 物理 NAS 实测**：`probe_batch4_webdav_v02.py` 证明真实 HTTP Basic / RFC 7616 Digest 报文与零泄漏/即时撤权路径在可控回环服务上通过；真实局域网/公网 HTTPS、物理 NAS（如 Synology / TrueNAS / Nextcloud / nginx / Apache WebDAV）互操作与系统证书链仍须单独实机复验。
+- **Linux 尚未在本地验证**：Linux X11 / Wayland 会话下的认证 WebDAV、`iris-pdf-worker`（Landlock / seccomp-bpf）、V03/V10 探针与 AT-SPI / Orca 实窗仍待独立 Linux 环境补测。
+
 #### 平台与动图复验
 
 在已核实提交的干净工作树执行 `python3 -B tests/probes/platform/run.py --plan`，按实际平台用 `--target` 采集，报告放在仓库外。开发机配置不能证明最低支持版本和最老机型。
@@ -627,6 +699,7 @@ M0-6a/b/c/f/g/h 在通用环境验证协议和状态，按风险增加真机、�
 1. 作者自行创建、静态检查、测试、打包。记录用时、遇到的阻碍、需要的答疑及实际依赖。复核者在另一干净环境用同一发行包验证。
 2. 在固定宿主中先确认来源能列出该资源，新增插件后实测打开、定位、撤权、关闭、重新启用与卸载。核对既有来源和宿主仍可用，用户作品仍可导出。
 3. 对比前后摘要与调用记录。若必须改宿主、SDK 或来源，调用未公开接口、扩大无关权限或依赖私下补充的关键协议，保留失败。修正契约或文档后重新冻结，再用另一项未适配样本复试。
+4. 交付与演练须严格区分三类证据边界：使用 [probe_batch4_webdav_v02.py](../scripts/probe_batch4_webdav_v02.py)（`freeze-handoff` / `verify-frozen` / `verify-webdav`）发起的**独立 Agent 净室挑战**仅检验冻结公开输入完备性，不能替代**真实第三方社区作者**独立构建交付；本机回环 Basic/Digest 服务不能替代**物理 NAS / 真实公网 HTTPS WebDAV** 实测；未在本机运行的平台（如当前本地尚未验证的 Linux X11/Wayland）一律标明待验。
 
 [M3-2e](ACCEPTANCE.md#m3-2e) 使用原生合成信息流验证附件、媒体键和会话恢复。无网页环境时也要通过独立作者挑战。[M3-2m](ACCEPTANCE.md#m3-2m) 先复核 M0-6d 的证据，解决已知阻碍后再验正式网页能力。三端实测 GLB 旋转、键盘和读屏、外部纹理拒绝、导航回收、撤权与缺环境降级，Linux 两种会话分开取证。
 

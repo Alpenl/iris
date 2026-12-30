@@ -202,7 +202,7 @@ fn http_case(reply: Reply) {
             destination: HttpDestination::ConfirmedLocal(addr),
             size: bytes.len() as u64,
             etag: "\"selected\"",
-            authorization: None,
+            auth: crate::resources::HttpAuth::Anonymous,
         },
     )
     .unwrap()

@@ -41,7 +41,7 @@ fn source(addr: SocketAddr, path: &str, size: usize, id: ResourceId) -> ReadSour
             url: &format!("http://{addr}/vod/{path}"),
             size: size as u64,
             etag: "\"approved\"",
-            authorization: None,
+            auth: crate::resources::HttpAuth::Anonymous,
         },
     )
     .unwrap()
@@ -318,7 +318,7 @@ fn no_manifest_request_for_wrong_purpose_range_mode_or_unapproved_origin() {
                 destination: HttpDestination::ConfirmedLocal(addr),
                 size: MANIFEST.len() as u64,
                 etag: "\"approved\"",
-                authorization: Some("test-only"),
+                auth: crate::resources::HttpAuth::basic("user", "test-only").unwrap(),
             },
         );
         if mode == ProfileMode::Normal {

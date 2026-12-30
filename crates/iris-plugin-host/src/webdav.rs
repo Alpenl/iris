@@ -5,8 +5,10 @@ mod listing;
 #[cfg(test)]
 mod tests;
 
+pub use iris_base::net::http_auth::{AuthError, HttpAuth as WebDavAuth, SecretString};
 use iris_base::net::http_client::{
-    HttpCancel, NetworkScope, Request, open_stream_once, read_bounded,
+    HttpCancel, HttpClientError, HttpProxyMode, NetworkScope, Request, http_request_target,
+    open_stream_hop, read_bounded, validate_header_pairs,
 };
 use iris_core::ProfileMode;
 use std::{
@@ -23,6 +25,7 @@ const MAX_XML_BYTES: usize = 32 << 20;
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Error {
     Address,
+    AuthRequired,
     Denied,
     Limit,
     Response,
@@ -88,15 +91,31 @@ impl Folder {
         })
     }
 
-    /// Worker only. A single Depth 1 exchange. No fallback to a broader
-    /// collection, no redirect, cookies, credential discovery or partial page.
+    /// Worker only. Anonymous Depth 1 exchange; delegates to [`Self::list_authenticated`].
     pub fn list(
         &self,
         scope: &NetworkScope,
         cancel: &HttpCancel,
         expires: Instant,
     ) -> Result<Vec<Entry>, Error> {
-        if scope.source() != &self.url {
+        self.list_authenticated(scope, &WebDavAuth::Anonymous, false, cancel, expires)
+    }
+
+    /// Worker only. A single Depth 1 exchange (plus at most one RFC 7616 Digest
+    /// or Basic `401` challenge-response retry on the exact same approved scope).
+    /// No fallback to a broader collection, no redirect, cookies, credential
+    /// discovery, suffix filtering, or partial page.
+    pub fn list_authenticated(
+        &self,
+        scope: &NetworkScope,
+        auth: &WebDavAuth,
+        allow_local_http_auth: bool,
+        cancel: &HttpCancel,
+        expires: Instant,
+    ) -> Result<Vec<Entry>, Error> {
+        if scope.source() != &self.url
+            || !auth.scheme_allowed(self.url.scheme(), allow_local_http_auth)
+        {
             return Err(Error::Denied);
         }
         let deadline = expires.min(Instant::now() + Duration::from_secs(60));
@@ -108,14 +127,21 @@ impl Folder {
             }
         };
         live()?;
-        let headers = BTreeMap::from([
+        let mut headers = BTreeMap::from([
             ("Depth".into(), "1".into()),
             (
                 "Content-Type".into(),
                 "application/xml; charset=utf-8".into(),
             ),
         ]);
-        let mut stream = open_stream_once(
+        let preemptive = auth.preemptive_header().map_err(|_| Error::Denied)?;
+        let sent_basic = preemptive.is_some();
+        if let Some(preemptive) = preemptive {
+            validate_header_pairs(std::iter::once(("Authorization", preemptive.as_str())))
+                .map_err(|_| Error::Denied)?;
+            headers.insert("Authorization".into(), preemptive);
+        }
+        let mut stream = open_stream_hop(
             Request {
                 method: "PROPFIND",
                 url: self.url.clone(),
@@ -127,10 +153,49 @@ impl Folder {
             cancel,
             deadline,
         )
-        .map_err(|_| Error::Transport)?;
+        .map_err(|err| match err.downcast_ref::<HttpClientError>() {
+            Some(HttpClientError::Cancelled) => Error::Cancelled,
+            Some(HttpClientError::Denied) => Error::Denied,
+            _ => Error::Transport,
+        })?;
+
+        if stream.status == 401 && auth.is_authenticated() && !sent_basic {
+            let www_auth = stream.headers.get("www-authenticate").cloned();
+            drop(stream);
+            live()?;
+            let Some(www_auth) = www_auth else {
+                return Err(Error::AuthRequired);
+            };
+            let request_uri = http_request_target(&self.url, &HttpProxyMode::Direct);
+            let retry_auth = auth
+                .respond_to_challenge(&www_auth, "PROPFIND", &request_uri, 1)
+                .map_err(|_| Error::AuthRequired)?;
+            validate_header_pairs(std::iter::once(("Authorization", retry_auth.as_str())))
+                .map_err(|_| Error::Denied)?;
+            headers.insert("Authorization".into(), retry_auth);
+            stream = open_stream_hop(
+                Request {
+                    method: "PROPFIND",
+                    url: self.url.clone(),
+                    headers: &headers,
+                    body: Some(PROPERTIES),
+                    range: None,
+                },
+                scope,
+                cancel,
+                deadline,
+            )
+            .map_err(|err| match err.downcast_ref::<HttpClientError>() {
+                Some(HttpClientError::Cancelled) => Error::Cancelled,
+                Some(HttpClientError::Denied) => Error::Denied,
+                _ => Error::Transport,
+            })?;
+        }
+
         match stream.status {
             207 => {}
-            401 | 403 | 300..=399 => return Err(Error::Denied),
+            401 => return Err(Error::AuthRequired),
+            403 | 300..=399 => return Err(Error::Denied),
             _ => return Err(Error::Response),
         }
         if stream.headers.get("content-length").is_some_and(|value| {

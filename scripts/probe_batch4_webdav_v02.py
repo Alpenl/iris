@@ -1,0 +1,1764 @@
+#!/usr/bin/env python3
+"""Real-protocol WebDAV (V02) and frozen external-author handoff (M3-2j / V04) probe harness.
+
+Pure Python standard library only (runs identically on macOS Python 3 and
+Windows Vicon embedded Python 3.12). Reuses the RFC 8032 Ed25519 signer and
+ordinary-build helpers from `scripts/probe_batch3_plugins.py`.
+
+Features:
+  - Real loopback HTTP WebDAV server supporting HTTP Basic (RFC 7617) and
+    HTTP Digest (RFC 7616 SHA-256 and MD5 with `qop="auth"`, `nonce`,
+    strictly-increasing `nc`, `opaque`, and `stale=true` nonce rotation).
+  - Strict `401 Unauthorized` + `WWW-Authenticate` on unauthenticated or bad
+    credentials; `PROPFIND Depth: 1` returning an 80-page synthetic valid PDF,
+    an unknown-format file (`.cards` / `--extra-file` / `--external-file`),
+    and an extensionless `%PDF-` file with ZERO suffix filtering.
+  - `GET` with `Range`, `If-Match`, strong `ETag`, `Cache-Control: no-store`,
+    and structured request/auth audit log asserting ZERO plaintext password
+    leakage in URLs/paths/logs and ZERO fetches after disconnect/revoke.
+
+Subcommands:
+  freeze-handoff  Stage the 5 prescribed M3-2j/V04 frozen inputs outside the
+                  repo (zero host internal source code) and write
+                  `FROZEN-INPUTS.json` with exact SHA-256 digests.
+  verify-frozen   Re-hash all 5 frozen inputs against `FROZEN-INPUTS.json`
+                  to prove byte-identity before & after the external challenge.
+  verify-webdav   Exercise the real loopback Basic + Digest WebDAV servers
+                  against the ordinary desktop binary/test binary and real
+                  `iris-pdf-worker` (plus optional `--external-package` and
+                  optional `--windows-uia` check).
+  serve           Run a standalone loopback authenticated WebDAV server.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+from threading import Lock, Thread
+import time
+from urllib.parse import quote, unquote
+from xml.sax.saxutils import escape as xml_escape
+import zipfile
+
+if __package__:
+    from . import probe_batch3_plugins as b3
+else:
+    import probe_batch3_plugins as b3
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Exact 5 prescribed M3-2j / V04 frozen input categories.
+FROZEN_INPUT_CATEGORIES: tuple[str, ...] = (
+    "host",
+    "sdk",
+    "webdav",
+    "author_tools",
+    "public_reference",
+)
+
+# Paths that must NEVER appear inside a staged external-author handoff directory.
+FORBIDDEN_INTERNAL_SEGMENTS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "apps",
+        "iris-app",
+        "iris-base",
+        "iris-core",
+        "iris-data",
+        "iris-media",
+        "iris-mpv",
+        "iris-plugin-host",
+        "iris-script",
+        "iris-updater",
+    }
+)
+
+DEFAULT_UNKNOWN_FILENAME = "deck.cards"
+DEFAULT_UNKNOWN_BYTES = (
+    b"IRISCARDS1\n"
+    b"TITLE: External Format Deck\n"
+    b"CARD: 1 | First synthetic unknown-format card\n"
+    b"CARD: 2 | Second synthetic unknown-format card\n"
+)
+
+WEBDAV_EXTERNAL_PROBE_TEST = "ui::plugins::viewers::execution::tests::probe_batch4_external_webdav_v02"
+
+
+# ---------------------------------------------------------------------------
+# Deterministic 80-page synthetic PDF (exact port of
+# `tests/probes/pdf_component/fixture.rs::sample`) so `iris-pdf-worker`
+# renders pages 3 & 80 cleanly (2048x1024, page 2 rotated 90 deg -> 1024x2048)
+# without reading any system fonts.
+# ---------------------------------------------------------------------------
+def _pdf_stream(data: str) -> str:
+    encoded = data.encode("ascii")
+    return f"<< /Length {len(encoded)} >>\nstream\n{data}endstream"
+
+
+def _pdf_font(start: int) -> tuple[str, list[str]]:
+    glyphs: list[tuple[int, str, list[int]]] = [
+        (ord(" "), "space", [0, 0, 0, 0, 0, 0, 0]),
+        (ord("0"), "zero", [14, 17, 19, 21, 25, 17, 14]),
+        (ord("1"), "one", [4, 12, 4, 4, 4, 4, 14]),
+        (ord("2"), "two", [14, 17, 1, 2, 4, 8, 31]),
+        (ord("3"), "three", [30, 1, 1, 14, 1, 1, 30]),
+        (ord("4"), "four", [2, 6, 10, 18, 31, 2, 2]),
+        (ord("5"), "five", [31, 16, 16, 30, 1, 1, 30]),
+        (ord("6"), "six", [14, 16, 16, 30, 17, 17, 14]),
+        (ord("7"), "seven", [31, 1, 2, 4, 8, 8, 8]),
+        (ord("8"), "eight", [14, 17, 17, 14, 17, 17, 14]),
+        (ord("9"), "nine", [14, 17, 17, 15, 1, 1, 14]),
+        (ord("P"), "P", [30, 17, 17, 30, 16, 16, 16]),
+        (ord("a"), "a", [0, 0, 14, 1, 15, 17, 15]),
+        (ord("e"), "e", [0, 0, 14, 17, 31, 16, 14]),
+        (ord("g"), "g", [0, 14, 17, 17, 15, 1, 14]),
+    ]
+    procedures: list[str] = []
+    encoding: list[str] = []
+    unicode_lines = [
+        "/CIDInit /ProcSet findresource begin",
+        "12 dict begin",
+        "begincmap",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+        "/CMapName /Test def",
+        "/CMapType 2 def",
+        "1 begincodespacerange",
+        "<00> <ff>",
+        "endcodespacerange",
+        f"{len(glyphs)} beginbfchar",
+    ]
+    objects: list[str] = []
+    for idx, (code, name, rows) in enumerate(glyphs):
+        procedures.append(f" /{name} {start + idx} 0 R")
+        encoding.append(f" {code} /{name}")
+        unicode_lines.append(f"<{code:02X}> <00{code:02X}>")
+        drawing = ["6 0 0 0 5 7 d1"]
+        for row_idx, bits in enumerate(rows):
+            for x in range(5):
+                if bits & (16 >> x):
+                    drawing.append(f"{x} {6 - row_idx} 1 1 re f")
+        objects.append(_pdf_stream("\n".join(drawing) + "\n"))
+    unicode_lines.extend(
+        [
+            "endbfchar",
+            "endcmap",
+            "CMapName currentdict /CMap defineresource pop",
+            "end",
+            "end",
+        ]
+    )
+    cmap_obj = start + len(objects)
+    objects.append(_pdf_stream("\n".join(unicode_lines) + "\n"))
+    widths = "6 " * 72
+    descriptor = (
+        "<< /Type /FontDescriptor /FontName /IrisProbe /FontBBox [0 0 625 875] "
+        "/Flags 32 /Ascent 875 /Descent -125 /CapHeight 875 /ItalicAngle 0 /StemV 125 >>"
+    )
+    dictionary = (
+        f"<< /Type /Font /Subtype /Type3 /Name /IrisProbe /BaseFont /IrisProbe "
+        f"/FontDescriptor {descriptor} /FontBBox [0 0 5 7] "
+        f"/FontMatrix [0.125 0 0 0.125 0 0] /FirstChar 32 /LastChar 103 "
+        f"/Widths [{widths}] /Resources << >> "
+        f"/CharProcs <<{''.join(procedures)} >> "
+        f"/Encoding << /Type /Encoding /Differences [{''.join(encoding)}] >> "
+        f"/ToUnicode {cmap_obj} 0 R >>"
+    )
+    return dictionary, objects
+
+
+def generate_sample_pdf(count: int = 80) -> bytes:
+    """Generate a valid synthetic PDF matching `tests/probes/pdf_component/fixture.rs`."""
+    if count < 1:
+        raise ValueError("PDF page count must be >= 1")
+    font_dict, extra = _pdf_font(4 + count * 2)
+    pages = "".join(f"{4 + i * 2} 0 R " for i in range(count))
+    objects: list[str] = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count {count} /Kids [{pages}] >>",
+        font_dict,
+    ]
+    for i in range(count):
+        content_obj = 5 + i * 2
+        angle = 90 if i == 1 else 0
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate {angle} "
+            f"/Contents {content_obj} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+        )
+        drawing = "1 0 0 rg 0 50 100 50 re f\n0 0 1 rg 100 0 100 50 re f\n"
+        if i != 0:
+            drawing += f"0 0 0 rg BT /F1 12 Tf 106 72 Td (Page {i + 1}) Tj ET\n"
+        objects.append(_pdf_stream(drawing))
+    objects.extend(extra)
+
+    chunks: list[bytes] = [b"%PDF-1.7\n"]
+    if count == 80:
+        # Force multiple bounded range reads (> 1 MiB) identically to fixture.rs.
+        comment_line = ("%" + ("x" * 126) + "\n").encode("ascii")
+        chunks.append(comment_line * 8192)
+    pdf = bytearray(b"".join(chunks))
+
+    xref_lines = ["0000000000 65535 f \n"]
+    size = len(objects) + 1
+    for index, obj in enumerate(objects, start=1):
+        xref_lines.append(f"{len(pdf):010d} 00000 n \n")
+        pdf.extend(f"{index} 0 obj\n{obj}\nendobj\n".encode("ascii"))
+    startxref = len(pdf)
+    xref_text = "".join(xref_lines)
+    pdf.extend(
+        f"xref\n0 {size}\n{xref_text}trailer\n<< /Size {size} /Root 1 0 R >>\n"
+        f"startxref\n{startxref}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(pdf)
+
+
+# ---------------------------------------------------------------------------
+# Real RFC 7617 Basic + RFC 7616 Digest (SHA-256 & MD5, qop="auth", nc,
+# stale=true nonce rotation) Loopback HTTP WebDAV Server
+# ---------------------------------------------------------------------------
+_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d+)$")
+
+
+def _hash_digest_hex(algorithm: str, data: bytes) -> str:
+    alg = algorithm.upper()
+    if alg in ("SHA-256", "SHA-256-SESS"):
+        return hashlib.sha256(data).hexdigest()
+    if alg in ("MD5", "MD5-SESS"):
+        return hashlib.md5(data).hexdigest()  # noqa: S324 - RFC 7616 interop test only
+    raise ValueError(f"unsupported Digest algorithm: {algorithm}")
+
+
+def parse_digest_auth_header(header: str) -> dict[str, str] | None:
+    """Parse an `Authorization: Digest ...` header into lowercase-keyed params."""
+    stripped = header.strip()
+    if not stripped[:6].lower() == "digest" or (len(stripped) > 6 and stripped[6] not in (" ", "\t")):
+        return None
+    rest = stripped[6:].strip()
+    params: dict[str, str] = {}
+    pos = 0
+    n = len(rest)
+    while pos < n:
+        while pos < n and rest[pos] in (" ", "\t", ","):
+            pos += 1
+        if pos >= n:
+            break
+        eq = rest.find("=", pos)
+        if eq == -1:
+            return None
+        key = rest[pos:eq].strip().lower()
+        if not key or key in params:
+            return None
+        pos = eq + 1
+        while pos < n and rest[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n:
+            return None
+        if rest[pos] == '"':
+            pos += 1
+            buf: list[str] = []
+            closed = False
+            while pos < n:
+                ch = rest[pos]
+                if ch == "\\":
+                    pos += 1
+                    if pos >= n:
+                        return None
+                    buf.append(rest[pos])
+                    pos += 1
+                elif ch == '"':
+                    pos += 1
+                    closed = True
+                    break
+                else:
+                    buf.append(ch)
+                    pos += 1
+            if not closed:
+                return None
+            value = "".join(buf)
+        else:
+            start = pos
+            while pos < n and rest[pos] not in (",", " ", "\t"):
+                pos += 1
+            value = rest[start:pos]
+        params[key] = value
+        while pos < n and rest[pos] in (" ", "\t"):
+            pos += 1
+        if pos < n:
+            if rest[pos] != ",":
+                return None
+            pos += 1
+    return params if params else None
+
+
+def compute_digest_response(
+    *,
+    username: str,
+    password: str,
+    realm: str,
+    method: str,
+    uri: str,
+    nonce: str,
+    algorithm: str = "SHA-256",
+    qop: str | None = "auth",
+    nc: str | None = None,
+    cnonce: str | None = None,
+) -> str:
+    """Compute an RFC 7616 Digest response MAC (SHA-256, SHA-256-sess, MD5, MD5-sess)."""
+    alg = algorithm.upper()
+    ha1 = _hash_digest_hex(alg, f"{username}:{realm}:{password}".encode("utf-8"))
+    if alg.endswith("-SESS"):
+        if not cnonce:
+            raise ValueError("cnonce required for -sess algorithm")
+        ha1 = _hash_digest_hex(alg, f"{ha1}:{nonce}:{cnonce}".encode("utf-8"))
+    ha2 = _hash_digest_hex(alg, f"{method}:{uri}".encode("utf-8"))
+    if qop == "auth":
+        if not nc or not cnonce:
+            raise ValueError("nc and cnonce required for qop=auth")
+        raw = f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode("utf-8")
+    elif qop is None:
+        raw = f"{ha1}:{nonce}:{ha2}".encode("utf-8")
+    else:
+        raise ValueError(f"unsupported qop: {qop}")
+    return _hash_digest_hex(alg, raw)
+
+
+class LoopbackWebDavServer:
+    """Real loopback HTTP WebDAV server supporting RFC 7617 Basic and RFC 7616 Digest."""
+
+    def __init__(
+        self,
+        *,
+        files: dict[str, bytes],
+        auth_mode: str = "digest",
+        username: str = "alice",
+        password: str = "probe-secret",
+        realm: str = "Iris Probe WebDAV",
+        rotate_nonce_after_gets: int | None = None,
+        revoke_marker_path: Path | None = None,
+    ) -> None:
+        if auth_mode not in ("basic", "digest", "digest_md5", "multi"):
+            raise ValueError(f"unsupported auth_mode: {auth_mode}")
+        if not username:
+            raise ValueError("username must be non-empty")
+        self.auth_mode = auth_mode
+        self.username = username
+        self.password = password
+        self.realm = realm
+        self.rotate_nonce_after_gets = rotate_nonce_after_gets
+        self.revoke_marker_path = revoke_marker_path
+
+        self._lock = Lock()
+        self.files: dict[str, bytes] = dict(files)
+        self.etags: dict[str, str] = {name: b3.sha256_bytes(data) for name, data in self.files.items()}
+        self.active_nonces: set[str] = set()
+        self.stale_nonces: set[str] = set()
+        self.opaque: str = secrets.token_hex(16)
+        self.nonce_nc: dict[str, int] = {}
+        self.successful_digest_gets: int = 0
+        self.stale_challenges_sent: int = 0
+        self.nonce_rotations: int = 0
+        self.revoked: bool = False
+        self.post_revoke_requests: list[dict] = []
+        self.audit_log: list[dict] = []
+
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: Thread | None = None
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            raise RuntimeError("server not started")
+        return int(self._server.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/dav/"
+
+    def start(self) -> "LoopbackWebDavServer":
+        if self._server is not None:
+            return self
+        state = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *unused):
+                pass
+
+            def _record(
+                self,
+                *,
+                method: str,
+                path: str,
+                auth_scheme: str | None,
+                authenticated: bool,
+                status: int,
+                range_hdr: str | None = None,
+                stale: bool = False,
+                nc: str | None = None,
+            ) -> None:
+                entry = {
+                    "method": method,
+                    "path": path,
+                    "auth_scheme": auth_scheme,
+                    "authenticated": authenticated,
+                    "status": status,
+                    "range": range_hdr,
+                    "stale_challenge": stale,
+                    "nc": nc,
+                    "url_leaks_secret": bool(state.password and state.password in path),
+                }
+                with state._lock:
+                    state.audit_log.append(entry)
+                    is_revoked = state.revoked or (
+                        state.revoke_marker_path is not None and state.revoke_marker_path.exists()
+                    )
+                    if is_revoked:
+                        state.post_revoke_requests.append(entry)
+
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes,
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                self.send_response(status)
+                if headers:
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if body:
+                    try:
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionError, OSError):
+                        pass
+
+            def _www_authenticate(self, *, stale: bool = False) -> str:
+                if state.auth_mode == "basic":
+                    return f'Basic realm="{state.realm}", charset="UTF-8"'
+                alg = "MD5" if state.auth_mode == "digest_md5" else "SHA-256"
+                with state._lock:
+                    nonce = secrets.token_hex(16)
+                    state.active_nonces.add(nonce)
+                    opaque = state.opaque
+                    if stale:
+                        state.stale_challenges_sent += 1
+                digest_hdr = (
+                    f'Digest realm="{state.realm}", qop="auth", algorithm={alg}, '
+                    f'nonce="{nonce}", opaque="{opaque}"'
+                )
+                if stale:
+                    digest_hdr += ", stale=true"
+                if state.auth_mode == "multi":
+                    return f'{digest_hdr}, Basic realm="{state.realm}", charset="UTF-8"'
+                return digest_hdr
+
+            def _check_auth(self, method: str) -> tuple[bool, str | None, bool, str | None, str | None]:
+                """Returns (ok, scheme, stale_challenge, nc_str, nonce)."""
+                auth = self.headers.get("Authorization")
+                if not auth:
+                    return False, None, False, None, None
+                scheme = auth.strip().split(None, 1)[0].lower()
+
+                if scheme == "basic":
+                    if state.auth_mode not in ("basic", "multi"):
+                        return False, "basic", False, None, None
+                    parts = auth.strip().split(None, 1)
+                    if len(parts) != 2:
+                        return False, "basic", False, None, None
+                    try:
+                        decoded = base64.b64decode(parts[1].strip(), validate=True).decode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        return False, "basic", False, None, None
+                    expected = f"{state.username}:{state.password}"
+                    ok = hmac.compare_digest(decoded, expected)
+                    return ok, "basic", False, None, None
+
+                if scheme == "digest":
+                    if state.auth_mode not in ("digest", "digest_md5", "multi"):
+                        return False, "digest", False, None, None
+                    params = parse_digest_auth_header(auth)
+                    if not params:
+                        return False, "digest", False, None, None
+                    expected_alg = "MD5" if state.auth_mode == "digest_md5" else "SHA-256"
+                    alg = params.get("algorithm", "MD5").upper()
+                    if alg != expected_alg:
+                        return False, "digest", False, None, None
+                    if params.get("username") != state.username:
+                        return False, "digest", False, params.get("nc"), params.get("nonce")
+                    if params.get("realm") != state.realm:
+                        return False, "digest", False, params.get("nc"), params.get("nonce")
+                    if params.get("uri") != self.path:
+                        return False, "digest", False, params.get("nc"), params.get("nonce")
+                    if params.get("qop", "").lower() != "auth":
+                        return False, "digest", False, params.get("nc"), params.get("nonce")
+                    nc_str = params.get("nc", "")
+                    cnonce = params.get("cnonce", "")
+                    nonce = params.get("nonce", "")
+                    response = params.get("response", "")
+                    if not (
+                        re.fullmatch(r"[0-9a-fA-F]{8}", nc_str)
+                        and cnonce
+                        and nonce
+                        and response
+                    ):
+                        return False, "digest", False, nc_str, nonce
+                    with state._lock:
+                        opaque = state.opaque
+                        is_active = nonce in state.active_nonces
+                        is_stale = nonce in state.stale_nonces
+                    if params.get("opaque") != opaque:
+                        return False, "digest", False, nc_str, nonce
+
+                    expected_resp = compute_digest_response(
+                        username=state.username,
+                        password=state.password,
+                        realm=state.realm,
+                        method=method,
+                        uri=self.path,
+                        nonce=nonce,
+                        algorithm=alg,
+                        qop="auth",
+                        nc=nc_str,
+                        cnonce=cnonce,
+                    )
+                    mac_ok = hmac.compare_digest(response.lower(), expected_resp.lower())
+                    if not mac_ok:
+                        return False, "digest", False, nc_str, nonce
+
+                    if not is_active:
+                        # Valid credentials against a rotated previous nonce -> RFC 7616 stale=true!
+                        return False, "digest", is_stale, nc_str, nonce
+
+                    nc_val = int(nc_str, 16)
+                    if nc_val <= 0:
+                        return False, "digest", False, nc_str, nonce
+                    with state._lock:
+                        prev_nc = state.nonce_nc.get(nonce, 0)
+                        if nc_val <= prev_nc:
+                            # Replay of same or lower nc must be rejected.
+                            return False, "digest", False, nc_str, nonce
+                        state.nonce_nc[nonce] = nc_val
+                    return True, "digest", False, nc_str, nonce
+
+                return False, scheme, False, None, None
+
+            def _drain_body(self) -> None:
+                raw_len = self.headers.get("Content-Length")
+                if raw_len:
+                    try:
+                        size = int(raw_len)
+                    except ValueError:
+                        return
+                    if 0 < size <= 65536:
+                        self.rfile.read(size)
+
+            def do_PROPFIND(self):
+                self._drain_body()
+                ok, scheme, stale, nc_str, _nonce = self._check_auth("PROPFIND")
+                if not ok:
+                    hdr = self._www_authenticate(stale=stale)
+                    self._record(
+                        method="PROPFIND",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=False,
+                        status=401,
+                        stale=stale,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(
+                        401,
+                        b"Unauthorized",
+                        {"WWW-Authenticate": hdr, "Cache-Control": "no-store"},
+                    )
+                    return
+
+                if self.path not in ("/dav/", "/dav") or self.headers.get("Depth") != "1":
+                    self._record(
+                        method="PROPFIND",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=True,
+                        status=404,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(404, b"Not Found", {"Cache-Control": "no-store"})
+                    return
+
+                with state._lock:
+                    snapshot = [(name, len(data), state.etags[name]) for name, data in sorted(state.files.items())]
+
+                rows = []
+                for name, size, etag in snapshot:
+                    href = "/dav/" + quote(name, safe="")
+                    rows.append(
+                        f"<response><href>{xml_escape(href)}</href><propstat><prop>"
+                        f"<getcontentlength>{size}</getcontentlength>"
+                        f'<getetag>"{etag}"</getetag>'
+                        "</prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+                    )
+                body = f'<multistatus xmlns="DAV:">{"".join(rows)}</multistatus>'.encode("utf-8")
+                self._record(
+                    method="PROPFIND",
+                    path=self.path,
+                    auth_scheme=scheme,
+                    authenticated=True,
+                    status=207,
+                    nc=nc_str,
+                )
+                self._send_bytes(
+                    207,
+                    body,
+                    {
+                        "Content-Type": "application/xml; charset=utf-8",
+                        "Cache-Control": "no-store",
+                    },
+                )
+
+            def do_GET(self):
+                range_hdr = self.headers.get("Range")
+                ok, scheme, stale, nc_str, used_nonce = self._check_auth("GET")
+                if not ok:
+                    hdr = self._www_authenticate(stale=stale)
+                    self._record(
+                        method="GET",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=False,
+                        status=401,
+                        range_hdr=range_hdr,
+                        stale=stale,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(
+                        401,
+                        b"Unauthorized",
+                        {"WWW-Authenticate": hdr, "Cache-Control": "no-store"},
+                    )
+                    return
+
+                if not self.path.startswith("/dav/"):
+                    self._record(
+                        method="GET",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=True,
+                        status=404,
+                        range_hdr=range_hdr,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(404, b"Not Found", {"Cache-Control": "no-store"})
+                    return
+
+                name = unquote(self.path[len("/dav/"):])
+                with state._lock:
+                    data = state.files.get(name)
+                    etag = state.etags.get(name)
+                if data is None or etag is None:
+                    self._record(
+                        method="GET",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=True,
+                        status=404,
+                        range_hdr=range_hdr,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(404, b"Not Found", {"Cache-Control": "no-store"})
+                    return
+
+                strong_etag = f'"{etag}"'
+                if_match = self.headers.get("If-Match")
+                if if_match is not None and if_match.strip() != strong_etag:
+                    self._record(
+                        method="GET",
+                        path=self.path,
+                        auth_scheme=scheme,
+                        authenticated=True,
+                        status=412,
+                        range_hdr=range_hdr,
+                        nc=nc_str,
+                    )
+                    self._send_bytes(412, b"Precondition Failed", {"Cache-Control": "no-store"})
+                    return
+
+                total = len(data)
+                if range_hdr is not None:
+                    match = _RANGE_RE.fullmatch(range_hdr.strip())
+                    if not match:
+                        self._record(
+                            method="GET",
+                            path=self.path,
+                            auth_scheme=scheme,
+                            authenticated=True,
+                            status=416,
+                            range_hdr=range_hdr,
+                            nc=nc_str,
+                        )
+                        self._send_bytes(416, b"Range Not Satisfiable", {"Cache-Control": "no-store"})
+                        return
+                    start = int(match.group(1))
+                    end = int(match.group(2))
+                    if start > end or end >= total:
+                        self._record(
+                            method="GET",
+                            path=self.path,
+                            auth_scheme=scheme,
+                            authenticated=True,
+                            status=416,
+                            range_hdr=range_hdr,
+                            nc=nc_str,
+                        )
+                        self._send_bytes(416, b"Range Not Satisfiable", {"Cache-Control": "no-store"})
+                        return
+                    chunk = data[start : end + 1]
+                    status = 206
+                    resp_headers = {
+                        "ETag": strong_etag,
+                        "Cache-Control": "no-store",
+                        "Content-Range": f"bytes {start}-{end}/{total}",
+                    }
+                else:
+                    chunk = data
+                    status = 200
+                    resp_headers = {
+                        "ETag": strong_etag,
+                        "Cache-Control": "no-store",
+                    }
+
+                if scheme == "digest" and used_nonce:
+                    with state._lock:
+                        state.successful_digest_gets += 1
+                        if (
+                            state.rotate_nonce_after_gets is not None
+                            and state.successful_digest_gets == state.rotate_nonce_after_gets
+                            and used_nonce in state.active_nonces
+                        ):
+                            state.active_nonces.remove(used_nonce)
+                            state.stale_nonces.add(used_nonce)
+                            state.nonce_rotations += 1
+
+                self._record(
+                    method="GET",
+                    path=self.path,
+                    auth_scheme=scheme,
+                    authenticated=True,
+                    status=status,
+                    range_hdr=range_hdr,
+                    nc=nc_str,
+                )
+                self._send_bytes(status, chunk, resp_headers)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def rotate_all_nonces(self) -> int:
+        with self._lock:
+            count = len(self.active_nonces)
+            self.stale_nonces.update(self.active_nonces)
+            self.active_nonces.clear()
+            if count:
+                self.nonce_rotations += 1
+            return count
+
+    def mark_revoked(self) -> None:
+        with self._lock:
+            self.revoked = True
+
+    def snapshot_audit(self) -> dict:
+        with self._lock:
+            log = list(self.audit_log)
+            post_revoke = list(self.post_revoke_requests)
+            return {
+                "auth_mode": self.auth_mode,
+                "total_requests": len(log),
+                "unauthorized_401_count": sum(1 for r in log if r["status"] == 401),
+                "propfind_207_count": sum(1 for r in log if r["method"] == "PROPFIND" and r["status"] == 207),
+                "get_206_count": sum(1 for r in log if r["method"] == "GET" and r["status"] == 206),
+                "stale_challenges_sent": self.stale_challenges_sent,
+                "nonce_rotations": self.nonce_rotations,
+                "post_revoke_request_count": len(post_revoke),
+                "url_secret_leaks": sum(1 for r in log if r["url_leaks_secret"]),
+                "audit_log": log,
+            }
+
+    def assert_no_secret_leakage(self, extra_texts: tuple[str, ...] = ()) -> None:
+        snap = self.snapshot_audit()
+        if snap["url_secret_leaks"] != 0:
+            raise RuntimeError("plaintext password leaked into WebDAV request URL/path")
+        serialized_log = json.dumps(snap["audit_log"], sort_keys=True)
+        if self.password and self.password in serialized_log:
+            raise RuntimeError("plaintext password leaked into WebDAV audit log")
+        for idx, text in enumerate(extra_texts):
+            if self.password and self.password in text:
+                raise RuntimeError(f"plaintext password leaked into captured output #{idx}")
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def __enter__(self) -> "LoopbackWebDavServer":
+        return self.start()
+
+    def __exit__(self, *unused) -> None:
+        self.stop()
+
+
+# ---------------------------------------------------------------------------
+# M3-2j / V04: Freeze & Verify the 5 Prescribed External-Author Handoff Inputs
+# ---------------------------------------------------------------------------
+def _copy_filtered_tree(src: Path, dst: Path, *, skip_dirs: frozenset[str]) -> None:
+    if not src.is_dir():
+        raise FileNotFoundError(f"missing source directory: {src}")
+    for current, subdirs, files in os.walk(src):
+        subdirs[:] = sorted(d for d in subdirs if d not in skip_dirs)
+        rel_dir = Path(current).relative_to(src)
+        target_dir = dst / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in sorted(files):
+            if name in (".DS_Store",):
+                continue
+            src_file = Path(current) / name
+            if src_file.is_symlink():
+                raise ValueError(f"refusing symlink in frozen handoff input: {src_file}")
+            dst_file = target_dir / name
+            shutil.copy2(src_file, dst_file)
+
+
+def _hash_directory_tree(root: Path) -> tuple[dict[str, str], str]:
+    """Deterministically hash all files under `root` (rejects symlinks)."""
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError(f"frozen input directory missing or symlinked: {root}")
+    files: dict[str, str] = {}
+    for current, subdirs, names in os.walk(root):
+        subdirs.sort()
+        for sub in subdirs:
+            if (Path(current) / sub).is_symlink():
+                raise ValueError(f"unexpected symlink directory inside frozen input: {Path(current) / sub}")
+        for name in sorted(names):
+            path = Path(current) / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"unexpected non-regular entry inside frozen input: {path}")
+            rel = path.relative_to(root).as_posix()
+            files[rel] = b3.sha256_file(path)
+    if not files:
+        raise ValueError(f"frozen input directory is empty: {root}")
+    hasher = hashlib.sha256()
+    for rel, digest in sorted(files.items()):
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(digest.encode("ascii"))
+        hasher.update(b"\n")
+    return files, hasher.hexdigest()
+
+
+def _assert_zero_host_internals(staged_root: Path) -> None:
+    for path in staged_root.rglob("*"):
+        parts = set(path.relative_to(staged_root).parts)
+        forbidden = parts & FORBIDDEN_INTERNAL_SEGMENTS
+        if forbidden:
+            raise RuntimeError(
+                f"host internal source path leaked into external-author freeze: "
+                f"{path.relative_to(staged_root).as_posix()} ({sorted(forbidden)})"
+            )
+
+
+def _git_head_commit(repo_root: Path) -> str | None:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def freeze_handoff(
+    out_dir: Path,
+    *,
+    iris_bin: Path,
+    iris_cli: Path,
+    deno_bin: Path | None = None,
+    cargo_target_dir: Path | None = None,
+    pdf_worker: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict:
+    """Stage the 5 prescribed M3-2j / V04 frozen inputs OUTSIDE the repo and write FROZEN-INPUTS.json."""
+    repo_root = repo_root.resolve(strict=True)
+    out_dir = out_dir.resolve()
+    if out_dir == repo_root or out_dir.is_relative_to(repo_root):
+        raise ValueError(f"--out must be OUTSIDE the repository checkout ({repo_root}), got: {out_dir}")
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError(f"--out must be a new or empty directory: {out_dir}")
+
+    iris_bin = iris_bin.resolve(strict=True)
+    iris_cli = iris_cli.resolve(strict=True)
+    if deno_bin is not None:
+        deno_bin = deno_bin.resolve(strict=True)
+    if pdf_worker is not None:
+        pdf_worker = pdf_worker.resolve(strict=True)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    skip_build = frozenset({"target", "__pycache__", "node_modules", ".git"})
+
+    # 1. `host`: frozen ordinary host binary (and sibling pdf-worker if present/provided)
+    host_dir = out_dir / "host"
+    host_dir.mkdir()
+    shutil.copy2(iris_bin, host_dir / iris_bin.name)
+    worker_src = pdf_worker
+    if worker_src is None:
+        worker_name = "iris-pdf-worker.exe" if iris_bin.suffix.lower() == ".exe" else "iris-pdf-worker"
+        sibling = iris_bin.parent / worker_name
+        if sibling.is_file():
+            worker_src = sibling
+    if worker_src is not None:
+        shutil.copy2(worker_src, host_dir / worker_src.name)
+        worker_digest = b3.sha256_file(worker_src)
+        (host_dir / "iris-pdf-worker.sha256").write_text(
+            f"{worker_digest}  {worker_src.name}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    # 2. `sdk`: public `crates/iris-api`, `crates/iris-plugin-sdk`, standalone workspace shim,
+    #    licenses, and public `tools/cli/templates` (ZERO host internal source code!)
+    sdk_dir = out_dir / "sdk"
+    sdk_dir.mkdir()
+    _copy_filtered_tree(repo_root / "crates/iris-api", sdk_dir / "crates/iris-api", skip_dirs=skip_build)
+    _copy_filtered_tree(
+        repo_root / "crates/iris-plugin-sdk", sdk_dir / "crates/iris-plugin-sdk", skip_dirs=skip_build
+    )
+    _copy_filtered_tree(repo_root / "tools/cli/templates", sdk_dir / "templates", skip_dirs=skip_build)
+    for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
+        notice_src = repo_root / notice
+        if notice_src.is_file():
+            shutil.copy2(notice_src, sdk_dir / notice)
+    # Standalone virtual workspace manifest so external Rust/Wasm authors can compile against
+    # `sdk/crates/iris-plugin-sdk` completely outside the Iris repo without host internals.
+    (sdk_dir / "Cargo.toml").write_text(
+        '[workspace]\n'
+        'members = ["crates/iris-api", "crates/iris-plugin-sdk"]\n'
+        'resolver = "2"\n\n'
+        '[workspace.package]\n'
+        'edition = "2024"\n'
+        'rust-version = "1.100"\n'
+        'license = "MIT OR Apache-2.0"\n\n'
+        '[workspace.lints.rust]\n'
+        'unsafe_op_in_unsafe_fn = "deny"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 3. `webdav`: handoff summary & binary digests (host-controlled authenticated WebDAV +
+    #    frozen legacy `Resources/Plugins/iris.webdav.irisplugin` digest; zero host internals!)
+    webdav_dir = out_dir / "webdav"
+    webdav_dir.mkdir()
+    legacy_webdav = repo_root / "Resources/Plugins/iris.webdav.irisplugin"
+    legacy_index = repo_root / "Resources/Plugins/index.json"
+    webdav_summary = {
+        "schema_version": 1,
+        "model": "host-controlled-authenticated-webdav",
+        "auth_protocols": ["anonymous", "rfc7617-basic", "rfc7616-digest-sha256", "rfc7616-digest-md5"],
+        "suffix_filtering": False,
+        "two_step_authorization": True,
+        "credential_leakage_to_viewers": False,
+        "host_binary_name": iris_bin.name,
+        "host_binary_sha256": b3.sha256_file(iris_bin),
+        "legacy_frozen_webdav_archive_sha256": b3.sha256_file(legacy_webdav) if legacy_webdav.is_file() else None,
+        "legacy_frozen_plugins_index_sha256": b3.sha256_file(legacy_index) if legacy_index.is_file() else None,
+        "cargo_target_dir_provided": cargo_target_dir is not None,
+    }
+    (webdav_dir / "webdav-handoff.json").write_text(
+        json.dumps(webdav_summary, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 4. `author_tools`: `iris-cli` binary (and optional Deno metadata/copy)
+    tools_dir = out_dir / "author_tools"
+    tools_dir.mkdir()
+    shutil.copy2(iris_cli, tools_dir / iris_cli.name)
+    tools_meta: dict[str, object] = {
+        "iris_cli": iris_cli.name,
+        "iris_cli_sha256": b3.sha256_file(iris_cli),
+    }
+    if deno_bin is not None:
+        tools_meta["deno_path"] = str(deno_bin)
+        tools_meta["deno_sha256"] = b3.sha256_file(deno_bin)
+    (tools_dir / "tools-manifest.json").write_text(
+        json.dumps(tools_meta, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 5. `public_reference`: `tests/fixtures/sdk/` (including `0.0.10/*.md`, schemas, bindings,
+    #    historical 0.0.3/0.0.9 snapshots) + `tools/cli/README.md`
+    ref_dir = out_dir / "public_reference"
+    ref_dir.mkdir()
+    _copy_filtered_tree(repo_root / "tests/fixtures/sdk", ref_dir / "sdk", skip_dirs=skip_build)
+    shutil.copy2(repo_root / "tools/cli/README.md", ref_dir / "CLI-README.md")
+
+    # Fail closed if any host internal directory slipped into the handoff staging area.
+    _assert_zero_host_internals(out_dir)
+
+    inputs_summary: dict[str, dict] = {}
+    overall_hasher = hashlib.sha256()
+    for category in FROZEN_INPUT_CATEGORIES:
+        files_map, agg_sha = _hash_directory_tree(out_dir / category)
+        inputs_summary[category] = {
+            "aggregate_sha256": agg_sha,
+            "file_count": len(files_map),
+            "files": files_map,
+        }
+        overall_hasher.update(f"{category}:{agg_sha}\n".encode("ascii"))
+
+    manifest = {
+        "schema_version": 1,
+        "repo_commit": _git_head_commit(repo_root),
+        "staging_dir": str(out_dir),
+        "zero_host_internals_verified": True,
+        "overall_sha256": overall_hasher.hexdigest(),
+        "inputs": inputs_summary,
+    }
+    manifest_path = out_dir / "FROZEN-INPUTS.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return {
+        "command": "freeze-handoff",
+        "manifest": str(manifest_path),
+        "overall_sha256": manifest["overall_sha256"],
+        "categories": {
+            cat: {
+                "aggregate_sha256": info["aggregate_sha256"],
+                "file_count": info["file_count"],
+            }
+            for cat, info in inputs_summary.items()
+        },
+        "passed": True,
+    }
+
+
+def verify_frozen(manifest_path: Path) -> dict:
+    """Re-hash all 5 frozen inputs against `FROZEN-INPUTS.json` and fail on any drift."""
+    manifest_path = manifest_path.resolve(strict=True)
+    staged_root = manifest_path.parent
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 1:
+        raise ValueError(f"unsupported FROZEN-INPUTS.json schema_version: {manifest.get('schema_version')!r}")
+
+    expected_inputs = manifest.get("inputs")
+    if not isinstance(expected_inputs, dict) or tuple(sorted(expected_inputs)) != tuple(
+        sorted(FROZEN_INPUT_CATEGORIES)
+    ):
+        raise ValueError(
+            f"FROZEN-INPUTS.json must declare exact 5 categories {sorted(FROZEN_INPUT_CATEGORIES)}, "
+            f"got {sorted(expected_inputs) if isinstance(expected_inputs, dict) else type(expected_inputs).__name__}"
+        )
+
+    _assert_zero_host_internals(staged_root)
+
+    overall_hasher = hashlib.sha256()
+    mismatches: list[str] = []
+    verified_categories: dict[str, dict] = {}
+    for category in FROZEN_INPUT_CATEGORIES:
+        expected = expected_inputs[category]
+        actual_files, actual_agg = _hash_directory_tree(staged_root / category)
+        expected_files = expected["files"]
+        if actual_files != expected_files:
+            missing = sorted(set(expected_files) - set(actual_files))
+            extra = sorted(set(actual_files) - set(expected_files))
+            changed = sorted(
+                k for k in set(expected_files) & set(actual_files) if expected_files[k] != actual_files[k]
+            )
+            mismatches.append(
+                f"{category}: missing={missing[:5]}, extra={extra[:5]}, changed={changed[:5]}"
+            )
+        if actual_agg != expected["aggregate_sha256"]:
+            mismatches.append(
+                f"{category}: aggregate_sha256 expected {expected['aggregate_sha256']} got {actual_agg}"
+            )
+        overall_hasher.update(f"{category}:{actual_agg}\n".encode("ascii"))
+        verified_categories[category] = {
+            "aggregate_sha256": actual_agg,
+            "file_count": len(actual_files),
+            "byte_identical": actual_files == expected_files and actual_agg == expected["aggregate_sha256"],
+        }
+
+    actual_overall = overall_hasher.hexdigest()
+    if actual_overall != manifest.get("overall_sha256"):
+        mismatches.append(
+            f"overall_sha256 expected {manifest.get('overall_sha256')} got {actual_overall}"
+        )
+    if mismatches:
+        raise ValueError("frozen input verification failed:\n  " + "\n  ".join(mismatches))
+
+    return {
+        "command": "verify-frozen",
+        "manifest": str(manifest_path),
+        "overall_sha256": actual_overall,
+        "categories": verified_categories,
+        "all_5_byte_identical": True,
+        "passed": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# External package signing helper (for M3-2j / V04 independent packages)
+# ---------------------------------------------------------------------------
+def inspect_irisplugin_manifest(archive_path: Path) -> dict:
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        if "plugin.json" not in zf.namelist():
+            raise ValueError(f"{archive_path} missing plugin.json")
+        return json.loads(zf.read("plugin.json").decode("utf-8"))
+
+
+def stage_signed_external_package(out_dir: Path, archive_path: Path) -> dict[str, str]:
+    """Sign an independently built `.irisplugin` archive with a disposable RFC 8032 Ed25519 key."""
+    archive_path = archive_path.resolve(strict=True)
+    manifest = inspect_irisplugin_manifest(archive_path)
+    plugin_id = str(manifest.get("id", "")).strip()
+    version = str(manifest.get("version", "")).strip()
+    if not plugin_id or not version:
+        raise ValueError(f"{archive_path}: plugin.json missing id or version")
+    seed = secrets.token_bytes(32)
+    archive_bytes = archive_path.read_bytes()
+    return b3.sign_release(
+        out_dir,
+        seed,
+        plugin_id=plugin_id,
+        version=version,
+        repository=f"external-challenge/{plugin_id.replace('.', '-')}",
+        archive_bytes=archive_bytes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Windows UIA Authenticated WebDAV Smoke Check (optional `--windows-uia`)
+# ---------------------------------------------------------------------------
+WINDOWS_WEBDAV_AUTH_UIA = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$element = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]::Descendants
+$types = [System.Windows.Automation.ControlType]
+$valuePat = [System.Windows.Automation.ValuePattern]::Pattern
+$invokePat = [System.Windows.Automation.InvokePattern]::Pattern
+$player = [Diagnostics.Process]::GetProcessById([int]$env:IRIS_UIA_PID)
+
+function Wait-Window {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($player.HasExited) { throw 'player exited early' }
+        $player.Refresh()
+        if ($player.MainWindowHandle -ne [IntPtr]::Zero) {
+            return $element::FromHandle($player.MainWindowHandle)
+        }
+        Start-Sleep -Milliseconds 60
+    } while ($timer.ElapsedMilliseconds -lt 10000)
+    throw 'timed out waiting for main window'
+}
+
+function Wait-Id($root, $id, $timeoutMs = 10000) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $cond = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, $id)
+    do {
+        if ($player.HasExited) { throw "player exited waiting for $id" }
+        $node = $root.FindFirst($scope, $cond)
+        if ($node -and $node.Current.ProcessId -eq $player.Id) { return $node }
+        Start-Sleep -Milliseconds 70
+    } while ($timer.ElapsedMilliseconds -lt $timeoutMs)
+    throw "timed out waiting for AutomationId: $id"
+}
+
+function Wait-ButtonByPattern($root, $pattern, $timeoutMs = 10000) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
+    do {
+        if ($player.HasExited) { throw "player exited waiting for button $pattern" }
+        foreach ($btn in $root.FindAll($scope, $cond)) {
+            try {
+                if ($btn.Current.ProcessId -eq $player.Id -and
+                    $btn.Current.AutomationId -cmatch '^source-action-[0-9]+$' -and
+                    $btn.Current.Name -cmatch $pattern) {
+                    return $btn
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+        Start-Sleep -Milliseconds 70
+    } while ($timer.ElapsedMilliseconds -lt $timeoutMs)
+    throw "timed out waiting for source button matching: $pattern"
+}
+
+function Invoke-Btn($node) {
+    $node.GetCurrentPattern($invokePat).Invoke()
+}
+
+function Set-Text($node, $text, $waitExact = $true) {
+    $pat = $node.GetCurrentPattern($valuePat)
+    $pat.SetValue($text)
+    if ($waitExact) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($player.HasExited) { throw 'player exited while setting text' }
+            if ($pat.Current.Value -ceq $text) { return }
+            Start-Sleep -Milliseconds 40
+        } while ($timer.ElapsedMilliseconds -lt 5000)
+        throw "timed out waiting for field value update"
+    }
+}
+
+$win = Wait-Window
+$paletteBtn = Wait-Id $win 'open-palette'
+Invoke-Btn $paletteBtn
+$search = Wait-Id $win 'palette-search'
+Set-Text $search 'webdav'
+$sourcesRow = Wait-Id $win 'palette-sources'
+Invoke-Btn $sourcesRow
+
+$addr = Wait-Id $win 'source-address'
+Set-Text $addr $env:IRIS_WEBDAV_URL
+
+# Cycle auth mode from Anonymous -> Auto (Digest preferred)
+$authBtn = Wait-ButtonByPattern $win '^身份验证：|^Auth mode:'
+Invoke-Btn $authBtn
+
+$userField = Wait-Id $win 'source-auth-username'
+$passField = Wait-Id $win 'source-auth-password'
+Set-Text $userField $env:IRIS_WEBDAV_USER
+Set-Text $passField $env:IRIS_WEBDAV_PASS $false
+
+# Wait for password field to reflect masked bullets and NEVER expose plaintext via UIA Name/Value/Text
+$textPat = [System.Windows.Automation.TextPattern]::Pattern
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$maskedOk = $false
+do {
+    if ($player.HasExited) { throw 'player exited waiting for masked password' }
+    $passName = $passField.Current.Name
+    $passVal = ''
+    try { $passVal = $passField.GetCurrentPattern($valuePat).Current.Value } catch {}
+    $passDoc = ''
+    try { $passDoc = $passField.GetCurrentPattern($textPat).DocumentRange.GetText(-1) } catch {}
+    if ($passName -like "*$($env:IRIS_WEBDAV_PASS)*" -or
+        $passVal -like "*$($env:IRIS_WEBDAV_PASS)*" -or
+        $passDoc -like "*$($env:IRIS_WEBDAV_PASS)*") {
+        throw 'CRITICAL: plaintext password exposed in Windows UIA tree'
+    }
+    if ($passVal.Length -eq $env:IRIS_WEBDAV_PASS.Length -or $passDoc.Length -eq $env:IRIS_WEBDAV_PASS.Length) {
+        $maskedOk = $true
+        break
+    }
+    Start-Sleep -Milliseconds 40
+} while ($timer.ElapsedMilliseconds -lt 5000)
+if (-not $maskedOk) {
+    throw 'timed out waiting for masked password bullets in UIA'
+}
+if (-not $passField.Current.IsPassword) {
+    throw 'CRITICAL: source-auth-password must report IsPassword=true in UIA'
+}
+
+Invoke-Btn (Wait-ButtonByPattern $win '^检查地址$|^Check address$')
+Invoke-Btn (Wait-ButtonByPattern $win '^同意只读浏览$|^Approve read-only browse$')
+
+# Verify authenticated listing shows BOTH .pdf AND unknown format (zero suffix filtering)
+$null = Wait-ButtonByPattern $win 'manual\.pdf'
+$null = Wait-ButtonByPattern $win ([regex]::Escape($env:IRIS_WEBDAV_UNKNOWN))
+$null = Wait-Id $win 'source-session-auth-status'
+
+# Disconnect cleanly and assert marker
+Invoke-Btn (Wait-ButtonByPattern $win '^断开$|^Disconnect$')
+$null = Wait-Id $win 'source-address'
+[Console]::WriteLine('webdav-auth-uia-ok')
+"""
+
+
+def find_windows_powershell(env: dict[str, str]) -> str:
+    """Prefer inbox Windows PowerShell 5.1 (guaranteed UIAutomationClient GAC) over pwsh."""
+    sys_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or os.environ.get("SystemRoot")
+    if sys_root:
+        inbox = Path(sys_root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if inbox.is_file():
+            return str(inbox)
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        raise RuntimeError("PowerShell not available for Windows UIA check")
+    return shell
+
+
+def initialize_isolated_profile(
+    iris_bin: Path,
+    profile_dir: Path,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+) -> None:
+    """Initialize an isolated explicit `--profile-dir` before launching ordinary `iris`."""
+    init = subprocess.run(
+        [str(iris_bin), "--profile-dir", str(profile_dir), "--init-profile"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if init.returncode != 0 or "profile initialized" not in init.stdout:
+        raise RuntimeError(
+            f"--init-profile failed (exit {init.returncode}):\n"
+            f"STDOUT:\n{init.stdout}\nSTDERR:\n{init.stderr}"
+        )
+
+
+def run_webdav_windows_uia(
+    iris_bin: Path,
+    *,
+    webdav_url: str,
+    username: str,
+    password: str,
+    unknown_filename: str,
+    mpv_lib_dir: Path | None = None,
+) -> dict:
+    if sys.platform != "win32":
+        raise RuntimeError("--windows-uia requires Windows")
+
+    with tempfile.TemporaryDirectory(prefix="iris-b4-uia-") as tmp:
+        root = Path(tmp).resolve()
+        profile_dir = root / "profile"
+        profile_dir.mkdir(mode=0o700)
+        env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
+        shell = find_windows_powershell(env)
+        initialize_isolated_profile(iris_bin, profile_dir, env=env, cwd=root)
+        proc = subprocess.Popen(
+            [str(iris_bin), "--profile-dir", str(profile_dir)],
+            cwd=profile_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ps_env = dict(
+                env,
+                IRIS_UIA_PID=str(proc.pid),
+                IRIS_WEBDAV_URL=webdav_url,
+                IRIS_WEBDAV_USER=username,
+                IRIS_WEBDAV_PASS=password,
+                IRIS_WEBDAV_UNKNOWN=unknown_filename,
+            )
+            check = subprocess.run(
+                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", WINDOWS_WEBDAV_AUTH_UIA],
+                env=ps_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+            )
+            if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout:
+                raise RuntimeError(
+                    f"Windows UIA authenticated WebDAV check failed (exit {check.returncode}):\n"
+                    f"STDOUT:\n{check.stdout}\nSTDERR:\n{check.stderr}"
+                )
+            if password in check.stdout or password in check.stderr:
+                raise RuntimeError("plaintext password leaked in Windows UIA output")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    return {"windows_uia_authenticated_webdav": True, "password_masked_in_uia": True}
+
+
+# ---------------------------------------------------------------------------
+# Subcommand `verify-webdav`: Real Loopback Basic + Digest WebDAV Verification
+# ---------------------------------------------------------------------------
+def isolated_env_with_mpv(
+    root: Path,
+    *,
+    mpv_lib_dir: Path | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = b3.isolated_env(root, extra)
+    lib_dir = mpv_lib_dir
+    if lib_dir is None and os.environ.get("MPV_LIB_DIR"):
+        candidate = Path(os.environ["MPV_LIB_DIR"])
+        if candidate.is_dir():
+            lib_dir = candidate
+    if lib_dir is None and sys.platform == "darwin" and Path("/opt/homebrew/lib").is_dir():
+        lib_dir = Path("/opt/homebrew/lib")
+    if lib_dir is not None:
+        lib_str = str(lib_dir.resolve())
+        env["MPV_LIB_DIR"] = lib_str
+        if sys.platform == "win32":
+            env["PATH"] = lib_str + os.pathsep + env.get("PATH", "")
+        elif sys.platform == "darwin":
+            prev = env.get("DYLD_LIBRARY_PATH", "")
+            env["DYLD_LIBRARY_PATH"] = f"{lib_str}:{prev}" if prev else lib_str
+    return env
+
+
+def _verify_ordinary_binary_baseline(iris_bin: Path, root: Path, *, mpv_lib_dir: Path | None = None) -> None:
+    env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
+    check = subprocess.run(
+        [str(iris_bin), "--check-startup"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if check.returncode != 0 or "startup ok, idle, closed" not in check.stdout:
+        raise RuntimeError(f"ordinary binary --check-startup failed: {check.stdout} {check.stderr}")
+    dev_reject = subprocess.run(
+        [str(iris_bin), "--dev-profile", str(root)],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    if dev_reject.returncode == 0:
+        raise RuntimeError("ordinary iris binary MUST reject --dev-profile")
+
+
+def verify_webdav(
+    *,
+    iris_bin: Path,
+    desktop_test: Path,
+    pdf_worker: Path,
+    packages_dir: Path,
+    extra_file: Path | None = None,
+    external_package: Path | None = None,
+    external_file: Path | None = None,
+    external_expect: str | None = None,
+    mpv_lib_dir: Path | None = None,
+    windows_uia: bool = False,
+) -> dict:
+    """Exercise REAL loopback Basic + Digest WebDAV servers against ordinary desktop + pdf-worker."""
+    iris_bin = iris_bin.resolve(strict=True)
+    desktop_test = desktop_test.resolve(strict=True)
+    pdf_worker = pdf_worker.resolve(strict=True)
+    packages_dir = packages_dir.resolve(strict=True)
+
+    if external_package is not None:
+        external_package = external_package.resolve(strict=True)
+        if external_file is None or not external_expect:
+            raise ValueError("--external-package requires both --external-file and --external-expect")
+        external_file = external_file.resolve(strict=True)
+    elif external_file is not None or external_expect is not None:
+        raise ValueError("--external-file and --external-expect require --external-package")
+
+    pdf_spec_doc = json.loads((packages_dir / "pdf_probe.json").read_text(encoding="utf-8"))
+    pdf_viewer_spec = pdf_spec_doc["v1"]
+    b3.verify_signed_spec(packages_dir, pdf_viewer_spec)
+    ext_pkg_sha_before = b3.sha256_file(external_package) if external_package is not None else None
+
+    pdf80 = generate_sample_pdf(80)
+    unknown_filename = DEFAULT_UNKNOWN_FILENAME
+    unknown_bytes = DEFAULT_UNKNOWN_BYTES
+    if external_file is not None:
+        unknown_filename = external_file.name
+        unknown_bytes = external_file.read_bytes()
+    elif extra_file is not None:
+        extra_file = extra_file.resolve(strict=True)
+        unknown_filename = extra_file.name
+        unknown_bytes = extra_file.read_bytes()
+
+    served_files = {
+        "manual.pdf": pdf80,
+        "opaque-pdf": pdf80,
+        unknown_filename: unknown_bytes,
+    }
+
+    username = "alice-v02"
+    password = f"V02-Secret-{secrets.token_hex(8)}!"
+    wrong_password = f"Wrong-{secrets.token_hex(8)}!"
+
+    with tempfile.TemporaryDirectory(prefix="iris-b4-webdav-") as tmp:
+        root = Path(tmp).resolve()
+        _verify_ordinary_binary_baseline(iris_bin, root, mpv_lib_dir=mpv_lib_dir)
+
+        external_payload = None
+        if external_package is not None and external_file is not None:
+            ext_stage = root / "external-signed"
+            ext_spec = stage_signed_external_package(ext_stage, external_package)
+            b3.verify_signed_spec(ext_stage, ext_spec)
+            # Use absolute `release_dir` so both `packages_dir.join(&release_dir)`
+            # and `external.packages_dir.join(&release_dir)` resolve cleanly.
+            ext_spec_abs = dict(ext_spec, release_dir=str((ext_stage / ext_spec["release_dir"]).resolve()))
+            external_payload = {
+                "packages_dir": str(ext_stage),
+                "spec": ext_spec_abs,
+                "local_file": str(external_file),
+                "remote_filename": unknown_filename,
+                "expect_substr": external_expect,
+            }
+
+        with (
+            LoopbackWebDavServer(
+                files=served_files,
+                auth_mode="basic",
+                username=username,
+                password=password,
+            ) as basic_srv,
+            LoopbackWebDavServer(
+                files=served_files,
+                auth_mode="digest",
+                username=username,
+                password=password,
+                rotate_nonce_after_gets=1,
+            ) as digest_srv,
+        ):
+            spec_path = root / "webdav_v02_spec.json"
+            probe_spec = {
+                "basic_url": basic_srv.base_url,
+                "digest_url": digest_srv.base_url,
+                "username": username,
+                "password": password,
+                "wrong_password": wrong_password,
+                "pdf_filename": "manual.pdf",
+                "extensionless_pdf_filename": "opaque-pdf",
+                "unknown_filename": unknown_filename,
+                "packages_dir": str(packages_dir),
+                "pdf_viewer": pdf_viewer_spec,
+                "external": external_payload,
+            }
+            spec_path.write_text(json.dumps(probe_spec, indent=2, sort_keys=True), encoding="utf-8")
+
+            env = isolated_env_with_mpv(
+                root,
+                mpv_lib_dir=mpv_lib_dir,
+                extra={
+                    "IRIS_BATCH4_WEBDAV_SPEC": str(spec_path),
+                    "IRIS_PDF_WORKER_BIN": str(pdf_worker),
+                    "IRIS_REQUIRE_PDF_WORKER": "1",
+                },
+            )
+            test_stdout = b3.run_exact_rust_test(
+                desktop_test,
+                WEBDAV_EXTERNAL_PROBE_TEST,
+                env,
+                root,
+            )
+
+            # Immediately mark servers revoked and verify ZERO trailing requests arrive.
+            basic_srv.mark_revoked()
+            digest_srv.mark_revoked()
+            time.sleep(0.15)
+
+            basic_audit = basic_srv.snapshot_audit()
+            digest_audit = digest_srv.snapshot_audit()
+            basic_srv.assert_no_secret_leakage((test_stdout,))
+            digest_srv.assert_no_secret_leakage((test_stdout,))
+
+            # Validate real wire traffic hit BOTH Basic and Digest servers properly.
+            if basic_audit["unauthorized_401_count"] < 1 or basic_audit["propfind_207_count"] < 1 or basic_audit["get_206_count"] < 1:
+                raise RuntimeError(f"Basic WebDAV server did not observe full auth/PROPFIND/GET flow: {basic_audit}")
+            if digest_audit["unauthorized_401_count"] < 2 or digest_audit["propfind_207_count"] < 1 or digest_audit["get_206_count"] < 1:
+                raise RuntimeError(f"Digest WebDAV server did not observe full 401/PROPFIND/GET flow: {digest_audit}")
+            if basic_audit["post_revoke_request_count"] != 0 or digest_audit["post_revoke_request_count"] != 0:
+                raise RuntimeError(
+                    f"unexpected post-revoke WebDAV requests: basic={basic_audit['post_revoke_request_count']} "
+                    f"digest={digest_audit['post_revoke_request_count']}"
+                )
+
+            uia_result = None
+            if windows_uia:
+                with LoopbackWebDavServer(
+                    files=served_files,
+                    auth_mode="digest",
+                    username=username,
+                    password=password,
+                ) as uia_srv:
+                    uia_result = run_webdav_windows_uia(
+                        iris_bin,
+                        webdav_url=uia_srv.base_url,
+                        username=username,
+                        password=password,
+                        unknown_filename=unknown_filename,
+                        mpv_lib_dir=mpv_lib_dir,
+                    )
+                    uia_srv.mark_revoked()
+                    time.sleep(0.15)
+                    uia_audit = uia_srv.snapshot_audit()
+                    uia_srv.assert_no_secret_leakage()
+                    if uia_audit["propfind_207_count"] < 1 or uia_audit["post_revoke_request_count"] != 0:
+                        raise RuntimeError(f"Windows UIA WebDAV audit mismatch: {uia_audit}")
+                    uia_result["propfind_207_count"] = uia_audit["propfind_207_count"]
+
+    # Confirm signed packages remained byte-identical throughout the verification.
+    b3.verify_signed_spec(packages_dir, pdf_viewer_spec)
+    if external_package is not None and b3.sha256_file(external_package) != ext_pkg_sha_before:
+        raise RuntimeError("external package bytes changed during verify-webdav")
+
+    return {
+        "command": "verify-webdav",
+        "ordinary_binary": str(iris_bin),
+        "pdf_worker": str(pdf_worker),
+        "pdf_viewer_sha256": pdf_viewer_spec["sha256_hex"],
+        "unknown_filename": unknown_filename,
+        "external_package_verified": external_package is not None,
+        "external_package_sha256": ext_pkg_sha_before,
+        "basic_server": {
+            "unauthorized_401_count": basic_audit["unauthorized_401_count"],
+            "propfind_207_count": basic_audit["propfind_207_count"],
+            "get_206_count": basic_audit["get_206_count"],
+            "post_revoke_request_count": basic_audit["post_revoke_request_count"],
+            "url_secret_leaks": basic_audit["url_secret_leaks"],
+        },
+        "digest_server": {
+            "unauthorized_401_count": digest_audit["unauthorized_401_count"],
+            "propfind_207_count": digest_audit["propfind_207_count"],
+            "get_206_count": digest_audit["get_206_count"],
+            "stale_challenges_sent": digest_audit["stale_challenges_sent"],
+            "nonce_rotations": digest_audit["nonce_rotations"],
+            "post_revoke_request_count": digest_audit["post_revoke_request_count"],
+            "url_secret_leaks": digest_audit["url_secret_leaks"],
+        },
+        "windows_uia": uia_result,
+        "zero_secret_leaks": True,
+        "passed": True,
+    }
+
+
+def _cmd_serve(args: argparse.Namespace) -> dict:
+    pdf80 = generate_sample_pdf(80)
+    files = {
+        "manual.pdf": pdf80,
+        "opaque-pdf": pdf80,
+        DEFAULT_UNKNOWN_FILENAME: DEFAULT_UNKNOWN_BYTES,
+    }
+    if args.extra_file is not None:
+        extra = args.extra_file.resolve(strict=True)
+        files[extra.name] = extra.read_bytes()
+    with LoopbackWebDavServer(
+        files=files,
+        auth_mode=args.auth_mode,
+        username=args.username,
+        password=args.password,
+        rotate_nonce_after_gets=args.rotate_nonce_after_gets,
+    ) as srv:
+        info = {
+            "url": srv.base_url,
+            "port": srv.port,
+            "auth_mode": srv.auth_mode,
+            "files": sorted(files),
+        }
+        if args.port_file is not None:
+            args.port_file.write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
+        print(json.dumps(info, sort_keys=True), flush=True)
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        return srv.snapshot_audit()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    frz = sub.add_parser("freeze-handoff")
+    frz.add_argument("--out", type=Path, required=True)
+    frz.add_argument("--iris-bin", type=Path, required=True)
+    frz.add_argument("--iris-cli", type=Path, required=True)
+    frz.add_argument("--deno", type=Path, default=None)
+    frz.add_argument("--cargo-target-dir", type=Path, default=None)
+    frz.add_argument("--pdf-worker", type=Path, default=None)
+
+    vfz = sub.add_parser("verify-frozen")
+    vfz.add_argument("--manifest", type=Path, required=True)
+
+    vw = sub.add_parser("verify-webdav")
+    vw.add_argument("--iris-bin", type=Path, required=True)
+    vw.add_argument("--desktop-test", type=Path, required=True)
+    vw.add_argument("--pdf-worker", type=Path, required=True)
+    vw.add_argument("--packages-dir", type=Path, required=True)
+    vw.add_argument("--extra-file", type=Path, default=None)
+    vw.add_argument("--external-package", type=Path, default=None)
+    vw.add_argument("--external-file", type=Path, default=None)
+    vw.add_argument("--external-expect", type=str, default=None)
+    vw.add_argument("--mpv-lib-dir", type=Path, default=None)
+    vw.add_argument("--windows-uia", action="store_true")
+
+    srv = sub.add_parser("serve")
+    srv.add_argument("--auth-mode", choices=("basic", "digest", "digest_md5", "multi"), default="digest")
+    srv.add_argument("--username", default="alice")
+    srv.add_argument("--password", required=True)
+    srv.add_argument("--extra-file", type=Path, default=None)
+    srv.add_argument("--port-file", type=Path, default=None)
+    srv.add_argument("--rotate-nonce-after-gets", type=int, default=None)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "freeze-handoff":
+            summary = freeze_handoff(
+                args.out,
+                iris_bin=args.iris_bin,
+                iris_cli=args.iris_cli,
+                deno_bin=args.deno,
+                cargo_target_dir=args.cargo_target_dir,
+                pdf_worker=args.pdf_worker,
+            )
+        elif args.command == "verify-frozen":
+            summary = verify_frozen(args.manifest)
+        elif args.command == "verify-webdav":
+            summary = verify_webdav(
+                iris_bin=args.iris_bin,
+                desktop_test=args.desktop_test,
+                pdf_worker=args.pdf_worker,
+                packages_dir=args.packages_dir,
+                extra_file=args.extra_file,
+                external_package=args.external_package,
+                external_file=args.external_file,
+                external_expect=args.external_expect,
+                mpv_lib_dir=args.mpv_lib_dir,
+                windows_uia=args.windows_uia,
+            )
+        elif args.command == "serve":
+            summary = _cmd_serve(args)
+        else:
+            parser.error(f"unknown command: {args.command}")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.stderr.write(f"batch4 webdav/v02 probe failed: {error}\n")
+        return 1
+
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

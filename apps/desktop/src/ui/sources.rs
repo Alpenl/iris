@@ -1,6 +1,7 @@
-//! Per-window, one-session source browser. A directory permission permits
-//! listing one level at a time. Opening an individual file needs a second
-//! decision and the viewer sees only its bounded, revocable byte reader.
+//! Per-window, one-session source browser (anonymous or authenticated WebDAV).
+//! A directory permission permits listing one level at a time. Opening an
+//! individual file needs a second decision and the viewer sees only its
+//! bounded, revocable byte reader.
 mod album;
 #[cfg(test)]
 pub(in crate::ui) use album::tests::loopback_album;
@@ -14,6 +15,10 @@ pub(super) use queue::RemoteQueue;
 mod render;
 mod save;
 mod session;
+#[cfg(test)]
+pub(in crate::ui) use session::{
+    Review as TestWebDavReview, Session as TestWebDavSession, tests::auth_loopback,
+};
 
 #[cfg(all(test, feature = "devtools"))]
 #[path = "../../../../tests/probes/webdav_viewer/source.rs"]
@@ -25,17 +30,147 @@ use super::{
 };
 use crate::startup::Mode;
 use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Task, WeakFocusHandle, Window, prelude::*};
-use iris_app::{LoadId, Phase, resources::ReadSource};
+use iris_app::{
+    LoadId, Phase,
+    resources::{ReadSource, related::RelatedSelection, strong_http_revision},
+};
 use iris_base::rt::CancelToken;
-use iris_plugin_host::webdav::{Error, Folder, Target};
+use iris_plugin_host::webdav::{AuthError, Error, Folder, Target, WebDavAuth};
+use render::{AuthField, AuthFieldKind};
 use session::{Review, Session};
 use std::{rc::Rc, time::Instant};
 
 const PAGE: usize = 6;
+const RELATED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum AuthMode {
+    #[default]
+    Anonymous,
+    Auto,
+    Digest,
+    Basic,
+}
+
+impl AuthMode {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Anonymous => Self::Auto,
+            Self::Auto => Self::Digest,
+            Self::Digest => Self::Basic,
+            Self::Basic => Self::Anonymous,
+        }
+    }
+
+    pub(super) fn requires_credentials(self) -> bool {
+        self != Self::Anonymous
+    }
+
+    pub(super) fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Anonymous, false) => "匿名只读",
+            (Self::Anonymous, true) => "Anonymous",
+            (Self::Auto, false) => "自动（优先 Digest）",
+            (Self::Auto, true) => "Auto (Digest preferred)",
+            (Self::Digest, false) => "HTTP Digest",
+            (Self::Digest, true) => "HTTP Digest",
+            (Self::Basic, false) => "HTTP Basic",
+            (Self::Basic, true) => "HTTP Basic",
+        }
+    }
+
+    pub(super) fn button_label(self, english: bool) -> String {
+        if english {
+            format!("Auth mode: {}", self.label(true))
+        } else {
+            format!("身份验证：{}", self.label(false))
+        }
+    }
+
+    pub(super) fn build_auth(
+        self,
+        username: &str,
+        password: &str,
+    ) -> Result<WebDavAuth, AuthError> {
+        match self {
+            Self::Anonymous => Ok(WebDavAuth::Anonymous),
+            Self::Basic => WebDavAuth::basic(username, password),
+            Self::Digest => WebDavAuth::digest(username, password),
+            Self::Auto => WebDavAuth::auto(username, password),
+        }
+    }
+}
+
+struct RelatedCandidate {
+    row: usize,
+    name: String,
+    digest: String,
+    approved: bool,
+}
+
+struct RelatedDraft {
+    listing: (u64, u64),
+    root: usize,
+    candidates: Vec<RelatedCandidate>,
+}
+
+fn sha256_stem(name: &str) -> Option<&str> {
+    let stem = name.split('.').next().unwrap_or(name);
+    (stem.len() == 64
+        && stem
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(stem)
+}
+
+impl RelatedDraft {
+    fn offer(session: &Session, root: usize) -> Option<Self> {
+        if media::Split::offer(session, root).is_some() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for (row, entry) in session.rows().iter().enumerate() {
+            if row == root {
+                continue;
+            }
+            let Target::File {
+                size: Some(size),
+                etag: Some(tag),
+                ..
+            } = &entry.target
+            else {
+                continue;
+            };
+            if *size == 0 || *size > RELATED_MAX_BYTES as u64 || !strong_http_revision(tag) {
+                continue;
+            }
+            let Some(digest) = sha256_stem(&entry.name) else {
+                continue;
+            };
+            candidates.push(RelatedCandidate {
+                row,
+                name: entry.name.clone(),
+                digest: digest.to_owned(),
+                approved: false,
+            });
+            if candidates.len() >= PAGE {
+                break;
+            }
+        }
+        (!candidates.is_empty()).then(|| Self {
+            listing: session.listing_id(),
+            root,
+            candidates,
+        })
+    }
+}
 
 pub(super) struct Panel {
     prior: WeakFocusHandle,
     field: Entity<SingleLine>,
+    auth_mode: AuthMode,
+    username: Entity<AuthField>,
+    password: Entity<AuthField>,
     profile: Option<(u64, u64)>,
     review: Option<Review>,
     direct_review: Option<http_url::DirectReview>,
@@ -43,6 +178,8 @@ pub(super) struct Panel {
     session: Option<Session>,
     offset: usize,
     selected: Option<usize>,
+    related_draft: Option<RelatedDraft>,
+    related_selection: Option<RelatedSelection>,
     save: Option<save::Save>,
     reading: Option<Rc<ReadSource>>,
     media_progress: Option<media::Progress>,
@@ -59,12 +196,16 @@ pub(super) struct Panel {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
     Archive(archive::Action),
+    CycleAuthMode,
     Check,
     CheckDirectUrl,
     Approve,
     ApproveDirectUrl,
     Back,
     Viewers,
+    ChooseRelated,
+    ToggleRelated(usize),
+    ApproveRelated,
     Play,
     ChooseAudio,
     Audio(usize),
@@ -89,6 +230,7 @@ enum Action {
     Refresh,
     Previous,
     Next,
+    SwitchAccount,
     Disconnect,
     Close,
 }
@@ -99,9 +241,15 @@ fn message(error: Error, english: bool) -> &'static str {
         (Error::Address, true) => {
             "Enter a valid HTTPS folder URL. Use IP address and port for local networks."
         }
-        (Error::Denied, false) => "来源拒绝访问或要求跳转。当前仅支持匿名只读访问。",
+        (Error::AuthRequired, false) => {
+            "来源需要身份验证，或凭据无效。请选择验证方式并输入用户名和密码后重试。"
+        }
+        (Error::AuthRequired, true) => {
+            "Authentication required or credentials rejected. Choose an authentication mode and enter username and password."
+        }
+        (Error::Denied, false) => "来源拒绝访问或要求跳转。此来源不支持自动跳转。",
         (Error::Denied, true) => {
-            "Source denied access or requested a redirect. Only anonymous read-only access is supported."
+            "Source denied access or requested a redirect. Automatic redirects are not allowed."
         }
         (Error::Cancelled, false) => "浏览授权已过期或已撤销，请重新确认地址。",
         (Error::Cancelled, true) => {
@@ -134,6 +282,10 @@ impl Panel {
 
     fn disconnect(&mut self) {
         self.cancel_reading();
+        if let Some(related) = self.related_selection.take() {
+            related.cancel();
+        }
+        self.related_draft = None;
         self.split = None;
         if let Some(cancel) = self.direct_cancel.take() {
             cancel.cancel();
@@ -141,12 +293,20 @@ impl Panel {
         self.direct_review = None;
         self.archive = None;
         self.save = None;
-        self.session = None;
+        if let Some(mut session) = self.session.take() {
+            session.revoke();
+        }
         self.deadline = None;
         self.loading = None;
         self.review = None;
         self.selected = None;
         self.offset = 0;
+    }
+
+    fn disconnect_with_ui(&mut self, cx: &mut Context<Desktop>) {
+        self.disconnect();
+        self.password
+            .update(cx, |field, cx| field.clear_and_zero(cx));
     }
 
     fn rebuild(&mut self, cx: &Context<Desktop>) -> FocusHandle {
@@ -175,9 +335,18 @@ impl Panel {
                     save.controls(&mut add);
                 } else if let Some(split) = &self.split {
                     split.controls(&mut add);
+                } else if let Some(draft) = &self.related_draft {
+                    add(Action::Back);
+                    for index in 0..draft.candidates.len() {
+                        add(Action::ToggleRelated(index));
+                    }
+                    add(Action::ApproveRelated);
                 } else if let Some(index) = self.selected {
                     add(Action::Back);
                     add(Action::Viewers);
+                    if !self.manifest_selected() && RelatedDraft::offer(session, index).is_some() {
+                        add(Action::ChooseRelated);
+                    }
                     if media::offered(session, index) {
                         add(Action::Play);
                         if media::Split::offer(session, index).is_some() {
@@ -209,11 +378,13 @@ impl Panel {
                     add(Action::Refresh);
                 }
             }
+            add(Action::SwitchAccount);
             add(Action::Disconnect);
         } else if self.review.is_some() {
             add(Action::Back);
             add(Action::Approve);
         } else {
+            add(Action::CycleAuthMode);
             add(Action::Check);
             add(Action::CheckDirectUrl);
             add(Action::Archive(archive::Action::Pick));
@@ -236,6 +407,17 @@ impl Panel {
         cx.notify();
     }
 
+    fn focus_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Desktop>) {
+        let fallback = self.rebuild(cx);
+        let target = self
+            .controls
+            .iter()
+            .find(|(key, _)| *key == action)
+            .map_or(&fallback, |(_, handle)| handle);
+        window.focus(target, cx);
+        cx.notify();
+    }
+
     fn selection_changed(
         &mut self,
         selection: session::SelectionKey,
@@ -245,6 +427,10 @@ impl Panel {
         if let Some(session) = &mut self.session
             && selection.invalidate(session, &mut self.selected)
         {
+            self.related_draft = None;
+            if let Some(related) = self.related_selection.take() {
+                related.cancel();
+            }
             self.notice = Some("无法确认所选版本，已停止读取。请刷新目录后重新选择。");
             let fallback = self.rebuild(cx);
             let target = self
@@ -261,6 +447,7 @@ impl Panel {
 
     fn return_to_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Desktop>) {
         self.selected = None;
+        self.related_draft = None;
         let fallback = self.rebuild(cx);
         let target = self
             .controls
@@ -294,10 +481,16 @@ impl Desktop {
             .focused(cx)
             .unwrap_or_else(|| self.focus.clone())
             .downgrade();
+        let english = self.appearance.english();
         let field = cx.new(|cx| SingleLine::new(Purpose::Source, cx));
+        let username = cx.new(|cx| AuthField::new(AuthFieldKind::Username, english, cx));
+        let password = cx.new(|cx| AuthField::new(AuthFieldKind::Password, english, cx));
         let mut panel = Panel {
             prior,
             field,
+            auth_mode: AuthMode::Anonymous,
+            username,
+            password,
             profile: self.source_profile(),
             review: None,
             direct_review: None,
@@ -305,6 +498,8 @@ impl Desktop {
             session: None,
             offset: 0,
             selected: None,
+            related_draft: None,
+            related_selection: None,
             save: None,
             archive: None,
             reading: None,
@@ -338,6 +533,12 @@ impl Desktop {
             || self.player.phase() == Phase::Closed
             || profile != panel.profile
         {
+            if let Some(session) = &panel.session
+                && session.is_authenticated()
+            {
+                self.remote_queue.revoke_source(session.id());
+            }
+            panel.disconnect_with_ui(cx);
             let prior = panel.prior.upgrade().unwrap_or_else(|| self.focus.clone());
             self.sources = None;
             window.focus(&prior, cx);
@@ -349,15 +550,94 @@ impl Desktop {
         let mut load = None;
         match action {
             Action::Close => return,
+            Action::CycleAuthMode => {
+                panel.auth_mode = panel.auth_mode.next();
+                if !panel.auth_mode.requires_credentials() {
+                    panel.username.update(cx, |f, cx| f.clear_and_zero(cx));
+                    panel.password.update(cx, |f, cx| f.clear_and_zero(cx));
+                }
+                panel.focus_action(Action::CycleAuthMode, window, cx);
+                return;
+            }
+            Action::SwitchAccount => {
+                if let Some(id) = panel.session.as_ref().map(Session::id) {
+                    self.remote_queue.revoke_source(id);
+                }
+                panel.disconnect_with_ui(cx);
+                panel.username.update(cx, |f, cx| f.clear_and_zero(cx));
+                if !panel.auth_mode.requires_credentials() {
+                    panel.auth_mode = AuthMode::Auto;
+                }
+                panel.notice = Some(a.label(
+                    "已断开当前账号并清除会话凭据。请为新账号输入用户名和密码。",
+                    "Disconnected current account and cleared session credentials. Enter username and password for the new account.",
+                ));
+                let _ = panel.rebuild(cx);
+                let focus = panel.username.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
+            }
             Action::Disconnect => {
                 if let Some(id) = panel.session.as_ref().map(Session::id) {
                     self.remote_queue.revoke_source(id);
                 }
-                panel.disconnect();
+                panel.disconnect_with_ui(cx);
             }
             Action::Archive(command) => {
                 panel.archive_action(command, window, cx);
                 return;
+            }
+            Action::ChooseRelated => {
+                if let (Some(session), Some(root)) = (&panel.session, panel.selected) {
+                    panel.related_draft = RelatedDraft::offer(session, root);
+                }
+            }
+            Action::ToggleRelated(idx) => {
+                if let Some(draft) = &mut panel.related_draft
+                    && let Some(item) = draft.candidates.get_mut(idx)
+                {
+                    item.approved = !item.approved;
+                }
+                panel.focus_action(Action::ToggleRelated(idx), window, cx);
+                return;
+            }
+            Action::ApproveRelated => {
+                let Some(draft) = panel.related_draft.take() else {
+                    return;
+                };
+                let Some(session) = &mut panel.session else {
+                    return;
+                };
+                if draft.listing != session.listing_id() || panel.selected != Some(draft.root) {
+                    panel.notice = Some(a.label(
+                        "目录列表已更新，关联授权已取消。请重新选择。",
+                        "Directory listing changed; related authorization cancelled.",
+                    ));
+                } else {
+                    let deps: Vec<(Option<usize>, String)> = draft
+                        .candidates
+                        .iter()
+                        .map(|item| (item.approved.then_some(item.row), item.digest.clone()))
+                        .collect();
+                    match session.open_related(draft.root, &deps, RELATED_MAX_BYTES) {
+                        Ok(selection) => {
+                            if let Some(old) = panel.related_selection.replace(selection) {
+                                old.cancel();
+                            }
+                            panel.notice = Some(a.label(
+                                "已按逐项选择授予关联资源读取权限。未勾选的同级文件未被授权；断开或到期立即撤销。",
+                                "Granted per-file related resource access for approved items only. Declined siblings remain unauthorized; revoked on disconnect or expiry.",
+                            ));
+                        }
+                        Err(_) => {
+                            panel.notice = Some(a.label(
+                                "无法核对关联资源版本或授权范围，已拒绝。",
+                                "Could not verify related resource revisions or bounds. Denied.",
+                            ));
+                        }
+                    }
+                }
             }
             Action::ChooseAudio => {
                 if let (Some(session), Some(video)) = (&panel.session, panel.selected) {
@@ -384,7 +664,7 @@ impl Desktop {
                         self.present_album(album, window, cx);
                     }
                     Err(error) => {
-                        panel.disconnect();
+                        panel.disconnect_with_ui(cx);
                         panel.notice = Some(message(error, a.english()));
                         panel.mount(window, cx);
                     }
@@ -405,6 +685,7 @@ impl Desktop {
             }
             Action::Stop => {
                 let Some(id) = panel.playing else { return };
+                panel.disconnect_with_ui(cx);
                 self.sources = None;
                 let status = a.label(
                     "已停止点播并断开来源。",
@@ -419,7 +700,38 @@ impl Desktop {
                 if draft.mark.is_some() || draft.error.is_some() {
                     return;
                 }
-                match Review::new(&draft.text) {
+                let review = if panel.auth_mode.requires_credentials() {
+                    let user_field = panel.username.read(cx);
+                    let pass_field = panel.password.read(cx);
+                    if user_field.has_error() || pass_field.has_error() {
+                        return;
+                    }
+                    if user_field.as_str().is_empty() {
+                        panel.notice = Some(a.label(
+                            "请填写用户名，或将身份验证切换为匿名只读。",
+                            "Enter a username, or switch authentication mode to Anonymous.",
+                        ));
+                        panel.mount(window, cx);
+                        return;
+                    }
+                    match panel
+                        .auth_mode
+                        .build_auth(user_field.as_str(), pass_field.as_str())
+                    {
+                        Ok(auth) => Review::with_auth(&draft.text, auth),
+                        Err(_) => {
+                            panel.notice = Some(a.label(
+                                "用户名或密码格式无效（不能包含控制字符或换行，Basic 用户名不能含冒号）。",
+                                "Invalid username or password (no control characters or newlines; Basic usernames cannot contain ':').",
+                            ));
+                            panel.mount(window, cx);
+                            return;
+                        }
+                    }
+                } else {
+                    Review::new(&draft.text)
+                };
+                match review {
                     Ok(review) => panel.review = Some(review),
                     Err(error) => panel.notice = Some(message(error, a.english())),
                 }
@@ -445,6 +757,9 @@ impl Desktop {
                 let Some(review) = panel.review.take() else {
                     return;
                 };
+                // Zero the UI password input immediately once the reviewed credentials
+                // transfer into the session (or if approval fails).
+                panel.password.update(cx, |f, cx| f.clear_and_zero(cx));
                 match review.approve(profile.map_or(0, |p| p.0)) {
                     Ok(session) => {
                         load = Some(session.folder().clone());
@@ -460,7 +775,8 @@ impl Desktop {
                                 if let Some(panel) = &mut host.sources
                                     && panel.session.as_ref().is_some_and(|s| s.id() == id)
                                 {
-                                    panel.disconnect();
+                                    host.remote_queue.revoke_source(id);
+                                    panel.disconnect_with_ui(cx);
                                     panel.notice = Some(message(Error::Cancelled, english));
                                     if host.document.is_none() && host.viewer_picker.is_none() {
                                         panel.mount(window, cx);
@@ -476,6 +792,9 @@ impl Desktop {
                     }
                     Err(error) => panel.notice = Some(message(error, a.english())),
                 }
+            }
+            Action::Back if panel.related_draft.is_some() => {
+                panel.related_draft = None;
             }
             Action::Back if panel.split.is_some() => {
                 if let Some(split) = &mut panel.split
@@ -579,7 +898,9 @@ impl Desktop {
         let request = match session.request(folder) {
             Ok(request) => request,
             Err(error) => {
-                panel.disconnect();
+                let id = session.id();
+                self.remote_queue.revoke_source(id);
+                panel.disconnect_with_ui(cx);
                 panel.notice = Some(message(error, english));
                 panel.mount(window, cx);
                 return;
@@ -610,7 +931,8 @@ impl Desktop {
                 match result {
                     Ok(()) => panel.offset = 0,
                     Err(error) => {
-                        panel.disconnect();
+                        host.remote_queue.revoke_source(id);
+                        panel.disconnect_with_ui(cx);
                         panel.notice = Some(message(error, english));
                     }
                 }
@@ -628,6 +950,8 @@ impl Desktop {
     ) {
         let Some(panel) = &self.sources else { return };
         let field = panel.field.read(cx);
+        let username = panel.username.read(cx);
+        let password = panel.password.read(cx);
         let key = &event.keystroke;
         if key.modifiers.control
             || key.modifiers.platform
@@ -636,14 +960,21 @@ impl Desktop {
         {
             return;
         }
+        let cred_fields = panel.editing() && panel.auth_mode.requires_credentials();
+        let any_input_focused = field.focus.is_focused(window)
+            || (cred_fields
+                && (username.focus.is_focused(window) || password.focus.is_focused(window)));
         match key.key.as_str() {
             "tab" | "f6" => {
-                let handles = panel
-                    .editing()
-                    .then_some(&field.focus)
-                    .into_iter()
-                    .chain(panel.controls.iter().map(|(_, h)| h))
-                    .collect::<Vec<_>>();
+                let mut handles: Vec<&FocusHandle> = Vec::new();
+                if panel.editing() {
+                    handles.push(&field.focus);
+                    if panel.auth_mode.requires_credentials() {
+                        handles.push(&username.focus);
+                        handles.push(&password.focus);
+                    }
+                }
+                handles.extend(panel.controls.iter().map(|(_, h)| h));
                 let n = handles.len();
                 let next = handles
                     .iter()
@@ -661,6 +992,7 @@ impl Desktop {
                     Action::CancelSave
                 } else if panel.review.is_some()
                     || panel.direct_review.is_some()
+                    || panel.related_draft.is_some()
                     || panel.selected.is_some()
                 {
                     Action::Back
@@ -669,7 +1001,7 @@ impl Desktop {
                 };
                 self.source_action(action, window, cx);
             }
-            "enter" if panel.editing() && field.focus.is_focused(window) && !event.is_held => {
+            "enter" if panel.editing() && any_input_focused && !event.is_held => {
                 self.source_action(Action::Check, window, cx);
             }
             // GPUI sends focused button activation once, on key up.

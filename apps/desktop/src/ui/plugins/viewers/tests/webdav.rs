@@ -288,3 +288,333 @@ pub(super) fn exercise(center: &mut PluginCenter, key: Profile) {
     test.changed_version();
     test.cancellation();
 }
+
+#[test]
+fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecycle() {
+    use super::super::execution::tests::{EphemeralVault, install_cards_viewer};
+    use crate::{
+        platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host},
+        ui::{
+            plugins::catalog::Change,
+            sources::{
+                TestWebDavReview,
+                auth_loopback::{AuthWebDavServer, ServerAuthMode},
+            },
+        },
+    };
+    use iris_app::{
+        document::{DocumentError, DocumentView, PageTarget, PageText},
+        resources::ReadPurpose,
+    };
+    use iris_base::fs_util::new_file::content_sha256;
+    use iris_plugin_host::{
+        Capability,
+        webdav::{Error as WebDavError, WebDavAuth},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pdf80 = pdf_fixture::sample(80);
+    let cards = b"CARDS1\nQuantum\nRelativity\n";
+    let opaque_cards = b"CARDS1\nExtensionless Card\n";
+
+    let server = AuthWebDavServer::start(
+        ServerAuthMode::DigestSha256,
+        &[("alice", "alice-pw-80"), ("bob", "bob-pw-80")],
+        &[
+            ("manual80.pdf", &pdf80, "\"p80\""),
+            ("deck.cards", cards, "\"c80\""),
+            ("opaque-deck", opaque_cards, "\"o80\""),
+        ],
+    );
+
+    // 1. Anonymous rejected with 401 -> AuthRequired.
+    let anon = TestWebDavReview::new(&server.dav_url())
+        .unwrap()
+        .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
+        .unwrap();
+    assert_eq!(
+        anon.request(anon.folder().clone()).unwrap().run().err(),
+        Some(WebDavError::AuthRequired)
+    );
+    drop(anon);
+
+    // 2. Authenticated Digest session lists .pdf, .cards, and extensionless with zero suffix filtering.
+    let vault = Arc::new(EphemeralVault::default());
+    let mut session = TestWebDavReview::with_auth(
+        &server.dav_url(),
+        WebDavAuth::digest("alice", "alice-pw-80").unwrap(),
+    )
+    .unwrap()
+    .approve_with_vault(KEY.0, vault.clone())
+    .unwrap();
+    let listing = session
+        .request(session.folder().clone())
+        .unwrap()
+        .run()
+        .unwrap();
+    session.receive(listing).unwrap();
+    assert_eq!(session.rows().len(), 3);
+
+    // 3. Install verified third-party Wasm PDF viewer ("vendor.pdf-reader") + `.cards` viewer.
+    let trust = LocalTrust::default();
+    let pdf_store = install_pdf_viewer(
+        &root,
+        &trust,
+        "0.0.1",
+        PDF_VIEWER_V1,
+        PDF_VIEWER_V1_SHA,
+        &PDF_VIEWER_V1_SIG,
+    )
+    .unwrap();
+    let _cards_store = install_cards_viewer(&root, &trust);
+    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
+    scan(&mut center, &root);
+
+    // Optional live iris-pdf-worker verification (required when IRIS_REQUIRE_PDF_WORKER=1).
+    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let mut cur = exe.parent()?;
+            for _ in 0..5 {
+                let candidate = cur.join(host::WORKER_NAME);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                cur = cur.parent()?;
+            }
+            None
+        });
+    let engine = worker_bin.filter(|p| p.is_file()).map(|worker| {
+        let stage = root.join("pdf-stage-auth");
+        fs::create_dir(&stage).unwrap();
+        let fake_exe = stage.join(if cfg!(windows) { "iris.exe" } else { "iris" });
+        let staged_worker = stage.join(host::WORKER_NAME);
+        fs::write(&fake_exe, b"host").unwrap();
+        fs::copy(&worker, &staged_worker).unwrap();
+        let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
+        fs::write(
+            stage.join(host::DIGEST_NAME),
+            format!("{digest}  {}\n", host::WORKER_NAME),
+        )
+        .unwrap();
+        let installed = host::verify_sibling(&fake_exe).unwrap();
+        PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>)
+    });
+    if engine.is_none() {
+        assert!(
+            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
+            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker binary missing"
+        );
+    }
+
+    // 4. Dual-window reading of the same authenticated WebDAV PDF (pages 3 & 80) through
+    //    the verified installed Wasm PDF viewer plugin (with both PDF & `.cards` viewers
+    //    co-installed), plus opening `.cards` and extensionless `opaque-deck`.
+    let open_auth_pdf = |center: &mut PluginCenter, origin: Origin, window: u64| {
+        let view = center.reserve_viewer(KEY).ok_or(CHANGED)?;
+        let expires = Instant::now() + Duration::from_secs(60);
+        let selection = origin.prepare(KEY.0, view)?.bind(
+            Scope::normal(KEY.0, window, view, 0),
+            expires,
+            &CancelToken::new(),
+        )?;
+        let mut list = Candidates::collect(center, KEY, selection)?;
+        let idx = list
+            .offers
+            .iter()
+            .position(|offer| {
+                offer
+                    .viewer()
+                    .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+            })
+            .ok_or(EMPTY)?;
+        list.row = idx;
+        check_package(
+            list.current(center, KEY).ok_or(CHANGED)?,
+            None,
+            list.selection.input.token(),
+        )?;
+        list.checked = true;
+        let (lease, pending) = list.start(center, KEY, None)?;
+        let ready = futures::executor::block_on(pending.recv()).map_err(|_| CHANGED)?;
+        let displayed = match center.finish_viewer(
+            KEY,
+            &lease,
+            &list.offers[list.row],
+            &list.selection.input,
+            ready,
+        ) {
+            Ok(page) => page,
+            Err(err) => {
+                center.release_activation(&lease.id);
+                return Err(err);
+            }
+        };
+        assert!(matches!(displayed, ViewerResult::Display { .. }));
+        let plugin_lease = center.take_pdf_lease(KEY, &lease, &list.offers[list.row])?;
+        let size = list.selection.input.size();
+        let deadline = list.selection.input.expires().min(plugin_lease.expires);
+        let source = list.selection.take_authorized_source().ok_or(CHANGED)?;
+        Ok::<_, &'static str>((plugin_lease, source, size, deadline))
+    };
+
+    // Open `.cards` and extensionless `opaque-deck` via the co-installed `.cards` viewer.
+    for (row, expected) in [(1usize, "Quantum"), (2usize, "Extensionless Card")] {
+        let file = session.open(row).unwrap();
+        let view = center.reserve_viewer(KEY).unwrap();
+        let selection = Origin::Authorized(file.source, file.title)
+            .prepare(KEY.0, view)
+            .unwrap()
+            .bind(
+                Scope::normal(KEY.0, 290 + row as u64, view, 0),
+                file.expires,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let mut list = Candidates::collect(&center, KEY, selection).unwrap();
+        let idx = list
+            .offers
+            .iter()
+            .position(|offer| offer.owner().id() == "vendor.cards-deck")
+            .unwrap();
+        list.row = idx;
+        check_package(
+            list.current(&center, KEY).unwrap(),
+            None,
+            list.selection.input.token(),
+        )
+        .unwrap();
+        list.checked = true;
+        let (lease, pending) = list.start(&mut center, KEY, None).unwrap();
+        let ready = futures::executor::block_on(pending.recv()).unwrap();
+        let page = center
+            .finish_viewer(
+                KEY,
+                &lease,
+                &list.offers[list.row],
+                &list.selection.input,
+                ready,
+            )
+            .unwrap();
+        let text = presentation::page_text("vendor.cards-deck", "0.0.1", &page).unwrap();
+        assert!(text.contains(expected), "got: {text}");
+        assert!(!text.contains("alice-pw-80"));
+        assert!(center.release_activation(&lease.id));
+    }
+
+    let pdf_a = session.open(0).unwrap();
+    let pdf_b = session.open(0).unwrap();
+    assert_eq!(pdf_a.source.identity().account, session.account());
+    assert_eq!(pdf_b.source.identity().account, session.account());
+    let (lease_a, src_a, size_a, exp_a) = open_auth_pdf(
+        &mut center,
+        Origin::Authorized(pdf_a.source, pdf_a.title),
+        301,
+    )
+    .unwrap();
+    let (lease_b, src_b, size_b, exp_b) = open_auth_pdf(
+        &mut center,
+        Origin::Authorized(pdf_b.source, pdf_b.title),
+        302,
+    )
+    .unwrap();
+    assert!(center.viewer_lease_current(&lease_a));
+    assert!(center.viewer_lease_current(&lease_b));
+    let mut win1 =
+        DocumentView::open(src_a.grant(ReadPurpose::Open, 0..size_a, exp_a).unwrap()).unwrap();
+    let mut win2 =
+        DocumentView::open(src_b.grant(ReadPurpose::Open, 0..size_b, exp_b).unwrap()).unwrap();
+
+    if let Some(engine) = &engine {
+        let render_page = |view: &mut DocumentView, page: u32| {
+            let req = view.request(PageTarget::Number(page))?;
+            let res = engine.render(&req);
+            view.commit(req.finish(res))
+        };
+        if let Err(err) = render_page(&mut win1, 3) {
+            if !(err == DocumentError::Render && host::allow_missing_system_pdf_backend_in_tests())
+            {
+                panic!("authenticated WebDAV PDF page 3 failed: {err:?}");
+            }
+        } else {
+            render_page(&mut win2, 80).unwrap();
+            assert_eq!(win1.page().unwrap().page, 3);
+            assert_eq!(
+                win1.page().unwrap().text,
+                PageText::Extracted("Page 3".into())
+            );
+            assert_eq!(win2.page().unwrap().page, 80);
+            assert_eq!(
+                win2.page().unwrap().text,
+                PageText::Extracted("Page 80".into())
+            );
+        }
+    }
+
+    // 5. Disconnect authenticated WebDAV session -> BOTH windows immediately close/revoke,
+    //    with zero further requests hitting the server.
+    session.revoke();
+    let reqs_after_disconnect = server.request_count();
+    assert!(win1.page().is_none() && win2.page().is_none());
+    assert_eq!(
+        win1.request(PageTarget::First).err(),
+        Some(DocumentError::Read(ReadError::Revoked))
+    );
+    assert_eq!(
+        win2.request(PageTarget::First).err(),
+        Some(DocumentError::Read(ReadError::Revoked))
+    );
+    assert_eq!(server.request_count(), reqs_after_disconnect);
+    assert!(center.release_viewer_lease(&lease_a));
+    assert!(center.release_viewer_lease(&lease_b));
+
+    // 6. Account switch to `bob` + plugin disable / permission revoke / uninstall immediately
+    //    terminates authenticated WebDAV PDF leases.
+    let mut bob = TestWebDavReview::with_auth(
+        &server.dav_url(),
+        WebDavAuth::digest("bob", "bob-pw-80").unwrap(),
+    )
+    .unwrap()
+    .approve_with_vault(KEY.0, vault)
+    .unwrap();
+    let bob_listing = bob.request(bob.folder().clone()).unwrap().run().unwrap();
+    bob.receive(bob_listing).unwrap();
+    let bob_pdf = bob.open(0).unwrap();
+    let (bob_lease, bob_src, _, _) = open_auth_pdf(
+        &mut center,
+        Origin::Authorized(bob_pdf.source, bob_pdf.title),
+        303,
+    )
+    .unwrap();
+    assert!(center.viewer_lease_current(&bob_lease));
+    let snap = center.snapshot(
+        ProfileMode::Normal,
+        Filters::default(),
+        Some(&bob_lease.owner),
+    );
+    assert!(center.apply(
+        ProfileMode::Normal,
+        &snap,
+        Change::Revoke(Capability::ReadSelectedResource)
+    ));
+    assert!(!center.viewer_lease_current(&bob_lease));
+    bob_src.revoke_all();
+    center.release_viewer_lease(&bob_lease);
+
+    let selected = pdf_store.selected("vendor.pdf-reader").unwrap().unwrap();
+    pdf_store.uninstall(&selected).unwrap();
+    scan(&mut center, &root);
+    let blocked_pdf = bob.open(0).unwrap();
+    assert_eq!(
+        open_auth_pdf(
+            &mut center,
+            Origin::Authorized(blocked_pdf.source, blocked_pdf.title),
+            304,
+        )
+        .err(),
+        Some(EMPTY)
+    );
+    center.take_runner().shutdown().unwrap();
+}
