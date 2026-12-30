@@ -9,7 +9,7 @@ use crate::ui::{
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Orientation, Pixels, Role, Window, div, prelude::*, px, rgb, rgba,
+    MouseDownEvent, Orientation, Pixels, Role, Window, div, prelude::*, px, rgba,
 };
 use iris_app::Action;
 use std::{cell::Cell, rc::Rc};
@@ -111,6 +111,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> AnyElement {
         let a = self.appearance;
+        let t = a.tokens();
         let target = self.color_target();
         let state = self.colors.control(target, choice, a);
         if let Choice::Slider(axis) = choice {
@@ -133,7 +134,8 @@ impl Desktop {
                 }
             },
         )
-        .when(selected, |v| v.bg(rgb(a.colors().selected)))
+        .min_h(px((f32::from(t.row_h) + 6.).round()))
+        .when(selected, |v| v.bg(t.selected).border_color(t.accent))
         .into_any_element()
     }
 
@@ -148,7 +150,8 @@ impl Desktop {
     ) -> AnyElement {
         let choice = Choice::Slider(axis);
         let a = self.appearance;
-        let p = a.colors();
+        let t = a.tokens();
+        let enabled = state.enabled();
         let id = choice.id();
         let label = choice.name(a);
         let description = state.reason().unwrap_or_else(|| {
@@ -159,6 +162,7 @@ impl Desktop {
         });
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measured = bounds.clone();
+        let row_h = px((f32::from(t.row_h) + 6.).round());
         let mut row = div()
             .on_children_prepainted(move |children, _, _| {
                 if let Some(track) = children.get(1) {
@@ -178,16 +182,20 @@ impl Desktop {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .px(px(8.))
-            .h(px(a.metrics().row))
+            .px(px(10.))
+            .h(row_h)
+            .rounded(t.r_sm)
             .border_1()
-            .border_color(rgba(0))
-            .text_color(rgb(if state.enabled() { p.text } else { p.dim }))
-            .when(selected, |v| v.bg(rgb(p.selected)))
+            .border_color(if selected { t.accent } else { rgba(0) })
+            .text_size(t.text_md)
+            .text_color(if enabled { t.text } else { t.text_dim })
+            .when(selected, |v| v.bg(t.selected))
+            .when(!enabled, |v| v.opacity(0.55))
             .child(div().w(px(100.)).truncate().child(label));
         if let Some(target) = target {
             let value = axis.value(target.values);
             let progress = (f32::from(value) + 100.) / 200.;
+            let adjusted = value != 0;
             row = row
                 .aria_numeric_value(f64::from(value))
                 .group(id)
@@ -198,13 +206,35 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .h_full()
-                        .child(kit::track(a, id, progress, false)),
+                        .child(kit::track(a, id, progress, enabled)),
                 )
-                .child(div().w(px(42.)).text_right().child(value.to_string()));
+                .child(
+                    div().w(px(48.)).flex().justify_end().child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(t.r_xs)
+                            .bg(if selected { t.surface } else { t.bg })
+                            .border_1()
+                            .border_color(if adjusted { t.accent } else { t.line })
+                            .font_family(a.mono())
+                            .text_size(t.text_xs)
+                            .text_color(if adjusted { t.accent } else { t.text_muted })
+                            .whitespace_nowrap()
+                            .child(value.to_string()),
+                    ),
+                );
         } else {
-            row = row.child(div().flex_1().truncate().child(description));
+            row = row.child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(description),
+            );
         }
-        let Some(target) = target.filter(|_| state.enabled()) else {
+        let Some(target) = target.filter(|_| enabled) else {
             return row
                 .a11y_synthetic_children(move |tree| {
                     tree.parent_node().set_disabled();
@@ -225,8 +255,8 @@ impl Desktop {
         row = row
             .track_focus(focus)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.hover)))
-            .focus_visible(|s| s.border_color(rgb(p.accent)))
+            .when(!selected, |v| v.hover(move |s| s.bg(t.hover)))
+            .focus_visible(move |s| s.border_color(t.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {

@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use gpui::FontWeight;
 use std::ops::Range;
 
 fn display(path: &Path) -> String {
@@ -151,6 +153,7 @@ impl Collection {
         window: &Window,
         cx: &Context<Desktop>,
     ) -> Option<Stateful<Div>> {
+        let t = a.tokens();
         let row = self.records.get(*self.visible.get(index)?)?;
         let offline = if row.available {
             ""
@@ -167,12 +170,11 @@ impl Collection {
         } else {
             ""
         };
-        let title = format!(
-            "{offline}{favorite}{bookmarked}{}",
-            crate::startup::file_title(&row.path)
-        );
+        let file_name = crate::startup::file_title(&row.path);
+        let aria_title = format!("{offline}{favorite}{bookmarked}{file_name}");
         let dir = display(row.path.parent()?);
         let selected = index == self.cursor;
+        let list_focused = self.focus.is_focused(window);
         let node = self.mount.option_node(index);
         let click = self.mount.clone();
         let select = click.clone();
@@ -182,25 +184,70 @@ impl Collection {
                 .id(("library-record", node))
                 .accessibility_id(format!("library-item-{}", row.target.key.content.0))
                 .role(Role::ListBoxOption)
-                .aria_label(format!("{title} · {dir}"))
+                .aria_label(format!("{aria_title} · {dir}"))
                 .aria_selected(selected)
                 .aria_position_in_set(index)
                 .aria_size_of_set(self.visible.len())
-                .when(selected && self.focus.is_focused(window), |el| {
-                    el.aria_active_descendant()
-                })
+                .when(selected && list_focused, |el| el.aria_active_descendant())
+                .relative()
                 .flex()
                 .flex_col()
                 .justify_center()
+                .gap(px(2.))
                 .h(px(ROW_HEIGHT))
-                .px(px(6.))
+                .pl(px(10.))
+                .pr(px(10.))
                 .w_full()
+                .rounded(t.r_sm)
                 .overflow_hidden()
                 .cursor_pointer()
-                .when(selected, |el| el.bg(rgb(HOVER)).text_color(rgb(ACCENT)))
-                .hover(|el| el.bg(rgb(HOVER)))
-                .child(div().truncate().child(title))
-                .child(div().truncate().text_color(rgb(SECONDARY)).child(dir))
+                .when(selected, |el| {
+                    el.bg(t.selected)
+                        .text_color(t.text)
+                        .child(kit::active_accent_bar(t))
+                        .when(list_focused, |el| el.child(kit::kb_focus_ring_overlay(t)))
+                })
+                .when(!selected, |el| {
+                    el.text_color(if row.available {
+                        t.text_muted
+                    } else {
+                        t.text_dim
+                    })
+                    .hover(move |s| s.bg(t.hover).text_color(t.text))
+                })
+                .active(move |s| s.bg(t.selected))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            kit::ellipsis_text(file_name)
+                                .flex_1()
+                                .text_size(t.text_sm)
+                                .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
+                        )
+                        .when(row.favorite, |el| {
+                            el.child(kit::icons::render_px(Glyph::StarFill, px(11.), t.accent))
+                        })
+                        .when(row.bookmarked, |el| {
+                            el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
+                        })
+                        .when(!row.available, |el| {
+                            el.child(kit::badge(a.label("失联", "Offline"), BadgeTone::Danger, t))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .font_family(t.font_mono)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .truncate()
+                        .child(dir),
+                )
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     desktop.collection_select(&click, index, Some(node), window, cx)
                 }))
@@ -213,6 +260,7 @@ impl Collection {
     }
 
     fn listing(&self, a: Appearance, cx: &Context<Desktop>) -> Stateful<Div> {
+        let t = a.tokens();
         let keys = if self.visible.is_empty() {
             if self.records.is_empty() {
                 a.label(
@@ -245,11 +293,34 @@ impl Collection {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .bg(t.surface)
             .border_1()
             .border_color(rgba(0))
-            .focus_visible(|el| el.border_color(rgb(ACCENT)));
+            .focus_visible(move |el| el.border_color(t.accent));
         if self.visible.is_empty() {
-            return options.child(div().p(px(6.)).child(keys));
+            return options.flex().items_center().justify_center().child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(kit::icons::render(
+                        Glyph::Star,
+                        IconSize::Lg,
+                        t.text_faint,
+                        t,
+                    ))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(keys),
+                    ),
+            );
         }
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
@@ -313,36 +384,228 @@ impl Collection {
         }
     }
 
+    fn review_card(&self, decision: &Decision, a: Appearance) -> Div {
+        let t = a.tokens();
+        let note = self.review(decision, a);
+        let is_offline = matches!(decision, Decision::Offline { .. });
+        let accent_col = if is_offline { t.danger } else { t.accent };
+        let path_box = |label: &'static str, value: String| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(t.r_sm)
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.line)
+                        .font_family(t.font_mono)
+                        .text_size(t.text_xs)
+                        .text_color(t.text)
+                        .child(value),
+                )
+        };
+        let card = div()
+            .id("library-review")
+            .role(Role::Status)
+            .aria_label(note.clone())
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p(px(10.))
+            .rounded(t.r_md)
+            .bg(t.bg)
+            .border_1()
+            .border_color(if is_offline { t.danger } else { t.line_strong })
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+
+        let card = match decision {
+            Decision::Offline { group, count, .. } => {
+                let suffix = a.label(
+                    "个可用项目将标为失联。原文件、收藏和播放记录会保留。",
+                    if *count == 1 {
+                        "item will go offline. Files, favorites and progress stay intact."
+                    } else {
+                        "items will go offline. Files, favorites and progress stay intact."
+                    },
+                );
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(kit::icons::render(Glyph::Info, IconSize::Sm, accent_col, t))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(t.text_sm)
+                                .text_color(accent_col)
+                                .child(a.label("将以下目录标记为失联", "Mark this folder offline")),
+                        ),
+                )
+                .child(path_box(a.label("受影响目录", "Folder"), display(group)))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(t.r_sm)
+                        .bg(t.danger_tint)
+                        .border_1()
+                        .border_color(t.danger)
+                        .text_size(t.text_xs)
+                        .text_color(t.text)
+                        .child(format!("{count} {suffix}")),
+                )
+            }
+            Decision::Link(choice) => {
+                let (key, path) = choice.target();
+                if let Some(original) = self.selected().filter(|r| r.target.key == key) {
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(kit::icons::render(Glyph::Link, IconSize::Sm, accent_col, t))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text)
+                                    .child(a.label("核对重新关联", "Confirm relink")),
+                            ),
+                    )
+                    .child(path_box(
+                        a.label("原位置", "Previous location"),
+                        display(&original.path),
+                    ))
+                    .child(path_box(a.label("新位置", "New location"), display(path)))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(t.r_sm)
+                            .bg(t.accent_tint)
+                            .border_1()
+                            .border_color(t.accent)
+                            .text_size(t.text_xs)
+                            .text_color(t.text)
+                            .child(a.label(
+                                "文件内容相符。仅重新关联这一项。",
+                                "Content matches. Relink this item only.",
+                            )),
+                    )
+                } else {
+                    card.child(div().text_size(t.text_sm).text_color(t.danger).child(note))
+                }
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .child(card)
+    }
+
     pub(in crate::ui::gallery) fn render(&self, a: Appearance, cx: &Context<Desktop>) -> Div {
-        let title = format!(
-            "{} · {}  {}",
-            a.label("资料库", "Library"),
-            self.scope.label(a),
-            self.visible.len()
-        );
+        let t = a.tokens();
+        let scope_tone = if self.scope == Scope::All {
+            BadgeTone::Neutral
+        } else if self.scope == Scope::Missing {
+            BadgeTone::Danger
+        } else {
+            BadgeTone::Accent
+        };
         let mut body = div()
             .flex()
             .flex_col()
             .size_full()
-            .p(px(5.))
-            .gap(px(3.))
-            .text_size(px(a.metrics().small.min(14.)))
-            .child(div().flex_none().truncate().w_full().child(title));
-        if let Some(decision) = &self.decision {
-            let note = self.review(decision, a);
-            body = body.child(
+            .bg(t.surface)
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .child(
                 div()
-                    .id("library-review")
-                    .role(Role::Status)
-                    .aria_label(note.clone())
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .child(note),
+                    .flex_none()
+                    .w_full()
+                    .min_h(px(34.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .bg(t.bg)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).bg(t.accent))
+                            .child(
+                                kit::ellipsis_text(a.label("资料库", "Library"))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text),
+                            )
+                            .child(kit::badge(self.scope.label(a), scope_tone, t))
+                            .when(self.bookmarks_only, |el| {
+                                el.child(kit::badge(
+                                    a.label("书签", "Bookmarks"),
+                                    BadgeTone::Accent,
+                                    t,
+                                ))
+                            }),
+                    )
+                    .child(kit::badge(
+                        self.visible.len().to_string(),
+                        BadgeTone::Neutral,
+                        t,
+                    )),
             );
+
+        if let Some(decision) = &self.decision {
+            body = body.child(self.review_card(decision, a));
         } else if self.pending.is_none() {
             body = body.child(self.listing(a, cx));
+        } else {
+            body = body.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(kit::icons::render(
+                        Glyph::Refresh,
+                        IconSize::Lg,
+                        t.text_faint,
+                        t,
+                    )),
+            );
         }
+
         let message = if let Some((zh, en)) = self.status {
             a.label(zh, en)
         } else if self.visible.is_empty() {
@@ -367,26 +630,54 @@ impl Collection {
                     .id("library-status")
                     .role(Role::Status)
                     .aria_label(message)
-                    .text_color(rgb(SECONDARY))
+                    .flex_none()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(t.bg)
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
                     .child(message),
             );
         }
+
+        let mut footer = div()
+            .flex_none()
+            .w_full()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .bg(t.bg)
+            .border_t_1()
+            .border_color(t.line);
         for line in self.buttons.chunks(3) {
-            body = body.child(
-                div()
-                    .flex()
-                    .w_full()
-                    .h(px(26.))
-                    .flex_none()
-                    .gap(px(3.))
-                    .children(line.iter().map(|&(action, ref focus)| {
-                        let (id, caption, label) = self.labels(action, a);
-                        let spoken = if action == LibraryAction::Filter {
-                            format!("{label} · {caption}")
-                        } else {
-                            label.to_owned()
-                        };
-                        let origin = focus.clone();
+            footer = footer.child(div().flex().w_full().flex_none().gap(px(4.)).children(
+                line.iter().map(|&(action, ref focus)| {
+                    let (id, caption, label) = self.labels(action, a);
+                    let spoken = if action == LibraryAction::Filter {
+                        format!("{label} · {caption}")
+                    } else {
+                        label.to_owned()
+                    };
+                    let origin = focus.clone();
+                    let variant = match action {
+                        LibraryAction::Confirm
+                            if matches!(self.decision, Some(Decision::Offline { .. })) =>
+                        {
+                            ButtonVariant::Danger
+                        }
+                        LibraryAction::Confirm | LibraryAction::Open => ButtonVariant::Primary,
+                        LibraryAction::Offline => ButtonVariant::Danger,
+                        LibraryAction::BookmarksFilter if self.bookmarks_only => {
+                            ButtonVariant::Chip
+                        }
+                        _ => ButtonVariant::Secondary,
+                    };
+                    let selected = action == LibraryAction::BookmarksFilter && self.bookmarks_only;
+                    kit::style_button(
                         command_button(
                             format!("library-{id}"),
                             spoken,
@@ -401,23 +692,19 @@ impl Collection {
                                     desktop.collection_action(action, window, cx);
                                 }
                             },
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(rgba(0))
-                        .bg(rgb(HOVER))
-                        .hover(|el| el.text_color(rgb(ACCENT)))
-                        .focus_visible(|el| el.border_color(rgb(ACCENT)))
-                        .child(div().truncate().child(caption))
-                    })),
-            );
+                        ),
+                        ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
+                        t,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .child(div().min_w_0().truncate().child(caption))
+                }),
+            ));
         }
-        body
+        body.child(footer)
     }
 }
 

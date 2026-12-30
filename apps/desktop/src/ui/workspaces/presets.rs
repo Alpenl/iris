@@ -6,7 +6,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-use super::{Active, Desktop, Origin};
+use super::{Active, Desktop, Origin, ThemeOverride};
 use crate::{startup::Mode, ui::kit::Appearance};
 use files::{Notice, Transfer};
 use gpui::{Context, Window};
@@ -98,6 +98,23 @@ impl Mounted {
 
     pub(super) fn editing(&self) -> bool {
         self.editor.is_some()
+    }
+
+    pub(super) fn is_personal(&self) -> bool {
+        self.slot == Slot::Personal
+    }
+
+    pub(super) fn editor_banner_tone(&self) -> crate::ui::kit::BannerTone {
+        use crate::ui::kit::BannerTone;
+        match self.editor.as_ref().and_then(|editor| editor.notice) {
+            Some(Notice::Picking | Notice::Exporting | Notice::Preview | Notice::Exported) => {
+                BannerTone::Accent
+            }
+            Some(Notice::Exists | Notice::Read | Notice::Write | Notice::Changed) => {
+                BannerTone::Danger
+            }
+            Some(Notice::Cancelled) | None => BannerTone::Info,
+        }
     }
 
     pub(super) fn control_count(&self) -> usize {
@@ -213,7 +230,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let surface = saved.layout.surface();
-        let colors = saved.layout.theme().map(Appearance::colors);
+        let theme = saved
+            .layout
+            .theme()
+            .map(|themed| ThemeOverride::Builtin(themed.theme_id(), themed.colors()));
         self.restore_workspace(window, cx);
         let origin = Origin::Host(Mounted {
             slot,
@@ -222,13 +242,11 @@ impl Desktop {
         });
         let window_id = self.workspace.window_id();
         let generation = self.workspace.next_generation();
-        let appearance = colors.map_or(self.appearance, |palette| {
-            self.appearance.with_palette(palette)
-        });
+        let appearance = theme.map_or(self.appearance, |theme| theme.apply(self.appearance));
         let Ok(active) = Active::new(
             origin,
             Some(surface),
-            colors,
+            theme,
             Rc::new(()),
             (window_id, generation),
             appearance,

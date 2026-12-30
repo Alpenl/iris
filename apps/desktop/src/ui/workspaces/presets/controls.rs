@@ -1,12 +1,32 @@
 use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
 use crate::ui::{
-    kit::Change,
+    kit::{
+        Change, Glyph, IconSize, builtin_themes, ellipsis_text, icons, theme_swatch,
+        toggle_indicator,
+    },
     semantic_control::{
         ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
     },
 };
-use gpui::{Context, Div, Role, Stateful, div, prelude::*, rgb};
+use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, px};
 use iris_app::shortcuts::Command;
+
+fn source_glyph(source: Source) -> Glyph {
+    match source {
+        Source::File => Glyph::FilePath,
+        Source::Folder => Glyph::FolderOpen,
+        Source::Webdav => Glyph::Globe,
+        Source::Hidden => Glyph::Close,
+    }
+}
+
+fn reference_glyph(reference: Reference) -> Glyph {
+    match reference {
+        Reference::Play => Glyph::Layers,
+        Reference::Preview => Glyph::Preview,
+        Reference::Hidden => Glyph::Close,
+    }
+}
 
 impl Layout {
     fn source_label(&self, a: Appearance) -> &'static str {
@@ -158,10 +178,20 @@ impl Mounted {
     ) -> Stateful<Div> {
         let a = view.workspace_appearance(cx);
         let colors = a.colors();
+        let t = a.tokens();
         let layout = self
             .editor
             .as_ref()
             .map_or(&self.saved.layout, |editor| &editor.draft);
+        let swatch_preview = layout
+            .theme
+            .as_deref()
+            .and_then(|id| builtin_themes().into_iter().find(|info| info.id == id))
+            .map(|info| (info.window, info.accent, true))
+            .unwrap_or_else(|| {
+                let base = view.appearance.colors();
+                (base.window, base.accent, false)
+            });
         let actions = self.actions();
         let first = active.handles.len() - actions.len();
         let owner = view.command_owner();
@@ -179,12 +209,32 @@ impl Mounted {
                     div()
                         .id("workspace-no-reference")
                         .accessibility_id("workspace-reference")
+                        .w_full()
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .min_h(t.control_h_sm)
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(t.r_sm)
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .opacity(0.6)
                         .role(Role::Button)
                         .aria_label(format!("{label} · {reason}"))
                         .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                        .text_color(rgb(colors.muted))
-                        .child(reason),
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                        .child(ellipsis_text(reason).flex_1())
+                        .child(icons::render(
+                            reference_glyph(layout.reference),
+                            IconSize::Sm,
+                            t.text_faint,
+                            t,
+                        )),
                 );
                 continue;
             }
@@ -210,7 +260,7 @@ impl Mounted {
             }
             let mount = active.mount.clone();
             let dispatch_id = control_id.clone();
-            body = body.child(render_semantic_button(
+            let button = render_semantic_button(
                 &descriptor,
                 control_id,
                 label,
@@ -226,7 +276,175 @@ impl Mounted {
                         view.preset_action(&mount, owner, action, window, cx);
                     }
                 },
-            ));
+            )
+            .w_full()
+            .min_h(t.control_h_sm)
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(t.r_sm)
+            .text_size(t.text_sm);
+            let styled = match action {
+                Action::Apply => button
+                    .mt(px(4.))
+                    .justify_between()
+                    .bg(t.accent)
+                    .border_color(t.accent)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.on_accent)
+                    .hover(move |s| {
+                        s.bg(t.accent_hover)
+                            .border_color(t.accent_hover)
+                            .text_color(t.on_accent)
+                    })
+                    .active(|s| s.opacity(0.85))
+                    .focus_visible(move |s| s.border_color(t.text).text_color(t.on_accent))
+                    .child(icons::render(Glyph::Check, IconSize::Sm, t.on_accent, t)),
+                Action::Forget => button
+                    .group("workspace-forget")
+                    .justify_between()
+                    .bg(t.danger_tint)
+                    .border_color(t.danger)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.danger)
+                    .hover(move |s| s.bg(t.danger).border_color(t.danger).text_color(t.bg))
+                    .active(|s| s.opacity(0.85))
+                    .focus_visible(move |s| s.border_color(t.text))
+                    .child(
+                        icons::render(Glyph::Restore, IconSize::Sm, t.danger, t)
+                            .group_hover("workspace-forget", move |s| s.text_color(t.bg)),
+                    ),
+                Action::Cancel | Action::CancelTransfer => button
+                    .justify_between()
+                    .bg(t.bg)
+                    .border_color(t.line_strong)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(Glyph::Close, IconSize::Sm, t.text_dim, t)),
+                Action::Change(Edit::Theme) => {
+                    let (win_rgb, acc_rgb, is_override) = swatch_preview;
+                    button
+                        .justify_between()
+                        .bg(t.surface)
+                        .border_color(if is_override { t.accent } else { t.line })
+                        .text_color(t.text)
+                        .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+                        .active(move |s| s.bg(t.selected).text_color(t.text))
+                        .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                        .child(theme_swatch(win_rgb, acc_rgb, is_override, t))
+                }
+                Action::Change(Edit::Clock) => button
+                    .justify_between()
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_color(t.text)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(toggle_indicator(layout.clock, false, t)),
+                Action::Change(Edit::Side) => button
+                    .justify_between()
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_color(t.text)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(
+                        if layout.left {
+                            Glyph::PanelLeft
+                        } else {
+                            Glyph::PanelRight
+                        },
+                        IconSize::Sm,
+                        t.accent,
+                        t,
+                    )),
+                Action::Change(Edit::Buttons) => button
+                    .justify_between()
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_color(t.text)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
+                Action::Change(Edit::Source) | Action::Source => button
+                    .when(action == Action::Source && index == 0, |b| b.mt(px(4.)))
+                    .justify_between()
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(
+                        source_glyph(layout.source),
+                        IconSize::Sm,
+                        t.text_dim,
+                        t,
+                    )),
+                Action::Change(Edit::Reference) | Action::Reference => button
+                    .when(action == Action::Reference && index == 0, |b| b.mt(px(4.)))
+                    .justify_between()
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(
+                        reference_glyph(layout.reference),
+                        IconSize::Sm,
+                        t.text_dim,
+                        t,
+                    )),
+                Action::Import => button
+                    .mt(px(4.))
+                    .justify_between()
+                    .bg(t.bg)
+                    .border_color(t.line_strong)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(
+                        Glyph::FolderOpen,
+                        IconSize::Sm,
+                        t.text_dim,
+                        t,
+                    )),
+                Action::Export => button
+                    .justify_between()
+                    .bg(t.bg)
+                    .border_color(t.line_strong)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(Glyph::FilePath, IconSize::Sm, t.text_dim, t)),
+                Action::Edit => button
+                    .when(index == 0, |b| b.mt(px(4.)))
+                    .justify_between()
+                    .bg(t.surface_raised)
+                    .border_color(t.line_strong)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
+                Action::Next => button
+                    .justify_between()
+                    .bg(t.surface_raised)
+                    .border_color(t.line_strong)
+                    .text_color(t.text_muted)
+                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(Glyph::Layers, IconSize::Sm, t.accent, t)),
+            };
+            body = body.child(styled);
         }
         body
     }

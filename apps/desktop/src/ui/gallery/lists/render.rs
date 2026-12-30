@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use gpui::FontWeight;
 use std::ops::Range;
 
 impl Button {
@@ -144,34 +146,105 @@ impl View {
         window: &Window,
         cx: &Context<Desktop>,
     ) -> Option<Stateful<Div>> {
+        let t = a.tokens();
         let label = self.label(index, a)?;
         let selected = index == self.cursor;
+        let list_focused = self.focus.is_focused(window);
         let node = self.mount.option_node(index);
         let click = self.mount.clone();
         let select = click.clone();
         let weak = cx.weak_entity();
+        let row_body = match &self.page {
+            Page::Catalog(items) => {
+                let item = items.get(index)?;
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(kit::icons::render_px(
+                        Glyph::Layers,
+                        px(12.),
+                        if selected { t.accent } else { t.text_dim },
+                    ))
+                    .child(
+                        kit::ellipsis_text(item.name.clone())
+                            .flex_1()
+                            .text_size(t.text_sm)
+                            .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
+                    )
+                    .child(kit::badge(item.rows.to_string(), BadgeTone::Neutral, t))
+            }
+            Page::List(store) => {
+                let row = store.list().rows().get(index)?;
+                let title = row
+                    .track
+                    .title
+                    .as_deref()
+                    .unwrap_or(a.label("未命名媒体", "Untitled media"))
+                    .to_owned();
+                let saved = store.checkpoint().is_some_and(|p| p.selected.row == row.id);
+                let missing = self.unavailable.contains(&row.track.media);
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(t.font_mono)
+                            .text_size(t.text_xs)
+                            .text_color(if selected { t.accent } else { t.text_faint })
+                            .child(format!("{}.", index + 1)),
+                    )
+                    .child(
+                        kit::ellipsis_text(title)
+                            .flex_1()
+                            .text_size(t.text_sm)
+                            .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
+                    )
+                    .when(saved, |el| {
+                        el.child(kit::badge(a.label("已记", "Saved"), BadgeTone::Accent, t))
+                    })
+                    .when(missing, |el| {
+                        el.child(kit::badge(a.label("失联", "Missing"), BadgeTone::Danger, t))
+                    })
+            }
+        };
         Some(
             div()
                 .id(("playlist-option", node))
                 .accessibility_id(format!("playlist-item-{index}"))
                 .role(Role::ListBoxOption)
-                .aria_label(label.clone())
+                .aria_label(label)
                 .aria_selected(selected)
                 .aria_position_in_set(index)
                 .aria_size_of_set(self.count())
-                .when(selected && self.focus.is_focused(window), |el| {
-                    el.aria_active_descendant()
-                })
+                .when(selected && list_focused, |el| el.aria_active_descendant())
+                .relative()
                 .flex()
                 .items_center()
-                .px(px(6.))
+                .px(px(10.))
                 .h(px(ROW_HEIGHT))
                 .w_full()
+                .rounded(t.r_sm)
                 .overflow_hidden()
                 .cursor_pointer()
-                .when(selected, |el| el.bg(rgb(HOVER)).text_color(rgb(ACCENT)))
-                .hover(|el| el.bg(rgb(HOVER)))
-                .child(div().w_full().truncate().child(label))
+                .when(selected, |el| {
+                    el.bg(t.selected)
+                        .text_color(t.text)
+                        .child(kit::active_accent_bar(t))
+                        .when(list_focused, |el| el.child(kit::kb_focus_ring_overlay(t)))
+                })
+                .when(!selected, |el| {
+                    el.text_color(t.text_muted)
+                        .hover(move |s| s.bg(t.hover).text_color(t.text))
+                })
+                .active(move |s| s.bg(t.selected))
+                .child(row_body)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.select_playlist_row(&click, index, node, window, cx)
                 }))
@@ -184,6 +257,7 @@ impl View {
     }
 
     fn list(&self, a: Appearance, cx: &Context<Desktop>) -> Stateful<Div> {
+        let t = a.tokens();
         let description = if self.count() == 0 {
             a.label("暂无项目", "No items yet")
         } else {
@@ -208,11 +282,34 @@ impl View {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .bg(t.surface)
             .border_1()
             .border_color(rgba(0))
-            .focus_visible(|el| el.border_color(rgb(ACCENT)));
+            .focus_visible(move |el| el.border_color(t.accent));
         if self.count() == 0 {
-            return list.child(div().p(px(6.)).child(description));
+            return list.flex().items_center().justify_center().child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(kit::icons::render(
+                        Glyph::Layers,
+                        IconSize::Lg,
+                        t.text_faint,
+                        t,
+                    ))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(description),
+                    ),
+            );
         }
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
@@ -252,7 +349,123 @@ impl View {
         )
     }
 
+    fn review_card(&self, review: &playlist::Review, a: Appearance) -> Div {
+        let t = a.tokens();
+        let message = review.message(a);
+        let (total_count, missing_count) = review.counts();
+        let missing_items = review.missing_items();
+        let card = div()
+            .id("playlist-file-review")
+            .role(Role::Status)
+            .aria_label(message)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p(px(10.))
+            .rounded(t.r_md)
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line_strong)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(kit::icons::render(Glyph::FilePath, IconSize::Sm, t.accent, t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_sm)
+                            .text_color(t.text)
+                            .child(review.heading(a)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(t.r_sm)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line)
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_muted)
+                    .child(review.path_display()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(kit::badge(
+                        format!("{} {total_count}", a.label("总项数", "Items")),
+                        BadgeTone::Neutral,
+                        t,
+                    ))
+                    .child(kit::badge(
+                        format!("{} {missing_count}", a.label("失联项", "Missing")),
+                        if missing_count > 0 {
+                            BadgeTone::Danger
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                        t,
+                    )),
+            )
+            .when(!missing_items.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(t.r_sm)
+                        .bg(t.danger_tint)
+                        .border_1()
+                        .border_color(t.danger)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .children(missing_items.iter().take(8).map(|row| {
+                            div()
+                                .font_family(t.font_mono)
+                                .text_size(t.text_xs)
+                                .text_color(t.text)
+                                .truncate()
+                                .child(row.clone())
+                        }))
+                        .when(missing_items.len() > 8, |el| {
+                            el.child(div().text_size(t.text_xs).text_color(t.text_dim).child("…"))
+                        })
+                        .child(div().pt(px(2.)).text_size(t.text_xs).text_color(t.text_muted).child(
+                            a.label(
+                                "失联项保留原位置，恢复文件后请重新添加目录。",
+                                "Missing items keep their places. Restore the files and add the folder again.",
+                            ),
+                        )),
+                )
+            });
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .child(card)
+    }
+
     pub(in crate::ui::gallery) fn render(&self, a: Appearance, cx: &Context<Desktop>) -> Div {
+        let t = a.tokens();
         let heading = match &self.page {
             Page::Catalog(_) if self.name.is_some() => a.label("新建播放列表", "New playlist"),
             Page::Catalog(_) => a.label("播放列表", "Playlists"),
@@ -262,17 +475,44 @@ impl View {
             .flex()
             .flex_col()
             .size_full()
-            .p(px(5.))
-            .gap(px(3.))
-            .text_size(px(a.metrics().small.min(14.)))
+            .bg(t.surface)
+            .font_family(t.font_ui)
+            .text_color(t.text)
             .child(
                 div()
                     .flex_none()
                     .w_full()
-                    .truncate()
-                    .text_color(rgb(TEXT))
-                    .child(heading.to_owned()),
+                    .min_h(px(34.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .bg(t.bg)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).bg(t.accent))
+                            .child(
+                                kit::ellipsis_text(heading.to_owned())
+                                    .flex_1()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(t.text_sm)
+                                    .text_color(t.text),
+                            ),
+                    )
+                    .when(self.name.is_none() && self.review.is_none(), |el| {
+                        el.child(kit::badge(self.count().to_string(), BadgeTone::Neutral, t))
+                    }),
             );
+
         if let Some(source) = self.offered.as_ref() {
             let text = format!(
                 "{} · {}",
@@ -287,34 +527,47 @@ impl View {
                     .aria_value(text.clone())
                     .flex_none()
                     .w_full()
-                    .truncate()
-                    .text_color(rgb(SECONDARY))
-                    .child(text),
+                    .px(px(10.))
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .bg(t.surface_raised)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(kit::icons::render_px(Glyph::Layers, px(11.), t.accent))
+                    .child(kit::ellipsis_text(text).flex_1()),
             );
         }
+
         body = if let Some(review) = &self.review {
-            let message = review.message(a);
-            body.child(
-                div()
-                    .id("playlist-file-review")
-                    .role(Role::Status)
-                    .aria_label(message.clone())
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .child(message),
-            )
+            body.child(self.review_card(review, a))
         } else if let Some(name) = &self.name {
             body.child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .p(px(10.))
                     .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_dim)
+                            .child(a.label("列表名称", "Playlist name")),
+                    )
                     .child(name.clone()),
             )
         } else {
             body.child(self.list(a, cx))
         };
+
         let help = if let Some((zh, en)) = self.status {
             a.label(zh, en)
         } else if self.name.is_some() {
@@ -351,28 +604,46 @@ impl View {
                 .aria_label(help)
                 .flex_none()
                 .w_full()
-                .text_color(rgb(SECONDARY))
+                .px(px(10.))
+                .py(px(5.))
+                .bg(t.bg)
+                .border_t_1()
+                .border_color(t.line)
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
                 .child(help),
         );
+
+        let mut footer = div()
+            .flex_none()
+            .w_full()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .bg(t.bg)
+            .border_t_1()
+            .border_color(t.line);
         for row in self.buttons.chunks(3) {
-            body = body.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .w_full()
-                    .h(px(26.))
-                    .gap(px(3.))
-                    .children(row.iter().map(|&(action, ref focus)| {
-                        let (id, text, label) = if self.review.is_some() && action == Button::Back {
-                            (
-                                "cancel-file",
-                                a.label("取消", "Cancel"),
-                                a.label("取消本次列表操作", "Cancel this playlist action"),
-                            )
-                        } else {
-                            action.labels(a)
-                        };
-                        let origin = focus.clone();
+            footer = footer.child(div().flex_none().flex().w_full().gap(px(4.)).children(
+                row.iter().map(|&(action, ref focus)| {
+                    let (id, text, label) = if self.review.is_some() && action == Button::Back {
+                        (
+                            "cancel-file",
+                            a.label("取消", "Cancel"),
+                            a.label("取消本次列表操作", "Cancel this playlist action"),
+                        )
+                    } else {
+                        action.labels(a)
+                    };
+                    let origin = focus.clone();
+                    let variant = match action {
+                        Button::Approve | Button::Create | Button::Play => ButtonVariant::Primary,
+                        Button::Resume => ButtonVariant::Chip,
+                        _ => ButtonVariant::Secondary,
+                    };
+                    let selected = action == Button::Resume;
+                    kit::style_button(
                         command_button(
                             format!("playlist-{id}"),
                             label,
@@ -387,23 +658,19 @@ impl View {
                                     desktop.list_action(action, window, cx);
                                 }
                             },
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(rgba(0))
-                        .bg(rgb(HOVER))
-                        .hover(|el| el.text_color(rgb(ACCENT)))
-                        .focus_visible(|el| el.border_color(rgb(ACCENT)))
-                        .child(div().truncate().child(text))
-                    })),
-            );
+                        ),
+                        ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
+                        t,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .child(div().min_w_0().truncate().child(text))
+                }),
+            ));
         }
-        body
+        body.child(footer)
     }
 }
 

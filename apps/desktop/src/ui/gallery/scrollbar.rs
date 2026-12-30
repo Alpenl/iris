@@ -3,11 +3,15 @@ use gpui::{AnyElement, App, Bounds, Pixels, Point, UniformListDecoration, WeakEn
 use state::Thumb;
 use std::ops::Range;
 
+const SCROLLBAR_GROUP: &str = "gallery-vscroll";
+
 /// A visual handle for the list's own scroll state. The list already owns
 /// keyboard focus and the native ScrollUp/ScrollDown actions.
 pub(super) struct Scrollbar {
     pub view: WeakEntity<Desktop>,
     pub mount: Mount,
+    pub tokens: kit::ThemeTokens,
+    pub dragging: bool,
 }
 
 impl UniformListDecoration for Scrollbar {
@@ -41,48 +45,78 @@ impl UniformListDecoration for Scrollbar {
         let origin = f32::from(bounds.origin.y - offset.y);
         let view = self.view.clone();
         let mount = self.mount.clone();
+        let t = self.tokens;
+        let track = div()
+            .id("gallery-vscroll-track")
+            .group(SCROLLBAR_GROUP)
+            .absolute()
+            .top(px(top))
+            .right(px(4.))
+            .w(px(10.))
+            .h(bounds.size.height)
+            .occlude()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if !view.gallery_live(&mount) {
+                        return;
+                    }
+                    let Some(panel) = &mut view.gallery.panel else {
+                        return;
+                    };
+                    panel.preview = false;
+                    window.focus(&panel.list, cx);
+                    let pointer = f32::from(event.position.y);
+                    let drag = thumb.grab(origin, pointer);
+                    view.gallery.dock.cancel();
+                    view.gallery.scroll_drag = Some(drag);
+                    view.gallery.seek(drag.top(pointer));
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+            });
+        let track = if self.dragging {
+            track.child(
+                div()
+                    .absolute()
+                    .top(px(thumb.start))
+                    .right(px(2.))
+                    .w(px(6.))
+                    .h(px(thumb.size))
+                    .rounded(t.r_sm)
+                    .bg(t.accent),
+            )
+        } else {
+            track
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(thumb.start))
+                        .right(px(2.))
+                        .w(px(3.))
+                        .h(px(thumb.size))
+                        .rounded(t.r_sm)
+                        .bg(t.line_strong)
+                        .group_hover(SCROLLBAR_GROUP, |s| s.opacity(0.)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(thumb.start))
+                        .right(px(2.))
+                        .w(px(6.))
+                        .h(px(thumb.size))
+                        .rounded(t.r_sm)
+                        .bg(t.text_dim)
+                        .opacity(0.)
+                        .group_hover(SCROLLBAR_GROUP, |s| s.opacity(1.)),
+                )
+        };
         div()
             .relative()
             .w(bounds.size.width)
             .h(bounds.size.height)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(top))
-                    .right(px(5.))
-                    .w(px(10.))
-                    .h(bounds.size.height)
-                    .occlude()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            if !view.gallery_live(&mount) {
-                                return;
-                            }
-                            let Some(panel) = &mut view.gallery.panel else {
-                                return;
-                            };
-                            panel.preview = false;
-                            window.focus(&panel.list, cx);
-                            let pointer = f32::from(event.position.y);
-                            let drag = thumb.grab(origin, pointer);
-                            view.gallery.dock.cancel();
-                            view.gallery.scroll_drag = Some(drag);
-                            view.gallery.seek(drag.top(pointer));
-                            cx.stop_propagation();
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(thumb.start))
-                            .right(px(2.))
-                            .w(px(5.))
-                            .h(px(thumb.size))
-                            .bg(rgb(SECONDARY)),
-                    ),
-            )
+            .child(track)
             .into_any_element()
     }
 }

@@ -2,9 +2,10 @@
 //! operations run on the background executor, never in a row renderer.
 use super::*;
 use crate::startup;
-use gpui::{App, ObjectFit, RenderImage, WeakEntity, img, svg};
+use gpui::{App, ObjectFit, RenderImage, WeakEntity, img};
 use iris_base::fs_util::FileStamp;
 use iris_media::{Error, thumbnail};
+use kit::{Glyph, IconSize, ThemeTokens};
 use queue::{Job, PARALLEL, Queue};
 use std::{
     ops::Range,
@@ -20,9 +21,6 @@ mod retry;
 use cache::Cache;
 use grant::{Grant, Loaded, TilePixels};
 use retry::Retry;
-
-const PHOTO: &[u8] = include_bytes!("../../../../../Resources/Icons/photo.svg");
-const MEDIA: &[u8] = include_bytes!("../../../../../Resources/Icons/video.svg");
 
 // No dedicated pool. At most three concurrent source buffers across windows.
 // A waiting future yields its executor thread and checks cancellation again
@@ -317,17 +315,40 @@ impl Desktop {
             .detach();
         }
     }
+}
 
-    pub(super) fn gallery_art(&self, row: Row, current: bool, width: f32, height: f32) -> Div {
+#[derive(Clone, Copy)]
+pub(super) struct ArtSpec {
+    pub width: f32,
+    pub height: f32,
+    pub current: bool,
+    pub selected: bool,
+    pub framed: bool,
+    pub cover: bool,
+}
+
+impl Desktop {
+    pub(super) fn gallery_art(&self, row: Row, spec: ArtSpec, t: ThemeTokens) -> Div {
         let previews = &self.gallery.previews;
+        let frame_border = if spec.current {
+            t.accent
+        } else if spec.selected {
+            t.line_strong
+        } else {
+            t.line
+        };
         let frame = div()
             .flex_none()
-            .w(px(width))
-            .h(px(height))
+            .w(px(spec.width))
+            .h(px(spec.height))
+            .rounded(t.r_sm)
             .overflow_hidden()
             .flex()
             .items_center()
-            .justify_center();
+            .justify_center()
+            .when(spec.framed, |el| {
+                el.bg(t.bg).border_1().border_color(frame_border)
+            });
         if row.photo
             && previews.owner.same(&self.gallery.mount)
             && previews.queue.verified(row.id)
@@ -336,7 +357,11 @@ impl Desktop {
             return frame.child(
                 img(tile.image.clone())
                     .size_full()
-                    .object_fit(ObjectFit::Contain),
+                    .object_fit(if spec.cover {
+                        ObjectFit::Cover
+                    } else {
+                        ObjectFit::Contain
+                    }),
             );
         }
         if row.photo
@@ -344,16 +369,39 @@ impl Desktop {
             && previews.queue.failure(row.id).is_some()
         {
             return frame
-                .rounded(px(3.))
-                .bg(rgb(0x412629))
-                .text_color(rgb(0xffb5a7))
-                .child("!");
+                .bg(t.danger_tint)
+                .border_1()
+                .border_color(t.danger)
+                .text_color(t.danger)
+                .child(kit::icons::render(
+                    Glyph::Info,
+                    if spec.height < 24. {
+                        IconSize::Sm
+                    } else {
+                        IconSize::Md
+                    },
+                    t.danger,
+                    t,
+                ));
         }
-        frame.child(
-            svg()
-                .data(if row.photo { PHOTO } else { MEDIA })
-                .size(px(height.min(22.)))
-                .text_color(rgb(if current { ACCENT } else { SECONDARY })),
-        )
+        let glyph = if row.photo {
+            Glyph::Photo
+        } else if spec.current {
+            Glyph::Play
+        } else {
+            Glyph::Video
+        };
+        let icon_color = if spec.current {
+            t.accent
+        } else if spec.selected {
+            t.text_muted
+        } else {
+            t.text_dim
+        };
+        frame.child(kit::icons::render_px(
+            glyph,
+            px(spec.height.min(if spec.framed { 16. } else { 14. })),
+            icon_color,
+        ))
     }
 }

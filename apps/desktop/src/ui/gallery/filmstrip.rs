@@ -2,25 +2,34 @@
 //! A gesture can browse a mixed batch without accepting its playback order.
 use super::*;
 use gpui::{ScrollEvent, TouchPhase, canvas};
+use kit::{Glyph, ThemeTokens};
 
-pub(super) struct Caption(pub gpui::SharedString);
+pub(super) struct Caption {
+    pub label: gpui::SharedString,
+    pub tokens: ThemeTokens,
+}
 
 impl Render for Caption {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let available = f32::from(window.viewport_size().width);
+        let t = self.tokens;
         div()
             .id("filmstrip-caption")
             .role(Role::Tooltip)
-            .aria_label(self.0.clone())
+            .aria_label(self.label.clone())
             .max_w(px((available - 32.).clamp(48., 440.)))
             .truncate()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(4.))
-            .bg(rgb(0x151619))
-            .text_color(rgb(TEXT))
-            .text_size(px(12.))
-            .child(self.0.clone())
+            .rounded(t.r_sm)
+            .bg(t.surface_raised)
+            .border_1()
+            .border_color(t.line_strong)
+            .shadow(t.popover_shadow())
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .text_size(t.text_sm)
+            .child(self.label.clone())
     }
 }
 
@@ -139,7 +148,8 @@ impl Desktop {
         } else {
             rows.strip_range(window.viewport_size().width.into())
         };
-        let a = self.appearance;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let view = cx.weak_entity();
         let owner = gallery.mount.clone();
         let demand = range.clone();
@@ -162,11 +172,18 @@ impl Desktop {
             .gap(px(4.))
             .overflow_hidden()
             .when(range.is_empty(), |el| {
-                el.child(div().truncate().child(if stale {
-                    a.label("目录已变化，请重新载入", "Reload the changed directory")
-                } else {
-                    a.label("没有符合条件的项目", "No matching items")
-                }))
+                el.child(
+                    div()
+                        .px(px(6.))
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .truncate()
+                        .child(if stale {
+                            a.label("目录已变化，请重新载入", "Reload the changed directory")
+                        } else {
+                            a.label("没有符合条件的项目", "No matching items")
+                        }),
+                )
             })
             .children(range.filter_map(|index| self.gallery_option(index, window, cx)))
             .child(
@@ -202,29 +219,27 @@ impl Desktop {
 
         let close_mount = gallery.mount.clone();
         let wheel_mount = gallery.mount.clone();
-        let close = command_button(
-            "filmstrip-close",
-            a.label("收起胶片条", "Close filmstrip"),
-            &strip.close,
-            cx,
-            move |view, window, cx| {
-                if view.strip_live(&close_mount) {
-                    view.hide_filmstrip(Hide::Close, window, cx);
-                }
-            },
+        let close = kit::style_icon_button(
+            command_button(
+                "filmstrip-close",
+                a.label("收起胶片条", "Close filmstrip"),
+                &strip.close,
+                cx,
+                move |view, window, cx| {
+                    if view.strip_live(&close_mount) {
+                        view.hide_filmstrip(Hide::Close, window, cx);
+                    }
+                },
+            ),
+            Glyph::Close,
+            true,
+            false,
+            false,
+            false,
+            t,
         )
-        .flex_none()
         .w(px(26.))
-        .h(px(26.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .border_1()
-        .border_color(rgba(0))
-        .hover(|el| el.bg(rgb(HOVER)))
-        .focus_visible(|el| el.border_color(rgb(ACCENT)))
-        .child("×");
+        .h(px(26.));
 
         div()
             .absolute()
@@ -243,14 +258,17 @@ impl Desktop {
                     .items_center()
                     .gap(px(4.))
                     .p(px(4.))
-                    .rounded(px(6.))
-                    .bg(rgba(0x151619ee))
-                    .text_color(rgb(TEXT))
+                    .rounded(t.r_lg)
+                    .bg(t.overlay)
+                    .font_family(t.font_ui)
+                    .text_color(t.text)
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .when(strip.focus.is_focused(window), |el| {
-                        el.border_color(rgb(ACCENT))
+                    .border_color(if strip.focus.is_focused(window) {
+                        t.accent
+                    } else {
+                        t.line_strong
                     })
+                    .shadow(t.elevation_shadow())
                     .on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
                         if view.strip_live(&wheel_mount) {
                             view.strip_wheel(event, window, cx);

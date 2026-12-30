@@ -31,10 +31,27 @@ enum Origin {
     Host(presets::Mounted),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ThemeOverride {
+    Builtin(&'static str, Colors),
+    Custom(Colors),
+}
+
+impl ThemeOverride {
+    pub(super) fn apply(self, base: Appearance) -> Appearance {
+        match self {
+            Self::Builtin(id, colors) => base
+                .with_theme(id)
+                .unwrap_or_else(|| base.with_palette(colors)),
+            Self::Custom(colors) => base.with_palette(colors),
+        }
+    }
+}
+
 struct Active {
     origin: Origin,
     surface: Option<Surface>,
-    colors: Option<Colors>,
+    theme: Option<ThemeOverride>,
     mount: Rc<()>,
     control_set: SemanticControlSet,
     handles: Vec<FocusHandle>,
@@ -76,7 +93,7 @@ impl Active {
     fn new(
         origin: Origin,
         surface: Option<Surface>,
-        colors: Option<Colors>,
+        theme: Option<ThemeOverride>,
         mount: Rc<()>,
         mount_scope: (u64, u64),
         appearance: Appearance,
@@ -92,7 +109,7 @@ impl Active {
         let mut active = Self {
             origin,
             surface,
-            colors,
+            theme,
             mount,
             control_set,
             handles: Vec::new(),
@@ -199,10 +216,9 @@ impl Desktop {
         self.workspace
             .active
             .as_ref()
-            .and_then(|active| active.colors.filter(|_| active.current(self, cx)))
-            .map_or(self.appearance, |colors| {
-                self.appearance.with_palette(colors)
-            })
+            .filter(|active| active.current(self, cx))
+            .and_then(|active| active.theme)
+            .map_or(self.appearance, |theme| theme.apply(self.appearance))
     }
 
     fn show_workspace(&mut self, active: Active, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,13 +307,16 @@ impl Desktop {
         };
         let window_id = self.workspace.window_id();
         let generation = self.workspace.next_generation();
-        let appearance = plan.colors.map_or(self.appearance, |colors| {
-            self.appearance.with_palette(colors)
-        });
+        let theme = match (plan.theme_id, plan.colors) {
+            (Some(id), Some(colors)) => Some(ThemeOverride::Builtin(id, colors)),
+            (None, Some(colors)) => Some(ThemeOverride::Custom(colors)),
+            _ => None,
+        };
+        let appearance = theme.map_or(self.appearance, |theme| theme.apply(self.appearance));
         let Ok(active) = Active::new(
             Origin::Installed(plugin),
             plan.surface,
-            plan.colors,
+            theme,
             mount,
             (window_id, generation),
             appearance,

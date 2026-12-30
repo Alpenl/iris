@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::kit::Change;
 
 fn read() -> WorkbenchViewDoc {
     let raw = include_bytes!("../../../../../../examples/plugins/reading-layout/assets/main.json");

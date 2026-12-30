@@ -104,7 +104,8 @@ impl Desktop {
         if self.gallery_stale() {
             return None;
         }
-        let a = self.appearance;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let owner = self.gallery.mount.clone();
         let row = self.gallery.rows.selected()?;
         let failure = self.gallery.selected_failure()?;
@@ -151,22 +152,28 @@ impl Desktop {
                 cx,
                 move |view, window, cx| view.retry_preview(&owner, row, &ticket, window, cx),
             )
+            .group("gallery-retry")
             .aria_description(hint)
-            .h(px(24.))
-            .px(px(5.))
+            .h(px(22.))
+            .px(px(6.))
             .min_w_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(HOVER))
-            .text_color(rgb(TEXT))
-            .text_size(px(12.))
-            .rounded(px(4.))
+            .gap(px(4.))
+            .bg(t.danger_tint)
+            .text_color(t.danger)
+            .text_size(t.text_xs)
+            .rounded(t.r_sm)
             .border_1()
-            .border_color(rgba(0))
-            .focus_visible(|el| el.border_color(rgb(ACCENT)))
+            .border_color(t.danger)
             .cursor_pointer()
-            .hover(|el| el.text_color(rgb(ACCENT)))
+            .hover(move |el| el.bg(t.danger).text_color(t.bg))
+            .focus_visible(move |el| el.border_color(t.accent))
+            .child(
+                kit::icons::render_px(Glyph::Refresh, px(12.), t.danger)
+                    .group_hover("gallery-retry", move |s| s.text_color(t.bg)),
+            )
             .child(div().truncate().child(a.label("重试 R", "Retry R"))),
         )
     }

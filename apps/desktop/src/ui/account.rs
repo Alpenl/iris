@@ -1,6 +1,10 @@
 //! This build has no configured account service. Opening this page must
 //! neither instantiate a service client nor probe the system credential store.
-use crate::startup::Mode;
+use crate::{
+    startup::Mode,
+    ui::kit::{Appearance, BadgeTone, Glyph, IconSize, badge, hbetween, hstack, icons},
+};
+use gpui::{Role, Stateful, div, prelude::*, px};
 use iris_app::diagnostics::{Channel, Diagnostics, LocalStatus, Scope, Status};
 
 #[cfg(any(test, feature = "devtools"))]
@@ -171,6 +175,106 @@ pub(super) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics) -> St
     } else {
         format!("{guest}\n使用统计{usage}。自动错误摘要{errors}。\n{summary}{clear}")
     }
+}
+
+/// Framed Direction C Account & Diagnostics card for `Page::Account`.
+///
+/// Preserves the exact single non-focusable `Role::Label` (`palette-tip`)
+/// carrying `notice(...)`'s 3-line text with zero sibling text nodes matching
+/// `本机诊断|使用统计|自动错误摘要`, and performs zero OS vault probes.
+pub(in crate::ui) fn notice_card(
+    mode: Mode,
+    a: Appearance,
+    diagnostics: &Diagnostics,
+    compact: bool,
+) -> Stateful<gpui::Div> {
+    let t = a.tokens();
+    let text = notice(mode, a.english(), diagnostics);
+    let local = local_status(mode, diagnostics);
+    let (glyph, mode_label, mode_tone) = match mode {
+        Mode::Normal => (Glyph::Info, a.label("访客", "Guest"), BadgeTone::Neutral),
+        Mode::Safe => (
+            Glyph::Settings,
+            a.label("安全模式", "Safe mode"),
+            BadgeTone::Danger,
+        ),
+        Mode::Private => (
+            Glyph::Info,
+            a.label("隐私窗口", "Private window"),
+            BadgeTone::Accent,
+        ),
+        #[cfg(feature = "devtools")]
+        Mode::Probe => (
+            Glyph::Sliders,
+            a.label("诊断窗口", "Probe"),
+            BadgeTone::Muted,
+        ),
+    };
+    let recording_dot = match local {
+        Some(LocalStatus {
+            recording: true, ..
+        }) => t.accent,
+        _ => t.text_faint,
+    };
+    let count_badge = local.and_then(|s| (s.count > 0).then(|| s.count.to_string()));
+
+    div()
+        .id("account-notice-card")
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(t.r_md)
+        .bg(t.bg)
+        .border_1()
+        .border_color(t.line)
+        .when(!compact, |card| {
+            card.child(
+                hbetween(8.)
+                    .w_full()
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(
+                        hstack(6.)
+                            .child(icons::render(glyph, IconSize::Sm, t.accent, t))
+                            .child(badge(mode_label, mode_tone, t))
+                            .when(mode == Mode::Normal, |row| {
+                                row.child(badge(
+                                    a.label("云同步未启用", "Sync unavailable"),
+                                    BadgeTone::Muted,
+                                    t,
+                                ))
+                            }),
+                    )
+                    .child(
+                        hstack(5.)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded(t.r_pill)
+                                    .bg(recording_dot),
+                            )
+                            .when_some(count_badge, |row, count| {
+                                row.child(badge(count, BadgeTone::Accent, t))
+                            }),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .id("palette-tip")
+                .role(Role::Label)
+                .aria_value(text.clone())
+                .flex_none()
+                .text_size(t.text_sm)
+                .text_color(t.text_muted)
+                .when(compact, |v| v.truncate())
+                .child(text),
+        )
 }
 
 #[cfg(test)]
@@ -598,5 +702,26 @@ mod tests {
         // Zero OS vault probes and zero plaintext files on disk across all modes.
         assert_eq!(adapter.vault.0.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn notice_card_renders_across_all_modes_and_themes_without_mutating_diagnostics() {
+        for mode in [
+            Mode::Normal,
+            Mode::Safe,
+            Mode::Private,
+            #[cfg(feature = "devtools")]
+            Mode::Probe,
+        ] {
+            let d = Diagnostics::new(Scope::Normal);
+            for id in ["graphite", "oled", "studio", "glacier", "daylight", "paper"] {
+                let a = Appearance::default().with_theme(id).unwrap();
+                let _ = notice_card(mode, a, &d, false);
+                let _ = notice_card(mode, a, &d, true);
+            }
+            for channel in [Channel::Usage, Channel::Errors] {
+                assert_eq!(d.status(channel), Status::Unavailable);
+            }
+        }
     }
 }

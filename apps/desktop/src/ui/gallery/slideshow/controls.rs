@@ -2,8 +2,9 @@ use super::{Desktop, INTERVALS, Span};
 use crate::ui::{
     controls::command_button,
     gallery::{LIBRARY_TAB, Panel},
+    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph},
 };
-use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Div, FocusHandle, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use iris_app::QueueStep;
 use std::time::Instant;
 
@@ -28,7 +29,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let a = self.workspace_appearance(cx);
-        let colors = a.colors();
+        let t = a.tokens();
         let slides = &self.gallery.slides;
         let paused = slides
             .active
@@ -75,10 +76,10 @@ impl Desktop {
             ),
             Action::Previous => (
                 "slides-previous",
-                "‹",
+                "",
                 a.label("轮播上一张", "Previous slide"),
             ),
-            Action::Next => ("slides-next", "›", a.label("轮播下一张", "Next slide")),
+            Action::Next => ("slides-next", "", a.label("轮播下一张", "Next slide")),
             Action::Pause if paused => (
                 "slides-pause",
                 a.label("继续", "Resume"),
@@ -107,7 +108,7 @@ impl Desktop {
         let identity = focus.clone();
         let enabled =
             !matches!(action, Action::Start | Action::Shuffle) || !matches!(span, Span::Start(_));
-        command_button(id, label, focus, cx, move |view, window, cx| {
+        let base = command_button(id, label, focus, cx, move |view, window, cx| {
             if !enabled {
                 return;
             }
@@ -141,24 +142,63 @@ impl Desktop {
             }
             view.slideshow_action(action, window, cx);
         })
-        .flex_none()
-        .h(px(25.))
-        .min_w(px(24.))
-        .px(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(rgba(0))
-        .focus_visible(|el| el.border_color(rgb(colors.accent)))
-        .when(enabled, |el| {
-            el.cursor_pointer().hover(|el| el.bg(rgb(colors.hover)))
-        })
         .when(!enabled, |el| {
-            el.text_color(rgb(colors.muted))
-                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-        })
-        .child(caption)
+            el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+        });
+
+        match action {
+            Action::Previous | Action::Next => kit::style_icon_button(
+                base,
+                if matches!(action, Action::Previous) {
+                    Glyph::Prev
+                } else {
+                    Glyph::Next
+                },
+                true,
+                false,
+                false,
+                !enabled,
+                t,
+            )
+            .h(px(22.))
+            .min_w(px(22.)),
+            _ => {
+                let mark_active = matches!(action, Action::Mark) && !matches!(span, Span::All);
+                let variant = match action {
+                    Action::Start => ButtonVariant::Primary,
+                    Action::Stop => ButtonVariant::Danger,
+                    Action::Mark if mark_active => ButtonVariant::Chip,
+                    Action::Pause if paused => ButtonVariant::Chip,
+                    _ => ButtonVariant::Secondary,
+                };
+                let style = ButtonStyle::new(variant, ButtonSize::Xs)
+                    .selected(mark_active || (matches!(action, Action::Pause) && paused))
+                    .disabled(!enabled);
+                let glyph = match action {
+                    Action::Start => Some(Glyph::Play),
+                    Action::Shuffle => Some(Glyph::Shuffle),
+                    Action::Pause => Some(if paused { Glyph::Play } else { Glyph::Pause }),
+                    _ => None,
+                };
+                let glyph_color = match variant {
+                    ButtonVariant::Primary => t.on_accent,
+                    ButtonVariant::Danger => t.danger,
+                    ButtonVariant::Chip => t.accent,
+                    _ => t.text_dim,
+                };
+                kit::style_button(base, style, t)
+                    .h(px(22.))
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .when(matches!(action, Action::Interval), |el| {
+                        el.font_family(t.font_mono)
+                    })
+                    .when_some(glyph, |el, g| {
+                        el.child(kit::icons::render_px(g, px(11.), glyph_color))
+                    })
+                    .child(caption)
+            }
+        }
     }
 
     fn slideshow_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,7 +269,8 @@ impl Desktop {
         panel: &Panel,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let a = self.appearance;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let label = match self.gallery.slides.span {
             Span::All => a
                 .label("轮播当前队列中的照片", "Slideshow in the selected queue")
@@ -255,8 +296,13 @@ impl Desktop {
             .flex_none()
             .flex()
             .flex_col()
-            .px(px(6.))
-            .text_size(px(a.metrics().small.min(13.)))
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(5.))
+            .bg(t.bg)
+            .border_t_1()
+            .border_color(t.line)
+            .text_size(t.text_xs)
             .when(!matches!(self.gallery.slides.span, Span::All), |el| {
                 el.child(
                     div()
@@ -264,16 +310,26 @@ impl Desktop {
                         .role(Role::Status)
                         .accessibility_id("slides-range")
                         .aria_label(label.clone())
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(t.r_sm)
+                        .bg(t.accent_tint)
+                        .border_1()
+                        .border_color(t.accent)
+                        .font_family(t.font_mono)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(t.text_xs)
+                        .text_color(t.accent)
                         .truncate()
                         .child(label),
                 )
             })
             .child(
                 div()
-                    .h(px(28.))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.))
                     .children(
                         options
                             .into_iter()
@@ -286,8 +342,10 @@ impl Desktop {
     pub(in crate::ui) fn slideshow_controls(&self, cx: &Context<Self>) -> Option<Div> {
         let show = self.gallery.slides.active.as_ref()?;
         let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let paused = show.sequence.paused();
         let (current, count) = show.sequence.position();
-        let mode = if show.sequence.paused() {
+        let mode = if paused {
             a.label("轮播已暂停", "Slideshow paused")
         } else if show.sequence.shuffled() {
             a.label("随机轮播", "Shuffle")
@@ -307,16 +365,25 @@ impl Desktop {
                 .flex()
                 .flex_none()
                 .items_center()
-                .text_size(px(a.metrics().small.min(13.)))
+                .gap(px(4.))
+                .text_size(t.text_xs)
                 .child(
                     div()
                         .id("slides-status")
                         .role(Role::Status)
                         .accessibility_id("slides-status")
                         .aria_label(status.clone())
-                        .max_w(px(110.))
+                        .max_w(px(124.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(t.r_sm)
+                        .bg(if paused { t.surface } else { t.accent_tint })
+                        .border_1()
+                        .border_color(if paused { t.line_strong } else { t.accent })
+                        .font_family(t.font_mono)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if paused { t.text_muted } else { t.accent })
                         .truncate()
-                        .text_color(rgb(a.colors().accent))
                         .child(status),
                 )
                 .children(

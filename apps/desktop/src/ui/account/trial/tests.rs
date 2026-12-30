@@ -267,3 +267,17 @@ fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
             .is_empty()
     );
 }
+
+#[test]
+fn summary_card_renders_without_touching_service_or_vault() {
+    use crate::ui::kit::Appearance;
+
+    let now = Instant::now();
+    let client = Client::new(1, 2).unwrap();
+    for id in ["graphite", "oled", "studio", "glacier", "daylight", "paper"] {
+        let a = Appearance::default().with_theme(id).unwrap();
+        let _ = summary_card(&client, a, now, false);
+        let _ = summary_card(&client, a, now, true);
+    }
+    assert_eq!(client.service.calls, 0);
+}

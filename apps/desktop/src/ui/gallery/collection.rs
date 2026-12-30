@@ -140,6 +140,10 @@ impl Collection {
         desktop.collection_owner() == Some(self.owner)
     }
 
+    pub(super) fn confirming(&self) -> bool {
+        self.decision.is_some()
+    }
+
     pub(super) fn focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
             || self

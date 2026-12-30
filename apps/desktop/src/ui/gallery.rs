@@ -1,10 +1,10 @@
 //! Window-local view of the input batch. Browsing never alters playback.
 //! Only an explicit activation goes through the existing input opener.
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
+use super::{Desktop, controls::command_button, kit};
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Orientation, Role, ScrollStrategy, Stateful,
-    UniformListScrollHandle, WeakFocusHandle, Window, div, point, prelude::*, px, rgb, rgba,
+    UniformListScrollHandle, WeakFocusHandle, Window, div, point, prelude::*, px, rgba,
     uniform_list,
 };
 use iris_app::{LocalBatch, Phase, playlist::SourceBrowser};

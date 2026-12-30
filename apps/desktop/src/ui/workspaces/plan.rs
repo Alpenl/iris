@@ -1,7 +1,7 @@
 //! Reduce a validated workbench to existing Iris controls. No action accepts
 //! a plugin-supplied destination, callback, script or playback target.
 use crate::ui::{
-    kit::{Appearance, Change, Colors},
+    kit::{Appearance, Colors},
     semantic_control::{ControlSource, SemanticControlDescriptor, validate_semantic_control},
 };
 use iris_app::shortcuts::Command;
@@ -175,14 +175,10 @@ fn builtin(id: &str) -> Option<Colors> {
 }
 
 pub(super) fn builtin_appearance(id: &str) -> Option<Appearance> {
-    let index = BUILTIN_THEME_IDS
+    BUILTIN_THEME_IDS
         .iter()
-        .position(|candidate| *candidate == id)?;
-    let mut base = Appearance::default();
-    for _ in 0..index {
-        base.apply(Change::Theme);
-    }
-    Some(base)
+        .find(|candidate| **candidate == id)
+        .and_then(|canonical| Appearance::default().with_theme(canonical))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +187,7 @@ pub(in crate::ui) struct Plan {
     pub surface: Option<Surface>,
     pub directory: Option<bool>,
     pub colors: Option<Colors>,
+    pub theme_id: Option<&'static str>,
     pub needs_theme: bool,
     pub skipped: bool,
 }
@@ -212,12 +209,16 @@ impl Plan {
         let choice = layout.and_then(|l| l.theme.as_ref());
         let needs_theme = matches!(choice, Some(PresetThemeSpec::SelfTheme))
             || (preset.is_none() && manifest.theme.is_some());
-        let colors = match choice {
-            Some(PresetThemeSpec::Builtin(id)) => builtin(id),
-            _ if needs_theme && manifest.permissions.contains(&Capability::UiTheme) => {
-                manifest.theme.as_ref().and_then(|spec| palette(base, spec))
-            }
-            _ => None,
+        let (colors, theme_id) = match choice {
+            Some(PresetThemeSpec::Builtin(id)) => (
+                builtin(id),
+                builtin_appearance(id).map(Appearance::theme_id),
+            ),
+            _ if needs_theme && manifest.permissions.contains(&Capability::UiTheme) => (
+                manifest.theme.as_ref().and_then(|spec| palette(base, spec)),
+                None,
+            ),
+            _ => (None, None),
         };
         let surface = manifest.workbench.as_ref().and(surface).cloned();
         let skipped = manifest.workbench.as_ref().is_some_and(|work| {
@@ -241,6 +242,7 @@ impl Plan {
             surface,
             directory,
             colors,
+            theme_id,
             needs_theme: needs_theme && colors.is_some(),
             skipped,
         })

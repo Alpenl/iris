@@ -4,7 +4,9 @@ mod dispatch;
 mod hints;
 mod pointer;
 mod profile;
+mod view;
 pub(in crate::ui) use profile::{GestureRows, gesture_rows, recorded_gestures};
+pub(in crate::ui) use view::{gesture_badge, keycap_pills, review_document_view, scheme_strip};
 
 use super::Desktop;
 use dispatch::Decision;

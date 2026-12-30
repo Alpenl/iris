@@ -234,6 +234,10 @@ impl View {
         self.focus.is_focused(window) || self.buttons.iter().any(|(_, h)| h.is_focused(window))
     }
 
+    pub(super) fn confirming(&self) -> bool {
+        self.review.is_some()
+    }
+
     fn count(&self) -> usize {
         match &self.page {
             Page::Catalog(items) => items.len(),

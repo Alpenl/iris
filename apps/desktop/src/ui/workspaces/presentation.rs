@@ -1,11 +1,17 @@
 //! The host labels and dispatches every visible action, including keyboard
 //! and accessibility clicks. A recycled button cannot target the next load.
 use super::{Desktop, Origin, Surface};
-use crate::ui::semantic_control::{
-    ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
+use crate::ui::{
+    kit::{
+        BadgeTone, BannerTone, Glyph, IconSize, badge, ellipsis_text, hbetween, hstack, icons,
+        status_banner,
+    },
+    semantic_control::{
+        ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
+    },
 };
-use gpui::{Context, Role, Window, div, prelude::*, px, rgb};
-use iris_app::shortcuts::Command;
+use gpui::{Context, FontWeight, MouseButton, Role, Window, div, prelude::*, px};
+use iris_app::{Phase, shortcuts::Command};
 use std::{rc::Rc, time::Duration};
 
 // Restore and status are always visible. The editor replaces the media
@@ -22,6 +28,23 @@ fn control_row(surface: &Surface, editing: bool, index: usize) -> Option<usize> 
             + usize::from(before(surface.position))
             + usize::from(surface.duration != surface.position && before(surface.duration)),
     )
+}
+
+fn command_glyph(command: Command, playing: bool) -> Glyph {
+    match command {
+        Command::TogglePause if playing => Glyph::Pause,
+        Command::TogglePause => Glyph::Play,
+        Command::OpenPrev | Command::PrevChapter | Command::FrameBack | Command::SeekBack => {
+            Glyph::Prev
+        }
+        Command::OpenNext | Command::NextChapter | Command::FrameForward | Command::SeekForward => {
+            Glyph::Next
+        }
+        Command::ToggleMute => Glyph::VolumeMute,
+        Command::ToggleFullscreen => Glyph::Fullscreen,
+        Command::CyclePlaybackMode => Glyph::Repeat,
+        _ => Glyph::Sliders,
+    }
 }
 
 impl Desktop {
@@ -47,10 +70,30 @@ impl Desktop {
         let live = active.current(self, cx);
         let appearance = self.workspace_appearance(cx);
         let colors = appearance.colors();
+        let t = appearance.tokens();
         let title = match &active.origin {
             _ if !live => appearance.label("预设已失效", "Preset unavailable"),
             Origin::Installed(plugin) => plugin.binding.registration().id(),
             Origin::Host(host) => host.title(appearance),
+        };
+        let (header_glyph, origin_badge) = match &active.origin {
+            _ if !live => (
+                Glyph::Layers,
+                Some((appearance.label("失效", "Stale"), BadgeTone::Danger)),
+            ),
+            Origin::Installed(_) => (
+                Glyph::Puzzle,
+                Some((appearance.label("扩展", "Ext"), BadgeTone::Neutral)),
+            ),
+            Origin::Host(host) if host.editing() => (
+                Glyph::Sliders,
+                Some((appearance.label("草稿", "Draft"), BadgeTone::Accent)),
+            ),
+            Origin::Host(host) if host.is_personal() => (
+                Glyph::Layers,
+                Some((appearance.label("个人", "Custom"), BadgeTone::Accent)),
+            ),
+            Origin::Host(_) => (Glyph::Layers, None),
         };
         let surface = active.surface.as_ref();
         let mount = active.mount.clone();
@@ -95,12 +138,53 @@ impl Desktop {
                     view.restore_workspace(window, cx);
                 }
             },
-        );
+        )
+        .min_h(t.control_h_sm)
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(t.r_sm)
+        .bg(t.surface_raised)
+        .border_color(t.line_strong)
+        .text_size(t.text_xs)
+        .text_color(t.text_muted)
+        .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
+        .active(move |s| s.bg(t.selected).text_color(t.text))
+        .focus_visible(move |s| s.border_color(t.accent).text_color(t.text));
         let [left, right] = self.gallery.insets(window);
         let size = window.viewport_size();
-        let width = (f32::from(size.width) - left - right - 24.).clamp(156., 246.);
+        let width = (f32::from(size.width) - left - right - 24.).clamp(156., 264.);
         let mut available = f32::from(size.height) - 166.;
         let align_left = surface.is_some_and(|s| s.left);
+        let header = hbetween(6.)
+            .w_full()
+            .flex_none()
+            .px(px(10.))
+            .py(px(7.))
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                hstack(6.)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(icons::render(
+                        header_glyph,
+                        IconSize::Sm,
+                        if live { t.accent } else { t.danger },
+                        t,
+                    ))
+                    .child(
+                        ellipsis_text(title.to_owned())
+                            .flex_1()
+                            .text_size(t.text_md)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text),
+                    )
+                    .when_some(origin_badge, |row, (label, tone)| {
+                        row.child(badge(label, tone, t))
+                    }),
+            )
+            .child(restore);
         let mut bar = div()
             .id(&active.handles[0])
             .role(Role::Group)
@@ -115,37 +199,31 @@ impl Desktop {
             .when(align_left, |bar| bar.left(px(left + 10.)))
             .when(!align_left, |bar| bar.right(px(right + 10.)))
             .w(px(width))
-            .p(px(8.))
             .flex()
             .flex_col()
-            .gap(px(surface.map_or(4., |s| s.gap)))
+            .overflow_hidden()
+            .rounded(t.r_lg)
             .border_1()
-            .border_color(rgb(colors.line))
-            .bg(rgb(colors.panel))
-            .text_color(rgb(colors.text))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
-                    .child(restore),
-            );
+            .border_color(t.line_strong)
+            .bg(t.overlay)
+            .shadow(t.elevation_shadow())
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(header);
         if !live {
             let issue = appearance.label(
                 "来源、安装或权限已变化。点恢复返回默认界面。",
                 "Source, installation or permission changed. Restore the default workspace.",
             );
-            return Some(
-                bar.child(
-                    div()
-                        .id("workspace-unavailable")
-                        .role(Role::Status)
-                        .accessibility_id("workspace-unavailable")
-                        .aria_label(issue)
-                        .child(issue),
-                ),
-            );
+            return Some(bar.child(div().w_full().p(px(8.)).child(status_banner(
+                "workspace-unavailable",
+                issue,
+                BannerTone::Danger,
+                t,
+            ))));
         }
         if let Origin::Installed(plugin) = &active.origin
             && plugin.skipped
@@ -155,30 +233,23 @@ impl Desktop {
                 "不支持的布局和来源未启用。可随时恢复。",
                 "Unsupported settings or sources are inactive. Restore at any time.",
             );
-            bar = bar.child(
-                div()
-                    .id("workspace-unsupported")
-                    .role(Role::Status)
-                    .accessibility_id("workspace-unsupported")
-                    .aria_label(issue)
-                    .child(issue),
-            );
+            bar = bar.child(div().w_full().px(px(8.)).pt(px(8.)).child(status_banner(
+                "workspace-unsupported",
+                issue,
+                BannerTone::Info,
+                t,
+            )));
         }
         if let Origin::Host(host) = &active.origin
             && let Some(status) = host.editor_status(appearance)
         {
             available -= 84.;
-            bar = bar.child(
-                div()
-                    .id("workspace-draft")
-                    .flex_none()
-                    .role(Role::Status)
-                    .accessibility_id("workspace-draft")
-                    .aria_label(status)
-                    .text_size(px(appearance.metrics().small))
-                    .text_color(rgb(colors.muted))
-                    .child(status),
-            );
+            bar = bar.child(div().w_full().px(px(8.)).pt(px(8.)).child(status_banner(
+                "workspace-draft",
+                status,
+                host.editor_banner_tone(),
+                t,
+            )));
         }
         if let Some(surface) = surface {
             let editing = matches!(&active.origin, Origin::Host(host) if host.editing());
@@ -190,49 +261,97 @@ impl Desktop {
             }
             let mut body = div()
                 .id("workspace-controls")
-                .max_h(px(available.clamp(62., 320.)))
+                .w_full()
+                .max_h(px(available.clamp(68., 340.)))
                 .overflow_y_scroll()
                 .track_scroll(&active.scroll)
+                .p(px(8.))
                 .flex()
                 .flex_col()
-                .gap(px(surface.gap));
+                .gap(px(surface.gap.max(4.)));
             if surface.content {
-                body = body.child(
-                    div()
-                        .text_size(px(appearance.metrics().small))
-                        .text_color(rgb(colors.muted))
-                        .child(
-                            appearance
-                                .label("内容面板 · 未加载查看器", "Content panel · No viewer"),
-                        ),
-                );
+                body =
+                    body.child(
+                        hstack(6.)
+                            .w_full()
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(t.r_sm)
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.line)
+                            .child(icons::render(Glyph::Info, IconSize::Sm, t.text_dim, t))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(t.text_xs)
+                                    .text_color(t.text_muted)
+                                    .child(appearance.label(
+                                        "内容面板 · 未加载查看器",
+                                        "Content panel · No viewer",
+                                    )),
+                            ),
+                    );
             }
             let owner = self.command_owner();
             let state = self.player.state();
+            let playing = self.player.phase() == Phase::Playing;
             for i in 0..=surface.commands.len() {
                 if editing {
                     break;
                 }
                 if surface.position == Some(i) || surface.duration == Some(i) {
-                    let mut labels = Vec::new();
-                    if surface.position == Some(i) {
-                        labels.push(format!(
-                            "{}  {}",
-                            appearance.label("位置", "Position"),
-                            time_label(state.position)
-                        ));
-                    }
-                    if surface.duration == Some(i) {
-                        let duration = state.duration.map_or_else(|| "—".to_string(), time_label);
-                        labels.push(format!(
-                            "{}  {duration}",
-                            appearance.label("时长", "Duration")
-                        ));
-                    }
+                    let show_pos = surface.position == Some(i);
+                    let show_dur = surface.duration == Some(i);
+                    let duration = state.duration.map_or_else(|| "—".to_string(), time_label);
                     body = body.child(
-                        div()
-                            .text_color(rgb(colors.muted))
-                            .child(labels.join(" / ")),
+                        hbetween(8.)
+                            .w_full()
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(t.r_sm)
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.line)
+                            .when(show_pos, |row| {
+                                row.child(
+                                    hstack(5.)
+                                        .child(
+                                            div()
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_dim)
+                                                .child(appearance.label("位置", "Position")),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(t.font_mono)
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text)
+                                                .child(time_label(state.position)),
+                                        ),
+                                )
+                            })
+                            .when(show_dur, |row| {
+                                row.child(
+                                    hstack(5.)
+                                        .child(
+                                            div()
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_dim)
+                                                .child(appearance.label("时长", "Duration")),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(t.font_mono)
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_muted)
+                                                .child(duration),
+                                        ),
+                                )
+                            }),
                     );
                 }
                 let Some(&command) = surface.commands.get(i) else {
@@ -247,14 +366,27 @@ impl Desktop {
                             .role(Role::Button)
                             .aria_label(name)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                            .w_full()
                             .flex_none()
-                            .px(px(6.))
-                            .py(px(3.))
-                            .text_color(rgb(colors.muted))
-                            .child(format!(
-                                "{} · {}",
-                                name,
-                                appearance.label("不可用", "Unavailable")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .min_h(t.control_h_sm)
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(t.r_sm)
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(t.line)
+                            .opacity(0.6)
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(ellipsis_text(name).flex_1())
+                            .child(badge(
+                                appearance.label("不可用", "Unavailable"),
+                                BadgeTone::Muted,
+                                t,
                             )),
                     );
                     continue;
@@ -272,28 +404,45 @@ impl Desktop {
                     continue;
                 }
                 let dispatch_id = control_id.clone();
-                body = body.child(render_semantic_button(
-                    &descriptor,
-                    control_id,
-                    name,
-                    &active.handles[i + 1],
-                    colors,
-                    cx,
-                    move |view, window, cx| {
-                        if view.workspace.active.as_ref().is_some_and(|a| {
-                            Rc::ptr_eq(&expected, &a.mount)
-                                && a.current(view, cx)
-                                && a.control_set
-                                    .dispatch(control_window, control_gen, &dispatch_id, &[])
-                                    .is_ok()
-                        }) && view.command_owner() == owner
-                            && !view.modal_open()
-                            && !view.choosing
-                        {
-                            view.execute_command(command, owner, window, cx);
-                        }
-                    },
-                ));
+                let glyph = command_glyph(command, playing);
+                body = body.child(
+                    render_semantic_button(
+                        &descriptor,
+                        control_id,
+                        name,
+                        &active.handles[i + 1],
+                        colors,
+                        cx,
+                        move |view, window, cx| {
+                            if view.workspace.active.as_ref().is_some_and(|a| {
+                                Rc::ptr_eq(&expected, &a.mount)
+                                    && a.current(view, cx)
+                                    && a.control_set
+                                        .dispatch(control_window, control_gen, &dispatch_id, &[])
+                                        .is_ok()
+                            }) && view.command_owner() == owner
+                                && !view.modal_open()
+                                && !view.choosing
+                            {
+                                view.execute_command(command, owner, window, cx);
+                            }
+                        },
+                    )
+                    .w_full()
+                    .min_h(t.control_h_sm)
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(t.r_sm)
+                    .bg(t.surface)
+                    .border_color(t.line)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_muted)
+                    .justify_between()
+                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                    .child(icons::render(glyph, IconSize::Sm, t.text_dim, t)),
+                );
             }
             if let Origin::Host(host) = &active.origin {
                 body = host.controls(body, active, self, cx);

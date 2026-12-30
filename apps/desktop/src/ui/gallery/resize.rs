@@ -40,9 +40,11 @@ impl Desktop {
         &self,
         panel: &Panel,
         layout: Layout,
+        t: kit::ThemeTokens,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let mount = self.gallery.mount.clone();
+        let resizing = self.gallery.dock.resizing();
         let mut grip = div()
             .id(&panel.grip)
             .track_focus(&panel.grip)
@@ -66,8 +68,9 @@ impl Desktop {
             .when(!self.gallery.dock.right, |el| el.right_0())
             .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|el| el.bg(rgb(LINE)))
-            .focus_visible(|el| el.bg(rgb(ACCENT)))
+            .when(resizing, |el| el.bg(t.accent_tint))
+            .when(!resizing, |el| el.hover(move |el| el.bg(t.line_strong)))
+            .focus_visible(move |el| el.bg(t.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {

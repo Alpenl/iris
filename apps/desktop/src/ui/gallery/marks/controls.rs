@@ -1,12 +1,24 @@
 use super::{Appearance, Criteria, Desktop, Panel};
 use crate::ui::{
     controls::command_button,
-    gallery::{ACCENT, HOVER, panel::chrome},
+    kit::{self, Glyph},
 };
-use gpui::{Context, Div, Stateful, Toggled, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Stateful, Toggled, div, prelude::*, px};
 use iris_plugin_host::culling::{
     ColorLabel, PhotoColorFilter as Color, PhotoRatingFilter as Rating,
 };
+
+fn color_swatch_hex(label: ColorLabel) -> u32 {
+    match label {
+        ColorLabel::Red => 0xe75654,
+        ColorLabel::Orange => 0xef913a,
+        ColorLabel::Yellow => 0xe7be43,
+        ColorLabel::Green => 0x48b683,
+        ColorLabel::Blue => 0x528dea,
+        ColorLabel::Purple => 0xa079d7,
+        ColorLabel::Gray => 0x94979e,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Field {
@@ -114,7 +126,8 @@ impl Desktop {
         panel: &Panel,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
-        let a = self.appearance;
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let current = self.gallery.marks.criteria;
         [Field::Rating, Field::Color, Field::Rejection]
             .into_iter()
@@ -153,33 +166,91 @@ impl Desktop {
                 };
                 let mount = self.gallery.mount.clone();
                 let identity = focus.clone();
-                chrome(command_button(
-                    field.id(),
-                    spoken,
-                    focus,
-                    cx,
-                    move |view, window, cx| {
-                        if view.gallery_live(&mount)
-                            && view.gallery.marks.criteria == current
-                            && view.mark_filters_available()
-                            && let Some(panel) = view.gallery.panel.as_mut()
-                            && panel.mark_buttons.contains(&identity)
-                        {
-                            panel.preview = false;
-                            window.focus(&identity, cx);
-                            view.filter_marks(next, window, cx);
-                        }
+                let swatch = match field {
+                    Field::Color => match current.color {
+                        Color::Label(c) => Some(color_swatch_hex(c)),
+                        _ => None,
                     },
-                ))
-                .px(px(3.))
+                    _ => None,
+                };
+                let leading_glyph = match field {
+                    Field::Rating => Some(if active { Glyph::StarFill } else { Glyph::Star }),
+                    Field::Rejection => match current.rejected {
+                        Some(true) => Some(Glyph::Close),
+                        Some(false) => Some(Glyph::Check),
+                        None => None,
+                    },
+                    Field::Color => None,
+                };
+                let rejected_active =
+                    matches!(field, Field::Rejection) && current.rejected == Some(true);
+                command_button(field.id(), spoken, focus, cx, move |view, window, cx| {
+                    if view.gallery_live(&mount)
+                        && view.gallery.marks.criteria == current
+                        && view.mark_filters_available()
+                        && let Some(panel) = view.gallery.panel.as_mut()
+                        && panel.mark_buttons.contains(&identity)
+                    {
+                        panel.preview = false;
+                        window.focus(&identity, cx);
+                        view.filter_marks(next, window, cx);
+                    }
+                })
+                .flex_1()
+                .min_w_0()
+                .h(px(22.))
+                .px(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .rounded(t.r_sm)
+                .border_1()
+                .cursor_pointer()
+                .text_size(t.text_xs)
                 .aria_description(hint)
                 .aria_toggled(if active {
                     Toggled::True
                 } else {
                     Toggled::False
                 })
-                .when(active, |el| el.bg(rgb(HOVER)).text_color(rgb(ACCENT)))
-                .child(value.unwrap_or_else(|| caption.to_owned()))
+                .when(active && rejected_active, |el| {
+                    el.bg(t.danger_tint)
+                        .border_color(t.danger)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.danger)
+                })
+                .when(active && !rejected_active, |el| {
+                    el.bg(t.accent_tint)
+                        .border_color(t.accent)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.accent)
+                })
+                .when(!active, |el| {
+                    el.bg(t.surface)
+                        .border_color(t.line)
+                        .text_color(t.text_dim)
+                        .hover(move |s| s.bg(t.hover).text_color(t.text))
+                })
+                .active(move |s| s.bg(t.selected))
+                .focus_visible(move |s| s.border_color(t.accent))
+                .when_some(swatch, |el, hex| el.child(kit::color_dot(hex, 7., t)))
+                .when_some(leading_glyph, |el, g| {
+                    let color = if rejected_active {
+                        t.danger
+                    } else if active {
+                        t.accent
+                    } else {
+                        t.text_faint
+                    };
+                    el.child(kit::icons::render_px(g, px(11.), color))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(value.unwrap_or_else(|| caption.to_owned())),
+                )
             })
             .collect()
     }

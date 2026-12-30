@@ -418,8 +418,8 @@ fn prepare(
 }
 
 impl Review {
-    pub(super) fn message(&self, a: Appearance) -> String {
-        let action = match &self.plan {
+    pub(super) fn heading(&self, a: Appearance) -> String {
+        match &self.plan {
             Plan::Create { name, .. } => {
                 format!("{} “{name}”", a.label("新建列表", "Create playlist"))
             }
@@ -429,7 +429,23 @@ impl Review {
                     "Create file without replacing an existing one",
                 )
                 .into(),
-        };
+        }
+    }
+
+    pub(super) fn path_display(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.count, self.missing.len())
+    }
+
+    pub(super) fn missing_items(&self) -> &[String] {
+        &self.missing
+    }
+
+    pub(super) fn message(&self, a: Appearance) -> String {
+        let action = self.heading(a);
         let total = a.label("总项数", "Items");
         let missing = a.label("失联项", "Missing");
         let path = self.path.to_string_lossy();
