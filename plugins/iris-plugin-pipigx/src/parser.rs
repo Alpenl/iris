@@ -208,18 +208,18 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
                 .find_map(|key| video.get(*key).and_then(Value::as_str))
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "帖子中没有可用的视频地址".to_owned())?;
-            validate_media_url(url)?;
+            let url = normalize_share_media_url(url)?;
             let thumb_id = video.get("thumb").map(value_as_id)
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| id.clone());
             media.push(MediaItem {
                 kind: MediaKind::Video,
                 id,
-                url: url.to_owned(),
+                url,
                 cover: cover_url(&thumb_id),
             });
-        } else if let Some(url) = image_url(img, &id) {
-            if validate_media_url(&url).is_ok() {
+        } else if let Some(raw_url) = image_url(img, &id) {
+            if let Ok(url) = normalize_share_media_url(&raw_url) {
                 media.push(MediaItem {
                     kind: MediaKind::Image,
                     id,
@@ -288,8 +288,8 @@ fn cover_url(id: &str) -> Option<String> {
     Some(format!("https://file.ippzone.com/img/frame/id/{id}"))
 }
 
-fn validate_media_url(raw: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
+fn normalize_share_media_url(raw: &str) -> Result<String, String> {
+    let mut parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -297,7 +297,10 @@ fn validate_media_url(raw: &str) -> Result<(), String> {
     {
         return Err("拒绝不安全的媒体地址".to_owned());
     }
-    Ok(())
+    // Store Url's canonical representation: spaces are percent-encoded and
+    // fragments are omitted before Iris validates and fetches the resource.
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
 }
 
 
@@ -325,14 +328,14 @@ pub fn parse_recommend_response(raw: &Value) -> Result<Vec<ParsedPost>, String> 
         let text = item
             .get("content")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+            .map(|value| sanitize_source_text(value, 8192, false))
+            .unwrap_or_default();
         let author = item
             .pointer("/member/name")
             .or_else(|| item.pointer("/member/nickname"))
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(|value| sanitize_source_text(value, 512, true))
+            .filter(|value| !value.is_empty());
         let imgs = item.get("imgs").and_then(Value::as_array);
         let videos = item.get("videos");
         let mut media = Vec::new();
@@ -362,26 +365,24 @@ pub fn parse_recommend_response(raw: &Value) -> Result<Vec<ParsedPost>, String> 
                         .or_else(|| {
                             video.pointer("/qualities/0/urls/0/url").and_then(Value::as_str)
                         });
-                    let Some(url) = url else { continue };
-                    if validate_feed_media_url(url).is_err() {
+                    let Some(url) = url.and_then(|raw| normalize_feed_media_url(raw).ok()) else {
                         continue;
-                    }
+                    };
                     let cover = video
                         .get("cover_urls")
                         .and_then(Value::as_array)
                         .and_then(|a| a.first())
                         .and_then(Value::as_str)
-                        .filter(|s| validate_feed_media_url(s).is_ok())
-                        .map(str::to_owned)
+                        .and_then(|raw| normalize_feed_media_url(raw).ok())
                         .or_else(|| cover_url(&media_id));
                     media.push(MediaItem {
                         kind: MediaKind::Video,
                         id: media_id,
-                        url: url.to_owned(),
+                        url,
                         cover,
                     });
-                } else if let Some(url) = image_url(img, &media_id) {
-                    if validate_feed_media_url(&url).is_ok() {
+                } else if let Some(raw_url) = image_url(img, &media_id) {
+                    if let Ok(url) = normalize_feed_media_url(&raw_url) {
                         media.push(MediaItem {
                             kind: MediaKind::Image,
                             id: media_id,
@@ -415,8 +416,8 @@ pub fn parse_recommend_response(raw: &Value) -> Result<Vec<ParsedPost>, String> 
     Ok(posts)
 }
 
-fn validate_feed_media_url(raw: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
+fn normalize_feed_media_url(raw: &str) -> Result<String, String> {
+    let mut parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let trusted = host == "ippzone.com"
         || host.ends_with(".ippzone.com")
@@ -431,7 +432,8 @@ fn validate_feed_media_url(raw: &str) -> Result<(), String> {
     {
         return Err("拒绝不可信的媒体地址".to_owned());
     }
-    Ok(())
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
 }
 
 #[cfg(test)]
