@@ -117,6 +117,7 @@ jobs:
           manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           sums = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
           permissions = ", ".join(f"`{item}`" for item in manifest.get("permissions", []))
+          repository = __import__("os").environ["GITHUB_REPOSITORY"]
           notes = [
               f"## {manifest['name']} (`{manifest['id']}`) v{manifest['version']}",
               "",
@@ -128,7 +129,7 @@ jobs:
               f"- **申请权限**: {permissions}",
               "",
               "### 安装方式",
-              f"1. **GitHub 自动校验**：在 Iris → 设置 → 插件 → 发现 → 手动安装 → GitHub 仓库… 中输入 `{'${{ github.repository }}'}`。",
+              f"1. **GitHub 自动校验**：在 Iris → 设置 → 插件 → 发现 → 手动安装 → GitHub 仓库… 中输入 `{repository}`。",
               f"2. **手动安装**：下载 `{manifest['id']}.irisplugin` 或版本化安装包。",
               "",
               "### SHA-256 校验和",
