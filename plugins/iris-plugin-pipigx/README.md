@@ -22,6 +22,7 @@
 - 为避免插件与宿主使用不同版本的协议类型，插件现在直接依赖 Iris 仓库内的 `iris-plugin-sdk`。新增完整的推荐源事件回归测试：模拟游客注册、推荐请求、视频/图片列表生成，并用宿主同一套严格 JSON 解码器验证最终 ABI 回复。
 - 修复首次打开推荐源时的 Wasm 崩溃：Wasm 目标不支持 `SystemTime::now()`，API 时间戳和协议头有效期判断现在统一使用 Iris `host_clock(kind=0)`（Unix 毫秒）。
 - CI 在 Wasm 编译后会通过 Node WebAssembly 引擎执行完整回调冒烟测试，模拟游客注册、推荐请求和视频/图片列表回复；它覆盖真实 `iris_on_event` 导出及宿主导入接口，不再只在原生 Rust 测试中调用状态机。
+- 修复真实接口响应解密：皮皮搞笑原生 AES 帧会先加入随机前缀对齐到 16 字节，再使用 AES-128-CBC `NoPadding`；不能再使用 PKCS#7，否则会额外增加一个整块并导致 `AuthFailed`。真实 Wasm 网络探针已成功完成游客注册和推荐接口，返回 12 条媒体（8 视频、4 图片）。
 - 自动化单元测试、Wasm 构建和 .irisplugin 规范校验通过，只能证明代码及包结构符合构建要求，不能替代真实客户端联调。
 - 分享播放使用 POST https://h5.pipigx.com/ppapi/share/fetch_content，直接解析分享链接时默认播放第一个媒体资源；通过内容源打开时可选择帖子内的其他媒体。
 
@@ -30,7 +31,7 @@
 Iris 的本地插件安装器接收 .irisplugin 包，而不是单独的 plugin.json 或 plugin.wasm 文件。
 
 从 GitHub Actions 的 iris-plugin-pipigx 构建产物下载并解压外层 ZIP，取出其中的
-community.pipigx-v0.9.8.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
+community.pipigx-v0.9.9.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
 
 ## 构建
 
