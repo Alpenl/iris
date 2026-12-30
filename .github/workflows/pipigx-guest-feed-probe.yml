@@ -288,6 +288,27 @@ jobs:
                           return;
                       }
                       String requestDid = didAction.isEmpty() ? localDid : didAction;
+
+                      // A/B: the plugin currently emits a Base64-encoded 16-byte h_did.
+                      byte[] pluginDidBytes = new byte[16];
+                      new java.security.SecureRandom().nextBytes(pluginDidBytes);
+                      String pluginStyleDid = java.util.Base64.getEncoder().encodeToString(pluginDidBytes);
+                      String uuidB64 = UUID.randomUUID().toString();
+                      String guestBodyB64 = "{"
+                          + "\"uuid\":\"" + uuidB64 + "\","
+                          + "\"h_av\":\"5.99.425\",\"h_pipi\":\"2.99.425\","
+                          + "\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\","
+                          + "\"h_model\":\"Pixel 6\",\"youth_mode\":0,"
+                          + "\"h_did\":\"" + pluginStyleDid + "\",\"h_nt\":1,\"h_m\":0,"
+                          + "\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ","
+                          + "\"token\":\"\",\"h_abi\":\"arm64\","
+                          + "\"android_id\":\"0123456789abcdef\"}";
+                      String guestB64 = post(vm, crypto, "/account/register_guest", 0, guestBodyB64);
+                      System.out.println("BASE64_DID_RESPONSE_RET=" + numeric(guestB64, "ret"));
+                      System.out.println("BASE64_DID_MID_PRESENT=" + (!numeric(guestB64, "mid").equals("0")));
+                      System.out.println("BASE64_DID_TOKEN_PRESENT=" + !field(guestB64, "token").isEmpty());
+                      System.out.println("BASE64_DID_STRING_LENGTH=" + pluginStyleDid.length());
+
                       String session = UUID.randomUUID().toString();
                       String recBody = "{"
                           + "\"filter\":\"all\",\"auto\":0,\"tab\":\"推荐\",\"direction\":\"down\","
