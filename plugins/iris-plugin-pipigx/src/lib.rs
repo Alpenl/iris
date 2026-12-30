@@ -1006,6 +1006,127 @@ mod tests {
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, Value}};
     
+
+    #[test]
+    fn browse_guest_and_recommend_events_roundtrip_through_the_typed_reply_codec() {
+        use iris_plugin_sdk::{
+            api::v2::{Generation, HostEvent, Id, Reply, task::Task},
+            json::{decode, encode},
+            testing::MockHost,
+        };
+        use iris_plugin_sdk::serde_json::json;
+
+        fn scoped(window: u64, generation: Generation, body: HostEvent<iris_plugin_sdk::serde_json::Value>)
+            -> HostEvent<iris_plugin_sdk::serde_json::Value>
+        {
+            HostEvent::Window {
+                window: Id(window),
+                generation,
+                body: Box::new(body),
+            }
+        }
+
+        fn complete_response(
+            plugin: &mut super::Plugin,
+            host: &mut MockHost,
+            window: u64,
+            generation: Generation,
+            request_op: Id,
+            stream_handle: Id,
+            blob_id: Id,
+            body: &[u8],
+        ) -> Vec<iris_plugin_sdk::api::v2::HostCommand> {
+            let response = HostEvent::Completed {
+                operation_id: request_op,
+                generation,
+                result: json!({ "ok": {
+                    "state": "response",
+                    "stream_handle": stream_handle.0.to_string(),
+                    "status": 200,
+                    "url": "https://h5.ippzone.com/index/recommend",
+                    "headers": [],
+                    "written": null
+                }}),
+            };
+            let commands = plugin.on_event(host, scoped(window, generation, response)).unwrap();
+            assert!(commands.is_empty());
+
+            let (read_op, read_task) = host.pop();
+            assert!(matches!(read_task, Task::HttpRead { handle, .. } if handle == stream_handle));
+            host.insert_blob(blob_id, body.to_vec());
+            let read = HostEvent::Completed {
+                operation_id: read_op,
+                generation,
+                result: json!({ "ok": {
+                    "eof": true,
+                    "text": false,
+                    "blob": blob_id.0.to_string()
+                }}),
+            };
+            plugin.on_event(host, scoped(window, generation, read)).unwrap()
+        }
+
+        let mut plugin = super::Plugin::default();
+        let mut host = MockHost::with_random_fill(7);
+        let window = 42;
+        let generation = Generation::default();
+        let browse = HostEvent::SourceBrowse {
+            request_id: Id(100),
+            source_id: "recommend".into(),
+            folder_id: None,
+            page: None,
+            query: None,
+            filters: Default::default(),
+        };
+        let commands = plugin.on_event(&mut host, scoped(window, generation, browse)).unwrap();
+        assert!(commands.is_empty());
+        let (guest_op, guest_task) = host.pop();
+        assert!(matches!(guest_task, Task::HttpStart { method, .. } if method == "POST"));
+
+        let guest_json = br#"{"ret":1,"mid":123456,"token":"guest-token","pw":"guest-pw"}"#;
+        let commands = complete_response(
+            &mut plugin,
+            &mut host,
+            window,
+            generation,
+            guest_op,
+            Id(501),
+            Id(601),
+            guest_json,
+        );
+        assert!(commands.is_empty());
+
+        let (feed_op, feed_task) = host.pop();
+        assert!(matches!(feed_task, Task::HttpStart { method, .. } if method == "POST"));
+        let feed_json = br#"{"ret":1,"data":{"list":[
+            {"id":123,"content":"测试视频","member":{"name":"皮友"},
+             "imgs":[{"id":9001,"video":1}],
+             "videos":{"9001":{"url":"https://video03.szsttkj.com/video/test.mp4"}}},
+            {"id":124,"content":"测试图片","member":{"name":"皮友B"},
+             "imgs":[{"id":9002,"video":0,
+               "url":"https://file.ippzone.com/img/view/id/9002.jpg"}]}
+        ]}}"#;
+        let commands = complete_response(
+            &mut plugin,
+            &mut host,
+            window,
+            generation,
+            feed_op,
+            Id(502),
+            Id(602),
+            feed_json,
+        );
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(&commands[0], HostCommand::ProvideSourcePage { page, .. }
+            if page.entries.len() == 2));
+
+        // Exercise the same Reply<HostCommand> JSON boundary used by iris_on_event.
+        let bytes = encode(&Reply::Ok { ok: commands }, 64 * 1024).unwrap();
+        let decoded: Reply<HostCommand> = decode(&bytes, 64 * 1024).unwrap();
+        assert!(matches!(decoded, Reply::Ok { ok }
+            if matches!(ok.as_slice(), [HostCommand::ProvideSourcePage { page, .. }] if page.entries.len() == 2)));
+    }
+
     #[test]
     fn builds_share_request_for_posts_with_or_without_member_id() {
         let referer = "https://h5.ippzone.com/spacey/post/123?pid=123&mid=42";
