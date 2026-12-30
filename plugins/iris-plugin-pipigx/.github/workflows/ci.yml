@@ -27,10 +27,8 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
           rustup default 1.100.0
           rustup target add wasm32-unknown-unknown
-      - name: Validate manifest and generate dependency lock
-        run: |
-          python3 -B package.py --manifest-only-check
-          cargo generate-lockfile
+      - name: Validate manifest and locked dependencies
+        run: python3 -B package.py --manifest-only-check
       - name: Check formatting, lints and tests
         run: |
           cargo fmt --all -- --check
