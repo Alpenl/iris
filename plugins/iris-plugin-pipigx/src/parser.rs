@@ -441,6 +441,25 @@ mod tests {
     use super::{MediaKind, extract_post_identity, parse_share_response};
     use iris_plugin_sdk::serde_json::json;
 
+
+
+    #[test]
+    fn source_text_sanitization_matches_iris_validation_and_utf8_budget() {
+        let raw = "标题\u{202e}\u{0001}\n内容\r\t后续";
+        assert_eq!(super::sanitize_source_text(raw, 64, false), "标题\n内容\t后续");
+        assert_eq!(super::sanitize_source_text(raw, 64, true), "标题内容后续");
+        assert_eq!(super::sanitize_source_text("中".repeat(20).as_str(), 10, true), "中文中");
+    }
+
+    #[test]
+    fn media_urls_are_canonicalized_before_returning_them_to_iris() {
+        let normalized = super::normalize_feed_media_url(
+            "http://video03.szsttkj.com/video/a b.mp4#frame"
+        ).unwrap();
+        assert_eq!(normalized, "http://video03.szsttkj.com/video/a%20b.mp4");
+        assert!(super::normalize_feed_media_url("https://attacker.example/a.mp4").is_err());
+    }
+
     #[test]
     fn parses_recommend_feed_posts_with_video_and_images() {
         let data = json!({
