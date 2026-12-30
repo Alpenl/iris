@@ -41,6 +41,12 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(json.loads(query("M3-2c", "cp1252").stdout)["tasks"], [row])
         self.assertEqual({r["id"] for r in json.loads(query("F40").stdout)["tasks"]},
                          {"M3-1b", "M3-1g", "M3-2j"})
+        f23_rows = json.loads(query("F23").stdout)["tasks"]
+        self.assertEqual({r["id"] for r in f23_rows}, {"M2-1g", "M2-1h", "M2-1i"})
+        m2_1i = next(r for r in f23_rows if r["id"] == "M2-1i")
+        self.assertTrue(m2_1i["independent"])
+        m5_2a, = json.loads(query("M5-2a").stdout)["tasks"]
+        self.assertNotIn("M2-1i", m5_2a["requires"])
         self.assertNotEqual(query("M0-99z").returncode, 0)
         ready = json.loads(query("ready").stdout)
         self.assertTrue(ready["manual_review_required"])
@@ -147,3 +153,60 @@ class TaskTests(unittest.TestCase):
             attempt(valid)
             self.assertEqual(rows[key]["status"], "通过")
             self.assertEqual(len(rows[key]["evidence_links"]), 1)
+
+    def test_recheck_impact_and_planning_wording_queries(self):
+        for key, expected_affected in (("M2-1j", {"M2-2e", "M3-1f", "M4-2b", "M4-2f"}),
+                                       ("M3-2c", {"M3-2d"}),
+                                       ("M0-6h", {"M3-2e"})):
+            row, = task_context(ROOT, key, ("a" * 40, False))["tasks"]
+            with self.subTest(key=key):
+                self.assertTrue(expected_affected <= set(row["affected_tasks"]))
+                self.assertEqual(row["status"], "待验")
+        v03_gate, = task_context(ROOT, "M3-1c", ("a" * 40, False))["tasks"]
+        v03_replay, = task_context(ROOT, "M3-2h", ("a" * 40, False))["tasks"]
+        self.assertIn("V03", v03_gate["scenarios"])
+        self.assertIn("V03", v03_replay["scenarios"])
+        self.assertIn("min_iris_version", v03_replay["expected"])
+        v10_host, = task_context(ROOT, "M3-2e", ("a" * 40, False))["tasks"]
+        self.assertIn("StaleHandle", v10_host["expected"])
+        self.assertIn("音轨", v10_host["action"])
+        prerelease, = task_context(ROOT, "M3-3f", ("a" * 40, False))["tasks"]
+        self.assertIn("0.0.x", prerelease["action"])
+        self.assertIn("0.1.0", prerelease["action"])
+
+    def test_validate_proposal_enforces_coupled_sync_delivery(self):
+        head, key = "a" * 40, "M5-1e"
+        checks = ["local", "ci", *tasks.DESKTOP, "release"]
+        sync_ids = ("M4-1b", "M4-1c", "M4-1d", "M4-1e")
+        rows = {
+            key: dict(scope="发行", status="待验", requires=[], evidence_links=[], required_checks=checks),
+            **{k: dict(scope="联机", status="通过", requires=[],
+                       evidence_links=[f"records/{k}/{'1' * 64}.json"],
+                       required_checks=["local", "ci", "service"]) for k in sync_ids},
+        }
+        approved = {k: {"task": k} for k in sync_ids}
+        base_receipt = dict(schema=1, task=key, revision=head, base=head, dirty=False, scope="发行",
+                            run_id="run", review_id="review", performed_by="runner", reviewed_by="owner",
+                            reviewed_on="2026-12-29", artifact_sha256="c" * 64, support_sha256="d" * 64,
+                            packages=dict.fromkeys(tasks.RELEASE_FILES, "e" * 64),
+                            checks=[dict(id=name, status="passed", matched=1, sha256="f" * 64) for name in checks])
+        with patch.object(tasks, "check_base"), patch.object(tasks, "source_state", return_value=(head, False)):
+            for bad in (["M4-1b"], ["M4-1b", "M4-1e"], ["M4-1b", "M4-1c", "M4-1e"],
+                        ["M4-1c", "M4-1e"], ["M4-1d", "M4-1e"]):
+                snapshot = copy.deepcopy(rows)
+                raw = json.dumps(base_receipt | {
+                    "enabled": bad,
+                    "coverage_sha256": tasks.coverage_digest(snapshot, bad, key),
+                }).encode()
+                with self.subTest(rejected=bad), self.assertRaisesRegex(ValueError, "incomplete sync delivery"):
+                    tasks.validate_proposal(ROOT, head, snapshot, approved, {key: raw})
+                self.assertEqual(snapshot, rows)
+            for good in (["M4-1e"], ["M4-1b", "M4-1c", "M4-1d", "M4-1e"]):
+                snapshot = copy.deepcopy(rows)
+                raw = json.dumps(base_receipt | {
+                    "enabled": good,
+                    "coverage_sha256": tasks.coverage_digest(snapshot, good, key),
+                }).encode()
+                with self.subTest(accepted=good):
+                    tasks.validate_proposal(ROOT, head, snapshot, approved, {key: raw})
+                    self.assertEqual(snapshot[key]["status"], "通过")

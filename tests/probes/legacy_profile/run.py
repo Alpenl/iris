@@ -39,10 +39,41 @@ CLIPS = (("https://example.invalid/clip.mp4", "Clip One"),
 INVENTORY = "inventory.json"
 # The reviewed M0-1d fixture predates the maintenance probe's local file URI.
 UNMATCHED_KEY = b"unavailable synthetic media"
+DURATION_MS = 120_000
+SAME_INSTANT_MS = 6_400
+OUT_OF_RANGE_MS = 185_000
+FIXTURE_DIRS = ("/iris-fixture/A", "/iris-fixture/B")
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, indent=2).encode()
+
+
+def metadata_payload(dir_a, dir_b, *, uri_a_clip, uri_a_photo, uri_b_clip):
+    """Build frozen 0.0.67 annotations.json and folder-skips.json payloads.
+
+    Covers:
+    - two time markers at the exact same timestamp (6400 ms)
+    - an out-of-range marker beyond the 120s fixture duration (185000 ms)
+    - two directories containing files with the exact same filename (clip.mp4)
+    - photo rating, non-default color labels, and reject/cull state
+    - per-folder intro/outro skip rules across multiple folders
+    """
+    marks = {
+        "east": dict(id="east", label="east", color="blue", position_ms=str(SAME_INSTANT_MS)),
+        "west": dict(id="west", label="west", color="orange", position_ms=str(SAME_INSTANT_MS)),
+        "beyond": dict(id="beyond", label="beyond duration", color=None, position_ms=str(OUT_OF_RANGE_MS)),
+    }
+    annotations = {
+        uri_a_clip: dict(rating=4, color="green", rejected=False, markers=marks),
+        uri_a_photo: dict(rating=5, color="purple", rejected=True, markers={}),
+        uri_b_clip: dict(rating=1, color="red", rejected=True, markers={}),
+    }
+    folder_skips = dict(version=1, folders={
+        dir_a: dict(intro_seconds=8, outro_seconds=35),
+        dir_b: dict(intro_seconds=15, outro_seconds=12),
+    })
+    return annotations, folder_skips
 
 
 def legacy_files():
@@ -60,19 +91,20 @@ def legacy_files():
         dict(uri=url, title=text, kind="video") for url, text in CLIPS
     ])
     files["queue.json"] = json.dumps(queue, ensure_ascii=False, separators=(",", ":")).encode()
-    # Include physical store lock files, distinct same-name objects and
-    # same-instant markers. Neither directory is granted by this fixture.
+    # Include physical store lock files, distinct same-name objects, photo
+    # marks, same-instant markers and an out-of-range marker. Neither
+    # directory is granted by this fixture.
     files["annotations.lock"] = files["folder-skips.lock"] = b""
-    marks = {label: dict(id=label, label=label, color="blue", position_ms="6400")
-             for label in ("east", "west")}
-    files["annotations.json"] = encode({
-        "file:///iris-fixture/A/clip.mp4": dict(rating=4, color="green", rejected=False, markers=marks),
-        "file:///iris-fixture/B/clip.mp4": dict(rating=1, color="red", rejected=True, markers={}),
-    })
-    files["folder-skips.json"] = encode(dict(version=1, folders={
-        "/iris-fixture/A": dict(intro_seconds=8, outro_seconds=35),
-        "/iris-fixture/B": dict(intro_seconds=15, outro_seconds=12),
-    }))
+    dir_a, dir_b = FIXTURE_DIRS
+    annotations, folder_skips = metadata_payload(
+        dir_a,
+        dir_b,
+        uri_a_clip=f"file://{dir_a}/clip.mp4",
+        uri_a_photo=f"file://{dir_a}/photo.jpg",
+        uri_b_clip=f"file://{dir_b}/clip.mp4",
+    )
+    files["annotations.json"] = encode(annotations)
+    files["folder-skips.json"] = encode(folder_skips)
     files["keymap.json"] = encode(dict(scheme="iris_default", overrides={"toggle_loop": "k"},
                                        extra_bindings={"seek_forward": ["d", "alt-d"]}))
     return files
@@ -97,6 +129,13 @@ def corpus():
     files["base/works/frame.jpg"] = probe.FRAME
     frame, = (name for name in profile if name.endswith("/" + probe.FRAME_DIGEST + ".jpg"))
     settings = probe.SETTINGS
+    annotations_doc = json.loads(profile["annotations.json"])
+    unattributable_annotations = dict(annotations_doc)
+    unattributable_annotations[CLIPS[0][0]] = dict(rating=3, color="yellow", rejected=False, markers={})
+    edited_annotations = json.loads(profile["annotations.json"])
+    edited_annotations[f"file://{FIXTURE_DIRS[0]}/clip.mp4"]["rating"] = 5
+    edited_skips = json.loads(profile["folder-skips.json"])
+    edited_skips["folders"][FIXTURE_DIRS[0]]["intro_seconds"] = 20
     # Expectations are for selective Next import, never for the old writer.
     # A journal *name* is enough to block both commands. Never invent a journal.
     blocked = dict(preferences="unfinished", note="unfinished")
@@ -106,6 +145,12 @@ def corpus():
               dict(annotations="invalid", preserve_original=True)),
         "f": ("folder-skips.json", profile["folder-skips.json"].replace(b'"version": 1', b'"version": 2'),
               "unknown folder version", dict(folder_skips="invalid", preserve_original=True)),
+        "m": ("annotations.json", encode(unattributable_annotations), "unattributable remote annotation",
+              dict(annotations="unmatched", reason="non-local", preserve_original=True)),
+        "g": ("annotations.json", encode(edited_annotations), "annotation edit after base import",
+              dict(annotations="conflict", preserve_original=True)),
+        "s": ("folder-skips.json", encode(edited_skips), "folder skip edit after base import",
+              dict(folder_skips="conflict", preserve_original=True)),
         "r": (".iris-profile-restore", b"", "pending restore", blocked),
         "p": (".iris-portable-import", b"", "pending portable import", blocked),
         "d": ("settings.conf", settings + b"seek_step=8\n", "duplicate", invalid),
@@ -130,11 +175,14 @@ def corpus():
                       valid_frames=1, missing_frames=1, unmatched_stem=sha256(UNMATCHED_KEY).hexdigest(),
                       primary_overrides=1, extra_bindings=2),
             "relations": dict(favorite_recent_and_progress=CLIPS[0][0], position_ms=42500,
-                              duration_ms=120000, queue_and_m3u8=[uri for uri, _ in CLIPS],
+                              duration_ms=DURATION_MS, queue_and_m3u8=[uri for uri, _ in CLIPS],
                               notes_attachment_and_external_jpeg=probe.FRAME_DIGEST),
             "backup.json": "keymap only", "portable_data": "7 independent files, seek_step 8",
-            "annotations": dict(items=2, same_instant=2, position_ms=6400, rejected=1, ratings=[4, 1]),
-            "folder_skips": dict(items=2, intro=[8, 15], outro=[35, 12]),
+            "annotations": dict(items=3, markers=3, same_instant=2, position_ms=SAME_INSTANT_MS,
+                                out_of_range_ms=OUT_OF_RANGE_MS, duration_ms=DURATION_MS,
+                                rejected=2, ratings=[4, 5, 1], colors=["green", "purple", "red"],
+                                same_filename="clip.mp4", directories=list(FIXTURE_DIRS)),
+            "folder_skips": dict(items=2, folders=list(FIXTURE_DIRS), intro=[8, 15], outro=[35, 12]),
             "works": "2 external originals, outside profile and backup",
             "preferences": dict(differences=2, omitted=4, repeat="already-matches"),
             "note": dict(issues=1, preserve_original=True, repeat="already-matches"),

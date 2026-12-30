@@ -6,8 +6,9 @@ mod ui;
 use crate::{
     ast::{
         ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ChainStep, ExportDecl, ExportDefault,
-        Expr, FnBody, ForEachLeft, ForInit, LogicalOp, MemberProp, ModuleItem, ObjProp, Pattern,
-        Program, PropKey, Stmt, TemplatePart, UnaryOp, UpdateOp, VarDeclarator, VarKind,
+        Expr, FnBody, FnDecl, ForEachLeft, ForInit, LogicalOp, MemberProp, ModuleItem, ObjProp,
+        Pattern, Program, PropKey, Stmt, SwitchStmt, TemplatePart, UnaryOp, UpdateOp,
+        VarDeclarator, VarKind,
     },
     error::{CallbackId, ScriptError, SourceSpan},
     heap::Heap,
@@ -54,6 +55,7 @@ impl Vm {
         let mut heap = Heap::new(limits);
         let global_env = heap.alloc_env(None, true)?;
         let module_env = heap.alloc_env(Some(global_env), true)?;
+        heap.mark_env_escaped(module_env);
         let mut vm = Self {
             heap,
             limits,
@@ -426,7 +428,10 @@ impl Vm {
     }
 
     fn hoist_block_stmts(&mut self, stmts: &[Stmt], env: EnvId) -> Result<(), ScriptError> {
-        let fn_scope = self.heap.env_find_function_scope(env);
+        if stmts.is_empty() {
+            return Ok(());
+        }
+        let mut fn_scope = None;
         for stmt in stmts {
             match stmt {
                 Stmt::Fn(func) => {
@@ -441,8 +446,10 @@ impl Vm {
                     }
                 }
                 Stmt::Var(VarKind::Var, decls) => {
+                    let target =
+                        *fn_scope.get_or_insert_with(|| self.heap.env_find_function_scope(env));
                     for d in decls {
-                        self.hoist_pattern(&d.pattern, fn_scope)?;
+                        self.hoist_pattern(&d.pattern, target)?;
                     }
                 }
                 _ => {}
@@ -462,6 +469,22 @@ impl Vm {
         Ok(())
     }
 
+    fn eval_lexical_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        parent_env: EnvId,
+        this_val: Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<Flow, ScriptError> {
+        if !stmts_need_lexical_env(stmts) {
+            return self.eval_stmts(stmts, parent_env, this_val, host);
+        }
+        let block_env = self.heap.alloc_env(Some(parent_env), false)?;
+        let res = self.eval_stmts(stmts, block_env, this_val, host);
+        self.heap.release_env_if_unescaped(block_env);
+        res
+    }
+
     fn eval_stmts(
         &mut self,
         stmts: &[Stmt],
@@ -469,6 +492,9 @@ impl Vm {
         this_val: Value,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
+        if stmts.is_empty() {
+            return Ok(Flow::Normal(Value::Undefined));
+        }
         self.hoist_block_stmts(stmts, env)?;
         let mut last = Value::Undefined;
         for stmt in stmts {
@@ -490,10 +516,7 @@ impl Vm {
         self.step(host)?;
         match stmt {
             Stmt::Empty | Stmt::Fn(_) => Ok(Flow::Normal(Value::Undefined)),
-            Stmt::Block(stmts) => {
-                let block_env = self.heap.alloc_env(Some(env), false)?;
-                self.eval_stmts(stmts, block_env, this_val, host)
-            }
+            Stmt::Block(stmts) => self.eval_lexical_stmts(stmts, env, this_val, host),
             Stmt::Var(kind, decls) => {
                 self.eval_var_decls(*kind, decls, env, this_val, host)?;
                 Ok(Flow::Normal(Value::Undefined))
@@ -534,33 +557,7 @@ impl Vm {
             Stmt::ForIn(fe) => self.eval_for_in(
                 &fe.left, &fe.right, &fe.body, None, fe.span, env, this_val, host,
             ),
-            Stmt::Switch(sw) => {
-                let disc = self.eval_expr(&sw.discriminant, env, this_val.clone(), host)?;
-                let switch_env = self.heap.alloc_env(Some(env), false)?;
-                let mut matched_idx = None;
-                let mut default_idx = None;
-                for (i, case) in sw.cases.iter().enumerate() {
-                    if let Some(test) = &case.test {
-                        let tv = self.eval_expr(test, switch_env, this_val.clone(), host)?;
-                        if disc.strict_eq(&tv) {
-                            matched_idx = Some(i);
-                            break;
-                        }
-                    } else if default_idx.is_none() {
-                        default_idx = Some(i);
-                    }
-                }
-                if let Some(start) = matched_idx.or(default_idx) {
-                    for case in &sw.cases[start..] {
-                        match self.eval_stmts(&case.body, switch_env, this_val.clone(), host)? {
-                            Flow::Normal(_) => {}
-                            Flow::Break(None) => break,
-                            other => return Ok(other),
-                        }
-                    }
-                }
-                Ok(Flow::Normal(Value::Undefined))
-            }
+            Stmt::Switch(sw) => self.eval_switch(sw, env, this_val, host),
             Stmt::Break(label) => Ok(Flow::Break(label.clone())),
             Stmt::Continue(label) => Ok(Flow::Continue(label.clone())),
             Stmt::Return(expr) => {
@@ -577,28 +574,34 @@ impl Vm {
                 Err(ScriptError::Thrown { message: msg })
             }
             Stmt::Try(tr) => {
-                let try_env = self.heap.alloc_env(Some(env), false)?;
-                let mut outcome = self.eval_stmts(&tr.block, try_env, this_val.clone(), host);
+                let mut outcome = self.eval_lexical_stmts(&tr.block, env, this_val.clone(), host);
                 if let Err(err) = outcome {
                     if err.is_catchable() {
                         if let Some(cblock) = &tr.catch_block {
                             let thrown_val = self.pending_throw.take();
-                            let catch_env = self.heap.alloc_env(Some(env), false)?;
                             if let Some(pat) = &tr.catch_param {
                                 let err_val = match thrown_val {
                                     Some(v) => v,
                                     None => self.error_to_js_value(&err)?,
                                 };
-                                self.bind_pattern(
-                                    pat,
-                                    err_val,
-                                    VarKind::Let,
-                                    catch_env,
-                                    this_val.clone(),
-                                    host,
-                                )?;
+                                let catch_env = self.heap.alloc_env(Some(env), false)?;
+                                let catch_res = (|| {
+                                    self.bind_pattern(
+                                        pat,
+                                        err_val,
+                                        VarKind::Let,
+                                        catch_env,
+                                        this_val.clone(),
+                                        host,
+                                    )?;
+                                    self.eval_stmts(cblock, catch_env, this_val.clone(), host)
+                                })();
+                                self.heap.release_env_if_unescaped(catch_env);
+                                outcome = catch_res;
+                            } else {
+                                outcome =
+                                    self.eval_lexical_stmts(cblock, env, this_val.clone(), host);
                             }
-                            outcome = self.eval_stmts(cblock, catch_env, this_val.clone(), host);
                         } else {
                             outcome = Err(err);
                         }
@@ -616,8 +619,7 @@ impl Vm {
                     return outcome;
                 }
                 if let Some(fblock) = &tr.finally_block {
-                    let fin_env = self.heap.alloc_env(Some(env), false)?;
-                    match self.eval_stmts(fblock, fin_env, this_val, host) {
+                    match self.eval_lexical_stmts(fblock, env, this_val, host) {
                         Ok(Flow::Normal(_)) => {}
                         Err(err) if !err.is_catchable() => {
                             self.pending_throw = None;
@@ -727,6 +729,63 @@ impl Vm {
         Ok(Flow::Normal(Value::Undefined))
     }
 
+    fn eval_switch(
+        &mut self,
+        sw: &SwitchStmt,
+        env: EnvId,
+        this_val: Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<Flow, ScriptError> {
+        let disc = self.eval_expr(&sw.discriminant, env, this_val.clone(), host)?;
+        let need_switch_env = sw
+            .cases
+            .iter()
+            .any(|case| stmts_need_lexical_env(&case.body));
+        let switch_env = if need_switch_env {
+            self.heap.alloc_env(Some(env), false)?
+        } else {
+            env
+        };
+        let res = self.eval_switch_cases(sw, &disc, switch_env, this_val, host);
+        if need_switch_env {
+            self.heap.release_env_if_unescaped(switch_env);
+        }
+        res
+    }
+
+    fn eval_switch_cases(
+        &mut self,
+        sw: &SwitchStmt,
+        disc: &Value,
+        switch_env: EnvId,
+        this_val: Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<Flow, ScriptError> {
+        let mut matched_idx = None;
+        let mut default_idx = None;
+        for (i, case) in sw.cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                let tv = self.eval_expr(test, switch_env, this_val.clone(), host)?;
+                if disc.strict_eq(&tv) {
+                    matched_idx = Some(i);
+                    break;
+                }
+            } else if default_idx.is_none() {
+                default_idx = Some(i);
+            }
+        }
+        if let Some(start) = matched_idx.or(default_idx) {
+            for case in &sw.cases[start..] {
+                match self.eval_stmts(&case.body, switch_env, this_val.clone(), host)? {
+                    Flow::Normal(_) => {}
+                    Flow::Break(None) => break,
+                    other => return Ok(other),
+                }
+            }
+        }
+        Ok(Flow::Normal(Value::Undefined))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_for(
         &mut self,
@@ -739,13 +798,52 @@ impl Vm {
         this_val: Value,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let loop_env = self.heap.alloc_env(Some(env), false)?;
+        let body_has_lexical_decls = stmt_needs_lexical_env(body);
+        let need_loop_env = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)))
+            || body_has_lexical_decls;
+        let mut current_env = if need_loop_env {
+            self.heap.alloc_env(Some(env), false)?
+        } else {
+            env
+        };
+        let res = self.eval_for_loop(
+            init,
+            cond,
+            update,
+            body,
+            label,
+            env,
+            &mut current_env,
+            body_has_lexical_decls,
+            this_val,
+            host,
+        );
+        if need_loop_env {
+            self.heap.release_env_if_unescaped(current_env);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_for_loop(
+        &mut self,
+        init: Option<&ForInit>,
+        cond: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        label: Option<&str>,
+        parent_env: EnvId,
+        current_env: &mut EnvId,
+        body_has_lexical_decls: bool,
+        this_val: Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<Flow, ScriptError> {
         let mut per_iter_names = Vec::new();
         let mut per_iter_mutable = true;
         if let Some(init) = init {
             match init {
                 ForInit::Var(kind, decls) => {
-                    self.eval_var_decls(*kind, decls, loop_env, this_val.clone(), host)?;
+                    self.eval_var_decls(*kind, decls, *current_env, this_val.clone(), host)?;
                     if matches!(kind, VarKind::Let | VarKind::Const) {
                         per_iter_mutable = *kind == VarKind::Let;
                         for d in decls {
@@ -754,21 +852,20 @@ impl Vm {
                     }
                 }
                 ForInit::Expr(e) => {
-                    self.eval_expr(e, loop_env, this_val.clone(), host)?;
+                    self.eval_expr(e, *current_env, this_val.clone(), host)?;
                 }
             }
         }
 
-        let mut current_env = loop_env;
         loop {
             self.step(host)?;
             if let Some(c) = cond {
-                let cv = self.eval_expr(c, current_env, this_val.clone(), host)?;
+                let cv = self.eval_expr(c, *current_env, this_val.clone(), host)?;
                 if !cv.is_truthy() {
                     break;
                 }
             }
-            match self.eval_stmt(body, current_env, this_val.clone(), host)? {
+            match self.eval_stmt(body, *current_env, this_val.clone(), host)? {
                 Flow::Normal(_) => {}
                 Flow::Continue(None) => {}
                 Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => {}
@@ -776,23 +873,53 @@ impl Vm {
                 Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
                 other => return Ok(other),
             }
-            if !per_iter_names.is_empty() {
-                let next_env = self.heap.alloc_env(Some(env), false)?;
+            if !per_iter_names.is_empty()
+                && (body_has_lexical_decls || self.heap.env_is_escaped(*current_env))
+            {
+                let next_env = self.heap.alloc_env(Some(parent_env), false)?;
                 for name in &per_iter_names {
                     let val = self
                         .heap
-                        .env_get(current_env, name)
+                        .env_get(*current_env, name)
                         .unwrap_or(Value::Undefined);
-                    self.heap
-                        .env_define(next_env, name.clone(), val, per_iter_mutable)?;
+                    if let Err(err) =
+                        self.heap
+                            .env_define(next_env, name.clone(), val, per_iter_mutable)
+                    {
+                        self.heap.release_env_if_unescaped(next_env);
+                        return Err(err);
+                    }
                 }
-                current_env = next_env;
+                self.heap.release_env_if_unescaped(*current_env);
+                *current_env = next_env;
             }
             if let Some(u) = update {
-                self.eval_expr(u, current_env, this_val.clone(), host)?;
+                self.eval_expr(u, *current_env, this_val.clone(), host)?;
             }
         }
         Ok(Flow::Normal(Value::Undefined))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_for_each_iteration(
+        &mut self,
+        left: &ForEachLeft,
+        item: Value,
+        body: &Stmt,
+        outer_env: EnvId,
+        iter_env: EnvId,
+        this_val: Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<Flow, ScriptError> {
+        match left {
+            ForEachLeft::Var(kind, pat) => {
+                self.bind_pattern(pat, item, *kind, iter_env, this_val.clone(), host)?;
+            }
+            ForEachLeft::Target(pat) => {
+                self.assign_pattern(pat, item, outer_env, this_val.clone(), host)?;
+            }
+        }
+        self.eval_stmt(body, iter_env, this_val, host)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -825,18 +952,28 @@ impl Vm {
                 });
             }
         };
+        let need_iter_env = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
+            || stmt_needs_lexical_env(body);
         for item in items {
             self.step(host)?;
-            let iter_env = self.heap.alloc_env(Some(env), false)?;
-            match left {
-                ForEachLeft::Var(kind, pat) => {
-                    self.bind_pattern(pat, item, *kind, iter_env, this_val.clone(), host)?;
-                }
-                ForEachLeft::Target(pat) => {
-                    self.assign_pattern(pat, item, env, this_val.clone(), host)?;
-                }
+            let iter_env = if need_iter_env {
+                self.heap.alloc_env(Some(env), false)?
+            } else {
+                env
+            };
+            let iter_res = self.eval_for_each_iteration(
+                left,
+                item,
+                body,
+                env,
+                iter_env,
+                this_val.clone(),
+                host,
+            );
+            if need_iter_env {
+                self.heap.release_env_if_unescaped(iter_env);
             }
-            match self.eval_stmt(body, iter_env, this_val.clone(), host)? {
+            match iter_res? {
                 Flow::Normal(_) => {}
                 Flow::Continue(None) => continue,
                 Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => continue,
@@ -865,19 +1002,29 @@ impl Vm {
             return Ok(Flow::Normal(Value::Undefined));
         }
         let keys = self.own_keys(Some(&target), Some(span))?;
+        let need_iter_env = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
+            || stmt_needs_lexical_env(body);
         for k in keys {
             self.step(host)?;
             let val = Value::String(self.heap.alloc_string(k)?);
-            let iter_env = self.heap.alloc_env(Some(env), false)?;
-            match left {
-                ForEachLeft::Var(kind, pat) => {
-                    self.bind_pattern(pat, val, *kind, iter_env, this_val.clone(), host)?;
-                }
-                ForEachLeft::Target(pat) => {
-                    self.assign_pattern(pat, val, env, this_val.clone(), host)?;
-                }
+            let iter_env = if need_iter_env {
+                self.heap.alloc_env(Some(env), false)?
+            } else {
+                env
+            };
+            let iter_res = self.eval_for_each_iteration(
+                left,
+                val,
+                body,
+                env,
+                iter_env,
+                this_val.clone(),
+                host,
+            );
+            if need_iter_env {
+                self.heap.release_env_if_unescaped(iter_env);
             }
-            match self.eval_stmt(body, iter_env, this_val.clone(), host)? {
+            match iter_res? {
                 Flow::Normal(_) => {}
                 Flow::Continue(None) => continue,
                 Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => continue,
@@ -1927,14 +2074,28 @@ impl Vm {
             this_val
         };
         let fn_env = self.heap.alloc_env(Some(closure.env), true)?;
-        if let Some(ref name) = closure.decl.name
-            && !closure.decl.is_arrow
+        let res = self.eval_closure_body(cid, &closure.decl, fn_env, effective_this, args, host);
+        self.heap.release_env_if_unescaped(fn_env);
+        res
+    }
+
+    fn eval_closure_body(
+        &mut self,
+        cid: ClosureId,
+        decl: &FnDecl,
+        fn_env: EnvId,
+        effective_this: Value,
+        args: &[Value],
+        host: &mut dyn HostBridge,
+    ) -> Result<Value, ScriptError> {
+        if let Some(ref name) = decl.name
+            && !decl.is_arrow
         {
             self.heap
                 .env_define(fn_env, name.clone(), Value::Closure(cid), false)?;
         }
 
-        for (i, param) in closure.decl.params.iter().enumerate() {
+        for (i, param) in decl.params.iter().enumerate() {
             if param.is_rest {
                 let rest_slice = if i < args.len() {
                     args[i..].to_vec()
@@ -1968,14 +2129,14 @@ impl Vm {
             )?;
         }
 
-        match &closure.decl.body {
+        match &decl.body {
             FnBody::Expr(expr) => self.eval_expr(expr, fn_env, effective_this, host),
             FnBody::Block(stmts) => match self.eval_stmts(stmts, fn_env, effective_this, host)? {
                 Flow::Return(v) => Ok(v),
                 Flow::Normal(_) => Ok(Value::Undefined),
                 Flow::Break(_) | Flow::Continue(_) => Err(ScriptError::Runtime {
                     message: "illegal break or continue statement".into(),
-                    span: Some(closure.decl.span),
+                    span: Some(decl.span),
                 }),
             },
         }
@@ -2417,6 +2578,40 @@ fn compare_values(
                 cmp_num(a, b)
             }
         }
+    }
+}
+
+fn stmts_need_lexical_env(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_needs_lexical_env)
+}
+
+fn stmt_needs_lexical_env(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Var(VarKind::Let | VarKind::Const, _) => true,
+        Stmt::Fn(func) => func.name.is_some(),
+        Stmt::If(if_stmt) => {
+            stmt_needs_lexical_env(&if_stmt.then_branch)
+                || if_stmt
+                    .else_branch
+                    .as_deref()
+                    .is_some_and(stmt_needs_lexical_env)
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+            stmt_needs_lexical_env(body)
+        }
+        Stmt::Empty
+        | Stmt::Block(_)
+        | Stmt::Var(VarKind::Var, _)
+        | Stmt::Expr(_)
+        | Stmt::For(_)
+        | Stmt::ForOf(_)
+        | Stmt::ForIn(_)
+        | Stmt::Switch(_)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Return(_)
+        | Stmt::Throw(_)
+        | Stmt::Try(_) => false,
     }
 }
 

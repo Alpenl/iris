@@ -27,6 +27,11 @@ INDEPENDENT = {
     "M2-1i", "M3-2f", "M3-2m", "M3-2i", "M3-2k", "M3-2l", "M3-3b", "M3-3d", "M3-3e",
     "M4-1b", "M4-1c", "M4-1d", "M4-1e", "M4-2c", "M4-2d", "M4-2e", "M4-2f",
 }
+# docs/PRIVACY.md and docs/TASKS.md require sync (M4-1b), device switch/revocation
+# (M4-1c), disaster recovery (M4-1d), and hosted login (M4-1e) to ship together
+# whenever sync is enabled; standalone hosted login (M4-1e) stays allowed alone.
+SYNC_DELIVERY = frozenset({"M4-1b", "M4-1c", "M4-1d", "M4-1e"})
+SYNC_COUPLED = frozenset({"M4-1b", "M4-1c", "M4-1d"})
 
 
 def require(condition, message):
@@ -432,6 +437,7 @@ def check_receipt(key, row, record):
         enabled = record.get("enabled")
         require(isinstance(enabled, list) and all(isinstance(k, str) and k in INDEPENDENT for k in enabled)
                 and enabled == sorted(set(enabled)), f"ACCEPTANCE invalid enabled tasks: {key}")
+        check_enabled_coupling(enabled, key)
         for field in ("support_sha256", "coverage_sha256"):
             require(digest(record.get(field)), f"ACCEPTANCE missing {field}: {key}")
     require(record.keys() <= fields and all(
@@ -449,6 +455,13 @@ def check_receipt(key, row, record):
             f"ACCEPTANCE invalid review date: {key}")
     require(isinstance(record.get("artifact_sha256"), str) and DIGEST.fullmatch(record["artifact_sha256"]),
             f"ACCEPTANCE missing artifact manifest: {key}")
+
+
+def check_enabled_coupling(enabled, key):
+    selected = set(enabled)
+    if selected & SYNC_COUPLED:
+        missing = sorted(SYNC_DELIVERY - selected)
+        require(not missing, f"ACCEPTANCE incomplete sync delivery: {key} needs {missing}")
 
 
 def delivery_inputs(enabled):
@@ -489,6 +502,7 @@ def check_consistency(records, approved):
         delivered = delivery_inputs(enabled)
         require("M0-6d" not in enabled and delivered <= approved.keys(),
                 f"ACCEPTANCE incomplete WebView delivery: {k}")
+        check_enabled_coupling(enabled, k)
         for item in enabled:
             require(set(records[item]["requires"]) & INDEPENDENT <= delivered,
                     f"ACCEPTANCE missing enabled dependency: {item}")

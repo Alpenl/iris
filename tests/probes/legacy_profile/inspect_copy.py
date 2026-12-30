@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import unicodedata
 from urllib.parse import quote, unquote
 
 import run
@@ -112,6 +113,7 @@ def rows(text, limit):
 def playback(records, recent, platform):
     # Fresh store.rs and store/recent.rs writes, including the 1024-bin coverage bitmap.
     favorites, progress, saved, recents = set(), set(), set(), set()
+    durations = {}
     for fields in rows(records, 4096):
         key, favorite, position, duration, *tail = fields
         uri = hex_text(key, 128 << 10)
@@ -121,6 +123,8 @@ def playback(records, recent, platform):
         for value in (position, duration):
             check(re.fullmatch(r"(?:0|[1-9][0-9]{0,308})\.[0-9]{3}", value)
                   and float(value) < float("inf"), "progress")
+        whole, frac = duration.split(".")
+        durations[uri] = int(whole) * 1000 + int(frac)
         if tail:
             check(len(tail) == 1 and re.fullmatch("watched=[0-9a-f]{256}", tail[0])
                   and tail[0] != "watched=" + "0" * 256 and float(duration) > 0, "watched")
@@ -136,7 +140,7 @@ def playback(records, recent, platform):
               "recent.tsv")
         recents.add(uri)
     counts = dict(favorites=len(favorites), recent=len(recents), progress=len(progress))
-    return counts, favorites & recents & progress
+    return counts, favorites & recents & progress, durations
 
 
 def queue_export(queue, platform):
@@ -161,9 +165,19 @@ def queue_export(queue, platform):
     return clips, "".join(lines).encode()
 
 
-def metadata(annotations, skips, clips, platform):
+def _disallowed_marker_char(ch):
+    code = ord(ch)
+    if ch in ("\t", "\n"):
+        return False
+    if unicodedata.category(ch) == "Cc" or code in (0x061C, 0x2028, 0x2029, 0xFEFF):
+        return True
+    return (0x200E <= code <= 0x200F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069)
+
+
+def metadata(annotations, skips, clips, platform, durations=None):
     """Check the requested two-clip exercise, without opening any media paths."""
     colors = ("red", "orange", "yellow", "green", "blue", "purple", "gray")
+    durations = durations or {}
     check(isinstance(annotations, dict) and 2 <= len(annotations) <= 4096
           and annotations.keys() <= clips, "annotated queue items")
     check(isinstance(skips, dict) and skips.keys() == {"version", "folders"}
@@ -171,7 +185,7 @@ def metadata(annotations, skips, clips, platform):
           and isinstance(skips["folders"], dict), "folder-skips.json")
     folders = skips["folders"]
     names, parents, values, ratings = set(), set(), set(), set()
-    count = rejected = 0
+    count = rejected = out_of_range = 0
     together = False
     for uri, marks in annotations.items():
         folder, name = local_path(uri, platform).rsplit("\\" if platform == "windows" else "/", 1)
@@ -184,13 +198,19 @@ def metadata(annotations, skips, clips, platform):
         ratings.add(marks["rating"])
         rejected += marks["rejected"]
         positions = set()
+        duration_ms = durations.get(uri)
         for key, point in marks["markers"].items():
-            check(key and isinstance(point, dict) and point.keys() == {"id", "position_ms", "label", "color"}
+            check(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,256}", key)
+                  and isinstance(point, dict) and point.keys() == {"id", "position_ms", "label", "color"}
                   and point["id"] == key and isinstance(point["label"], str)
+                  and len(point["label"].encode()) <= 256
+                  and not any(_disallowed_marker_char(ch) for ch in point["label"])
                   and point["color"] in (*colors, None), "marker")
             time = point["position_ms"]
             check(isinstance(time, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", time)
                   and int(time) < 2 ** 64, "marker position")
+            if duration_ms is not None and int(time) > duration_ms:
+                out_of_range += 1
             count += 1
             together |= time in positions
             positions.add(time)
@@ -202,7 +222,8 @@ def metadata(annotations, skips, clips, platform):
               and all(type(v) is int and 1 <= v <= 65535 for v in rule.values()), "folder bounds")
         values.add((rule["intro_seconds"], rule["outro_seconds"]))
     check(len(values) >= 2, "distinct folder skips")
-    return dict(annotations=len(annotations), markers=count, folder_skips=len(folders), rejected=rejected)
+    return dict(annotations=len(annotations), markers=count, out_of_range_markers=out_of_range,
+                folder_skips=len(folders), rejected=rejected)
 
 
 def profile(data, mode, platform, baseline):
@@ -232,11 +253,11 @@ def profile(data, mode, platform, baseline):
         chords = ([primary[action]] if action in primary else []) + others
         check(all(isinstance(c, str) and c.strip() and c.isprintable() for c in chords)
               and len(set(chords)) == len(chords), "keymap chords")
-    counts, linked = playback(read("records.tsv"), read("recent.tsv"), platform)
+    counts, linked, durations = playback(read("records.tsv"), read("recent.tsv"), platform)
     queue = parse_json(read("queue.json"))
     clips, playlist = queue_export(queue, platform)
     counts.update(metadata(parse_json(read("annotations.json")), parse_json(read("folder-skips.json")),
-                           clips, platform))
+                           clips, platform, durations))
     linked &= clips
     check(linked and read("notes/notes.md").strip(), "no linked progress favorite or general note")
     counts.update(linked_progress_favorites=len(linked), queue=len(queue["items"]), general_notes=1,

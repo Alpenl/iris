@@ -306,15 +306,17 @@ class DocumentationTests(unittest.TestCase):
         graph, independent = dependency_graph(tasks, keys)
         self.assertTrue({"M0-5f", "M0-6d", "M2-1i", "M3-2i", "M3-3e", "M4-1d", "M4-2c"} <= independent)
         self.assertTrue({"M0-1c", "M0-3e", "M0-6e", "M3-2h", "M4-2b", "M5-1e"} <= graph["M5-2a"])
+        self.assertNotIn("M2-1i", graph["M5-2a"])
         self.assertNotIn("M0-1c", graph["M0-3c"])
         desktop = keys - independent
         pending = check_registers(*self.with_evidence(desktop))
         with self.assertRaisesRegex(ValueError, "unmet prerequisites"):
             check_registers(*self.with_evidence(desktop | {"M3-2m"}))
         check_registers(*self.with_evidence(desktop | {"M0-6d", "M3-2m"}))
+        self.assertEqual(pending["F23"], {"M2-1i"})
         self.assertEqual(pending["F42"], {"M4-1b", "M4-1c", "M4-1d", "M4-1e"})
         self.assertEqual(pending["F43"], {"M4-2c", "M4-2d", "M4-2e", "M4-2f"})
-        self.assertEqual({f for f, missing in pending.items() if missing}, {"F28", "F42", "F43"})
+        self.assertEqual({f for f, missing in pending.items() if missing}, {"F23", "F28", "F42", "F43"})
         feedback_only = check_registers(*self.with_evidence(desktop | {"M4-2e"}))
         self.assertEqual(feedback_only["F43"], {"M4-2c", "M4-2d", "M4-2f"})
         self.assertEqual(pending["F28"], {"M3-2f"})

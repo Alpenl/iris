@@ -35,7 +35,7 @@ class ProfileTests(unittest.TestCase):
         data = self.index.read_bytes()
         # Anchor the reviewed synthetic inputs independently of the generator.
         self.assertEqual(sha256(data).hexdigest(),
-                         "59ab0a3f8308ff93dffae91f5d48dfd5c89fbe9665043110d0b1c176d2762d97")
+                         "20be960fd197ded7352f1960d43e67d937edaef34255be579cec27325d3c5ca4")
         files = contents(self.source)
         del files["inventory.json"]
         self.assertEqual(json.loads(data)["sha256"], {k: sha256(v).hexdigest() for k, v in files.items()})
@@ -77,16 +77,37 @@ class ProfileTests(unittest.TestCase):
                          {"settings.conf", "keymap.json", "queue.json", "recent.tsv", "records.tsv",
                           "annotations.json", "folder-skips.json"})
         marks = json.loads(files["p/annotations.json"])
-        self.assertEqual(sorted(marks), ["file:///iris-fixture/A/clip.mp4", "file:///iris-fixture/B/clip.mp4"])
-        one, two = marks.values()
-        self.assertEqual({point["position_ms"] for point in one["markers"].values()}, {"6400"})
-        self.assertEqual(set(one["markers"]), {"east", "west"})
-        self.assertEqual((one["rating"], two["rating"], two["rejected"]), (4, 1, True))
+        self.assertEqual(sorted(marks), [
+            "file:///iris-fixture/A/clip.mp4",
+            "file:///iris-fixture/A/photo.jpg",
+            "file:///iris-fixture/B/clip.mp4",
+        ])
+        clip_a = marks["file:///iris-fixture/A/clip.mp4"]
+        photo_a = marks["file:///iris-fixture/A/photo.jpg"]
+        clip_b = marks["file:///iris-fixture/B/clip.mp4"]
+        self.assertEqual(set(clip_a["markers"]), {"east", "west", "beyond"})
+        self.assertEqual(
+            (clip_a["markers"]["east"]["position_ms"], clip_a["markers"]["west"]["position_ms"]),
+            ("6400", "6400"),
+        )
+        self.assertEqual(
+            (clip_a["markers"]["east"]["color"], clip_a["markers"]["west"]["color"]),
+            ("blue", "orange"),
+        )
+        beyond = clip_a["markers"]["beyond"]
+        self.assertEqual(beyond["position_ms"], "185000")
+        self.assertGreater(int(beyond["position_ms"]), run.DURATION_MS)
+        self.assertIsNone(beyond["color"])
+        self.assertEqual((clip_a["rating"], clip_a["color"], clip_a["rejected"]), (4, "green", False))
+        self.assertEqual((photo_a["rating"], photo_a["color"], photo_a["rejected"]), (5, "purple", True))
+        self.assertEqual((clip_b["rating"], clip_b["color"], clip_b["rejected"]), (1, "red", True))
+        self.assertEqual(files["portable_data/annotations.json"], files["p/annotations.json"])
         rules = json.loads(files["p/folder-skips.json"])
         self.assertEqual(rules["folders"], {
             "/iris-fixture/A": dict(intro_seconds=8, outro_seconds=35),
             "/iris-fixture/B": dict(intro_seconds=15, outro_seconds=12),
         })
+        self.assertEqual(files["portable_data/folder-skips.json"], files["p/folder-skips.json"])
         for name, data in files.items():
             if not name.startswith("p/"):
                 self.assertNotIn(b"synthetic-private-marker", data)
@@ -106,7 +127,7 @@ class ProfileTests(unittest.TestCase):
     def test_each_case_is_one_independent_mutation(self):
         original = contents(self.profile)
         cases = json.loads(self.index.read_bytes())["cases"]
-        self.assertEqual(set(cases), set("afrpdtucxj"))
+        self.assertEqual(set(cases), set("afrpdtucxjmgs"))
         for key, case in cases.items():
             copy = contents(self.source / "cases" / key)
             different = {path for path in original.keys() | copy.keys() if copy.get(path) != original.get(path)}
@@ -119,6 +140,15 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual((variants / "u/settings.conf").read_bytes(), settings + b"future_key=keep\n")
         self.assertIn(b"\tfuture=keep\n", (variants / "x/records.tsv").read_bytes())
         self.assertEqual((variants / "j" / cases["j"]["changed"]).read_bytes(), run.probe.FRAME[:-2])
+        self.assertIn(run.CLIPS[0][0], json.loads((variants / "m/annotations.json").read_bytes()))
+        self.assertEqual(
+            json.loads((variants / "g/annotations.json").read_bytes())["file:///iris-fixture/A/clip.mp4"]["rating"],
+            5,
+        )
+        self.assertEqual(
+            json.loads((variants / "s/folder-skips.json").read_bytes())["folders"]["/iris-fixture/A"]["intro_seconds"],
+            20,
+        )
 
     def test_restore_bypasses_corrupt_cases_and_preserves_external_works(self):
         (self.source / "cases/d/settings.conf").write_bytes(b"unrelated damage\n")
@@ -277,6 +307,7 @@ class CopyTests(unittest.TestCase):
         for mode in ("normal", "portable_data"):
             self.assertEqual(report[mode]["annotations"], 2)
             self.assertEqual(report[mode]["markers"], 2)
+            self.assertEqual(report[mode]["out_of_range_markers"], 0)
             self.assertEqual(report[mode]["folder_skips"], 2)
         self.assertEqual(report["normal"]["linked_progress_favorites"], 1)
         self.assertEqual(report["portable_data"]["extra_bindings"], 2)
@@ -318,6 +349,11 @@ class CopyTests(unittest.TestCase):
             ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"6400"', b'"6401"',1)),
             ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"green"', b'"unknown"')),
             ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"rejected": true', b'"rejected": false')),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"one"', b'"bad/id"')),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"label": "one"',
+                                                                               f'"label": "{"x" * 257}"'.encode())),
+            ("normal/annotations.json", raw["normal/annotations.json"].replace(b'"label": "one"',
+                                                                               b'"label": "a\\u202eb"')),
             ("portable_data/folder-skips.json", raw["portable_data/folder-skips.json"].replace(b'"version": 1',b'"version": 2')),
             ("normal/folder-skips.json", raw["normal/folder-skips.json"].replace(b'"/other"',b'"/unknown"')),
             ("normal/folder-skips.json", raw["normal/folder-skips.json"].replace(b'35',b'-1')),
@@ -407,6 +443,21 @@ class CopyTests(unittest.TestCase):
             with patch.object(run.legacy_snapshot, "inputs", return_value=wrong):
                 with self.assertRaisesRegex(inspect_copy.Rejected, "frozen source"):
                     inspect_copy.inspect(self.copy, "windows")
+
+    def test_out_of_range_marker_is_accepted_and_counted_in_copy(self):
+        self.example()
+        for mode in ("normal", "portable_data"):
+            path = self.copy / mode / "annotations.json"
+            doc = json.loads(path.read_bytes())
+            first_uri = sorted(doc)[0]
+            doc[first_uri]["markers"]["beyond"] = dict(
+                id="beyond", position_ms="185000", label="beyond duration", color=None
+            )
+            path.write_bytes(run.encode(doc))
+        report = self.inspect()
+        for mode in ("normal", "portable_data"):
+            self.assertEqual(report[mode]["markers"], 3)
+            self.assertEqual(report[mode]["out_of_range_markers"], 1)
 
 
 if __name__ == "__main__":

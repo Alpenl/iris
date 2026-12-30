@@ -22,6 +22,17 @@ class ProbeDrivers(unittest.TestCase):
                 self.assertRegex(report, r"(?m)^Ran [1-9][0-9]* tests? in ")
                 self.assertEqual(report.strip().splitlines()[-1], "OK", report)
 
+    def test_legacy_profile_verify_import_offline(self):
+        folder = Path(__file__).resolve().parents[1] / "tests" / "probes" / "legacy_profile"
+        run = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "test_verify_import.VerifyImportHelpersTests"],
+            cwd=folder, capture_output=True, timeout=60, text=True, errors="replace",
+        )
+        report = run.stdout + run.stderr
+        self.assertEqual(run.returncode, 0, report)
+        self.assertRegex(report, r"(?m)^Ran [1-9][0-9]* tests? in ")
+        self.assertEqual(report.strip().splitlines()[-1], "OK", report)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,10 @@ class GovernanceTests(unittest.TestCase):
         rows = change(self.rows, "></a>M3-2a |", " 复验 F26", "")
         with self.assertRaisesRegex(ValueError, "F26"):
             tasks.read_registers(f, self.checklist, rows)
+        f23 = change(self.features, "| F23 |", "，启用完整离线、录制或远端归档优化另验 [M2-1i](TASKS.md#m2-1i)", "")
+        rows23 = change(self.rows, "></a>M2-1i |", "| 复验 F23 |", "| — |")
+        with self.assertRaisesRegex(ValueError, "F23"):
+            tasks.read_registers(f23, self.checklist, rows23)
 
     def test_scenario_floor_and_duplicate_references(self):
         tasks.check_scenarios(self.scenarios, self.desktop)
@@ -87,6 +91,10 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(len(tasks.INDEPENDENT), 27)
         self.assertEqual(sum(not key.startswith("M5-") for key in self.desktop), 77)
         self.assertEqual(len(self.records["M5-2a"]["requires"]), 88)
+        self.assertEqual({k for k, r in self.records.items() if "F23" in r["features"]},
+                         {"M2-1g", "M2-1h", "M2-1i"})
+        self.assertTrue(self.records["M2-1i"]["independent"])
+        self.assertNotIn("M2-1i", self.records["M5-2a"]["requires"])
         self.assertNotIn("M2-2b", self.records["M2-2g"]["requires"])
         self.assertNotIn("M2-2g", self.records["M2-2i"]["requires"])
 
@@ -101,12 +109,22 @@ class GovernanceTests(unittest.TestCase):
                                ("M2-2h", "M3-2a"), ("M2-2h", "M3-2b"), ("M2-1j", "M4-2a"),
                                ("M2-1c", "M4-1b"), ("M2-1d", "M4-1b"), ("M2-1e", "M4-1b"),
                                ("M1-2a", "M1-2c"), ("M1-1d", "M2-2b"), ("M1-1e", "M5-1e"),
-                               ("M1-1b", "M1-1c"), ("M2-1a", "M2-1b"), ("M2-1j", "M4-2f"),
-                               ("M2-2i", "M3-1b"), ("M2-2i", "M3-1f"), ("M3-2d", "M3-2c")):
+                               ("M1-1b", "M1-1c"), ("M2-1a", "M2-1b"), ("M2-1j", "M2-2e"),
+                               ("M2-1j", "M3-1f"), ("M2-1j", "M4-2b"), ("M2-1j", "M4-2f"),
+                               ("M2-2i", "M3-1b"), ("M2-2i", "M3-1f"), ("M3-2c", "M3-2d"),
+                               ("M3-2d", "M3-2c"), ("M0-6h", "M3-2e")):
             with self.subTest(source=source, target=target):
                 self.assertIn(target, self.records[source]["affected_tasks"])
-        self.assertNotIn("M1-1d", self.records["M2-2b"]["requires"])
-        self.assertNotIn("M1-1d", self.records["M2-2b"]["blocked_by"])
+        self.assertEqual(self.records["M2-1j"]["recheck_targets"], ["M2-2e", "M3-1f"])
+        self.assertEqual(self.records["M3-2c"]["recheck_targets"], ["M3-2d"])
+        self.assertEqual(self.records["M0-6h"]["recheck_targets"], ["M3-2e"])
+        for source, target in (("M1-1d", "M2-2b"), ("M2-1j", "M2-2e"), ("M2-1j", "M3-1f"),
+                               ("M3-2c", "M3-2d"), ("M0-6h", "M3-2e")):
+            with self.subTest(parallel_source=source, parallel_target=target):
+                self.assertNotIn(source, self.records[target]["requires"])
+                self.assertNotIn(source, self.records[target]["blocked_by"])
+        self.assertNotIn("M3-2c", self.records["M3-2c"]["affected_tasks"])
+        self.assertNotIn("M3-2d", self.records["M3-2d"]["affected_tasks"])
         for key in ("M0-6d", "M0-6e", "M3-2f", "M3-2m"):
             self.assertNotIn("M1-1a", self.records[key]["affected_tasks"])
         for k in ("M0-6d", "M3-2m", "M3-2f", "M4-2f"):
@@ -133,6 +151,15 @@ class GovernanceTests(unittest.TestCase):
             changed = self.checklist.replace("| M1-1d | M2-2b M2-2c |", "| M1-1d | " + replacement + " |")
             with self.assertRaisesRegex(ValueError, "recheck"):
                 tasks.read_registers(self.features, changed, self.rows)
+        for row, replacement in (("| M2-1j | M2-2e M3-1f |\n", ""),
+                                 ("| M2-1j | M2-2e M3-1f |\n", "| M2-1j | M3-1f |\n"),
+                                 ("| M3-2c | M3-2d |\n", ""),
+                                 ("| M3-2d | M3-2c |\n", ""),
+                                 ("| M0-6h | M3-2e |\n", "")):
+            with self.subTest(removed=row.strip(), replacement=replacement.strip()):
+                self.assertIn(row, self.checklist)
+                with self.assertRaisesRegex(ValueError, "recheck"):
+                    tasks.read_registers(self.features, self.checklist.replace(row, replacement, 1), self.rows)
 
     def test_recheck_requires_reachability_not_a_direct_edge(self):
         row = "| M4-2a | M4-2b M4-2e |"
@@ -383,6 +410,71 @@ class GovernanceTests(unittest.TestCase):
                 tasks.check_approvals(self.root, {key: self.archive(key, checks=checks)})
         checks.append(dict(id="linux-wayland", status="passed", matched=1, sha256="e"*64))
         tasks.check_approvals(self.root, {"M0-6d": self.archive("M0-6d", checks=checks)})
+
+    def test_sync_delivery_requires_recovery_revocation_and_disaster_recovery(self):
+        # Preserve the test execution prerequisite chain M4-1e -> M4-1b -> M4-1c -> M4-1d.
+        self.assertIn("M4-1e", self.records["M4-1b"]["requires"])
+        self.assertIn("M4-1b", self.records["M4-1c"]["requires"])
+        self.assertIn("M4-1c", self.records["M4-1d"]["requires"])
+        self.assertNotIn("M4-1c", self.records["M4-1b"]["requires"])
+        self.assertNotIn("M4-1d", self.records["M4-1b"]["requires"])
+
+        prior = {k: self.archive(k) for k in self.desktop - set(tasks.CANDIDATE)}
+        sync_group = {k: self.archive(k) for k in ("M4-1b", "M4-1c", "M4-1d", "M4-1e")}
+        all_approved = prior | sync_group
+
+        cases = (
+            (["M4-1e"], True),
+            (["M4-1b"], False),
+            (["M4-1b", "M4-1e"], False),
+            (["M4-1b", "M4-1c", "M4-1e"], False),
+            (["M4-1b", "M4-1c", "M4-1d", "M4-1e"], True),
+            (["M4-1c", "M4-1e"], False),
+            (["M4-1d", "M4-1e"], False),
+            (["M4-1b", "M4-1d", "M4-1e"], False),
+            (["M4-1c", "M4-1d", "M4-1e"], False),
+            (["M4-1b", "M4-1c", "M4-1d"], False),
+            (["M4-1c"], False),
+            (["M4-1d"], False),
+        )
+        for enabled, valid in cases:
+            final = self.candidate_chain(all_approved, enabled)
+            submitted = all_approved | final
+            with self.subTest(path="check_approvals", enabled=enabled):
+                if valid:
+                    tasks.check_approvals(self.root, submitted)
+                else:
+                    with self.assertRaisesRegex(ValueError, "incomplete sync delivery"):
+                        tasks.check_approvals(self.root, submitted)
+            # Also verify check_consistency directly so no caller can bypass check_receipt.
+            parsed = {k: tasks.read_receipt(self.root, k, row["evidence_links"][0]) for k, row in submitted.items()}
+            with self.subTest(path="check_consistency", enabled=enabled):
+                if valid:
+                    tasks.check_consistency(submitted, parsed)
+                else:
+                    with self.assertRaisesRegex(ValueError, "incomplete sync delivery"):
+                        tasks.check_consistency(submitted, parsed)
+            # Also verify standalone check_receipt (used by scripts/release/redelivery.py).
+            with self.subTest(path="check_receipt", enabled=enabled):
+                if valid:
+                    tasks.check_receipt("M5-2b", submitted["M5-2b"], parsed["M5-2b"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "incomplete sync delivery"):
+                        tasks.check_receipt("M5-2b", submitted["M5-2b"], parsed["M5-2b"])
+
+        # Enabling all four still fails if any member lacks an approved receipt.
+        full_sync = ["M4-1b", "M4-1c", "M4-1d", "M4-1e"]
+        full_chain = self.candidate_chain(all_approved, full_sync)
+        for missing in ("M4-1b", "M4-1c", "M4-1d", "M4-1e"):
+            without = {k: v for k, v in (all_approved | full_chain).items() if k != missing}
+            with self.subTest(missing_receipt=missing), self.assertRaisesRegex(ValueError, "unapproved enabled"):
+                tasks.check_approvals(self.root, without)
+
+        # Resigning M4-1c or M4-1d invalidates the coupled candidate coverage digest.
+        for changed_key in ("M4-1c", "M4-1d"):
+            with self.subTest(resigned=changed_key), self.assertRaisesRegex(ValueError, "coverage"):
+                tasks.check_approvals(self.root, all_approved | full_chain | {
+                    changed_key: self.archive(changed_key, review_id="new-review")})
 
     def test_webview_investigation_is_evidence_only(self):
         probe, feature = "M0-6d", "M3-2m"

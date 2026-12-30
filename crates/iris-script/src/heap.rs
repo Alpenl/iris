@@ -156,6 +156,7 @@ impl Heap {
 
     pub(crate) fn alloc_closure(&mut self, closure: Closure) -> Result<ClosureId, ScriptError> {
         self.charge_bytes(CLOSURE_BYTES)?;
+        self.mark_env_escaped(closure.env);
         let idx = if let Some(slot) = self.free_closures.pop() {
             self.closures[slot] = Some(closure);
             slot
@@ -165,6 +166,45 @@ impl Heap {
             slot
         };
         Ok(ClosureId(idx))
+    }
+
+    /// Mark `env` and all of its lexical ancestors as captured/escaped so they cannot be
+    /// reclaimed eagerly when their enclosing statement or call returns.
+    pub(crate) fn mark_env_escaped(&mut self, env: EnvId) {
+        let mut cur = Some(env);
+        while let Some(id) = cur {
+            let env_ref = self.envs[id.0].as_mut().expect("live env");
+            if env_ref.escaped {
+                break;
+            }
+            env_ref.escaped = true;
+            cur = env_ref.parent;
+        }
+    }
+
+    pub(crate) fn env_is_escaped(&self, env: EnvId) -> bool {
+        self.envs[env.0].as_ref().expect("live env").escaped
+    }
+
+    /// Reclaim a scope environment immediately on scope exit if no closure ever captured it
+    /// (or any descendant environment), refunding its accounted bytes and recycling its slot.
+    pub(crate) fn release_env_if_unescaped(&mut self, env: EnvId) {
+        let Some(existing) = self.envs[env.0].as_ref() else {
+            return;
+        };
+        if existing.escaped {
+            return;
+        }
+        if let Some(removed) = self.envs[env.0].take() {
+            let mut freed = ENV_BASE_BYTES;
+            for name in removed.bindings.keys() {
+                freed = freed
+                    .saturating_add(name.len())
+                    .saturating_add(ENTRY_OVERHEAD_BYTES);
+            }
+            self.heap_bytes = self.heap_bytes.saturating_sub(freed);
+            self.free_envs.push(env.0);
+        }
     }
 
     pub(crate) fn alloc_element(&mut self, elem: JsElement) -> Result<ElemId, ScriptError> {

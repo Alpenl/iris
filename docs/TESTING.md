@@ -277,7 +277,8 @@ python -B scripts/probe_diagnostics_uia.py --bin "$dev"
 
 ```sh
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_profile_maintenance.py
-python3 -B tests/probes/legacy_profile/test_run.py
+python3 -B -m unittest discover -s tests/probes/legacy_profile -p 'test_*.py'
+python3 -B tests/probes/legacy_profile/verify_import.py --ordinary-bin "$ordinary"
 cargo test --locked --offline -p iris-data --lib import::media::
 cargo test --locked --offline -p iris-data --test import_media
 cargo test --locked --offline -p iris-media --test photo_profiles --test dng_preview
@@ -292,11 +293,13 @@ cargo test --locked --offline -p iris --bin iris -- ui::gallery:: ui::skip:: ui:
 3. 隔离回环服务按区间返回数据，先暂停再复用相同授权。复核接管者读回的整包摘要。加入旧窗口丢弃、目标抢占、相同长度内容替换、过期、错误区间和拒绝重用等反例，逐一核对文件和断点归属。临时资料仅试会话内继续。双读者共享一次请求时，长授权已撤销则在短授权到期后停止，长授权仍有效则沿原连接继续。两窗换源另测同名、同长度和同 ETag 的两份音频不能串用。
 4. 在“离线反馈”暂停和恢复本机诊断，用第二个窗口确认互不影响。检查清空后已附加的预览失效，两个外发开关仍不可用，隐私窗口不记本机诊断且不能附加会话记录。读屏、实窗和远端服务分别记录证据。
 
-普通版的 `probe_profile_maintenance.py` 另查旧收藏和队列的未匹配报告。手工复验时关闭使用该测试资料的窗口，指定已初始化的普通资料父目录 `$parent` 和合成旧资料目录 `$legacy`，两者都用绝对路径。
+普通版的 `probe_profile_maintenance.py` 与 `tests/probes/legacy_profile/verify_import.py` 另查旧收藏、队列、标记（含同目录/异目录同名文件、同刻双标记、超长范围标记与评分/色标/淘汰）及目录规则的导入预览、重复幂等、目标冲突与原件 SHA-256 校验。手工复验时关闭使用该测试资料的窗口，指定已初始化的普通资料父目录 `$parent` 和合成旧资料目录 `$legacy`，两者都用绝对路径。
 
 ```sh
 "$ordinary" --profile-dir "$parent" --import-favorites "$legacy" --explain
 "$ordinary" --profile-dir "$parent" --import-queue "$legacy" --explain
+"$ordinary" --profile-dir "$parent" --import-annotations "$legacy" --explain
+"$ordinary" --profile-dir "$parent" --import-folder-skips "$legacy" --explain
 ```
 
 `--explain` 只读检查，报告从 1 起算的 TSV 行号或队列次序，不输出路径或确认码。遇到 `not-indexed` 时，在同一资料的图库用“添加目录”选择已核实的测试目录，关闭窗口后重查。多版本冲突不自动选择，非本地地址不联网。报告显示 `status=ready` 后，去掉 `--explain` 再次预览和确认。

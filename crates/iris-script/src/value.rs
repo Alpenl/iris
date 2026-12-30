@@ -539,6 +539,9 @@ pub(crate) struct Env {
     pub(crate) parent: Option<EnvId>,
     pub(crate) is_function_scope: bool,
     pub(crate) bindings: HashMap<String, Binding>,
+    /// True once any closure captures this environment or a descendant environment,
+    /// or for permanently rooted environments (`global_env`, `module_env`).
+    pub(crate) escaped: bool,
 }
 
 impl Env {
@@ -547,6 +550,7 @@ impl Env {
             parent,
             is_function_scope,
             bindings: HashMap::new(),
+            escaped: false,
         }
     }
 }

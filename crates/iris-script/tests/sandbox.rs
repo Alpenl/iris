@@ -1141,3 +1141,157 @@ export function panel(ui, iris) {
     assert_eq!(host.toasts, vec!["muted:true"]);
     assert_eq!(host.media_state.get("muted"), Some(&json!(true)));
 }
+
+#[test]
+fn tight_loops_reclaim_unescaped_envs_without_heap_leak() {
+    let short_timeout = Limits {
+        max_steps: u64::MAX,
+        max_heap_bytes: 16 * 1024,
+        timeout: Duration::from_millis(5),
+        ..Limits::default()
+    };
+
+    for src in [
+        "export function run() { while (true) {} }",
+        "export function run() { while (true) { let x = 1; const y = x + 1; } }",
+        "function bump(v) { let n = v + 1; return n; } export function run() { let a = 0; while (true) { a = bump(a); } }",
+        "export function run() { while (true) { switch (1) { case 1: { let x = 1; break; } } } }",
+    ] {
+        let module = CompiledModule::compile(src, &short_timeout).unwrap();
+        let mut host = TestHost::new();
+        let mut inst = ScriptInstance::new(&module, short_timeout, &mut host).unwrap();
+        assert_eq!(
+            inst.run(&mut host),
+            Err(ScriptError::Timeout {
+                limit: Duration::from_millis(5)
+            }),
+            "unexpected result for `{src}`"
+        );
+    }
+
+    // High-iteration loop with lexical `for-let`, block `let`, `try/catch/finally`, and `for-of`
+    // must complete cleanly under a tight 16 KiB heap cap when no closures escape.
+    let counting_src = r#"
+export function run(iris) {
+  let acc = 0;
+  for (let i = 0; i < 20000; i++) {
+    let delta = i & 3;
+    acc += delta;
+  }
+  for (let i = 0; i < 1000; i++) {
+    try {
+      let x = i;
+      throw x;
+    } catch (e) {
+      let y = e & 1;
+      acc += y;
+    } finally {
+      let z = 1;
+      acc += z;
+    }
+  }
+  const items = [1, 2, 3, 4];
+  for (let r = 0; r < 500; r++) {
+    for (const v of items) {
+      let doubled = v * 2;
+      acc += doubled;
+    }
+  }
+  iris.state.media.set("acc", acc);
+}
+"#;
+    let tight_limits = Limits {
+        max_steps: 2_000_000,
+        max_heap_bytes: 16 * 1024,
+        timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(counting_src, &tight_limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, tight_limits, &mut host).unwrap();
+    inst.run(&mut host).unwrap();
+    // 20000 * avg(0,1,2,3)=30000 + 500 (odd catches) + 1000 (finally) + 500 * 20 (for-of) = 41500
+    assert_eq!(host.media_state.get("acc"), Some(&json!(41_500)));
+}
+
+#[test]
+fn escaped_closures_preserve_per_iteration_envs_and_still_enforce_heap_limit() {
+    let semantics_src = r#"
+export function run(iris) {
+  const bodyFns = [];
+  for (let i = 0; i < 5; i++) {
+    const scaled = i * 10;
+    if (i === 1 || i === 3) {
+      bodyFns.push(() => i + scaled);
+    }
+  }
+
+  const nestedFns = [];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (j === 1) {
+        nestedFns.push(() => i * 10 + j);
+      }
+    }
+  }
+
+  const condFns = [];
+  for (let i = 0; (condFns.push(() => i), i < 3); i++) {}
+
+  const updateFns = [];
+  for (let i = 0; i < 3; updateFns.push(() => i), i++) {}
+
+  const forOfFns = [];
+  for (const v of [7, 8, 9]) {
+    if (v !== 8) {
+      forOfFns.push(() => v);
+    }
+  }
+
+  iris.state.media.set("results", {
+    body: bodyFns.map(f => f()),
+    nested: nestedFns.map(f => f()),
+    cond: condFns.map(f => f()),
+    update: updateFns.map(f => f()),
+    forOf: forOfFns.map(f => f()),
+  });
+}
+"#;
+    let limits = Limits::default();
+    let module = CompiledModule::compile(semantics_src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    inst.run(&mut host).unwrap();
+    assert_eq!(
+        host.media_state.get("results"),
+        Some(&json!({
+            "body": [11, 33],
+            "nested": [1, 11, 21],
+            "cond": [0, 1, 2, 3],
+            "update": [1, 2, 3],
+            "forOf": [7, 9],
+        }))
+    );
+
+    // Genuinely escaping closures retain their per-iteration environments and must still
+    // trigger HeapLimitExceeded when heap budget is exhausted.
+    let leak_closures_src = r#"
+export function run() {
+  const fns = [];
+  for (let i = 0; i < 500; i++) {
+    fns.push(() => i);
+  }
+  return fns.length;
+}
+"#;
+    let tight = Limits {
+        max_heap_bytes: 16 * 1024,
+        ..Limits::default()
+    };
+    let m2 = CompiledModule::compile(leak_closures_src, &tight).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, tight, &mut host).unwrap();
+    assert_eq!(
+        inst2.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded { limit: 16 * 1024 })
+    );
+}
