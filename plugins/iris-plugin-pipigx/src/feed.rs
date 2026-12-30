@@ -1,5 +1,5 @@
 //! Anonymous guest bootstrap and recommendation-feed request/page helpers.
-use std::{collections::BTreeSet, time::{SystemTime, UNIX_EPOCH}};
+use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -84,12 +84,10 @@ fn encode_16_byte_identifier(bytes: [u8; 16]) -> String {
     STANDARD.encode(bytes)
 }
 
-pub fn timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-        .unwrap_or(1_798_500_000_000)
+/// Read Unix milliseconds from Iris' host clock.
+/// SystemTime::now() is not available on wasm32-unknown-unknown and panics there.
+pub fn timestamp_ms(host: &mut impl Host) -> Result<u64, iris_plugin_sdk::api::v2::ErrorCode> {
+    Ok(host.clock(false)?.0)
 }
 
 pub fn guest_request_body(identity: &PendingIdentity, timestamp: u64) -> String {
