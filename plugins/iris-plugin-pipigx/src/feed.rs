@@ -61,7 +61,8 @@ pub fn random_uuid_and_did(host: &mut impl Host) -> Result<PendingIdentity, iris
         uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11],
         uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]
     );
-    let did = hex_lower(&bytes[16..]);
+    let did_bytes: [u8; 16] = bytes[16..].try_into().map_err(|_| ErrorCode::Internal)?;
+    let did = encode_16_byte_identifier(did_bytes);
     bytes.fill(0);
     Ok(PendingIdentity { uuid, did })
 }
@@ -73,21 +74,11 @@ pub fn random_feed_session_id(
 ) -> Result<String, iris_plugin_sdk::api::v2::ErrorCode> {
     let mut bytes = [0u8; 16];
     host.random(&mut bytes)?;
-    Ok(encode_feed_session_id(bytes))
+    Ok(encode_16_byte_identifier(bytes))
 }
 
-fn encode_feed_session_id(bytes: [u8; 16]) -> String {
+fn encode_16_byte_identifier(bytes: [u8; 16]) -> String {
     STANDARD.encode(bytes)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 pub fn timestamp_ms() -> u64 {
@@ -364,7 +355,7 @@ mod tests {
     #[test]
     fn feed_session_id_uses_android_base64_no_wrap_format() {
         let bytes = [0x42u8; 16];
-        let encoded = super::encode_feed_session_id(bytes);
+        let encoded = super::encode_16_byte_identifier(bytes);
         assert_eq!(encoded.len(), 24);
         assert!(encoded.ends_with("=="));
         let decoded = super::STANDARD.decode(encoded).unwrap();
