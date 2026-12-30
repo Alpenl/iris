@@ -320,7 +320,7 @@ fn has_unsafe_remote_path(path: &str) -> bool {
             return true;
         };
         let decoded = ((high << 4) | low) as u8;
-        if matches!(decoded, b'.' | b'/' | b'\\\\' | 0x00..=0x1f | 0x7f) {
+        if matches!(decoded, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
             return true;
         }
         index += 3;
