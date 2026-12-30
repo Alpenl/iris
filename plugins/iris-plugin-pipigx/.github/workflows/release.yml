@@ -62,9 +62,8 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
           rustup default 1.100.0
           rustup target add wasm32-unknown-unknown
-      - name: Lock, test and lint
+      - name: Test and lint with the committed lockfile
         run: |
-          cargo generate-lockfile
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
