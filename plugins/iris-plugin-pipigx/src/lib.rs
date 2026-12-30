@@ -1010,7 +1010,7 @@ mod tests {
     #[test]
     fn browse_guest_and_recommend_events_roundtrip_through_the_typed_reply_codec() {
         use iris_plugin_sdk::{
-            api::v2::{Generation, HostEvent, Id, Reply, task::Task},
+            api::v2::{Generation, HostCommand, HostEvent, Id, Reply, task::Task},
             json::{decode, encode},
             testing::MockHost,
         };
@@ -1035,7 +1035,7 @@ mod tests {
             stream_handle: Id,
             blob_id: Id,
             body: &[u8],
-        ) -> Vec<iris_plugin_sdk::api::v2::HostCommand> {
+        ) -> Vec<HostCommand> {
             let response = HostEvent::Completed {
                 operation_id: request_op,
                 generation,
@@ -1083,7 +1083,7 @@ mod tests {
         let (guest_op, guest_task) = host.pop();
         assert!(matches!(guest_task, Task::HttpStart { method, .. } if method == "POST"));
 
-        let guest_json = br#"{"ret":1,"mid":123456,"token":"guest-token","pw":"guest-pw"}"#;
+        let guest_json = r#"{"ret":1,"mid":123456,"token":"guest-token","pw":"guest-pw"}"#.as_bytes();
         let commands = complete_response(
             &mut plugin,
             &mut host,
@@ -1098,14 +1098,14 @@ mod tests {
 
         let (feed_op, feed_task) = host.pop();
         assert!(matches!(feed_task, Task::HttpStart { method, .. } if method == "POST"));
-        let feed_json = br#"{"ret":1,"data":{"list":[
+        let feed_json = r#"{"ret":1,"data":{"list":[
             {"id":123,"content":"测试视频","member":{"name":"皮友"},
              "imgs":[{"id":9001,"video":1}],
              "videos":{"9001":{"url":"https://video03.szsttkj.com/video/test.mp4"}}},
             {"id":124,"content":"测试图片","member":{"name":"皮友B"},
              "imgs":[{"id":9002,"video":0,
                "url":"https://file.ippzone.com/img/view/id/9002.jpg"}]}
-        ]}}"#;
+        ]}}"#.as_bytes();
         let commands = complete_response(
             &mut plugin,
             &mut host,
