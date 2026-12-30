@@ -38,6 +38,50 @@ pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
     })
 }
 
+/// Ordinary-build verification helper: exercises local diagnostics toggle,
+/// inspection, document copy, and reviewed clear while asserting both online
+/// telemetry channels remain strictly `Unavailable`.
+#[cfg(test)]
+pub(super) fn check_ordinary_offline_closure(
+    mode: Mode,
+    diagnostics: &mut Diagnostics,
+    a: Appearance,
+) {
+    use iris_app::diagnostics::Status;
+
+    assert_eq!(
+        privacy::services(mode, diagnostics),
+        [Status::Unavailable; 2]
+    );
+    let doc = privacy::document([Status::Unavailable; 2], a);
+    assert!(doc.contains("未启用") || doc.contains("unavailable"));
+
+    let mut inspected = String::new();
+    let (recording, preview) = privacy::inspect(mode, diagnostics, |text| {
+        inspected.push_str(text);
+    });
+    if mode == Mode::Private {
+        assert_eq!(recording, None);
+        assert!(preview.is_none());
+        assert!(inspected.is_empty());
+        return;
+    }
+
+    assert_eq!(recording, Some(true));
+    assert!(preview.is_some());
+    assert!(!inspected.is_empty());
+
+    // Toggle local recording off -> on, then clear reviewed counts.
+    let _ = privacy::change_recording(mode, diagnostics, false, a);
+    let _ = privacy::change_recording(mode, diagnostics, true, a);
+    let (_, fresh) = privacy::inspect(mode, diagnostics, |_| {});
+    let _ = privacy::clear_reviewed(mode, diagnostics, fresh, a);
+    assert_eq!(
+        privacy::services(mode, diagnostics),
+        [Status::Unavailable; 2]
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Owner {
     mode: Mode,

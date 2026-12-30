@@ -66,6 +66,10 @@ impl Choice {
 impl Outcome {
     pub(in crate::ui) fn text(self, english: bool) -> &'static str {
         let (zh, en) = match self {
+            Self::SystemStored => (
+                "模拟授权已写入系统凭据库。",
+                "Mock access saved in the system credential store.",
+            ),
             Self::SessionOnly => (
                 "模拟授权仅限本次演练。",
                 "Mock access lasts only for this exercise.",

@@ -5,14 +5,31 @@ mod pending;
 #[cfg(test)]
 mod tests;
 
+use crate::platform::credentials::CredentialVault;
 use iris_app::account::{
     Account, Action, Authority, Error, External, Granted, Id, Identity, Local, Methods, Provider,
-    Reply, Request, Response, Retention, Space, VaultError,
+    Reply, Request, Response, Retention, Slot, Space, VaultError,
 };
 use iris_data::ProfileMode;
 use std::time::{Duration, Instant};
 
 use pending::Edits;
+
+struct UnavailableVault;
+
+impl CredentialVault for UnavailableVault {
+    fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
+        Err(VaultError::Unavailable)
+    }
+
+    fn load(&self, _slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+
+    fn remove_if_matches(&self, _slot: Slot) -> Result<bool, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::ui) enum Choice {
@@ -33,6 +50,7 @@ pub(in crate::ui) enum Choice {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::ui) enum Outcome {
+    SystemStored,
     SessionOnly,
     SignedOut,
     Revoked,
@@ -120,12 +138,21 @@ pub(in crate::ui) struct Client {
     local: Local,
     opening: Id,
     service: Service,
+    vault: Box<dyn CredentialVault>,
     late: Option<Exchange>,
     edits: Edits,
 }
 
 impl Client {
     pub(in crate::ui) fn new(profile: u64, session: u64) -> Option<Self> {
+        Self::with_vault(profile, session, Box::new(UnavailableVault))
+    }
+
+    pub(in crate::ui) fn with_vault(
+        profile: u64,
+        session: u64,
+        vault: Box<dyn CredentialVault>,
+    ) -> Option<Self> {
         let local = Local {
             channel: id(1),
             profile: Id::new(profile)?,
@@ -137,6 +164,7 @@ impl Client {
             local,
             opening,
             service: Service::default(),
+            vault,
             late: None,
             edits: Edits::default(),
         })
@@ -181,15 +209,15 @@ impl Client {
     }
 
     fn finish(&mut self, exchange: Exchange, now: Instant) -> Result<Outcome, Error> {
-        // Deliberately model an unavailable vault. There is no OS adapter
-        // and no alternative file or preference store in this client.
+        let vault = self.vault.as_ref();
         match self
             .account
-            .finish_response(&exchange.request, exchange.response, now, |_| {
-                Err(VaultError::Unavailable)
+            .finish_response(&exchange.request, exchange.response, now, |slot| {
+                let token = format!("trial-opaque-credential-{}", slot.credential);
+                vault.store(slot, token.as_bytes())
             })? {
+            Retention::System => Ok(Outcome::SystemStored),
             Retention::SessionOnly => Ok(Outcome::SessionOnly),
-            Retention::System => Err(Error::VaultConflict),
         }
     }
 
@@ -218,8 +246,11 @@ impl Client {
                 return self.finish(login, now);
             }
             SignOut => {
-                self.account.logout().ok_or(Error::Stale)?;
-                return Ok(Outcome::SignedOut);
+                let slot = self.account.logout().ok_or(Error::Stale)?;
+                match self.vault.remove_if_matches(slot) {
+                    Ok(_) | Err(VaultError::Unavailable) => return Ok(Outcome::SignedOut),
+                    Err(VaultError::ChangedOrUnreadable) => return Err(Error::VaultConflict),
+                }
             }
             Bind | Remove => {
                 let identity = self.account.identity(now).ok_or(Error::SignInRequired)?;
@@ -243,8 +274,11 @@ impl Client {
                 } else {
                     source()
                 };
-                self.account.revoke(key).ok_or(Error::Stale)?;
-                return Ok(Outcome::Revoked);
+                let slot = self.account.revoke(key).ok_or(Error::Stale)?;
+                match self.vault.remove_if_matches(slot) {
+                    Ok(_) | Err(VaultError::Unavailable) => return Ok(Outcome::Revoked),
+                    Err(VaultError::ChangedOrUnreadable) => return Err(Error::VaultConflict),
+                }
             }
             SendEdit => return self.send_edit(now),
             ReturnEdit => return self.receive_edit(now),
