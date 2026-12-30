@@ -493,6 +493,14 @@ mod win_sandbox {
         }
     }
 
+    fn step_err(step: &'static str, err: io::Error) -> io::Error {
+        io::Error::new(err.kind(), format!("{step}: {err}"))
+    }
+
+    fn last_err(step: &'static str) -> io::Error {
+        step_err(step, io::Error::last_os_error())
+    }
+
     fn verify_no_loopback_exemption(sid: *mut c_void) -> io::Result<()> {
         type NetIsoGetConfigFn =
             unsafe extern "system" fn(*mut u32, *mut *mut SID_AND_ATTRIBUTES) -> u32;
@@ -502,7 +510,7 @@ mod win_sandbox {
         let module =
             unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_err("LoadLibraryExW(net-isolation)"));
         }
         struct LibGuard(*mut c_void);
         impl Drop for LibGuard {
@@ -523,7 +531,9 @@ mod win_sandbox {
             )
         };
         if proc.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_err(
+                "GetProcAddress(NetworkIsolationGetAppContainerConfig)",
+            ));
         }
         // SAFETY: symbol ABI matches NetworkIsolationGetAppContainerConfig.
         let get_config = unsafe { std::mem::transmute::<*const c_void, NetIsoGetConfigFn>(proc) };
@@ -533,7 +543,10 @@ mod win_sandbox {
         // SAFETY: queries system AppContainer loopback exemption list.
         let status = unsafe { get_config(&mut count, &mut entries) };
         if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(step_err(
+                "NetworkIsolationGetAppContainerConfig",
+                io::Error::from_raw_os_error(status as i32),
+            ));
         }
         let result = (|| {
             if count > 0 && entries.is_null() {
@@ -561,12 +574,15 @@ mod win_sandbox {
         let mut in_job: i32 = 0;
         // SAFETY: valid process and job handles.
         if unsafe { IsProcessInJob(process, job, &mut in_job) } == 0 || in_job == 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IsProcessInJob failed or false",
+            ));
         }
         let mut token: HANDLE = null_mut();
         // SAFETY: valid suspended process handle.
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_err("OpenProcessToken"));
         }
         let token = OwnedHandle(token);
 
@@ -584,11 +600,14 @@ mod win_sandbox {
         } == 0
             || (ret_len as usize) < std::mem::size_of::<*mut c_void>()
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(last_err("GetTokenInformation(TokenAppContainerSid)"));
         }
         let actual_sid = buf[0] as *mut c_void;
         if actual_sid.is_null() || unsafe { EqualSid(actual_sid, sid) } == 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AppContainer SID mismatch",
+            ));
         }
 
         // Verify zero AppContainer capabilities.
@@ -606,11 +625,14 @@ mod win_sandbox {
         } == 0
             || ret_len < 4
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(last_err("GetTokenInformation(TokenCapabilities)"));
         }
         let cap_count = buf[0] as u32;
         if cap_count != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unexpected AppContainer capability count {cap_count}"),
+            ));
         }
         verify_no_loopback_exemption(sid)
     }
@@ -691,20 +713,19 @@ mod win_sandbox {
     }
 
     /// Grant non-inheritable READ+EXECUTE on ONLY the single worker executable
-    /// (plus non-inheritable traverse-only `FILE_TRAVERSE | FILE_READ_ATTRIBUTES`
-    /// on its immediate parent directory — never `FILE_LIST_DIRECTORY` or
-    /// sibling read) when running from a developer/temp tree lacking
-    /// ALL APPLICATION PACKAGES access.
+    /// and its immediate directory object (never inheritable, so sibling files
+    /// remain denied) when running from a developer/temp tree lacking
+    /// ALL APPLICATION PACKAGES access — matching `probe_component_windows.py`.
     fn grant_worker_rx_only(worker: &Path, sid: *mut c_void) -> io::Result<()> {
-        // SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_TRAVERSE (no listing/data).
-        const DIR_TRAVERSE_ONLY: u32 = 0x0012_00A0;
         const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
 
         let clean = win32_path(worker);
         if let Some(parent) = clean.parent() {
-            let _ = grant_non_inheritable_ace(parent, sid, DIR_TRAVERSE_ONLY);
+            grant_non_inheritable_ace(parent, sid, FILE_GENERIC_READ_EXECUTE)
+                .map_err(|e| step_err("grant_non_inheritable_ace(parent)", e))?;
         }
         grant_non_inheritable_ace(&clean, sid, FILE_GENERIC_READ_EXECUTE)
+            .map_err(|e| step_err("grant_non_inheritable_ace(worker)", e))
     }
 
     fn spawn_once(
@@ -712,20 +733,26 @@ mod win_sandbox {
         handles: &mut [HANDLE; 3],
         job: HANDLE,
         sid: *mut c_void,
-    ) -> io::Result<PROCESS_INFORMATION> {
+    ) -> Result<PROCESS_INFORMATION, (&'static str, io::Error)> {
         let mut attr_size: usize = 0;
         // SAFETY: query required attribute list buffer size for 3 attributes.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut attr_size);
         }
         if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || attr_size == 0 {
-            return Err(io::Error::last_os_error());
+            return Err((
+                "InitializeProcThreadAttributeList(size)",
+                io::Error::last_os_error(),
+            ));
         }
-        let mut attr_buf = vec![0u8; attr_size];
+        let mut attr_buf = vec![0usize; attr_size.div_ceil(std::mem::size_of::<usize>())];
         let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // SAFETY: buffer is exact size requested by InitializeProcThreadAttributeList.
+        // SAFETY: pointer-aligned buffer is at least `attr_size` bytes.
         if unsafe { InitializeProcThreadAttributeList(attr_list, 3, 0, &mut attr_size) } == 0 {
-            return Err(io::Error::last_os_error());
+            return Err((
+                "InitializeProcThreadAttributeList(init)",
+                io::Error::last_os_error(),
+            ));
         }
         struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
         impl Drop for AttrListGuard {
@@ -767,7 +794,7 @@ mod win_sandbox {
                 UpdateProcThreadAttribute(attr_list, 0, attr, ptr, len, null_mut(), null_mut())
             } == 0
             {
-                return Err(io::Error::last_os_error());
+                return Err(("UpdateProcThreadAttribute", io::Error::last_os_error()));
             }
         }
 
@@ -780,11 +807,20 @@ mod win_sandbox {
         startup.lpAttributeList = attr_list;
 
         let clean = win32_path(worker);
+        let worker_dir = clean.parent().ok_or((
+            "worker.parent",
+            io::Error::from(io::ErrorKind::InvalidInput),
+        ))?;
         let app = wide_path(&clean);
         let mut cmdline = wide(&format!("\"{}\"", clean.display()));
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let cwd = wide(&format!(r"{sysroot}\System32"));
-        let env_block = wide(&format!("SystemRoot={sysroot}\0WINDIR={sysroot}\0"));
+        let dir_str = worker_dir.to_string_lossy();
+        let cwd = wide_path(worker_dir);
+        // Case-insensitively sorted double-NUL Unicode environment block matching
+        // `probe_component_windows.py` without exposing any real user profile path.
+        let env_block = wide(&format!(
+            "APPDATA={dir_str}\0HOME={dir_str}\0LOCALAPPDATA={dir_str}\0SystemRoot={sysroot}\0TEMP={dir_str}\0TMP={dir_str}\0TMPDIR={dir_str}\0USERPROFILE={dir_str}\0WINDIR={sysroot}\0"
+        ));
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT
@@ -806,7 +842,7 @@ mod win_sandbox {
             )
         };
         if ok == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(("CreateProcessW", io::Error::last_os_error()));
         }
         Ok(info)
     }
@@ -816,7 +852,7 @@ mod win_sandbox {
         // SAFETY: create anonymous Job Object with 384 MiB cap, 1 process max, kill on close.
         let job_raw = unsafe { CreateJobObjectW(null(), null()) };
         if job_raw.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_err("CreateJobObjectW"));
         }
         let job = OwnedHandle(job_raw);
         let limits = JobObjectExtendedLimitInfo {
@@ -842,7 +878,7 @@ mod win_sandbox {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(last_err("SetInformationJobObject"));
         }
 
         let nul_name = wide("NUL");
@@ -859,7 +895,7 @@ mod win_sandbox {
             )
         };
         if nul_raw == INVALID_HANDLE_VALUE || nul_raw.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(last_err("CreateFileW(NUL)"));
         }
         let nul = OwnedHandle(nul_raw);
 
@@ -871,17 +907,24 @@ mod win_sandbox {
         for &h in &handles {
             // SAFETY: mark ONLY the 3 HANDLE_LIST handles inheritable.
             if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(last_err("SetHandleInformation"));
             }
         }
 
+        const ERROR_DIRECTORY: i32 = 267;
         let info = match spawn_once(worker, &mut handles, job.raw(), profile.sid) {
             Ok(info) => info,
-            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            Err(("CreateProcessW", err))
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_DIRECTORY
+                ) =>
+            {
                 grant_worker_rx_only(worker, profile.sid)?;
-                spawn_once(worker, &mut handles, job.raw(), profile.sid)?
+                spawn_once(worker, &mut handles, job.raw(), profile.sid)
+                    .map_err(|(step, e)| step_err(step, e))?
             }
-            Err(err) => return Err(err),
+            Err((step, err)) => return Err(step_err(step, err)),
         };
         // Drop parent copies of child endpoint handles immediately.
         drop(channel);
