@@ -122,8 +122,12 @@ pub fn parse_guest_response(
     identity: PendingIdentity,
 ) -> Result<GuestIdentity, String> {
     if value.get("ret").and_then(Value::as_i64).is_some_and(|ret| ret != 1) {
-        let message = value.get("msg").and_then(Value::as_str).unwrap_or("游客注册失败");
-        return Err(message.to_owned());
+        let message = value.get("msg")
+            .and_then(Value::as_str)
+            .map(|value| crate::parser::sanitize_source_text(value, 1024, false))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "游客注册失败".to_owned());
+        return Err(message);
     }
     let mid_value = field(value, "mid").ok_or_else(|| "游客注册没有返回账号 ID".to_owned())?;
     let mid = mid_value
