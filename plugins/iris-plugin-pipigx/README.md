@@ -17,7 +17,7 @@
 ## 当前边界与验证状态
 
 - 推荐源使用皮皮搞笑匿名游客注册接口和 /index/recommend 推荐接口；不要求用户提供个人账号或 Cookie。
-- 推荐请求依赖 App 原生的加密协议封装。当前代码已包含 AES/RSA 请求封装、签名、游客初始化、推荐列表解析及媒体条目构建；**仍需在真实 Windows Iris 环境验证完整握手、响应解密、翻页和媒体播放**。
+- 推荐请求依赖 App 原生的加密协议封装。当前代码已包含 AES/RSA 请求封装、游客初始化、推荐列表解析及媒体条目构建。请求签名已按 ARM64 原生库还原，并用两个固定输入向量逐字节验证；响应头更新、明文/密文分支和 AES 解密也已按 App 行为实现。**仍需在真实 Windows Iris 环境验证完整握手、翻页和媒体播放**。
 - 自动化单元测试、Wasm 构建和 .irisplugin 规范校验通过，只能证明代码及包结构符合构建要求，不能替代真实客户端联调。
 - 分享播放使用 POST https://h5.pipigx.com/ppapi/share/fetch_content，直接解析分享链接时默认播放第一个媒体资源；通过内容源打开时可选择帖子内的其他媒体。
 
@@ -26,7 +26,7 @@
 Iris 的本地插件安装器接收 .irisplugin 包，而不是单独的 plugin.json 或 plugin.wasm 文件。
 
 从 GitHub Actions 的 iris-plugin-pipigx 构建产物下载并解压外层 ZIP，取出其中的
-community.pipigx-v0.9.3.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
+community.pipigx-v0.9.4.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
 
 ## 构建
 
