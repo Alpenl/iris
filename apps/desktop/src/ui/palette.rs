@@ -109,8 +109,17 @@ impl Desktop {
         self.start_palette(page, window, cx);
     }
 
+    #[cfg(feature = "devtools")]
     pub(super) fn begin_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_palette(Page::Guide, window, cx);
+    }
+
+    pub(super) fn begin_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Color, window, cx);
+    }
+
+    pub(super) fn begin_decode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Decode, window, cx);
     }
 
     pub(super) fn edit_speed_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {

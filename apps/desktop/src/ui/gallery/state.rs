@@ -227,6 +227,13 @@ impl Rows {
         self.target
     }
 
+    pub fn target_row(&self) -> Option<usize> {
+        let slot = self.target?;
+        self.visible
+            .iter()
+            .position(|&index| self.source[index].slot == slot)
+    }
+
     pub fn select(&mut self, index: usize) -> bool {
         let Some(row) = self.at(index) else {
             return false;

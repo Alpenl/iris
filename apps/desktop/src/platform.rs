@@ -59,7 +59,7 @@ pub(crate) fn probe_display(
     #[cfg(target_os = "macos")]
     {
         // AccessKit may need another paint after the first native query.
-        if !macos_probe::inspect(window, "new-window", Some("新建窗口"))? {
+        if !macos_probe::inspect(window, "settings", Some("设置"))? {
             window.refresh();
             return Ok(false);
         }
@@ -132,6 +132,10 @@ pub fn application() -> Result<Application, &'static str> {
 
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
 
+/// Windows removes its caption for a transparent title bar, so Iris draws the
+/// window buttons. macOS keeps its lights and Linux keeps its decorations.
+pub const DRAWS_CAPTION: bool = cfg!(target_os = "windows");
+
 pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") {
     86.0
 } else {
@@ -189,9 +193,12 @@ pub fn options(cx: &gpui::App) -> WindowOptions {
         app_id: Some("io.github.alpenl.iris.next.dev".to_owned()),
         titlebar: Some(TitlebarOptions {
             title: Some("Iris Next".into()),
-            appears_transparent: cfg!(target_os = "macos"),
+            appears_transparent: IS_MACOS || DRAWS_CAPTION,
             traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(11.))),
         }),
+        // The title bar moves the window itself. AppKit would otherwise drag
+        // from the pin light and hold back clicks on the buttons.
+        app_owns_titlebar_drag: true,
         ..Default::default()
     }
 }

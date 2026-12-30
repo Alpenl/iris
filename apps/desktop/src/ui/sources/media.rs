@@ -907,7 +907,7 @@ impl Desktop {
             panel.notice = Some(status);
             panel.mount(window, cx);
         } else if !self.modal_open() && !self.gallery.focused(window) {
-            window.focus(&self.open_focus, cx);
+            window.focus(self.entry_focus(), cx);
         }
         cx.notify();
     }

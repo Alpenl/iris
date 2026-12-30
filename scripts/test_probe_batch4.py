@@ -548,8 +548,8 @@ class Batch4V03AndV10Tests(unittest.TestCase):
             controls_copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(v03_v10.REPO_ROOT / v03_v10.V03_CONTROL_FILE, controls_copy)
             diff = v03_v10.apply_single_control_edit(root)
-            self.assertIn("-.px(px(8.))".replace("-", "-            "), diff)
-            self.assertIn("+.px(px(10.))".replace("+", "+            "), diff)
+            self.assertIn("-            .gap(px(if vis.compact { 6. } else { 12. }))", diff)
+            self.assertIn("+            .gap(px(if vis.compact { 6. } else { 14. }))", diff)
 
             # Applying the edit a second time must fail (anchor occurs exactly once).
             with self.assertRaisesRegex(ValueError, "expected exactly 1 occurrence"):

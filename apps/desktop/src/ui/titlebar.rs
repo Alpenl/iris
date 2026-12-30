@@ -1,0 +1,471 @@
+//! The host title bar: window lights and pin, sidebar, file name and settings.
+use super::{Desktop, kit};
+use crate::platform::{
+    self,
+    window_placement::{self as native, WindowLight},
+};
+use crate::startup;
+use gpui::{
+    AccessibleAction, Context, Div, MouseButton, Rgba, Role, Stateful, Window, WindowControlArea,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+};
+use iris_app::shortcuts::Command as ShortcutCommand;
+use kit::{Glyph, ThemeTokens, icons};
+
+/// AppKit's own spacing between the last light and the first control.
+const LIGHTS_GAP: f32 = 12.;
+/// macOS moves the window lights out of the content in fullscreen.
+const FULLSCREEN_INSET: f32 = 8.;
+/// Windows 11 compact caption cells.
+const CAPTION_WIDTH: f32 = 40.;
+const CAPTION_ICON: f32 = 11.;
+/// The top edge of a restored window stays available for resizing.
+const RESIZE_EDGE: f32 = 4.;
+const LIGHT_GROUP: &str = "pin-light";
+const CAPTION_GROUP: &str = "caption";
+
+/// Fill from top to bottom, then the rim, sampled from the native lights.
+fn light_colors(flat: bool, dark: bool, active: bool) -> [Rgba; 3] {
+    match (flat, dark, active) {
+        (false, true, true) => [0x3388ff, 0x5ca0ff, 0xb4d2ff],
+        (false, false, true) => [0x4794ff, 0x7ab2ff, 0x1e5fbf],
+        (false, true, false) => [0x3c3d3f, 0x323334, 0xb3b3b3],
+        (false, false, false) => [0xe9eaef, 0xeff1f3, 0xa7a8ad],
+        (true, true, true) => [0x3d8fff, 0x3d8fff, 0x3d8fff],
+        (true, false, true) => [0x3d8fff, 0x3d8fff, 0x2c73db],
+        (true, true, false) => [0x303133, 0x303133, 0x303133],
+        (true, false, false) => [0xe0e0e1, 0xe0e0e1, 0xbfc0c1],
+    }
+    .map(rgb)
+}
+
+/// Lets an empty stretch of a title bar move the window.
+pub(super) fn drag_region(area: Stateful<Div>, window: &Window) -> Stateful<Div> {
+    if platform::DRAWS_CAPTION {
+        // Win32 owns the move, the double click and the system menu.
+        return area.relative().when(!window.is_fullscreen(), |v| {
+            v.child(caption_area(WindowControlArea::Drag, window))
+        });
+    }
+    area.on_mouse_down(MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+fn caption_area(area: WindowControlArea, window: &Window) -> Div {
+    let top = if window.is_maximized() {
+        0.
+    } else {
+        RESIZE_EDGE
+    };
+    div()
+        .absolute()
+        .top(px(top))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .window_control_area(area)
+}
+
+#[derive(Clone, Copy)]
+enum Caption {
+    Minimize,
+    Size,
+    Close,
+}
+
+impl Desktop {
+    fn settings_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let label = a.label("设置", "Settings");
+        let open = self.palette_shows_settings();
+        let button = kit::command_button(
+            "settings",
+            label,
+            &self.settings_focus,
+            cx,
+            |view, window, cx| view.begin_palette(true, window, cx),
+        );
+        kit::style_icon_button(button, Glyph::Settings, false, open, false, false, t).tooltip(
+            kit::tooltip_view(t, label, self.key_hint(ShortcutCommand::OpenSettings)),
+        )
+    }
+
+    pub(super) fn render_titlebar(
+        &self,
+        a: kit::Appearance,
+        t: ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let width = f32::from(window.viewport_size().width);
+        let narrow = kit::compact(width, a);
+        let indicator = self
+            .mode
+            .indicator()
+            .or_else(|| self.reference.map(|role| role.indicator(a)));
+        let is_safe = self.reference.is_none() && self.mode == startup::Mode::Safe;
+        let folder = if self.source_playback.is_some() {
+            Some(a.label("远程媒体", "Remote").to_owned())
+        } else {
+            self.parent_title.clone()
+        }
+        .filter(|_| !narrow && width >= 680.);
+        let bar_bg = if window.is_fullscreen() {
+            t.overlay
+        } else {
+            t.bg
+        };
+
+        let drag_area = div()
+            .id("titlebar-drag")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(t.sp_2)
+            .px(px(4.))
+            .text_size(t.text_sm)
+            .overflow_hidden()
+            .map(|v| drag_region(v, window))
+            .when(!self.title.is_empty(), |v| {
+                v.child(
+                    div()
+                        .id("titlebar-name")
+                        .when_some(self.title_status(a), |v, label| {
+                            v.role(Role::Status)
+                                .accessibility_id("input-status")
+                                .aria_label(label)
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(folder, |v, folder| {
+                            v.child(
+                                kit::ellipsis_text(folder)
+                                    .flex_shrink_1()
+                                    .max_w(px((width * 0.15).clamp(56., 136.)))
+                                    .text_color(t.text_dim),
+                            )
+                            .child(div().flex_none().text_color(t.text_faint).child("/"))
+                        })
+                        .child(
+                            kit::ellipsis_text(self.title.clone())
+                                .flex_1()
+                                .text_color(t.text),
+                        ),
+                )
+            });
+
+        let status = indicator.map(|label| {
+            let (full, short) = if self.reference.is_some() {
+                (label, label)
+            } else if is_safe {
+                (
+                    a.label("安全模式 · 插件已停用", "Safe mode · Plugins are off"),
+                    a.label("安全模式", "Safe mode"),
+                )
+            } else {
+                (
+                    a.label(label, "Private window (experimental)"),
+                    a.label("隐私窗口", "Private"),
+                )
+            };
+            div()
+                .id("launch-mode")
+                .accessibility_id("launch-mode")
+                .role(Role::Status)
+                .aria_label(full)
+                .flex_none()
+                .px(px(4.))
+                .text_size(t.text_sm)
+                .text_color(if is_safe { t.danger } else { t.accent })
+                .whitespace_nowrap()
+                .child(if narrow { short } else { full })
+        });
+
+        let light = native::next_light(window);
+        let inset = match light {
+            Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,
+            None if platform::IS_MACOS => FULLSCREEN_INSET,
+            None => platform::TITLE_INSET,
+        };
+        div()
+            .id("titlebar")
+            .relative()
+            .flex_none()
+            .h(t.titlebar_h)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(inset))
+            .when(!platform::DRAWS_CAPTION, |v| v.pr(px(8.)))
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(t.line)
+            .overflow_hidden()
+            // macOS reaches commands from the keyboard, so its corner holds
+            // only the window lights.
+            .when(!platform::IS_MACOS, |v| v.child(self.menu_button(cx)))
+            .child(self.gallery_button(cx))
+            .child(drag_area)
+            .children(status)
+            .child(self.settings_button(cx))
+            .when_some(light, |v, light| {
+                v.child(self.pin_light(light, a, t, window, cx))
+            })
+            .when(platform::DRAWS_CAPTION, |v| {
+                v.child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(1.)).h(px(12.)).mx(px(4.)).bg(t.line))
+                        .child(self.pin_caption(a, t, window, cx))
+                        .child(self.window_caption(t, window, cx)),
+                )
+            })
+    }
+
+    /// The last control Tab reaches in the title bar. Fullscreen on macOS
+    /// takes the pin away together with the window lights.
+    pub(super) fn titlebar_end(&self, window: &Window) -> &gpui::FocusHandle {
+        if platform::DRAWS_CAPTION || native::next_light(window).is_some() {
+            &self.pin_focus
+        } else {
+            &self.settings_focus
+        }
+    }
+
+    fn pin_button(&self, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
+        let pinned = self.pinned();
+        let label = if pinned {
+            a.label("取消置顶", "Unpin window")
+        } else {
+            a.label("窗口置顶", "Keep window on top")
+        };
+        kit::command_button(
+            "pin-window",
+            label,
+            &self.pin_focus,
+            cx,
+            |view, window, cx| view.press_pin(window, cx),
+        )
+        .aria_toggled(pinned.into())
+        .cursor_pointer()
+        .tooltip(kit::tooltip_view(
+            a.tokens(),
+            label,
+            self.key_hint(ShortcutCommand::ToggleAlwaysOnTop),
+        ))
+    }
+
+    /// The fourth light. Like the unsaved mark in the native close light, the
+    /// disc never changes and a pinned window keeps its symbol visible.
+    fn pin_light(
+        &self,
+        light: WindowLight,
+        a: kit::Appearance,
+        t: ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let d = light.diameter;
+        let [x, y] = light.center;
+        let active = window.is_window_active();
+        let [top, bottom, rim] = light_colors(light.flat, t.is_dark(), active);
+        let glyph = rgb(match (active, t.is_dark()) {
+            (true, _) => 0x092f67,
+            (false, true) => 0x9a9a9c,
+            (false, false) => 0x8a8b8f,
+        });
+        let disc = |inset: f32| {
+            div()
+                .absolute()
+                .top(px(inset))
+                .left(px(inset))
+                .size(px(d - 2. * inset))
+                .rounded_full()
+        };
+        // Shaded rims only catch light at two opposite ends.
+        let clear = Rgba { a: 0., ..rim };
+        let angle = if t.is_dark() { 180. } else { 90. };
+        let edge = |from, to, start: f32| {
+            disc(0.).bg(linear_gradient(
+                angle,
+                linear_color_stop(from, start),
+                linear_color_stop(to, start + 0.5),
+            ))
+        };
+        let fill = linear_gradient(
+            180.,
+            linear_color_stop(top, if t.is_dark() { 0.35 } else { 0. }),
+            linear_color_stop(bottom, 1.),
+        );
+        let pinned = self.pinned();
+        self.pin_button(a, cx)
+            .group(LIGHT_GROUP)
+            .absolute()
+            .left(px(x - d / 2.))
+            .top(px(y - d / 2.))
+            .size(px(d))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .map(|v| {
+                if light.flat {
+                    v.child(disc(0.).bg(rim))
+                } else {
+                    v.child(disc(0.).bg(fill))
+                        .child(edge(rim, clear, 0.))
+                        .child(edge(clear, rim, 0.5))
+                }
+            })
+            .child(disc(0.5).bg(fill))
+            .child(
+                icons::render_px(Glyph::PinFill, px((d * 0.7).round()), glyph).when(!pinned, |v| {
+                    v.opacity(0.)
+                        .group_hover(LIGHT_GROUP, |style| style.opacity(1.))
+                }),
+            )
+            .focus_visible(move |style| {
+                style.shadow(vec![gpui::BoxShadow {
+                    color: t.text.into(),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.5),
+                    inset: false,
+                }])
+            })
+    }
+
+    fn pin_caption(
+        &self,
+        a: kit::Appearance,
+        t: ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let glyph = if self.pinned() {
+            Glyph::PinFill
+        } else {
+            Glyph::Pin
+        };
+        caption_cell(self.pin_button(a, cx), glyph, false, t, window)
+            .border_1()
+            .border_color(gpui::rgba(0))
+            .focus_visible(move |style| style.border_color(t.accent))
+    }
+
+    /// Minimize, size and close, for title bars that replace the native one.
+    pub(super) fn window_caption(
+        &self,
+        t: ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let a = self.workspace_appearance(cx);
+        let full = window.is_fullscreen();
+        let size = if full {
+            (
+                Glyph::FullscreenExit,
+                a.label("退出全屏", "Exit full screen"),
+            )
+        } else if window.is_maximized() {
+            (Glyph::Restore, a.label("还原", "Restore"))
+        } else {
+            (Glyph::Maximize, a.label("最大化", "Maximize"))
+        };
+        let cells = [
+            (
+                Caption::Minimize,
+                "window-minimize",
+                WindowControlArea::Min,
+                (Glyph::Minimize, a.label("最小化", "Minimize")),
+            ),
+            (Caption::Size, "window-size", WindowControlArea::Max, size),
+            (
+                Caption::Close,
+                "window-close",
+                WindowControlArea::Close,
+                (Glyph::Close, a.label("关闭", "Close")),
+            ),
+        ];
+        div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .children(cells.map(|(kind, id, area, (glyph, label))| {
+                let weak = cx.weak_entity();
+                let run = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    match kind {
+                        Caption::Minimize => window.minimize_window(),
+                        Caption::Size if window.is_fullscreen() => window.toggle_fullscreen(),
+                        Caption::Size => window.zoom_window(),
+                        Caption::Close => view.request_close(window, cx),
+                    }
+                };
+                let cell = div()
+                    .id(id)
+                    .role(Role::Button)
+                    .accessibility_id(id)
+                    .aria_label(label)
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| run(view, window, cx));
+                    });
+                let close = matches!(kind, Caption::Close);
+                caption_cell(cell, glyph, close, t, window)
+                    // Win32 handles the pointer, including Snap Layouts. It
+                    // sends no hit tests in fullscreen, where the cell is
+                    // ordinary client space.
+                    .when(!full, |v| v.child(caption_area(area, window)))
+                    .when(full, |v| {
+                        v.on_click(cx.listener(move |view, _, window, cx| run(view, window, cx)))
+                    })
+            }))
+    }
+}
+
+fn caption_cell(
+    cell: Stateful<Div>,
+    glyph: Glyph,
+    close: bool,
+    t: ThemeTokens,
+    window: &Window,
+) -> Stateful<Div> {
+    let ink = if window.is_window_active() {
+        t.text_muted
+    } else {
+        t.text_faint
+    };
+    let (hover, pressed, hover_ink) = if close {
+        (rgb(0xc42b1c), rgb(0xb32719), rgb(0xffffff))
+    } else {
+        (t.hover, t.selected, t.text)
+    };
+    cell.group(CAPTION_GROUP)
+        .relative()
+        .flex_none()
+        .w(px(CAPTION_WIDTH))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .child(
+            icons::render_px(glyph, px(CAPTION_ICON), ink)
+                .group_hover(CAPTION_GROUP, move |style| style.text_color(hover_ink)),
+        )
+}

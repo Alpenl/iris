@@ -150,6 +150,7 @@ async fn ask(cx: &mut AsyncApp, offer: Offer) -> Result<Choice, &'static str> {
             title: Some("Iris Next".into()),
             ..Default::default()
         });
+        options.app_owns_titlebar_drag = false;
         options
     });
     let (sender, answer) = oneshot::channel();

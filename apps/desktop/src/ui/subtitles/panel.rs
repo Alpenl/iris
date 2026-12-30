@@ -64,30 +64,7 @@ impl Desktop {
                 "外挂字幕与同步",
                 &self.subtitles.settings,
                 cx,
-                move |view, window, cx| {
-                    let Some(owner) = owner else {
-                        return;
-                    };
-                    if Some(owner) != view.subtitle_owner() || view.modal_open() || view.choosing {
-                        return;
-                    }
-                    view.cancel_speed(cx);
-                    view.cancel_preview(cx);
-                    let count = view.subtitles.snapshot.tracks.len();
-                    let buttons = if count == 0 { 3 } else { 18 + count * 3 };
-                    let panel = Rc::new(Panel {
-                        owner,
-                        prior: window
-                            .focused(cx)
-                            .unwrap_or_else(|| view.subtitles.settings.clone()),
-                        handles: (0..buttons).map(|_| cx.focus_handle()).collect(),
-                        scroll: ScrollHandle::new(),
-                    });
-                    window.focus(&panel.handles[0], cx);
-                    view.subtitles.panel = Some(panel);
-                    view.message = None;
-                    cx.notify();
-                },
+                move |view, window, cx| view.show_subtitles(owner, window, cx),
             )
             .aria_expanded(open),
             Glyph::Subtitles,
@@ -100,6 +77,36 @@ impl Desktop {
         .when(open || has_active, |s| {
             s.border_color(if open { t.accent } else { t.line_strong })
         })
+    }
+
+    pub(in crate::ui) fn show_subtitles(
+        &mut self,
+        owner: Option<LoadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = owner else {
+            return;
+        };
+        if Some(owner) != self.subtitle_owner() || self.modal_open() || self.choosing {
+            return;
+        }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
+        let count = self.subtitles.snapshot.tracks.len();
+        let buttons = if count == 0 { 3 } else { 18 + count * 3 };
+        let panel = Rc::new(Panel {
+            owner,
+            prior: window
+                .focused(cx)
+                .unwrap_or_else(|| self.subtitles.settings.clone()),
+            handles: (0..buttons).map(|_| cx.focus_handle()).collect(),
+            scroll: ScrollHandle::new(),
+        });
+        window.focus(&panel.handles[0], cx);
+        self.subtitles.panel = Some(panel);
+        self.message = None;
+        cx.notify();
     }
 
     pub(super) fn dismiss_subtitles(&mut self, window: &mut Window, cx: &mut Context<Self>) {

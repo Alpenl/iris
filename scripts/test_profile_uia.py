@@ -18,8 +18,9 @@ transport ControlType.Button 暂停 focus=True
 transport ControlType.Button 播放 focus=True
 """
 NAV = """\
-new-window ControlType.Button 新建窗口 focus=True
+open-palette ControlType.Button 命令面板 focus=True
 gallery ControlType.Button 图库侧栏 focus=True
+settings ControlType.Button 设置 focus=True
 open-palette ControlType.Button 命令面板 focus=True
 """
 SETTINGS = """\
@@ -132,7 +133,7 @@ class ProfileUIATests(unittest.TestCase):
         self.assertNotIn("Invoke-IrisButton 'plugins-examples'", script)
         allowed = script.partition("function Invoke-ProfileButton")[2].partition("function Get-ProfileDialog")[0]
         self.assertIn("'palette-appearance'", allowed)
-        self.assertNotRegex(allowed, r"'(plugins-browse|appearance-[^']+|open|new-window)'")
+        self.assertNotRegex(allowed, r"'(plugins-browse|appearance-[^']+)'")
         self.assertNotRegex(script, r"(?i)Invoke-IrisButton .*browse|Send-IrisKey 13\b")
         with patch.object(probe.base, "UIA", "$window.CloseMainWindow()"):
             with self.assertRaises(RuntimeError):

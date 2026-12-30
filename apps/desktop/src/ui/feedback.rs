@@ -313,7 +313,7 @@ impl Desktop {
             appearance: self.appearance,
             prior: window
                 .focused(cx)
-                .unwrap_or_else(|| self.help_focus.clone())
+                .unwrap_or_else(|| self.entry_focus().clone())
                 .downgrade(),
             prior_load: self.command_owner(),
             field: cx.new(|cx| {
@@ -359,7 +359,7 @@ impl Desktop {
         let prior = dialog.prior.upgrade().filter(|_| {
             dialog.prior_load == self.command_owner() && dialog.owner == self.feedback_owner()
         });
-        window.focus(prior.as_ref().unwrap_or(&self.help_focus), cx);
+        window.focus(prior.as_ref().unwrap_or(self.entry_focus()), cx);
         cx.notify();
     }
 

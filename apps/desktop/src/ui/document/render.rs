@@ -1,9 +1,12 @@
 use super::{Action, Desktop, Pane, policy};
 use crate::{
-    platform::{TITLE_HEIGHT, TITLE_INSET},
-    ui::kit::{
-        self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
-        command_button, icons,
+    platform::{DRAWS_CAPTION, TITLE_HEIGHT, TITLE_INSET},
+    ui::{
+        kit::{
+            self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
+            command_button, icons,
+        },
+        titlebar::drag_region,
     },
 };
 use accesskit::ActionData;
@@ -527,19 +530,21 @@ impl Desktop {
             .flex_none()
             .gap(t.sp_2)
             .pl(px(TITLE_INSET))
-            .pr(px(10.))
+            .when(!DRAWS_CAPTION, |v| v.pr(px(10.)))
             .h(t.titlebar_h)
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
             .child(
                 div()
+                    .id("pdf-title")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(t.sp_2)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                    .map(|v| drag_region(v, window))
                     .child(div().size(px(6.)).flex_none().bg(t.accent))
                     .child(icons::render(Glyph::FilePath, IconSize::Sm, t.text_dim, t))
                     .child(
@@ -588,7 +593,10 @@ impl Desktop {
                 false,
                 &doc.close,
                 Self::close_document,
-            ));
+            ))
+            .when(DRAWS_CAPTION, |v| {
+                v.child(self.window_caption(t, window, cx))
+            });
         let opening = doc.opening.is_some();
         let notice = if opening {
             Some("正在打开文档…".into())

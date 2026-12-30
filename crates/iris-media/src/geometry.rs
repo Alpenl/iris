@@ -1,17 +1,7 @@
 //! Presentation only. A software mpv context reports a rotation tag but
 //! leaves the pixels unrotated. OpenGL already applies the source rotation.
 //! Neither path needs a filter graph or a hardware decoder reconfiguration.
-use iris_core::VideoAction;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum VideoAspect {
-    #[default]
-    Original,
-    Ratio16x9,
-    Ratio4x3,
-    Ratio21x9,
-    FillCrop,
-}
+use iris_core::{VideoAction, VideoAspect};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Transform {
@@ -37,6 +27,7 @@ impl Transform {
             }
             FlipHorizontal => self.horizontal = !self.horizontal,
             FlipVertical => self.vertical = !self.vertical,
+            Aspect(aspect) => self.aspect = aspect,
             CycleAspect => {
                 self.aspect = match self.aspect {
                     Original => Ratio16x9,
@@ -305,6 +296,25 @@ mod tests {
             assert!((actual_w - w).abs() < 1e-6 && (actual_h - h).abs() < 1e-6);
         }
         assert_eq!(edit.aspect, VideoAspect::Original);
+    }
+
+    #[test]
+    fn a_chosen_aspect_replaces_the_last_one_and_keeps_every_other_adjustment() {
+        let mut transform = Transform::default();
+        transform.apply(VideoAction::RotateClockwise);
+        transform.apply(VideoAction::ZoomIn);
+        let turned = transform;
+        for aspect in [
+            VideoAspect::Ratio21x9,
+            VideoAspect::Ratio4x3,
+            VideoAspect::Ratio4x3,
+            VideoAspect::FillCrop,
+        ] {
+            transform.apply(VideoAction::Aspect(aspect));
+            assert_eq!(transform, Transform { aspect, ..turned });
+        }
+        transform.apply(VideoAction::Aspect(VideoAspect::Original));
+        assert_eq!(transform, turned);
     }
 
     #[test]

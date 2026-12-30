@@ -283,7 +283,8 @@ PICKER = r"""
 
     function Add-Album {
         Assert-Album
-        $add = Get-IrisFocus 'gallery-add' '添加目录到媒体库' $true
+        Invoke-IrisButton (Get-IrisFocus 'gallery-more' '更多' $true)
+        $add = Get-IrisFocus 'gallery-add' '添加目录到资料库' $true
         $oldAdd = $add.GetCurrentPattern($invoke)
         Invoke-IrisButton $add
         $script:seen = $null
@@ -536,7 +537,8 @@ OBSERVE = r"""
     }
 
     function Show-Library {
-        Click-Control 'gallery-library' '本地收藏和失联项目'
+        Click-Control 'gallery-more' '更多'
+        Click-Control 'gallery-library' '资料库'
     }
 
     function Read-All {
@@ -557,7 +559,7 @@ OBSERVE = r"""
     }
 
     function Show-Playlists {
-        Click-Control 'gallery-playlists' '管理播放列表与插播'
+        Click-Control 'gallery-playlists' '播放列表'
     }
 
     function Open-Playlist($count) {
@@ -568,7 +570,7 @@ OBSERVE = r"""
     function Back-FromPlaylist($count) {
         Click-Control 'playlist-back' '返回上一层'
         Read-Rows 'playlist-rows' '播放列表' 0 @(('双图 · ' + $count + ' 项'))
-        Click-Control 'playlist-back' '返回上一层'
+        Click-Control 'gallery-files' '文件'
     }
 
     $pause = Pause-IrisTrack
@@ -918,8 +920,9 @@ def expected(stage, records):
     paused = "same paused clip"
     begin = [button("transport", "暂停"), button("transport", "播放"),
              "position ControlType.Slider 播放进度 0/1.5/10", button("gallery", "图库侧栏"), anchor, paused]
-    add = [button("gallery-add", "添加目录到媒体库"), "folder owned verified", album(0), "retired add rejected"]
-    show = button("gallery-library", "本地收藏和失联项目")
+    more = button("gallery-more", "更多")
+    add = [more, button("gallery-add", "添加目录到资料库"), "folder owned verified", album(0), "retired add rejected"]
+    show = [more, button("gallery-library", "资料库")]
     back = button("library-back", "返回图库")
     star = library("全部", "收藏 · A.png", "B.png")
     favorites = button("library-filter", "切换资料库筛选 · 收藏")
@@ -929,14 +932,15 @@ def expected(stage, records):
     offline = ("失联 · 收藏 · A.png", "失联 · B.png")
     review = [button("library-offline", "查看标记此目录失联的影响"),
               button("library-cancel", "取消并返回资料库"), "status two-reviewed"]
-    lists = button("gallery-playlists", "管理播放列表与插播")
+    lists = button("gallery-playlists", "播放列表")
     enter = button("playlist-open", "查看所选列表")
     leave = button("playlist-back", "返回上一层")
+    files = button("gallery-files", "文件")
     append = button("playlist-append", "追加图库所选项目")
     ordered = ("1. A.png", "2. B.png", "3. A.png")
     if stage == "create":
         body = [
-            *add, show, library("全部", "A.png", "B.png"), "retired source rejected",
+            *add, *show, library("全部", "A.png", "B.png"), "retired source rejected",
             button("library-favorite", "加入收藏"), star, "status favorite", "retired favorite rejected",
             *chosen, "retired record rejected", *empty, button("library-filter", "切换资料库筛选 · 全部"), star,
             *review, star, "status cancelled", "retired confirm rejected",
@@ -944,17 +948,17 @@ def expected(stage, records):
             lists, playlists(0), button("playlist-new", "用图库所选项目新建列表"),
             "playlist-name ControlType.Edit 播放列表名称 focus=True", "text 双图",
             button("playlist-create", "创建播放列表"), tracks(0, "1. A.png"), append,
-            tracks(1, "1. A.png", "2. A.png"), leave, playlists(2), leave, album(0), album(1),
+            tracks(1, "1. A.png", "2. A.png"), leave, playlists(2), files, album(0), album(1),
             lists, playlists(2), enter, tracks(0, "1. A.png", "2. A.png"), append,
             tracks(2, "1. A.png", "2. A.png", "3. B.png"), button("playlist-up", "将所选项目上移"),
             tracks(1, *ordered), "retired slot rejected", "retired move rejected",
-            leave, playlists(3), leave, album(1), paused,
+            leave, playlists(3), files, album(1), paused,
         ]
     elif stage == "reopen":
         body = [
             lists, playlists(3), enter, tracks(0, *["失联或未授权 · " + name for name in ordered]),
             button("playlist-play", "播放所选项目"), "status playlist-denied",
-            leave, playlists(3), leave, anchor, paused, show, star, *chosen,
+            leave, playlists(3), files, anchor, paused, *show, star, *chosen,
             button("library-open", "播放当前已授权项目"), "status library-denied", paused, *review,
             button("library-confirm-offline", "确认将目录标记为失联"), library("失联", *offline),
             "status offline", "retired cancel rejected", "retired confirm rejected",
@@ -963,10 +967,10 @@ def expected(stage, records):
         ]
     elif stage == "recover":
         body = [
-            show, library("全部", *offline), favorites, library("收藏", offline[0]), missing,
-            library("失联", *offline), back, anchor, *add, show, star, *chosen, *empty, back, album(0),
-            lists, playlists(3), enter, tracks(0, *ordered), leave, playlists(3), leave, album(0), paused,
-            show, star, *chosen, button("library-open", "播放当前已授权项目"),
+            *show, library("全部", *offline), favorites, library("收藏", offline[0]), missing,
+            library("失联", *offline), back, anchor, *add, *show, star, *chosen, *empty, back, album(0),
+            lists, playlists(3), enter, tracks(0, *ordered), leave, playlists(3), files, album(0), paused,
+            *show, star, *chosen, button("library-open", "播放当前已授权项目"),
             "input-status ControlType.StatusBar 2/3  已选媒体  A.png observed",
             "photo-image ControlType.Image 图片，480 × 2400 像素 loaded",
         ]

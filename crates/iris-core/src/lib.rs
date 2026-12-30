@@ -208,6 +208,17 @@ pub enum VideoAction {
     FlipHorizontal,
     FlipVertical,
     CycleAspect,
+    Aspect(VideoAspect),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoAspect {
+    #[default]
+    Original,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+    FillCrop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

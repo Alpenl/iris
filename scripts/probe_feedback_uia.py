@@ -39,11 +39,11 @@ public static bool OwnedTransition(int pid) {
 
 COMMON = r"""
     function Invoke-Feedback($id, $label, $tab = $false) {
-        if ($id -cnotin 'help-feedback', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
+        if ($id -cnotin 'settings', 'palette-guide', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
             'feedback-help', 'feedback-save', 'feedback-replace', 'feedback-preview', 'feedback-edit',
             'feedback-delete', 'feedback-restore', 'feedback-errors', 'feedback-privacy',
-            'feedback-pause-errors', 'feedback-resume-errors', 'new-window') { throw 'unsafe action' }
-        if ($privateMode -and $id -cnotin 'help-feedback', 'palette-feedback', 'feedback-errors',
+            'feedback-pause-errors', 'feedback-resume-errors', 'open-palette', 'palette-new_window') { throw 'unsafe action' }
+        if ($privateMode -and $id -cnotin 'settings', 'palette-guide', 'palette-feedback', 'feedback-errors',
             'feedback-preview') { throw 'private action' }
         if ($tab) { $button = Get-IrisTab $id $label }
         else { $button = Get-IrisFocus $id $label $true }
@@ -175,7 +175,10 @@ COMMON = r"""
     }
 
     function Open-Feedback($stored) {
-        Invoke-Feedback 'help-feedback' '帮助与反馈'
+        Invoke-Feedback 'settings' '设置'
+        $field = Get-ProfileSearch (Get-ProfileDialog '设置')
+        Test-IrisText $field 'getting started'
+        Invoke-Feedback 'palette-guide' '帮助与入门'
         $guide = Get-ProfileDialog '帮助与入门'
         $null = Get-ProfileSearch $guide
         # One readable tip on first entry, on an empty peer and after restart.
@@ -200,7 +203,7 @@ COMMON = r"""
     }
 
     function Test-FeedbackReturn() {
-        $null = Get-IrisFocus 'help-feedback' '帮助与反馈' $false
+        $null = Get-IrisFocus 'settings' '设置' $false
         foreach ($id in 'feedback-dialog', 'feedback-field', 'feedback-body', 'palette-search', 'palette-feedback') {
             if (Find-IrisNode $id) { throw 'feedback still open' }
         }
@@ -298,7 +301,10 @@ CHANGE = r"""
     # enumeration or activation. Refuse a foreign foreground during handoff.
     $firstHandle = $handle
     $firstWindow = $window
-    Invoke-Feedback 'new-window' '新建窗口'
+    Invoke-Feedback 'open-palette' '命令面板'
+    $search = Get-ProfileSearch (Get-ProfileDialog '命令面板')
+    Test-IrisText $search 'new_window'
+    Invoke-Feedback 'palette-new_window' '新建窗口'
     $handle = Wait-Iris 'peer' {
         if (![IrisProbe.Window]::OwnedTransition($player.Id)) { throw 'foreign foreground' }
         $player.Refresh()
@@ -507,10 +513,12 @@ def expected(stage):
     def review(actions):
         return page("反馈预览", "导出文字", "edit copy " + actions + "export")
 
-    help_button = button("help-feedback", "帮助与反馈")
-    open_page = [help_button, "dialog ControlType.Window 帮助与入门 background=hidden",
-                 "palette-search ControlType.Edit 搜索命令和设置 focus=True",
-                 "guide local navigation", button("palette-feedback", "离线反馈")]
+    help_button = button("settings", "设置")
+    search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
+    open_page = [help_button, "dialog ControlType.Window 设置 background=hidden", search, "text getting started",
+                 button("palette-guide", "帮助与入门"),
+                 "dialog ControlType.Window 帮助与入门 background=hidden",
+                 search, "guide local navigation", button("palette-feedback", "离线反馈")]
     open_saved = [*open_page, *edit(True), "status 本机有已保存的文字草稿，可先查看再恢复。"]
     draft = [button("feedback-draft", "查看文字草稿"), *page("本机文字草稿", "已保存的原文", "back delete restore")]
     pause = button("transport", "播放")
@@ -531,7 +539,8 @@ def expected(stage):
             "retired preview rejected", "text 合成反馈乙", preview, *review("save "),
             "retired save rejected", button("feedback-save", "保存文字草稿"), saved,
             *review("replace "), *edit(True), "text 未保存的临时文字", cancel, help_button,
-            button("new-window", "新建窗口"), "peer activated", *open_saved,
+            button("open-palette", "命令面板"), "dialog ControlType.Window 命令面板 background=hidden", search,
+            "text new_window", button("palette-new_window", "新建窗口"), "peer activated", *open_saved,
             "retired first-close rejected", "retired first-field rejected", *edit(True),
             "text 未保存的临时文字", preview, *review("draft "),
             button("feedback-edit", "返回修改"), button("feedback-copy", "复制文字"), *draft,

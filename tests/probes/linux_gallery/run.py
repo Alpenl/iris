@@ -29,7 +29,8 @@ IMAGE, ITEM, TOGGLE, LIST = 27, 32, 62, 98
 HORIZONTAL, PRESSED, SELECTABLE, SELECTED, VERTICAL = (1 << bit for bit in (14, 20, 22, 23, 29))
 READY = ax.ENABLED | ax.SENSITIVE | ax.SHOWING | ax.VISIBLE
 GALLERY = ("gallery", "图库侧栏")
-SWITCH = ("gallery-filmstrip", "切换到胶片条")
+MENU = ("gallery-more", "更多")
+SWITCH = ("gallery-filmstrip", "胶片条")
 GRIP = ("gallery-width", "图库宽度", ax.SLIDER)
 ZOOM = ("photo-in", "放大")
 OUT = ("photo-out", "缩小")
@@ -251,8 +252,7 @@ class Gallery(ax.Probe):
         return zoom, image
 
     def switch(self):
-        self.grab(*SWITCH)
-        self.key("Tab")
+        self.grab(*GRIP)
         grip = self.focused(*GRIP)
         if (self.property(grip, "Value", "MinimumValue") != 216.
                 or self.property(grip, "Value", "MaximumValue") < 248.):
@@ -262,8 +262,14 @@ class Gallery(ax.Probe):
         self.wait("gallery width after SetValue", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
         self.key("Right")
         self.wait("gallery width after Right", lambda: self.property(grip, "Value", "CurrentValue") == 248.)
-        self.grab(*SWITCH)
-        self.click(self.focused(*SWITCH))
+        self.grab(*MENU)
+        self.click(self.focused(*MENU))
+        # A menu closes on Escape and gives the focus back to its button.
+        self.focused("gallery-open-file", "打开文件", dialog="更多")
+        self.key("Escape")
+        self.click(self.focused(*MENU))
+        self.focused("gallery-open-file", "打开文件", dialog="更多")
+        self.click(self.control(*SWITCH, dialog="更多"))
         self.strip = True
         self.selected(2, 2)
         return grip

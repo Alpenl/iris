@@ -95,7 +95,6 @@ impl Desktop {
         if self.gallery.rows.selected() != strip.initial
             && let Some(index) = self.gallery.rows.cursor
         {
-            self.gallery.resume_button = None;
             self.gallery
                 .scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);

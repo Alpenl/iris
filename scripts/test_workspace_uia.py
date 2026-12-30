@@ -84,7 +84,6 @@ workspace-bar ControlType.Group 当前窗口工作区 · 我的预设 right
 workspace-restore ControlType.Button 恢复此窗口原有设置 focus=True
 retired restore rejected
 retired personal rejected
-open ControlType.Button 打开文件 focus=True
 transport ControlType.Button 暂停 focus=True
 clock restored playing 21.600/23.400/90.000 1600
 """

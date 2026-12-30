@@ -41,8 +41,9 @@ pub(crate) use list::{
 };
 #[allow(unused_imports)]
 pub(crate) use modal::{
-    ModalShell, menu_backdrop, menu_divider, menu_panel, menu_row, modal_backdrop, modal_body,
-    modal_card, modal_error_banner, modal_footer, modal_header, modal_status_banner,
+    ModalShell, menu_backdrop, menu_divider, menu_label, menu_line, menu_panel, menu_step,
+    menu_value, modal_backdrop, modal_body, modal_card, modal_error_banner, modal_footer,
+    modal_header, modal_status_banner,
 };
 #[allow(unused_imports)]
 pub(crate) use model::{

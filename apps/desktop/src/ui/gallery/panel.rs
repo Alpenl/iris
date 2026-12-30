@@ -1,8 +1,6 @@
 use super::*;
-use gpui::{FontWeight, Toggled, relative};
-use kit::{
-    BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, Glyph, IconSize, ThemeTokens,
-};
+use gpui::{AnyElement, FontWeight, relative};
+use kit::{BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens};
 use std::ops::Range;
 
 impl Desktop {
@@ -24,10 +22,19 @@ impl Desktop {
         } else {
             Glyph::PanelLeft
         };
-        let icon_color = if expanded { t.accent } else { t.text_muted };
-        command_button(
+        let label = a.label("图库侧栏", "Gallery sidebar");
+        let hint = self
+            .keymap
+            .keys(
+                iris_app::shortcuts::Command::ToggleDirectory,
+                self.shortcut_content(),
+            )
+            .into_iter()
+            .next()
+            .map(Into::into);
+        let button = command_button(
             "gallery",
-            a.label("图库侧栏", "Gallery sidebar"),
+            label,
             &gallery.trigger,
             cx,
             move |view, window, cx| {
@@ -36,25 +43,6 @@ impl Desktop {
                 }
             },
         )
-        .group(GHOST_GROUP)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(t.icon_hit)
-        .min_w(t.icon_hit)
-        .px(px(6.))
-        .rounded(t.r_sm)
-        .cursor_pointer()
-        .border_1()
-        .border_color(if expanded { t.line } else { rgba(0) })
-        .when(expanded, |el| el.bg(t.selected))
-        .text_size(t.text_sm)
-        .text_color(if expanded { t.text } else { t.text_muted })
-        .hover(move |el| el.bg(t.hover).text_color(t.text))
-        .active(move |el| el.bg(t.selected).text_color(t.text))
-        .focus_visible(move |el| el.border_color(t.accent).bg(t.hover).text_color(t.text))
         .aria_expanded(expanded)
         .on_a11y_action(action, move |_, window, cx| {
             let _ = weak.update(cx, |view, cx| {
@@ -71,252 +59,9 @@ impl Desktop {
                     view.toggle_directory(window, cx);
                 }
             });
-        })
-        .child(if expanded {
-            kit::icons::render(glyph, IconSize::Sm, icon_color, t)
-        } else {
-            kit::icon_on_ghost(glyph, IconSize::Sm, icon_color, t)
-        })
-        .child(a.label("图库", "Gallery"))
-    }
-
-    fn gallery_control(
-        &self,
-        panel: &Panel,
-        index: usize,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let gallery = &self.gallery;
-        let command = CONTROLS[index];
-        let (id, caption, label, short, spoken) = match command {
-            Command::Density if gallery.rows.compact => (
-                "gallery-density",
-                "舒适",
-                "使用舒适行高",
-                "Roomy",
-                "Use comfortable rows",
-            ),
-            Command::Density => (
-                "gallery-density",
-                "紧凑",
-                "使用紧凑行高",
-                "Tight",
-                "Use compact rows",
-            ),
-            Command::Side if gallery.dock.right => (
-                "gallery-side",
-                "靠左",
-                "停靠左侧",
-                "Left",
-                "Dock on the left",
-            ),
-            Command::Side => (
-                "gallery-side",
-                "靠右",
-                "停靠右侧",
-                "Right",
-                "Dock on the right",
-            ),
-            Command::Close => (
-                "gallery-close",
-                "收起",
-                "收起图库",
-                "Close",
-                "Close gallery",
-            ),
-            Command::Filter(Filter::All) => (
-                "gallery-all",
-                "全部",
-                "显示全部可播放项目",
-                "All",
-                "Show all playable items",
-            ),
-            Command::Filter(Filter::Photos) => (
-                "gallery-photos",
-                "图片",
-                "只显示图片",
-                "Photos",
-                "Show only photos",
-            ),
-            Command::Filter(Filter::Media) => (
-                "gallery-media",
-                "影音",
-                "只显示音频与视频",
-                "A/V",
-                "Show audio and video",
-            ),
-            Command::Hover => (
-                "gallery-hover",
-                "悬停",
-                "窗口边缘悬停展开图库",
-                "Hover",
-                "Show gallery on edge hover",
-            ),
-            Command::Add => (
-                "gallery-add",
-                "添加目录",
-                "添加目录到媒体库",
-                "Add folder",
-                "Add folder to library",
-            ),
-            Command::Cancel => (
-                "gallery-cancel",
-                "取消扫描",
-                "取消媒体库目录扫描",
-                "Cancel scan",
-                "Cancel scan of this folder",
-            ),
-            Command::Collection => (
-                "gallery-library",
-                "资料库",
-                "本地收藏和失联项目",
-                "Library",
-                "Library, favorites and missing items",
-            ),
-            Command::Lists => (
-                "gallery-playlists",
-                "列表",
-                "管理播放列表与插播",
-                "Lists",
-                "Lists and Play Next",
-            ),
-            Command::Filmstrip => (
-                "gallery-filmstrip",
-                "胶片条",
-                "切换到胶片条",
-                "Filmstrip",
-                "Switch to filmstrip",
-            ),
-        };
-        let aria = a.label(label, spoken);
-        let text = a.label(caption, short);
-        let mount = gallery.mount.clone();
-        let base = command_button(
-            id,
-            aria,
-            &panel.controls[index],
-            cx,
-            move |view, window, cx| {
-                view.gallery_command(&mount, command, window, cx);
-            },
-        );
-
-        match command {
-            Command::Density | Command::Side | Command::Close => {
-                let (glyph, selected, accent) = match command {
-                    Command::Density => (Glyph::Filmstrip, !gallery.rows.compact, true),
-                    Command::Side => (
-                        if gallery.dock.right {
-                            Glyph::PanelLeft
-                        } else {
-                            Glyph::PanelRight
-                        },
-                        false,
-                        false,
-                    ),
-                    Command::Close => (Glyph::Close, false, false),
-                    _ => unreachable!(),
-                };
-                kit::style_icon_button(base, glyph, true, selected, accent, false, t)
-                    .tooltip(kit::tooltip_view(t, aria, None))
-            }
-            Command::Filter(filter) => {
-                let on = gallery.rows.filter == filter;
-                base.flex_none()
-                    .h(px(22.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(t.r_sm)
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(t.text_xs)
-                    .whitespace_nowrap()
-                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .when(on, |el| {
-                        el.bg(t.accent_tint)
-                            .border_color(t.accent)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                    })
-                    .when(!on, |el| {
-                        el.bg(t.bg)
-                            .border_color(t.line)
-                            .text_color(t.text_dim)
-                            .hover(move |s| s.bg(t.hover).text_color(t.text))
-                    })
-                    .active(move |s| s.bg(t.selected))
-                    .focus_visible(move |s| s.border_color(t.accent))
-                    .child(text)
-            }
-            Command::Hover => {
-                let on = gallery.hover;
-                let glyph = if on { Glyph::PinFill } else { Glyph::Pin };
-                let fg = if on { t.accent } else { t.text_dim };
-                base.flex_none()
-                    .h(px(22.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.))
-                    .rounded(t.r_sm)
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(t.text_xs)
-                    .whitespace_nowrap()
-                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .tooltip(kit::tooltip_view(t, aria, None))
-                    .when(on, |el| {
-                        el.bg(t.accent_tint)
-                            .border_color(t.accent)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                    })
-                    .when(!on, |el| {
-                        el.bg(t.bg)
-                            .border_color(t.line)
-                            .text_color(t.text_dim)
-                            .hover(move |s| s.bg(t.hover).text_color(t.text))
-                    })
-                    .active(move |s| s.bg(t.selected))
-                    .focus_visible(move |s| s.border_color(t.accent))
-                    .child(kit::icons::render_px(glyph, px(11.), fg))
-                    .child(text)
-            }
-            Command::Add
-            | Command::Cancel
-            | Command::Filmstrip
-            | Command::Lists
-            | Command::Collection => {
-                let (variant, glyph) = match command {
-                    Command::Add => (ButtonVariant::Secondary, Glyph::FolderOpen),
-                    Command::Cancel => (ButtonVariant::Danger, Glyph::Close),
-                    Command::Filmstrip => (ButtonVariant::Secondary, Glyph::Filmstrip),
-                    Command::Lists => (ButtonVariant::Secondary, Glyph::Layers),
-                    Command::Collection => (ButtonVariant::Secondary, Glyph::Star),
-                    _ => unreachable!(),
-                };
-                let danger = variant == ButtonVariant::Danger;
-                let glyph_color = if danger { t.danger } else { t.text_dim };
-                kit::style_button(base, ButtonStyle::new(variant, ButtonSize::Xs), t)
-                    .when(danger, |el| el.group("gallery-cancel-btn"))
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .gap(px(4.))
-                    .child(
-                        kit::icons::render_px(glyph, px(12.), glyph_color).when(danger, |s| {
-                            s.group_hover("gallery-cancel-btn", move |st| st.text_color(t.bg))
-                        }),
-                    )
-                    .child(div().min_w_0().truncate().child(text))
-            }
-        }
+        });
+        kit::style_icon_button(button, glyph, false, expanded, false, false, t)
+            .tooltip(kit::tooltip_view(t, label, hint))
     }
 
     pub(super) fn gallery_option(
@@ -434,6 +179,18 @@ impl Desktop {
             );
         }
         let highlight = current || selected;
+        let played = (current && !row.photo)
+            .then(|| self.played_share())
+            .flatten();
+        let progress = |share| {
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .h(px(2.))
+                .w(relative(share))
+                .bg(t.accent)
+        };
         let art = if rows.compact {
             if row.photo {
                 self.gallery_art(
@@ -475,6 +232,8 @@ impl Desktop {
                 },
                 t,
             )
+            .relative()
+            .children(played.map(progress))
         };
         let text_block = if rows.compact {
             div()
@@ -500,11 +259,14 @@ impl Desktop {
                 )
                 .child(
                     div()
-                        .font_family(t.font_mono)
-                        .text_color(t.text_faint)
+                        .text_color(if current { t.accent } else { t.text_faint })
                         .text_size(t.text_xs)
                         .truncate()
-                        .child(format!("{} · {media}", index + 1)),
+                        .child(match (current, row.photo) {
+                            (true, true) => a.label("正在查看", "Showing"),
+                            (true, false) => a.label("正在播放", "Now playing"),
+                            (false, _) => media,
+                        }),
                 )
         };
         Some(
@@ -515,7 +277,6 @@ impl Desktop {
                 .pr(px(14.))
                 .gap(px(8.))
                 .rounded(t.r_sm)
-                .when(current, |el| el.child(kit::active_accent_bar(t)))
                 .when(selected && list_focused, |el| {
                     el.bg(if current { t.selected } else { t.hover })
                         .text_color(t.text)
@@ -532,10 +293,89 @@ impl Desktop {
                 .active(move |s| s.bg(t.selected))
                 .child(art)
                 .child(text_block)
-                .when(current, |el| {
-                    el.child(kit::badge(a.label("当前", "Now"), BadgeTone::Accent, t))
-                }),
+                .children(played.filter(|_| rows.compact).map(progress)),
         )
+    }
+
+    fn played_share(&self) -> Option<f32> {
+        let state = self.player.state();
+        let total = state.duration?.as_secs_f32();
+        (total > 0.).then(|| (state.position.as_secs_f32() / total).clamp(0., 1.))
+    }
+
+    /// Where these files come from and how far through them playback is. A
+    /// failed thumbnail and a running scan take the same line.
+    fn gallery_place(&self, panel: &Panel, a: kit::Appearance, cx: &Context<Self>) -> Div {
+        let t = a.tokens();
+        let gallery = &self.gallery;
+        let rows = &gallery.rows;
+        let folder = if gallery.album.is_some() {
+            a.label("远端图片", "Remote photos").to_owned()
+        } else {
+            rows.target_row()
+                .or(rows.cursor)
+                .and_then(|index| {
+                    let item = self
+                        .inputs
+                        .gallery_batch()
+                        .items()
+                        .get(rows.at(index)?.slot)?;
+                    Some(crate::startup::file_title(item.path()?.parent()?))
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| a.label("没有打开文件", "No files open").to_owned())
+        };
+        let name = match rows.filter {
+            Filter::All => folder,
+            filter => format!("{folder} · {}", Command::Filter(filter).label(a)),
+        };
+        let count = match rows.target_row() {
+            Some(index) => format!("{} / {}", index + 1, rows.len()),
+            None => rows.len().to_string(),
+        };
+        let left = if let Some(retry) = self.gallery_retry_button(cx) {
+            retry.into_any_element()
+        } else {
+            kit::ellipsis_text(name.clone())
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .into_any_element()
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .min_h(px(30.))
+            .px(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().child(left))
+            .when(gallery.partial, |el| {
+                el.child(kit::badge(a.label("部分", "Partial"), BadgeTone::Accent, t))
+            })
+            .when(self.library_scanning(), |el| {
+                el.child(
+                    kit::style_button(
+                        self.gallery_control(panel, Head::Cancel, a, cx),
+                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Xs),
+                        t,
+                    )
+                    .flex_none()
+                    .child(Command::Cancel.label(a)),
+                )
+            })
+            .child(
+                div()
+                    .id("gallery-place")
+                    .accessibility_id("gallery-place")
+                    .role(Role::Status)
+                    .aria_label(format!("{name} · {count}"))
+                    .flex_none()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(count),
+            )
     }
 
     fn gallery_list(
@@ -668,15 +508,7 @@ impl Desktop {
 
     fn gallery_panel(&self, panel: &Panel, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let gallery = &self.gallery;
-        let confirming = gallery
-            .collection
-            .as_ref()
-            .is_some_and(collection::Collection::confirming)
-            || gallery
-                .lists
-                .view
-                .as_ref()
-                .is_some_and(lists::View::confirming);
+        let confirming = gallery.confirming();
         // Host-controlled confirmations never inherit a workspace theme override.
         let a = if confirming {
             self.appearance
@@ -685,10 +517,6 @@ impl Desktop {
         };
         let t = a.tokens();
         let layout = gallery.layout(window);
-        // Split the four footer buttons onto two balanced rows below 336px so
-        // Chinese and English labels with icons never clip, keeping Tab order.
-        let split_footer = layout.width < 336.;
-        let library_tools = self.library_available() && !self.library_scanning();
         let mount = gallery.mount.clone();
         let floating_bg = if layout.mode == Mode::Side && window.is_fullscreen() {
             t.overlay
@@ -754,95 +582,27 @@ impl Desktop {
                     view.hide_gallery(Hide::Close, window, cx);
                 }
             }));
+        if confirming {
+            return shell
+                .when_some(gallery.collection.as_ref(), |shell, view| {
+                    shell.when(view.owned_by(self), |shell| shell.child(view.render(a, cx)))
+                })
+                .when_some(gallery.lists.view.as_ref(), |shell, lists| {
+                    shell.child(lists.render(a, cx))
+                });
+        }
+        let shell = shell.child(self.gallery_header(panel, layout.width, a, cx));
+        let page = || div().w_full().flex_1().min_h_0();
         if let Some(view) = &gallery.collection {
-            return shell.when(view.owned_by(self), |shell| shell.child(view.render(a, cx)));
+            return shell.when(view.owned_by(self), |shell| {
+                shell.child(page().child(view.render(a, cx)))
+            });
         }
         if let Some(lists) = &gallery.lists.view {
-            return shell.child(lists.render(a, cx));
+            return shell.child(page().child(lists.render(a, cx)));
         }
-        let header_title = if let Some(retry) = self.gallery_retry_button(cx) {
-            retry.into_any_element()
-        } else {
-            let title = if gallery.partial {
-                a.label("部分", "Partial")
-            } else {
-                a.label("图库", "Gallery")
-            };
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().flex_none().size(px(6.)).bg(t.accent))
-                .child(
-                    kit::ellipsis_text(title)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(t.text_sm)
-                        .text_color(t.text),
-                )
-                .child(kit::badge(
-                    gallery.rows.len().to_string(),
-                    if gallery.partial {
-                        BadgeTone::Accent
-                    } else {
-                        BadgeTone::Neutral
-                    },
-                    t,
-                ))
-                .into_any_element()
-        };
-        let has_footer =
-            self.library_scanning() || self.library_available() || self.filmstrip_available();
         shell
-            // Top header strip: title/count (or thumbnail retry) + Density / Dock Side / Close
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .min_h(px(34.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .bg(t.bg)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .child(div().min_w_0().flex_1().child(header_title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .children(
-                                (0..3).map(|index| self.gallery_control(panel, index, a, t, cx)),
-                            ),
-                    ),
-            )
-            // Media filter chips (All / Photos / Media) + Edge-hover toggle
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .bg(t.surface)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .child(
-                        div().flex().items_center().gap(px(4.)).children(
-                            (3..6).map(|index| self.gallery_control(panel, index, a, t, cx)),
-                        ),
-                    )
-                    .child(self.gallery_control(panel, 6, a, t, cx)),
-            )
+            .child(self.gallery_place(panel, a, cx))
             // Photo mark filter chips (Rating / Color / Rejection)
             .when(self.mark_filters_available(), |el| {
                 el.child(
@@ -899,51 +659,6 @@ impl Desktop {
             })
             // Main virtualized item list
             .child(self.gallery_list(panel, a, t, cx))
-            // Footer action strip (Add folder / Cancel scan, Filmstrip, Lists, Library)
-            .when(has_footer, |el| {
-                let index = if self.library_scanning() { 8 } else { 7 };
-                el.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .px(px(8.))
-                        .py(px(5.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .bg(t.bg)
-                        .border_t_1()
-                        .border_color(t.line)
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .when(self.library_scanning() || self.library_available(), |row| {
-                                    row.child(self.gallery_control(panel, index, a, t, cx))
-                                })
-                                .when(self.filmstrip_available(), |row| {
-                                    row.child(self.gallery_control(panel, 9, a, t, cx))
-                                })
-                                .when(library_tools && !split_footer, |row| {
-                                    row.child(self.gallery_control(panel, 10, a, t, cx))
-                                        .child(self.gallery_control(panel, 11, a, t, cx))
-                                }),
-                        )
-                        .when(library_tools && split_footer, |footer| {
-                            footer.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(self.gallery_control(panel, 10, a, t, cx))
-                                    .child(self.gallery_control(panel, 11, a, t, cx)),
-                            )
-                        }),
-                )
-            })
             // Slideshow setup bar
             .when(
                 gallery.rows.photo_count >= 2
@@ -959,9 +674,27 @@ impl Desktop {
 
     /// The stage and the panel are siblings. The sidebar never delivers a wheel
     /// or pointer event to the image underneath a floating drawer.
+    /// A docked sidebar runs the full height beside the stage and its dock.
+    /// Other forms cover the stage only, so the dock stays reachable.
     pub(in crate::ui) fn gallery_stage(
         &self,
+        content: Stateful<Div>,
         stage: Div,
+        dock: Option<AnyElement>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let docked = self.gallery.insets(window) != [0.; 2];
+        let (beside, below) = if docked { (dock, None) } else { (None, dock) };
+        content
+            .child(self.gallery_body(stage, beside, window, cx))
+            .children(below)
+    }
+
+    fn gallery_body(
+        &self,
+        stage: Div,
+        dock: Option<AnyElement>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -974,12 +707,16 @@ impl Desktop {
             .min_h_0()
             .overflow_hidden()
             .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .pl(px(left))
-                    .pr(px(right))
-                    .child(stage.min_w_0()),
+                div().size_full().flex().pl(px(left)).pr(px(right)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(stage)
+                        .children(dock),
+                ),
             );
         if let Some(strip) = &gallery.strip {
             return body.child(self.filmstrip(strip, window, cx));

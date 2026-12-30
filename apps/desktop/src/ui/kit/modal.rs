@@ -8,8 +8,8 @@
 #![allow(dead_code)]
 
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, MouseButton, Pixels, Rgba, Role, ScrollHandle,
-    SharedString, Stateful, Window, div, prelude::*, px, relative,
+    AnyElement, App, Div, ElementId, FocusHandle, FontWeight, Keystroke, MouseButton, Pixels, Rgba,
+    Role, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
 
 use super::icons::{self, Glyph, IconSize};
@@ -434,59 +434,65 @@ pub fn menu_panel(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
-/// Single-line menu/popover row with optional leading glyph and right-aligned monospace shortcut.
-pub fn menu_row(
-    id: impl Into<ElementId>,
-    glyph: Option<Glyph>,
-    label: impl Into<SharedString>,
-    shortcut: Option<SharedString>,
-    active_accent: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let shortcut = shortcut.filter(|s| !s.is_empty());
-    div()
-        .id(id)
-        .h(t.row_h)
+/// Row chrome shared by every popover menu. Callers supply the live control.
+pub fn menu_line(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+    el.h(t.row_h)
         .w_full()
         .flex_none()
         .px(px(10.))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(t.sp_3)
+        .gap(px(8.))
         .rounded(t.r_sm)
-        .cursor_pointer()
+        .border_1()
+        .border_color(gpui::rgba(0))
         .text_size(t.text_md)
-        .text_color(if active_accent { t.accent } else { t.text })
         .hover(move |s| s.bg(t.hover))
-        .active(move |s| s.bg(t.selected))
-        .focus_visible(move |s| s.border_1().border_color(t.accent))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            hstack(8.)
-                .flex_1()
-                .min_w(px(0.))
-                .when_some(glyph, |d, g| {
-                    d.child(icons::render(
-                        g,
-                        IconSize::Sm,
-                        if active_accent { t.accent } else { t.text_dim },
-                        t,
-                    ))
-                })
-                .child(ellipsis_text(label)),
-        )
-        .when_some(shortcut, |d, key| {
-            d.child(
-                div()
-                    .flex_none()
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .whitespace_nowrap()
-                    .child(key),
-            )
-        })
+        .focus_visible(move |s| s.border_color(t.accent))
+}
+
+pub fn menu_label(glyph: Glyph, label: &'static str, t: ThemeTokens) -> Div {
+    hstack(8.)
+        .flex_1()
+        .min_w(px(0.))
+        .child(icons::muted(glyph, IconSize::Sm, t))
+        .child(ellipsis_text(label))
+}
+
+pub fn menu_value(value: impl Into<SharedString>, t: ThemeTokens) -> Div {
+    div()
+        .flex_none()
+        .font_family(t.font_mono)
+        .text_size(t.text_xs)
+        .text_color(t.text_dim)
+        .whitespace_nowrap()
+        .child(value.into())
+}
+
+/// Moves focus through the visible rows and wraps. Returns false for a key
+/// that does not navigate a menu.
+pub fn menu_step(
+    rows: &[&FocusHandle],
+    key: &Keystroke,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let back = match key.key.as_str() {
+        "tab" => key.modifiers.shift,
+        "up" | "left" => true,
+        "down" | "right" => false,
+        _ => return false,
+    };
+    let n = rows.len();
+    if n > 0 {
+        let next = match rows.iter().position(|focus| focus.is_focused(window)) {
+            Some(at) => (at + if back { n - 1 } else { 1 }) % n,
+            None if back => n - 1,
+            None => 0,
+        };
+        window.focus(rows[next], cx);
+    }
+    true
 }
 
 /// 1px hairline menu section divider.

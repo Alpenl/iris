@@ -283,7 +283,7 @@ mod tests {
             let _ = gesture_badge("切换全屏", true, true, t);
             let _ = gesture_badge("未设置", false, false, t);
             let _ = review_document_view(
-                "方案  Iris → PotPlayer   ·   1 项冲突\n视频 · 媒体详情    tab    系统或界面保留\n视频 · 鼠标中键    切换静音 → 切换全屏（替换原手势）\n视频 · 播放 / 暂停    Space → F8",
+                "方案  Iris → PotPlayer   ·   1 项冲突\n视频 · 媒体信息    tab    系统或界面保留\n视频 · 鼠标中键    切换静音 → 切换全屏（替换原手势）\n视频 · 播放 / 暂停    Space → F8",
                 t,
             );
         }

@@ -71,7 +71,6 @@ enum Stage {
     Overlay,
     Input(u32),
     Blue,
-    OpenFocus,
     PlayFocus,
     Resumed,
     Boosting(Instant, gpui::Keystroke),
@@ -505,15 +504,8 @@ impl Probe {
                     window.focus(&focus, cx);
                     send_key("backspace", window, cx)?;
                     send_key("tab", window, cx)?;
-                    self.stage = Stage::OpenFocus;
+                    self.stage = Stage::PlayFocus;
                 }
-            }
-            Stage::OpenFocus => {
-                if !view.open_focus.is_focused(window) {
-                    return Err("Tab missed open");
-                }
-                send_key("tab", window, cx)?;
-                self.stage = Stage::PlayFocus;
             }
             Stage::PlayFocus => {
                 if !view.toggle_focus.is_focused(window) {

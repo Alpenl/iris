@@ -217,6 +217,37 @@ fn shuffle_visits_every_row_once_per_round_and_never_repeats_at_the_seam() {
 }
 
 #[test]
+fn a_chosen_mode_applies_at_once_and_choosing_it_again_changes_nothing() {
+    use PlaybackMode::*;
+    let mut player = Player::default();
+    let batch = files(["a.mp4", "b.mp4", "c.mp4", "d.mp4"]);
+    let mut id = player.open_batch(&batch, 1).unwrap().id();
+    player.set_playback_mode(Shuffle);
+    let mut visited = vec![player.queue_target().unwrap()];
+    for _ in 0..3 {
+        // A repeated choice must not reshuffle the rows still to come.
+        player.set_playback_mode(Shuffle);
+        player.set_playback_mode(Loop);
+        assert_eq!(player.playback_mode(), Loop);
+        player.set_playback_mode(Shuffle);
+        assert_eq!(player.playback_mode(), Shuffle);
+        id = opening(eof(&mut player, id)).id();
+        visited.push(player.queue_target().unwrap());
+    }
+    visited.sort_unstable();
+    assert_eq!(visited, [0, 1, 2, 3]);
+
+    let row = player.queue_target().unwrap();
+    player.set_playback_mode(Pause);
+    assert_eq!(player.queue_target(), Some(row));
+    assert!(eof(&mut player, id).is_none());
+    player.set_playback_mode(RepeatAll);
+    assert!(player.observe(id, State::default()));
+    opening(eof(&mut player, id));
+    assert_eq!(player.queue_target(), Some((row + 1) % 4));
+}
+
+#[test]
 fn row_selection_preserves_queue_state_only_in_the_same_gesture() {
     let paths = ["a.mp4", "b.mp4", "a.mp4"];
     let mut batch = files(paths);

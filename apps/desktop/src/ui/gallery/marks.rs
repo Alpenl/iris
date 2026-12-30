@@ -41,13 +41,13 @@ impl State {
             a.label("正在筛选照片…", "Filtering photos…")
         } else if self.failed {
             a.label(
-                "无法读取标记。选择“图片”清除筛选后重试。",
-                "Could not read marks. Choose Photos to clear filters and try again.",
+                "无法读取标记。请清除上方筛选后重试。",
+                "Could not read marks. Clear the filters above and try again.",
             )
         } else {
             a.label(
-                "没有符合标记的照片。选择“图片”清除筛选。",
-                "No matching photos. Choose Photos to clear filters.",
+                "没有符合标记的照片。可调整上方筛选。",
+                "No matching photos. Change the filters above.",
             )
         }
     }
@@ -134,11 +134,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let gallery = &mut self.gallery;
-        let return_to_list = gallery.retry_focused(window)
-            || gallery
-                .panel
-                .as_ref()
-                .is_some_and(|p| p.controls[9].is_focused(window));
+        let return_to_list = gallery.retry_focused(window);
         gallery.cancel_drag(cx);
         gallery.slides.reset_span();
         gallery.refresh_slideshow_buttons(window, cx);

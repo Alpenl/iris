@@ -22,7 +22,7 @@ impl Action {
     pub(super) fn label(self) -> (&'static str, &'static str) {
         match self {
             Self::Close => ("details-close", "关闭"),
-            Self::Copy => ("details-copy", "复制详情"),
+            Self::Copy => ("details-copy", "复制信息"),
             Self::Export => ("details-export", "导出文本"),
             Self::CaptureFormat => ("capture-format", "格式 PNG"),
             Self::CaptureCaptions => ("capture-captions", "字幕 关"),

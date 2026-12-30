@@ -32,7 +32,7 @@ pub(super) struct Subtitles {
 impl Subtitles {
     pub(super) fn new(cx: &Context<Desktop>) -> Self {
         Self {
-            settings: cx.focus_handle().tab_index(6).tab_stop(true),
+            settings: cx.focus_handle().tab_index(5).tab_stop(true),
             automatic: None,
             snapshot: SubtitleSnapshot::default(),
             visible: true,

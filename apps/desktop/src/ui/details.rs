@@ -272,7 +272,7 @@ impl Desktop {
         }
         if action == Action::Copy {
             cx.write_to_clipboard(ClipboardItem::new_string(dialog.body.to_string()));
-            dialog.status = "已复制媒体详情";
+            dialog.status = "已复制媒体信息";
         } else if action == Action::Export {
             dialog.busy = true;
             dialog.status = "请选择新建 Iris.txt 的文件夹";
@@ -451,7 +451,7 @@ impl Desktop {
         let title = if dialog.confirming {
             "确认照片操作"
         } else {
-            "媒体详情"
+            "媒体信息"
         };
         let header_close = (!dialog.confirming).then(|| {
             let token = dialog.access.token.clone();

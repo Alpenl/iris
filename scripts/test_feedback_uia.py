@@ -174,7 +174,7 @@ class FeedbackUIATests(unittest.TestCase):
                 self.assertIn("GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)", code)
             else:
                 self.assertNotIn("FeedbackEdge(", code)
-                self.assertNotIn("Invoke-Feedback 'new-window'", code)
+                self.assertNotIn("Invoke-Feedback 'palette-new_window'", code)
         with patch.object(probe.profile, "PROFILE", "invalid"):
             with self.assertRaises(RuntimeError):
                 probe.helper("change")

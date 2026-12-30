@@ -164,7 +164,7 @@ def main(argv=None):
         clip = root / "silence.wav"
         with clip.open("xb") as stream:
             write_silence(stream)
-        print("Wait for playback, open Audio output and effects, then wait for 'ready'.", flush=True)
+        print("Wait for playback, choose Audio output and effects from More, then wait for 'ready'.", flush=True)
         with subprocess.Popen([binary, "--", clip], **options) as child:
             observe(child, args.unplug)
         if any(root.glob("iris-next-dev-*")):

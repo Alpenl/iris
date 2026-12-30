@@ -153,8 +153,8 @@ impl Page {
                 Self::Commands => "Command palette".into(),
                 Self::Settings => "Settings".into(),
                 Self::Appearance => "Appearance".into(),
-                Self::Decode => "Video decoding and deinterlacing".into(),
-                Self::Color => "Video color".into(),
+                Self::Decode => "Decoding and deinterlacing".into(),
+                Self::Color => "Picture adjustments".into(),
                 Self::Account => "Account and sync".into(),
                 #[cfg(feature = "devtools")]
                 Self::AccountTrial => "Offline account exercise".into(),
@@ -173,8 +173,8 @@ impl Page {
             Self::Commands => "命令面板".into(),
             Self::Settings => "设置".into(),
             Self::Appearance => "外观".into(),
-            Self::Decode => "视频解码与去隔行".into(),
-            Self::Color => "视频色彩".into(),
+            Self::Decode => "解码与隔行修复".into(),
+            Self::Color => "画面调节".into(),
             Self::Account => "账号与同步".into(),
             #[cfg(feature = "devtools")]
             Self::AccountTrial => "离线账号演练".into(),
@@ -203,10 +203,10 @@ impl Item {
                     Page::Commands => "command palette",
                     Page::Settings => "settings preferences",
                     Page::Decode => {
-                        "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 反交错"
+                        "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 去隔行 反交错"
                     }
                     Page::Color => {
-                        "video color colour brightness contrast saturation gamma 调色 亮度 对比度 饱和度 伽马"
+                        "video color colour brightness contrast saturation gamma 视频色彩 调色 亮度 对比度 饱和度 伽马"
                     }
                     Page::Appearance => {
                         "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(find(&map, "反馈 guest"), [Item::Feedback]);
         assert!(find(&map, "volume 文件").is_empty());
         map.confirm(map.switch(Scheme::PotPlayer)).unwrap();
-        assert_eq!(find(&map, "tab 详情"), [Item::Run(Command::ToggleInfo)]);
+        assert_eq!(find(&map, "tab 信息"), [Item::Run(Command::ToggleInfo)]);
         assert_eq!(find(&map, "f6 aspect"), [Item::Run(Command::CycleAspect)]);
         assert_eq!(
             find(&map, "open_settings"),

@@ -40,7 +40,7 @@ SENSITIVE, SHOWING, VISIBLE = 1 << 24, 1 << 25, 1 << 30
 FIRST, SECOND = "Iris 红 蓝 #1.y4m", "Iris 蓝 红 #2.y4m"
 SEARCH = ("palette-search", "搜索命令和设置", ENTRY)
 LAUNCHER = ("open-palette", "命令面板")
-OPEN = ("open", "打开文件")
+PLAY = ("transport", "播放")
 BACK = ("palette-back", "关闭")
 SETTINGS = ("palette-open_settings", "打开设置…")
 VIDEO_KEYS = ("palette-row-0", "视频快捷键")
@@ -362,7 +362,7 @@ class Probe:
     def seek(self):
         self.pause()
         self.key("Tab")
-        self.focused(*OPEN)
+        self.focused(*PLAY)
         self.key(CTRL, "g")
         title = "跳转到指定时间"
         field = self.focused("seek-field", "跳转时间", ENTRY, dialog=title)
@@ -377,7 +377,7 @@ class Probe:
             raise RuntimeError("AT-SPI caret action rejected")
         self.text(field, "8", caret=0)
         self.key("Return")
-        self.focused(*OPEN)
+        self.focused(*PLAY)
         self.slider("position", 8)
         self.wait("blue plate after time entry", lambda: self.display.visible("blue"))
 
@@ -390,7 +390,7 @@ class Probe:
         self.focused("jump-accept", "跳转", dialog=title)
         self.key(SHIFT, "Tab")
         self.click(self.focused("jump-cancel", "取消", dialog=title))
-        self.focused(*OPEN)
+        self.focused(*PLAY)
         self.slider("position", 8)
         self.slider("volume", 37, write=True)
         self.slider("position", 1.5, write=True)
@@ -408,9 +408,7 @@ class Probe:
         return self.focused(*result, dialog=title, hint=hint)
 
     def shortcut(self):
-        self.grab(*OPEN)
-        self.key(SHIFT, "Tab")
-        self.focused(*LAUNCHER)
+        self.grab(*LAUNCHER)
         self.key(CTRL, SHIFT, "p")
         title = "命令面板"
         self.focused(*SEARCH, dialog=title)
@@ -469,9 +467,10 @@ class Probe:
         self.resume(shortcut=True)
 
     def help(self):
-        launcher = ("help-feedback", "帮助与反馈")
+        launcher = ("settings", "设置")
         self.grab(*launcher)
         self.key("Return")
+        self.click(self.search("设置", "getting started", ("palette-guide", "帮助与入门")))
         self.focused(*SEARCH, dialog="帮助与入门")
         self.key("Tab")
         self.click(self.focused("palette-feedback", "离线反馈", dialog="帮助与入门"))
@@ -484,20 +483,8 @@ class Probe:
 
     def queue(self):
         first = ("input-status", "1/2  已选媒体  " + FIRST, STATUS)
-        next_item = ("input-next", "下一项")
         self.control(*first)
-        self.grab(*next_item)
-        self.key("Right")
-        self.control("input-status", "2/2  待选媒体  " + SECOND, STATUS)
-        self.focused(*next_item)
-        self.slider("position", 1.5)
-        self.key("Tab")
-        pending = self.focused("input-play", "播放")
-        self.key("Left")
-        self.focused(*next_item)
-        self.control(*first)
-        self.retired(pending)
-        self.wait("unchanged first video", lambda: self.display.visible("red"))
+        self.grab(*LAUNCHER)
         for key, status, color in [
             ("Page_Down", ("input-status", "2/2  已选媒体  " + SECOND, STATUS), "blue"),
             ("Page_Up", first, "red"),

@@ -7,8 +7,8 @@ use crate::ui::{
     },
 };
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window, div, prelude::*, px,
-    relative, rgba,
+    AnyElement, Context, Div, FontWeight, MouseButton, Role, SharedString, Stateful, Window, div,
+    prelude::*, px, relative, rgba,
 };
 use iris_app::shortcuts::{Command, Group};
 
@@ -138,48 +138,32 @@ fn chevron(selected: bool, a: Appearance, t: kit::ThemeTokens) -> impl IntoEleme
 }
 
 impl Desktop {
-    pub(in crate::ui) fn palette_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// The leading title bar menu on Windows and Linux.
+    pub(in crate::ui) fn menu_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let open = self.palette.is_some();
+        let open = self.palette.is_some() && !self.palette_shows_settings();
         let label = a.label("命令面板", "Commands");
         let keys = self
             .keymap
             .keys(Command::OpenPalette, self.shortcut_content());
-        let icon_color = if open { t.accent } else { t.text_dim };
-        command_button(
+        let button = command_button(
             "open-palette",
             label,
-            &self.palette_focus,
+            &self.menu_focus,
             cx,
             |view, window, cx| view.begin_palette(false, window, cx),
         )
-        .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(t.icon_hit)
-        .min_w(t.icon_hit)
-        .px(px(6.))
-        .rounded(t.r_sm)
-        .border_1()
-        .border_color(if open { t.line_strong } else { rgba(0) })
-        .when(open, |v| v.bg(t.selected))
-        .group(kit::GHOST_GROUP)
-        .cursor_pointer()
-        .text_size(t.text_sm)
-        .text_color(if open { t.text } else { t.text_muted })
-        .hover(move |v| v.bg(t.hover).text_color(t.text))
-        .active(move |v| v.bg(t.selected).text_color(t.text))
-        .focus_visible(move |v| v.border_color(t.accent).bg(t.hover).text_color(t.text))
-        .child(if open {
-            kit::icons::render(Glyph::Command, IconSize::Sm, icon_color, t)
-        } else {
-            kit::icon_on_ghost(Glyph::Command, IconSize::Sm, icon_color, t)
-        })
-        .child(label)
+        .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")));
+        kit::style_icon_button(button, Glyph::Menu, false, open, false, false, t).tooltip(
+            kit::tooltip_view(t, label, keys.into_iter().next().map(Into::into)),
+        )
+    }
+
+    pub(in crate::ui) fn palette_shows_settings(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| palette.page != Page::Commands)
     }
 
     fn palette_row(

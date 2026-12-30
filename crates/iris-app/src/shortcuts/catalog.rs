@@ -176,7 +176,7 @@ commands! {
     OpenNext, "open_next", Files, Viewport, ["pagedown", "shift-.", "pagedown", "secondary-right"], "下一个媒体", "Next Media";
     OpenFile, "open_file", Files, Workspace, ["secondary-o", "secondary-o", "f3", "secondary-o"], "打开文件…", "Open File…";
     OpenFolder, "open_folder", Files, Workspace, ["secondary-shift-o"; 4], "打开文件夹…", "Open Folder…";
-    OpenUrl, "open_url", Files, Workspace, ["secondary-u"; 4], "打开网络流…", "Open Stream…";
+    OpenUrl, "open_url", Files, Workspace, ["secondary-u"; 4], "打开网址", "Open URL";
     RefreshDirectory, "refresh_directory", Files, Workspace, ["secondary-r"; 4], "刷新目录", "Refresh Folder";
     ToggleSearch, "toggle_search", Files, Workspace, ["secondary-f"; 4], "搜索目录", "Search Folder";
     ToggleFavorite, "toggle_favorite", Files, Viewport, ["s", "shift-f", "b", "b"], "收藏 / 取消收藏", "Favorite / Unfavorite";
@@ -193,7 +193,7 @@ commands! {
     CycleWindowSize, "cycle_window_size", Window, OutsideText, ["enter", "enter", "alt-enter", "enter"], "循环切换窗口大小", "Cycle Window Size";
     ToggleAlwaysOnTop, "toggle_always_on_top", Window, OutsideText, ["t", "shift-t", "t", "secondary-shift-t"], "切换始终置顶", "Toggle Always on Top";
     ToggleWindowFrame, "toggle_window_frame", Window, Workspace, ["secondary-shift-b"; 4], "切换无边框窗口", "Toggle Frameless Window";
-    ToggleInfo, "toggle_info", Window, Viewport, ["i", "i", "tab", "i"], "媒体详情", "Media Info";
+    ToggleInfo, "toggle_info", Window, Viewport, ["i", "i", "tab", "i"], "媒体信息", "Media Info";
     ToggleStatsHud, "toggle_stats_hud", Window, Viewport, ["shift-i"; 4], "统计信息浮层", "Toggle Stats HUD";
     OpenPalette, "open_palette", Window, Workspace, ["secondary-p"; 4], "打开命令面板…", "Command Palette…";
     OpenSettings, "open_settings", Window, Global, ["secondary-,", "secondary-,", "f5", "secondary-,"], "打开设置…", "Settings…";

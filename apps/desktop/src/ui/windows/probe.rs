@@ -116,7 +116,7 @@ async fn run(
             return Err("probe windows inherited ordinary profile services");
         }
         if !first
-            .update(cx, |view, w, _| view.open_focus.is_focused(w))
+            .update(cx, |view, w, _| view.toggle_focus.is_focused(w))
             .map_err(|_| CLOSED)?
         {
             return Err("source focus was stolen");
@@ -215,28 +215,32 @@ async fn run(
     // GPUI installs keyboard activation during the focused button's paint.
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
-        // Reverse traversal includes the palette and gallery before New Window.
+        // Reverse traversal starts with the pin where the title bar has one,
+        // then settings and the gallery.
         press(second, "shift-tab", cx)?;
-        if !second
-            .update(cx, |view, window, _| view.palette_focus.is_focused(window))
-            .map_err(|_| CLOSED)?
-        {
-            return Err("command palette not reachable by keyboard");
-        }
-        press(second, "shift-tab", cx)?;
-        if !second
+        let (reached, pin) = second
             .update(cx, |view, window, _| {
-                view.gallery.trigger.is_focused(window)
+                let end = view.titlebar_end(window);
+                (end.is_focused(window), end != &view.settings_focus)
             })
+            .map_err(|_| CLOSED)?;
+        if !reached {
+            return Err("title bar not reachable by keyboard");
+        }
+        if pin {
+            press(second, "shift-tab", cx)?;
+        }
+        if !second
+            .update(cx, |view, window, _| view.settings_focus.is_focused(window))
             .map_err(|_| CLOSED)?
         {
-            return Err("gallery not reachable by keyboard");
+            return Err("settings not reachable by keyboard");
         }
         press(second, "shift-tab", cx)?;
         second
             .update(cx, |view, window, _| {
-                if !view.new_window_focus.is_focused(window) {
-                    return Err("new-window button not reachable by keyboard");
+                if !view.gallery.trigger.is_focused(window) {
+                    return Err("gallery not reachable by keyboard");
                 }
                 window.on_next_frame(move |_, _| {
                     let _ = painted.send(());
@@ -246,11 +250,14 @@ async fn run(
             .map_err(|_| CLOSED)?
     })?;
     next_frame.await.map_err(|_| CLOSED)?;
-    cx.update(|cx| press(second, "space", cx))?;
+    cx.update(|cx| {
+        press(second, "space", cx)?;
+        press(second, "secondary-n", cx)
+    })?;
     let third = new_peer(second, cx).await?;
     cx.update(|cx| {
         if clock(second, cx)?.2 != 2 || clock(third, cx)?.0 != Phase::Empty {
-            return Err("new-window button also toggled playback");
+            return Err("gallery button also toggled playback");
         }
         press(third, "secondary-q", cx)?;
         if !cx.global::<Windows>().quitting

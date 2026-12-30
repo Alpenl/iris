@@ -1,9 +1,9 @@
 //! Keyboard bindings and the command palette use one revalidated route.
 use super::route::{Operation, Target};
-use crate::ui::Desktop;
+use crate::ui::{Desktop, controls::playback_mode_label};
 use gpui::{Context, Window};
 use iris_app::{
-    LoadId, Phase, PlaybackMode,
+    LoadId, Phase,
     shortcuts::{Command, Content},
 };
 
@@ -113,13 +113,7 @@ impl Desktop {
                 } else {
                     self.player.toggle_loop()
                 };
-                self.message = Some(match mode {
-                    PlaybackMode::Pause => "播完暂停",
-                    PlaybackMode::Next => "按顺序播放",
-                    PlaybackMode::RepeatAll => "列表循环",
-                    PlaybackMode::Loop => "单项循环",
-                    PlaybackMode::Shuffle => "随机播放",
-                });
+                self.message = Some(playback_mode_label(mode, self.workspace_appearance(cx)));
                 cx.notify();
             }
             Operation::Choose { folder } => self.choose(folder, window, cx),

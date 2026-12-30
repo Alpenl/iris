@@ -75,7 +75,7 @@ fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable()
         }
     }
     assert!(ToggleDirectory.matches("目录"));
-    assert!(ToggleInfo.matches("详情"));
+    assert!(ToggleInfo.matches("信息"));
     assert!(CycleAspect.matches("aspect RATIO"));
     for &cmd in Command::ALL {
         assert_eq!(Command::from_id(cmd.id()), Some(cmd));

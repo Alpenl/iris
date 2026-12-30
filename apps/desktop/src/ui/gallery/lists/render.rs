@@ -471,52 +471,47 @@ impl View {
             Page::Catalog(_) => a.label("播放列表", "Playlists"),
             Page::List(store) => store.list().name(),
         };
+        // The tab above already names the catalog.
+        let named =
+            self.name.is_some() || self.review.is_some() || matches!(self.page, Page::List(_));
         let mut body = div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(t.surface)
             .font_family(t.font_ui)
             .text_color(t.text)
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .min_h(px(34.))
-                    .px(px(10.))
-                    .py(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .bg(t.bg)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_none().size(px(6.)).bg(t.accent))
-                            .child(
-                                kit::ellipsis_text(heading.to_owned())
-                                    .flex_1()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text),
-                            ),
-                    )
-                    .when(self.name.is_none() && self.review.is_none(), |el| {
-                        el.child(kit::badge(self.count().to_string(), BadgeTone::Neutral, t))
-                    }),
-            );
+            .when(named, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_h(px(30.))
+                        .px(px(11.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_color(t.text_dim)
+                        .child(
+                            kit::ellipsis_text(heading.to_owned())
+                                .flex_1()
+                                .text_size(t.text_sm),
+                        )
+                        .when(self.name.is_none() && self.review.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(t.font_mono)
+                                    .text_size(t.text_xs)
+                                    .child(self.count().to_string()),
+                            )
+                        }),
+                )
+            });
 
         if let Some(source) = self.offered.as_ref() {
             let text = format!(
                 "{} · {}",
-                a.label("图库所选", "Gallery"),
+                a.label("已选文件", "Selected file"),
                 crate::startup::file_title(&source.path)
             );
             body = body.child(

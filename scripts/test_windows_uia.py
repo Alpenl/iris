@@ -45,17 +45,14 @@ M2_ROWS = """\
 42 transport ControlType.Button 播放 focus=True
 42 input-status ControlType.StatusBar 1/2  已选媒体  Iris 红 蓝 #1.y4m observed
 42 position ControlType.Slider 播放进度 0/1.5/10
-42 open ControlType.Button 打开文件 focus=True
 42 transport ControlType.Button 播放 focus=True
 42 jump-time ControlType.Button 跳转到指定时间 focus=True
 42 position ControlType.Slider 播放进度 focus=True
-42 ab-loop-action ControlType.Button 设置 A 点 focus=True
+42 mute ControlType.Button 静音 focus=True
 42 volume ControlType.Slider 音量 focus=True
 42 volume ControlType.Slider 音量 0/42/100
 42 position ControlType.Slider 播放进度 0/1.5/10
-42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
-42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
 42 audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True
@@ -64,9 +61,7 @@ M2_ROWS = """\
 42 volume ControlType.Slider 音量 0/42/200
 42 volume ControlType.Slider 音量 0/137/200
 42 volume ControlType.Slider 音量 focus=True
-42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
-42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
 42 audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True
@@ -76,27 +71,19 @@ M2_ROWS = """\
 42 volume ControlType.Slider 音量 0/100/100
 42 volume ControlType.Slider 音量 0/42/100
 42 volume ControlType.Slider 音量 focus=True
-42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
-42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
+42 speed-options ControlType.Button 播放速度设置 focus=True
+42 more ControlType.Button 更多 focus=True
+42 screen ControlType.Button 全屏 focus=True
+42 open-palette ControlType.Button 命令面板 focus=True
+42 gallery ControlType.Button 图库侧栏 focus=True
+42 settings ControlType.Button 设置 focus=True
+42 pin-window ControlType.Button 窗口置顶 focus=True
+42 transport ControlType.Button 播放 focus=True
 42 mute ControlType.Button 静音 focus=True
 42 mute ControlType.Button 取消静音 focus=True
 42 volume ControlType.Slider 音量 0/42/100
-42 screen ControlType.Button 全屏 focus=True
-42 input-previous ControlType.Button 上一项 focus=True
-42 input-next ControlType.Button 下一项 focus=True
-42 help-feedback ControlType.Button 帮助与反馈 focus=True
-42 new-window ControlType.Button 新建窗口 focus=True
-42 gallery ControlType.Button 图库侧栏 focus=True
-42 open-palette ControlType.Button 命令面板 focus=True
-42 open ControlType.Button 打开文件 focus=True
-42 input-next ControlType.Button 下一项 focus=True
-42 input-status ControlType.StatusBar 2/2  待选媒体  Iris 章节 #2.mka observed
-42 position ControlType.Slider 播放进度 0/1.5/10
-42 input-play ControlType.Button 播放 focus=True
-42 input-next ControlType.Button 下一项 focus=True
-42 input-status ControlType.StatusBar 1/2  已选媒体  Iris 红 蓝 #1.y4m observed
 42 input-status ControlType.StatusBar 2/2  已选媒体  Iris 章节 #2.mka observed
 42 transport ControlType.Button 暂停 focus=True
 42 transport ControlType.Button 播放 focus=True
@@ -107,35 +94,29 @@ M2_ROWS = """\
 42 mute ControlType.Button 取消静音 focus=True
 42 mute ControlType.Button 静音 focus=True
 42 position ControlType.Slider 播放进度 0/1.5/18
+42 more ControlType.Button 更多 focus=True
+42 dialog ControlType.Window 更多 background=hidden
 42 chapter-position ControlType.StatusBar 第 1 章，共 3 章 observed
-42 position ControlType.Slider 播放进度 focus=True
-42 prev-chapter ControlType.Button 上一章节 focus=True
-42 next-chapter ControlType.Button 下一章节 focus=True
-42 ab-loop-action ControlType.Button 设置 A 点 focus=True
-42 volume ControlType.Slider 音量 focus=True
+42 next-chapter ControlType.Button 下一章 focus=True
 42 chapter-position ControlType.StatusBar 第 2 章，共 3 章 observed
-42 position ControlType.Slider 播放进度 0/6/18
 42 chapter-position ControlType.StatusBar 第 3 章，共 3 章 observed
-42 position ControlType.Slider 播放进度 0/12/18
-42 next-chapter ControlType.Button 下一章节 disabled=True
-42 prev-chapter ControlType.Button 上一章节 focus=True
-42 ab-loop-action ControlType.Button 设置 A 点 focus=True
+42 next-chapter ControlType.Button 下一章 disabled=True
+42 prev-chapter ControlType.Button 上一章 focus=True
 42 chapter-position ControlType.StatusBar 第 2 章，共 3 章 observed
+42 more ControlType.Button 更多 focus=True
 42 position ControlType.Slider 播放进度 0/6/18
-42 ab-loop-action ControlType.Button 设置 B 点 focus=True
-42 ab-loop ControlType.StatusBar 区间循环，A 00:06 observed
+42 retired chapter rejected
 42 input-status ControlType.StatusBar 1/2  已选媒体  Iris 红 蓝 #1.y4m observed
 42 transport ControlType.Button 暂停 focus=True
 42 transport ControlType.Button 播放 focus=True
-42 retired loop rejected
-42 ab-loop ControlType.StatusBar 区间循环，A-B 未设 observed
 42 volume ControlType.Slider 音量 0/42/100
 42 input-status ControlType.StatusBar 2/2  已选媒体  Iris 章节 #2.mka observed
 42 transport ControlType.Button 暂停 focus=True
 42 transport ControlType.Button 播放 focus=True
-42 retired chapter rejected
+42 more ControlType.Button 更多 focus=True
+42 dialog ControlType.Window 更多 background=hidden
 42 chapter-position ControlType.StatusBar 第 1 章，共 3 章 observed
-42 ab-loop ControlType.StatusBar 区间循环，A-B 未设 observed
+42 more ControlType.Button 更多 focus=True
 """
 M2_OBSERVATIONS = OBSERVATIONS.replace("42 nodes removed", M2_ROWS + "42 nodes removed")
 
@@ -573,20 +554,20 @@ class WindowsUIATests(unittest.TestCase):
             probe.validate(42, M2_OBSERVATIONS)
 
         for before, after in (
-            ("42 input-status", "7 input-status"), ("input-play", "input-next"),
+            ("42 input-status", "7 input-status"), ("pin-window", "settings"),
             ("取消静音", "静音"), ("0/42/200", "0/42/100"), ("0/100/100", "0/137/100"),
             ("0/137/200", "0/100/200"), ("0/42/100", "0/37/100"),
-            ("2/2  待选媒体", "2/2  已选媒体"), ("第 3 章", "第 2 章"),
-            ("0/12/18", "0/6/18"), ("disabled=True", "disabled=False"),
-            ("区间循环，A-B 未设", "区间循环，A 00:06"), ("StatusBar", "Text"),
+            ("2/2  已选媒体", "2/2  待选媒体"), ("第 3 章", "第 2 章"),
+            ("0/6/18", "0/12/18"), ("disabled=True", "disabled=False"),
+            ("更多 background=hidden", "更多 background=visible"), ("StatusBar", "Text"),
             ("retired chapter rejected", "retired chapter accepted"),
         ):
             with self.subTest(before=before), self.assertRaises(RuntimeError):
                 probe.validate(42, M2_OBSERVATIONS.replace(before, after, 1), m2=True)
-        for left, right in (("speed-options", "subtitle-settings"), ("subtitle-settings", "audio-output-settings"),
-                            ("audio-output-settings", "audio-settings"), ("position", "prev-chapter"),
-                            ("input-previous", "input-next"), ("help-feedback", "new-window"),
-                            ("new-window", "gallery"), ("gallery", "open-palette")):
+        for left, right in (("mute", "volume"), ("subtitle-settings", "audio-settings"),
+                            ("speed-options", "more"), ("next-chapter", "prev-chapter"),
+                            ("open-palette", "gallery"),
+                            ("gallery", "settings"), ("settings", "pin-window")):
             first = next(i for i, row in enumerate(rows) if f" {left} " in row and "focus=True" in row)
             second = next(i for i, row in enumerate(rows) if f" {right} " in row and "focus=True" in row)
             shuffled = rows.copy()
@@ -760,8 +741,8 @@ class WindowsUIATests(unittest.TestCase):
             "Get-ProfileResult $page 'zoom_in' 'palette-zoom_in' '放大画面'",
             "Get-ProfileResult $page 'zoom_out' 'palette-zoom_out' '缩小画面'",
             "Find-IrisNode 'video-geometry'",
-            "画面 原始比例 · 119%",
-            "(Find-IrisNode 'open-palette') -and !(Find-IrisNode 'video-geometry')",
+            "$g.Current.Name -ceq '119%'",
+            "(Find-IrisNode 'video-rotate') -and !(Find-IrisNode 'video-geometry')",
             "Find-IrisNode 'live-elapsed'",
             "^直播 +00:0[5-9]$",
             "Source-Button 'stop' '^停止点播并断开$'",

@@ -24,7 +24,7 @@
 | F12 | 保留 | M2 | <a id="f12"></a>[M2-2c](TASKS.md#m2-2c) **音频卡片和歌词**。封面、标签、LRC、SRT、VTT、内嵌与纯文本，滚动跟随、点句、双轨译文及音频窗口适配。线上取词或翻译交扩展。 | — | `music_fit_window` |
 | F13 | 保留 | M1 | <a id="f13"></a>[M1-1e](TASKS.md#m1-1e) **解码、反交错、画面与色彩**。软硬解回退、比例、旋转、双向镜像、亮度、对比度、饱和度与伽马。保留 AVS3 回归、跨屏色彩和设备恢复测试。 | `cycle_aspect` `rotate_cw` `rotate_ccw` `toggle_hflip` `toggle_vflip` | `hwdec` `deinterlace` `video_eq_brightness` `video_eq_contrast` `video_eq_saturation` `video_eq_gamma` |
 | F14 | 保留 | M2 | <a id="f14"></a>[M2-2d](TASKS.md#m2-2d) **按物理像素调整窗口**。适应屏幕、0.5×、1×、1.5×、2× 和随画面调整窗口。跨屏时尊重最小尺寸和工作区。 | `video_window_fit` `video_window_half` `video_window_actual` `video_window_one_half` `video_window_double` | `fit_window_to_video` `open_window_size` |
-| F15 | 保留 | M2 | <a id="f15"></a>[M2-2e](TASKS.md#m2-2e) **截图与媒体详情**。格式、目录、是否含字幕、复制截图、详情复制和文本导出、统计浮层。隐私限制不因换入口失效。 | `take_screenshot` `toggle_info` `toggle_stats_hud` | `screenshot_subs` `screenshot_format` `screenshot_dir` `screenshot_copy_clipboard` |
+| F15 | 保留 | M2 | <a id="f15"></a>[M2-2e](TASKS.md#m2-2e) **截图与媒体信息**。格式、目录、是否含字幕、复制截图、详情复制和文本导出、统计浮层。隐私限制不因换入口失效。 | `take_screenshot` `toggle_info` `toggle_stats_hud` | `screenshot_subs` `screenshot_format` `screenshot_dir` `screenshot_copy_clipboard` |
 
 ## 照片与本地文件
 

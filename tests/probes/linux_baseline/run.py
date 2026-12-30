@@ -39,7 +39,7 @@ platform = runpy.run_path(str(PROBES / "platform/run.py"))
 gallery = runpy.run_path(str(PROBES / "linux_gallery/run.py"))
 SESSIONS = ("linux-x11", "linux-wayland")
 PENDING = "pending-human-review"
-FOCUS = [("open", 43), ("seek-field", 79), ("open", 43),
+FOCUS = [("transport", 43), ("seek-field", 79), ("transport", 43),
          ("photo-in", 43), ("photo-fit", 62), ("photo-actual", 62)]
 PHOTO = [(2, "fit", "magenta"), (2, "actual", "magenta"), (2, "zoom", "magenta"),
          (3, "fit", "green"), (2, "fit", "magenta")]
@@ -94,7 +94,7 @@ def validate_observations(session, view, data):
     for (identity, role, box), expected in zip(data["focus"], FOCUS, strict=True):
         require(type(role) is int and (identity, role) == expected and rectangle(box, size),
                 "invalid focused component")
-    require(close_rect(data["focus"][0][2], data["focus"][2][2]), "open focus moved after seek")
+    require(close_rect(data["focus"][0][2], data["focus"][2][2]), "transport focus moved after seek")
     for (second, red, blue), (target, color) in zip(data["video"], [(1.5, "red"), (8, "blue")], strict=True):
         require(type(second) is float and math.isfinite(second) and abs(target - second) < 0.05
                 and type(red) is int and type(blue) is int
@@ -294,7 +294,7 @@ class Probe(gallery["Gallery"]):
         self.canvas, screen = client(self.display, session, self.player.pid)
         paused = self.pause()
         self.key("Tab")
-        focus = [self.focused_box(self.focused(*ax.OPEN))]
+        focus = [self.focused_box(self.focused(*ax.PLAY))]
         video = [self.video(1.5, "red")]
         self.key(ax.CTRL, "g")
         field = self.focused("seek-field", "跳转时间", ax.ENTRY, dialog="跳转到指定时间")
@@ -302,7 +302,7 @@ class Probe(gallery["Gallery"]):
         self.key("8")
         self.text(field, "8")
         self.key("Return")
-        focus.append(self.focused_box(self.focused(*ax.OPEN)))
+        focus.append(self.focused_box(self.focused(*ax.PLAY)))
         self.retired(field)
         video.append(self.video(8, "blue"))
         self.key("Page_Down")

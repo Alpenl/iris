@@ -82,9 +82,9 @@ M0-3d 另用普通版和系统输入法核对实际候选窗口。以 X11 与 Fc
 
 Linux 桌面测试需要有时钟的音频输出。没有声卡的 CI 作业启动独立的 PulseAudio 进程，复核默认输出为 `iris_ci` 后再跑测试。WebDAV 合成的静音 WAV 必须真实解码、推进时钟并在撤权后停止交付。这项测试不证明扬声器出声或设备切换。
 
-Linux 另测普通版。使用同一段十秒红蓝 Y4M，分开运行 X11 和 Wayland，在独立的辅助技术总线按进程确认窗口。通过 AT-SPI 点击暂停一次，按 Tab 聚焦打开按钮，按 Ctrl+G 输入 `8`。核对弹层中无背景播放按钮和滑块，确认 `Text` 接口、文字、光标与全选范围，用 `SetCaretOffset` 移动光标。回车后应显示蓝帧并归还焦点。向 `Value.CurrentValue` 写入音量 37 和进度 1.5，读回数值和上下限，确认显示红帧。通过辅助技术继续，关闭后核对节点和临时目录移除。仅返回调用成功、仍保留旧数值或找得到输入框却无法读取文字均失败。此项与 Orca 实际操作分列。
+Linux 另测普通版。使用同一段十秒红蓝 Y4M，分开运行 X11 和 Wayland，在独立的辅助技术总线按进程确认窗口。通过 AT-SPI 点击暂停一次，按 Tab 聚焦播放按钮，按 Ctrl+G 输入 `8`。核对弹层中无背景播放按钮和滑块，确认 `Text` 接口、文字、光标与全选范围，用 `SetCaretOffset` 移动光标。回车后应显示蓝帧并归还焦点。向 `Value.CurrentValue` 写入音量 37 和进度 1.5，读回数值和上下限，确认显示红帧。通过辅助技术继续，关闭后核对节点和临时目录移除。仅返回调用成功、仍保留旧数值或找得到输入框却无法读取文字均失败。此项与 Orca 实际操作分列。
 
-扩展回归运行 `python -B scripts/probe_windows_uia.py --bin target/debug/iris.exe --m2`。使用空闲桌面和可用音频输出，在同一窗口测试合成视频和静音 MKA。首次 UIA 操作只聚焦自启进程的播放按钮。此后键盘消息只发给该进程当前的前台主窗，焦点离开时立即失败。检查增益前后的音量上限与实际焦点、换片后失效的按钮与滑块、章节和区间起点。用 Tab 从新建窗口依次到达图库侧栏、命令面板和打开文件。另用双窗探针检查反向经过这两个新入口后仍可激活新建窗口。静音数据不证明物理声道或输出质量。
+扩展回归运行 `python -B scripts/probe_windows_uia.py --bin target/debug/iris.exe --m2`。使用空闲桌面和可用音频输出，在同一窗口测试合成视频和静音 MKA。首次 UIA 操作只聚焦自启进程的播放按钮。此后键盘消息只发给该进程当前的前台主窗，焦点离开时立即失败。检查增益前后的音量上限与实际焦点、换片后失效的按钮与滑块、章节和区间起点。用 Tab 从命令面板依次到达图库侧栏和设置。章节切换从“更多”进入。另用双窗探针检查反向经过设置和图库侧栏。静音数据不证明物理声道或输出质量。
 
 **静图窗口**
 
@@ -98,9 +98,9 @@ Linux 另测普通版。使用同一段十秒红蓝 Y4M，分开运行 X11 和 W
 python3 -B scripts/probe_native_window.py --bin "${CARGO_TARGET_DIR:-target}/debug/iris" --session macos --two-windows
 ```
 
-1. 第一窗播放时先按 `Tab` 聚焦打开按钮，再用快捷键新建空窗。核对原窗保留按钮焦点，新窗有独立焦点。给第二窗加载同一文件，确认两条播放时钟均前进，有两个媒体事件线程。只暂停第二窗，第一窗仍前进。
+1. 第一窗播放时先按 `Tab` 聚焦播放按钮，再用快捷键新建空窗。核对原窗保留按钮焦点，新窗有独立焦点。给第二窗加载同一文件，确认两条播放时钟均前进，有两个媒体事件线程。只暂停第二窗，第一窗仍前进。
 2. 恢复第二窗后暂缓第一窗回收。关闭第一窗，确认第二窗在等待期间和回收后均继续播放。此时只余一个媒体事件线程。向旧窗发送空格须失败，第二窗切换次数不变。
-3. 在第二窗用 `Shift+Tab` 和空格激活“新建窗口”，只增加一个空窗且不切换播放。从空窗退出应用，两窗均关闭并完成清理。后端或会话不符、事件乱序、缺失、重复、超时或临时资料残留均失败。
+3. 在第二窗用 `Shift+Tab` 依次到设置和图库侧栏，空格只切换侧栏，再用快捷键新建空窗，播放不受影响。从空窗退出应用，两窗均关闭并完成清理。后端或会话不符、事件乱序、缺失、重复、超时或临时资料残留均失败。
 
 `python3 -B scripts/check-project.py --python-unit-suite scripts/test_video_probe.py` 离线复验两个驱动的判定和失败样例，不开实窗。双窗检查不采样合成颜色，也不能证明硬解、第二进程转发、互斥播放、参考会话、系统媒体键归属或续播写入正确，双窗联验见 [M1-2b](ACCEPTANCE.md#m1-2b)。
 
@@ -355,7 +355,7 @@ python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcuts
 python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcut-import
 ```
 
-- `pointer` 核对默认单击暂停、滚轮调音量、双击全屏且不额外触发单击暂停、退出全屏，以及通过命令面板执行视频 `zoom_in` / `zoom_out`（`video-geometry` 呈现 `画面 原始比例 · 119%` 并在缩小后清除）；`--shortcuts` 与 `--shortcut-import` 另核对清除与重绑单击、保留双击并预览冲突及单类别键位/手势导入。
+- `pointer` 核对默认单击暂停、滚轮调音量、双击全屏且不额外触发单击暂停、退出全屏，以及通过命令面板执行视频 `zoom_in` / `zoom_out`（“更多”里的 `video-geometry` 呈现 `119%` 并在缩小后清除）；`--shortcuts` 与 `--shortcut-import` 另核对清除与重绑单击、保留双击并预览冲突及单类别键位/手势导入。
 - `photos` 在 96 张合成 PNG 的回环 WebDAV 目录中授权按需图库，核对首项缩略图就绪、回车打开完整图片、跳至末项 `photo-95.png` 时未预取中段 `photo-48.png` 或全目录，随后在来源页执行“停止点播并断开”（验证完整图片清除、远端图库条目归零并拒绝后续请求），最后收起图库并清理会话目录。
 - `split` 与 `live` 分别在回环 WebDAV 目录核对按 SHA-256 命名的双轨显式确认与定位、受控直播清单先读后确认与无进度条/跳转的连续推进，以及“停止点播并断开”后拒绝后续请求与临时目录清理。真实公网/NAS、物理扬声器与功放直通、非 Windows 实窗及真人读屏仍按各自平台单独留证。
 
@@ -579,7 +579,7 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_probe_batch
    - `freeze-handoff`（拒绝仓库内 `--out`）在仓外准备 M3-2j / V04 规定的五项冻结输入（`host`、`sdk`、`webdav`、`author_tools`、`public_reference`），静态拦截一切宿主内部源码路径并写出 `FROZEN-INPUTS.json`；`verify-frozen` 挑战前后重新计算全部五项输入摘要并校验逐字节一致。
    - `verify-webdav` 以真实 Basic + Digest 回环服务驱动普通 `iris`、`ui::plugins::viewers::execution::tests::probe_batch4_external_webdav_v02` 与真实 `iris-pdf-worker`（可选叠加 `--external-package`/`--external-file`/`--external-expect` 验证独立外部作者交付包，Windows 可加 `--windows-uia` 实窗核对 `source-auth-password` 的 UIA `IsPassword=true` 掩码与 `PROPFIND`/撤权审计）。
 2. **V03 单控件变更与 V10 联合场景（`scripts/probe_batch4_v03_v10.py`）**：
-   - `v03`（拒绝仓库内 `--work-dir`）在仓外一次性副本中对 `apps/desktop/src/ui/controls.rs` 做单行纯间距调整（`.px(px(8.))` → `.px(px(10.))`）并离线重编，核对全部公开契约、SDK 源码、参考文档与已签名包摘要 100% 逐字节不变、`api_version`/`min_iris_version`/权限未变（不重复索权）、变更前后行为与签名包执行一致，同时用 3 项破坏性语义反例确认被 `IRIS-PLUGIN-003` 拒收。
+   - `v03`（拒绝仓库内 `--work-dir`）在仓外一次性副本中对 `apps/desktop/src/ui/controls.rs` 做单行纯间距调整（底栏分组间距 12 → 14）并离线重编，核对全部公开契约、SDK 源码、参考文档与已签名包摘要 100% 逐字节不变、`api_version`/`min_iris_version`/权限未变（不重复索权）、变更前后行为与签名包执行一致，同时用 3 项破坏性语义反例确认被 `IRIS-PLUGIN-003` 拒收。
    - `v10` 核对普通构建启动与二进制零 WebView 动态库链接（`otool -L` / `ldd` / 二进制扫描），运行全部 13 项精确 V10 用例（覆盖 `ui::study::transcription::tests::*` 音轨代次与 `StaleHandle` 迟到回调拒收、`ui::feed::clip::tests::*` 离线信息流定位与附件交接、`ui::media_keys::route::tests::*` 后台音乐媒体键归属与自动暂停/恢复及手动暂停保留），并支持叠加 `--pdf-worker` + `--packages-dir` 联跑认证 WebDAV PDF 与 `--windows-uia` 实窗核对原生信息流。
 
 **macOS 端到端命令**（先按上节编译普通 `iris`、`iris-pdf-worker`、`iris-cli`、`DESKTOP_TEST` 并准备 `$packages_dir`，`--out` 与 `--work-dir` 必须位于仓库外）：

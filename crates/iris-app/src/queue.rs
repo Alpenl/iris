@@ -228,15 +228,12 @@ impl Player {
         self.playback_mode()
     }
 
-    pub fn cycle_playback_mode(&mut self) -> PlaybackMode {
+    pub fn set_playback_mode(&mut self, mode: PlaybackMode) {
         use PlaybackMode::*;
-        let mode = match self.playback_mode() {
-            Pause => Next,
-            Next => RepeatAll,
-            RepeatAll => return self.toggle_loop(),
-            Loop => Shuffle,
-            Shuffle => Pause,
-        };
+        if mode == Loop {
+            self.queue.looping = true;
+            return;
+        }
         if self.queue.order != mode {
             if mode == Shuffle {
                 self.queue.start_shuffle();
@@ -246,6 +243,18 @@ impl Player {
         }
         self.queue.looping = false;
         self.queue.order = mode;
+    }
+
+    pub fn cycle_playback_mode(&mut self) -> PlaybackMode {
+        use PlaybackMode::*;
+        let mode = match self.playback_mode() {
+            Pause => Next,
+            Next => RepeatAll,
+            RepeatAll => Loop,
+            Loop => Shuffle,
+            Shuffle => Pause,
+        };
+        self.set_playback_mode(mode);
         mode
     }
 

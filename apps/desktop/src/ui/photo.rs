@@ -91,7 +91,7 @@ impl Desktop {
         let (title, inputs) = if self.hide_chrome(window) {
             (0., 0.)
         } else {
-            (metrics.title_height(TITLE_HEIGHT), self.inputs.bar_height())
+            (metrics.title_height(TITLE_HEIGHT), self.input_bar_height())
         };
         Geometry::new(
             coordinates(point(full.width, full.height)),
@@ -319,7 +319,9 @@ impl Desktop {
         use Change::*;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let compact = kit::compact(f32::from(window.viewport_size().width), a);
+        let [left, right] = self.gallery.insets(window);
+        let width = f32::from(window.viewport_size().width) - left - right;
+        let compact = kit::compact(width, a);
         let mut toolbar = div()
             .h(t.dock_h)
             .w_full()

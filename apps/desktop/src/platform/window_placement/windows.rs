@@ -20,7 +20,7 @@ fn handle(window: &Window) -> Result<HWND, &'static str> {
 }
 
 /// Measure the current DPI's nonclient frame instead of assuming equal top
-/// and bottom borders. The system caption belongs outside the video area.
+/// and bottom borders. Iris draws its own title bar inside the client area.
 fn borders(hwnd: HWND) -> Option<RECT> {
     let mut outer = RECT::default();
     let mut client = RECT::default();

@@ -71,6 +71,30 @@ pub(crate) fn workspace(window: &Window, work: Bounds<Pixels>) -> Bounds<Pixels>
     }
 }
 
+/// A window light drawn by Iris beside the native ones, in window points.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowLight {
+    pub center: [f32; 2],
+    pub diameter: f32,
+    /// The plain style AppKit uses for apps linked against older SDKs.
+    pub flat: bool,
+}
+
+/// `None` where the system has no window lights, or hides them in fullscreen.
+pub(crate) fn next_light(window: &Window) -> Option<WindowLight> {
+    #[cfg(target_os = "macos")]
+    {
+        (!window.is_fullscreen())
+            .then(|| macos::next_light(window))
+            .flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Topmost {
     prior: Option<isize>,

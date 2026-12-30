@@ -4,9 +4,10 @@ mod decode;
 mod recovery;
 pub(super) use recovery::Recovery;
 
+use super::kit::Appearance;
 pub(super) use decode::{DecodeChoice, Decoding, actual};
 use iris_app::{Action, VideoAction};
-use iris_media::{VideoAspect, VideoLayout};
+use iris_media::VideoLayout;
 
 pub(super) fn shortcut(key: &str, shift: bool, held: bool) -> Option<Action> {
     use VideoAction::*;
@@ -23,32 +24,22 @@ pub(super) fn shortcut(key: &str, shift: bool, held: bool) -> Option<Action> {
     }))
 }
 
-pub(super) fn status(layout: VideoLayout) -> Option<String> {
+/// Changes that the aspect and rotation controls cannot show by themselves.
+pub(super) fn status(layout: VideoLayout, a: Appearance) -> Option<String> {
     if !layout.adjusted() {
         return None;
     }
-    let mut label = match layout.aspect() {
-        VideoAspect::Original => "原始比例",
-        VideoAspect::Ratio16x9 => "16:9",
-        VideoAspect::Ratio4x3 => "4:3",
-        VideoAspect::Ratio21x9 => "21:9",
-        VideoAspect::FillCrop => "填充裁剪",
-    }
-    .to_owned();
+    let mut parts = Vec::new();
     if layout.zoom() != 1. {
-        label.push_str(&format!(" · {:.0}%", layout.zoom() * 100.));
+        parts.push(format!("{:.0}%", layout.zoom() * 100.));
     }
     if layout.rotation() != 0 {
-        label.push_str(&format!(" · {}°", layout.rotation()));
+        parts.push(format!("{}°", layout.rotation()));
     }
-    let (horizontal, vertical) = layout.mirrors();
-    if horizontal {
-        label.push_str(" · 水平镜像");
+    if parts.is_empty() {
+        parts.push(a.label("已调整", "Adjusted").to_owned());
     }
-    if vertical {
-        label.push_str(" · 垂直镜像");
-    }
-    Some(label)
+    Some(parts.join(" · "))
 }
 
 #[cfg(test)]

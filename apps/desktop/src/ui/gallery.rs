@@ -15,6 +15,7 @@ mod filmstrip;
 mod lists;
 mod local;
 mod marks;
+mod menu;
 mod panel;
 mod previews;
 mod resize;
@@ -33,43 +34,49 @@ enum Hide {
     Switch,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
-    Density,
-    Side,
-    Close,
-    Filter(Filter),
-    Hover,
-    Add,
-    Cancel,
-    Filmstrip,
     Lists,
+    Files,
+    Close,
+    Cancel,
+    Add,
     Collection,
+    Filmstrip,
+    Filter(Filter),
+    Compact(bool),
+    Right(bool),
+    Hover,
 }
 
-// The header ends at 13, lyrics use 14–15 and the palette starts at 24.
+/// Header buttons. The first four index [`CONTROLS`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Lists,
+    Files,
+    Close,
+    Cancel,
+    Mode,
+    More,
+}
+
+// The titlebar ends at 13, lyrics use 14–15 and settings and the pin use 24–25.
 // GPUI traverses equal tab indices in paint order. Group each toolbar row
 // and keep the selected item's retry immediately after either list.
+const HEAD_TAB: isize = 16;
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
-const CONTROLS: [Command; 12] = [
-    Command::Density,
-    Command::Side,
-    Command::Close,
-    Command::Filter(Filter::All),
-    Command::Filter(Filter::Photos),
-    Command::Filter(Filter::Media),
-    Command::Hover,
-    Command::Add,
-    Command::Cancel,
-    Command::Filmstrip,
+/// The header buttons that run a command. Mode and More open a menu.
+const CONTROLS: [Command; 4] = [
     Command::Lists,
-    Command::Collection,
+    Command::Files,
+    Command::Close,
+    Command::Cancel,
 ];
 
 struct Panel {
-    controls: [FocusHandle; CONTROLS.len()],
+    head: [FocusHandle; 6],
     mark_buttons: [FocusHandle; 3],
     slide_buttons: [FocusHandle; 4],
     list: FocusHandle,
@@ -82,7 +89,7 @@ impl Panel {
     fn focused(&self, window: &Window) -> bool {
         self.list.is_focused(window)
             || self.grip.is_focused(window)
-            || self.controls.iter().any(|h| h.is_focused(window))
+            || self.head.iter().any(|h| h.is_focused(window))
             || self.mark_buttons.iter().any(|h| h.is_focused(window))
             || self.slide_buttons.iter().any(|h| h.is_focused(window))
     }
@@ -95,7 +102,7 @@ pub(super) struct Gallery {
     lists: lists::Lists,
     collection: Option<collection::Collection>,
     previews: previews::Previews,
-    resume_button: Option<usize>,
+    menus: menu::Menus,
     mount: Mount,
     rows: Rows,
     marks: marks::State,
@@ -121,7 +128,7 @@ impl Gallery {
             lists: lists::Lists::default(),
             collection: None,
             previews: previews::Previews::default(),
-            resume_button: None,
+            menus: menu::Menus::default(),
             mount: Mount::default(),
             rows: Rows::default(),
             marks: marks::State::default(),
@@ -262,6 +269,23 @@ impl Gallery {
                 }
             }
         }
+    }
+
+    /// The opened files are showing, not a saved playlist or the library.
+    fn files(&self) -> bool {
+        self.lists.view.is_none() && self.collection.is_none()
+    }
+
+    /// A review of a change to stored data owns the whole sidebar.
+    fn confirming(&self) -> bool {
+        self.collection
+            .as_ref()
+            .is_some_and(collection::Collection::confirming)
+            || self
+                .lists
+                .view
+                .as_ref()
+                .is_some_and(lists::View::confirming)
     }
 
     fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -445,8 +469,7 @@ impl Desktop {
     fn gallery_live(&self, mount: &Mount) -> bool {
         self.gallery_enabled()
             && self.gallery.panel.is_some()
-            && self.gallery.lists.view.is_none()
-            && self.gallery.collection.is_none()
+            && self.gallery.files()
             && self.gallery.mount.same(mount)
     }
 
@@ -457,16 +480,7 @@ impl Desktop {
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         let panel = Panel {
             mark_buttons: std::array::from_fn(|_| tab(17)),
-            controls: CONTROLS.map(|command| {
-                tab(match command {
-                    Command::Density | Command::Side | Command::Close => 16,
-                    Command::Filter(_) | Command::Hover => 17,
-                    Command::Add | Command::Cancel => LIBRARY_TAB,
-                    Command::Filmstrip => LIBRARY_TAB + 1,
-                    // Keep the existing filmstrip → width keyboard sequence.
-                    Command::Lists | Command::Collection => LIBRARY_TAB + 3,
-                })
-            }),
+            head: std::array::from_fn(|_| tab(HEAD_TAB)),
             slide_buttons: slideshow::setup_buttons(cx),
             list: tab(LIST_TAB),
             grip: tab(LIBRARY_TAB + 2),
@@ -474,11 +488,7 @@ impl Desktop {
             preview: matches!(show, Show::Preview),
         };
         if matches!(show, Show::Command) {
-            let resume = self
-                .gallery
-                .resume_button
-                .map(|index| &panel.controls[index]);
-            window.focus(resume.unwrap_or(&panel.list), cx);
+            window.focus(&panel.list, cx);
         }
         self.gallery.mount = Mount::default();
         self.gallery.panel = Some(panel);
@@ -505,23 +515,9 @@ impl Desktop {
         if self.gallery.unmount(reason, window) {
             self.inputs.stop();
         }
+        self.gallery.menus.clear();
         self.gallery.cancel_drag(cx);
         if focused {
-            self.gallery.resume_button = panel
-                .controls
-                .iter()
-                .position(|h| h.is_focused(window))
-                .filter(|&i| {
-                    !matches!(
-                        CONTROLS[i],
-                        Command::Close
-                            | Command::Add
-                            | Command::Cancel
-                            | Command::Filmstrip
-                            | Command::Lists
-                            | Command::Collection
-                    )
-                });
             self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
         }
         // Keep the bound scroll handle. No seek on reopen: a wheel gesture
@@ -589,12 +585,24 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.gallery_live(mount) {
+        if !self.gallery_enabled()
+            || self.gallery.panel.is_none()
+            || self.gallery.confirming()
+            || !self.gallery.mount.same(mount)
+        {
             return;
         }
         match command {
             Command::Add if self.library_scanning() || !self.library_available() => return,
             Command::Cancel if !self.library_scanning() => return,
+            Command::Lists if self.gallery.lists.view.is_some() => return,
+            Command::Collection if self.gallery.collection.is_some() => return,
+            Command::Files if self.gallery.files() => return,
+            Command::Filmstrip | Command::Filter(_) | Command::Compact(_)
+                if !self.gallery.files() =>
+            {
+                return;
+            }
             _ => {}
         }
         if matches!(command, Command::Lists | Command::Collection | Command::Add)
@@ -607,8 +615,19 @@ impl Desktop {
         if let Some(panel) = &mut gallery.panel {
             panel.preview = false;
         }
+        if matches!(
+            command,
+            Command::Lists | Command::Files | Command::Collection | Command::Add | Command::Cancel
+        ) {
+            // A retained row or button must not act on the view it left.
+            gallery.lists.view = None;
+            gallery.collection = None;
+            gallery.mount = Mount::default();
+            gallery.focus_list(window, cx);
+        }
         let top = gallery.top();
         match command {
+            Command::Files => {}
             Command::Close => return self.hide_gallery(Hide::Close, window, cx),
             Command::Lists => return self.open_playlists(window, cx),
             Command::Collection => return self.open_collection(window, cx),
@@ -616,21 +635,20 @@ impl Desktop {
             Command::Add | Command::Cancel => {
                 // A retained Cancel action must never start a new scan or
                 // cancel a later scan which happens to have the same caption.
-                gallery.mount = Mount::default();
                 if let Some(panel) = &mut gallery.panel {
-                    window.focus(&panel.list, cx);
-                    for button in &mut panel.controls[7..9] {
-                        *button = cx.focus_handle().tab_index(LIBRARY_TAB).tab_stop(true);
-                    }
+                    panel.head[Head::Cancel as usize] =
+                        cx.focus_handle().tab_index(HEAD_TAB).tab_stop(true);
                 }
                 self.choose_library_directory(window, cx);
             }
-            Command::Side => gallery.dock.right = !gallery.dock.right,
+            Command::Right(right) => gallery.dock.right = right,
             Command::Hover => gallery.hover = !gallery.hover,
-            Command::Density => {
-                gallery.previews.suspend(window);
-                let y = gallery.rows.toggle_density(top);
-                gallery.restore(y);
+            Command::Compact(compact) => {
+                if compact != gallery.rows.compact {
+                    gallery.previews.suspend(window);
+                    let y = gallery.rows.toggle_density(top);
+                    gallery.restore(y);
+                }
             }
             Command::Filter(filter) => {
                 if filter != gallery.rows.filter || gallery.marks.active() {
@@ -658,8 +676,7 @@ impl Desktop {
         if !self.gallery_enabled()
             || self.gallery_stale()
             || !self.gallery.mount.same(mount)
-            || self.gallery.lists.view.is_some()
-            || self.gallery.collection.is_some()
+            || !self.gallery.files()
             || !pick.accepts(mount, &self.gallery.rows, index, row)
         {
             return;
@@ -739,6 +756,29 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.gallery_enabled()
+            && !self.gallery.files()
+            && self
+                .gallery
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.head.iter().any(|head| head.is_focused(window)))
+        {
+            // The header stays above a playlist and the library. Its buttons
+            // own their activation, and Escape closes the whole sidebar.
+            match event.keystroke.key.as_str() {
+                "enter" | "space" | "left" | "right" | "up" | "down" => return true,
+                "escape" => {
+                    if !event.is_held {
+                        self.hide_gallery(Hide::Close, window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if self.gallery_enabled() && self.gallery.collection.is_some() {
             return self.collection_key(event, window, cx);
         }

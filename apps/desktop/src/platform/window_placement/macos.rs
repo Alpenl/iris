@@ -1,4 +1,4 @@
-use super::{Apply, FAILED};
+use super::{Apply, FAILED, WindowLight};
 use gpui::{Bounds, Pixels, Window};
 use objc::{
     msg_send,
@@ -76,5 +76,61 @@ pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isi
             return Err(FAILED);
         }
         Ok(previous.is_none().then_some(old))
+    }
+}
+
+/// Older plain buttons have frames taller than their visible disc.
+fn diameter(width: f64, height: f64) -> f64 {
+    (width.min(height) - (height - width).max(0.)).max(8.)
+}
+
+/// Where a fourth light would continue AppKit's own row.
+pub(super) fn next_light(window: &Window) -> Option<WindowLight> {
+    const MINIMIZE: usize = 1;
+    const ZOOM: usize = 2;
+    let view = view(window).ok()?;
+    // SAFETY: The retained view belongs to the live window on the main
+    // thread. Every returned object is checked before it is measured.
+    let (minimize, zoom, zoom_in_window, frame) = unsafe {
+        let win: *mut Object = msg_send![*view, window];
+        if win.is_null() {
+            return None;
+        }
+        let minimize: *mut Object = msg_send![win, standardWindowButton: MINIMIZE];
+        let zoom: *mut Object = msg_send![win, standardWindowButton: ZOOM];
+        if minimize.is_null() || zoom.is_null() {
+            return None;
+        }
+        let bounds: Rect = msg_send![zoom, bounds];
+        let nil: *mut Object = std::ptr::null_mut();
+        let in_window: Rect = msg_send![zoom, convertRect:bounds toView:nil];
+        let minimize: Rect = msg_send![minimize, frame];
+        let zoom: Rect = msg_send![zoom, frame];
+        let frame: Rect = msg_send![win, frame];
+        (minimize, zoom, in_window, frame)
+    };
+    let spacing = (zoom.x - minimize.x).max(16.);
+    let light = WindowLight {
+        center: [
+            zoom_in_window.x + zoom_in_window.width / 2. + spacing,
+            frame.height - zoom_in_window.y - zoom_in_window.height / 2.,
+        ]
+        .map(|v| v as f32),
+        diameter: diameter(zoom.width, zoom.height) as f32,
+        flat: zoom.height > zoom.width,
+    };
+    let [x, y] = light.center;
+    [x, y, light.diameter]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(light)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn light_diameter_matches_square_and_tall_button_frames() {
+        assert_eq!(super::diameter(14., 14.), 14.);
+        assert_eq!(super::diameter(14., 16.), 12.);
     }
 }

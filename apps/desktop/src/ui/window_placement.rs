@@ -293,6 +293,9 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        if self.pin_focus.is_focused(window) && self.titlebar_end(window) != &self.pin_focus {
+            window.focus(self.entry_focus(), cx);
+        }
         // A removed display can make the window invisible. Wait for at
         // least one replacement display, but not for a paint on the old one.
         if window.is_fullscreen()
@@ -370,9 +373,9 @@ impl Desktop {
         let (_, picture) = self.placement.source?;
         let t = self.appearance.tokens_for_titlebar(platform::TITLE_HEIGHT);
         let chrome = f32::from(t.titlebar_h)
-            + super::TIMELINE_HEIGHT
+            + super::timeline_height(t)
             + f32::from(t.dock_h)
-            + self.inputs.bar_height();
+            + self.input_bar_height();
         target(
             scale,
             picture,

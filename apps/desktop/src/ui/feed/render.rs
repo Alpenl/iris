@@ -1,9 +1,12 @@
 use super::{BUTTONS, Button, Desktop, Panel};
 use crate::{
-    platform::{TITLE_HEIGHT, TITLE_INSET},
-    ui::kit::{
-        self, Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
-        ThemeTokens, command_button, icons,
+    platform::{DRAWS_CAPTION, TITLE_HEIGHT, TITLE_INSET},
+    ui::{
+        kit::{
+            self, Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
+            ThemeTokens, command_button, icons,
+        },
+        titlebar::drag_region,
     },
 };
 use gpui::{
@@ -777,7 +780,11 @@ impl Desktop {
         }
     }
 
-    pub(in crate::ui) fn feed_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::ui) fn feed_overlay(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let panel = self.feed.as_ref()?;
         let appearance = self.appearance;
         let t = appearance.tokens_for_titlebar(TITLE_HEIGHT);
@@ -845,17 +852,20 @@ impl Desktop {
             .gap(t.sp_2)
             .h(t.titlebar_h)
             .pl(px(TITLE_INSET))
-            .pr(px(10.))
+            .when(!DRAWS_CAPTION, |v| v.pr(px(10.)))
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
             .child(
                 div()
+                    .id("feed-title")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(t.sp_2)
+                    .map(|v| drag_region(v, window))
                     .child(div().size(px(6.)).flex_none().bg(t.accent))
                     .child(icons::render(Glyph::Layers, IconSize::Sm, t.text_dim, t))
                     .child(
@@ -887,7 +897,10 @@ impl Desktop {
                     }),
             )
             .child(panel.button(0, appearance, t, cx))
-            .child(panel.button(BUTTONS.len() - 1, appearance, t, cx));
+            .child(panel.button(BUTTONS.len() - 1, appearance, t, cx))
+            .when(DRAWS_CAPTION, |v| {
+                v.child(self.window_caption(t, window, cx))
+            });
 
         let list_toolbar = div()
             .flex()

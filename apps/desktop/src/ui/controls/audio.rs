@@ -10,11 +10,9 @@ use gpui::{
 use iris_app::{Action, AudioTrack, LoadId};
 use std::rc::Rc;
 
-pub(super) const VOLUME_BAR_COUNT: usize = 10;
-const VOLUME_BOOST_NORMAL_BARS: usize = 7;
-
 pub(in crate::ui) struct AudioControls {
     pub(super) mute: FocusHandle,
+    pub(super) volume_hover: bool,
     pub(super) settings: FocusHandle,
     panel: Option<Rc<Panel>>,
 }
@@ -30,9 +28,9 @@ struct Panel {
 impl AudioControls {
     pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
         Self {
-            // Equal indices keep these two buttons in their rendered order.
-            settings: cx.focus_handle().tab_index(6).tab_stop(true),
-            mute: cx.focus_handle().tab_index(6).tab_stop(true),
+            settings: cx.focus_handle().tab_index(5).tab_stop(true),
+            mute: cx.focus_handle().tab_index(4).tab_stop(true),
+            volume_hover: false,
             panel: None,
         }
     }
@@ -478,22 +476,6 @@ pub(super) fn volume_at(fraction: f32, limit: u8) -> u8 {
     (level.round() as u8).min(limit)
 }
 
-/// Number of lit bars (`0..=10`) for the segmented dock volume meter.
-pub(super) fn volume_filled_bars(level: u8, muted: bool, limit: u8) -> usize {
-    if muted || level == 0 {
-        return 0;
-    }
-    let ratio = volume_fraction(level, limit);
-    ((f64::from(ratio) * VOLUME_BAR_COUNT as f64) - 1e-9)
-        .ceil()
-        .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
-}
-
-/// Returns `true` for bars `8..=10` (0-based indices `7..10`) when 200% boost is enabled.
-pub(super) const fn is_boost_zone_bar(bar_index: usize, limit: u8) -> bool {
-    limit > 100 && bar_index >= VOLUME_BOOST_NORMAL_BARS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,23 +501,5 @@ mod tests {
                 assert_eq!(volume_at(volume_fraction(level, limit), limit), level);
             }
         }
-    }
-
-    #[test]
-    fn segmented_volume_meter_lights_bars_and_boost_zone_faithfully() {
-        assert_eq!(volume_filled_bars(0, false, 100), 0);
-        assert_eq!(volume_filled_bars(100, true, 100), 0);
-        assert_eq!(volume_filled_bars(50, false, 100), 5);
-        assert_eq!(volume_filled_bars(100, false, 100), 10);
-        for bar in 0..VOLUME_BAR_COUNT {
-            assert!(!is_boost_zone_bar(bar, 100));
-            assert_eq!(is_boost_zone_bar(bar, 200), bar >= VOLUME_BOOST_NORMAL_BARS);
-        }
-        assert_eq!(volume_filled_bars(0, false, 200), 0);
-        assert_eq!(volume_filled_bars(100, false, 200), 7);
-        assert_eq!(volume_filled_bars(105, false, 200), 8);
-        assert_eq!(volume_filled_bars(150, false, 200), 9);
-        assert_eq!(volume_filled_bars(200, false, 200), 10);
-        assert_eq!(volume_filled_bars(180, true, 200), 0);
     }
 }

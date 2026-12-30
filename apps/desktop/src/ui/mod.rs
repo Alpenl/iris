@@ -4,7 +4,7 @@ use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
     Context, Div, Entity, FocusHandle, FontWeight, MouseButton, PathPromptOptions, Role,
-    SharedString, Stateful, Task, Window, div, prelude::*, px, rgb, rgba,
+    SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
@@ -44,6 +44,7 @@ mod sources;
 mod speed;
 mod study;
 mod subtitles;
+mod titlebar;
 mod video;
 mod window_placement;
 mod windows;
@@ -52,8 +53,11 @@ pub(crate) use window_placement::{Layout, LayoutState};
 
 pub use windows::launch;
 
-const TIMELINE_HEIGHT: f32 = 20.;
-const TRANSPORT_HEIGHT: f32 = 36.;
+/// The timeline row, including the 2px that separate it from the buttons.
+fn timeline_height(t: ThemeTokens) -> f32 {
+    let row = f32::from(t.timeline_hit) + 2.;
+    (row * t.ui_scale).round().max(row)
+}
 pub(super) const PPTX_DISABLED: &str =
     "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
 
@@ -138,7 +142,9 @@ pub(crate) struct Desktop {
     viewer_picker: Option<plugins::viewers::Picker>,
     viewer_bookmark: Option<plugins::viewers::Bookmark>,
     palette: Option<palette::Palette>,
-    palette_focus: FocusHandle,
+    menu_focus: FocusHandle,
+    settings_focus: FocusHandle,
+    pin_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
     shortcut_keys: shortcuts::WindowKeys,
     pub(crate) focus: FocusHandle,
@@ -152,15 +158,14 @@ pub(crate) struct Desktop {
     speed: speed::Speed,
     speed_focus: FocusHandle,
     audio_controls: controls::AudioControls,
+    more: controls::More,
     audio_output: output::OutputPanel,
     subtitles: subtitles::Subtitles,
     lyrics: lyrics::Lyrics,
     screen_focus: FocusHandle,
-    help_focus: FocusHandle,
     feedback: Option<feedback::Feedback>,
     feed: Option<feed::Panel>,
     diagnostics: iris_app::diagnostics::Diagnostics,
-    new_window_focus: FocusHandle,
 }
 
 impl Desktop {
@@ -274,7 +279,9 @@ impl Desktop {
             viewer_picker: None,
             viewer_bookmark: None,
             palette: None,
-            palette_focus: tab(24),
+            menu_focus: tab(12),
+            settings_focus: tab(24),
+            pin_focus: tab(25),
             keymap,
             shortcut_keys: Default::default(),
             focus,
@@ -288,15 +295,14 @@ impl Desktop {
             speed: speed::Speed::default(),
             speed_focus: tab(5),
             audio_controls: controls::AudioControls::new(cx),
-            audio_output: output::OutputPanel::new(cx),
+            more: controls::More::new(cx),
+            audio_output: output::OutputPanel::new(),
             subtitles: subtitles::Subtitles::new(cx),
             lyrics: lyrics::Lyrics::new(cx),
             screen_focus: tab(7),
-            help_focus: tab(11),
             feedback: None,
             feed: None,
             diagnostics: feedback::diagnostics(mode),
-            new_window_focus: tab(12),
         }
     }
 
@@ -326,6 +332,8 @@ impl Desktop {
             || self.speed.menu.is_some()
             || self.audio_controls.is_open()
             || self.audio_output.is_open()
+            || self.more.is_open()
+            || self.gallery_menu_open()
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
@@ -341,7 +349,7 @@ impl Desktop {
         self.retire_study();
         self.details.clear();
         self.reset_progress();
-        self.audio_output = output::OutputPanel::new(cx);
+        self.audio_output = output::OutputPanel::new();
         self.subtitles.clear();
         self.shortcut_keys.clear();
         self.gallery.cancel_drag(cx);
@@ -509,6 +517,7 @@ impl Desktop {
         self.subtitles = subtitles::Subtitles::new(cx);
         self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
+        self.more = controls::More::new(cx);
         self.jump = None;
         // UIA actions belong to this load. Reopening the same file must
         // not let an old play button or speed menu control the new player.
@@ -649,6 +658,7 @@ impl Desktop {
             self.revoke_study(window, cx);
             self.retire(cx);
             self.audio_controls.dismiss(window, cx);
+            self.more.dismiss(window, cx);
             self.jump = None;
             self.video.clear(window);
             self.placement_media(window, cx);
@@ -664,7 +674,7 @@ impl Desktop {
                 && !self.gallery.focused(window)
                 && !self.gallery.slideshow_focused(window)
             {
-                window.focus(&self.open_focus, cx);
+                window.focus(self.entry_focus(), cx);
             }
             self.slideshow_frame(id, window, cx);
             cx.notify();
@@ -868,6 +878,11 @@ impl Desktop {
                     if self.audio_output.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
                     if self.audio_controls.is_open() => {}
+                Action::Video(_)
+                | Action::PrevChapter
+                | Action::NextChapter
+                | Action::ClearAbLoop
+                    if self.more.is_open() => {}
                 _ => return None,
             }
         }
@@ -953,24 +968,14 @@ impl Desktop {
         self.choose(directories, window, cx);
     }
 
-    fn activate_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hide_chrome(window)
-            || self.modal_open()
-            || self.choosing
-            || self.player.phase() == Phase::Closed
-        {
-            return;
+    /// The first control that is mounted in the current view. Losing a control
+    /// must always leave the keyboard on something visible.
+    pub(crate) fn entry_focus(&self) -> &FocusHandle {
+        if matches!(self.player.phase(), Phase::Empty | Phase::Failed) {
+            &self.open_focus
+        } else {
+            &self.settings_focus
         }
-        self.gallery.cancel_drag(cx);
-        self.new_window(window, cx);
-    }
-
-    fn titlebar_divider(t: ThemeTokens) -> Div {
-        div()
-            .flex_none()
-            .w(px(1.))
-            .h(px(if platform::IS_MACOS { 14. } else { 12. }))
-            .bg(t.line)
     }
 
     fn keycap_pill(key: SharedString, mono: &'static str, t: ThemeTokens) -> Div {
@@ -988,300 +993,6 @@ impl Desktop {
             .text_color(t.text_dim)
             .whitespace_nowrap()
             .child(key)
-    }
-
-    fn chrome_button<F>(
-        id: &'static str,
-        label: &'static str,
-        focus: &FocusHandle,
-        t: ThemeTokens,
-        cx: &Context<Self>,
-        invoke: F,
-    ) -> Stateful<Div>
-    where
-        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
-    {
-        kit::command_button(id, label, focus, cx, invoke)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(5.))
-            .h(t.icon_hit)
-            .min_w(t.icon_hit)
-            .px(px(6.))
-            .rounded(t.r_sm)
-            .border_1()
-            .border_color(rgba(0))
-            .cursor_pointer()
-            .text_size(t.text_sm)
-            .text_color(t.text_muted)
-            .hover(move |s| s.bg(t.hover).text_color(t.text))
-            .active(move |s| s.bg(t.selected).text_color(t.text))
-            .focus_visible(move |s| s.border_color(t.accent).bg(t.hover).text_color(t.text))
-    }
-
-    fn render_titlebar(
-        &self,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let phase = self.player.phase();
-        let empty = matches!(phase, Phase::Empty | Phase::Failed);
-        let width = f32::from(window.viewport_size().width);
-        let narrow = kit::compact(width, a);
-        let indicator = self
-            .mode
-            .indicator()
-            .or_else(|| self.reference.map(|role| role.indicator(a)));
-        let is_safe = self.reference.is_none() && self.mode == startup::Mode::Safe;
-        let show_version = self.title.is_empty() && !narrow && indicator.is_none();
-        let remote_source = self.source_playback.is_some();
-        let folder_label = if remote_source {
-            Some(a.label("远程媒体", "Remote").to_owned())
-        } else {
-            self.parent_title.clone()
-        };
-        let show_folder = !narrow && width >= 680. && folder_label.is_some();
-        let folder_cap = (width * 0.15).clamp(56., 136.);
-        let bar_bg = if window.is_fullscreen() {
-            t.overlay
-        } else {
-            t.bg
-        };
-        let pill_h =
-            px((f32::from(t.control_h_sm) - 2.).max(if platform::IS_MACOS { 22. } else { 20. }));
-
-        let drag_area = div()
-            .id("titlebar-drag")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(t.sp_2)
-            .px(px(4.))
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .when(!narrow || indicator.is_none(), |v| {
-                v.child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(if platform::IS_MACOS {
-                            t.text_lg
-                        } else {
-                            t.text_md
-                        })
-                        .text_color(t.text)
-                        .whitespace_nowrap()
-                        .child("IRIS"),
-                )
-            })
-            .when(show_version, |v| {
-                v.child(
-                    div()
-                        .flex_none()
-                        .px(px(5.))
-                        .py(px(3.))
-                        .rounded(t.r_sm)
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(t.line)
-                        .font_family(a.mono())
-                        .text_size(t.text_xs)
-                        .line_height(t.text_xs)
-                        .text_color(t.text_dim)
-                        .whitespace_nowrap()
-                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                )
-            })
-            .when_some(indicator, |v, label| {
-                let (full, short) = if self.reference.is_some() {
-                    (label, label)
-                } else if is_safe {
-                    (
-                        a.label(label, "Safe mode (playback only)"),
-                        a.label("安全模式", "Safe mode"),
-                    )
-                } else {
-                    (
-                        a.label(label, "Private window (experimental)"),
-                        a.label("隐私窗口", "Private"),
-                    )
-                };
-                let (pill_bg, pill_border, pill_fg) = if is_safe {
-                    (t.danger_tint, t.danger, t.danger)
-                } else {
-                    (t.accent_tint, t.accent, t.accent)
-                };
-                v.child(
-                    div()
-                        .id("launch-mode")
-                        .accessibility_id("launch-mode")
-                        .role(Role::Status)
-                        .aria_label(full)
-                        .flex_none()
-                        .h(pill_h)
-                        .px(px(7.))
-                        .rounded(t.r_md)
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(t.text_xs)
-                        .text_color(pill_fg)
-                        .whitespace_nowrap()
-                        .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(pill_fg))
-                        .child(if narrow { short } else { full }),
-                )
-            })
-            .when(!self.title.is_empty(), |v| {
-                v.child(Self::titlebar_divider(t)).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .font_family(a.mono())
-                        .text_size(t.text_sm)
-                        .when(show_folder, |bc| {
-                            let folder = folder_label.unwrap_or_default();
-                            bc.child(
-                                kit::ellipsis_text(folder)
-                                    .flex_shrink_1()
-                                    .max_w(px(folder_cap))
-                                    .text_color(if remote_source { t.accent } else { t.text_dim }),
-                            )
-                            .child(div().flex_none().text_color(t.text_faint).child("/"))
-                        })
-                        .child(
-                            kit::ellipsis_text(self.title.clone())
-                                .flex_1()
-                                .text_color(t.text),
-                        ),
-                )
-            });
-
-        let help_label = a.label("帮助与反馈", "Help and feedback");
-        let help_btn = Self::chrome_button(
-            "help-feedback",
-            help_label,
-            &self.help_focus,
-            t,
-            cx,
-            Self::begin_help,
-        )
-        .when(width >= 520., |b| {
-            b.child(kit::icons::render(Glyph::Info, IconSize::Sm, t.text_dim, t))
-        })
-        .child(if width < 520. {
-            "?"
-        } else if narrow {
-            a.label("帮助", "Help")
-        } else {
-            help_label
-        });
-
-        let open_label = a.label("打开文件", "Open file");
-        let new_window_label = a.label("新建窗口", "New window");
-
-        let tools = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(if narrow { 2. } else { 4. }))
-            .when_some(
-                self.video
-                    .layout()
-                    .filter(|_| !narrow)
-                    .and_then(video::status),
-                |v, label| {
-                    v.child(
-                        div()
-                            .id("video-geometry")
-                            .accessibility_id("video-geometry")
-                            .role(Role::Status)
-                            .aria_label(format!("{} {label}", a.label("画面", "Video")))
-                            .flex_none()
-                            .h(pill_h)
-                            .px(px(6.))
-                            .rounded(t.r_sm)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.line)
-                            .flex()
-                            .items_center()
-                            .font_family(a.mono())
-                            .text_size(t.text_xs)
-                            .text_color(t.text_muted)
-                            .whitespace_nowrap()
-                            .child(label),
-                    )
-                },
-            )
-            .when(!empty, |v| {
-                v.child(
-                    Self::chrome_button(
-                        "open",
-                        open_label,
-                        &self.open_focus,
-                        t,
-                        cx,
-                        |view, window, cx| view.activate_open(false, window, cx),
-                    )
-                    .px(px(0.))
-                    .child(kit::icons::render(
-                        Glyph::FolderOpen,
-                        IconSize::Md,
-                        t.text_muted,
-                        t,
-                    )),
-                )
-            })
-            .child(self.palette_button(cx))
-            .child(help_btn)
-            .when(phase != Phase::Closed, |v| {
-                v.when(!narrow, |v| v.child(Self::titlebar_divider(t)))
-                    .child(
-                        Self::chrome_button(
-                            "new-window",
-                            new_window_label,
-                            &self.new_window_focus,
-                            t,
-                            cx,
-                            Self::activate_new_window,
-                        )
-                        .when(narrow, |b| b.px(px(0.)))
-                        .child(kit::icons::render(Glyph::Plus, IconSize::Sm, t.text_dim, t))
-                        .when(!narrow, |b| b.child(new_window_label)),
-                    )
-            });
-
-        div()
-            .id("titlebar")
-            .flex_none()
-            .h(t.titlebar_h)
-            .w_full()
-            .when(width < 520., |v| v.text_size(t.text_sm))
-            .flex()
-            .items_center()
-            .gap(px(if narrow { 4. } else { 6. }))
-            .pl(px(platform::TITLE_INSET))
-            .pr(px(10.))
-            .bg(bar_bg)
-            .border_b_1()
-            .border_color(t.line)
-            .overflow_hidden()
-            .child(self.gallery_button(cx))
-            .child(drag_area)
-            .child(tools)
     }
 
     fn render_empty_cta<F>(
@@ -1607,6 +1318,14 @@ impl Render for Desktop {
                 v.child(Self::render_stage_status(message, active, t))
             });
 
+        let dock = if still {
+            Some(self.render_photo_dock(window, cx).into_any_element())
+        } else if active && !hide_chrome {
+            Some(self.render_playback_dock(window, cx).into_any_element())
+        } else {
+            None
+        };
+
         div()
             .id("player")
             .tab_group()
@@ -1644,11 +1363,7 @@ impl Render for Desktop {
                         body.child(header)
                             .when_some(self.render_input_bar(cx), |body, bar| body.child(bar))
                     })
-                    .child(self.gallery_stage(stage, window, cx))
-                    .when(active && !still && !hide_chrome, |v| {
-                        v.child(self.render_playback_dock(window, cx))
-                    })
-                    .when(still, |v| v.child(self.render_photo_dock(window, cx)))
+                    .map(|v| self.gallery_stage(v, stage, dock, window, cx))
                     .when_some(
                         self.workspace_bar(window, cx, controls::time_label),
                         |v, bar| v.child(bar),
@@ -1659,6 +1374,12 @@ impl Render for Desktop {
             )
             .when_some(self.speed.menu.as_ref(), |v, menu| {
                 v.child(self.speed_menu(menu, cx))
+            })
+            .when_some(self.render_more_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.gallery_menu_overlay(window, cx), |v, panel| {
+                v.child(panel)
             })
             .when_some(self.render_audio_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.output_overlay(cx), |v, panel| v.child(panel))
@@ -1680,7 +1401,7 @@ impl Render for Desktop {
             .when_some(self.feedback.as_ref(), |v, feedback| {
                 v.child(self.feedback_overlay(feedback, cx))
             })
-            .when_some(self.feed_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.feed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.plugins.as_ref(), |v, panel| {
                 v.child(self.plugins_overlay(panel, window, cx))
             })

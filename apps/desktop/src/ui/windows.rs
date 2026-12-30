@@ -793,6 +793,10 @@ fn schedule_dev_snapshot(
                     "settings" => view.begin_palette(true, window, cx),
                     "help" => view.begin_help(window, cx),
                     "gallery" => view.toggle_directory(window, cx),
+                    "more" => {
+                        let owner = view.media.as_ref().map(|media| media.id());
+                        view.show_more(owner, window, cx);
+                    }
                     "feedback" => view.begin_feedback(window, cx),
                     "plugins" => view.begin_plugins(window, cx),
                     "sources" => view.begin_sources(window, cx),

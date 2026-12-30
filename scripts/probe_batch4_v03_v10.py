@@ -45,28 +45,16 @@ else:
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Isolated native-control visual spacing tweak in `apps/desktop/src/ui/controls.rs`.
-# Changes ONLY horizontal padding on the transport footer (8px -> 10px) without
+# Changes ONLY the gap between transport footer groups (12px -> 14px) without
 # touching any public contract, ARIA role, AutomationId, api_version, or permission.
 V03_CONTROL_FILE = Path("apps/desktop/src/ui/controls.rs")
 V03_CONTROL_BEFORE = (
-    "        let footer = div()\n"
-    "            .id(&self.speed_focus)\n"
-    "            .h(px(super::TRANSPORT_HEIGHT))\n"
-    "            .flex_none()\n"
-    "            .flex()\n"
-    "            .items_center()\n"
-    "            .px(px(8.))\n"
-    "            .gap(px(if narrow { 4. } else { 8. }))\n"
+    "            .px(px(pad_x))\n"
+    "            .gap(px(if vis.compact { 6. } else { 12. }))\n"
 )
 V03_CONTROL_AFTER = (
-    "        let footer = div()\n"
-    "            .id(&self.speed_focus)\n"
-    "            .h(px(super::TRANSPORT_HEIGHT))\n"
-    "            .flex_none()\n"
-    "            .flex()\n"
-    "            .items_center()\n"
-    "            .px(px(10.))\n"
-    "            .gap(px(if narrow { 4. } else { 8. }))\n"
+    "            .px(px(pad_x))\n"
+    "            .gap(px(if vis.compact { 6. } else { 14. }))\n"
 )
 
 # Exact non-ignored tests run on BOTH BEFORE and AFTER desktop binaries during V03

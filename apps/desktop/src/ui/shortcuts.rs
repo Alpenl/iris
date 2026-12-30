@@ -141,7 +141,7 @@ impl Desktop {
     fn move_region(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Each entry is a mounted anchor. Tab keeps normal traversal within
         // and across regions. Empty views have neither timeline nor transport.
-        let mut regions = vec![&self.open_focus, &self.focus];
+        let mut regions = vec![self.entry_focus(), &self.focus];
         if matches!(
             self.player.phase(),
             Phase::Playing | Phase::Paused | Phase::Ended

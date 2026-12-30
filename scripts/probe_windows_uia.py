@@ -272,10 +272,10 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
             $nodes = $window.FindAll($scope, $condition)
             if ($nodes.Count -eq 1) { $nodes[0] }
         }
-        foreach ($id in 'transport', 'position', 'volume', 'jump-time', 'open', 'screen',
-                 'speed-options', 'subtitle-settings', 'audio-output-settings', 'audio-settings', 'mute', 'ab-loop-action', 'ab-loop',
-                 'chapter-position', 'prev-chapter', 'next-chapter', 'input-status', 'input-play',
-                 'input-previous', 'input-next', 'help-feedback', 'new-window', 'gallery', 'open-palette') {
+        foreach ($id in 'transport', 'position', 'volume', 'jump-time', 'screen',
+                 'speed-options', 'subtitle-settings', 'audio-settings', 'mute', 'more', 'ab-loop-tag', 'input-status', 'input-play',
+                 'dock-prev', 'dock-next', 'gallery', 'open-palette', 'settings', 'pin-window',
+                 'window-minimize', 'window-size', 'window-close') {
             if (Find-IrisNode $id) { throw 'exposed background' }
         }
         Write-IrisNode $dialog 'background=hidden'
@@ -310,6 +310,17 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         }
         if ((Find-IrisNode 'transport').Current.Name -cne '播放') { throw 'unexpected playback' }
         return $button
+    }
+
+    function Open-IrisMore() {
+        $button = Get-IrisFocus 'more' '更多' $true
+        Invoke-IrisButton $button
+        return Get-IrisDialog
+    }
+
+    function Close-IrisMore() {
+        Send-IrisKey 27
+        $null = Get-IrisFocus 'more' '更多' $false
     }
 
     $pause = Get-IrisFocus 'transport' '暂停' $true
@@ -351,18 +362,15 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisFocus 'transport' '播放' $false
         Test-IrisVideo
         Test-IrisRange 'position' 1.5 $true
-        $null = Get-IrisFocus 'open' '打开文件' $true
-        $null = Get-IrisTab 'transport' '播放'
+        $null = Get-IrisFocus 'transport' '播放' $true
         $null = Get-IrisTab 'jump-time' '跳转到指定时间'
         $null = Get-IrisTab 'position' '播放进度'
-        $null = Get-IrisTab 'ab-loop-action' '设置 A 点'
+        $null = Get-IrisTab 'mute' '静音'
         $null = Get-IrisTab 'volume' '音量'
         Send-IrisKey 39
         Test-IrisRange 'volume' 42 $false
         Test-IrisRange 'position' 1.5 $false
-        $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
-        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
 
         # The audio panel owns Return and Escape. Enabling gain is explicit,
@@ -380,9 +388,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Test-IrisRange 'volume' 42 $false
         Test-IrisRange 'volume' 137 $true
         $null = Get-IrisFocus 'volume' '音量' $false
-        $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
-        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         Send-IrisKey 13
         $panel = Get-IrisDialog
@@ -395,31 +401,21 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Test-IrisRange 'volume' 100 $false
         Test-IrisRange 'volume' 42 $true
         $null = Get-IrisFocus 'volume' '音量' $false
-        $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
-        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
-        $mute = Get-IrisTab 'mute' '静音'
+        $null = Get-IrisTab 'speed-options' '播放速度设置'
+        $null = Get-IrisTab 'more' '更多'
+        $null = Get-IrisTab 'screen' '全屏'
+        $null = Get-IrisTab 'open-palette' '命令面板'
+        $null = Get-IrisTab 'gallery' '图库侧栏'
+        $null = Get-IrisTab 'settings' '设置'
+        $null = Get-IrisTab 'pin-window' '窗口置顶'
+        $null = Get-IrisTab 'transport' '播放'
+        $mute = Get-IrisFocus 'mute' '静音' $true
         Invoke-IrisButton $mute
         $mute = Get-IrisFocus 'mute' '取消静音' $false
         Test-IrisRange 'volume' 42 $false
-        $null = Get-IrisTab 'screen' '全屏'
-        $null = Get-IrisTab 'input-previous' '上一项'
-        $null = Get-IrisTab 'input-next' '下一项'
-        $null = Get-IrisTab 'help-feedback' '帮助与反馈'
-        $null = Get-IrisTab 'new-window' '新建窗口'
-        $null = Get-IrisTab 'gallery' '图库侧栏'
-        $null = Get-IrisTab 'open-palette' '命令面板'
-        $null = Get-IrisTab 'open' '打开文件'
 
-        $null = Get-IrisFocus 'input-next' '下一项' $true
-        Send-IrisKey 39
-        Test-IrisStatus 'input-status' '2/2  待选媒体  Iris 章节 #2.mka'
-        Test-IrisRange 'position' 1.5 $false
-        $null = Get-IrisTab 'input-play' '播放'
-        Send-IrisKey 37
-        $null = Get-IrisFocus 'input-next' '下一项' $false
-        Test-IrisVideo
         $oldTransport = (Find-IrisNode 'transport').GetCurrentPattern($invoke)
         $oldVolume = (Find-IrisNode 'volume').GetCurrentPattern($range)
         $oldMute = $mute.GetCurrentPattern($invoke)
@@ -435,43 +431,37 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Invoke-IrisButton $mute
         $null = Get-IrisFocus 'mute' '静音' $false
         Test-IrisRange 'position' 1.5 $true
+        # Chapters and the A-B loop live in the playback menu. It stays open
+        # after a step, and hides the transport while it is open.
+        $panel = Open-IrisMore
         Test-IrisStatus 'chapter-position' '第 1 章，共 3 章'
-        $null = Get-IrisFocus 'position' '播放进度' $true
-        $null = Get-IrisTab 'prev-chapter' '上一章节'
-        $next = Get-IrisTab 'next-chapter' '下一章节'
-        $null = Get-IrisTab 'ab-loop-action' '设置 A 点'
-        $null = Get-IrisTab 'volume' '音量'
+        if (Find-IrisNode 'ab-loop') { throw 'unexpected loop' }
+        $next = Get-IrisFocus 'next-chapter' '下一章' $true $panel
         Invoke-IrisButton $next
         Test-IrisStatus 'chapter-position' '第 2 章，共 3 章'
-        Test-IrisRange 'position' 6 $false
         Invoke-IrisButton $next
         Test-IrisStatus 'chapter-position' '第 3 章，共 3 章'
-        Test-IrisRange 'position' 12 $false
         $next = Find-IrisNode 'next-chapter'
         Write-IrisNode $next ('disabled=' + (!$next.Current.IsEnabled)) $true
-        $prev = Get-IrisFocus 'prev-chapter' '上一章节' $true
-        $mark = Get-IrisTab 'ab-loop-action' '设置 A 点'
+        $prev = Get-IrisFocus 'prev-chapter' '上一章' $true $panel
         Invoke-IrisButton $prev
         Test-IrisStatus 'chapter-position' '第 2 章，共 3 章'
-        Test-IrisRange 'position' 6 $false
-        Invoke-IrisButton $mark
-        $mark = Get-IrisFocus 'ab-loop-action' '设置 B 点' $false
-        Test-IrisStatus 'ab-loop' '区间循环，A 00:06'
-        $oldLoop = $mark.GetCurrentPattern($invoke)
         $oldChapter = (Find-IrisNode 'next-chapter').GetCurrentPattern($invoke)
+        Close-IrisMore
+        Test-IrisRange 'position' 6 $false
+        Test-IrisRetired 'chapter' { $oldChapter.Invoke() }
 
-        # Page Up returns to the chapterless video. Reopen the same MKA to
-        # reject stale actions even when the chapter labels match again.
+        # Page Up returns to the chapterless video, then the same MKA reopens
+        # at its first chapter. No loop may survive either change.
         Send-IrisKey 33
         Test-IrisVideo
         $null = Pause-IrisTrack
-        Test-IrisRetired 'loop' { $oldLoop.Invoke() }
-        Test-IrisStatus 'ab-loop' '区间循环，A-B 未设'
         Test-IrisRange 'volume' 42 $false
         $pause = Open-IrisChapters
-        Test-IrisRetired 'chapter' { $oldChapter.Invoke() }
+        $null = Open-IrisMore
         Test-IrisStatus 'chapter-position' '第 1 章，共 3 章'
-        Test-IrisStatus 'ab-loop' '区间循环，A-B 未设'
+        if (Find-IrisNode 'ab-loop') { throw 'retained loop' }
+        Close-IrisMore
     }
 
     $stage = 'shutdown'
@@ -1465,44 +1455,35 @@ def validate(pid, output, *, m2=False):
         time = "position ControlType.Slider 播放进度 "
         volume = "volume ControlType.Slider 音量 "
         level = volume + "0/42/100"
-        opened = "open ControlType.Button 打开文件 focus=True"
         speed = "speed-options ControlType.Button 播放速度设置 focus=True"
         subtitles = "subtitle-settings ControlType.Button 外挂字幕与同步 focus=True"
-        output_settings = "audio-output-settings ControlType.Button 音频输出与音效 focus=True"
         audio = "audio-settings ControlType.Button 音轨与音画同步 focus=True"
         panel = "dialog ControlType.Window 音轨与音画同步 background=hidden"
         boost = "audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True"
         bound = "audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True"
         mute = "mute ControlType.Button 静音 focus=True"
         unmute = "mute ControlType.Button 取消静音 focus=True"
-        next_input = "input-next ControlType.Button 下一项 focus=True"
-        previous = "prev-chapter ControlType.Button 上一章节 focus=True"
-        mark = "ab-loop-action ControlType.Button 设置 A 点 focus=True"
-        clear = "ab-loop ControlType.StatusBar 区间循环，A-B 未设 observed"
+        more = "more ControlType.Button 更多 focus=True"
+        menu = "dialog ControlType.Window 更多 background=hidden"
         one, two, three = (f"chapter-position ControlType.StatusBar 第 {n} 章，共 3 章 observed"
                            for n in (1, 2, 3))
         expected.extend([
-            play, first, time + "0/1.5/10", opened, play, jump, time + "focus=True", mark,
+            play, first, time + "0/1.5/10", play, jump, time + "focus=True", mute,
             volume + "focus=True", level, time + "0/1.5/10",
-            speed, subtitles, output_settings, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
-            volume + "focus=True", speed, subtitles, output_settings, audio, panel, bound, "retired audio-close rejected", boost, audio, volume + "0/100/100",
-            level, volume + "focus=True", speed, subtitles, output_settings, audio, mute, unmute, level, "screen ControlType.Button 全屏 focus=True",
-            "input-previous ControlType.Button 上一项 focus=True", next_input,
-            "help-feedback ControlType.Button 帮助与反馈 focus=True",
-            "new-window ControlType.Button 新建窗口 focus=True",
+            subtitles, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
+            volume + "focus=True", subtitles, audio, panel, bound, "retired audio-close rejected",
+            boost, audio, volume + "0/100/100", level, volume + "focus=True", subtitles, audio, speed, more,
+            "screen ControlType.Button 全屏 focus=True",
+            "open-palette ControlType.Button 命令面板 focus=True",
             "gallery ControlType.Button 图库侧栏 focus=True",
-            "open-palette ControlType.Button 命令面板 focus=True", opened, next_input,
-            "input-status ControlType.StatusBar 2/2  待选媒体  Iris 章节 #2.mka observed",
-            time + "0/1.5/10", "input-play ControlType.Button 播放 focus=True", next_input,
-            first, second, pause, play, "retired transport rejected", "retired volume rejected",
-            "retired mute rejected", level, unmute, mute, time + "0/1.5/18", one,
-            time + "focus=True", previous, "next-chapter ControlType.Button 下一章节 focus=True",
-            mark, volume + "focus=True", two, time + "0/6/18", three, time + "0/12/18",
-            "next-chapter ControlType.Button 下一章节 disabled=True", previous, mark, two, time + "0/6/18",
-            "ab-loop-action ControlType.Button 设置 B 点 focus=True",
-            "ab-loop ControlType.StatusBar 区间循环，A 00:06 observed",
-            first, pause, play, "retired loop rejected", clear, level,
-            second, pause, play, "retired chapter rejected", one, clear,
+            "settings ControlType.Button 设置 focus=True",
+            "pin-window ControlType.Button 窗口置顶 focus=True", play, mute, unmute, level, second, pause, play, "retired transport rejected", "retired volume rejected",
+            "retired mute rejected", level, unmute, mute, time + "0/1.5/18", more, menu, one,
+            "next-chapter ControlType.Button 下一章 focus=True", two, three,
+            "next-chapter ControlType.Button 下一章 disabled=True",
+            "prev-chapter ControlType.Button 上一章 focus=True", two, more, time + "0/6/18",
+            "retired chapter rejected", first, pause, play, level,
+            second, pause, play, more, menu, one, more,
         ])
     expected.append("nodes removed")
     _compare(pid, output, expected)

@@ -135,7 +135,7 @@ mod tests {
         let candidate = current.switch(Scheme::PotPlayer);
         let summary = review(&current, &candidate, Appearance::default());
         assert!(summary.contains("PotPlayer"));
-        assert!(summary.contains("媒体详情") && summary.contains("tab"));
+        assert!(summary.contains("媒体信息") && summary.contains("tab"));
         assert!(summary.contains("切换画面比例") && summary.contains("f6"));
         let mut a = Appearance::default();
         a.apply(crate::ui::kit::Change::Language);

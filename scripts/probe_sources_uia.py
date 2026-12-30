@@ -242,16 +242,21 @@ STEPS = r"""
         $page = Get-ProfileDialog '命令面板'
         $row = Get-ProfileResult $page 'zoom_in' 'palette-zoom_in' '放大画面'
         Invoke-IrisButton $row
+        # The adjusted picture is described in the playback menu.
+        Invoke-IrisButton (Get-IrisFocus 'more' '更多' $true)
         $null = Wait-Iris 'zoom-in' {
             $g = Find-IrisNode 'video-geometry'
-            $g -and $g.Current.Name -ceq '画面 原始比例 · 119%'
+            $g -and $g.Current.Name -ceq '119%'
         }
+        Send-IrisKey 27
+        $null = Get-IrisFocus 'more' '更多' $false
         $button = Get-IrisFocus 'open-palette' '命令面板' $true
         Invoke-IrisButton $button
         $page = Get-ProfileDialog '命令面板'
         $row = Get-ProfileResult $page 'zoom_out' 'palette-zoom_out' '缩小画面'
         Invoke-IrisButton $row
-        $null = Wait-Iris 'zoom-out' { (Find-IrisNode 'open-palette') -and !(Find-IrisNode 'video-geometry') }
+        Invoke-IrisButton (Get-IrisFocus 'more' '更多' $true)
+        $null = Wait-Iris 'zoom-out' { (Find-IrisNode 'video-rotate') -and !(Find-IrisNode 'video-geometry') }
     } else {
         Invoke-IrisButton $pause
         $null = Get-IrisFocus 'transport' '播放' $false
@@ -284,7 +289,7 @@ STEPS = r"""
             if (!$list) { throw 'gallery missing' }
             $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty,$types::ListItem)
             if ($list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
-            $close = Get-IrisFocus 'gallery-close' '收起图库' $true
+            $close = Get-IrisFocus 'gallery-close' '收起侧栏' $true
             Invoke-IrisButton $close
             $null = Wait-Iris 'gallery-closed' { !(Find-IrisNode 'gallery-list') }
         } elseif ($case -ceq 'split') {

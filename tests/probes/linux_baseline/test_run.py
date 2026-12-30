@@ -24,9 +24,9 @@ def fixture(session="linux-x11", nonce="1" * 16):
         "sample_surface_px": [960, 630] if session == "linux-x11" else [1280, 800],
         "screen_rect": [203, 135, 1163, 765] if session == "linux-x11" else None,
         "focus": [
-            ["open", 43, [5, 10, 48, 35]],
+            ["transport", 43, [5, 10, 48, 35]],
             ["seek-field", 79, [300, 300, 500, 348]],
-            ["open", 43, [5, 10, 48, 35]],
+            ["transport", 43, [5, 10, 48, 35]],
             ["photo-in", 43, [130, 600, 168, 625]],
             ["photo-fit", 62, [170, 600, 202, 625]],
             ["photo-actual", 62, [210, 600, 247, 625]],
@@ -54,9 +54,9 @@ class Baseline(unittest.TestCase):
 
     def test_resealed_reports_still_need_real_focus_geometry_and_distinct_media(self):
         cases = [
-            ("focus", 0, ["open", 43, [-1, 10, 48, 35]]),
-            ("focus", 1, ["open", 43, [5, 10, 48, 35]]),
-            ("focus", 2, ["open", 43, [95, 10, 148, 35]]),
+            ("focus", 0, ["transport", 43, [-1, 10, 48, 35]]),
+            ("focus", 1, ["transport", 43, [5, 10, 48, 35]]),
+            ("focus", 2, ["transport", 43, [95, 10, 148, 35]]),
             ("focus", 4, ["photo-fit", 43, [170, 600, 202, 625]]),
             ("video", 0, [1.5, 12, 0]),
             ("video", 1, [8.0, 16, 0]),
@@ -168,8 +168,8 @@ class Samples(unittest.TestCase):
         node = Mock(path="/focus", role=43)
         ui.guard = Mock(return_value=Mock(focus=node.path))
         ui.call = Mock(return_value=(31, 12, 17, 16))
-        ui.property = Mock(return_value="open")
-        self.assertEqual(ui.focused_box(node), ["open", 43, [31, 12, 48, 28]])
+        ui.property = Mock(return_value="transport")
+        self.assertEqual(ui.focused_box(node), ["transport", 43, [31, 12, 48, 28]])
         ui.call.assert_called_once_with(node, "Component", "GetExtents", "(iiii)", "(uint32 1,)")
         ui.guard.return_value.focus = "/other"
         with self.assertRaisesRegex(ValueError, "unfocused"):

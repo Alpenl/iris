@@ -27,7 +27,6 @@ use model::{Feedback, Item, Model, Page, Step};
 use std::rc::Rc;
 
 pub(super) struct OutputPanel {
-    pub(super) settings: FocusHandle,
     model: Model,
     dialog: Option<Dialog>,
     #[cfg(feature = "devtools")]
@@ -35,9 +34,8 @@ pub(super) struct OutputPanel {
 }
 
 impl OutputPanel {
-    pub(super) fn new(cx: &Context<Desktop>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            settings: cx.focus_handle().tab_index(6).tab_stop(true),
             model: Model::default(),
             dialog: None,
             #[cfg(feature = "devtools")]
@@ -141,7 +139,7 @@ impl Dialog {
 }
 
 impl Desktop {
-    fn output_owner(&self) -> Option<LoadId> {
+    pub(super) fn output_owner(&self) -> Option<LoadId> {
         let id = self.media.as_ref()?.id();
         (self.player.is_current(id)
             && !self.player.state().still_image
@@ -258,98 +256,46 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn output_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let owner = self.output_owner();
-        let a = self.workspace_appearance(cx);
-        let t = a.tokens();
-        let open = self.audio_output.is_open();
-        let lost = self.audio_output.model.snapshot.status == OutputStatus::Reselect;
-        let label = if lost {
-            a.label(
-                "音频输出失效，请重新选择设备",
-                "Audio output lost. Choose a device",
-            )
-        } else {
-            a.label("音频输出与音效", "Audio output and effects")
+    pub(super) fn output_lost(&self) -> bool {
+        self.audio_output.model.snapshot.status == OutputStatus::Reselect
+    }
+
+    pub(super) fn show_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.output_owner() else {
+            return;
         };
-        let button = command_button(
-            "audio-output-settings",
-            label,
-            &self.audio_output.settings,
-            cx,
-            move |view, window, cx| {
-                let Some(owner) = owner else {
-                    return;
-                };
-                if view.output_owner() != Some(owner) || view.modal_open() || view.choosing {
-                    return;
-                }
-                view.cancel_speed(cx);
-                view.cancel_preview(cx);
-                #[cfg(feature = "devtools")]
-                if view.mode == crate::startup::Mode::Normal
-                    && view.title == "silence.wav"
-                    && view.audio_output.probe.is_none()
-                {
-                    view.audio_output.probe = probe::Probe::arm(
-                        owner,
-                        view.player.state(),
-                        &view.audio_output.model.snapshot,
-                    );
-                }
-                let mut dialog = Dialog {
-                    owner,
-                    prior: window
-                        .focused(cx)
-                        .unwrap_or_else(|| view.audio_output.settings.clone()),
-                    page: Page::Devices,
-                    controls: Vec::new(),
-                    rows: Vec::new(),
-                    scroll: ScrollHandle::new(),
-                    generation: Rc::new(()),
-                    resume: None,
-                };
-                dialog.refresh(&view.audio_output.model, view.appearance, None, window, cx);
-                view.audio_output.dialog = Some(dialog);
-                view.message = None;
-                cx.notify();
-            },
-        )
-        .aria_expanded(open);
-        let icon_color = if lost {
-            t.danger
-        } else if open {
-            t.accent
-        } else {
-            t.text_dim
+        if self.modal_open() || self.choosing {
+            return;
+        }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
+        #[cfg(feature = "devtools")]
+        if self.mode == crate::startup::Mode::Normal
+            && self.title == "silence.wav"
+            && self.audio_output.probe.is_none()
+        {
+            self.audio_output.probe = probe::Probe::arm(
+                owner,
+                self.player.state(),
+                &self.audio_output.model.snapshot,
+            );
+        }
+        let mut dialog = Dialog {
+            owner,
+            prior: window
+                .focused(cx)
+                .unwrap_or_else(|| self.more.button().clone()),
+            page: Page::Devices,
+            controls: Vec::new(),
+            rows: Vec::new(),
+            scroll: ScrollHandle::new(),
+            generation: Rc::new(()),
+            resume: None,
         };
-        let variant = if lost {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Ghost
-        };
-        kit::style_button(
-            button,
-            ButtonStyle::new(variant, ButtonSize::Sm)
-                .selected(open)
-                .accent_when_selected(true),
-            t,
-        )
-        .when(lost, |s| s.group("output-retry"))
-        .when(open && !lost, |s| s.border_color(t.line_strong))
-        .child(if lost {
-            icons::render(Glyph::Sliders, IconSize::Sm, icon_color, t)
-                .group_hover("output-retry", move |s| s.text_color(t.bg))
-        } else if open {
-            icons::render(Glyph::Sliders, IconSize::Sm, icon_color, t)
-        } else {
-            kit::icon_on_ghost(Glyph::Sliders, IconSize::Sm, icon_color, t)
-        })
-        .child(if lost {
-            a.label("重选", "Retry")
-        } else {
-            a.label("输出", "Output")
-        })
+        dialog.refresh(&self.audio_output.model, self.appearance, None, window, cx);
+        self.audio_output.dialog = Some(dialog);
+        self.message = None;
+        cx.notify();
     }
 
     pub(super) fn output_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {

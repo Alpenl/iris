@@ -234,9 +234,10 @@ PROFILE = r"""
     if ($scenario -cne 'resume') {
         $target = if ($privateMode) { 25 } else { 15 }
         Test-IrisRange 'position' $target $true
-        $null = Get-IrisFocus 'new-window' '新建窗口' $true
+        $null = Get-IrisFocus 'open-palette' '命令面板' $true
         $null = Get-IrisTab 'gallery' '图库侧栏'
-        $launcher = Get-IrisTab 'open-palette' '命令面板'
+        $null = Get-IrisTab 'settings' '设置'
+        $launcher = Get-IrisFocus 'open-palette' '命令面板' $true
         if (!$privateMode) { $launcher = Test-ProfileSettings $launcher }
         Test-ProfilePlugins $launcher
         Test-IrisRange 'position' $target $false
@@ -276,8 +277,8 @@ def validate(pid, stage, output):
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
         settings = "palette-open_settings ControlType.Button 打开设置… focus=True"
-        expected.extend([time, "new-window ControlType.Button 新建窗口 focus=True",
-                         "gallery ControlType.Button 图库侧栏 focus=True", launcher])
+        expected.extend([time, launcher, "gallery ControlType.Button 图库侧栏 focus=True",
+                         "settings ControlType.Button 设置 focus=True", launcher])
         if not private:
             expected.extend([
                 panel, search, "text open_settings", settings,

@@ -277,8 +277,7 @@ RESTORE = r"""
     # Tab must reach the first normal button without a corrective SetFocus.
     Assert-IrisOwner $window
     if (!$m2 -or ![IrisProbe.Window]::PostKey($handle, $player.Id, 9)) { throw 'lost focus' }
-    $null = Get-IrisFocus 'open' '打开文件' $false
-    $null = Get-IrisTab 'transport' '暂停'
+    $null = Get-IrisFocus 'transport' '暂停' $false
     Test-Clock 'restored' 'playing'
 """
 
@@ -407,7 +406,6 @@ def validate(pid, hwnd, stage, output, previous=0):
     elif stage == "restore":
         group("我的预设", "right")
         expected.extend(("retired restore rejected", "retired personal rejected"))
-        button("open", "打开文件")
         button("transport", "暂停")
         clock("restored", "playing")
     else:

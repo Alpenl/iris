@@ -207,16 +207,6 @@ impl Inputs {
         self.navigation.source_path(session, profile, source_row)
     }
 
-    /// Vertical space occupied while presenting content. A failed single
-    /// item can also offer a retry when no photo is mounted.
-    pub(in crate::ui) fn bar_height(&self) -> f32 {
-        match self.navigation.batch.items() {
-            [] => 0.,
-            [only] if only.intent() == OpenIntent::Play => 0.,
-            _ => BAR_HEIGHT,
-        }
-    }
-
     pub(super) fn focused(&self, window: &Window) -> bool {
         [&self.previous, &self.next, &self.play]
             .iter()
@@ -286,7 +276,7 @@ impl Desktop {
         } else {
             self.check_contributions(window, cx);
             if focused {
-                window.focus(&self.open_focus, cx);
+                window.focus(self.entry_focus(), cx);
             }
             // A single explicit document or extensionless/unknown file (such as
             // an extensionless `%PDF-` file) enters the unified viewer plugin
@@ -349,7 +339,7 @@ impl Desktop {
             self.gallery.refresh_slideshow_buttons(window, cx);
         }
         if self.inputs.focused(window) {
-            window.focus(&self.open_focus, cx);
+            window.focus(self.entry_focus(), cx);
         }
         self.inputs.remount(cx);
         self.check_contributions(window, cx);
@@ -632,6 +622,9 @@ impl Desktop {
         // The player has already moved to a new generation. Never leave the
         // previous worker audible or its frame visible while a file check waits.
         self.prepare_request(&request, same_album, window, cx);
+        if self.inputs.focused(window) && !self.needs_input_bar() {
+            window.focus(self.entry_focus(), cx);
+        }
         self.transport_selected(id, explicit_user, cx);
         if verified.is_some() {
             self.begin_progress(request, verified, explicit_user, window, cx);
@@ -673,6 +666,80 @@ impl Desktop {
         }));
     }
 
+    /// The bar holds decisions about the opened files. An item that simply
+    /// plays needs none, as the title and the sidebar already name it.
+    fn needs_input_bar(&self) -> bool {
+        let rows = &self.inputs.navigation;
+        let Some(item) = rows.batch.items().get(rows.row) else {
+            return false;
+        };
+        item.intent() != OpenIntent::Play
+            || rows.can_select(&self.player)
+            || self.gallery.slideshow_active()
+            || self.software_offer(rows.row).is_some()
+            // The sidebar lists only media, so a mixed gesture reaches its
+            // documents from here.
+            || rows
+                .batch
+                .items()
+                .iter()
+                .any(|item| item.intent() == OpenIntent::Document)
+    }
+
+    /// Vertical space the bar takes from the stage.
+    pub(in crate::ui) fn input_bar_height(&self) -> f32 {
+        if self.needs_input_bar() {
+            BAR_HEIGHT
+        } else {
+            0.
+        }
+    }
+
+    fn input_state(&self, a: Appearance, viewers: bool) -> Option<(String, BadgeTone)> {
+        let rows = &self.inputs.navigation;
+        let item = rows.batch.items().get(rows.row)?;
+        let intent = item.intent();
+        let retry = intent == OpenIntent::Play && rows.can_select(&self.player);
+        Some(if self.software_offer(rows.row).is_some() {
+            let text = a.label("可恢复画面，恢复后暂停", "Restore video and stay paused");
+            (text.to_owned(), BadgeTone::Accent)
+        } else if intent == OpenIntent::Unknown && viewers {
+            let text = a.label("未知格式", "Unknown format");
+            (text.to_owned(), BadgeTone::Muted)
+        } else if retry {
+            let text = a.label("打开失败", "Open failed");
+            (text.to_owned(), BadgeTone::Accent)
+        } else if intent == OpenIntent::Play && self.player.phase() == Phase::Opening {
+            let text = a.label("正在打开", "Opening");
+            (text.to_owned(), BadgeTone::Muted)
+        } else if intent == OpenIntent::Unreadable {
+            (destination(intent, a), BadgeTone::Danger)
+        } else {
+            (destination(intent, a), BadgeTone::Muted)
+        })
+    }
+
+    /// Position, state and name of the current item among several. The bar
+    /// announces it while mounted and the title does otherwise.
+    fn input_label(&self, status: &str) -> String {
+        let rows = &self.inputs.navigation;
+        let items = rows.batch.items();
+        let title = items
+            .get(rows.row)
+            .and_then(|item| item.path())
+            .map(startup::file_title)
+            .unwrap_or_default();
+        format!("{}/{}  {}  {}", rows.row + 1, items.len(), status, title)
+    }
+
+    pub(in crate::ui) fn title_status(&self, a: Appearance) -> Option<String> {
+        if self.needs_input_bar() || self.inputs.navigation.batch.items().len() < 2 {
+            return None;
+        }
+        let (status, _) = self.input_state(a, false)?;
+        Some(self.input_label(&status))
+    }
+
     pub(super) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
@@ -691,31 +758,13 @@ impl Desktop {
             && self.can_review_viewers(cx);
         let can_select = viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
-        if self.inputs.bar_height() == 0. && !retry {
+        if !self.needs_input_bar() {
             return None;
         }
         let title = item.path().map(startup::file_title).unwrap_or_default();
         let recovery = self.software_offer(row);
-        let status = if recovery.is_some() {
-            a.label("可恢复画面，恢复后暂停", "Restore video and stay paused")
-                .to_owned()
-        } else if item.intent() == OpenIntent::Unknown && viewers {
-            a.label("未知格式", "Unknown format").to_owned()
-        } else if retry {
-            a.label("打开失败", "Open failed").to_owned()
-        } else if item.intent() == OpenIntent::Play && self.player.phase() == Phase::Opening {
-            a.label("正在打开", "Opening").to_owned()
-        } else {
-            destination(item.intent(), a)
-        };
-        let label = format!("{}/{}  {}  {}", row + 1, items.len(), status, title);
-        let status_tone = if recovery.is_some() || retry {
-            BadgeTone::Accent
-        } else if item.intent() == OpenIntent::Unreadable {
-            BadgeTone::Danger
-        } else {
-            BadgeTone::Muted
-        };
+        let (status, status_tone) = self.input_state(a, viewers)?;
+        let label = self.input_label(&status);
         let bar = div()
             .h(px(BAR_HEIGHT))
             .flex_none()

@@ -25,7 +25,8 @@ mod renderer;
 mod timeline;
 mod worker;
 
-pub use geometry::{VideoAspect, VideoLayout};
+pub use geometry::VideoLayout;
+pub use iris_core::VideoAspect;
 pub use landmarks::TimelineInfo;
 pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail};
 pub use worker::color::SourceColor;

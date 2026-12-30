@@ -44,7 +44,7 @@ class LibraryUIA(unittest.TestCase):
 
     def test_every_event_is_required_once_in_order_for_its_owner(self):
         records = None
-        for stage, count in zip(STAGES, (65, 36, 43), strict=True):
+        for stage, count in zip(STAGES, (67, 37, 47), strict=True):
             lines = report(stage).splitlines(keepends=True)
             self.assertEqual(len(lines), count)
             self.assertEqual(lines[2], "42 position ControlType.Slider 播放进度 0/1.5/10\n")

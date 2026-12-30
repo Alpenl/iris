@@ -193,29 +193,42 @@ impl Desktop {
         }
     }
 
-    fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) -> &'static str {
+    pub(in crate::ui) fn pinned(&self) -> bool {
+        self.placement.policy.pin == Pin::Always
+    }
+
+    /// The button shows the result itself, so only a refusal needs words.
+    pub(in crate::ui) fn press_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+            return;
+        }
+        if let Err(reason) = self.toggle_pin(window, cx) {
+            self.message = Some(reason);
+        }
+        cx.notify();
+    }
+
+    fn toggle_pin(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<&'static str, &'static str> {
         if !native::CAN_PIN {
-            return native::NO_PIN;
+            return Err(native::NO_PIN);
         }
         let next = self.placement.policy.pin.toggle();
-        match self
-            .placement
+        self.placement
             .pin
-            .set(window, next.wanted(self.placement.timed))
-        {
-            Ok(()) => {
-                self.placement.policy.pin = next;
-                if self.mode == crate::startup::Mode::Normal {
-                    cx.global_mut::<super::LayoutState>().edit_pin(next);
-                }
-                if next == Pin::Always {
-                    "此窗口已置顶"
-                } else {
-                    "已取消此窗口置顶"
-                }
-            }
-            Err(reason) => reason,
+            .set(window, next.wanted(self.placement.timed))?;
+        self.placement.policy.pin = next;
+        if self.mode == crate::startup::Mode::Normal {
+            cx.global_mut::<super::LayoutState>().edit_pin(next);
         }
+        Ok(if next == Pin::Always {
+            "此窗口已置顶"
+        } else {
+            "已取消此窗口置顶"
+        })
     }
 
     pub(in crate::ui) fn window_key(
@@ -235,9 +248,15 @@ impl Desktop {
         self.window_activity(window, cx);
         if was_hidden && name == "tab" && !m.alt && !m.control && !m.platform {
             let first = if m.shift {
-                &self.new_window_focus
+                self.titlebar_end(window)
+            } else if matches!(
+                self.player.phase(),
+                Phase::Playing | Phase::Paused | Phase::Ended
+            ) && !self.player.state().still_image
+            {
+                &self.toggle_focus
             } else {
-                &self.open_focus
+                self.entry_focus()
             };
             window.focus(first, cx);
             return true;
@@ -289,7 +308,9 @@ impl Desktop {
         match name {
             "f" => self.toggle_display(window, cx),
             "enter" => self.cycle_size(window, cx),
-            "t" => self.message = Some(self.toggle_pin(window, cx)),
+            "t" => {
+                self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|reason| reason));
+            }
             "f11" | "f12" if native::CAN_PRESENT => {
                 let index = usize::from(name == "f12");
                 if let Some(display) = displays(cx).get(index) {
@@ -322,9 +343,9 @@ impl Desktop {
             .tokens_for_titlebar(crate::platform::TITLE_HEIGHT);
         let y = f32::from(window.mouse_position().y);
         !window.is_window_hovered()
-            || (y > f32::from(t.titlebar_h) + self.inputs.bar_height()
+            || (y > f32::from(t.titlebar_h) + self.input_bar_height()
                 && y < f32::from(window.viewport_size().height)
-                    - crate::ui::TIMELINE_HEIGHT
+                    - crate::ui::timeline_height(t)
                     - f32::from(t.dock_h))
     }
 

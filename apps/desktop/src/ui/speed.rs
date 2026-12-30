@@ -1,7 +1,7 @@
 //! Per-window keyboard and menu state. Only Player changes a playback target.
 use super::{
     Desktop,
-    controls::command_button,
+    controls::{command_button, rate_label},
     kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant},
 };
 use gesture::{DELAY, Effect, Hold, Key, Ramp};
@@ -284,6 +284,7 @@ impl Desktop {
         let t = a.tokens();
         let rate = self.player.state().speed_percent;
         let speed = format!("{:.2}×", f64::from(rate) / 100.);
+        let shown = rate_label(rate);
         let open = self.speed.menu.is_some();
         let non_unity = rate != 100;
         let id = self.media.as_ref().map(|media| media.id());
@@ -294,7 +295,24 @@ impl Desktop {
             cx,
             move |view, window, cx| view.show_speed(id, window, cx),
         )
-        .aria_expanded(open);
+        .aria_expanded(open)
+        .tooltip(kit::tooltip_view(
+            t,
+            a.label("倍速 · 右键还原", "Speed · right-click to reset"),
+            None,
+        ))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, _, _, cx| {
+                if !view.modal_open()
+                    && !view.choosing
+                    && id.is_some_and(|id| view.player.is_current(id))
+                {
+                    view.perform(Action::SpeedPercent(100), cx);
+                }
+                cx.stop_propagation();
+            }),
+        );
         div()
             .id("playback-rate")
             .accessibility_id("playback-rate")
@@ -304,10 +322,10 @@ impl Desktop {
             .flex()
             .items_center()
             .child(
-                kit::style_mono_button(button, open || non_unity, non_unity, false, t)
+                kit::style_mono_button(button, open, false, false, t)
                     .px(px(7.))
-                    .when(open, |v| v.border_color(t.line_strong))
-                    .child(speed),
+                    .when(non_unity, |v| v.text_color(t.text))
+                    .child(shown),
             )
     }
 

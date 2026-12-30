@@ -23,7 +23,6 @@ enum Stage {
     Pausing,
     Measuring,
     Blue,
-    Open,
     Toggle,
     Editor(Instant),
     Return,
@@ -113,13 +112,6 @@ impl Trial {
                 println!("iris-probe: blue frame {r} {g} {b}");
                 let focus = view.focus.clone();
                 window.focus(&focus, cx);
-                press("tab", window, cx)?;
-                self.stage = Stage::Open;
-            }
-            Stage::Open => {
-                if !view.open_focus.is_focused(window) {
-                    return Err("missing open button focus");
-                }
                 press("tab", window, cx)?;
                 self.stage = Stage::Toggle;
             }

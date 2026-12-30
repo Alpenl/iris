@@ -205,13 +205,15 @@ SLIDESHOW = r"""
     $script:stage = 'gallery-expand'
     Assert-IrisOwner $trigger
     $disclosure.Expand()
-    $density = Get-IrisFocus 'gallery-density' '使用紧凑行高' $true
+    $menu = Get-IrisFocus 'gallery-more' '更多' $true
     $script:stage = 'gallery-expanded'
     $state = $disclosure.Current.ExpandCollapseState.ToString()
     if ($state -cne 'Expanded') { throw 'gallery did not expand' }
     Write-IrisNode $trigger ('state=' + $state)
-    Invoke-SlideButton 'gallery-density' $density
-    $null = Get-IrisFocus 'gallery-density' '使用舒适行高' $false
+    Invoke-SlideButton 'gallery-more' $menu
+    $rows = Get-IrisFocus 'gallery-rows' '列表' $true
+    Invoke-SlideButton 'gallery-rows' $rows
+    $null = Get-IrisFocus 'gallery-more' '更多' $false
     $null = Get-IrisFocus 'slides-interval' ($seconds + '5') $true
     $script:segment = 'mark-first'
     $mark = Get-IrisFocus 'slides-mark' '将选中照片设为轮播起点' $true
@@ -255,7 +257,7 @@ SLIDESHOW = r"""
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Send-IrisKey 13
     Test-IrisStatus 'slides-status' $one
-    $close = Get-IrisFocus 'gallery-close' '收起图库' $true
+    $close = Get-IrisFocus 'gallery-close' '收起侧栏' $true
     Invoke-SlideButton 'gallery-close' $close
     $null = Wait-Iris 'gallery-hidden' { !(Find-IrisNode 'gallery-list') }
     $script:stage = 'gallery-collapsed'
@@ -418,9 +420,10 @@ def validate(pid, nonce, output):
     button("gallery", "图库侧栏")
     picture(1, "R")
     expect("gallery ControlType.Button 图库侧栏 state=Collapsed")
-    button("gallery-density", "使用紧凑行高")
+    button("gallery-more", "更多")
     expect("gallery ControlType.Button 图库侧栏 state=Expanded")
-    button("gallery-density", "使用舒适行高")
+    button("gallery-rows", "列表")
+    button("gallery-more", "更多")
     interval(5)
     button("slides-mark", "将选中照片设为轮播起点")
     expect("slides-range ControlType.StatusBar 轮播起点 1 … observed")
@@ -431,7 +434,7 @@ def validate(pid, nonce, output):
     expect("slides-range ControlType.StatusBar 轮播选区 1–4 observed")
     button("slides-start", "按队列顺序轮播照片")
     expect("slides-status ControlType.StatusBar 1/3 · 轮播 observed")
-    button("gallery-close", "收起图库")
+    button("gallery-close", "收起侧栏")
     expect("gallery ControlType.Button 图库侧栏 state=Collapsed")
     expect("retired setup rejected")
     picture(1, "R")
