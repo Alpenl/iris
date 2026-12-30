@@ -1,6 +1,6 @@
 # 从对应源码离线复建桌面程序
 
-适用范围是 Windows x64 MSVC 和 macOS arm64、x86_64 的签名前 Rust 主程序。Windows 同时生成更新助手。只验包或解析 Cargo 依赖时无需目标平台的媒体库。这里没有发布、签名或安装步骤。
+适用范围是 Windows x64 MSVC、macOS arm64/x86_64 与 Linux x86_64 的签名前 Rust 主程序（以及 `iris-pdf-worker`；Windows 同时生成更新助手）。只验包或解析 Cargo 依赖时无需目标平台的媒体库。这里没有发布、签名或安装步骤。
 
 ## 先固定输入
 
@@ -26,7 +26,8 @@ python3 -I -B scripts/release/rebuild.py \
 | 参数 | 执行内容 | 额外准备 |
 | --- | --- | --- |
 | `--metadata` | 新建空 Cargo 主目录与构建目录，按锁离线解析全部特性。确认工作区和依赖实际来自解包目录。 | 按 `rust-toolchain.toml` 预装同版本的 Cargo、rustc 和目标标准库。当前为 1.100.0。 |
-| `--build --target macos-arm64 --sdk /path/to/sdk --sdk-manifest-sha256 "$SDK_MANIFEST_SHA256"` | 先执行上述依赖核对，再按 `package.py` 的发行编译参数离线构建，打印可执行文件的 SHA-256。 | 在目标系统上操作。另两个目标为 `macos-x86_64` 与 `windows-x86_64`。Windows 需 MSVC、Windows SDK 和 `rc.exe`，macOS 需 Xcode、命令行工具和匹配的系统 SDK。 |
+| `--build --target macos-arm64 --sdk /path/to/sdk --sdk-manifest-sha256 "$SDK_MANIFEST_SHA256"` | 先执行上述依赖核对，再按 `package.py` 的发行编译参数离线构建，打印可执行文件的 SHA-256。 | 在目标系统上操作。另两个需要 `--sdk` 的目标为 `macos-x86_64` 与 `windows-x86_64`。Windows 需 MSVC、Windows SDK 和 `rc.exe`，macOS 需 Xcode、命令行工具和匹配的系统 SDK。 |
+| `--build --target linux-x86_64`（可选附加 `--sdk` 与 `--sdk-manifest-sha256`） | 在 Linux x86_64 离线构建未签名的 `iris` 与 `iris-pdf-worker` 并打印 SHA-256，不附加 macOS 链接器参数。 | 省略 `--sdk` 时使用系统 `libmpv` 与 `pkg-config`；若传入 `--sdk`，须同时提供 `--sdk-manifest-sha256` 以核对清单、文件摘要、LGPL 配置及 ELF64 x86_64 `libmpv.so`。 |
 
 SDK 目录包含 `prefix/` 及 `compliance/`。传入独立保存的 `compliance/build-manifest.json` 摘要。按目标核对 `scripts/release/media-sdk-prebuilt.lock.json` 中的版本、地址和压缩包摘要，以及 `sources.lock.json` 中的源代码、许可证和工具链锁。使用未发布的同修订 SDK 候选时，先用 `fetch-media-sdk.py consume-candidate` 和来自该构建任务的独立摘要离线提取。复建会核对来源、目标、配置、头文件、库架构和文件清单。仅有媒体源码包或测试运行库无法完成这一步。
 

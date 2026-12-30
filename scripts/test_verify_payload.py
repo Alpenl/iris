@@ -246,10 +246,17 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(command[:4], ["cargo", "build", "--locked", "--release"])
         triple = command[command.index("--target") + 1]
         windows = "windows" in triple
+        linux = "linux" in triple
         self.assertEqual("iris-updater" in command, windows)
         self.assertIn("iris-pdf-worker", command)
-        self.assertIn("+crt-static" if windows else "headerpad_max_install_names", env["RUSTFLAGS"])
-        self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
+        if windows:
+            self.assertIn("+crt-static", env["RUSTFLAGS"])
+            self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
+        elif linux:
+            self.assertNotIn("RUSTFLAGS", env)
+        else:
+            self.assertIn("headerpad_max_install_names", env["RUSTFLAGS"])
+            self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
         output = self.out / "target" / triple / "release"
         output.mkdir(parents=True)
         for name in (("iris.exe", "iris-updater.exe", "iris-pdf-worker.exe") if windows else ("iris", "iris-pdf-worker")):
@@ -367,6 +374,98 @@ class RebuildTests(unittest.TestCase):
             link.unlink()
             if windows:
                 runtime.unlink()
+
+    def test_linux_build_omits_macos_linker_flag_and_supports_system_or_verified_sdk(self):
+        import package
+
+        # Wrong OS must be rejected without invoking Cargo.
+        for wrong_os in ("darwin", "win32"):
+            self.out = self.root / f"linux-wrong-{wrong_os}"
+            with (self.subTest(wrong_os=wrong_os), patch.object(sys, "platform", wrong_os),
+                  patch.object(rebuild.subprocess, "run", side_effect=self.fake_cargo) as run):
+                with self.assertRaisesRegex(ValueError, "target operating system"):
+                    rebuild.main(self.arguments() + ["--build", "--target", "linux-x86_64"])
+                self.assertEqual(run.call_count, 3)
+
+        # Missing paired SDK args or missing required SDK on macOS/Windows must exit 2.
+        for bad_extra in (
+            ["--build", "--target", "linux-x86_64", "--sdk", str(self.root / "sdk")],
+            ["--build", "--target", "linux-x86_64", "--sdk-manifest-sha256", "a" * 64],
+            ["--build", "--target", "macos-arm64"],
+            ["--build", "--target", "windows-x86_64"],
+            ["--target", "linux-x86_64"],
+        ):
+            self.out = self.root / "bad-args"
+            with (self.subTest(bad_extra=bad_extra), patch.object(sys, "stderr", io.StringIO()),
+                  self.assertRaises(SystemExit) as exc):
+                rebuild.main(self.arguments() + bad_extra)
+            self.assertEqual(exc.exception.code, 2)
+
+        # Linux system-libmpv offline build (no --sdk): omits macOS linker flag and MPV_LIB_DIR.
+        self.out = self.root / "linux-system"
+        buf = io.StringIO()
+        with (patch.object(sys, "platform", "linux"),
+              patch.object(rebuild.subprocess, "run", side_effect=self.fake_cargo) as run,
+              patch.object(sys, "stdout", buf)):
+            rebuild.main(self.arguments() + ["--build", "--target", "linux-x86_64"])
+            self.assertEqual(run.call_count, 4)
+            build_call = run.call_args
+            build_env = build_call.kwargs["env"]
+            self.assertNotIn("RUSTFLAGS", build_env)
+            self.assertNotIn("MPV_LIB_DIR", build_env)
+            self.assertNotIn("PKG_CONFIG_PATH", build_env)
+            self.assertIn("x86_64-unknown-linux-gnu", build_call.args[0])
+            self.assertNotIn("iris-updater", build_call.args[0])
+        out_text = buf.getvalue()
+        self.assertIn("  iris\n", out_text)
+        self.assertIn("  iris-pdf-worker\n", out_text)
+
+        # Linux verified --sdk build: sets MPV_LIB_DIR/PKG_CONFIG_PATH, keeps macOS linker flag absent.
+        sdk = self.root / "linux-sdk"
+        compliance = sdk / "compliance"
+        compliance.mkdir(parents=True)
+        (compliance / "sources.lock.json").write_bytes(self.media_lock)
+        lock = json.loads(self.media_lock)
+        lib = sdk / "prefix/lib"
+        lib.mkdir(parents=True)
+        header = sdk / "prefix/include/mpv/client.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"header")
+        so = lib / "libmpv.so.2"
+        # Minimal ELF64 little-endian x86_64 (EM_X86_64 = 0x003e) header.
+        elf_x64 = b"\x7fELF\x02\x01\x01" + bytes(11) + b"\x3e\x00" + bytes(44)
+        so.write_bytes(elf_x64)
+        manifest = dict(
+            schema=1,
+            target="linux-x86_64",
+            source_date_epoch=lock["source_date_epoch"],
+            sources={k: v for k, v in lock["sources"].items() if k in ("ffmpeg", "mpv")},
+            files=package.tree_hashes(sdk / "prefix"),
+            mpv=dict(gpl=False, libmpv=True, cplayer=False),
+            ffmpeg=dict(gpl=False, version3=False, nonfree=False, chromaprint=False, shared=True),
+        )
+        manifest_path = compliance / "build-manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.out = self.root / "linux-with-sdk"
+        with (patch.object(sys, "platform", "linux"),
+              patch.object(rebuild.subprocess, "run", side_effect=self.fake_cargo) as run):
+            rebuild.main(self.arguments() + [
+                "--build", "--target", "linux-x86_64",
+                "--sdk", str(sdk), "--sdk-manifest-sha256", payload.sha256(manifest_path),
+            ])
+            self.assertEqual(run.call_count, 4)
+            build_env = run.call_args.kwargs["env"]
+            self.assertNotIn("RUSTFLAGS", build_env)
+            self.assertEqual(build_env["MPV_LIB_DIR"], str(lib))
+            self.assertEqual(build_env["PKG_CONFIG_PATH"], str(lib / "pkgconfig"))
+            # Wrong ELF arch (e.g., aarch64 = 0x00b7) must fail closed.
+            so.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(11) + b"\xb7\x00" + bytes(44))
+            manifest["files"] = package.tree_hashes(sdk / "prefix")
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Wrong libmpv architecture"):
+                rebuild.build_unsigned(
+                    self.out / "source", self.lock, build_env, "linux-x86_64", sdk, payload.sha256(manifest_path)
+                )
 
 
 class VerifyPayload(unittest.TestCase):

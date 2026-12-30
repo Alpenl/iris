@@ -44,7 +44,13 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "scripts")]
 import macos_identity
 import thumbnails
 from next_install_layout import windows_imports, windows_system_library
-from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
+from package_manifest import (
+    AD_HOC_SIGNING,
+    CONTINUITY_SIGNING,
+    LINUX_RUST_TARGETS,
+    MACOS_RUST_TARGETS,
+    RUST_TARGETS,
+)
 from plugin_runtime import verify_runtime_receipt
 from rebuild import VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, verify_notices, verify_vendor_archive
 from run_evidence import COMMIT, source_state
@@ -1324,16 +1330,29 @@ def verify_sdk_inputs(prefix, manifest):
 
 def release_build_command(target, prefix, env):
     """Use identical compiler and linker settings for preparation and offline comparison."""
-    env["MPV_LIB_DIR"] = str(prefix / "lib")
-    env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+    if prefix is not None:
+        env["MPV_LIB_DIR"] = str(prefix / "lib")
+        env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+    else:
+        env.pop("MPV_LIB_DIR", None)
+        env.pop("PKG_CONFIG_PATH", None)
     cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris", "-p", "iris-pdf-worker"]
     if target == RUST_TARGETS["windows-x86_64"]:
+        if prefix is None:
+            raise ValueError("Windows release builds require a verified media SDK prefix")
         # Avoid shipping an untracked VCRUNTIME DLL and strip the host PDB path.
         env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
         cmd += ["-p", "iris-updater", "--bins"]
-    else:
+    elif target in MACOS_RUST_TARGETS.values():
+        if prefix is None:
+            raise ValueError("macOS release builds require a verified media SDK prefix")
         # Header padding is required for install_name_tool to rewrite load commands.
         env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
+    elif target in LINUX_RUST_TARGETS.values():
+        # Linux GNU ld / lld does not accept macOS ld64's -headerpad_max_install_names.
+        env.pop("RUSTFLAGS", None)
+    else:
+        raise ValueError(f"Unsupported release build target: {target}")
     return cmd
 
 

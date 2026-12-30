@@ -7,6 +7,7 @@
 
 mod engine;
 mod journal;
+pub mod local;
 mod packages;
 pub mod status;
 
@@ -14,6 +15,7 @@ pub use engine::{
     Action, Authorization, Data, Delta, Digest, Failure, Health, Launcher, Mode, Package, Pair,
     Policy, Program, Readiness, Request, Result, Startup,
 };
+pub use local::LocalLauncher;
 pub use packages::{Artifacts, Feed, Offer, Release, Signed, Staged, Target};
 
 use engine::{Source, State};

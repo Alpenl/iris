@@ -16,7 +16,7 @@ import tomllib
 from typing import BinaryIO
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
-from package_manifest import RUST_TARGETS
+from package_manifest import LINUX_RUST_TARGETS, RUST_TARGETS
 from run_evidence import parse_evidence_json
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -341,28 +341,69 @@ def verify_metadata(source, lock, env):
     print(f"Resolved {len(members)} workspace members and {len(registry)} local registry packages offline")
 
 
-def build_unsigned(source, lock, env, target, sdk, digest):
+def _verify_linux_sdk_inputs(sdk: Path, target: str, manifest: dict) -> None:
     import package
 
-    windows = target == "windows-x86_64"
-    if sys.platform != ("win32" if windows else "darwin"):
-        raise ValueError("Rebuild on the target operating system")
-    compliance = sdk / "compliance"
-    path = compliance / "build-manifest.json"
-    media = source / "scripts/release/sources.lock.json"
-    if (compliance / media.name).read_bytes() != media.read_bytes():
-        raise ValueError("SDK source lock mismatch")
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1 or manifest.get("target") != target:
+        raise RuntimeError(f"Wrong build-manifest schema or target for {target}")
     prefix = sdk / "prefix"
-    # The original SDK consumer already enforces target-specific sources, file inventory,
-    # license flags and PE/Mach-O architecture without loading any candidate library.
-    recipe = runpy.run_path(str(Path(__file__).with_name("fetch-media-sdk.py")))
-    if prefix.is_symlink() or any(p.is_symlink() and not p.resolve().is_relative_to(prefix)
-                                  for p in prefix.rglob("*")):
-        raise ValueError("SDK link escapes its prefix")
-    with _checked_file(path, digest) as stream:
-        manifest = parse_evidence_json(stream.read())
-        package.media_source(compliance, manifest, lock_path=media)
-        recipe["_verify_build_inputs"](sdk, target)
+    package.verify_sdk_inputs(prefix, manifest)
+    actual_files = {}
+    for entry in prefix.rglob("*"):
+        if entry.is_symlink() and not entry.is_file():
+            raise RuntimeError(f"Invalid archive link: {entry.name}")
+        if entry.is_file():
+            actual_files[entry.relative_to(prefix).as_posix()] = package.sha(entry)
+    if actual_files != manifest.get("files") or "include/mpv/client.h" not in actual_files:
+        raise RuntimeError(f"Candidate SDK files differ from the build-manifest or are incomplete for {target}")
+    libraries = sorted(
+        p for p in prefix.glob("lib/libmpv.so*")
+        if p.is_file() and not p.is_symlink()
+    )
+    if len(libraries) != 1:
+        raise RuntimeError(f"Expected one libmpv shared library for {target}")
+    # Inspect the ELF64 little-endian x86_64 header without loading candidate code.
+    with libraries[0].open("rb") as library:
+        header = library.read(20)
+    if len(header) < 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+        raise RuntimeError(f"Wrong libmpv architecture for {target}")
+
+
+def build_unsigned(source, lock, env, target, sdk=None, digest=None):
+    import package
+
+    if target not in RUST_TARGETS:
+        raise ValueError(f"Unsupported rebuild target: {target}")
+    windows = target == "windows-x86_64"
+    linux = target in LINUX_RUST_TARGETS
+    expected_platform = "win32" if windows else ("linux" if linux else "darwin")
+    if sys.platform != expected_platform:
+        raise ValueError("Rebuild on the target operating system")
+    if (sdk is None) != (digest is None):
+        raise ValueError("--sdk and --sdk-manifest-sha256 must be supplied together")
+    if not linux and sdk is None:
+        raise ValueError("--build requires --sdk and --sdk-manifest-sha256 for this target")
+    prefix = None
+    if sdk is not None:
+        compliance = sdk / "compliance"
+        path = compliance / "build-manifest.json"
+        media = source / "scripts/release/sources.lock.json"
+        if (compliance / media.name).read_bytes() != media.read_bytes():
+            raise ValueError("SDK source lock mismatch")
+        prefix = sdk / "prefix"
+        if prefix.is_symlink() or any(p.is_symlink() and not p.resolve().is_relative_to(prefix)
+                                      for p in prefix.rglob("*")):
+            raise ValueError("SDK link escapes its prefix")
+        with _checked_file(path, digest) as stream:
+            manifest = parse_evidence_json(stream.read())
+            package.media_source(compliance, manifest, lock_path=media)
+            if linux:
+                _verify_linux_sdk_inputs(sdk, target, manifest)
+            else:
+                # The original SDK consumer already enforces target-specific sources, file inventory,
+                # license flags and PE/Mach-O architecture without loading any candidate library.
+                recipe = runpy.run_path(str(Path(__file__).with_name("fetch-media-sdk.py")))
+                recipe["_verify_build_inputs"](sdk, target)
     triple = RUST_TARGETS[target]
     command = package.release_build_command(triple, prefix, env)
     subprocess.run([*command, "--offline"], check=True, cwd=source, env=env)
@@ -388,7 +429,15 @@ def main(argv=None):
     parser.add_argument("--sdk-manifest-sha256")
     parser.add_argument("--target", choices=RUST_TARGETS)
     args = parser.parse_args(argv)
-    if any((v is not None) != args.build for v in (args.target, args.sdk, args.sdk_manifest_sha256)):
+    if not args.build:
+        if any(v is not None for v in (args.target, args.sdk, args.sdk_manifest_sha256)):
+            parser.error("--target, --sdk and --sdk-manifest-sha256 require --build")
+    elif args.target is None:
+        parser.error("--build requires --target")
+    elif args.target in LINUX_RUST_TARGETS:
+        if (args.sdk is None) != (args.sdk_manifest_sha256 is None):
+            parser.error("--sdk and --sdk-manifest-sha256 must be supplied together")
+    elif args.sdk is None or args.sdk_manifest_sha256 is None:
         parser.error("--build requires --sdk, --sdk-manifest-sha256 and --target together")
     output = args.output.parent.resolve() / args.output.name
     lock = restore_sources(args.iris_source, args.iris_sha256, args.rust_source, args.rust_sha256, output)
@@ -396,7 +445,8 @@ def main(argv=None):
         env = _build_environment(output)
         verify_metadata(output / "source", lock, env)
         if args.build:
-            build_unsigned(output / "source", lock, env, args.target, args.sdk.resolve(), args.sdk_manifest_sha256)
+            sdk = args.sdk.resolve() if args.sdk is not None else None
+            build_unsigned(output / "source", lock, env, args.target, sdk, args.sdk_manifest_sha256)
 
 
 if __name__ == "__main__":

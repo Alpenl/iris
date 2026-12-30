@@ -224,4 +224,201 @@ mod tests {
         assert!(committed.contains("preserve=current-work") && committed.contains("no-downgrade"));
         assert!(!committed.contains("uncommitted"));
     }
+
+    #[test]
+    fn control_query_reads_real_local_launcher_states_while_staying_offline() {
+        use iris_updater::recovery::{
+            Coordinator, Feed, LocalLauncher, Package, Pair, Program, Readiness, Release, Signed,
+            Target,
+        };
+
+        // Disposable synthetic Ed25519 test vector for `iris-next-control-query-fixture-v1`.
+        // Never participates in any product feed or signing workflow.
+        const TEST_PUBKEY: [u8; 32] = [
+            244, 186, 49, 86, 191, 133, 48, 35, 235, 108, 162, 49, 93, 143, 48, 163, 237, 200, 185,
+            53, 35, 168, 97, 8, 63, 200, 158, 106, 167, 233, 247, 162,
+        ];
+        const TEST_BODY: &[u8] = b"iris-next-control-query-fixture-v1";
+        const TEST_SIG: &[u8] =
+            b"JohmCeHZCo7aSbftDHRsmlI6WY/xWBWf+9mm2PCDvcJFuA6tf41CKDs4tyLm9w5+VFvFkm9zv28alJRW0dhWCA==";
+        const FEED_URL: &str =
+            "https://github.com/fixture/next/releases/download/next-v1/feed.json";
+        const READY: Readiness = Readiness {
+            confirmed: true,
+            playback_stopped: true,
+            drafts_saved: true,
+            jobs_resolved: true,
+        };
+
+        let (platform, arch, install_type) = if cfg!(windows) {
+            ("windows", "x86_64", "windows-zip")
+        } else if cfg!(target_os = "linux") {
+            ("linux", "x86_64", "linux-appimage")
+        } else if cfg!(target_arch = "x86_64") {
+            ("macos", "x86_64", "macos-app")
+        } else {
+            ("macos", "arm64", "macos-app")
+        };
+        let target = Target {
+            app_id: "io.github.alpenl.iris-next.dev".into(),
+            channel: "dev".into(),
+            platform: platform.into(),
+            arch: arch.into(),
+            install_type: install_type.into(),
+            repository: "fixture/next".into(),
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut local = LocalLauncher::new(&root).unwrap();
+        let p1 = local.seed_program(4, &[("iris", b"v1-player")]).unwrap();
+        let d1 = local
+            .seed_profile(10, 1, 1, &[("bookmarks.tsv", b"saved")])
+            .unwrap();
+        let pair1 = Pair {
+            program: p1,
+            data: d1,
+        };
+
+        let v2_zip = root.join("v8-full.zip");
+        LocalLauncher::build_full_zip(&v2_zip, &[("iris", b"v2-player")]).unwrap();
+        let v2_tree = {
+            let td = tempfile::tempdir().unwrap();
+            let dir = td.path().canonicalize().unwrap();
+            std::fs::write(dir.join("iris"), b"v2-player").unwrap();
+            LocalLauncher::measure_program_tree(&dir).unwrap()
+        };
+        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
+        let full_pkg: Package = LocalLauncher::file_package(&full_url, &v2_zip).unwrap();
+        local.register_package(&full_url, v2_zip);
+
+        let control_dir = local.control_dir();
+        let query = || Query::Control {
+            directory: &control_dir,
+            channel: &target.channel,
+            install_type: &target.install_type,
+            repository: &target.repository,
+        };
+
+        // 1. While Coordinator holds the exclusive lock, Query::Control fails closed as NotReady.
+        let coord = Coordinator::initialize(
+            &control_dir,
+            target.clone(),
+            Mode::Online,
+            pair1,
+            &mut local,
+        )
+        .unwrap();
+        assert_eq!(
+            report(query()).unwrap_err(),
+            "update record in use, retry after the other operation finishes"
+        );
+        drop(coord);
+
+        // 2. Selected state (initial clean pair, retained=false).
+        let selected = report(query()).unwrap();
+        for expected in [
+            "offline read-only",
+            "automatic-check=stopped",
+            "check-now=stopped",
+            "download=stopped",
+            "install=blocked",
+            "selected=4",
+            "data-format=1",
+            "retained=false",
+            "phase=selected",
+            "recovery=blocked",
+        ] {
+            assert!(selected.contains(expected), "{expected} not in {selected}");
+        }
+
+        // 3. Interrupted Trial state (probe fails before commit -> Trial(8) persisted).
+        let feed = Feed {
+            policy: Policy::PreDownload,
+            pinned_url: FEED_URL,
+            next_keys: &[TEST_PUBKEY],
+        };
+        let signed = || Signed {
+            source_url: FEED_URL,
+            bytes: TEST_BODY,
+            signature: TEST_SIG,
+        };
+        let make_release = || Release {
+            target: target.clone(),
+            program: Program {
+                sequence: 8,
+                tree: v2_tree,
+            },
+            data_format: 2,
+            full: Package {
+                url: full_pkg.url.clone(),
+                size: full_pkg.size,
+                sha256: full_pkg.sha256,
+            },
+            delta: None,
+        };
+        let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
+        let offer = coord
+            .check(
+                &feed,
+                Request::DownloadNow,
+                signed(),
+                |_| Ok(make_release()),
+                &mut local,
+            )
+            .unwrap();
+        let staged = coord.stage(offer, &mut local).unwrap();
+        local.set_probe_failure(Some(Failure::Unhealthy));
+        assert_eq!(
+            coord.install(staged, READY, &mut local).err(),
+            Some(Failure::Unhealthy)
+        );
+        drop(coord);
+
+        let trial = report(query()).unwrap();
+        for expected in [
+            "offline read-only",
+            "selected=4",
+            "data-format=1",
+            "retained=false",
+            "phase=trial uncommitted=8 preserve=selected-pair",
+            "recovery=blocked",
+        ] {
+            assert!(trial.contains(expected), "{expected} not in {trial}");
+        }
+
+        // 4. Resume clears Trial, then healthy install commits (retained=true, no-downgrade).
+        local.set_probe_failure(None);
+        let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
+        coord.resume(&mut local).unwrap();
+        let offer = coord
+            .check(
+                &feed,
+                Request::DownloadNow,
+                signed(),
+                |_| Ok(make_release()),
+                &mut local,
+            )
+            .unwrap();
+        let staged = coord.stage(offer, &mut local).unwrap();
+        coord.install(staged, READY, &mut local).unwrap();
+        drop(coord);
+
+        let committed = report(query()).unwrap();
+        for expected in [
+            "offline read-only",
+            "automatic-check=stopped",
+            "install=blocked",
+            "selected=8",
+            "data-format=2",
+            "retained=true",
+            "phase=committed preserve=current-work no-downgrade",
+            "recovery=blocked",
+        ] {
+            assert!(
+                committed.contains(expected),
+                "{expected} not in {committed}"
+            );
+        }
+    }
 }
