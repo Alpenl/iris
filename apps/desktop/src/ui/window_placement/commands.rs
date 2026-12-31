@@ -5,7 +5,7 @@ use super::idle::{Hidden, Zones};
 use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
 use gpui::{
     Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseExitEvent, MouseMoveEvent,
-    Styled, Window, canvas, px,
+    MouseUpEvent, Pixels, Point, Styled, Window, canvas, px,
 };
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
@@ -528,27 +528,29 @@ impl Desktop {
         canvas(
             |_, _, _| (),
             move |_, (), window, _| {
-                let moved = view.clone();
+                let [moved, released] = [view.clone(), view.clone()];
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let size = window.viewport_size();
-                        let at = event.position;
-                        let inside = at.x >= px(0.)
-                            && at.y >= px(0.)
-                            && at.x <= size.width
-                            && at.y <= size.height;
                         let pressed = event.pressed_button.is_some();
-                        let _ = moved.update(cx, |view, cx| {
-                            view.pointer_moved(inside, pressed, window, cx);
-                        });
+                        let at = Some(event.position);
+                        let _ = moved
+                            .update(cx, |view, cx| view.pointer_moved(at, pressed, window, cx));
                     }
                 });
+                // The pointer may stay where a drag ended.
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let at = Some(event.position);
+                        let _ = released
+                            .update(cx, |view, cx| view.pointer_moved(at, false, window, cx));
+                    }
+                });
+                // Leaving does not change the last position the window knows.
                 window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let pressed = event.pressed_button.is_some();
-                        let _ = view.update(cx, |view, cx| {
-                            view.pointer_moved(false, pressed, window, cx);
-                        });
+                        let _ = view
+                            .update(cx, |view, cx| view.pointer_moved(None, pressed, window, cx));
                     }
                 });
             },
@@ -559,11 +561,15 @@ impl Desktop {
 
     fn pointer_moved(
         &mut self,
-        inside: bool,
+        at: Option<Point<Pixels>>,
         pressed: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let size = window.viewport_size();
+        let inside = at.is_some_and(|at| {
+            at.x >= px(0.) && at.y >= px(0.) && at.x <= size.width && at.y <= size.height
+        });
         self.placement.chrome.pointer(inside, pressed);
         self.window_activity(window, cx);
     }

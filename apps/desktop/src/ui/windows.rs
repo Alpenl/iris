@@ -1062,6 +1062,64 @@ impl Desktop {
     }
 }
 
+/// Send one pointer step the way the platform does, without the real pointer.
+#[cfg(feature = "devtools")]
+fn send_pointer(
+    step: &str,
+    held: &mut Option<gpui::MouseButton>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let modifiers = gpui::Modifiers::default();
+    let position = window.mouse_position();
+    let button = gpui::MouseButton::Left;
+    let event = match step {
+        "down" => {
+            *held = Some(button);
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            })
+        }
+        "up" => {
+            *held = None;
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+            })
+        }
+        "exit" => gpui::PlatformInput::MouseExited(gpui::MouseExitEvent {
+            position,
+            pressed_button: *held,
+            modifiers,
+        }),
+        _ => {
+            let Some((Ok(x), Ok(y))) = step
+                .split_once(',')
+                .map(|(x, y)| (x.parse::<f32>(), y.parse::<f32>()))
+            else {
+                return;
+            };
+            let y = if y < 0. {
+                f32::from(window.viewport_size().height) + y
+            } else {
+                y
+            };
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(x), px(y)),
+                pressed_button: *held,
+                modifiers,
+            })
+        }
+    };
+    window.dispatch_event(event, cx);
+}
+
 #[cfg(feature = "devtools")]
 fn schedule_dev_snapshot(
     root: &Entity<Desktop>,
@@ -1176,6 +1234,9 @@ fn schedule_dev_snapshot(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(if has_media { 900 } else { 400 });
+    // `x,y` moves there (a negative y counts from the bottom), `down` and `up`
+    // press and release, `exit` leaves the window and `rest` waits.
+    let pointer = std::env::var("IRIS_DEV_SNAPSHOT_POINTER").unwrap_or_default();
     let keep_open = std::env::var_os("IRIS_DEV_SNAPSHOT_KEEP_OPEN").is_some_and(|v| v == "1");
     let Some(handle) = window.window_handle().downcast::<Desktop>() else {
         return;
@@ -1224,6 +1285,20 @@ fn schedule_dev_snapshot(
         cx.background_executor()
             .timer(std::time::Duration::from_millis(delay_ms))
             .await;
+        let mut held = None;
+        for step in pointer.split_whitespace() {
+            let pause = if step == "rest" { 5000 } else { 60 };
+            cx.update(|cx| {
+                // The listeners update the view, so it must not be borrowed here.
+                let any = gpui::AnyWindowHandle::from(handle);
+                let _ = any.update(cx, |_, window, cx| {
+                    send_pointer(step, &mut held, window, cx);
+                });
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(pause))
+                .await;
+        }
         let mut settings_capture = None;
         if let Some(panel_kind) = panel.as_deref() {
             if panel_kind == "settings" {
