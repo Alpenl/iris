@@ -24,6 +24,7 @@ use std::{
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 
+mod notes;
 mod playback;
 mod preferences;
 #[cfg(feature = "devtools")]
@@ -70,6 +71,7 @@ struct Windows {
     plugin_center: Option<Entity<PluginCenter>>,
     settings: Option<SettingsHost>,
     settings_opening: bool,
+    notes: Option<notes::Host>,
     bridge: settings_bridge::BridgeState,
     // Native destruction can remove the GPUI root before the close observer
     // runs. Hold each owner only through its own worker's last join.
@@ -388,7 +390,6 @@ pub fn launch(
                 let settings = windows.settings.take();
                 let failed = windows.cleanup_failed;
                 let history = windows.history.take();
-                windows.profile = None;
                 windows.edits = None;
                 let plugins = windows.plugin_center.take();
                 let owners = std::mem::take(&mut windows.owners);
@@ -402,6 +403,9 @@ pub fn launch(
                     .into_values()
                     .filter_map(|owner| owner.update(cx, Desktop::shutdown))
                     .collect();
+                // A closing player can still leave text behind for the notes.
+                let notes = Windows::finish_notes(cx);
+                cx.global_mut::<Windows>().profile = None;
                 let executor = cx.background_executor().clone();
                 let runner =
                     plugins.map(|center| center.update(cx, |center, _| center.take_runner()));
@@ -429,11 +433,17 @@ pub fn launch(
                 });
                 async move {
                     let released = join_all(tasks).await.into_iter().all(|r| r.is_ok());
+                    let stored = match notes {
+                        Some(notes) => notes.await,
+                        None => true,
+                    };
                     // Final checkpoints retain their authorization until the
                     // last window's progress and playback tasks have finished.
                     drop(history);
                     let windows = if failed || !released {
                         Err("window shutdown failed")
+                    } else if !stored {
+                        Err("notes were not stored")
                     } else {
                         Ok(())
                     };
@@ -705,6 +715,7 @@ impl Windows {
                         if origin.is_none() {
                             cx.activate(true);
                         }
+                        Self::refocus_notes(cx);
                     }
                     Err(_) => {
                         if let Some(origin) = origin {
@@ -937,6 +948,10 @@ impl Windows {
                 return;
             }
         }
+        if Self::notes_closed(id, cx) {
+            Self::quit_if_idle(cx);
+            return;
+        }
         let Some(owner) = cx.global::<Self>().owners.get(&id).cloned() else {
             return;
         };
@@ -956,12 +971,19 @@ impl Windows {
         .detach();
     }
 
+    fn idle(&self) -> bool {
+        self.opening == 0 && self.owners.is_empty()
+    }
+
     fn quit_if_idle(cx: &mut App) {
-        let should_quit = {
-            let windows = cx.global::<Self>();
-            windows.opening == 0 && windows.owners.is_empty()
-        };
-        if should_quit {
+        if cx.global::<Self>().idle() && !Self::leave_notes(cx, Self::finish_if_idle) {
+            Self::finish_if_idle(cx);
+        }
+    }
+
+    fn finish_if_idle(cx: &mut App) {
+        // A window may have opened while the notes were being stored.
+        if cx.global::<Self>().idle() {
             if let Some(settings) = cx.global_mut::<Self>().settings.take() {
                 let _ = settings.handle.update(cx, |view, window, cx| {
                     view.forget_appearance(window, cx);
@@ -1043,6 +1065,19 @@ impl Desktop {
     }
 
     pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle().downcast::<Self>();
+        let waits = Windows::leave_notes(cx, move |cx| {
+            let gone = handle.is_none_or(|handle| handle.update(cx, Self::quit).is_err());
+            if gone {
+                Windows::quit_any(cx);
+            }
+        });
+        if !waits {
+            self.quit(window, cx);
+        }
+    }
+
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let windows = cx.global_mut::<Windows>();
         if windows.quitting {
             return;

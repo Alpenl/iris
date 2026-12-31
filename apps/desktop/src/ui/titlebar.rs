@@ -468,7 +468,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let width = f32::from(window.viewport_size().width);
+        let width = f32::from(if self.gallery.over_picture {
+            self.gallery.stage(window).width
+        } else {
+            window.viewport_size().width
+        });
         let narrow = kit::compact(width, a);
         let sidebar_right = self.gallery.dock.right;
         let show_brand = !narrow && width >= 560.;

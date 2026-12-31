@@ -179,6 +179,7 @@ impl Desktop {
         let Some(now) = output(window, cx) else {
             return;
         };
+        let w = w + self.notes_width(window);
         let current = rect(window.bounds());
         let planned = Rect::new(
             current.x + (current.w - w) * 0.5,
@@ -511,7 +512,9 @@ impl Desktop {
         !self.chrome_over_picture(window)
             // Keep the bars while the keyboard moves through them. A button
             // that was merely clicked also has the focus, but needs no bars.
-            || (window.last_input_was_keyboard() && !self.focus.is_focused(window))
+            || (window.last_input_was_keyboard()
+                && !self.focus.is_focused(window)
+                && !self.notes.typing())
             || self.modal_open()
             || self.choosing
             || self.player.phase() == Phase::Closed
@@ -529,7 +532,7 @@ impl Desktop {
         };
         let pointer = window.mouse_position();
         let [left, right] = self.gallery.dock_sides(window);
-        let width = f32::from(window.viewport_size().width);
+        let width = f32::from(self.gallery.stage(window).width);
         let x = f32::from(pointer.x);
         let mut hidden = self.placement.chrome.hidden(
             f32::from(pointer.y),

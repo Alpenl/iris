@@ -167,7 +167,7 @@ impl Desktop {
         let t = a.tokens();
         let entries = self.gallery_photo_entries();
         let [left, right] = self.gallery.insets(window);
-        let stage_w = (f32::from(window.viewport_size().width) - left - right).max(CELL_W);
+        let stage_w = (f32::from(self.gallery.stage(window).width) - left - right).max(CELL_W);
         let cols = grid_columns(stage_w);
         let row_count = entries.len().div_ceil(cols);
         let cursor = grid.cursor.min(entries.len().saturating_sub(1));

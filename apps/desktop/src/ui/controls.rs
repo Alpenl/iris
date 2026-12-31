@@ -566,7 +566,8 @@ impl Desktop {
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
         let [over_left, over_right] = self.gallery.dock_sides(window);
-        let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
+        let width =
+            f32::from(self.gallery.stage(window).width) - left - right - over_left - over_right;
         let width = if self.dock_floating {
             width.min(FLOATING_DOCK_MAX_W)
         } else {
@@ -922,6 +923,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.photo.picking() && key.keystroke.key == "escape" {
+            self.stop_picking(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.transport_key(key, window, cx) {
             return;
         }
@@ -934,6 +940,10 @@ impl Desktop {
         let closing = modifiers == gpui::Modifiers::secondary_key(cx)
             && matches!(stroke.key.as_str(), "q" | "w");
         if !closing && self.player.phase() == Phase::Closed {
+            return;
+        }
+        // What a note leaves unused is still not meant for the player.
+        if !closing && !self.modal_open() && self.notes_focused(window, cx) {
             return;
         }
         if !closing {

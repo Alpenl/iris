@@ -8,7 +8,7 @@ mod preview;
 mod store;
 mod view;
 
-pub(in crate::ui) use host::Capture;
+pub(in crate::ui) use host::{Capture, Piece};
 pub(in crate::ui) use view::{NotesView, NotesWindow};
 
 use iris_app::resume::{MediaKey, PointLink, TimeLink};

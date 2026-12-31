@@ -599,6 +599,7 @@ impl Windows {
             .into_iter()
             .filter_map(|handle| handle.downcast::<Desktop>())
             .collect();
+        Self::restyle_notes(prefs, cx);
         for handle in targets {
             let _ = handle.update(cx, |view, window, cx| {
                 if view.mode != Mode::Normal {

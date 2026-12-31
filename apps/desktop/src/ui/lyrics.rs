@@ -149,7 +149,7 @@ impl Desktop {
         };
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let size = window.viewport_size();
+        let size = self.gallery.stage(window);
         let layout = CardLayout::new(f32::from(size.width), f32::from(size.height), t.ui_scale);
         let s = layout.scale;
         let title = song.title.as_deref().unwrap_or(&self.title);

@@ -13,7 +13,7 @@ fn set(map: &mut Keymap, cmd: Command, content: Content, key: &str) {
 
 #[test]
 fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable() {
-    assert_eq!(Command::ALL.len(), 100);
+    assert_eq!(Command::ALL.len(), 103);
     for host in [Host::Mac, Host::Other] {
         for (scheme, directory, info, aspect, volume, frame, next) in [
             (Scheme::Iris, "tab", "i", "c", "up", ".", "pagedown"),

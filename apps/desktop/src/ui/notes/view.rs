@@ -78,6 +78,8 @@ impl NotesView {
     }
     /// A new note quoting a passage selected in the document viewer.
     pub fn annotate(&mut self, _excerpt: String, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Take in text that would otherwise be lost, unchanged and without focus.
+    pub fn keep(&mut self, _text: String, _cx: &mut Context<Self>) {}
     /// Say why the host could not do what was asked.
     pub fn report(&mut self, _message: &'static str, _cx: &mut Context<Self>) {}
     /// Moments of `media` pointed at by the open note, for the timeline.
