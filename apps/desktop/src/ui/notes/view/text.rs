@@ -215,16 +215,6 @@ pub(super) fn file_name(title: &str, blank: &str) -> String {
     format!("{}.zip", if name.is_empty() { blank } else { name })
 }
 
-pub(super) fn clock(at: Duration) -> String {
-    let s = at.as_secs();
-    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
 pub(super) fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -257,7 +247,7 @@ mod tests {
     fn insertions_use_the_shared_link_format() {
         let a = "a".repeat(64);
         let at = Duration::from_millis(3_723_045);
-        let time = format!("[01:02:03.045](#t=3723045&media={a})");
+        let time = format!("[1:02:03](#t=3723045&media={a})");
         assert_eq!(piece(&Piece::Time(at), ""), format!("{time} "));
 
         let sha = "b".repeat(64);

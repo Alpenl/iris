@@ -538,7 +538,7 @@ fn active_editor_rejects_a_moved_caret_and_keeps_both_sides_of_a_utf8_insert() {
     draft.markdown.pop();
     let revision = draft.insert(&mut db, target, 3, item()).unwrap();
     assert_eq!(draft.append_target(&db).unwrap().revision, revision);
-    assert!(draft.markdown.starts_with("前\n\n[00:00:00.325]"));
+    assert!(draft.markdown.starts_with("前\n\n[00:00](#t=325&"));
     assert!(draft.markdown.ends_with("★\n\n后"));
     assert_eq!(
         draft.insert(&mut db, target, 3, item()),

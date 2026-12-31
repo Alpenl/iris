@@ -1,7 +1,7 @@
 //! Photo marks, document bindings and the existing Iris Markdown references.
 use crate::{
     Action,
-    history::{PointLink, TimeLink, valid_digest},
+    history::{PointLink, TimeLink, clock, valid_digest},
     library::{MediaKey, ProfileId},
 };
 use std::{collections::BTreeSet, ops::Range, time::Duration};
@@ -251,14 +251,9 @@ impl Addition {
         if target.media?.profile != target.profile || !valid_digest(at.media.as_deref()?) {
             return None;
         }
-        let ms = at.position_ms;
-        let mut body = format!(
-            "[{:02}:{:02}:{:02}.{:03}]({at})",
-            ms / 3_600_000,
-            ms / 60_000 % 60,
-            ms / 1000 % 60,
-            ms % 1000
-        );
+        // The label is for reading. The link keeps the exact moment.
+        let label = clock(Duration::from_millis(at.position_ms));
+        let mut body = format!("[{label}]({at})");
         match self {
             Self::Highlight(_) => body.push_str(" ★"),
             Self::Frame { .. } => {
@@ -704,7 +699,7 @@ mod tests {
             std::slice::from_ref(&at)
         );
         assert_eq!(References::read(&combined).frames().count(), 0);
-        assert!(quoted.starts_with("[00:01:10.014]"));
+        assert!(quoted.starts_with("[01:10](#t=70014&"));
         let frame = Addition::Frame { at, jpeg: vec![] };
         assert!(frame.fragment(target, Some("../../escape")).is_none());
         let body = frame.fragment(target, Some(&digest)).unwrap();

@@ -197,6 +197,17 @@ impl TimeLink {
     }
 }
 
+/// `12:41`, or `1:12:41` from the first hour on.
+pub fn clock(at: Duration) -> String {
+    let s = at.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 impl fmt::Display for TimeLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#t={}", self.position_ms)?;

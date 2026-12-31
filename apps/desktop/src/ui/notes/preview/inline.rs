@@ -2,8 +2,8 @@
 //! taken grows with the length of the text whatever it contains.
 use super::super::Destination;
 use gpui::SharedString;
-use iris_app::resume::TimeLink;
-use std::{collections::HashMap, ops::Range};
+use iris_app::resume::{TimeLink, clock};
+use std::{collections::HashMap, ops::Range, time::Duration};
 
 const CAPTION: usize = 256;
 
@@ -79,17 +79,6 @@ pub(super) fn words(source: &str) -> String {
     }
     words.push_str(&rich.text[from..]);
     words.trim().replace('\n', " ")
-}
-
-/// `12:41` or `1:12:41`.
-pub(super) fn clock(position_ms: u64) -> String {
-    let seconds = position_ms / 1000;
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,7 +347,7 @@ fn flatten(tokens: &[Token<'_>]) -> String {
         match token {
             Token::Text(part) | Token::Code(part) => text.push_str(part),
             Token::Delimiter(d) => text.extend(std::iter::repeat_n(char::from(d.mark), d.count)),
-            Token::Stamp(at, _) => text.push_str(&clock(*at)),
+            Token::Stamp(at, _) => text.push_str(&clock(Duration::from_millis(*at))),
             Token::Image(caption, _) => {
                 text.extend(caption.chars().take(CAPTION));
             }
@@ -572,7 +561,7 @@ fn emit(tokens: &[Token<'_>], apart: bool) -> Vec<Piece> {
                     stamp: true,
                     ..mark
                 };
-                writer.push(&clock(*position), mark);
+                writer.push(&clock(Duration::from_millis(*position)), mark);
                 writer.link(start, target, true);
             }
             Token::Image(caption, target) => {

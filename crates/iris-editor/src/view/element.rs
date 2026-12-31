@@ -6,12 +6,15 @@ use super::{
 use gpui::{
     App, Bounds, CursorStyle, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
     Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, ShapedLine,
-    SharedString, Style as BoxStyle, TextAlign, TextRun, Window, fill, point, px, relative, size,
+    SharedString, Size, Style as BoxStyle, TextAlign, TextRun, Window, fill, point, px, relative,
+    size,
 };
 use std::{ops::Range, rc::Rc};
 
 pub(super) const FOLD_WIDTH: Pixels = px(20.);
 const SCROLLBAR: Pixels = px(12.);
+/// Keeps a tag clear of the text beside it and of the rows around it.
+const TAG_INSET: Size<Pixels> = size(px(2.), px(3.));
 
 pub(super) struct EditorElement {
     editor: Entity<Editor>,
@@ -270,6 +273,19 @@ impl Editor {
                     size(bounds.size.width, line.height(line_height)),
                 );
                 under.push(fill(area, style.current_line));
+            }
+            for tag in &line.tags {
+                under.extend(
+                    line.cover(tag.clone(), false, origin, line_height)
+                        .into_iter()
+                        .map(|row| {
+                            let area = Bounds::from_corners(
+                                row.origin + point(TAG_INSET.width, TAG_INSET.height),
+                                row.bottom_right() - point(TAG_INSET.width, TAG_INSET.height),
+                            );
+                            fill(area, style.link.opacity(0.14)).corner_radii(px(4.))
+                        }),
+                );
             }
             let mut cover = |range: &Range<usize>, past: bool, color| {
                 if range.start > span.end || range.end < span.start {

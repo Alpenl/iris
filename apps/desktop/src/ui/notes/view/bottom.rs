@@ -1,14 +1,10 @@
 //! What lies below the text: other notes, buttons that ask the player for
 //! something, messages, and the status line.
 use super::super::{Insert, NotesEvent};
-use super::{
-    NotesView, keys,
-    strip::focus,
-    tabs::note_of,
-    text::{clock, grouped},
-};
+use super::{NotesView, keys, strip::focus, tabs::note_of, text::grouped};
 use crate::ui::kit::{self, BannerTone, Button, ThemeTokens};
 use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, px};
+use iris_app::resume::clock;
 
 const RECENT: usize = 6;
 

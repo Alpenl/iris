@@ -106,6 +106,8 @@ pub(crate) enum Tone {
     Dim,
     Code,
     Link,
+    /// Takes up room but is not seen.
+    Clear,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,7 +148,8 @@ pub fn links(line: &str) -> Vec<Link> {
     found
 }
 
-/// A link that reads as its label and moves as one character.
+/// A link that reads as its label and moves as one character. Its brackets
+/// become the padding of a small tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Atom {
     pub range: Range<usize>,
@@ -154,6 +157,13 @@ pub(crate) struct Atom {
     pub hidden: Range<usize>,
     pub target: String,
     pub is_picture: bool,
+}
+
+impl Atom {
+    /// The label and its brackets.
+    pub fn tag(&self) -> Range<usize> {
+        self.range.start..self.hidden.start
+    }
 }
 
 /// Links of a line whose target only means something to the host.
@@ -176,8 +186,13 @@ pub(crate) fn atoms(line: &str, conceal: &dyn Fn(&str) -> bool) -> Vec<Atom> {
         .collect()
 }
 
-/// Color runs that cover the whole line.
-pub(crate) fn runs(line: &str, kind: LineKind, links: &[Link]) -> Vec<(usize, Class)> {
+/// Color runs that cover the whole line. `tags` are drawn without brackets.
+pub(crate) fn runs(
+    line: &str,
+    kind: LineKind,
+    links: &[Link],
+    tags: &[Range<usize>],
+) -> Vec<(usize, Class)> {
     let mut classes = vec![Class::default(); line.len()];
     match kind {
         LineKind::Fence => paint(&mut classes, 0..line.len(), |c| c.tone = Tone::Dim),
@@ -203,6 +218,11 @@ pub(crate) fn runs(line: &str, kind: LineKind, links: &[Link]) -> Vec<(usize, Cl
     if !kind.is_code() {
         for link in links {
             paint(&mut classes, link.range.clone(), |c| c.tone = Tone::Link);
+        }
+        for tag in tags {
+            for side in [tag.start..tag.start + 1, tag.end - 1..tag.end] {
+                paint(&mut classes, side, |c| c.tone = Tone::Clear);
+            }
         }
     }
     let mut runs: Vec<(usize, Class)> = Vec::new();
@@ -334,6 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_keeps_the_room_of_its_brackets() {
+        let line = "山[00:12](#t=1) 后";
+        let tags: Vec<_> = atoms(line, &|_| true).iter().map(Atom::tag).collect();
+        assert_eq!(&line[tags[0].clone()], "[00:12]");
+        let tones: Vec<_> = runs(line, LineKind::Text, &links(line), &tags)
+            .into_iter()
+            .map(|(len, class)| (len, class.tone))
+            .collect();
+        assert_eq!(
+            tones,
+            [
+                (3, Tone::Text),
+                (1, Tone::Clear),
+                (5, Tone::Link),
+                (1, Tone::Clear),
+                (6, Tone::Link),
+                (4, Tone::Text),
+            ]
+        );
+    }
+
+    #[test]
     fn runs_cover_every_line_and_end_on_characters() {
         for line in [
             "",
@@ -346,7 +388,7 @@ mod tests {
         ] {
             for kind in [line_kinds(line)[0], LineKind::Text, LineKind::Code] {
                 let mut at = 0;
-                for (len, _) in runs(line, kind, &links(line)) {
+                for (len, _) in runs(line, kind, &links(line), &[]) {
                     at += len;
                     assert!(line.is_char_boundary(at), "{line} at {at}");
                 }

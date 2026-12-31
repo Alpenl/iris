@@ -32,6 +32,8 @@ pub(super) struct Line {
     /// Column where each row starts.
     pub rows: Vec<usize>,
     pub links: Vec<Link>,
+    /// Columns of the links drawn as small tags.
+    pub tags: Vec<Range<usize>>,
     /// Columns that are not drawn, sorted.
     hidden: Vec<Range<usize>>,
     /// Drawn in place of a line that holds nothing else.
@@ -171,6 +173,11 @@ impl Editor {
             .iter()
             .map(|atom| atom.hidden.start - range.start..atom.hidden.end - range.start)
             .collect();
+        let tags: Vec<Range<usize>> = atoms
+            .iter()
+            .filter(|atom| !atom.is_picture)
+            .map(|atom| atom.tag().start - range.start..atom.tag().end - range.start)
+            .collect();
         let mut picture = None;
         if let [atom] = &atoms[..]
             && atom.is_picture
@@ -182,7 +189,7 @@ impl Editor {
             hidden.push(0..text.len());
         }
         let classes = if self.model.multiline {
-            markdown::runs(text, kind, &links)
+            markdown::runs(text, kind, &links, &tags)
         } else {
             vec![(text.len(), Class::default())]
         };
@@ -249,6 +256,7 @@ impl Editor {
             len: range.len(),
             rows,
             links,
+            tags,
             hidden,
             picture,
             shaped,
@@ -262,6 +270,7 @@ impl Editor {
             Tone::Dim => style.dim,
             Tone::Code => style.code,
             Tone::Link => style.link,
+            Tone::Clear => gpui::transparent_black(),
         };
         TextRun {
             len,
