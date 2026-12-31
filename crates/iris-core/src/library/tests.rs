@@ -284,3 +284,26 @@ fn loose_files_keep_a_stable_identity_apart_from_the_library() {
     };
     assert!(!known.is_loose());
 }
+
+#[test]
+fn adding_one_file_leaves_its_neighbors_alone_and_keeps_known_work() {
+    let mut library = catalog();
+    let dir = Path::new("media");
+    library
+        .rescan(dir, vec![file("a", 1, 1), file("b", 2, 2)])
+        .unwrap();
+    let neighbors: Vec<_> = library.entries().cloned().collect();
+    let key = library.add(file("c", 3, 3)).unwrap();
+    assert_eq!(library.add(file("c", 3, 3)).unwrap(), key);
+    assert_eq!(library.entries().count(), 3);
+    for row in &neighbors {
+        assert!(library.get(row.key) == Some(row));
+    }
+    // Other contents under the same name are another work.
+    let replaced = library.add(file("c", 4, 4)).unwrap();
+    assert_ne!(replaced, key);
+    assert!(!library.get(key).unwrap().available);
+    // The former file under a new name is recognized again.
+    assert_eq!(library.add(file("renamed", 3, 3)).unwrap(), key);
+    assert!(library.get(key).unwrap().available);
+}

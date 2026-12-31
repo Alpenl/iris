@@ -17,6 +17,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where the position in this media is stored.
+pub fn progress_key(media: MediaKey) -> String {
+    format!(
+        "progress/{}/{}/{}",
+        media.profile.0, media.content.0, media.revision.0
+    )
+}
+
 /// Rebuild from live grants before each callback, including the final save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -29,14 +37,6 @@ pub struct Target {
 impl Target {
     fn active(self, player: &Player) -> bool {
         self.mode == ProfileMode::Normal && self.session != 0 && player.is_current(self.load)
-    }
-
-    fn key(self, prefix: &str) -> String {
-        let media = self.media;
-        format!(
-            "{prefix}/{}/{}/{}",
-            media.profile.0, media.content.0, media.revision.0
-        )
     }
 
     fn duration(self, player: &Player) -> Option<Duration> {
@@ -475,7 +475,7 @@ impl Resume {
         // live. Neither outstanding intents nor old save handles may survive.
         let generation = sequence()?;
         let media = target.media;
-        let key = target.key("progress");
+        let key = progress_key(media);
         Some(Self {
             session: target.session,
             generation,

@@ -9,7 +9,6 @@ use super::{
 };
 use crate::ui::kit::{self, BannerTone, Button, ThemeTokens};
 use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, px};
-use iris_plugin_host::highlights::NoteTarget;
 
 const RECENT: usize = 6;
 
@@ -269,7 +268,6 @@ impl NotesView {
         let t = a.tokens();
         let mut ways = Vec::new();
         if let Some(media) = &self.media {
-            let key = media.key;
             let label = if a.english() {
                 format!("Write about “{}”", media.title)
             } else {
@@ -278,9 +276,7 @@ impl NotesView {
             let row = Button::surface("notes-write-media", label.clone(), None, None, t)
                 .accessibility_id("notes-write-media")
                 .focus_handle(&focus(window, "notes-write-media", cx))
-                .on_activate(cx, move |view, _, cx| {
-                    view.create(NoteTarget::Media(key), String::new(), cx);
-                });
+                .on_activate(cx, |_, _, cx| cx.emit(NotesEvent::Begin));
             ways.push(way(row, label.into(), None, t));
         }
         let label = a.label("新建笔记", "New note");

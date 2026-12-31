@@ -24,7 +24,8 @@ pub(in crate::ui) enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct Media {
-    pub key: MediaKey,
+    /// `None` until something of the user's points at this file.
+    pub key: Option<MediaKey>,
     pub title: String,
     pub kind: Kind,
 }
@@ -61,6 +62,8 @@ pub(in crate::ui) enum NotesEvent {
     Jump(Place, Spot),
     /// Ask the player for something to put at the caret.
     Insert(Insert),
+    /// Begin a note about the file on show.
+    Begin,
     Dock,
     PopOut,
     Close,

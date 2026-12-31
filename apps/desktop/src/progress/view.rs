@@ -7,7 +7,7 @@ use crate::{
 use futures::FutureExt;
 use gpui::{Context, Window};
 use iris_app::{
-    AbLoop, Action, Command, OpenRequest, Phase, Receipt,
+    AbLoop, Action, Command, LoadId, OpenRequest, Phase, Receipt,
     resume::{Activity, Control, MediaKey, OpenChoice, Target},
 };
 use iris_base::rt::CancelToken;
@@ -18,16 +18,7 @@ impl Desktop {
     /// A verified selection can carry explicit annotations without an
     /// automatic resume session. Only Tracking ever observes or saves time.
     pub(super) fn current_progress(&self) -> Option<Target> {
-        let target = self.target?;
-        let profile = self.profile.as_ref()?;
-        if self.mode != Mode::Normal
-            || target.mode != ProfileMode::Normal
-            || profile.session_id() != target.session
-            || profile.profile_id() != target.media.profile.0
-            || !self.player.is_current(target.load)
-        {
-            return None;
-        }
+        let target = self.target.filter(|target| self.holds(*target))?;
         let Some(history) = self.history.as_ref() else {
             return Some(target);
         };
@@ -37,10 +28,34 @@ impl Desktop {
             .filter(|candidate| *candidate == target)
     }
 
+    fn holds(&self, target: Target) -> bool {
+        self.mode == Mode::Normal
+            && target.mode == ProfileMode::Normal
+            && self.player.is_current(target.load)
+            && self.profile.as_ref().is_some_and(|profile| {
+                profile.session_id() == target.session
+                    && profile.profile_id() == target.media.profile.0
+            })
+    }
+
     /// The media that notes, marks and other annotations may attach to.
     pub(super) fn current_media(&self) -> Option<Target> {
         self.current_progress()
             .filter(|target| !target.media.is_loose())
+            .or_else(|| self.known.filter(|target| self.holds(*target)))
+    }
+
+    /// The file on show was found in the library after it had been opened.
+    /// Its position goes on under the identity this load began with.
+    pub(super) fn know_media(&mut self, media: MediaKey, load: LoadId) {
+        if let Some(profile) = &self.profile {
+            self.known = Some(Target {
+                session: profile.session_id(),
+                mode: ProfileMode::Normal,
+                media,
+                load,
+            });
+        }
     }
 
     pub(super) fn reset_progress(&mut self) {
@@ -49,6 +64,7 @@ impl Desktop {
         }
         self.tracking = None;
         self.target = None;
+        self.known = None;
         self.recent = None;
         self.skip = None;
     }
@@ -106,9 +122,15 @@ impl Desktop {
             let identity = match (history_enabled, verified) {
                 (false, _) => Ok(None),
                 (_, Some(media)) => Ok(Some(media)),
-                (_, None) => crate::library::resolve(&client, path.clone(), worker_cancel.clone())
-                    .await
-                    .map(|key| key.or_else(|| crate::library::loose(&client, &path))),
+                (_, None) => {
+                    let found =
+                        crate::library::resolve(&client, path.clone(), worker_cancel.clone()).await;
+                    let loose = crate::library::loose(&client, &path);
+                    if let (Ok(Some(key)), Some(loose)) = (&found, loose) {
+                        crate::library::carry_progress(&client, loose, *key).await;
+                    }
+                    found.map(|key| key.or(loose))
+                }
             };
             let rule = match folder {
                 Some(folder) if !worker_cancel.is_cancelled() => {

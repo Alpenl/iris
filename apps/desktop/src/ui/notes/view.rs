@@ -240,8 +240,8 @@ impl NotesView {
 
     /// The host calls this whenever the file in charge changes.
     pub fn set_media(&mut self, media: Option<Media>, cx: &mut Context<Self>) {
-        let key = media.as_ref().map(|media| media.key);
-        let changed = key != self.media.as_ref().map(|media| media.key);
+        let key = media.as_ref().and_then(|media| media.key);
+        let changed = key != self.media.as_ref().and_then(|media| media.key);
         self.media = media;
         if changed {
             self.position = None;
@@ -313,6 +313,16 @@ impl NotesView {
             text::quote(&excerpt),
             cx,
         );
+    }
+
+    /// A new note about the file on show.
+    pub fn begin(&mut self, media: MediaKey, cx: &mut Context<Self>) {
+        let target = iris_plugin_host::highlights::NoteTarget::Media(media);
+        self.create(target, String::new(), cx);
+    }
+
+    pub fn inform(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.tell(message, cx);
     }
 
     /// Say why the host could not do what was asked.
@@ -387,7 +397,7 @@ impl NotesView {
     }
 
     fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.media.as_ref().map(|media| media.key) else {
+        let Some(key) = self.media.as_ref().and_then(|media| media.key) else {
             self.mentions_task = None;
             return;
         };

@@ -82,14 +82,16 @@ impl NotesView {
             shift: mods.shift,
         };
         let taken = self.popup_key(key, held, cx)
-            || command(key, held).is_some_and(|command| self.run(command, cx));
+            || command(key, held)
+                .map(|command| self.run(command, cx))
+                .is_some();
         if taken {
             window.prevent_default();
             cx.stop_propagation();
         }
     }
 
-    fn run(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+    fn run(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
             Command::New => self.new_note(cx),
             Command::Save => {
@@ -109,13 +111,11 @@ impl NotesView {
                     (Insert::Frame, Some(Kind::Photo)) => Insert::Point,
                     _ => insert,
                 };
-                if !kind.is_some_and(|kind| inserts(kind).contains(&insert)) {
-                    return false;
-                }
+                // The player says what is missing. Typing a stray character
+                // instead would leave the user guessing.
                 cx.emit(NotesEvent::Insert(insert));
             }
         }
-        true
     }
 }
 

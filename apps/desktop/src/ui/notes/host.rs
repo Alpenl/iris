@@ -7,14 +7,11 @@ use crate::{
     ui::{Desktop, kit::Appearance},
 };
 use gpui::{Context, Entity, Subscription, Task, Window};
-use iris_app::{
-    Action, LoadId, Phase, Receipt,
-    resume::{MediaKey, Target},
-};
+use iris_app::{Action, LoadId, Phase, Receipt, resume::MediaKey};
 use iris_base::rt::CancelToken;
-use iris_data::ProfileMode;
 use std::time::Duration;
 
+mod enroll;
 mod frame;
 mod jump;
 mod panel;
@@ -22,6 +19,7 @@ use jump::Landing;
 
 /// Something from the player for the open note.
 pub(in crate::ui) enum Piece {
+    Page(MediaKey),
     Time(MediaKey, Duration),
     Frame(MediaKey, Duration, Vec<u8>),
     Caption(MediaKey, Duration, String),
@@ -37,6 +35,7 @@ impl Piece {
         cx: &mut Context<NotesView>,
     ) {
         match self {
+            Self::Page(media) => view.begin(media, cx),
             Self::Time(media, at) => view.insert_time(media, at, window, cx),
             Self::Frame(media, at, jpeg) => view.insert_frame(media, at, jpeg, window, cx),
             Self::Caption(media, at, text) => view.insert_caption(media, at, text, window, cx),
@@ -69,6 +68,7 @@ pub(in crate::ui) struct Capture {
     look: Option<Appearance>,
     jump: jump::Jump,
     flash: Option<((f32, f32), Task<()>)>,
+    enrolling: Vec<enroll::Enrolling>,
 }
 
 impl Capture {
@@ -239,10 +239,13 @@ impl Desktop {
     }
 
     fn media_for_notes(&self) -> Option<Media> {
-        let target = self.current_media()?;
+        let key = self.current_media().map(|target| target.media);
+        if key.is_none() {
+            self.unlisted_file()?;
+        }
         let state = self.player.state();
         Some(Media {
-            key: target.media,
+            key,
             title: self.title.clone(),
             kind: if state.still_image {
                 Kind::Photo
@@ -286,14 +289,18 @@ impl Desktop {
             return;
         };
         let (moments, points) = match &link.media {
-            Some(Media { key, kind, .. }) => {
+            Some(Media {
+                key: Some(key),
+                kind,
+                ..
+            }) => {
                 let view = link.view.read(cx);
                 match kind {
                     Kind::Photo => (Vec::new(), view.points(*key)),
                     Kind::Video | Kind::Audio => (view.moments(*key), Vec::new()),
                 }
             }
-            None => Default::default(),
+            _ => Default::default(),
         };
         if link.moments != moments || link.points != points {
             link.moments = moments;
@@ -332,15 +339,11 @@ impl Desktop {
                 cx,
             );
         }
-        let Some(target) = self.current_media() else {
-            return self.tell_notes(
-                "先把这个文件加入资料库，才能记下时间",
-                "Add this file to the library first",
-                cx,
-            );
+        let Some(load) = self.command_owner() else {
+            return;
         };
         let state = self.player.state();
-        let (media, at) = (target.media, state.position);
+        let at = state.position;
         if state.still_image {
             // A photo has no clock, so its shortcut and button mean a point.
             if matches!(kind, Insert::Frame | Insert::Point) {
@@ -351,7 +354,7 @@ impl Desktop {
             return;
         }
         match kind {
-            Insert::Time => self.hand_to_notes(Piece::Time(media, at), cx),
+            Insert::Time => self.attach_to_notes(load, move |media| Piece::Time(media, at), cx),
             Insert::Caption => {
                 let shown = &self.subtitles.snapshot;
                 let text = shown
@@ -361,18 +364,21 @@ impl Desktop {
                     .filter(|text| self.subtitles.visible && !text.trim().is_empty())
                     .map(str::to_owned);
                 match text {
-                    Some(text) => self.hand_to_notes(Piece::Caption(media, at, text), cx),
+                    Some(text) => {
+                        let piece = move |media| Piece::Caption(media, at, text);
+                        self.attach_to_notes(load, piece, cx);
+                    }
                     None => self.tell_notes("现在没有字幕", "No subtitle is showing", cx),
                 }
             }
-            Insert::Frame => self.capture_note_frame(target, at, window, cx),
+            Insert::Frame => self.capture_note_frame(load, at, window, cx),
             Insert::Point => self.tell_notes("只有图片能标位置", "Only photos can be marked", cx),
         }
     }
 
     fn capture_note_frame(
         &mut self,
-        target: Target,
+        load: LoadId,
         at: Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -380,20 +386,25 @@ impl Desktop {
         if !self.player.state().can_step_frames && self.video.layout().is_none() {
             return self.tell_notes("现在没有画面", "There is no picture", cx);
         }
-        let Some(shot) = self.video.screenshot(target.load) else {
+        let Some(shot) = self.video.screenshot(load) else {
             return self.tell_notes(
                 "暂时取不到这一帧，请再试一次",
                 "Could not read this frame. Try again",
                 cx,
             );
         };
+        // Asked now, since another file may be open once the picture is ready.
+        let file = self.note_file(load);
         let work = cx
             .background_executor()
             .spawn(async move { frame::jpeg(shot) });
         cx.spawn_in(window, async move |view, cx| {
             let jpeg = work.await;
             let _ = view.update_in(cx, |view, _, cx| match jpeg {
-                Some(jpeg) => view.hand_to_notes(Piece::Frame(target.media, at, jpeg), cx),
+                Some(jpeg) => {
+                    let piece = move |media| Piece::Frame(media, at, jpeg);
+                    view.attach_file_to_notes(file, load, piece, cx);
+                }
                 None => view.tell_notes(
                     "这一帧没能存成图片",
                     "This frame could not be saved as a picture",
@@ -406,8 +417,14 @@ impl Desktop {
 
     /// The user clicked the photo at these fractions of the file.
     pub(in crate::ui) fn note_point(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if let Some(target) = self.current_media() {
-            self.hand_to_notes(Piece::Point(target.media, x, y), cx);
+        if let Some(load) = self.command_owner() {
+            self.attach_to_notes(load, move |media| Piece::Point(media, x, y), cx);
+        }
+    }
+
+    pub(in crate::ui) fn begin_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(load) = self.command_owner() {
+            self.attach_to_notes(load, Piece::Page, cx);
         }
     }
 
@@ -515,18 +532,10 @@ impl Desktop {
         else {
             return;
         };
-        if key.is_none()
-            && there.landing != Landing::Changed
-            && let Some(client) = &self.profile
-        {
+        if key.is_none() && there.landing != Landing::Changed {
             // Without watch history nothing looks the file up while opening.
             // The jump has done so, which lets notes stay attached to it.
-            self.target = Some(Target {
-                session: client.session_id(),
-                mode: ProfileMode::Normal,
-                media: there.place.key,
-                load,
-            });
+            self.know_media(there.place.key, load);
         }
         self.land(there.landing, there.paused, cx);
     }

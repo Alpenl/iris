@@ -8,10 +8,13 @@ use crate::{profile::ProfileClient, startup};
 use directory::Directory;
 use iris_app::{
     LocalBatch, OpenIntent, file_intent,
-    resume::{MediaKey, ProfileId},
+    resume::{MediaKey, ProfileId, progress_key},
 };
 use iris_base::{fs_util::FileStamp, rt::CancelToken};
-use iris_data::library::{IndexError, LibraryIndex, Scan};
+use iris_data::{
+    db::{Change, Collection},
+    library::{IndexError, LibraryIndex, Scan, VerifiedFile},
+};
 use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
 
 /// Resolve the label in the receiving window. A scan can outlive a language
@@ -118,6 +121,59 @@ pub(crate) fn loose(client: &ProfileClient, path: &std::path::Path) -> Option<Me
         meta.len(),
         modified.as_nanos(),
     ))
+}
+
+/// Add the one file the user opened, because something of theirs now points at
+/// it. Run on a background executor: the whole file is read.
+pub(crate) async fn add(
+    client: &ProfileClient,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<MediaKey, ReadError> {
+    if !path.is_absolute() || !startup::recheck_media(&path) {
+        return Err(ReadError::Changed);
+    }
+    let file = VerifiedFile::read(path, &cancel).map_err(|error| match error {
+        IndexError::File(ErrorKind::Interrupted) => ReadError::Interrupted,
+        _ => ReadError::Changed,
+    })?;
+    client
+        .submit(move |db| {
+            let mut index = LibraryIndex::open(db).map_err(|_| ReadError::Busy)?;
+            index.add(db, file, &cancel).map_err(|_| ReadError::Changed)
+        })
+        .map_err(|_| ReadError::Busy)?
+        .recv()
+        .await
+        .map_err(|_| ReadError::Busy)?
+}
+
+/// A file played before it joined the library goes on from the same place.
+/// A position already kept for the library entry wins.
+pub(crate) async fn carry_progress(client: &ProfileClient, from: MediaKey, to: MediaKey) {
+    let (from, to) = (progress_key(from), progress_key(to));
+    let write = client.submit(move |db| {
+        if db.get(Collection::Progress, &to)?.is_some() {
+            return Ok(());
+        }
+        let Some(record) = db.get(Collection::Progress, &from)? else {
+            return Ok(());
+        };
+        db.commit(
+            db.session_id(),
+            &[Change {
+                collection: Collection::Progress,
+                key: &to,
+                expected: None,
+                value: &record.value,
+            }],
+        )
+        .map(drop)
+    });
+    // Losing this only means starting from the beginning once.
+    if let Ok(write) = write {
+        let _ = write.recv().await;
+    }
 }
 
 pub(crate) async fn resolve_entry(
@@ -298,6 +354,68 @@ mod tests {
         drop(first);
         assert!(token.is_cancelled());
         assert!(second.owns(&second.token()));
+    }
+
+    #[test]
+    fn an_opened_file_joins_alone_and_keeps_its_position() {
+        use crate::profile::ProfileWorker;
+        use futures::executor::block_on;
+        use iris_data::ProfileMode;
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let clip = root.join("clip.mp4");
+        fs::write(&clip, b"take").unwrap();
+        fs::write(root.join("neighbor.mp4"), b"other").unwrap();
+        block_on(async {
+            let worker = ProfileWorker::start(root, ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let before = loose(&client, &clip).unwrap();
+            let store = |key: MediaKey, value: &'static [u8]| {
+                let key = progress_key(key);
+                client
+                    .submit(move |db| {
+                        let expected = db
+                            .get(Collection::Progress, &key)?
+                            .map(|record| record.revision);
+                        let change = Change {
+                            collection: Collection::Progress,
+                            key: &key,
+                            expected,
+                            value,
+                        };
+                        db.commit(db.session_id(), &[change])
+                    })
+                    .unwrap()
+            };
+            store(before, b"early").recv().await.unwrap().unwrap();
+            let key = add(&client, clip.clone(), CancelToken::new())
+                .await
+                .unwrap();
+            assert!(!key.is_loose());
+            assert_eq!(
+                resolve(&client, clip.clone(), CancelToken::new()).await,
+                Ok(Some(key))
+            );
+            let read = || {
+                let name = progress_key(key);
+                client
+                    .submit(move |db| {
+                        let entries = LibraryIndex::open(db).unwrap().view().entries().count();
+                        let record = db.get(Collection::Progress, &name).unwrap().unwrap();
+                        (entries, record.value)
+                    })
+                    .unwrap()
+            };
+            carry_progress(&client, before, key).await;
+            assert_eq!(read().recv().await.unwrap(), (1, b"early".to_vec()));
+            store(before, b"later").recv().await.unwrap().unwrap();
+            carry_progress(&client, before, key).await;
+            assert_eq!(read().recv().await.unwrap(), (1, b"early".to_vec()));
+            worker.shutdown().unwrap();
+        });
     }
 
     #[test]

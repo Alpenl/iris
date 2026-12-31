@@ -147,6 +147,11 @@ impl Windows {
                     }
                 });
             }
+            NotesEvent::Begin => {
+                if let Some(player) = Self::notes_player(cx) {
+                    let _ = player.update(cx, |view, _, cx| view.begin_note(cx));
+                }
+            }
             NotesEvent::Dock => Self::dock_notes(cx),
             NotesEvent::PopOut => {
                 Self::vacate_notes(cx);
@@ -653,6 +658,15 @@ impl Desktop {
             if let Some(host) = &cx.global::<Windows>().notes {
                 let view = host.view.clone();
                 view.update(cx, |view, cx| view.report(text, cx));
+            }
+        });
+    }
+
+    pub(in crate::ui) fn inform_notes(&self, text: &'static str, cx: &mut Context<Self>) {
+        cx.defer(move |cx| {
+            if let Some(host) = &cx.global::<Windows>().notes {
+                let view = host.view.clone();
+                view.update(cx, |view, cx| view.inform(text, cx));
             }
         });
     }

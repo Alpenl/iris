@@ -235,6 +235,32 @@ impl Library {
                 return Err(LibraryError::Invalid);
             }
         }
+        self.observe(incoming, |path| {
+            path.parent().is_some_and(|dir| selected.contains(dir))
+        })
+    }
+
+    /// Add or refresh the one file the user pointed at. Nothing is learned
+    /// about its neighbors, so their rows stay as they are.
+    pub fn add(&mut self, file: LocalFile) -> Result<MediaKey, LibraryError> {
+        let path = file.path.clone();
+        let incoming = BTreeMap::from([(path.clone(), (title(&path)?, file))]);
+        self.observe(incoming, |other| other == path)?;
+        self.entries()
+            .find(|row| {
+                row.available
+                    && matches!(&row.location, Location::Local(local) if local.path == path)
+            })
+            .map(|row| row.key)
+            .ok_or(LibraryError::Missing)
+    }
+
+    /// `listed` tells which places these observations describe completely.
+    fn observe(
+        &mut self,
+        mut incoming: BTreeMap<PathBuf, (String, LocalFile)>,
+        listed: impl Fn(&Path) -> bool,
+    ) -> Result<(), LibraryError> {
         // First reserve unchanged paths. Then only a unique one-to-one
         // object AND digest match may carry marks across a rename.
         let mut updates = Vec::new();
@@ -245,7 +271,7 @@ impl Library {
             let Location::Local(old) = &row.location else {
                 continue;
             };
-            if row.available && !old.path.parent().is_some_and(|dir| selected.contains(dir)) {
+            if row.available && !listed(&old.path) {
                 if let Some(object) = old.object {
                     observed.insert((object, old.digest));
                 }

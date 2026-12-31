@@ -82,7 +82,7 @@ impl NotesView {
         let open = self
             .media
             .as_ref()
-            .is_some_and(|media| media.key == place.key);
+            .is_some_and(|media| media.key == Some(place.key));
         if place.path.is_some() || open {
             cx.emit(NotesEvent::Jump(place, spot));
         } else {

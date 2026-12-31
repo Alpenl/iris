@@ -110,6 +110,21 @@ impl LocalMatch {
     }
 }
 
+/// One file the user opened, read in full before it joins the library.
+pub struct VerifiedFile(Observation);
+
+impl VerifiedFile {
+    /// Read on a background thread, never on the profile writer.
+    pub fn read(path: PathBuf, cancel: &CancelToken) -> Result<Self, IndexError> {
+        check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
+        let file = AuthorizedFile {
+            path,
+            captured: None,
+        };
+        Ok(Self(inspect(file, Some(cancel))?))
+    }
+}
+
 pub struct Relink {
     base: LibraryRevision,
     key: MediaKey,
@@ -733,6 +748,25 @@ impl LibraryIndex {
         })
     }
 
+    /// Add one file without looking at the rest of its directory.
+    pub fn add(
+        &mut self,
+        db: &mut Database<'_>,
+        file: VerifiedFile,
+        cancel: &CancelToken,
+    ) -> Result<MediaKey, IndexError> {
+        let VerifiedFile(Observation { file, stamp }) = file;
+        let path = file.path.clone();
+        FileStamp::verify(&path, Some(&stamp))?;
+        self.update(
+            db,
+            self.base,
+            Some(cancel),
+            Some((&path, &stamp)),
+            |library| Ok(library.add(file)?),
+        )
+    }
+
     /// Only an explicit offline notification can disconnect an inaccessible
     /// directory. A failed iterator never generates this transition.
     pub fn disconnect(
@@ -1144,6 +1178,43 @@ mod relink_tests {
         let row = restored.view().get(key).unwrap();
         assert!(row.available && row.favorite);
         assert!(matches!(&row.location,Location::Local(local) if local.path==original));
+    }
+
+    #[test]
+    fn one_opened_file_joins_without_its_neighbors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("films");
+        fs::create_dir(&folder).unwrap();
+        let known = folder.join("known.mp4");
+        let opened = folder.join("opened.mp4");
+        fs::write(&known, b"known").unwrap();
+        fs::write(&opened, b"opened").unwrap();
+        let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let mut index = LibraryIndex::open(&db).unwrap();
+        let live = CancelToken::new();
+        let read = |path: &Path| VerifiedFile::read(path.to_owned(), &live).unwrap();
+        let first = index.add(&mut db, read(&known), &live).unwrap();
+        // Read before another change to the library, committed after it.
+        let waiting = read(&opened);
+        index
+            .mark(&mut db, index.revision(), first, Mark::Favorite(true))
+            .unwrap();
+        let second = index.add(&mut db, waiting, &live).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(index.add(&mut db, read(&opened), &live).unwrap(), second);
+        let revoked = CancelToken::new();
+        revoked.cancel();
+        assert!(index.add(&mut db, read(&opened), &revoked).is_err());
+        let changed = read(&opened);
+        fs::write(&opened, b"another film").unwrap();
+        assert!(index.add(&mut db, changed, &live).is_err());
+        let stored = LibraryIndex::open(&db).unwrap();
+        assert!(stored.view().get(first).unwrap().favorite);
+        assert!(stored.view().get(second).unwrap().available);
+        assert_eq!(stored.view().entries().count(), 2);
+        assert!(LibraryIndex::file(&db, second).unwrap().digest.is_some());
     }
 
     #[test]
