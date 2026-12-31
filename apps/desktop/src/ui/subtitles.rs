@@ -268,6 +268,21 @@ impl Desktop {
         }));
     }
 
+    /// The player draws embedded captions into the picture, so it has to move
+    /// them above the controls itself.
+    pub(super) fn lift_embedded_captions(&self, window: &Window) {
+        let Some(media) = &self.media else { return };
+        let stage = window.viewport_size();
+        let stage_h = f64::from(f32::from(stage.height));
+        let shown = self
+            .video
+            .layout()
+            .and_then(|layout| layout.fit(f32::from(stage.width).into(), stage_h));
+        media.lift_captions(shown.map_or(0, |(_, picture_h)| {
+            covered_percent(self.floating_dock(window).into(), stage_h, picture_h)
+        }));
+    }
+
     pub(super) fn subtitle_lines(&self, window: &Window) -> Div {
         let layer = div().absolute().inset_0().child(self.subtitle_surface());
         if !self.subtitles.visible {
@@ -317,5 +332,29 @@ impl Desktop {
             .when_some(snapshot.primary.as_deref(), |d, text| {
                 d.child(line("primary-cue", "主字幕", text, true))
             })
+    }
+}
+
+/// Share of a centered picture that lies under a dock at the lower edge.
+fn covered_percent(dock: f64, stage: f64, picture: f64) -> u32 {
+    if dock <= 0. || picture <= 0. {
+        return 0;
+    }
+    let covered = dock - (stage - picture) * 0.5;
+    (covered / picture * 100.).ceil().clamp(0., 100.) as u32
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::covered_percent;
+
+    #[test]
+    fn embedded_captions_clear_only_the_covered_part_of_the_picture() {
+        assert_eq!(covered_percent(0., 800., 800.), 0);
+        assert_eq!(covered_percent(80., 800., 800.), 10);
+        // Bars below the picture already hold part or all of the controls.
+        assert_eq!(covered_percent(80., 800., 720.), 6);
+        assert_eq!(covered_percent(80., 800., 600.), 0);
+        assert_eq!(covered_percent(80., 0., 0.), 0);
     }
 }

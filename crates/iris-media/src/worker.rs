@@ -665,6 +665,7 @@ fn pump(
     current.state.muted = levels.muted;
     current.state.volume_boost = levels.volume_boost;
     let mut was_visible = false;
+    let mut caption_lift = 0;
     while !shared.stop.is_cancelled() {
         let before = (current.can_publish(), current.state);
         let old_size = current.render_size(limit, software);
@@ -682,6 +683,12 @@ fn pump(
         }
         let visible = shared.visible.load(Ordering::Relaxed);
         current.adjustments.set_visible(visible);
+        let lift = shared.caption_lift.load(Ordering::Relaxed);
+        if lift != caption_lift {
+            caption_lift = lift;
+            // Playback goes on with captions in their usual place on failure.
+            let _ = client.set_property_f64_async("sub-pos", f64::from(100 - lift));
+        }
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
         receipts.settle(failure);
         current.refresh_output(receipts.output.snapshot());

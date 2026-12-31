@@ -1282,6 +1282,7 @@ impl Render for Desktop {
         };
 
         let video_canvas = active && !still && !self.show_lyrics();
+        self.lift_embedded_captions(window);
         let stage = div()
             .relative()
             .flex_1()

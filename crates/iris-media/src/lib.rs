@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread::JoinHandle,
@@ -169,6 +169,8 @@ struct Shared {
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
     visible: AtomicBool,
+    /// Percent of the picture height below embedded captions.
+    caption_lift: AtomicU32,
     preview_source: std::sync::OnceLock<preview::Grant>,
     timed_video: AtomicBool,
 }
@@ -185,6 +187,7 @@ impl Shared {
             latest: Mutex::new(None),
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),
+            caption_lift: AtomicU32::new(0),
             preview_source: Default::default(),
             timed_video: AtomicBool::new(false),
         }
@@ -369,6 +372,15 @@ impl Playback {
 
     pub fn set_visible(&self, visible: bool) {
         if self.shared.visible.swap(visible, Ordering::Relaxed) != visible {
+            self.wake();
+        }
+    }
+
+    /// Embedded captions are part of the picture. Raise them, in percent of
+    /// its height, while something covers its lower edge.
+    pub fn lift_captions(&self, percent: u32) {
+        let percent = percent.min(100);
+        if self.shared.caption_lift.swap(percent, Ordering::Relaxed) != percent {
             self.wake();
         }
     }
