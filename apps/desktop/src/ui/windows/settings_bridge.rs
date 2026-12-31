@@ -1057,22 +1057,6 @@ impl Windows {
                 cx.global_mut::<Self>().bridge.pending_conflict = None;
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
-            SettingsCommand::ShortcutReset(id) => {
-                let scope = cx.global::<Self>().bridge.shortcut_scope;
-                if let Some(cmd) = Command::ALL.iter().copied().find(|c| c.id() == id)
-                    && let Some(handle) = find_target_window(mode, &owner, cx)
-                {
-                    let _ = handle.update(cx, |view, _, cx| {
-                        if let Ok(preview) = view.keymap.edit(cmd, scope, Edit::Reset) {
-                            let _ = view.keymap.confirm(preview);
-                            cx.notify();
-                        }
-                    });
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                cx.global_mut::<Self>().bridge.pending_conflict = None;
-                Self::sync_settings_for(mode, Some(owner), None, cx);
-            }
             SettingsCommand::ShortcutResetAll => {
                 if let Some(handle) = find_target_window(mode, &owner, cx) {
                     let _ = handle.update(cx, |view, _, cx| {

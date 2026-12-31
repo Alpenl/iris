@@ -344,7 +344,6 @@ pub(in crate::ui) enum SettingsCommand {
     },
     ShortcutApplyConflict,
     ShortcutCancelConflict,
-    ShortcutReset(String),
     ShortcutResetAll,
     ShortcutImport,
     ShortcutExport,

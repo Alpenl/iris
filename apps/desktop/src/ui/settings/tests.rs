@@ -2,15 +2,15 @@ use super::{
     JumpState, appearance_from_preferences,
     catalog::{
         ControlKind, SETTINGS, SearchTarget, SettingId, advanced_count, change_for_segment,
-        change_for_stepper, change_for_toggle, is_default, reset_change, scroll_slot_for, search,
-        selected_index, stepper_value, toggle_value,
+        change_for_stepper, change_for_toggle, scroll_slot_for, search, selected_index,
+        stepper_value, toggle_value,
     },
     types::{
         AboutLink, AboutSnapshot, Category, GeneralSnapshot, PluginEntry, PluginsSnapshot,
         PresetsSnapshot, SettingsState, ShortcutRow, ShortcutsSnapshot, Subpage,
     },
 };
-use crate::ui::kit::{UiSize, builtin_themes};
+use crate::ui::kit::UiSize;
 use iris_data::config::{Change, Preferences};
 
 fn sample_state() -> SettingsState {
@@ -152,88 +152,59 @@ fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
 }
 
 #[test]
-fn reset_visibility_matches_preferences_default_for_all_49_fields() {
+fn every_control_can_return_to_the_default_value() {
     let defaults = Preferences::default();
-    assert!(is_default(SettingId::Theme, &defaults));
+    let with = |changes: Vec<Change>| {
+        let mut prefs = defaults.clone();
+        for change in changes {
+            apply_change(&mut prefs, change);
+        }
+        prefs
+    };
     for spec in SETTINGS {
-        assert!(
-            is_default(spec.id, &defaults),
-            "default check failed for {:?}",
-            spec.id
-        );
+        let id = spec.id;
         match spec.kind {
             ControlKind::Toggle => {
-                let current = toggle_value(spec.id, &defaults);
-                let toggled = change_for_toggle(spec.id, !current).expect("toggle change");
-                let mut modified = defaults.clone();
-                apply_change(&mut modified, toggled);
-                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
-                apply_change(&mut modified, reset_change(spec.id));
-                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+                let current = toggle_value(id, &defaults);
+                let there = change_for_toggle(id, !current).unwrap();
+                let back = change_for_toggle(id, current).unwrap();
+                assert_ne!(with(vec![there.clone()]), defaults, "{id:?}");
+                assert_eq!(with(vec![there, back]), defaults, "{id:?}");
             }
             ControlKind::Segmented(options) => {
-                let def_idx = selected_index(spec.id, &defaults);
-                for idx in 0..options.len() {
-                    let change = change_for_segment(spec.id, idx).expect("segment change");
-                    let mut modified = defaults.clone();
-                    apply_change(&mut modified, change);
-                    assert_eq!(selected_index(spec.id, &modified), idx, "{:?}", spec.id);
-                    assert_eq!(
-                        is_default(spec.id, &modified),
-                        idx == def_idx,
-                        "{:?}",
-                        spec.id
-                    );
-                    apply_change(&mut modified, reset_change(spec.id));
-                    assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+                let home = selected_index(id, &defaults);
+                for index in 0..options.len() {
+                    let there = change_for_segment(id, index).unwrap();
+                    let back = change_for_segment(id, home).unwrap();
+                    let changed = with(vec![there.clone()]);
+                    assert_eq!(selected_index(id, &changed), index, "{id:?}");
+                    assert_eq!(changed == defaults, index == home, "{id:?}");
+                    assert_eq!(with(vec![there, back]), defaults, "{id:?}");
                 }
             }
             ControlKind::Stepper { min, max, step, .. } => {
-                let current = stepper_value(spec.id, &defaults);
+                let current = stepper_value(id, &defaults);
                 let target = if current + step <= max {
                     current + step
                 } else {
                     min
                 };
-                let change = change_for_stepper(spec.id, target).expect("stepper change");
-                let mut modified = defaults.clone();
-                apply_change(&mut modified, change);
-                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
-                apply_change(&mut modified, reset_change(spec.id));
-                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+                let there = change_for_stepper(id, target).unwrap();
+                let back = change_for_stepper(id, current).unwrap();
+                assert_ne!(with(vec![there.clone()]), defaults, "{id:?}");
+                assert_eq!(with(vec![there, back]), defaults, "{id:?}");
             }
-            ControlKind::FontWithPreset { .. } | ControlKind::FontOnly { .. } => {
-                let mut modified = defaults.clone();
-                let custom = match spec.id {
-                    SettingId::UiFont => Change::UiFont("PingFang SC".into()),
-                    SettingId::MonoFont => Change::MonoFont("Menlo".into()),
-                    SettingId::SubFont => Change::SubFont("Noto Sans".into()),
-                    _ => unreachable!(),
+            // An empty font field and "Ask each time" save these defaults.
+            ControlKind::FontWithPreset { .. } => {
+                let font = match id {
+                    SettingId::UiFont => &defaults.ui_font,
+                    _ => &defaults.mono_font,
                 };
-                apply_change(&mut modified, custom);
-                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
-                apply_change(&mut modified, reset_change(spec.id));
-                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+                assert_eq!(font, "iris");
             }
-            ControlKind::FolderPicker => {
-                let mut modified = defaults.clone();
-                apply_change(&mut modified, Change::ScreenshotDir("/tmp/shots".into()));
-                assert!(!is_default(spec.id, &modified));
-                apply_change(&mut modified, reset_change(spec.id));
-                assert!(is_default(spec.id, &modified));
-            }
+            ControlKind::FontOnly { .. } => assert!(defaults.sub_font.is_empty()),
+            ControlKind::FolderPicker => assert!(defaults.screenshot_dir.is_empty()),
         }
-    }
-
-    for info in builtin_themes() {
-        let mut modified = defaults.clone();
-        modified.theme = info.id.into();
-        assert_eq!(
-            is_default(SettingId::Theme, &modified),
-            info.id == defaults.theme
-        );
-        apply_change(&mut modified, reset_change(SettingId::Theme));
-        assert!(is_default(SettingId::Theme, &modified));
     }
     assert_eq!(SETTINGS.len() + 1, 50);
 }

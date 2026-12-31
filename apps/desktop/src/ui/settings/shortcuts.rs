@@ -1,5 +1,5 @@
 //! Shortcuts tab: searchable keymap editor, scheme/scope switchers, modified
-//! filter, inline key recorder, conflict swap banner, per-row reset, reset-all
+//! filter, inline key recorder, conflict swap banner, reset-all
 //! confirmation, and JSON import/export.
 
 use super::{SettingsWindow, types::SettingsCommand};
@@ -495,22 +495,6 @@ pub(super) fn render_shortcuts_page(
                 )
                 .into_any_element()
         } else {
-            let reset_btn = row.customized.then(|| {
-                let rid = row.id.clone();
-                let e_reset = cx.entity().downgrade();
-                kit::Button::ghost(
-                    SharedString::from(format!("settings-key-reset-{idx}")),
-                    if english { "Reset" } else { "恢复默认" },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = e_reset.update(cx, |this, cx| {
-                        this.emit(SettingsCommand::ShortcutReset(rid.clone()), window, cx);
-                    });
-                })
-            });
-
             let rec_id = row.id.clone();
             let rec_id_ax = row.id.clone();
             let e_rec = cx.entity().downgrade();
@@ -584,13 +568,7 @@ pub(super) fn render_shortcuts_page(
                 })
                 .child(kbd_text);
 
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .children(reset_btn)
-                .child(key_btn)
-                .into_any_element()
+            key_btn.into_any_element()
         };
 
         items.push(

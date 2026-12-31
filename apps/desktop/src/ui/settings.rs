@@ -763,26 +763,6 @@ impl SettingsWindow {
         let highlighted = self.nav.highlighted(spec.id);
         let title = spec.title.get(english);
         let desc = spec.desc.map(|d| d.get(english));
-        let can_reset = !catalog::is_default(spec.id, prefs);
-
-        let reset_btn = can_reset.then(|| {
-            let entity = cx.entity().downgrade();
-            let id = spec.id;
-            kit::Button::ghost(
-                SharedString::from(format!("settings-reset-{}", id.id())),
-                if english { "Reset" } else { "恢复默认" },
-                t,
-            )
-            .accessibility_id(SharedString::from(format!("settings-reset-{}", id.id())))
-            .h(t.control_h_md)
-            .on_press(move |window, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.emit(SettingsCommand::Save(catalog::reset_change(id)), window, cx);
-                });
-            })
-            .into_any_element()
-        });
-
         let control: AnyElement = match spec.kind {
             ControlKind::Toggle => {
                 let checked = catalog::toggle_value(spec.id, prefs);
@@ -1055,6 +1035,7 @@ impl SettingsWindow {
             ControlKind::FolderPicker => {
                 let e_pick = cx.entity().downgrade();
                 let e_rev = e_pick.clone();
+                let e_ask = e_pick.clone();
                 let has_dir = !prefs.screenshot_dir.is_empty();
                 div()
                     .flex()
@@ -1071,6 +1052,27 @@ impl SettingsWindow {
                             .on_press(move |window, cx| {
                                 let _ = e_rev.update(cx, |this, cx| {
                                     this.emit(SettingsCommand::RevealScreenshotDir, window, cx);
+                                });
+                            }),
+                        )
+                        .child(
+                            kit::Button::secondary(
+                                "settings-shot-dir-ask",
+                                if english {
+                                    "Ask each time"
+                                } else {
+                                    "每次询问"
+                                },
+                                t,
+                            )
+                            .h(t.control_h_md)
+                            .on_press(move |window, cx| {
+                                let _ = e_ask.update(cx, |this, cx| {
+                                    this.emit(
+                                        SettingsCommand::Save(Change::ScreenshotDir(String::new())),
+                                        window,
+                                        cx,
+                                    );
                                 });
                             }),
                         )
@@ -1159,9 +1161,7 @@ impl SettingsWindow {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.))
                     .max_w_full()
-                    .children(reset_btn)
                     .child(control),
             )
             .into_any_element()
