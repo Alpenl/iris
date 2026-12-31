@@ -98,7 +98,12 @@ impl NotesView {
         } else {
             row.conflict.then(|| a.label("副本", "Copy"))
         };
-        let button = Button::surface((place, at), title.clone(), None, None, t)
+        let excerpt = Some(&row.excerpt).filter(|text| row.twin && !text.is_empty());
+        let name = match excerpt {
+            Some(text) => format!("{title} {text}").into(),
+            None => title.clone(),
+        };
+        let button = Button::surface((place, at), name, None, None, t)
             .accessibility_id(format!("{place}-{at}"))
             .aria_description(mark.unwrap_or_default())
             .focus_handle(&focus(window, (place, at), cx))
@@ -108,7 +113,14 @@ impl NotesView {
             ListRowStyle::new(RowDensity::Standard).selected(open),
             t,
         )
-        .child(kit::ellipsis_text(title).flex_1())
+        .child(kit::ellipsis_text(title).when(excerpt.is_none(), |v| v.flex_1()))
+        // It gives way before the title does.
+        .children(excerpt.map(|text| {
+            kit::ellipsis_text(text.clone())
+                .flex_1()
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+        }))
         .children(mark.map(|mark| {
             div()
                 .flex_none()

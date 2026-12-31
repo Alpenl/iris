@@ -434,3 +434,30 @@ fn text_and_pictures_survive_a_note_whose_file_was_ruined_outside() {
     let again = save(&mut db, &note.work, "再改".into()).unwrap();
     assert_eq!((again.id, again.copied), (copy.id, false));
 }
+
+#[test]
+fn notes_of_the_same_name_show_what_follows() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    for text in [
+        "# 音频\n\n[01:48](#t=108000) 前奏\n\n- 鼓",
+        "# 音频\n[00:34](#t=34000)",
+        "# 别的\n字",
+    ] {
+        written(&mut db, no_media(), text);
+    }
+    let rows = list(&db, "").unwrap().rows;
+    let mut shown: Vec<_> = rows
+        .iter()
+        .map(|row| (row.title.as_str(), row.excerpt.as_str(), row.twin))
+        .collect();
+    shown.sort_unstable();
+    assert_eq!(
+        shown,
+        [
+            ("别的", "字", false),
+            ("音频", "00:34", true),
+            ("音频", "01:48 前奏 鼓", true),
+        ]
+    );
+}

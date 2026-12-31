@@ -69,10 +69,38 @@ pub(super) fn title(markdown: &str) -> String {
         };
         first(inline::words).or_else(|| first(inline::plain))
     });
+    clip(&full.unwrap_or_default())
+}
+
+/// What follows the title on one line, to tell notes of the same name apart.
+pub(super) fn excerpt(markdown: &str, title: &str) -> String {
+    let mut text = String::new();
+    let mut named = false;
+    for line in blocks::lines(markdown) {
+        let line = blocks::bare(line.text).map(inline::plain);
+        let Some(line) = line.filter(|line| !line.is_empty()) else {
+            continue;
+        };
+        if !named && clip(&line) == title {
+            named = true;
+            continue;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&line);
+        if text.chars().count() > TITLE_CHARS {
+            break;
+        }
+    }
+    clip(&text)
+}
+
+fn clip(full: &str) -> String {
     let mut title = String::new();
     let mut chars = 0;
     // Whole graphemes, so an emoji is never cut in half.
-    for grapheme in full.unwrap_or_default().graphemes(true) {
+    for grapheme in full.graphemes(true) {
         chars += grapheme.chars().count();
         if chars > TITLE_CHARS {
             break;

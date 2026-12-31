@@ -17,7 +17,7 @@ use iris_data::{
 use iris_plugin_host::highlights::NoteTarget;
 use std::{
     cmp::Reverse,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -49,27 +49,47 @@ pub(super) enum Key {
 pub(super) struct Row {
     pub key: Key,
     pub title: String,
+    /// The text after the title.
+    pub excerpt: String,
+    /// Another row has the same title.
+    pub twin: bool,
     pub media: Option<MediaKey>,
     pub conflict: bool,
 }
 
 impl Row {
     fn draft(draft: &Draft) -> Option<Self> {
+        let title = preview::title(&draft.markdown);
         Some(Self {
             key: Key::Draft(draft.id(), draft.revision()?),
-            title: preview::title(&draft.markdown),
+            excerpt: preview::excerpt(&draft.markdown, &title),
+            title,
+            twin: false,
             media: bound(&draft.target()),
             conflict: draft.conflict_of().is_some(),
         })
     }
 
     fn saved(note: &Note) -> Self {
+        let title = preview::title(note.markdown());
         Self {
             key: Key::Saved(note.id()),
-            title: preview::title(note.markdown()),
+            excerpt: preview::excerpt(note.markdown(), &title),
+            title,
+            twin: false,
             media: bound(&note.target()),
             conflict: note.conflict_of().is_some(),
         }
+    }
+}
+
+fn mark_twins(rows: &mut [Row]) {
+    let mut counts = HashMap::new();
+    for row in &*rows {
+        *counts.entry(row.title.clone()).or_insert(0) += 1;
+    }
+    for row in rows {
+        row.twin = counts[&row.title] > 1;
     }
 }
 
@@ -142,6 +162,7 @@ pub(super) fn list(db: &Database<'_>, query: &str) -> Result<Listing> {
     })?;
     saved.sort_by_key(|(revision, _)| Reverse(*revision));
     listing.rows.extend(saved.into_iter().map(|(_, row)| row));
+    mark_twins(&mut listing.rows);
     listing.unavailable += missed.damaged_index_rows + missed.notes.len();
     Ok(listing)
 }
@@ -277,13 +298,15 @@ pub(super) fn mentions(db: &Database<'_>, key: MediaKey) -> Result<Vec<Row>> {
         Err(error) => return Err(error),
     };
     let notes = db.notes_about(key, digest.as_deref())?;
-    Ok(notes
+    let mut rows: Vec<_> = notes
         .iter()
         .filter_map(|note| match note {
             Latest::Draft(draft) => Row::draft(draft),
             Latest::Saved(note) => Some(Row::saved(note)),
         })
-        .collect())
+        .collect();
+    mark_twins(&mut rows);
+    Ok(rows)
 }
 /// Every library file this text points into, in order, without repeats.
 pub(super) fn related(db: &Database<'_>, text: &str, note: NoteTarget) -> Result<Vec<Place>> {
