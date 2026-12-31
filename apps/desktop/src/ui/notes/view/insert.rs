@@ -9,7 +9,6 @@ use super::{
 use gpui::{Context, Window};
 use iris_app::resume::MediaKey;
 use iris_editor::Selection;
-use iris_plugin_host::highlights::NoteTarget;
 use std::sync::Arc;
 
 pub(super) struct Insertion {
@@ -75,7 +74,7 @@ impl NotesView {
             if next.tab.is_none() {
                 if !self.creating {
                     self.creating = true;
-                    self.create(NoteTarget::Media(media), String::new(), cx);
+                    self.begin(media, cx);
                 }
                 return;
             }

@@ -407,7 +407,7 @@ impl Model {
         let wanted = self.text[self.primary().range()].to_owned();
         let from = self.primary().range().end;
         let taken: Vec<Range<usize>> = self.selections.iter().map(Selection::range).collect();
-        let found = occurrences(&self.text, &wanted, true);
+        let found = self.drop_unseen(occurrences(&self.text, &wanted, true));
         let free = |range: &&Range<usize>| {
             taken
                 .iter()
@@ -429,7 +429,7 @@ impl Model {
     pub fn select_every(&mut self) {
         self.expand_words();
         let here = self.primary().range();
-        let found = occurrences(&self.text, &self.text[here.clone()], true);
+        let found = self.drop_unseen(occurrences(&self.text, &self.text[here.clone()], true));
         if let Some(primary) = found.iter().position(|r| r.contains(&here.start)) {
             let selections = found
                 .iter()

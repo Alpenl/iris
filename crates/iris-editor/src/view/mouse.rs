@@ -95,9 +95,9 @@ impl Editor {
             .partition_point(|(_, y)| *y <= at.y)
             .saturating_sub(1);
         let (line, y) = frame.lines.get(index)?;
-        let row = ((at.y - *y).max(px(0.)) / self.style.line_height) as usize;
+        let row = ((at.y - *y).max(px(0.)) / line.row_height(self.style.line_height)) as usize;
         let row = row.min(line.rows.len() - 1);
-        Some(self.hit(line, row, at.x - frame.text.left() + self.left))
+        Some(self.hit(line, row, at.x - frame.text.left() + self.left, false))
     }
 
     /// The link whose own text is under the point, not merely the nearest one.
@@ -109,6 +109,9 @@ impl Editor {
             .iter()
             .find(|(line, y)| at.y >= *y && at.y < *y + line.height(line_height))?;
         let origin = gpui::point(frame.text.left() - self.left, *y);
+        if line.picture.is_some() {
+            return None;
+        }
         line.links
             .iter()
             .find(|link| {

@@ -5,11 +5,14 @@ mod motion;
 #[cfg(test)]
 mod tests;
 
-use crate::markdown::{self, LineKind};
-use std::{collections::VecDeque, ops::Range};
+use crate::markdown::{self, Atom, LineKind};
+use std::{collections::VecDeque, ops::Range, rc::Rc};
 
 pub use find::Find;
 pub(crate) use motion::Motion;
+
+/// Whether links to a target are drawn as their label only.
+pub type Conceal = Rc<dyn Fn(&str) -> bool>;
 
 const UNDO_BYTES: usize = 8 * 1024 * 1024;
 
@@ -94,6 +97,7 @@ pub(crate) struct Model {
     pub revision: u64,
     pub limit: usize,
     pub multiline: bool,
+    pub conceal: Option<Conceal>,
 }
 
 impl Model {
@@ -114,6 +118,7 @@ impl Model {
             revision: 0,
             limit: usize::MAX,
             multiline,
+            conceal: None,
         }
     }
 
@@ -124,11 +129,13 @@ impl Model {
     /// Load another document. Undo never crosses this point.
     pub fn load(&mut self, text: &str) {
         let find = std::mem::take(&mut self.find);
+        let conceal = self.conceal.take();
         let revision = self.revision + 1;
         *self = Self {
             limit: self.limit,
             find,
             revision,
+            conceal,
             ..Self::new(self.multiline)
         };
         self.text = self.clean(text);
@@ -181,6 +188,46 @@ impl Model {
 
     pub fn kind(&self, line: usize) -> LineKind {
         self.kinds[line]
+    }
+
+    /// Concealed links of a line, in offsets of the whole text.
+    pub fn atoms(&self, line: usize) -> Vec<Atom> {
+        let Some(conceal) = &self.conceal else {
+            return Vec::new();
+        };
+        if self.kind(line).is_code() {
+            return Vec::new();
+        }
+        let start = self.line_range(line).start;
+        let shift = |r: Range<usize>| r.start + start..r.end + start;
+        markdown::atoms(self.line(line), &**conceal)
+            .into_iter()
+            .map(|atom| Atom {
+                range: shift(atom.range),
+                hidden: shift(atom.hidden),
+                ..atom
+            })
+            .collect()
+    }
+
+    /// The concealed link that an offset lies strictly inside of.
+    pub fn atom_around(&self, at: usize) -> Option<Range<usize>> {
+        self.atoms(self.line_of(at))
+            .into_iter()
+            .map(|atom| atom.range)
+            .find(|range| range.start < at && at < range.end)
+    }
+
+    /// Text nobody can see is never found or replaced.
+    pub(super) fn drop_unseen(&self, mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
+        if self.conceal.is_some() {
+            found.retain(|range| {
+                self.atoms(self.line_of(range.start))
+                    .iter()
+                    .all(|atom| range.end <= atom.hidden.start || atom.hidden.end <= range.start)
+            });
+        }
+        found
     }
 
     pub fn selections(&self) -> &[Selection] {
@@ -278,7 +325,7 @@ impl Model {
         );
         self.kinds = markdown::line_kinds(&self.text);
         self.refold();
-        self.find.refresh(&self.text);
+        self.search();
         self.revision += 1;
     }
 

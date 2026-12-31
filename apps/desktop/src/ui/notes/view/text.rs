@@ -112,6 +112,7 @@ impl Piece {
             Self::Time(at) => {
                 let mut text = fragment(Addition::Highlight(link(*at)?), None)?;
                 text.truncate(text.find(')')? + 1);
+                text.push(' ');
                 Some(text)
             }
             Self::Frame { at, sha, .. } => {
@@ -142,6 +143,24 @@ impl Piece {
                 Some(format!("[{name} {number}]({point})"))
             }
         }
+    }
+}
+
+/// First line of a note about a file, without the extension of its name.
+pub(super) fn heading(file: &str) -> String {
+    let name = file
+        .rsplit_once('.')
+        .filter(|(name, kind)| {
+            !name.trim().is_empty()
+                && (1..=5).contains(&kind.len())
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map_or(file, |(name, _)| name)
+        .trim();
+    if name.is_empty() {
+        String::new()
+    } else {
+        format!("# {name}\n\n")
     }
 }
 
@@ -238,7 +257,7 @@ mod tests {
         let a = "a".repeat(64);
         let at = Duration::from_millis(3_723_045);
         let time = format!("[01:02:03.045](#t=3723045&media={a})");
-        assert_eq!(piece(&Piece::Time(at), ""), time);
+        assert_eq!(piece(&Piece::Time(at), ""), format!("{time} "));
 
         let sha = "b".repeat(64);
         let frame = Piece::Frame {
@@ -285,6 +304,14 @@ mod tests {
         text.replace_range(reference(&text, &a).unwrap(), "");
         assert_eq!(text, format!("时间\n![视频帧](attachment:{b})\n后文"));
         assert_eq!(reference(&text, &a), None);
+    }
+
+    #[test]
+    fn a_new_note_is_named_after_its_file() {
+        assert_eq!(heading("山谷的黄昏.mp4"), "# 山谷的黄昏\n\n");
+        assert_eq!(heading("第 1. 集"), "# 第 1. 集\n\n");
+        assert_eq!(heading(".mp4"), "# .mp4\n\n");
+        assert_eq!(heading(" "), "");
     }
 
     #[test]

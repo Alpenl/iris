@@ -196,6 +196,10 @@ fn a_title_is_the_first_heading_or_the_first_text() {
     ] {
         assert_eq!(title(source), expected, "{source:?}");
     }
+    let time = format!("[00:01:00.120](#t=60120&media={A})");
+    let frame = format!("![视频帧](attachment:{B})");
+    assert_eq!(title(&format!("{time}\n{frame}\n\n{time} 山谷")), "山谷");
+    assert_eq!(title(&format!("{frame}\n")), "视频帧");
     assert_eq!(title(&"山".repeat(200)), "山".repeat(80));
     let family = "👨‍👩‍👧";
     assert_eq!(

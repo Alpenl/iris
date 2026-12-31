@@ -14,11 +14,12 @@ use crate::{
 use element::EditorElement;
 use find_bar::FindBar;
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, Pixels, Role, Task, Window, div, prelude::*, px,
+    Context, EventEmitter, FocusHandle, Focusable, Pixels, RenderImage, Role, Task, Window, div,
+    prelude::*, px,
 };
 use layout::{Frame, Top};
 use mouse::Drag;
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 pub use style::{Labels, Style};
 
@@ -47,6 +48,8 @@ pub struct Editor {
     labels: Labels,
     focus: FocusHandle,
     find_links: Option<FindLinks>,
+    /// By link target.
+    pictures: HashMap<String, Arc<RenderImage>>,
     find_bar: Option<FindBar>,
     top: Top,
     /// Sideways scroll. Only one-line editors use it, others wrap.
@@ -86,6 +89,7 @@ impl Editor {
             labels,
             focus: cx.focus_handle(),
             find_links: None,
+            pictures: HashMap::new(),
             find_bar: None,
             top: Top::default(),
             left: px(0.),
@@ -148,6 +152,24 @@ impl Editor {
 
     pub fn set_find_links(&mut self, find: FindLinks, cx: &mut Context<Self>) {
         self.find_links = Some(find);
+        cx.notify();
+    }
+
+    /// Draw links to these targets as their label only. The caret steps over
+    /// each one and a delete takes the whole link.
+    pub fn conceal(&mut self, which: Rc<dyn Fn(&str) -> bool>, cx: &mut Context<Self>) {
+        self.model.conceal = Some(which);
+        cx.notify();
+    }
+
+    /// Drawn in place of a line that holds only a concealed picture link,
+    /// found by the target of that link.
+    pub fn set_pictures(
+        &mut self,
+        pictures: HashMap<String, Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pictures = pictures;
         cx.notify();
     }
 

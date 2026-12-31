@@ -318,7 +318,13 @@ impl NotesView {
     /// A new note about the file on show.
     pub fn begin(&mut self, media: MediaKey, cx: &mut Context<Self>) {
         let target = iris_plugin_host::highlights::NoteTarget::Media(media);
-        self.create(target, String::new(), cx);
+        let title = self
+            .media
+            .as_ref()
+            .filter(|open| open.key == Some(media))
+            .map(|open| text::heading(&open.title))
+            .unwrap_or_default();
+        self.create(target, title, cx);
     }
 
     pub fn inform(&mut self, message: &'static str, cx: &mut Context<Self>) {

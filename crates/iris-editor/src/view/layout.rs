@@ -5,10 +5,15 @@ use crate::{
     model::Selection,
 };
 use gpui::{
-    Bounds, Font, FontStyle, FontWeight, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
-    UnderlineStyle, Window, WrappedLine, point, px, size,
+    Bounds, Font, FontStyle, FontWeight, Pixels, Point, RenderImage, SharedString, Size,
+    StrikethroughStyle, TextRun, UnderlineStyle, Window, WrappedLine, point, px, size,
 };
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::Arc};
+
+/// Pictures stay small enough to write around.
+const PICTURE: Size<Pixels> = size(px(320.), px(240.));
+/// Space above and below a picture.
+const PICTURE_GAP: Pixels = px(4.);
 
 /// First visible line and how much of it has scrolled past the top edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -17,14 +22,20 @@ pub(super) struct Top {
     pub offset: Pixels,
 }
 
-/// One text line, broken into the rows it wraps to.
+/// One text line, broken into the rows it wraps to. Every column counts the
+/// source, including the parts that are not drawn.
 pub(super) struct Line {
     pub index: usize,
     /// Offset of the line in the text.
     pub start: usize,
-    /// Offset inside the line where each row starts.
+    pub len: usize,
+    /// Column where each row starts.
     pub rows: Vec<usize>,
     pub links: Vec<Link>,
+    /// Columns that are not drawn, sorted.
+    hidden: Vec<Range<usize>>,
+    /// Drawn in place of a line that holds nothing else.
+    pub picture: Option<(Arc<RenderImage>, Size<Pixels>)>,
     pub shaped: WrappedLine,
 }
 
@@ -37,12 +48,19 @@ pub(super) struct Frame {
 }
 
 impl Line {
-    fn len(&self) -> usize {
-        self.shaped.text.len()
+    fn row_end(&self, row: usize) -> usize {
+        self.rows.get(row + 1).copied().unwrap_or(self.len)
     }
 
-    fn row_end(&self, row: usize) -> usize {
-        self.rows.get(row + 1).copied().unwrap_or(self.len())
+    /// Index in the drawn text.
+    fn shown(&self, column: usize) -> usize {
+        let before = |range: &Range<usize>| range.end.min(column).saturating_sub(range.start);
+        column - self.hidden.iter().map(before).sum::<usize>()
+    }
+
+    /// Column of an index in the drawn text, past anything hidden there.
+    fn column(&self, shown: usize) -> usize {
+        column(&self.hidden, shown)
     }
 
     pub fn row_of(&self, column: usize) -> usize {
@@ -50,12 +68,26 @@ impl Line {
     }
 
     pub fn x(&self, row: usize, column: usize) -> Pixels {
+        if let Some((_, size)) = &self.picture {
+            return if column > 0 { size.width } else { px(0.) };
+        }
         let layout = &self.shaped.unwrapped_layout;
-        layout.x_for_index(column) - layout.x_for_index(self.rows[row])
+        layout.x_for_index(self.shown(column)) - layout.x_for_index(self.shown(self.rows[row]))
     }
 
     pub fn height(&self, line_height: Pixels) -> Pixels {
-        line_height * self.rows.len()
+        self.row_height(line_height) * self.rows.len()
+    }
+
+    pub fn row_height(&self, line_height: Pixels) -> Pixels {
+        self.picture.as_ref().map_or(line_height, |(_, size)| {
+            line_height.max(size.height + PICTURE_GAP * 2.)
+        })
+    }
+
+    pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        let (_, size) = self.picture.as_ref()?;
+        Some(Bounds::new(point(origin.x, origin.y + PICTURE_GAP), *size))
     }
 
     /// Rectangles behind part of the line. `past_end` marks the line break.
@@ -66,6 +98,7 @@ impl Line {
         origin: Point<Pixels>,
         line_height: Pixels,
     ) -> Vec<Bounds<Pixels>> {
+        let line_height = self.row_height(line_height);
         let mut found = Vec::new();
         for row in 0..self.rows.len() {
             let (start, end) = (self.rows[row], self.row_end(row));
@@ -88,6 +121,35 @@ impl Line {
     }
 }
 
+fn column(hidden: &[Range<usize>], shown: usize) -> usize {
+    let mut column = shown;
+    for range in hidden {
+        if range.start <= column {
+            column += range.len();
+        }
+    }
+    column
+}
+
+/// What is left of a range once the hidden parts are gone.
+fn visible(range: Range<usize>, hidden: &[Range<usize>]) -> usize {
+    let covered = |h: &Range<usize>| {
+        h.end
+            .min(range.end)
+            .saturating_sub(h.start.max(range.start))
+    };
+    range.len() - hidden.iter().map(covered).sum::<usize>()
+}
+
+fn fit(image: &RenderImage, wrap: Pixels) -> Size<Pixels> {
+    let whole = image.size(0);
+    let (w, h) = (whole.width.0.max(1) as f32, whole.height.0.max(1) as f32);
+    let scale = (PICTURE.width.min(wrap) / px(w))
+        .min(PICTURE.height / px(h))
+        .min(1.);
+    size(px(w * scale).round(), px(h * scale).round())
+}
+
 impl Editor {
     pub(super) fn shape(&self, index: usize, window: &Window) -> Rc<Line> {
         let range = self.model.line_range(index);
@@ -103,6 +165,21 @@ impl Editor {
                         && text.is_char_boundary(link.range.end)
                 }));
             }
+        }
+        let atoms = self.model.atoms(index);
+        let mut hidden: Vec<Range<usize>> = atoms
+            .iter()
+            .map(|atom| atom.hidden.start - range.start..atom.hidden.end - range.start)
+            .collect();
+        let mut picture = None;
+        if let [atom] = &atoms[..]
+            && atom.is_picture
+            && atom.range == range
+            && let Some(image) = self.pictures.get(&atom.target)
+        {
+            picture = Some((image.clone(), fit(image, self.wrap)));
+            hidden.clear();
+            hidden.push(0..text.len());
         }
         let classes = if self.model.multiline {
             markdown::runs(text, kind, &links)
@@ -131,14 +208,24 @@ impl Editor {
                     .min()
                     .unwrap_or(end)
                     .min(end);
-                runs.push(self.run(next - at, class, marked));
+                let shown = visible(at..next, &hidden);
+                if shown > 0 {
+                    runs.push(self.run(shown, class, marked));
+                }
                 at = next;
             }
         }
+        let mut drawn = String::with_capacity(text.len());
+        let mut from = 0;
+        for range in &hidden {
+            drawn.push_str(&text[from..range.start]);
+            from = range.end;
+        }
+        drawn.push_str(&text[from..]);
         let shaped = window
             .text_system()
             .shape_text(
-                SharedString::new(text),
+                SharedString::from(drawn),
                 self.style.size,
                 &runs,
                 self.model.multiline.then_some(self.wrap),
@@ -152,14 +239,18 @@ impl Editor {
             shaped
                 .wrap_boundaries()
                 .iter()
-                .map(|edge| shaped.runs()[edge.run_ix].glyphs[edge.glyph_ix].index),
+                .map(|edge| shaped.runs()[edge.run_ix].glyphs[edge.glyph_ix].index)
+                .map(|shown| column(&hidden, shown)),
         );
         rows.dedup();
         Rc::new(Line {
             index,
             start: range.start,
+            len: range.len(),
             rows,
             links,
+            hidden,
+            picture,
             shaped,
         })
     }
@@ -203,14 +294,19 @@ impl Editor {
 
     /// Offset nearest to a horizontal position inside a row. The end of a
     /// wrapped row belongs to the next one, so stop one character short.
-    pub(super) fn hit(&self, line: &Line, row: usize, x: Pixels) -> usize {
+    /// `back` picks the start of a concealed link instead of its end.
+    pub(super) fn hit(&self, line: &Line, row: usize, x: Pixels, back: bool) -> usize {
+        if let Some((_, size)) = &line.picture {
+            let past = x > size.width / 2.;
+            return line.start + if past { line.len } else { 0 };
+        }
         let layout = &line.shaped.unwrapped_layout;
         let start = line.rows[row];
         let end = self.row_last(line, row);
-        let column = layout
-            .closest_index_for_x(layout.x_for_index(start) + x.max(px(0.)))
-            .clamp(start, end);
-        self.model.snap(line.start + column)
+        let shown =
+            layout.closest_index_for_x(layout.x_for_index(line.shown(start)) + x.max(px(0.)));
+        let column = line.column(shown).clamp(start, end);
+        self.model.clear(self.model.snap(line.start + column), back)
     }
 
     fn row_last(&self, line: &Line, row: usize) -> usize {
@@ -218,7 +314,12 @@ impl Editor {
         if row + 1 == line.rows.len() {
             end
         } else {
-            self.model.previous_grapheme(line.start + end) - line.start
+            let last = self.model.previous_grapheme(line.start + end);
+            let last = self
+                .model
+                .clear(last, true)
+                .max(line.start + line.rows[row]);
+            last - line.start
         }
     }
 
@@ -245,14 +346,14 @@ impl Editor {
                     self.model.previous_line(line.index)
                 };
                 let Some(next) = next else {
-                    let edge = if rows > 0 { line.start + line.len() } else { 0 };
+                    let edge = if rows > 0 { line.start + line.len } else { 0 };
                     return Selection::caret(edge);
                 };
                 line = self.shape(next, window);
                 row = if rows > 0 { 0 } else { line.rows.len() - 1 };
             }
         }
-        let mut to = Selection::caret(self.hit(&line, row, goal));
+        let mut to = Selection::caret(self.hit(&line, row, goal, rows < 0));
         to.goal = Some(goal.as_f32());
         to
     }
@@ -263,7 +364,7 @@ impl Editor {
         let (line, row, column) = self.locate(at, window);
         if end {
             let last = self.row_last(&line, row);
-            return line.start + if column == last { line.len() } else { last };
+            return line.start + if column == last { line.len } else { last };
         }
         if row > 0 && column != line.rows[row] {
             return line.start + line.rows[row];
@@ -339,9 +440,10 @@ impl Editor {
     pub(super) fn reveal_caret(&mut self, height: Pixels, window: &Window) {
         let line_height = self.style.line_height;
         let (line, row, _) = self.locate(self.model.primary().head, window);
+        let row_height = line.row_height(line_height);
         let above = Top {
             line: line.index,
-            offset: line_height * row,
+            offset: row_height * row,
         };
         if (above.line, above.offset) <= (self.top.line, self.top.offset) {
             self.top = above;
@@ -357,7 +459,7 @@ impl Editor {
                 None => break,
             }
         }
-        let bottom = y + line_height * (row + 1);
+        let bottom = y + row_height * (row + 1);
         if at == line.index && bottom <= height {
             return;
         }
@@ -367,7 +469,7 @@ impl Editor {
         let back = if far {
             height / 2.
         } else {
-            height - line_height
+            (height - row_height).max(px(0.))
         };
         self.scroll_by(-back, height, window);
     }

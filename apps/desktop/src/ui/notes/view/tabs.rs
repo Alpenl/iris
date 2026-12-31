@@ -4,7 +4,9 @@ use super::super::{
     store::{self, Key, Opened, Work},
 };
 use super::{
-    NotesView, ask, labels, note_style,
+    NotesView, ask,
+    follow::is_own,
+    labels, note_style,
     progress::{Job, Progress},
     text::{self, Reading},
 };
@@ -17,7 +19,7 @@ use iris_data::{
 };
 use iris_editor::{Editor, EditorEvent};
 use iris_plugin_host::highlights::NoteTarget;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
 /// The longest note the profile accepts.
 pub(super) const LIMIT: usize = 256 * 1024;
@@ -220,6 +222,7 @@ impl NotesView {
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(note_style(a), labels(a), cx);
             editor.set_limit(LIMIT);
+            editor.conceal(Rc::new(is_own), cx);
             editor.set_text(&opened.text, cx);
             editor
         });

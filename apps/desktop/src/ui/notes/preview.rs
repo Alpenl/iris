@@ -55,14 +55,19 @@ fn headings(markdown: &str) -> impl Iterator<Item = Heading> + '_ {
     })
 }
 
-/// The first heading, else the first line with text. Empty for an empty note.
+/// The first heading, else the first line with words, else the first line with
+/// anything. Empty for an empty note.
 pub(super) fn title(markdown: &str) -> String {
     let full = headings(markdown).next().map(|h| h.text).or_else(|| {
-        blocks::lines(markdown)
-            .iter()
-            .filter_map(|line| blocks::bare(line.text))
-            .map(inline::plain)
-            .find(|text| !text.is_empty())
+        let lines = blocks::lines(markdown);
+        let first = |read: fn(&str) -> String| {
+            lines
+                .iter()
+                .filter_map(|line| blocks::bare(line.text))
+                .map(read)
+                .find(|text| !text.is_empty())
+        };
+        first(inline::words).or_else(|| first(inline::plain))
     });
     let mut title = String::new();
     let mut chars = 0;

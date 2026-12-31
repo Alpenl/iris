@@ -22,6 +22,8 @@ pub(super) struct Painted {
     lines: Vec<(Rc<Line>, Pixels)>,
     text: Bounds<Pixels>,
     under: Vec<PaintQuad>,
+    /// Tints pictures that are part of a selection.
+    over: Vec<PaintQuad>,
     carets: Vec<PaintQuad>,
     labels: Vec<(ShapedLine, gpui::Point<Pixels>)>,
     thumb: Option<Bounds<Pixels>>,
@@ -109,6 +111,19 @@ impl Element for EditorElement {
                 |window| {
                     for (line, y) in &painted.lines {
                         let origin = point(painted.text.left() - self.editor.read(cx).left, *y);
+                        if let Some((image, _)) = &line.picture {
+                            if let Some(area) = line.picture_bounds(origin) {
+                                let _ = window.paint_image(
+                                    area,
+                                    area,
+                                    gpui::Corners::all(px(6.)),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                );
+                            }
+                            continue;
+                        }
                         let _ = line.shaped.paint(
                             origin,
                             line_height,
@@ -117,6 +132,9 @@ impl Element for EditorElement {
                             window,
                             cx,
                         );
+                    }
+                    for quad in painted.over.drain(..) {
+                        window.paint_quad(quad);
                     }
                     for caret in painted.carets.drain(..) {
                         window.paint_quad(caret);
@@ -231,6 +249,7 @@ impl Editor {
 
         let left = text.left() - self.left;
         let mut under = Vec::new();
+        let mut over = Vec::new();
         let mut carets = Vec::new();
         let mut labels = Vec::new();
         let primary = self.model.primary();
@@ -243,7 +262,7 @@ impl Editor {
             .collect();
         for (line, y) in &lines {
             let origin = point(left, *y);
-            let span = line.start..line.start + line.shaped.text.len();
+            let span = line.start..line.start + line.len;
             let is_active = active.contains(&line.index);
             if multiline && is_active && typing && (single || active.len() > 1) {
                 let area = Bounds::new(
@@ -275,17 +294,25 @@ impl Editor {
             for s in self.model.selections() {
                 if !s.is_empty() {
                     cover(&s.range(), true, style.selection);
+                    let picked = s.range();
+                    if picked.start <= span.start
+                        && span.end <= picked.end
+                        && let Some(area) = line.picture_bounds(origin)
+                    {
+                        over.push(fill(area, style.selection));
+                    }
                 }
                 if typing && self.caret_on && (span.start..=span.end).contains(&s.head) {
                     let column = s.head - span.start;
                     let row = line.row_of(column);
+                    let row_height = line.row_height(line_height);
                     let inset = (line_height * 0.14).round();
                     let at = point(
                         left + line.x(row, column) - px(1.),
-                        *y + line_height * row + inset,
+                        *y + row_height * row + inset,
                     );
                     carets.push(fill(
-                        Bounds::new(at, size(px(2.), line_height - inset * 2.)),
+                        Bounds::new(at, size(px(2.), row_height - inset * 2.)),
                         style.caret,
                     ));
                 }
@@ -306,7 +333,7 @@ impl Editor {
                     if folded {
                         let note = format!("{} {}", range.len(), self.labels.folded);
                         let row = line.rows.len() - 1;
-                        let x = left + line.x(row, line.shaped.text.len()) + px(16.);
+                        let x = left + line.x(row, line.len) + px(16.);
                         labels.push((
                             self.label(note, style.dim, window),
                             point(x, *y + line_height * row),
@@ -328,6 +355,7 @@ impl Editor {
             lines,
             text,
             under,
+            over,
             carets,
             labels,
             thumb,

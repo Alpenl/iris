@@ -8,8 +8,8 @@ use gpui::{App, Context, RenderImage, Task};
 use image::RgbaImage;
 use std::{collections::HashMap, sync::Arc};
 
-/// The preview column is never drawn wider, even on a dense screen.
-const WIDTH: u32 = 1600;
+/// Enough for the preview column. An open note keeps all of its pictures.
+const WIDTH: u32 = 960;
 
 #[derive(Default)]
 pub(super) struct Pictures {
@@ -48,9 +48,9 @@ fn shrink(image: RgbaImage) -> RgbaImage {
 }
 
 impl NotesView {
-    /// Read the open note again for the preview, if it is on screen.
+    /// Read the open note again for its pictures and the preview.
     pub(super) fn sync_page(&mut self, cx: &mut Context<Self>) {
-        self.page = match self.active().filter(|_| self.split) {
+        self.page = match self.active() {
             Some(tab) => tab.page(cx),
             None => Page::default(),
         };
@@ -58,7 +58,7 @@ impl NotesView {
     }
 
     pub(super) fn sync_pictures(&mut self, cx: &mut Context<Self>) {
-        let tab = self.active.filter(|_| self.split);
+        let tab = self.active;
         if self.pictures.tab != tab {
             self.pictures.clear(cx);
             self.pictures.tab = tab;
@@ -80,7 +80,24 @@ impl NotesView {
                 .entry(digest)
                 .or_insert(Picture::Loading);
         }
+        self.show_pictures(cx);
         self.load_picture(cx);
+    }
+
+    /// Only the open note holds on to its pictures.
+    fn show_pictures(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let mut ready = HashMap::new();
+            if Some(tab.id) == self.active {
+                for (digest, picture) in &self.pictures.ready {
+                    if let Picture::Ready(image) = picture {
+                        ready.insert(format!("attachment:{digest}"), image.clone());
+                    }
+                }
+            }
+            tab.editor
+                .update(cx, |editor, cx| editor.set_pictures(ready, cx));
+        }
     }
 
     fn load_picture(&mut self, cx: &mut Context<Self>) {
@@ -117,6 +134,7 @@ impl NotesView {
                 {
                     *slot = picture;
                 }
+                view.show_pictures(cx);
                 view.load_picture(cx);
                 cx.notify();
             });
@@ -125,7 +143,6 @@ impl NotesView {
 
     pub(super) fn set_split(&mut self, on: bool, cx: &mut Context<Self>) {
         self.split = on;
-        self.sync_page(cx);
         cx.notify();
     }
 }

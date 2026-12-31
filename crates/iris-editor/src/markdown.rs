@@ -146,6 +146,36 @@ pub(crate) fn links(line: &str) -> Vec<Link> {
     found
 }
 
+/// A link that reads as its label and moves as one character.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Atom {
+    pub range: Range<usize>,
+    /// The part that is not drawn.
+    pub hidden: Range<usize>,
+    pub target: String,
+    pub is_picture: bool,
+}
+
+/// Links of a line whose target only means something to the host.
+pub(crate) fn atoms(line: &str, conceal: &dyn Fn(&str) -> bool) -> Vec<Atom> {
+    links(line)
+        .into_iter()
+        .filter(|link| !line[link.range.clone()].starts_with("[[") && conceal(&link.target))
+        .map(|link| {
+            let is_picture = line[..link.range.start].ends_with('!');
+            let start = link.range.start - usize::from(is_picture);
+            // The target follows "](" and is followed by ")".
+            let hidden = link.range.end - link.target.len() - 2..link.range.end;
+            Atom {
+                range: start..link.range.end,
+                hidden,
+                target: link.target,
+                is_picture,
+            }
+        })
+        .collect()
+}
+
 /// Color runs that cover the whole line.
 pub(crate) fn runs(line: &str, kind: LineKind, links: &[Link]) -> Vec<(usize, Class)> {
     let mut classes = vec![Class::default(); line.len()];
@@ -283,6 +313,22 @@ mod tests {
             [
                 ("[[光线笔记]]".to_owned(), "光线笔记".to_owned()),
                 ("[最亮](frames/1.png)".to_owned(), "frames/1.png".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn atoms_hide_only_what_the_host_owns() {
+        let line = "山[00:12](#t=1) ![帧](attachment:a) [网](https://b) [[#t]]";
+        let found: Vec<_> = atoms(line, &|target| !target.starts_with("https"))
+            .into_iter()
+            .map(|a| (&line[a.range], &line[a.hidden], a.is_picture))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("[00:12](#t=1)", "(#t=1)", false),
+                ("![帧](attachment:a)", "(attachment:a)", true),
             ]
         );
     }

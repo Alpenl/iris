@@ -19,6 +19,15 @@ pub(super) fn destination(target: &str) -> Option<Destination> {
     )
 }
 
+/// Links the notes window makes itself. Their targets are long digests that
+/// nobody reads, so the text shows only the label.
+pub(super) fn is_own(target: &str) -> bool {
+    matches!(
+        destination(target),
+        Some(Destination::Time(_) | Destination::Point(_) | Destination::Picture(_))
+    )
+}
+
 /// Why a file could not be found or named.
 pub(super) fn unlocated(english: bool, error: DbError) -> &'static str {
     match (error, english) {

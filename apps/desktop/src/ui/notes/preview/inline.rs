@@ -63,6 +63,24 @@ pub(super) fn plain(source: &str) -> String {
     rich(source).text.replace('\n', " ")
 }
 
+/// The words of a line, without its times, points and attached pictures.
+pub(super) fn words(source: &str) -> String {
+    let rich = rich(source);
+    let mut words = String::new();
+    let mut from = 0;
+    for link in &rich.links {
+        if matches!(
+            Destination::parse(&link.target),
+            Some(Destination::Time(_) | Destination::Point(_) | Destination::Picture(_))
+        ) {
+            words.push_str(&rich.text[from..link.range.start]);
+            from = link.range.end;
+        }
+    }
+    words.push_str(&rich.text[from..]);
+    words.trim().replace('\n', " ")
+}
+
 /// `12:41` or `1:12:41`.
 pub(super) fn clock(position_ms: u64) -> String {
     let seconds = position_ms / 1000;

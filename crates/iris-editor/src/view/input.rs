@@ -138,19 +138,20 @@ impl EntityInputHandler for Editor {
     ) -> Option<Bounds<Pixels>> {
         let range = self.bytes(range);
         let frame = self.frame.as_ref()?;
-        let (line, y) = frame.lines.iter().find(|(line, _)| {
-            line.start <= range.start && range.start <= line.start + line.shaped.text.len()
-        })?;
+        let (line, y) = frame
+            .lines
+            .iter()
+            .find(|(line, _)| line.start <= range.start && range.start <= line.start + line.len)?;
         let column = range.start - line.start;
         let row = line.row_of(column);
         let x = line.x(row, column);
-        let end = (range.end - line.start).min(line.shaped.text.len());
+        let end = (range.end - line.start).min(line.len);
         let width = if line.row_of(end) == row {
             line.x(row, end) - x
         } else {
             gpui::px(0.)
         };
-        let line_height = self.style.line_height;
+        let line_height = line.row_height(self.style.line_height);
         Some(Bounds::new(
             point(frame.text.left() - self.left + x, *y + line_height * row),
             size(width, line_height),

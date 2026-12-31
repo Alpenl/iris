@@ -411,3 +411,42 @@ fn chinese_words_stay_whole() {
     let m = model("|foo, bar");
     assert_eq!(m.word_at(3), 0..3);
 }
+
+fn concealed(text: &str) -> Model {
+    let mut m = Model::new(true);
+    m.conceal = Some(std::rc::Rc::new(|target: &str| target.starts_with('#')));
+    m.load(text);
+    m
+}
+
+#[test]
+fn the_caret_steps_over_a_concealed_link_and_delete_takes_all_of_it() {
+    let link = "[00:12](#t=12&media=abc)";
+    let (start, end) = ("山 ".len(), "山 ".len() + link.len());
+    let text = format!("山 {link} 水");
+    for motion in [Motion::Right, Motion::WordRight] {
+        assert_eq!(concealed(&text).target(start, motion), end);
+    }
+    for motion in [Motion::Left, Motion::WordLeft] {
+        assert_eq!(concealed(&text).target(end, motion), start);
+    }
+    let mut m = concealed(&text);
+    assert_eq!(m.word_at(start + 9), start..end);
+    m.select_one(Selection::caret(end));
+    assert!(m.delete(Motion::Left));
+    assert_eq!(m.text(), "山  水");
+    assert!(m.undo());
+    assert_eq!(m.text(), text);
+    // Code shows everything, so nothing there moves as one.
+    let code = concealed(&format!("```\n{link}\n```"));
+    assert_eq!(code.target(4, Motion::Right), 5);
+}
+
+#[test]
+fn replacing_never_touches_what_is_not_shown() {
+    let mut m = concealed("abc [abc](#t=1&media=abc) abc");
+    m.set_query("abc");
+    assert_eq!(m.find.matches().len(), 3);
+    assert!(m.replace_all("x"));
+    assert_eq!(m.text(), "x [x](#t=1&media=abc) x");
+}

@@ -42,14 +42,21 @@ impl Model {
     }
 
     pub fn target(&self, at: usize, motion: Motion) -> usize {
-        match motion {
+        let to = match motion {
             Motion::Left => self.previous_grapheme(at),
             Motion::Right => self.next_grapheme(at),
             Motion::WordLeft => self.previous_word(at),
             Motion::WordRight => self.next_word(at),
             Motion::Start => 0,
             Motion::End => self.text().len(),
-        }
+        };
+        self.clear(to, to < at)
+    }
+
+    /// Step out of a concealed link, to its start with `back`.
+    pub fn clear(&self, at: usize, back: bool) -> usize {
+        self.atom_around(at)
+            .map_or(at, |atom| if back { atom.start } else { atom.end })
     }
 
     pub fn previous_grapheme(&self, at: usize) -> usize {
@@ -112,6 +119,9 @@ impl Model {
 
     /// The word around an offset. Punctuation counts when nothing else is near.
     pub fn word_at(&self, at: usize) -> Range<usize> {
+        if let Some(atom) = self.atom_around(at) {
+            return atom;
+        }
         let line = self.line_range(self.line_of(at));
         let is_word = |s: &str| s.chars().any(char::is_alphanumeric);
         let mut fallback = at..at;

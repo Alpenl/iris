@@ -16,10 +16,6 @@ impl Find {
     pub fn matches(&self) -> &[Range<usize>] {
         &self.matches
     }
-
-    pub(super) fn refresh(&mut self, text: &str) {
-        self.matches = occurrences(text, &self.query, false);
-    }
 }
 
 pub(super) fn occurrences(text: &str, query: &str, exact: bool) -> Vec<Range<usize>> {
@@ -49,7 +45,11 @@ pub(super) fn occurrences(text: &str, query: &str, exact: bool) -> Vec<Range<usi
 impl Model {
     pub fn set_query(&mut self, query: &str) {
         self.find.query = query.to_owned();
-        self.find.refresh(&self.text);
+        self.search();
+    }
+
+    pub(super) fn search(&mut self) {
+        self.find.matches = self.drop_unseen(occurrences(&self.text, &self.find.query, false));
     }
 
     /// Index of the match that is selected right now.
