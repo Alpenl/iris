@@ -1115,7 +1115,6 @@ impl Desktop {
             .flex()
             .items_center()
             .gap(t.sp_2)
-            .pt(px(2.))
             .pl(px(if live { edge } else { edge - CLOCK_INSET }))
             .pr(px(edge))
             .text_size(t.text_sm)

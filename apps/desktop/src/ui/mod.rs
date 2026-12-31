@@ -56,9 +56,9 @@ pub(crate) use window_placement::{Layout, LayoutState};
 
 pub use windows::launch;
 
-/// The timeline row, including the 2px that separate it from the buttons.
+/// The timeline row above the buttons.
 fn timeline_height(t: ThemeTokens) -> f32 {
-    let row = f32::from(t.timeline_hit) + 2.;
+    let row = f32::from(t.timeline_hit);
     (row * t.ui_scale).round().max(row)
 }
 pub(super) const PPTX_DISABLED: &str =

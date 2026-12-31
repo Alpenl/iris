@@ -100,11 +100,11 @@ def validate_observations(session, view, data):
                 and type(red) is int and type(blue) is int
                 and (13 <= red <= 16 and blue == 0 if color == "red" else 13 <= blue <= 16 and red == 0),
                 "wrong paused clock or composited plate")
-    # Current Linux chrome has a 36px header, 30px batch row and 36px toolbar.
+    # Current Linux chrome has a 32px header, 30px batch row and 30px toolbar.
     stage = data["photo_stage"]
-    require(rectangle(stage, size) and close_rect(stage, [0, 66 * scale, width, height - 36 * scale]),
+    require(rectangle(stage, size) and close_rect(stage, [0, 62 * scale, width, height - 30 * scale]),
             "image area clipped or inconsistent with the measured viewport")
-    fit = min(width / 480, (view["logical"][1] - 102) * scale / 2400)
+    fit = min(width / 480, (view["logical"][1] - 92) * scale / 2400)
     for (item, percent, color, band), (expected, mode, tint) in zip(data["photos"], PHOTO, strict=True):
         ratio = {"fit": fit, "actual": 1.0, "zoom": 2 ** 0.25}[mode]
         require(all(type(v) is int for v in (item, percent, band)) and item == expected and color == tint

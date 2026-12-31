@@ -32,7 +32,7 @@ def fixture(session="linux-x11", nonce="1" * 16):
             ["photo-actual", 62, [210, 600, 247, 625]],
         ],
         "video": [[1.5, 16, 0], [8.0, 0, 16]],
-        "photo_stage": [0, 66, 960, 594],
+        "photo_stage": [0, 62, 960, 600],
         "photos": [[2, 22, "magenta", 106], [2, 100, "magenta", 480],
                    [2, 119, "magenta", 570], [3, 22, "green", 106], [2, 22, "magenta", 106]],
     }

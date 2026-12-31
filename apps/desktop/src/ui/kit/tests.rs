@@ -53,17 +53,17 @@ fn scale_clamps_and_keeps_buttons_inside_the_title_bar() {
     a.scale(-1);
     a.scale(-1);
     for (text, row, dock, icon, title) in [
-        (12., 28., 36., 16., 30.),
-        (13., 28., 36., 16., 32.),
-        (15., 32., 40., 18., 36.),
-        (17., 36., 44., 20., 40.),
+        (12., 28., 30., 16., 30.),
+        (13., 28., 30., 16., 32.),
+        (15., 32., 34., 18., 36.),
+        (17., 36., 38., 20., 40.),
     ] {
         let m = a.metrics();
         assert_eq!(
             (m.text, m.row, m.dock, m.icon, m.title),
             (text, row, dock, icon, title)
         );
-        assert!(m.icon + 4. <= m.icon_hit() && m.icon_hit() <= 32. && m.row + 4. <= m.dock);
+        assert!(m.icon + 4. <= m.icon_hit() && m.icon_hit() <= 32. && m.control_md + 2. <= m.dock);
         assert!(m.control_sm + 6. <= m.title);
         assert!(m.text * 1.8 <= m.row);
         a.scale(1);
@@ -327,28 +327,28 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
             UiSize::Small,
             (10., 11., 12., 13.),
             (12., 16., 20.),
-            (24., 28., 28., 36., 30.),
+            (24., 28., 28., 30., 30.),
             (4., 8., 12., 16.),
         ),
         (
             UiSize::Standard,
             (11., 12., 13., 15.),
             (14., 16., 20.),
-            (24., 28., 28., 36., 32.),
+            (24., 28., 28., 30., 32.),
             (4., 8., 12., 16.),
         ),
         (
             UiSize::Large,
             (12., 13., 15., 17.),
             (16., 18., 22.),
-            (28., 32., 32., 40., 36.),
+            (28., 32., 32., 34., 36.),
             (5., 9., 14., 18.),
         ),
         (
             UiSize::XLarge,
             (13., 15., 17., 20.),
             (18., 20., 24.),
-            (32., 36., 36., 44., 40.),
+            (32., 36., 36., 38., 40.),
             (5., 10., 16., 21.),
         ),
     ];
