@@ -63,7 +63,7 @@
 |---|---|---|
 | 3.1 | **每个窗口独立会话 + 独占活跃播放**。`WindowShell` 的 `AppModel` 通过 `PlaybackController`（`PlaybackOrchestrator<Session>`）持有独立会话与进度。`Viewport` 负责原生画面层、矩形、图片变换和手势。进程级 `WindowManager` 负责窗口路由、跨窗独占活跃播放协调（同一时刻最多一个窗口播放视频或音频）、共享插件宿主和单实例服务。 | `v0.0.26` 已支持多窗口；独占活跃播放（#268）已收口；#321 起支持在「设置 → 播放」中经 `simultaneous_playback` 关闭独占以允许多窗口同时播放（默认关，见 4.21）。单窗多视口同屏对比尚未实现。 |
 | 3.2 | **上下文驱动的输入**：键盘按 `Workspace` / `Viewport` / `SearchInput` / `CommandPalette` 与 `media` 匹配；指针与捏合手势经同样的状态策略解析。 | 已完成（`input.rs` + `platform/`） |
-| 3.3 | **许可走路线 B**：主程序 `MIT OR Apache-2.0`，保留商业 / 闭源扩展可能；媒体动态库独立遵守 LGPL。 | 已落实，见第 5 节 |
+| 3.3 | **完全开源，主程序只用 `MIT`**（2026-12-31 改定，此前为 `MIT OR Apache-2.0`）；媒体动态库独立遵守 LGPL。 | 已落实，见第 5 节 |
 | 3.4 | **媒体非破坏性默认 + 路径做主键**：浏览、标记与导出不修改或覆盖源文件（用户明确导出时仅在选定目录新建副本，遇重名保留双方）。允许用户主动将已校验的**本地媒体原文件**移至系统回收站 / 废纸篓（如照片模式 `Delete` 键或右键菜单）；**严格禁止静默/自动删除、永久删除（unlink/rm）、插件删除以及删除远程/WebDAV/插件流**。个人数据（设置、收藏、进度、最近打开、插件）全放应用数据目录，照片缩略图仅驻留内存。内容指纹重新匹配尚未做。 | 已修订落实（#331）；收藏、进度与最近打开已实现（`store.rs`） |
 | 3.5 | **色彩准确是内核的硬指标**：视频层与照片内嵌 ICC 色彩管理归内核独占，插件与缩略图条不干扰主视口色彩管线。 | 进行中（SDR 完成，HDR 待后续版本） |
 
@@ -113,13 +113,13 @@
 | 4.21 | **多窗口路由与可选同时播放（[#277](https://github.com/Alpenl/iris/issues/277) / [#321](https://github.com/Alpenl/iris/issues/321) / [#326](https://github.com/Alpenl/iris/issues/326) / [#327](https://github.com/Alpenl/iris/issues/327) / [#336](https://github.com/Alpenl/iris/issues/336)）**：新增持久化设置 `simultaneous_playback`（默认 `false`，「设置 → 播放 → 允许多窗口同时播放」）与 `single_window`（默认 `false`，「设置 → 播放 → 单窗口模式」），均经 `WorkbenchSyncSnapshot` 跨窗同步。默认多窗口模式下，静态照片窗口纳入受保护会话（`WindowOccupancy::Photo.is_protected() == true`），外部双击、`文件 → 打开`、最近记录与视口拖放打开媒体时不再替换正在展示照片的窗口而级联开新窗（窗内翻页/目录/队列仍就地切换），Windows 无参数外部启动在聚焦窗口受保护时级联开新空主窗（或激活已有空闲后台窗）；开启 `single_window` 后上述外部/显式/拖放打开均复用当前或最近聚焦窗口（显式 `新建窗口` 仍开新窗）。开启 `simultaneous_playback` 后 `WindowManager::claim_active_playback` 跳过兄弟窗口 yield，允许多个窗口同时播放视频/音频，macOS Now Playing 仲裁仍跟随最新 claimant。 | 已落实 |
 | 4.22 | **统一全局状态记忆、倍速步进、音频字幕与便携模式（[#336](https://github.com/Alpenl/iris/issues/336) / [#339](https://github.com/Alpenl/iris/issues/339) / [#340](https://github.com/Alpenl/iris/issues/340)）**：① **统一全局状态记忆**：彻底移除旧 `remember_speed` 开关（遵循零历史兼容红线），将常用会话设置（倍速 `speed`、音量 `volume`、静音 `muted`、字幕显示 `sub_visible`、手动选轨自动同步的 `sub_lang`、图片透明底色 `photo_background`、跨图视图保持 `photo_keep_view`、幻灯片间隔/随机 `slideshow_interval` / `slideshow_shuffle`）统一为单一全局记忆基线，跨窗仅同步新打开基线而不打断兄弟窗口当前播放，高频操作走 350ms 防抖落盘并与设置报错重试隔离。② **倍速快捷键步进**：新增 `speed_step`（`0.01×` / `0.05×` / `0.10×` / `0.25×`，默认 `0.01×`），`0.01×` 保持原三段长按加速，其余档位按所选步进精准增减。③ **音频模式字幕闭环**：音频底栏开放字幕按钮与溢出菜单项，音频播放卡片渲染实时 `current_sub_text`（尊重 `subs_visible` 与 `sub_scale`），`should_repaint_playback` 在音频模式下随 `sub_text_changed` 立即重绘。④ **零注册表自包含便携模式**：在 `iris.exe` 同级（Windows）或 `Iris.app` 同级（macOS）创建真实非符号链接目录 `portable_data/`（或设置 `IRIS_DATA_DIR`）即可启用便携模式，全部数据与日志（`<portable_data>/logs/`）收口到该目录，Windows 单实例互斥锁与命名管道按便携目录隔离，便携版自更新保留 `portable_data/`，凭据保险箱仍走系统钥匙串/凭据管理器以守住零明文密钥红线。 | 已落实 |
 
-## 5. 许可：路线 B
+## 5. 许可：MIT
 
-用户已选路线 B：主程序用宽松协议，保留以后出商业版或闭源插件的可能。落地要求：
+用户于 2026-12-31 决定项目完全开源，之后的版本只按 MIT 发布，不再以闭源或商业版为目标。已发布的版本仍按当时的 `MIT OR Apache-2.0` 授权，不追溯。落地要求：
 
 | # | 结论 | 状态 |
 |---|---|---|
-| 5.1 | 主仓库采用 `MIT OR Apache-2.0`；补齐两份标准许可全文。 | 已落实（含新增 `iris-api` crate） |
+| 5.1 | 主仓库、`iris-api` 与 `iris-plugin-sdk` 只采用 `MIT`，全文见 `LICENSE-MIT`。第三方代码保留各自许可，例如 `third_party/gpui_renderer_d3d11` 仍为 Apache-2.0。 | 已落实 |
 | 5.2 | 分发用的 libmpv / FFmpeg **自行源码构建为 LGPL**：关闭 GPL/version3/nonfree/Chromaprint，不引 FFTW。 | `scripts/release/` 和 CI 已实现 |
 | 5.3 | **不用 mpv 官方的 LGPL 预编译包**：官方 LGPL 包启用了 Chromaprint 并配 GPL 的 FFTW3，必须自建并关掉 Chromaprint。 | 已定 |
 | 5.4 | Homebrew 的 libmpv 是 GPL 构建，**只能开发时用**，不能拿去分发。 | 已定 |
@@ -127,7 +127,7 @@
 | 5.6 | 每个安装包内置完整 `compliance/` 目录（含第三方许可证全文、`sources.lock.json` 锁定修订、构建配置与校验清单），可复现构建脚本随仓库 Tag 发布。每个目标平台的三类对应源码包（`*.corresponding-source.tar.gz` 媒体 C 库、`*.rust-corresponding-source.tar.gz` Rust 依赖、`*.iris-corresponding-source.tar.gz` Iris 本体）与安装包挂在同一个 GitHub Release，安装程序和 ZIP 共用；包内 `CORRESPONDING-SOURCE.txt` 列出其 SHA-256。Release 页面不附加冗余的 `.licenses.tar.gz`。保留动态库替换权。 | 构建和打包脚本强制产出 |
 | 5.7 | `deny.toml` 检查 Rust 依赖的安全公告、许可证、依赖选型和来源。 | CI 持续检查 |
 | 5.8 | 维护两套平台的 LGPL 构建流水线是**持续成本**，要计入里程碑。为避免每次发版重复编译全部 C/C++ 上游，采用独立版本化预构建 `media-sdk` 策略（`#124` 方案 A）：仅在升级上游源码或构建脚本时通过 `.github/workflows/media-sdk-release.yml` 重建并发布非最新预构建包（`media-sdk-v*`，`--prerelease --latest=false`，不干扰 `iris-updater`），经 `scripts/release/media-sdk-prebuilt.lock.json` 锁定配方与产物的 SHA-256；常规 CI 与发版直接验签复用，`sources.lock.json` 或 `build-media.py` 任一变更即自动失效回退源码编译；PR 的 `validate` 离线新鲜度检查要求在同一 PR 构建新预编译包并刷新 lock，且 `package.py` 照常做全量 LGPL 源码与动态链接审计。 | 已落地（`fetch-media-sdk.py` + `media-sdk-release.yml`） |
-| 5.9 | 宽松协议本身**不保证**“只有我能出商业版”：是否需要 CLA 或版权归属安排仍待决。 | 待决 |
+| 5.9 | 不要求 CLA 或版权转让，贡献按 MIT 提交。 | 已定 |
 
 ## 6. 色彩
 
@@ -207,7 +207,6 @@ Iris 已提供通用笔记和按媒体保存的笔记。为避免让用户维护
 
 ## 10. 待决问题
 
-- **版权安排**：许可证已定为 `MIT OR Apache-2.0`；是否需要 CLA 或版权归属安排仍待决（5.9）。
 - **双平台新功能实机走查**：Windows 11 双屏实体机曾于 2026-11-23 完成历史 72 项测试、原生 D3D11（含连续 3 次设备丢失重置自愈并恢复 `d3d11va` 硬解与看图状态）/跨屏 ICC/WIC 缩略图/窗口控制与 `WM_CLOSE` 落盘/单实例转发及 `iris.webdav` 实测核销（见 `TESTING.md`）；A1 + B2 及 #141 / #142 的初版无边框布局（现行行为见 1.8）以及 macOS 触控板双指捏合、系统媒体键仍待在实体 Mac / Windows 设备上人工点验。
 - **最低系统版本**：打包脚本当前以 macOS 11 为构建目标；实际支持下限仍需对应系统验证。
 - **商业模式**：是否走 Open-Core，仍未决定。

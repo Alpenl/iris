@@ -951,10 +951,7 @@ def freeze_handoff(
         repo_root / "crates/iris-plugin-sdk", sdk_dir / "crates/iris-plugin-sdk", skip_dirs=skip_build
     )
     _copy_filtered_tree(repo_root / "tools/cli/templates", sdk_dir / "templates", skip_dirs=skip_build)
-    for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
-        notice_src = repo_root / notice
-        if notice_src.is_file():
-            shutil.copy2(notice_src, sdk_dir / notice)
+    shutil.copy2(repo_root / "LICENSE-MIT", sdk_dir / "LICENSE-MIT")
     # Standalone virtual workspace manifest so external Rust/Wasm authors can compile against
     # `sdk/crates/iris-plugin-sdk` completely outside the Iris repo without host internals.
     (sdk_dir / "Cargo.toml").write_text(
@@ -964,7 +961,7 @@ def freeze_handoff(
         '[workspace.package]\n'
         'edition = "2024"\n'
         'rust-version = "1.100"\n'
-        'license = "MIT OR Apache-2.0"\n\n'
+        'license = "MIT"\n\n'
         '[workspace.lints.rust]\n'
         'unsafe_op_in_unsafe_fn = "deny"\n',
         encoding="utf-8",

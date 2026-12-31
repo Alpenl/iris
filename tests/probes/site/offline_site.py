@@ -251,8 +251,8 @@ def _history(tr, data, lines):
 
 def _licenses(tr, data):
     body = _section(tr("本体", "Application"), "Copyright (c) 2026 Alpenl",
-                    tr("本体可选择 MIT 或 Apache-2.0。下列 SHA-256 对应已与历史来源比对的两份许可文本。",
-                       "The application is offered under MIT or Apache-2.0. The SHA-256 values below identify the two license texts compared with their historical sources."))
+                    tr("v0.0.67 可选择 MIT 或 Apache-2.0，之后的版本只用 MIT。下列 SHA-256 对应已与历史来源比对的两份许可文本。",
+                       "v0.0.67 is offered under MIT or Apache-2.0; later versions use MIT only. The SHA-256 values below identify the two license texts compared with their historical sources."))
     for name, value in sorted(data["licenses"].items()):
         body += f'<p class="row"><strong>{name}</strong><code>{value}</code></p>'
     return body + _section(tr("媒体库与对应源码", "Media libraries and source"),

@@ -653,7 +653,7 @@ class VerifyPayload(unittest.TestCase):
         root = self.root.resolve()
         inputs = {
             "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
-            "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+            "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
             "scripts/official_source.py",
             "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
             "scripts/release/redelivery.py", "scripts/release/publish_release.py",
@@ -878,7 +878,7 @@ class VerifyPayload(unittest.TestCase):
         (source / "Cargo.toml").write_bytes(b"iris")
         (source / "Cargo.lock").write_bytes(lock)
         (source / "Resources/Fonts").mkdir(parents=True)
-        license_files = {"LICENSE-MIT": b"MIT terms", "LICENSE-APACHE": b"Apache terms",
+        license_files = {"LICENSE-MIT": b"MIT terms",
                          "font-licenses/IBMPlexMono-OFL.txt": b"IBM Plex OFL",
                          "font-licenses/SpaceGrotesk-OFL.txt": b"Space Grotesk OFL"}
         for name, body in license_files.items():

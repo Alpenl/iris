@@ -602,8 +602,7 @@ def _copy_sdk_sources(target: Path, sdk: Path) -> None:
     example = sdk / "examples" / VALIDATOR_EXAMPLE
     for path in (example.with_suffix(".rs"), *example.glob("*.rs")):
         files[Path("iris-plugin-sdk") / path.relative_to(sdk)] = path
-    for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
-        files[Path(notice)] = sdk.parent.parent / notice
+    files[Path("LICENSE-MIT")] = sdk.parent.parent / "LICENSE-MIT"
 
     vendor = target / "vendor"
     if vendor.is_symlink():
@@ -651,7 +650,7 @@ def _scaffold_config_validator(target: Path, sdk_path: Path | None) -> None:
     _copy_sdk_sources(build, sdk)
     (build / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["vendor/iris-api", "vendor/iris-plugin-sdk"]\nresolver = "2"\n'
-        '\n[workspace.package]\nedition = "2024"\nrust-version = "1.100"\nlicense = "MIT OR Apache-2.0"\n'
+        '\n[workspace.package]\nedition = "2024"\nrust-version = "1.100"\nlicense = "MIT"\n'
         '\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n',
         encoding="utf-8", newline="\n",
     )
@@ -669,7 +668,7 @@ default-members = ["."]
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

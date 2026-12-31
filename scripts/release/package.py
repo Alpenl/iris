@@ -291,7 +291,6 @@ def _application_input_paths():
             "deny.toml",
             "rust-toolchain.toml",
             "LICENSE-MIT",
-            "LICENSE-APACHE",
             "CHANGELOG.md",
             "examples/registry.json",
             "examples/plugins/playback-desk/plugin.json",
@@ -706,8 +705,7 @@ def rust_notices(destination, env, checkpoint, state):
     (destination / "rust-license-manifest.json").write_text(
         json.dumps(entries, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        shutil.copy2(ROOT / name, destination / name)
+    shutil.copy2(ROOT / "LICENSE-MIT", destination / "LICENSE-MIT")
     state["rust_notices"] = True
     save_checkpoint(checkpoint, state)
 
@@ -724,8 +722,7 @@ def application_source(destination):
             parent.mkdir(parents=True, exist_ok=True)
             created_dirs.add(parent)
         shutil.copy2(file, target)
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        shutil.copy2(ROOT / name, destination / name)
+    shutil.copy2(ROOT / "LICENSE-MIT", destination / "LICENSE-MIT")
 
 
 def tree_hashes(folder):
@@ -738,10 +735,9 @@ def verify_rust_materials(archive, notices, application):
     lock = (ROOT / "Cargo.lock").read_bytes()
     if hashlib.sha256(lock).hexdigest() != application.get("Cargo.lock"):
         raise RuntimeError("Rust source lock changed during preparation")
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        path = notices / name
-        if path.is_symlink() or not path.is_file() or sha(path) != application.get(name):
-            raise RuntimeError(f"Iris license differs from the application source: {name}")
+    path = notices / "LICENSE-MIT"
+    if path.is_symlink() or not path.is_file() or sha(path) != application.get("LICENSE-MIT"):
+        raise RuntimeError("Iris license differs from the application source: LICENSE-MIT")
     vendor = verify_vendor_archive(archive, lock)
     if tomllib.loads((notices / "cargo-vendor-config.toml").read_text(encoding="utf-8")) != tomllib.loads(VENDOR_CONFIG):
         raise RuntimeError("Invalid Cargo vendor source configuration")
@@ -775,7 +771,6 @@ def _rust_reuse_inputs(application):
             "rust-toolchain.toml",
             "scripts/release/sources.lock.json",
             "LICENSE-MIT",
-            "LICENSE-APACHE",
         )
     }
 
@@ -805,7 +800,7 @@ def reuse_rust(prior, state, notices, archive_dir, *, source_date_epoch=None):
     old_notices = unsigned / "compliance"
     verify_rust_materials(archive, old_notices, state["identity"]["application"])
     shutil.copy2(archive, archive_dir / archive.name)
-    for name in ("rust-license-manifest.json", "cargo-vendor-config.toml", "LICENSE-MIT", "LICENSE-APACHE"):
+    for name in ("rust-license-manifest.json", "cargo-vendor-config.toml", "LICENSE-MIT"):
         shutil.copy2(old_notices / name, notices / name)
     shutil.copytree(old_notices / "rust-licenses", notices / "rust-licenses", dirs_exist_ok=True)
     state.update(license_gate=True, rust_notices=True, rust_source=sha(archive))

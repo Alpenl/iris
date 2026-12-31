@@ -36,10 +36,10 @@ USER_LINES = (14, 33, 34, 35, 37, 62, 63, 69, 71, 73, 74, 76, 125)
 # One-based ranges include the surrounding text used to select links and sentences.
 # A changed paragraph requires a new review, even within an eligible document.
 SELECTION = {
-    "README.md": (USER_LINES + (198, 200, 201, 203),
-                  "0bc25ad99f417ed582dbed8091986bbabcd918b48ec7090762f5fc176cb76ba2"),
+    "README.md": (USER_LINES + (200,),
+                  "bfa264f64999ee51499bc960c69a31105e15d4724d89c470d2cee86b066d7753"),
     "README.zh-CN.md": (USER_LINES + (205,),
-                        "087b3f9b0649d5a0399e5c6bc62501367aa8e0568a85a0648eb61d60cd49017e"),
+                        "69fddd19ea6729094842a0c941a3f4c1e1a59697bc1007aadf48f5a11a2ccfa6"),
     "SECURITY.md": ((7, 36), "58889b52892afcaae106fb22b3f0cc727491c331ce167845f9836b9fbaba555d"),
     "CHANGELOG.md": ((), "24adbe1292a5d430fb792beb0fcc010d0ddf3de04e78caddb3018cf8a8ea596f"),
     "crates/iris-api/README.md": ((5, 7, 11), "66bb7a7fc7a0bb9645a47b2ad78fac9ae1e7db91eee7094aee627530f5909de2"),
@@ -122,8 +122,8 @@ def inspect_inputs(selected, artifacts=None):
     licenses = {}
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         original = legacy.git(docs.ROOT, "cat-file", "blob", f"{source}:{name}")
-        require(docs.read(name) == original.decode(), "changed license or attribution")
         licenses[name] = sha256(original).hexdigest()
+    require(sha256(docs.read("LICENSE-MIT").encode()).hexdigest() == licenses["LICENSE-MIT"], "changed license or attribution")
     catalog = legacy.git(docs.ROOT, "cat-file", "blob", f"{source}:examples/registry.json")
     require(sha256(catalog).hexdigest() == pins["registry_sha256"], "unexpected registry content")
     entries = parse_evidence_json(catalog)["entries"]
@@ -197,11 +197,13 @@ def user_guide(lang, lines, report):
             url = f"{REPOSITORY}/releases/download/v{PLAYER}/{package}"
             body += "<p>" + (link(url, package) if report["installers_verified"] else escape(package)) + "</p>"
     body += '<h2 id="license">' + ("许可" if zh else "License") + "</h2>"
+    # Released files keep their own terms. The README describes later versions.
     if zh:
-        body += paragraphs(re.sub(r"\[([^]]+)\]\(LICENSE-[A-Z]+\)", r"\1", lines[205].split("详见")[0]))
+        body += paragraphs(f"Iris {PLAYER} 可选择 MIT 或 Apache-2.0 许可。",
+                           lines[205].split("许可发布。")[1].split("详见")[0])
     else:
-        body += paragraphs(lines[198], lines[200][2:].split(" (")[0], lines[201][2:].split(" (")[0],
-                           lines[203].split(" See [")[0])
+        body += paragraphs(f"Iris {PLAYER} is licensed under MIT or Apache-2.0, at your option.",
+                           lines[200].split(" See [")[0])
     return body
 
 

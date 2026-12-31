@@ -1,8 +1,8 @@
 # cargo-deny policy for the Rust dependency tree.
 #   cargo install cargo-deny && cargo deny --locked check advisories licenses bans sources
 #
-# Iris uses MIT OR Apache-2.0 (route B, see docs/DECISIONS.md), so every
-# crate must be usable in permissive or closed-source builds. GPL / AGPL /
+# Iris itself is MIT (see docs/DECISIONS.md section 5). Every linked crate must
+# be usable under permissive terms, so nothing adds copyleft duties. GPL / AGPL /
 # LGPL-only crates are rejected because they are not listed here.
 # MPL-2.0 is file-level copyleft and fine to link (dwrote, option-ext,
 # cbindgen in the GPUI tree). libmpv / FFmpeg are C libraries outside cargo's

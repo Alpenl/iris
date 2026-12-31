@@ -130,8 +130,16 @@ def _settings(root, folder, files):
     crates = builder["OFFICIAL_SOURCE_CRATES"]
     manifests = [files[f"crates/{name}/Cargo.toml"].decode() for name in crates]
     closure = builder["root_cargo_closure"]
-    require(closure(_small(root / "Cargo.toml").decode(), manifests)
-            == closure(files["Cargo.toml"].decode(), manifests), "Current official build settings changed")
+
+    def compiled(manifest):
+        settings = json.loads(closure(manifest.decode(), manifests))
+        # The snapshot keeps the terms it was published under. No guest reads
+        # the license field, so relicensing the host cannot change its bytes.
+        settings["workspace"]["package"].pop("license")
+        return settings
+
+    require(compiled(_small(root / "Cargo.toml")) == compiled(files["Cargo.toml"]),
+            "Current official build settings changed")
     packages = json.loads(builder["lock_closure"](files["Cargo.lock"].decode(), crates))["package"]
     require({pkg["name"] for pkg in packages if "source" not in pkg} == set(crates),
             "Unreviewed local guest dependency")

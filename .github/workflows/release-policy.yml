@@ -54,7 +54,6 @@ jobs:
           recipe = runpy.run_path(str(root / 'build-media.py'))
           recipe['validate_lock'](json.loads((root / 'sources.lock.json').read_text(encoding='utf-8')))
           assert pathlib.Path('LICENSE-MIT').is_file()
-          assert pathlib.Path('LICENSE-APACHE').is_file()
           PY
       - name: Cache cargo-deny binary
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830

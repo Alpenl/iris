@@ -75,8 +75,7 @@ class LearningStarter(unittest.TestCase):
         for path in ("iris-plugin-sdk/src/lib.rs", "iris-api/src/lib.rs",
                      "iris-plugin-sdk/examples/validate-manifest.rs"):
             self.assertEqual((root / "vendor" / path).read_bytes(), (sdk.ROOT / "crates" / path).read_bytes())
-        for license in ("LICENSE-MIT", "LICENSE-APACHE"):
-            self.assertEqual((root / "vendor" / license).read_bytes(), (sdk.ROOT / license).read_bytes())
+        self.assertEqual((root / "vendor/LICENSE-MIT").read_bytes(), (sdk.ROOT / "LICENSE-MIT").read_bytes())
         for guest, expected_api, sources in sdk.LEARNING_PROJECTS:
             original = sdk.ROOT / sdk.LEARNING / guest
             output = root / guest

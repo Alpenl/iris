@@ -35,4 +35,4 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
 
 新增离线 Python 单测放在 `scripts/test_*.py`。文档归属与更新规则见[文档治理](docs/GOVERNANCE.md)，选测与工作流见[仓库自动化](docs/AUTOMATION.md)。
 
-除非你另有声明，按 Apache-2.0 定义有意提交给本项目的贡献，都按 `MIT OR Apache-2.0` 双许可发布，不附加其他条款。
+除非你另有声明，提交给本项目的贡献都按 [MIT](LICENSE-MIT) 许可发布，不附加其他条款，也不需要签署 CLA。

@@ -9,7 +9,7 @@
 [![Latest release](https://img.shields.io/github/v/release/Alpenl/iris?color=ff5b1f)](https://github.com/Alpenl/iris/releases/latest)
 [![Checks](https://github.com/Alpenl/iris/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Alpenl/iris/actions/workflows/check.yml)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 
 [Download](#download) · [User guide](https://iris-plugins.github.io/iris-website/en/guide/getting-started/) · [What's new](https://iris-plugins.github.io/iris-website/en/guide/whats-new/) · [Plugins](https://iris-plugins.github.io/iris-website/en/guide/featured-plugins/) · [Community](https://iris-plugins.github.io/iris-website/en/community/)
 
@@ -195,11 +195,8 @@ Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · 
 
 ## License
 
-The Iris application is dual-licensed under either of the following, at your option:
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
+Iris is open source under the [MIT License](LICENSE-MIT).
 
 Distributed builds dynamically link source-built LGPL media libraries. Third-party licenses, build configuration, and pinned upstream source revisions (`sources.lock.json`) are embedded inside each package's `compliance/` directory; the corresponding source archives are attached to each GitHub Release alongside the packages, and full reproducible build recipes are in this repository. See [Decisions § Licensing](docs/DECISIONS.md).
 
-Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project shall be licensed under the MIT License, without any additional terms or conditions.

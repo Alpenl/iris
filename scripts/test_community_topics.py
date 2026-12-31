@@ -20,7 +20,7 @@ from test_package import _openssl_with_ed25519_rawin
 
 PID = "sample.reader"
 MIT = (ROOT / "LICENSE-MIT").read_bytes()
-APACHE = (ROOT / "LICENSE-APACHE").read_bytes()
+APACHE = (ROOT / "third_party/gpui_renderer_d3d11/LICENSE-APACHE").read_bytes()
 
 
 def repository(rid, **changes):

@@ -28,4 +28,4 @@ Return exactly one `HostCommand::ViewerResult` in `Reply::Ok` with the current `
 
 Use distinct stable item keys for the current locator and any previous or next targets. Each key contains 1–128 ASCII letters, digits, dots, hyphens or underscores. A requested locator must match the displayed item exactly. If the input or requested item is unsupported, return `ErrorCode::Unsupported`. The host can reject a range, deny access, cancel work or discard stale results. Reopening requires a fresh selection and authorization. Never use a locator as an access token.
 
-Licensed under MIT or Apache-2.0, at your option.
+Licensed under the MIT License.

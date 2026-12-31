@@ -1655,7 +1655,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
     def test_local_dependency_licenses_ship_without_a_registry_vendor_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            for name in ("Cargo.lock", "LICENSE-MIT", "LICENSE-APACHE"):
+            for name in ("Cargo.lock", "LICENSE-MIT"):
                 (root / name).touch()
             local = root / "third_party/renderer"
             local.mkdir(parents=True)
@@ -1935,8 +1935,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             root = Path(directory).resolve()
             (root / "Cargo.lock").write_text(
                 '[[package]]\nname = "accesskit_atspi_common"\nversion = "0.19.1"\n', encoding="utf-8")
-            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-                (root / name).write_text("test\n", encoding="utf-8")
+            (root / "LICENSE-MIT").write_text("test\n", encoding="utf-8")
             dest = root / "out"
             crate = dest / "rust-vendor/accesskit_atspi_common-0.19.1"
             crate.mkdir(parents=True)
@@ -1977,7 +1976,6 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 newline="\n",
             )
             (root / "LICENSE-MIT").write_text("MIT\n", encoding="utf-8", newline="\n")
-            (root / "LICENSE-APACHE").write_text("Apache\n", encoding="utf-8", newline="\n")
             self.assertEqual(package.resolve_metadata_licenses(lock), frozenset({"wasmtime-internal-core@99.1.0"}))
 
             # Verify rust_notices accepts a locked allowlisted crate+version and rejects an unlisted or unlocked one.
@@ -4749,7 +4747,6 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         (root / "deny.toml").write_text("[licenses]\nallow = ['MIT']\n", encoding="utf-8", newline="\n")
         (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.0"\n', encoding="utf-8", newline="\n")
         (root / "LICENSE-MIT").write_text("MIT License\n", encoding="utf-8", newline="\n")
-        (root / "LICENSE-APACHE").write_text("Apache-2.0 License\n", encoding="utf-8", newline="\n")
         (root / "crates/iris").mkdir(parents=True)
         (root / "crates/iris/Cargo.toml").write_text('[package]\nname = "iris"\n', encoding="utf-8", newline="\n")
         (root / "Resources/Fonts").mkdir(parents=True)
@@ -4980,17 +4977,17 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Rust license inventory"):
                 package.reuse_rust(tampered_prior, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
 
-            # These two files are copied outside rust-licenses and also need an independent source digest.
-            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-                altered = tmp / f"wrong-{name}"
-                shutil.copytree(rust_out, altered)
-                (altered / "unsigned/compliance" / name).write_bytes(b"replacement terms")
-                checkpoint_path = altered / "package-checkpoint.json"
-                checkpoint = json.loads(checkpoint_path.read_bytes())
-                checkpoint["prepared"] = package.tree_hashes(altered / "unsigned")
-                checkpoint_path.write_text(json.dumps(checkpoint))
-                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "Iris license"):
-                    package.reuse_rust(altered, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+            # The Iris license is copied outside rust-licenses and also needs an independent source digest.
+            name = "LICENSE-MIT"
+            altered = tmp / f"wrong-{name}"
+            shutil.copytree(rust_out, altered)
+            (altered / "unsigned/compliance" / name).write_bytes(b"replacement terms")
+            checkpoint_path = altered / "package-checkpoint.json"
+            checkpoint = json.loads(checkpoint_path.read_bytes())
+            checkpoint["prepared"] = package.tree_hashes(altered / "unsigned")
+            checkpoint_path.write_text(json.dumps(checkpoint))
+            with self.assertRaisesRegex(RuntimeError, "Iris license"):
+                package.reuse_rust(altered, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
 
             # Tampering archive contents AND recomputing tree_hashes/rust_source still fails verify_vendor_archive.
             tampered_tar = tmp / "tampered-tar"

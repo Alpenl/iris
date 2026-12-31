@@ -138,7 +138,7 @@ def verify_dmg(dmg: Path, archive: Path) -> None:
 def required_inputs(manifest: dict) -> set[str]:
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
-        "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+        "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
         "scripts/official_source.py",
         "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
         "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py", "scripts/iris_tasks.py",
@@ -282,12 +282,12 @@ def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> 
     require_same("source archive references", required, actual)
     lock = verify_app_source(dist / f"{stem}.iris-corresponding-source.tar.gz", expected)
     # These are copied separately from rust-licenses, including for deferred builds.
-    texts = {name: expected[name] for name in ("LICENSE-MIT", "LICENSE-APACHE")}
+    texts = {"LICENSE-MIT": expected["LICENSE-MIT"]}
     texts.update({"font-licenses/" + Path(name).name: digest for name, digest in expected.items()
                   if Path(name).parent.as_posix() == "Resources/Fonts" and name.endswith("-OFL.txt")})
     require_same("Iris and font licenses", texts, {
         name.removeprefix(relative): digest for name, (digest, _) in payload.items()
-        if name in (relative + "LICENSE-MIT", relative + "LICENSE-APACHE")
+        if name == relative + "LICENSE-MIT"
         or name.startswith(relative + "font-licenses/")
     })
     vendor = rebuild.verify_vendor_archive(dist / f"{stem}.rust-corresponding-source.tar.gz", lock)

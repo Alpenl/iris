@@ -49,4 +49,4 @@ This crate tracks the Iris plugin interface version (`PLUGIN_API_VERSION`), not 
 
 Docs: [plugin guide](https://iris-plugins.github.io/iris-website/en/plugins/overview/) · [manifest reference](https://iris-plugins.github.io/iris-website/en/reference/manifest/) · templates: [Rust plugin](https://github.com/iris-plugins/iris-plugin-template) · [theme](https://github.com/iris-plugins/iris-theme-template)
 
-Licensed under MIT or Apache-2.0, at your option.
+Licensed under the MIT License.

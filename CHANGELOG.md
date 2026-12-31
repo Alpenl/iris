@@ -4,6 +4,14 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+### 许可
+
+- Iris 改为只按 MIT 许可发布。此前已发布的版本仍可按 MIT 或 Apache-2.0 使用。
+
+### English
+
+- Iris is now released under the MIT License only. Versions already published remain available under MIT or Apache-2.0.
+
 ## [v0.0.67] — 2026-12-28
 
 ### 播放与队列

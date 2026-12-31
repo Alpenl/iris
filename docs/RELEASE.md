@@ -105,7 +105,7 @@ libmpv、FFmpeg 共享库和依赖按目标构建并复用，记录源码、补�
 
 - Windows 程序、更新助手和安装器使用 [Authenticode 与时间戳](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)。macOS 使用 [Developer ID、强化运行时和公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)，给适用的应用和磁盘映像装订票据。Linux AppImage 提供独立可验证的签名和摘要。
 - 受保护任务只签指定候选。第三方 PR 不得获得正式签名能力。验证[构建来源证明](https://docs.github.com/en/actions/concepts/security/artifact-attestations)中的仓库、工作流、提交和目标摘要。发布前验证密钥轮换、撤销与离线恢复路径。
-- 本体延续 `MIT OR Apache-2.0`。按实际文件核对原生及间接依赖、Rust、JS、字体、素材和模型。对照 [FFmpeg 许可说明](https://ffmpeg.org/legal.html)及[基线 mpv 许可文件](https://github.com/mpv-player/mpv/blob/d11ffba253def00b5172c4b8b47e6b2eb765cae1/Copyright)，检查实际版本、编译选项、链接结果、修改、对应源码和适用的库替换要求。许可不明或无再分发权限的文件不得交付。
+- 本体按 `MIT` 发布。按实际文件核对原生及间接依赖、Rust、JS、字体、素材和模型。对照 [FFmpeg 许可说明](https://ffmpeg.org/legal.html)及[基线 mpv 许可文件](https://github.com/mpv-player/mpv/blob/d11ffba253def00b5172c4b8b47e6b2eb765cae1/Copyright)，检查实际版本、编译选项、链接结果、修改、对应源码和适用的库替换要求。许可不明或无再分发权限的文件不得交付。
 - 随发行保留第三方声明、软件物料清单、对应源码、配方、补丁、重建方法、工具链、摘要和签名。两次独立干净构建比对签名前内容，排查路径、时间戳和排序差异。签名、公证与时间戳分别复核，明确报告哪些目标能重新构建，哪些已证实逐字节一致。
 
 [源码验包脚本](../scripts/release/verify_payload.py)将发行 ZIP 内的媒体锁与检出文件比对，并核对 ZIP 中列出的媒体、Rust 依赖和 Iris 三份源码归档的名称与摘要。仅对 Iris 源码归档逐文件比对 Git 跟踪路径和检出字节，检查目录大小写、显式工作区成员与本地补丁的 Cargo 清单。归档按文件收录[双音轨样片](../tests/probes/media/timeline.mkv)及其生成器、回退和社区核对脚本所需的辅助程序与冻结记录。

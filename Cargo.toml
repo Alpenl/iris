@@ -37,7 +37,7 @@ version = "0.0.67"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 iris-script = { path = "crates/iris-script" }

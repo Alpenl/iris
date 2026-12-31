@@ -457,8 +457,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 for crate in ("iris-api", "iris-plugin-sdk"):
                     manifest = tomllib.loads((build / "vendor" / crate / "Cargo.toml").read_text())
                     self.assertEqual(manifest["package"]["version"], iris_plugin.SCAFFOLD_PINS[crate])
-                for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
-                    self.assertTrue((build / "vendor" / license_name).is_file())
+                self.assertTrue((build / "vendor/LICENSE-MIT").is_file())
                 validator = Path("iris-plugin-sdk/examples/validate-manifest.rs")
                 original = iris_plugin.ROOT / "crates" / validator
                 for source in [original, *original.with_suffix("").glob("*.rs")]:
@@ -665,8 +664,7 @@ class IrisPluginCliTests(unittest.TestCase):
             for path in (original / "Cargo.toml", *(original / "src").rglob("*.rs")):
                 self.assertEqual((snapshot / path.relative_to(original)).read_bytes(), path.read_bytes())
             self.assertFalse((snapshot / "target").exists())
-        for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
-            self.assertTrue((guest.parent / notice).is_file())
+        self.assertTrue((guest.parent / "LICENSE-MIT").is_file())
 
     def test_check_devtools_gates_keeps_dev_sideload_a_runtime_setting(self):
         valid_pkgs = {

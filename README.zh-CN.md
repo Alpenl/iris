@@ -9,7 +9,7 @@
 [![最新版本](https://img.shields.io/github/v/release/Alpenl/iris?color=ff5b1f&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Alpenl/iris/releases/latest)
 [![Checks](https://github.com/Alpenl/iris/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/Alpenl/iris/actions/workflows/check.yml)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#许可)
 
 [下载](#下载) · [使用文档](https://iris-plugins.github.io/iris-website/guide/getting-started/) · [每个版本加了什么](https://iris-plugins.github.io/iris-website/guide/whats-new/) · [插件](https://iris-plugins.github.io/iris-website/guide/featured-plugins/) · [社区](https://iris-plugins.github.io/iris-website/community/)
 
@@ -153,7 +153,7 @@ cargo build --release
 ```
 
 > [!NOTE]
-> 链接 Homebrew libmpv 的构建只能在本地开发使用，不能再分发。发布版链接从源码构建的 LGPL 媒体库，见 [`release-build.yml`](.github/workflows/release-build.yml) 和[许可决策](docs/DECISIONS.md#5-许可路线-b)。
+> 链接 Homebrew libmpv 的构建只能在本地开发使用，不能再分发。发布版链接从源码构建的 LGPL 媒体库，见 [`release-build.yml`](.github/workflows/release-build.yml) 和[许可决策](docs/DECISIONS.md#5-许可mit)。
 
 <details>
 <summary>代码结构</summary>
@@ -202,4 +202,4 @@ scripts/                   项目检查与构建工具
 
 ## 许可
 
-主程序按 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重许可，由使用者任选。分发时动态链接源码自建的 LGPL 媒体库；第三方许可全文、构建配置与锁定源码清单（`sources.lock.json`）内置于各安装包 `compliance/` 目录，对应源码包与安装包随同一个 GitHub Release 发布，完整可复现构建脚本随仓库发布。详见 [决策记录](docs/DECISIONS.md#5-许可路线-b)。
+Iris 完全开源，按 [MIT](LICENSE-MIT) 许可发布。分发时动态链接源码自建的 LGPL 媒体库；第三方许可全文、构建配置与锁定源码清单（`sources.lock.json`）内置于各安装包 `compliance/` 目录，对应源码包与安装包随同一个 GitHub Release 发布，完整可复现构建脚本随仓库发布。详见 [决策记录](docs/DECISIONS.md#5-许可mit)。
