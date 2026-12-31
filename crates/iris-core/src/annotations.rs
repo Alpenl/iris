@@ -1,7 +1,7 @@
 //! Photo marks, document bindings and the existing Iris Markdown references.
 use crate::{
     Action,
-    history::{TimeLink, valid_digest},
+    history::{PointLink, TimeLink, valid_digest},
     library::{MediaKey, ProfileId},
 };
 use std::{collections::BTreeSet, ops::Range, time::Duration};
@@ -293,6 +293,10 @@ pub struct References<'a> {
     source: &'a str,
     images: Vec<(Range<usize>, &'a str)>,
     pub times: Vec<TimeLink>,
+    pub points: Vec<PointLink>,
+    /// The file each time or point link leads to, in document order. `None`
+    /// means the note's own media.
+    pub media: Vec<Option<String>>,
 }
 
 /// Document order matters for previews: a repeated asset can illustrate
@@ -300,6 +304,7 @@ pub struct References<'a> {
 #[derive(Default)]
 pub struct ReferenceLines<'a> {
     pub times: Vec<(usize, TimeLink)>,
+    pub points: Vec<(usize, PointLink)>,
     /// Source line, original image label and validated attachment digest.
     pub frames: Vec<(usize, &'a str, &'a str)>,
 }
@@ -327,6 +332,8 @@ impl<'a> References<'a> {
             source,
             images: Vec::new(),
             times: Vec::new(),
+            points: Vec::new(),
+            media: Vec::new(),
         };
         let mut offset = 0;
         let mut fence = None;
@@ -419,7 +426,15 @@ impl<'a> References<'a> {
                         if let Some(lines) = &mut indexed {
                             lines.times.push((row, link));
                         } else {
+                            self.media.push(link.media.clone());
                             self.times.push(link);
+                        }
+                    } else if let Some(link) = PointLink::parse(dest) {
+                        if let Some(lines) = &mut indexed {
+                            lines.points.push((row, link));
+                        } else {
+                            self.media.push(Some(link.media.clone()));
+                            self.points.push(link);
                         }
                     }
                     i = start + end;
@@ -615,6 +630,27 @@ mod tests {
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn photo_points_and_times_keep_document_order_outside_code() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let text = format!(
+            "[1](#p=1200,3400&media={a}) [t](#t=7) [2](#p=0,10000&media={b})\n`[x](#p=1,1&media={a})`\n    [x](#p=1,1&media={a})\n~~~\n[x](#p=1,1&media={a})\n~~~\n![x](#p=1,1&media={a})\n[t](#t=9&media={a}) [bad](#p=1,1)"
+        );
+        let refs = References::read(&text);
+        assert_eq!(
+            refs.points.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+            [(1200, 3400), (0, 10_000)]
+        );
+        assert_eq!(refs.times.len(), 2);
+        assert_eq!(refs.media, [Some(a.clone()), None, Some(b), Some(a)]);
+        let lines = References::lines(&text);
+        assert_eq!(
+            lines.points.into_iter().collect::<Vec<_>>(),
+            refs.points.into_iter().map(|p| (0, p)).collect::<Vec<_>>()
         );
     }
 

@@ -73,3 +73,32 @@ fn links_require_same_verified_media_and_an_in_range_time() {
         assert_eq!(TimeLink::parse(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn photo_points_need_a_digest_and_stay_inside_the_picture() {
+    let digest = "01ab".repeat(16);
+    for (x, y) in [(0, 0), (2500, 7499), (PointLink::UNIT, PointLink::UNIT)] {
+        let raw = format!("#p={x},{y}&media={digest}");
+        let link = PointLink::parse(&raw).unwrap();
+        assert_eq!((link.x, link.y, link.media.as_str()), (x, y, &*digest));
+        assert_eq!(link.to_string(), raw);
+    }
+    for at in [
+        "10001,1", "1,10001", "65536,1", "-1,1", "+1,1", "1.5,1", "1, 1", "1", "1,", ",1", ",",
+        "1,2,3",
+    ] {
+        let bad = format!("#p={at}&media={digest}");
+        assert_eq!(PointLink::parse(&bad), None, "{bad}");
+    }
+    for bad in [
+        "#p=1,1".to_owned(),
+        "#p=1,1&media=".to_owned(),
+        "#p=1,1&media=bad".to_owned(),
+        format!("#p=1,1&media={}", digest.to_uppercase()),
+        format!("#p=1,1&media={digest}&extra=2"),
+        format!("#t=1,1&media={digest}"),
+        format!("p=1,1&media={digest}"),
+    ] {
+        assert_eq!(PointLink::parse(&bad), None, "{bad}");
+    }
+}

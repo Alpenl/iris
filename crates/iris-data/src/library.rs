@@ -4,6 +4,7 @@ pub mod folders;
 use crate::db::{Change, Collection, Database, DbError, Record};
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse, open_stamped_file};
 use iris_base::rt::CancelToken;
+use iris_base::text::hex_encode;
 use iris_core::{
     library::{
         ContentId, ContentRevision, Entry, Filter, Library, LibraryError, LocalFile, Location,
@@ -14,7 +15,7 @@ use iris_core::{
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -391,6 +392,70 @@ pub struct LibraryIndex {
     versions: BTreeMap<ContentId, u64>,
 }
 
+/// What a link in a note needs to know about a file. Not a grant to open it:
+/// opening verifies the contents again.
+#[derive(Clone)]
+pub struct LibraryFile {
+    pub key: MediaKey,
+    pub title: String,
+    /// `None` for a remote entry.
+    pub digest: Option<String>,
+    /// `None` for a remote entry or a file that is missing right now.
+    pub path: Option<PathBuf>,
+}
+
+impl LibraryFile {
+    fn new(entry: Entry) -> Self {
+        let (digest, path) = match entry.location {
+            Location::Local(file) => {
+                let present = entry.available
+                    && fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.is_file());
+                (Some(hex_encode(&file.digest)), present.then_some(file.path))
+            }
+            Location::Remote { .. } => (None, None),
+        };
+        Self {
+            key: entry.key,
+            title: entry.title,
+            digest,
+            path,
+        }
+    }
+}
+
+/// The revision of a nonempty index, or `None` before the first scan.
+fn head(db: &Database<'_>) -> Result<Option<u64>, IndexError> {
+    let Some(head) = db.get(Collection::Library, HEADER)? else {
+        return Ok(None);
+    };
+    let header: Header = serde_json::from_slice(&head.value).map_err(|_| DbError::Corrupt)?;
+    if header.profile != db.profile_id()
+        || header.count == 0
+        || head.revision == 0
+        || head.revision > db.revision()?
+    {
+        return Err(DbError::Corrupt.into());
+    }
+    Ok(Some(head.revision))
+}
+
+fn read_entry(
+    profile: ProfileId,
+    content: ContentId,
+    head: u64,
+    record: &Record,
+) -> Result<Entry, DbError> {
+    if record.revision == 0 || record.revision > head {
+        return Err(DbError::Corrupt);
+    }
+    let stored: StoredEntry =
+        serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
+    let entry = stored.into_entry(profile, content)?;
+    // Use the same local title/path and remote identity checks as open.
+    let single = Library::restore(profile, [entry]).map_err(|_| DbError::Corrupt)?;
+    single.entries().next().cloned().ok_or(DbError::Corrupt)
+}
+
 impl LibraryIndex {
     /// Recheck one already-selected revision on the profile writer. Never use
     /// a stored path as a file grant or this point lookup as a full index.
@@ -399,26 +464,54 @@ impl LibraryIndex {
         if key.profile != profile || key.content.0 == 0 {
             return Err(LibraryError::Stale.into());
         }
-        let head = db
-            .get(Collection::Library, HEADER)?
-            .ok_or(LibraryError::Stale)?;
-        let header: Header = serde_json::from_slice(&head.value).map_err(|_| DbError::Corrupt)?;
-        if header.profile != profile.0 || head.revision == 0 || head.revision > db.revision()? {
-            return Err(DbError::Corrupt.into());
-        }
-        let name = format!("{ITEMS}{}", key.content.0);
+        let head = head(db)?.ok_or(LibraryError::Stale)?;
         let record = db
-            .get(Collection::Library, &name)?
+            .get(Collection::Library, &format!("{ITEMS}{}", key.content.0))?
             .ok_or(LibraryError::Stale)?;
-        if header.count == 0 || record.revision == 0 || record.revision > head.revision {
-            return Err(DbError::Corrupt.into());
+        let entry = read_entry(profile, key.content, head, &record)?;
+        if entry.key != key {
+            return Err(LibraryError::Stale.into());
         }
-        let stored: StoredEntry =
-            serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
-        let entry = stored.into_entry(profile, key.content)?;
-        // Use the same local title/path and remote identity checks as open.
-        let single = Library::restore(profile, [entry]).map_err(|_| DbError::Corrupt)?;
-        single.get(key).cloned().ok_or(LibraryError::Stale.into())
+        Ok(entry)
+    }
+
+    pub fn file(db: &Database<'_>, key: MediaKey) -> Result<LibraryFile, IndexError> {
+        Ok(LibraryFile::new(Self::entry(db, key)?))
+    }
+
+    /// Every local file with one of these SHA-256 digests. Copies share a
+    /// digest. A damaged row is skipped and never hides another.
+    pub fn copies(
+        db: &Database<'_>,
+        digests: &HashSet<&str>,
+    ) -> Result<Vec<LibraryFile>, IndexError> {
+        let mut found = Vec::new();
+        if digests.is_empty() {
+            return Ok(found);
+        }
+        let Some(head) = head(db)? else {
+            return Ok(found);
+        };
+        let profile = ProfileId(db.profile_id());
+        let mut after = None;
+        loop {
+            let page = db.list_page(Collection::Library, ITEMS, after.as_deref(), 4096)?;
+            let Some((last, _)) = page.last() else {
+                return Ok(found);
+            };
+            after = Some(last.clone());
+            for (key, record) in &page {
+                let Some(id) = key.strip_prefix(ITEMS).and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                if let Ok(entry) = read_entry(profile, ContentId(id), head, record)
+                    && matches!(&entry.location, Location::Local(file)
+                        if digests.contains(hex_encode(&file.digest).as_str()))
+                {
+                    found.push(LibraryFile::new(entry));
+                }
+            }
+        }
     }
 
     pub fn open(db: &Database<'_>) -> Result<Self, IndexError> {
@@ -896,6 +989,29 @@ mod entry_tests {
                 Err(IndexError::Library(LibraryError::Stale))
             ));
         }
+        // The scan by digest keeps the good row beside a damaged one.
+        let digest = hex_encode(&[5; 32]);
+        let find = |db: &Database<'_>| {
+            LibraryIndex::copies(db, &HashSet::from([digest.as_str()]))
+                .unwrap()
+                .into_iter()
+                .map(|file| (file.key, file.path))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find(&db), [(key, None)]);
+        fs::write(temp.path().join("track.mkv"), b"x").unwrap();
+        assert_eq!(find(&db), [(key, Some(temp.path().join("track.mkv")))]);
+        db.commit(
+            session,
+            &[Change {
+                collection,
+                key: "entry/0broken",
+                value: b"{",
+                expected: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(find(&db).len(), 1);
         // Even valid JSON cannot supersede the collection header.
         let orphan = db
             .commit(
