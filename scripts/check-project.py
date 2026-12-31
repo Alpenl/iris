@@ -1160,6 +1160,8 @@ HOST_EDGES = {
     "iris-base": set(),
     "iris-updater": {"iris-base"},
     "iris-data": {"iris-base", "iris-core"},
+    # A standalone control, and the only package besides the desktop that may use GPUI.
+    "iris-editor": set(),
     "iris-script": set(),
     "iris-plugin-host": {"iris-core", "iris-api", "iris-base", "iris-script"},
     "iris-cli": {"iris-api", "iris-script"},
@@ -1275,7 +1277,8 @@ def check_workspace_edges(pkgs: dict):
                 raise _dependency_error(pkg, normal, f"{name} expected normal dependencies {expected}, got {actual}",
                                         remedy)
         if name in WORKSPACE_EDGES and name != "iris":
-            bad = [d for d in deps if _forbidden_backend(name, d["name"]) or re.fullmatch(NATIVE_UI_CRATE, d["name"])]
+            bad = [d for d in deps if _forbidden_backend(name, d["name"])
+                   or (name != "iris-editor" and re.fullmatch(NATIVE_UI_CRATE, d["name"]))]
             if bad:
                 raise _dependency_error(pkg, bad, f"{name} forbidden backend or UI",
                                         "Remove these dependencies and keep adapter wiring in apps/desktop.")

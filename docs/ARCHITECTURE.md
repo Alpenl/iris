@@ -37,6 +37,7 @@ crates/iris-core/              内容、队列、会话规则和领域类型
 crates/iris-media/             图片、播放与后台媒体处理
 crates/iris-mpv/               libmpv 原生绑定
 crates/iris-data/              SQLite、配置、作品索引、同步变更记录
+crates/iris-editor/            独立的多光标 Markdown 编辑器控件（只依赖 GPUI，不认识 Iris）
 crates/iris-script/            纯 Rust 沙箱 ES JS 与轻量 JSX（createElement）执行器（仅依赖 serde/serde_json）
 crates/iris-plugin-host/       清单索引、执行、授权执行点、服务与按需运行进程
 crates/iris-pdf-worker/        独立 OS 隔离离线 PDF 按页渲染进程（零 GPUI/libmpv/Wasmtime/领域依赖）
@@ -60,6 +61,7 @@ iris-core        —
 iris-media       iris-core, iris-base, iris-mpv
 iris-mpv         —
 iris-data        iris-core, iris-base
+iris-editor      —
 iris-script      —
 iris-plugin-host iris-core, iris-api, iris-base, iris-script
 iris-api         —

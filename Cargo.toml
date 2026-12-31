@@ -12,6 +12,7 @@ members = [
     "crates/iris-updater",
     "crates/iris-app",
     "crates/iris-data",
+    "crates/iris-editor",
     "crates/iris-script",
     "crates/iris-plugin-host",
     "crates/iris-pdf-worker",

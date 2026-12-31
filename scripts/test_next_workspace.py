@@ -28,6 +28,7 @@ EXPECTED_EDGES = {
     "iris-mpv": set(),
     "iris-base": set(),
     "iris-data": {"iris-core", "iris-base"},
+    "iris-editor": set(),
     "iris-script": set(),
     "iris-plugin-host": {"iris-core", "iris-base", "iris-api", "iris-script"},
     "iris-cli": {"iris-api", "iris-script"},

@@ -2818,6 +2818,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-editor"
+version = "0.0.67"
+dependencies = [
+ "gpui",
+ "gpui_platform_linux",
+ "gpui_platform_macos",
+ "gpui_platform_windows",
+ "icu_segmenter",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "iris-example-amber-dial-marks"
 version = "0.0.1"
 dependencies = [

@@ -1,0 +1,8 @@
+# Keep the event loop responsive and allow normal resource teardown.
+disallowed-methods = [
+    "std::thread::sleep",
+    "std::process::exit",
+    "std::env::set_var",
+    "std::env::remove_var",
+    "std::sync::mpsc::Receiver::recv",
+]
