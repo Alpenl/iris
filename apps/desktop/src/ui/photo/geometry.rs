@@ -1,6 +1,9 @@
 //! A window measures logical pixels. Photo dimensions and the 1:1 command
 //! refer to the oriented source and physical display pixels, respectively.
 
+/// A point nearer to the edge than this counts as out of view.
+const SHOW_EDGE: f64 = 40.;
+
 #[derive(Clone, Copy)]
 pub struct Geometry {
     pub size: [f64; 2],
@@ -125,6 +128,8 @@ pub enum Change {
     Zoom(f64, Option<[f64; 2]>),
     ZoomTo(f64),
     Pan([f64; 2]),
+    /// Bring a point, in fractions of the shown picture, into view.
+    Show([f64; 2]),
     Peek(Option<[f64; 2]>),
     Keep,
 }
@@ -282,6 +287,19 @@ impl View {
                 return;
             }
             Pan(delta) => return self.pan(delta, g),
+            Show(point) => {
+                let layout = self.layout(g);
+                let delta = std::array::from_fn(|axis| {
+                    let at = layout.origin[axis] + layout.size[axis] * point[axis];
+                    let edge = SHOW_EDGE.min(g.size[axis] * 0.25);
+                    if (edge..=g.size[axis] - edge).contains(&at) {
+                        0.
+                    } else {
+                        g.size[axis] * 0.5 - at
+                    }
+                });
+                return self.pan(delta, g);
+            }
             Fit => Mode::Fit,
             Width => Mode::Width(0.),
             Actual(_) if self.actual(g) => Mode::Fit,
@@ -336,6 +354,23 @@ mod tests {
 
     fn geometry(size: [f64; 2], source: [u32; 2], scale: f64) -> Geometry {
         Geometry::new(size, source, scale, [0.; 3], [0.; 2]).unwrap()
+    }
+
+    #[test]
+    fn showing_a_point_moves_only_a_picture_that_hides_it() {
+        let g = geometry([800., 600.], [3200, 2400], 1.);
+        let mut view = View::default();
+        view.change(Show([0.9, 0.1]), g);
+        assert!(view.fits());
+
+        view.change(Actual(None), g);
+        view.change(Show([0.5, 0.5]), g);
+        assert_eq!(view.layout(g).origin, [-1200., -900.]);
+        view.change(Show([0.25, 0.5]), g);
+        assert_eq!(view.layout(g).origin, [-400., -900.]);
+        // A corner cannot be centred. The picture stops at its own edge.
+        view.change(Show([1., 0.]), g);
+        assert_eq!(view.layout(g).origin, [-2400., 0.]);
     }
 
     #[test]

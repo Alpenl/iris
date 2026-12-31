@@ -226,7 +226,9 @@ fn an_outline_points_at_its_lines() {
             heading(6, "六", "###### 六"),
         ]
     );
-    assert_eq!(count(" 山 a\n\t谷"), 3);
+    let own = |target: &str| target.starts_with("#t=");
+    assert_eq!(count(" 山 a\n\t谷", own), 3);
+    assert_eq!(count("山 [01:00](#t=60000)\n[b](c)", own), 14);
 }
 
 #[test]

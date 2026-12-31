@@ -1424,6 +1424,10 @@ impl Desktop {
                 .enabled(self.screenshot_available()),
         );
         entries.push(
+            MenuEntry::action("notes", a.label("笔记", "Notes"))
+                .enabled(self.mode == crate::startup::Mode::Normal && self.profile.is_some()),
+        );
+        entries.push(
             MenuEntry::action("details", a.label("媒体信息", "Media info"))
                 .enabled(self.details_available()),
         );
@@ -1592,6 +1596,7 @@ impl Desktop {
                 "pin" => self.press_pin(window, cx),
                 "screenshot" => self.begin_screenshot(window, cx),
                 "copy-frame" => self.begin_screenshot(window, cx),
+                "notes" => self.open_notes(window, cx),
                 "details" => self.begin_details(window, cx),
                 "settings" => self.open_settings(window, cx),
                 _ => {}
@@ -1825,6 +1830,9 @@ impl Render for Desktop {
 
         let video_canvas = active && !still && !self.show_lyrics();
         self.lift_embedded_captions(window);
+        if still {
+            self.draw_photo_point(window);
+        }
         let stage = div()
             .relative()
             .flex_1()

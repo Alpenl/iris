@@ -41,6 +41,14 @@ impl Editor {
 }
 
 impl EntityInputHandler for Editor {
+    /// macOS offers printable keys to a Chinese, Japanese or Korean input
+    /// method before the app sees them, so a shortcut on Option would only type
+    /// "†". While Option is held the app looks first; keys nobody takes are
+    /// typed as before.
+    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
+        !(cfg!(target_os = "macos") && window.modifiers().alt)
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,

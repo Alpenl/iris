@@ -3,6 +3,7 @@ use super::super::{
     preview::{self, Heading},
     store::Row,
 };
+use super::follow::is_own;
 use iris_app::resume::{MediaKey, PointLink, References, TimeLink};
 use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
 use iris_plugin_host::highlights::{Addition, AppendTarget};
@@ -23,7 +24,7 @@ impl Reading {
         Self {
             title: preview::title(text),
             outline: preview::outline(text),
-            words: preview::count(text),
+            words: preview::count(text, is_own),
             times: references.times,
             points: references.points,
         }

@@ -71,6 +71,16 @@ impl Subtitles {
         self.layout = layout::Layout::default();
     }
 
+    /// The words on screen now, wherever they come from.
+    pub(super) fn shown_text(&self) -> Option<&str> {
+        let shown = &self.snapshot;
+        [&shown.primary, &shown.embedded_text, &shown.secondary]
+            .into_iter()
+            .flatten()
+            .map(|text| &**text)
+            .find(|text| self.visible && !text.trim().is_empty())
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.panel.is_some()
     }

@@ -4,7 +4,7 @@ use super::{NotesView, popup::Popup, tabs::Tab};
 use crate::ui::kit::{self, Button, Glyph, ThemeTokens};
 use gpui::{
     AnyElement, Context, Div, ElementId, FocusHandle, MouseButton, MouseDownEvent, Role,
-    StyleRefinement, Window, div, prelude::*, px,
+    StyleRefinement, Window, div, point, prelude::*, px,
 };
 
 const TAB_MIN: f32 = 96.;
@@ -207,7 +207,9 @@ impl NotesView {
                     .focus_handle(&focus(window, "notes-more", cx))
                     .tooltip(kit::tooltip_view(t, more, None))
                     .on_press(move |window, cx| {
-                        let at = window.mouse_position();
+                        // Below the button, also when a key opened it.
+                        let right = window.viewport_size().width;
+                        let at = point(right, t.titlebar_h + t.control_h_md);
                         let _ = weak.update(cx, |view, cx| view.open_menu(at, view.active, cx));
                     })
                     .into_any_element(),

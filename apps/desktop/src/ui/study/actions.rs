@@ -376,12 +376,7 @@ impl Desktop {
             target,
         };
         if action == Button::Subtitle {
-            let snapshot = &self.subtitles.snapshot;
-            let cue = snapshot
-                .primary
-                .as_deref()
-                .or(snapshot.secondary.as_deref());
-            let Some(text) = cue.filter(|s| self.subtitles.visible && !s.trim().is_empty()) else {
+            let Some(text) = self.subtitles.shown_text() else {
                 self.study_done(
                     "当前没有显示文字字幕。请先选择文字字幕并定位到要摘录的句子。",
                     window,

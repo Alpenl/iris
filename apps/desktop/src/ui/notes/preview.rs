@@ -87,9 +87,17 @@ pub(super) fn outline(markdown: &str) -> Vec<Heading> {
     headings(markdown).collect()
 }
 
-/// Characters other than white space.
-pub(super) fn count(markdown: &str) -> usize {
-    markdown.chars().filter(|c| !c.is_whitespace()).count()
+/// Characters other than white space, without the targets nobody sees.
+pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
+    let hidden = |line: &str| -> usize {
+        iris_editor::links(line)
+            .iter()
+            .filter(|link| own(&link.target))
+            .map(|link| link.target.chars().count() + 2)
+            .sum()
+    };
+    let shown = markdown.chars().filter(|c| !c.is_whitespace()).count();
+    shown.saturating_sub(markdown.lines().map(hidden).sum())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

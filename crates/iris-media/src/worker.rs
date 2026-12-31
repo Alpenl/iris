@@ -105,6 +105,7 @@ fn open_with_sink<const TIMED_NULL: bool>(
         ("vid", Format::Str),
         ("aid", Format::Str),
         ("sid", Format::Str),
+        ("sub-text", Format::Str),
         ("track-list", Format::Tracks),
         ("speed", Format::Double),
         ("audio-pitch-correction", Format::Flag),
@@ -456,6 +457,10 @@ impl Observed {
             ("sid", value) => self.subtitles.embedded_selected(match value {
                 Value::Str(v) => v.parse::<u32>().ok().filter(|&n| n > 0),
                 _ => None,
+            }),
+            ("sub-text", value) => self.subtitles.embedded_text(match &value {
+                Value::Str(text) => text,
+                _ => "",
             }),
             ("track-list", value) => {
                 let (audio, captions): (Vec<_>, Vec<_>) = match value {

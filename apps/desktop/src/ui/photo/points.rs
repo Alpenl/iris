@@ -1,6 +1,6 @@
 //! Numbered points that a note puts on a photo, and choosing a new one.
 //! They are stored for the file as opened, before any turn made in the player.
-use super::{Desktop, Geometry, MouseDownEvent, Photo};
+use super::{Change, Desktop, Geometry, MouseDownEvent, Photo};
 use crate::ui::kit::{self, tokens::with_alpha};
 use gpui::{Context, Div, FocusHandle, Role, Window, div, prelude::*, px};
 use iris_app::VideoAction;
@@ -72,6 +72,10 @@ impl Photo {
         self.pick.is_some()
     }
 
+    pub(in crate::ui) fn show(&mut self, point: [f32; 2]) {
+        self.show = Some(point);
+    }
+
     pub(in crate::ui) fn cancel_pick(&mut self) {
         self.pick = None;
     }
@@ -94,6 +98,18 @@ impl Desktop {
             window.focus(&back, cx);
         }
         cx.notify();
+    }
+
+    /// Only a frame knows the room there is, and a file that a note has just
+    /// opened has no size before its picture arrives.
+    pub(in crate::ui) fn draw_photo_point(&mut self, window: &Window) {
+        if let Some(point) = self.photo.show
+            && let Some(g) = self.photo_geometry(window)
+        {
+            let shown = self.photo.orientation.shown(point).map(f64::from);
+            self.photo.view.change(Change::Show(shown), g);
+            self.photo.show = None;
+        }
     }
 
     /// Takes the press while a point is being chosen. A press beside the

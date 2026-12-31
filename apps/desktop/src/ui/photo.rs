@@ -45,6 +45,8 @@ pub(super) struct Photo {
     grid: Option<grid::Grid>,
     orientation: points::Orientation,
     pick: Option<points::Pick>,
+    /// A point of the file to bring into view with the next frame.
+    show: Option<[f32; 2]>,
 }
 
 impl Photo {
@@ -54,6 +56,7 @@ impl Photo {
         self.zoom_menu = false;
         self.orientation = Default::default();
         self.pick = None;
+        self.show = None;
         self.view.prepare(same_album, self.default_actual);
     }
 

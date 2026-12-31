@@ -7,6 +7,7 @@ pub use text::{MAX_SUBTITLE_BYTES, SubtitleTrack};
 
 use crate::{Error, Playback, TrackName};
 use SubtitleSlot::{Primary, Secondary};
+use iris_base::text::has_disallowed_multiline_char;
 use iris_core::{Action, Command, LoadId, SubtitleAction, SubtitleSlot};
 use std::{
     fmt,
@@ -25,6 +26,8 @@ pub struct SubtitleSnapshot {
     /// the picture, in place of a primary external track.
     pub embedded: Arc<[TrackName]>,
     pub embedded_selected: Option<u32>,
+    /// What the chosen embedded track says now. `None` for picture tracks.
+    pub embedded_text: Option<Arc<str>>,
     pub selected: [Option<u32>; 2],
     pub delay_ms: i32,
     /// Primary cues take precedence. Offset is already applied.
@@ -114,6 +117,7 @@ pub(super) struct Subtitles {
     last_id: u32,
     embedded: Arc<[TrackName]>,
     showing: Option<u32>,
+    saying: Option<Arc<str>>,
     embedded_changed: bool,
     selected: [Option<u32>; 2],
     delay_ms: i32,
@@ -206,6 +210,18 @@ impl Subtitles {
     pub(super) fn embedded_selected(&mut self, id: Option<u32>) {
         if self.showing != id {
             self.showing = id;
+            self.embedded_changed = true;
+        }
+    }
+
+    pub(super) fn embedded_text(&mut self, text: &str) {
+        let text = text.trim();
+        let usable = !text.is_empty()
+            && text.len() <= text::MAX_DISPLAY
+            && !has_disallowed_multiline_char(text);
+        let text = usable.then_some(text);
+        if self.saying.as_deref() != text {
+            self.saying = text.map(Arc::from);
             self.embedded_changed = true;
         }
     }
@@ -312,12 +328,14 @@ impl Subtitles {
             before = starts.partition_point(|start| display_time(start) < at);
         }
         let after = starts.partition_point(|start| display_time(start) <= position);
+        let embedded_selected = self
+            .showing
+            .filter(|id| self.embedded.iter().any(|track| track.id == *id));
         SubtitleSnapshot {
             tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
             embedded: Arc::clone(&self.embedded),
-            embedded_selected: self
-                .showing
-                .filter(|id| self.embedded.iter().any(|track| track.id == *id)),
+            embedded_selected,
+            embedded_text: embedded_selected.and(self.saying.clone()),
             selected: self.selected,
             delay_ms: self.delay_ms,
             previous: before

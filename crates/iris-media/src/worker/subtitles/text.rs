@@ -11,7 +11,7 @@ mod lrc;
 pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_CUES: usize = 65_536;
 const MAX_LINE: usize = 8192;
-const MAX_DISPLAY: usize = 4096;
+pub(super) const MAX_DISPLAY: usize = 4096;
 
 pub struct SubtitleTrack {
     pub(super) bytes: usize,

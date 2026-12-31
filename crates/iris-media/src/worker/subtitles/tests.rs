@@ -324,6 +324,15 @@ fn an_embedded_track_and_a_primary_file_replace_each_other() {
     assert_eq!(deck.player_write(show), None);
     let snapshot = deck.snapshot(Duration::from_secs(1));
     assert_eq!(snapshot.embedded_selected, Some(1));
+    assert!(deck.take_embedded_change());
+    deck.embedded_text(" 山谷\n黄昏 ");
+    deck.embedded_text("山谷\n黄昏");
+    assert!(deck.take_embedded_change() && !deck.take_embedded_change());
+    let says = |deck: &Subtitles| deck.snapshot(Duration::ZERO).embedded_text;
+    assert_eq!(says(&deck).as_deref(), Some("山谷\n黄昏"));
+    deck.embedded_text("\u{202e}山");
+    assert_eq!(says(&deck), None);
+    deck.embedded_text("山");
     assert_eq!(snapshot.selected, [None, Some(2)]);
 
     let external = SubtitleAction::Select(Primary, Some(1));

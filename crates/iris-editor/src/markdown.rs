@@ -117,7 +117,7 @@ pub(crate) struct Class {
 }
 
 /// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
-pub(crate) fn links(line: &str) -> Vec<Link> {
+pub fn links(line: &str) -> Vec<Link> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(open) = line[at..].find('[').map(|i| at + i) {

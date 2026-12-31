@@ -356,13 +356,7 @@ impl Desktop {
         match kind {
             Insert::Time => self.attach_to_notes(load, move |media| Piece::Time(media, at), cx),
             Insert::Caption => {
-                let shown = &self.subtitles.snapshot;
-                let text = shown
-                    .primary
-                    .as_deref()
-                    .or(shown.secondary.as_deref())
-                    .filter(|text| self.subtitles.visible && !text.trim().is_empty())
-                    .map(str::to_owned);
+                let text = self.subtitles.shown_text().map(str::to_owned);
                 match text {
                     Some(text) => {
                         let piece = move |media| Piece::Caption(media, at, text);
@@ -558,6 +552,7 @@ impl Desktop {
                     });
                 });
                 self.notes.flash = Some(((x, y), task));
+                self.photo.show([x, y]);
                 cx.notify();
             }
             Landing::Stay => {}
