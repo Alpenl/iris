@@ -402,3 +402,35 @@ fn a_poisoned_draft_reports_stale_instead_of_panicking() {
         Err(DbError::Stale)
     ));
 }
+
+#[test]
+fn text_and_pictures_survive_a_note_whose_file_was_ruined_outside() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let picture_bytes = jpeg([10, 20, 30]);
+    let digest = sha(&picture_bytes);
+    let text = format!("正文\n![视频帧](attachment:{digest})\n");
+    let note = create(&db, no_media()).unwrap();
+    attach(&mut db, &note.work, text.clone(), &picture_bytes).unwrap();
+    let id = save(&mut db, &note.work, text.clone()).unwrap().id;
+    for entry in fs::read_dir(f.profile.root().unwrap().join("works")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|kind| kind == "md") {
+            fs::write(path, "被外部改掉").unwrap();
+        }
+    }
+    let more = format!("{text}新的一行");
+    assert!(matches!(
+        save(&mut db, &note.work, more.clone()),
+        Err(DbError::Corrupt)
+    ));
+    let copy = save_copy(&mut db, &note.work, more.clone()).unwrap();
+    assert!(copy.copied && copy.id != id);
+    let reopened = open(&db, Key::Saved(copy.id)).unwrap();
+    assert!(reopened.saved);
+    assert_eq!(reopened.text, more);
+    assert!(picture(&db, &reopened.work, &digest).unwrap().is_some());
+    // Later saves stay on the copy.
+    let again = save(&mut db, &note.work, "再改".into()).unwrap();
+    assert_eq!((again.id, again.copied), (copy.id, false));
+}

@@ -25,4 +25,13 @@ impl Desktop {
         _cx: &mut Context<Self>,
     ) {
     }
+
+    pub(in crate::ui) fn keep_note_text(
+        &mut self,
+        _owner: (u64, u64),
+        _text: String,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
 }

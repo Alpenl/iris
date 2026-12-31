@@ -183,6 +183,15 @@ pub(super) fn save(db: &mut Database<'_>, work: &Work, text: String) -> Result<S
         copied: id != before,
     })
 }
+/// The stored note can no longer be read, so keep this text as a new one.
+pub(super) fn save_copy(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
+    let mut draft = work.lock()?;
+    draft.markdown = text;
+    Ok(Saved {
+        id: draft.save_as_copy(db)?.id(),
+        copied: true,
+    })
+}
 /// Store a JPEG already referenced as `attachment:<digest>` in `text`.
 pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<()> {
     let mut draft = work.lock()?;

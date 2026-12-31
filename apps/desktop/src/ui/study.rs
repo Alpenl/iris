@@ -306,7 +306,7 @@ impl Desktop {
         // receipt never decide where it goes.
         if let Some((target, text)) = unsent {
             let owner = (target.media.profile.0, target.session);
-            self.open_note_excerpt(owner, text, window, cx);
+            self.keep_note_text(owner, text, window, cx);
         }
         if visible {
             self.message = Some(DENIED);
