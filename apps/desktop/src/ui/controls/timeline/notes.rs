@@ -45,7 +45,7 @@ impl Desktop {
         };
         let notes = self.timeline_notes()?;
         let marker = scale::adjacent(notes.playable(), self.player.state().position, forward)?;
-        notes.seek(self.current_progress()?.media, &marker.id)
+        notes.seek(self.current_media()?.media, &marker.id)
     }
 
     pub(in crate::ui) fn marker_available(&self, command: Command) -> bool {
@@ -107,11 +107,11 @@ impl Desktop {
         if mark.id != id {
             return None;
         }
-        notes.seek(self.current_progress()?.media, &id)
+        notes.seek(self.current_media()?.media, &id)
     }
 
     fn marker_cut(&self) -> Option<Cut> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         let state = self.player.state();
         if state.still_image
             || self

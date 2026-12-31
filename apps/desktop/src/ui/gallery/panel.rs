@@ -270,7 +270,7 @@ impl Desktop {
             option
                 .w_full()
                 .h(px(rows.height()))
-                .px(px(INSET))
+                .px(px(INSET - 4.))
                 .gap(px(8.))
                 .rounded(t.r_sm)
                 .when(current || selected, |el| {
@@ -494,6 +494,7 @@ impl Desktop {
                 tokens: t,
                 dragging: self.gallery.scroll_drag.is_some(),
             })
+            .px(px(4.))
             .size_full(),
         )
     }

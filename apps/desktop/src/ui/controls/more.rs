@@ -446,20 +446,17 @@ impl Desktop {
                 })
                 .collect();
             let held = focused(&aspects.iter().map(|(item, _)| *item).collect::<Vec<_>>());
-            let segments = aspects
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, (item, active))| {
-                    let focus = focus(item)?;
-                    let label = item.label(a);
-                    let control = control(item, label, &focus).aria_selected(active);
-                    // Five English labels must share one row.
-                    Some(
-                        kit::style_segment(control, index, active, false, t)
-                            .px(px(6.))
-                            .child(label),
-                    )
-                });
+            let segments = aspects.into_iter().filter_map(|(item, active)| {
+                let focus = focus(item)?;
+                let label = item.label(a);
+                let control = control(item, label, &focus).aria_selected(active);
+                // Five English labels must share one row.
+                Some(
+                    kit::style_segment(control, active, false, t)
+                        .px(px(6.))
+                        .child(label),
+                )
+            });
             let bar = strip().child(kit::segmented_bar(t).children(segments));
             lines.push((held, bar.into_any_element()));
 

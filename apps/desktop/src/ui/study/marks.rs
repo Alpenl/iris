@@ -85,7 +85,7 @@ impl State {
 
 impl Desktop {
     fn mark_target(&self) -> Option<(Target, &Photo)> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         if self.source_playback.is_some()
             || self.reference_mode().preview()
             || self.player.state().animated_image

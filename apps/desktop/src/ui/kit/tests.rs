@@ -260,7 +260,7 @@ fn theme_tokens_verify_wcag_aa_and_monotonic_tiers_across_all_six_builtin_themes
         assert_eq!(t.is_dark(), !t.is_light);
         assert_eq!(
             (t.r_xs, t.r_sm, t.r_md, t.r_lg),
-            (px(0.), px(0.), px(0.), px(0.))
+            (px(3.), px(4.), px(6.), px(10.))
         );
         assert_eq!(t.r_pill, px(999.));
         assert_eq!(t.timeline_end_radius(), px(1.));
@@ -494,14 +494,6 @@ fn custom_palette_derives_safe_contrast_tokens_and_rounded_override() {
     assert!(contrast_ratio(t.on_accent, t.accent_hover) >= 4.5);
     assert!(t.overlay.a > 0.85 && t.overlay.a < 1.0);
 
-    let rounded = t.with_corner_radius(10.);
-    assert_eq!(
-        (rounded.r_lg, rounded.r_md, rounded.r_sm, rounded.r_xs),
-        (px(10.), px(7.), px(4.), px(3.))
-    );
-    assert_eq!(rounded.timeline_end_radius(), px(99.));
-    assert_eq!(rounded.timeline_thumb_geometry(false), (10., 10., px(99.)));
-    assert_eq!(rounded.timeline_thumb_geometry(true), (12., 12., px(99.)));
     assert_eq!(t.timeline_thumb_geometry(false), (4., 10., px(1.)));
     assert_eq!(t.timeline_thumb_geometry(true), (6., 12., px(1.)));
 }

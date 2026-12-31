@@ -6,9 +6,7 @@ use super::{
     types::{AboutLink, SettingsCommand},
 };
 use crate::ui::kit::{self, ThemeTokens, icons};
-use gpui::{
-    AccessibleAction, AnyElement, Context, FontWeight, Role, SharedString, div, prelude::*, px,
-};
+use gpui::{AccessibleAction, AnyElement, Context, Role, SharedString, div, prelude::*, px};
 
 pub(super) fn render_about_page(
     view: &SettingsWindow,
@@ -20,29 +18,24 @@ pub(super) fn render_about_page(
     let about = &view.state.about;
     let mut items = Vec::new();
 
-    // Header matching `.big` in `mock/index.html`.
     items.push(
         div()
             .w_full()
             .flex_none()
-            .pt(px(4.))
-            .pb(px(16.))
-            .border_b_1()
-            .border_color(t.line)
+            .pb(px(8.))
             .flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px((f32::from(t.text_lg) + 3.).round()))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_lg)
                             .text_color(t.text)
                             .child(format!("Iris {}", about.version)),
                     )
@@ -219,10 +212,8 @@ fn render_link_row(
         .cursor_pointer()
         .w_full()
         .flex_none()
-        .min_h(px(46.))
-        .py(px(7.))
-        .border_b_1()
-        .border_color(t.line)
+        .min_h(px(40.))
+        .py(px(8.))
         .flex()
         .items_center()
         .gap(px(12.))
@@ -244,13 +235,7 @@ fn render_link_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(title),
-                )
+                .child(div().text_size(t.text_md).text_color(t.text).child(title))
                 .when(!desc.is_empty(), |d| {
                     d.child(
                         div()
@@ -293,10 +278,8 @@ fn render_feedback_row(
         .cursor_pointer()
         .w_full()
         .flex_none()
-        .min_h(px(46.))
-        .py(px(7.))
-        .border_b_1()
-        .border_color(t.line)
+        .min_h(px(40.))
+        .py(px(8.))
         .flex()
         .items_center()
         .gap(px(12.))
@@ -318,13 +301,7 @@ fn render_feedback_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(title),
-                )
+                .child(div().text_size(t.text_md).text_color(t.text).child(title))
                 .child(
                     div()
                         .text_size(t.text_sm)

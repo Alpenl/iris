@@ -72,9 +72,6 @@ pub fn panel_header(
         .items_center()
         .justify_between()
         .gap(t.sp_2)
-        .bg(t.bg)
-        .border_b_1()
-        .border_color(t.line)
         .child(
             div()
                 .flex_1()
@@ -146,19 +143,17 @@ pub enum BadgeTone {
 
 /// Compact monospace badge pill (`LIVE`, count, category, or status tag).
 pub fn badge(label: impl Into<SharedString>, tone: BadgeTone, t: ThemeTokens) -> Div {
-    let (bg, border, fg) = match tone {
-        BadgeTone::Neutral => (t.badge_bg, t.badge_border, t.text_dim),
-        BadgeTone::Accent => (t.accent_tint, t.accent, t.accent),
-        BadgeTone::Danger => (t.danger_tint, t.danger, t.danger),
-        BadgeTone::Muted => (t.surface, t.line, t.text_faint),
+    let (bg, fg) = match tone {
+        BadgeTone::Neutral => (t.badge_bg, t.text_dim),
+        BadgeTone::Accent => (t.accent_tint, t.accent),
+        BadgeTone::Danger => (t.danger_tint, t.danger),
+        BadgeTone::Muted => (t.badge_bg, t.text_faint),
     };
     div()
         .flex_none()
         .px(px(5.))
         .py(px(1.))
-        .rounded(t.r_sm)
-        .border_1()
-        .border_color(border)
+        .rounded(t.r_xs)
         .bg(bg)
         .font_family(t.font_mono)
         .text_size(t.text_xs)
@@ -188,9 +183,7 @@ pub fn keycap(keys: impl Into<SharedString>, t: ThemeTokens) -> Div {
         .px(px(5.))
         .py(px(1.))
         .rounded(t.r_xs)
-        .border_1()
-        .border_color(t.line_strong)
-        .bg(t.bg)
+        .bg(t.selected)
         .font_family(t.font_mono)
         .text_size(t.text_xs)
         .text_color(t.text_dim)
@@ -261,7 +254,13 @@ pub fn status_banner(
             BannerTone::Danger => t.danger,
         })
         .when(tone == BannerTone::Danger, |v| {
-            v.child(div().flex_none().size(px(6.)).bg(t.danger))
+            v.child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded(t.r_pill)
+                    .bg(t.danger),
+            )
         })
         .child(div().flex_1().min_w(px(0.)).child(message))
 }
@@ -285,7 +284,7 @@ pub fn toast_pill(message: impl Into<SharedString>, tone: BannerTone, t: ThemeTo
         .flex()
         .items_center()
         .gap(t.sp_2)
-        .child(div().flex_none().size(px(6.)).bg(dot))
+        .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(dot))
         .child(
             div()
                 .text_size(t.text_sm)
@@ -371,10 +370,8 @@ pub fn tab_strip(t: ThemeTokens) -> Div {
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(t.r_sm)
+        .rounded(t.r_md)
         .bg(t.bg)
-        .border_1()
-        .border_color(t.line)
 }
 
 /// Decorates an existing `Stateful<Div>` tab button with Direction C active/hover/focus styling.
@@ -475,11 +472,10 @@ mod tests {
             assert_eq!(dock.style().background, Some(t.overlay.into()));
 
             let mut cap = keycap("⌘P", t);
-            assert_eq!(cap.style().background, Some(t.bg.into()));
-            assert_eq!(cap.style().border_color, Some(t.line_strong.into()));
+            assert_eq!(cap.style().background, Some(t.selected.into()));
 
             let mut acc_badge = badge("LIVE", BadgeTone::Accent, t);
-            assert_eq!(acc_badge.style().border_color, Some(t.accent.into()));
+            assert_eq!(acc_badge.style().background, Some(t.accent_tint.into()));
 
             for (tone, ink) in [
                 (BannerTone::Info, t.text_dim),

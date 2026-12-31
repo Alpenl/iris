@@ -23,6 +23,33 @@ pub struct MediaKey {
     pub revision: ContentRevision,
 }
 
+/// Library identities count up from one and never reach this bit.
+const LOOSE: u64 = 1 << 63;
+
+impl MediaKey {
+    /// A local file outside the library, known by its place and version. It
+    /// carries playback progress only. Annotations need a verified entry.
+    pub fn loose(profile: ProfileId, path: &str, size: u64, modified_ns: u128) -> Self {
+        // FNV-1a. The result is stored, so it must not change between builds.
+        let hash = |bytes: &[u8]| {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+        };
+        let mut version = size.to_le_bytes().to_vec();
+        version.extend(modified_ns.to_le_bytes());
+        Self {
+            profile,
+            content: ContentId(hash(path.as_bytes()) | LOOSE),
+            revision: ContentRevision(hash(&version)),
+        }
+    }
+
+    pub fn is_loose(self) -> bool {
+        self.content.0 & LOOSE != 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryError {
     Invalid,

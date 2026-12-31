@@ -7,7 +7,7 @@ use gpui::{
 };
 use std::time::Duration;
 
-fn format_clock(duration: Duration) -> String {
+pub(super) fn format_clock(duration: Duration) -> String {
     let total = duration.as_secs();
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;

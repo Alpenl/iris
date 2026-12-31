@@ -158,7 +158,7 @@ impl Desktop {
         if !window.is_window_active() || self.modal_open() || !self.can_open_markers() {
             return;
         }
-        let Some(target) = self.current_progress() else {
+        let Some(target) = self.current_media() else {
             return;
         };
         let Some(read) = self

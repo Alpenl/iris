@@ -25,7 +25,7 @@ impl Desktop {
             notes.panel.as_ref(),
             notes.items.as_ref(),
             notes.row.as_ref(),
-            self.current_progress(),
+            self.current_media(),
         ) else {
             return;
         };
@@ -160,7 +160,7 @@ impl Desktop {
             }
             access.finish_markers(
                 &self.player,
-                self.current_progress()?,
+                self.current_media()?,
                 notes.row.as_ref()?,
                 token.clone(),
                 output,

@@ -265,3 +265,22 @@ fn a_live_alias_in_an_unselected_folder_prevents_an_ambiguous_reassociation() {
         .unwrap();
     assert!(!library.get(key).unwrap().available);
 }
+
+#[test]
+fn loose_files_keep_a_stable_identity_apart_from_the_library() {
+    let key = |path, size| MediaKey::loose(ProfileId(7), path, size, 5);
+    let film = key("/v/a.mkv", 10);
+    assert!(film.is_loose());
+    assert_eq!(film, key("/v/a.mkv", 10));
+    // Stored on disk. A change here loses every saved position.
+    assert_eq!(film.content.0, 0xaef3_852e_f4de_5878);
+    assert_eq!(key("/v/a.mkv", 11).content, film.content);
+    assert_ne!(key("/v/a.mkv", 11).revision, film.revision);
+    assert_ne!(key("/v/b.mkv", 10).content, film.content);
+    let known = MediaKey {
+        profile: ProfileId(7),
+        content: ContentId(1),
+        revision: ContentRevision(1),
+    };
+    assert!(!known.is_loose());
+}

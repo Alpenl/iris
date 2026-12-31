@@ -33,8 +33,8 @@ pub(crate) use form::{
 pub(crate) use icons::{Glyph, IconSize, file_glyph};
 #[allow(unused_imports)]
 pub(crate) use list::{
-    LIST_ROW_GROUP, ListRowStyle, RowDensity, active_accent_bar, breadcrumb_bar, breadcrumb_chip,
-    breadcrumb_sep, kb_focus_ring_overlay, list_row_body, middle_ellipsis_title, row_action_icon,
+    LIST_ROW_GROUP, ListRowStyle, RowDensity, breadcrumb_bar, breadcrumb_chip, breadcrumb_sep,
+    kb_focus_ring_overlay, list_row_body, middle_ellipsis_title, row_action_icon,
     scrollbar_geometry, split_filename_tail, style_list_row, style_select_row, with_hover_actions,
     with_kb_focus_ring,
 };

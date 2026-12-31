@@ -29,7 +29,7 @@ mod worker;
 pub use geometry::VideoLayout;
 pub use iris_core::VideoAspect;
 pub use landmarks::TimelineInfo;
-pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail, poster};
+pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail, poster, resume_frame};
 pub use track::TrackName;
 pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;

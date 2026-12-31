@@ -257,7 +257,6 @@ impl View {
                 .when(selected, |el| {
                     el.bg(t.selected)
                         .text_color(t.text)
-                        .child(kit::active_accent_bar(t))
                         .when(list_focused && window.last_input_was_keyboard(), |el| {
                             el.child(kit::kb_focus_ring_overlay(t))
                         })
@@ -385,6 +384,7 @@ impl View {
                 }),
             )
             .track_scroll(&self.scroll)
+            .px(px(4.))
             .size_full(),
         )
     }

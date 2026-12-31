@@ -6,9 +6,7 @@ use super::{
     types::{Category, SettingsCommand, Subpage},
 };
 use crate::ui::kit::{self, BannerTone, ThemeTokens, form::toggle, icons};
-use gpui::{
-    AccessibleAction, AnyElement, Context, FontWeight, Role, SharedString, div, prelude::*, px,
-};
+use gpui::{AccessibleAction, AnyElement, Context, Role, SharedString, div, prelude::*, px};
 
 pub(super) fn render_plugins_page(
     view: &SettingsWindow,
@@ -27,10 +25,9 @@ pub(super) fn render_plugins_page(
                 .flex_none()
                 .mb(px(12.))
                 .px(px(10.))
-                .py(px(7.))
+                .py(px(4.))
                 .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
+                .rounded(t.r_sm)
                 .child(kit::status_banner(
                     "settings-plugins-status",
                     status.clone(),
@@ -87,7 +84,7 @@ pub(super) fn render_plugins_page(
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .mb(px(10.))
+            .mb(px(16.))
             .child(
                 div()
                     .flex_1()
@@ -138,8 +135,6 @@ pub(super) fn render_plugins_page(
             div()
                 .w_full()
                 .py(px(16.))
-                .border_b_1()
-                .border_color(t.line)
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
                 .child(if english {
@@ -177,10 +172,8 @@ pub(super) fn render_plugins_page(
                 div()
                     .w_full()
                     .flex_none()
-                    .min_h(px(46.))
-                    .py(px(7.))
-                    .border_b_1()
-                    .border_color(t.line)
+                    .min_h(px(40.))
+                    .py(px(8.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
@@ -224,7 +217,6 @@ pub(super) fn render_plugins_page(
                                     .child(
                                         div()
                                             .text_size(t.text_md)
-                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.text)
                                             .child(name.clone()),
                                     )
@@ -376,21 +368,13 @@ pub(super) fn render_plugin_perms(
             div()
                 .w_full()
                 .flex_none()
-                .min_h(px(46.))
-                .py(px(7.))
-                .border_b_1()
-                .border_color(t.line)
+                .min_h(px(40.))
+                .py(px(8.))
                 .flex()
                 .flex_col()
                 .justify_center()
                 .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(title),
-                )
+                .child(div().text_size(t.text_md).text_color(t.text).child(title))
                 .child(
                     div()
                         .text_size(t.text_sm)
@@ -557,8 +541,6 @@ pub(super) fn render_plugin_detail(
             div()
                 .w_full()
                 .py(px(10.))
-                .border_b_1()
-                .border_color(t.line)
                 .text_size(t.text_sm)
                 .text_color(t.text_dim)
                 .child(if english {

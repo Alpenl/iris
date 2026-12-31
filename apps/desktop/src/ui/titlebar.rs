@@ -278,19 +278,13 @@ impl Desktop {
             .gap(px(4.))
             .rounded(t.r_sm)
             .border_1()
-            .border_color(if open {
-                t.accent
-            } else if non_default {
-                t.line_strong
-            } else {
-                t.line
-            })
-            .bg(if open { t.selected } else { t.surface })
+            .border_color(gpui::rgba(0))
+            .when(open, |el| el.bg(t.selected))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(kit::tooltip_view(t, tip_label, None))
             .when(!disabled, |el| {
                 el.cursor_pointer()
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent))
+                    .hover(move |s| s.bg(t.hover))
                     .active(move |s| s.bg(t.selected))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if view.modal_open() {

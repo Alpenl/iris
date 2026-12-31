@@ -10,9 +10,7 @@ use crate::ui::kit::{
     form::{checkbox, toggle},
     icons,
 };
-use gpui::{
-    AccessibleAction, AnyElement, Context, FontWeight, Role, SharedString, div, prelude::*, px,
-};
+use gpui::{AccessibleAction, AnyElement, Context, Role, SharedString, div, prelude::*, px};
 
 const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>"#;
 
@@ -108,8 +106,8 @@ pub(super) fn render_back_header(
     div()
         .w_full()
         .flex_none()
-        .min_h(px(34.))
-        .mb(px(10.))
+        .min_h(px(32.))
+        .mb(px(16.))
         .flex()
         .flex_wrap()
         .items_center()
@@ -156,8 +154,7 @@ pub(super) fn render_back_header(
             div()
                 .flex_1()
                 .min_w(px(80.))
-                .text_size(t.text_md)
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(super::page_title_size(t))
                 .text_color(t.text)
                 .child(title),
         )
@@ -178,12 +175,11 @@ pub(super) fn render_account(
         div()
             .w_full()
             .flex_none()
-            .mb(px(12.))
-            .px(px(10.))
-            .py(px(7.))
+            .mb(px(16.))
+            .px(px(12.))
+            .py(px(8.))
             .bg(t.bg)
-            .border_1()
-            .border_color(t.line)
+            .rounded(t.r_sm)
             .child(kit::status_banner(
                 "settings-account-offline",
                 if english {
@@ -348,12 +344,11 @@ pub(super) fn render_backup(
             div()
                 .w_full()
                 .flex_none()
-                .mb(px(12.))
-                .px(px(10.))
-                .py(px(7.))
+                .mb(px(16.))
+                .px(px(12.))
+                .py(px(8.))
                 .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
+                .rounded(t.r_sm)
                 .child(kit::status_banner(
                     "settings-backup-status",
                     status.clone(),
@@ -447,10 +442,10 @@ pub(super) fn render_backup(
         let cb_row = div()
             .w_full()
             .flex_none()
-            .min_h(px(42.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(t.line)
+            // The box lines up with the page text, past its own focus frame.
+            .ml(px(-5.))
+            .min_h(px(40.))
+            .py(px(8.))
             .flex()
             .flex_col()
             .justify_center()
@@ -476,7 +471,7 @@ pub(super) fn render_backup(
             ))
             .child(
                 div()
-                    .pl(px(24.))
+                    .pl(px(5.) + t.icon_sm + px(4.) + t.sp_2)
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
                     .child(desc),
@@ -574,12 +569,11 @@ pub(super) fn render_history(
             div()
                 .w_full()
                 .flex_none()
-                .mb(px(12.))
-                .px(px(10.))
-                .py(px(7.))
+                .mb(px(16.))
+                .px(px(12.))
+                .py(px(8.))
                 .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
+                .rounded(t.r_sm)
                 .child(kit::status_banner(
                     "settings-history-status",
                     status.clone(),
@@ -802,10 +796,8 @@ pub(super) fn render_presets(
             div()
                 .w_full()
                 .flex_none()
-                .min_h(px(46.))
-                .py(px(7.))
-                .border_b_1()
-                .border_color(t.line)
+                .min_h(px(40.))
+                .py(px(8.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -843,7 +835,6 @@ pub(super) fn render_presets(
                         .child(
                             div()
                                 .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.text)
                                 .child(preset.label.clone()),
                         )

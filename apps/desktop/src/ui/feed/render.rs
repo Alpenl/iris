@@ -316,9 +316,7 @@ impl Panel {
             .when(!selected, |c| {
                 c.group_hover(card_group, move |s| s.bg(t.hover))
             })
-            .when(selected, |c| {
-                c.bg(t.selected).child(kit::active_accent_bar(t))
-            })
+            .when(selected, |c| c.bg(t.selected))
             .child(
                 kit::hbetween(8.)
                     .w_full()

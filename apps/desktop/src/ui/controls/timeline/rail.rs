@@ -43,7 +43,7 @@ impl Desktop {
             return None;
         }
         let (load, scene, highlights) = self.timeline.highlights.as_ref()?;
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         if target.load != *load
             || target.media != scene.key
             || scene.live

@@ -74,10 +74,9 @@ pub(super) fn render_shortcuts_page(
                 .flex_none()
                 .mb(px(12.))
                 .px(px(10.))
-                .py(px(7.))
+                .py(px(4.))
                 .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
+                .rounded(t.r_sm)
                 .child(kit::status_banner(
                     "settings-shortcuts-status",
                     status.clone(),
@@ -182,13 +181,10 @@ pub(super) fn render_shortcuts_page(
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .rounded(t.r_sm)
                     .bg(t.bg)
                     .border_1()
-                    .border_color(if search_focused {
-                        t.accent
-                    } else {
-                        t.line_strong
-                    })
+                    .border_color(if search_focused { t.accent } else { t.line })
                     .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
                     .child(
                         div()
@@ -304,7 +300,7 @@ pub(super) fn render_shortcuts_page(
                         }
                     })
                     .child(label);
-                style_segment(base, i, active, false, t)
+                style_segment(base, active, false, t)
                     .flex_none()
                     .h(t.control_h_md)
                     .px(px(11.))
@@ -369,7 +365,7 @@ pub(super) fn render_shortcuts_page(
                         }
                     })
                     .child(label);
-                style_segment(base, i, active, false, t)
+                style_segment(base, active, false, t)
                     .flex_none()
                     .h(t.control_h_md)
                     .px(px(10.))
@@ -442,7 +438,7 @@ pub(super) fn render_shortcuts_page(
                 div()
                     .w_full()
                     .flex_none()
-                    .mt(px(18.))
+                    .mt(px(24.))
                     .mb(px(4.))
                     .text_size(t.text_sm)
                     .font_weight(FontWeight::MEDIUM)
@@ -551,9 +547,10 @@ pub(super) fn render_shortcuts_page(
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(t.r_sm)
                 .bg(t.bg)
                 .border_1()
-                .border_color(if is_rec { t.accent } else { t.line_strong })
+                .border_color(if is_rec { t.accent } else { gpui::rgba(0) })
                 .font_family(t.font_mono)
                 .text_size(t.text_sm)
                 .text_color(if !is_rec && row.keys.is_empty() {
@@ -601,9 +598,7 @@ pub(super) fn render_shortcuts_page(
                 .w_full()
                 .flex_none()
                 .min_h(px(40.))
-                .py(px(6.))
-                .border_b_1()
-                .border_color(t.line)
+                .py(px(4.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -614,13 +609,7 @@ pub(super) fn render_shortcuts_page(
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .child(label),
-                        )
+                        .child(div().text_size(t.text_md).text_color(t.text).child(label))
                         .when_some(conflict, |d, c| {
                             let msg = if english {
                                 format!(

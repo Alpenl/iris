@@ -684,7 +684,7 @@ impl Notes {
 
 impl Desktop {
     fn note_cut(&self) -> Option<(super::Target, Duration)> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         let duration = self.player.state().duration?;
         (!self.choosing
             && !self.reference_mode().preview()
@@ -818,7 +818,7 @@ impl Desktop {
             pending: None,
             destination: None,
             issues: String::new(),
-            media: self.current_progress(),
+            media: self.current_media(),
         });
     }
 
@@ -835,7 +835,7 @@ impl Desktop {
         let Some(owner) = self.notes_owner() else {
             return;
         };
-        let media = self.current_progress();
+        let media = self.current_media();
         let cut = self.note_cut();
         let Some(d) = self.study.notes.as_mut() else {
             return;

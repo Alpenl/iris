@@ -103,19 +103,8 @@ pub fn with_kb_focus_ring<B: Styled + ParentElement + FluentBuilder>(
     })
 }
 
-/// Signature 2px left accent bar identifying the currently playing or active list row.
-pub fn active_accent_bar(t: ThemeTokens) -> Div {
-    div()
-        .absolute()
-        .left_0()
-        .top(px(4.))
-        .bottom(px(4.))
-        .w(px(2.))
-        .bg(t.accent)
-}
-
 /// Decorates an existing `Stateful<Div>` (such as `command_button` or `Role::ListBoxOption`)
-/// with main's Direction C row height, subtle hover/selected pill background, left accent bar,
+/// with main's Direction C row height, subtle hover/selected background,
 /// keyboard focus ring, and `LIST_ROW_GROUP` hover tracking.
 pub fn style_list_row(el: Stateful<Div>, style: ListRowStyle, t: ThemeTokens) -> Stateful<Div> {
     let enabled = !style.disabled;
@@ -136,7 +125,6 @@ pub fn style_list_row(el: Stateful<Div>, style: ListRowStyle, t: ThemeTokens) ->
         .border_1()
         .border_color(rgba(0))
         .text_size(t.text_md)
-        .when(style.current, |d| d.child(active_accent_bar(t)))
         .when(style.kb_focused, |d| {
             d.bg(if highlight { t.selected } else { t.hover })
                 .text_color(t.text)
@@ -423,12 +411,10 @@ pub fn breadcrumb_chip(
         .items_center()
         .rounded(t.r_sm)
         .border_1()
-        .border_color(if current { t.line } else { rgba(0) })
+        .border_color(rgba(0))
         .text_size(t.text_sm)
         .when(current, |d| {
-            d.bg(t.surface)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text)
+            d.font_weight(FontWeight::MEDIUM).text_color(t.text)
         })
         .when(!current, |d| {
             d.cursor_pointer()

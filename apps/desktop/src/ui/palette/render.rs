@@ -196,8 +196,9 @@ impl Desktop {
             .flex_none()
             .min_w_0()
             .min_h(row_height(t))
-            .px(px(16.))
-            .py(px(5.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(t.r_sm)
             .flex()
             .items_center()
             .gap(px(12.))
@@ -226,7 +227,6 @@ impl Desktop {
             .when(matches!(result.item, Item::Page(_)), |v| {
                 v.child(kit::menu_arrow(false, t))
             })
-            .when(selected, |v| v.child(kit::active_accent_bar(t)))
             .into_any_element()
     }
 
@@ -380,7 +380,7 @@ impl Desktop {
                         .rounded(t.r_sm)
                         .bg(t.bg)
                         .border_1()
-                        .border_color(t.line_strong)
+                        .border_color(t.line)
                         .child(kit::icons::muted(Glyph::Search, IconSize::Sm, t))
                         .child(field(a.label("搜索", "Search"))),
                 )
@@ -424,8 +424,8 @@ impl Desktop {
                     .when_some(heading, |v, heading| {
                         v.child(
                             kit::section_label(heading, t)
-                                .px(px(16.))
-                                .pt(px(if i == 0 { 6. } else { 14. }))
+                                .px(px(8.))
+                                .pt(px(if i == 0 { 4. } else { 16. }))
                                 .pb(px(4.)),
                         )
                     })
@@ -447,8 +447,8 @@ impl Desktop {
                         .aria_value(tip.clone())
                         .flex_none()
                         .px(px(16.))
-                        .pt(px(10.))
-                        .pb(px(2.))
+                        .pt(px(12.))
+                        .pb(px(4.))
                         .text_size(t.text_sm)
                         .line_height(relative(1.5))
                         .text_color(t.text_dim)
@@ -461,8 +461,8 @@ impl Desktop {
                     div()
                         .flex_none()
                         .px(px(16.))
-                        .pt(px(10.))
-                        .pb(px(2.))
+                        .pt(px(12.))
+                        .pb(px(4.))
                         .child(kit::status_banner("palette-status", text, status_tone, t)),
                 )
             })
@@ -474,7 +474,7 @@ impl Desktop {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&panel.scroll)
-                    .py(px(6.))
+                    .p(px(8.))
                     .flex()
                     .flex_col()
                     .children(rows),

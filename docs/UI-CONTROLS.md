@@ -165,6 +165,16 @@ Windows 核对 UIA 和 Narrator、NVDA，macOS 核对 AX 和 VoiceOver，Linux �
 
 [控件库](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/mod.rs)负责绘制和派发事件，不直接持有 `AppModel`。普通控件接收当前值和回调，调用处用 [`model_listener`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/views.rs) 访问仍然存活的窗口壳。输入框和弹窗沿用现有窗口接口。涉及平台差异时复用 [platform](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/platform/mod.rs) 提供的能力，分层边界见[架构说明](ARCHITECTURE.md#1-分层)。
 
+## 外观基线
+
+Next 的数值统一来自 `apps/desktop/src/ui/kit/tokens.rs`，界面里不另写一套。
+
+- **圆角随尺寸分级。** 勾选框和徽标用 `r_xs`（3px），按钮、输入框和列表行用 `r_sm`（4px），分段控件等外框用 `r_md`（6px），弹窗和预览图用 `r_lg`（10px）。外框的圆角等于内层圆角加两者的间隙。时间线保持细条和竖条滑块，不随圆角变化。
+- **间距取 4、8、12、16、24、32、48。** 组内小于组间。设置页的分组相隔 24px，行与行之间不画分隔线。
+- **边框只留给输入框、浮层和键盘焦点。** 次要按钮、分段控件、步进器和开关靠底色区分。弹窗标题和底栏不加横线。
+- **选中项只用一层内缩底色。** 当前值另有文字或勾号，不只靠颜色表达。
+- **每页一个视觉重点。** 设置页用大标题，正文用常规字重，说明文字用 `text_dim`。数值用等宽字体，含中文的值用界面字体。
+
 ## 选择按钮和事件
 
 在 [`kit/button.rs`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/button.rs) 选外观，再配置状态、说明和事件。最后绑定动作会消耗 `Button` 并返回 `AnyElement`。尺寸调整和子元素装饰放在绑定之前。
@@ -173,7 +183,7 @@ Windows 核对 UIA 和 Narrator、NVDA，macOS 核对 AX 和 VoiceOver，Linux �
 |---|---|
 | 主操作、次操作、危险操作 | `Button::text(id, label, variant, size, t)`，使用 `Primary`、`Secondary` 或 `Danger`，尺寸有 `Xs`、`Sm`、`Md` |
 | 普通或紧凑图标 | `Button::icon(id, glyph, t)`、`Button::compact_icon(id, glyph, t)`。只有图标时提供动作说明和适用的快捷键 |
-| 小型带边框的操作或选项 | `kit::form::chip_button(id, label, active, t)` 复用 `Button` 的选中态 |
+| 小型操作或选项 | `kit::form::chip_button(id, label, active, t)` 复用 `Button` 的选中态 |
 | 等宽数值或定制内容 | `text_button(id, label, t, cx)` 用于倍率等短文本。已有样式无法容纳的复合内容可用 `Button::surface` |
 
 **让外观与交互共用一个判断。** `Button` 以 `!disabled && !busy` 决定是否绑定业务回调、显示悬停与按压效果、使用手形光标，以及 Tab 能否停在控件上。`selected` 独立表达当前选择，可以与禁用同时成立。用 `disabled_with_tip` 或 `busy_with_tip` 说明禁用原因或正在执行的动作，避免只调透明度。[弹窗提交](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/modal.rs)用 `with_submit_busy` 表达处理中，危险操作仍须保留原有确认流程。

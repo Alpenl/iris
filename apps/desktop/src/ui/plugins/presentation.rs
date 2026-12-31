@@ -8,7 +8,7 @@ use super::{
 };
 use crate::ui::kit::{
     self, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
-    active_accent_bar, ellipsis_text, facts, hbetween, hstack, icons, style_button, vstack,
+    ellipsis_text, facts, hbetween, hstack, icons, style_button, vstack,
 };
 use gpui::{
     Context, Div, FontWeight, Role, ScrollHandle, SharedString, Stateful, div, prelude::*, px,
@@ -383,7 +383,7 @@ fn listing(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Div {
         .border_color(rgba(0))
         .cursor_pointer()
         .text_color(if selected { t.text } else { t.text_muted })
-        .when(selected, |el| el.bg(t.selected).child(active_accent_bar(t)))
+        .when(selected, |el| el.bg(t.selected))
         .when(!selected, |el| {
             el.hover(move |s| s.bg(t.hover).text_color(t.text))
         })

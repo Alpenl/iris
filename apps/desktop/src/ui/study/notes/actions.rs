@@ -46,7 +46,7 @@ impl Desktop {
     ) {
         use Action::*;
         let owner = self.notes_owner();
-        let current = self.current_progress();
+        let current = self.current_media();
         let cut = self.note_cut();
         let Some(d) = self.study.notes.as_mut() else {
             return;

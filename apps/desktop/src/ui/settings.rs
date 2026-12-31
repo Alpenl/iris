@@ -523,20 +523,17 @@ impl SettingsWindow {
         });
 
         let search_box = div()
-            .mx(px(10.))
-            .mb(px(10.))
+            .mx(px(8.))
+            .mb(px(12.))
             .min_h(px(30.))
             .px(px(8.))
             .flex()
             .items_center()
             .gap(px(6.))
-            .bg(t.bg)
+            .rounded(t.r_sm)
+            .bg(t.surface)
             .border_1()
-            .border_color(if search_focused {
-                t.accent
-            } else {
-                t.line_strong
-            })
+            .border_color(if search_focused { t.accent } else { t.line })
             .on_key_down(cx.listener(Self::handle_search_key))
             .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
             .child(
@@ -586,19 +583,16 @@ impl SettingsWindow {
                 .aria_selected(active)
                 .cursor_pointer()
                 .flex_none()
-                .h(px(34.))
-                .px(px(12.))
+                .h(px(32.))
+                .px(px(8.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .border_l_2()
-                .border_color(if active { t.accent } else { gpui::rgba(0) })
+                .rounded(t.r_sm)
+                .border_1()
+                .border_color(gpui::rgba(0))
                 .text_size(t.text_md)
-                .when(active, |d| {
-                    d.bg(t.selected)
-                        .text_color(t.text)
-                        .font_weight(FontWeight::MEDIUM)
-                })
+                .when(active, |d| d.bg(t.selected).text_color(t.text))
                 .when(!active, |d| {
                     d.text_color(t.text_muted)
                         .hover(move |s| s.bg(t.hover).text_color(t.text))
@@ -630,13 +624,18 @@ impl SettingsWindow {
             .h_full()
             .flex_none()
             .bg(t.bg)
-            .border_r_1()
-            .border_color(t.line)
-            .py(px(10.))
+            .py(px(12.))
             .flex()
             .flex_col()
             .child(search_box)
-            .child(div().flex().flex_col().children(category_rows))
+            .child(
+                div()
+                    .px(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(category_rows),
+            )
     }
 
     fn render_notice(&self, t: ThemeTokens, english: bool) -> Option<AnyElement> {
@@ -652,23 +651,33 @@ impl SettingsWindow {
         } else {
             return None;
         };
-        let (bg, border) = match tone {
-            BannerTone::Danger => (t.danger_tint, t.danger),
-            BannerTone::Info | BannerTone::Accent => (t.bg, t.line),
+        let bg = match tone {
+            BannerTone::Danger => t.danger_tint,
+            BannerTone::Info | BannerTone::Accent => t.bg,
         };
         Some(
             div()
                 .w_full()
                 .flex_none()
-                .mb(px(12.))
-                .px(px(10.))
-                .py(px(7.))
+                .mb(px(16.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(t.r_sm)
                 .bg(bg)
-                .border_1()
-                .border_color(border)
                 .child(kit::status_banner("settings-notice", msg, tone, t))
                 .into_any_element(),
         )
+    }
+
+    fn render_page_title(&self, title: &str, t: ThemeTokens) -> AnyElement {
+        div()
+            .w_full()
+            .flex_none()
+            .mb(px(16.))
+            .text_size(page_title_size(t))
+            .text_color(t.text)
+            .child(title.to_owned())
+            .into_any_element()
     }
 
     pub(super) fn render_section_heading(
@@ -680,7 +689,7 @@ impl SettingsWindow {
         div()
             .w_full()
             .flex_none()
-            .when(!first, |d| d.mt(px(22.)))
+            .when(!first, |d| d.mt(px(24.)))
             .mb(px(4.))
             .text_size(t.text_sm)
             .font_weight(FontWeight::MEDIUM)
@@ -701,10 +710,8 @@ impl SettingsWindow {
             .id(SharedString::from(id.to_owned()))
             .w_full()
             .flex_none()
-            .min_h(px(46.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(t.line)
+            .min_h(px(40.))
+            .py(px(8.))
             .flex()
             .flex_wrap()
             .items_center()
@@ -720,7 +727,6 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_size(t.text_md)
-                            .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text)
                             .child(title.to_owned()),
                     )
@@ -865,7 +871,7 @@ impl SettingsWindow {
                                     )
                             })
                             .child(label);
-                        style_segment(base, i, active, disabled, t)
+                        style_segment(base, active, disabled, t)
                             .flex_none()
                             .h(t.control_h_md)
                             .px(px(11.))
@@ -1000,7 +1006,7 @@ impl SettingsWindow {
                                     )
                                 })
                                 .child(label);
-                            style_segment(base, idx, active, disabled, t)
+                            style_segment(base, active, disabled, t)
                                 .flex_none()
                                 .h(t.control_h_md)
                                 .px(px(10.))
@@ -1112,10 +1118,8 @@ impl SettingsWindow {
             .relative()
             .w_full()
             .flex_none()
-            .min_h(px(46.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(t.line)
+            .min_h(px(40.))
+            .py(px(8.))
             .when(highlighted, |d| {
                 d.child(
                     div()
@@ -1124,9 +1128,8 @@ impl SettingsWindow {
                         .bottom_0()
                         .left(px(-10.))
                         .right(px(-10.))
-                        .bg(t.selected)
-                        .border_l_2()
-                        .border_color(t.accent),
+                        .rounded(t.r_sm)
+                        .bg(t.accent_tint),
                 )
             })
             .flex()
@@ -1141,13 +1144,7 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(title),
-                    )
+                    .child(div().text_size(t.text_md).text_color(t.text).child(title))
                     .when_some(effective_desc, |d, text| {
                         d.child(
                             div()
@@ -1199,6 +1196,7 @@ impl SettingsWindow {
                     .px(px(8.))
                     .flex()
                     .items_center()
+                    .rounded(t.r_sm)
                     .bg(t.bg)
                     .border_1()
                     .border_color(if focused { t.accent } else { t.line_strong })
@@ -1273,10 +1271,8 @@ impl SettingsWindow {
             .cursor_pointer()
             .w_full()
             .flex_none()
-            .min_h(px(46.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(t.line)
+            .min_h(px(40.))
+            .py(px(8.))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -1298,13 +1294,7 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child(title),
-                    )
+                    .child(div().text_size(t.text_md).text_color(t.text).child(title))
                     .when_some(desc, |d, text| {
                         d.child(
                             div()
@@ -1402,10 +1392,7 @@ impl SettingsWindow {
                             }
                         })
                         .child(opt_label);
-                    style_segment(base, oi, active, false, t)
-                        .flex_none()
-                        .h(t.control_h_md)
-                        .px(px(9.))
+                    style_segment(base, active, false, t).flex_none().px(px(9.))
                 }))
                 .into_any_element();
             out.push(self.render_action_row(
@@ -1456,11 +1443,8 @@ impl SettingsWindow {
             .cursor_pointer()
             .w_full()
             .flex_none()
-            .h(px(46.))
-            .mt(px(22.))
-            .border_t_1()
-            .border_b_1()
-            .border_color(t.line)
+            .h(px(40.))
+            .mt(px(24.))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1504,12 +1488,16 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) {
         let mut last_section: Option<&'static str> = None;
-        let mut first = out.is_empty() || (out.len() == 1 && self.has_notice());
+        let mut first = out.len() == 1 + usize::from(self.has_notice());
         for spec in specs {
             let section_key = spec.section.map(|s| s.en);
             if section_key != last_section {
                 last_section = section_key;
-                if let Some(sec) = spec.section {
+                // The page title already says what a section of the same name holds.
+                if let Some(sec) = spec
+                    .section
+                    .filter(|sec| sec.en != self.nav.category.label(true))
+                {
                     out.push(self.render_section_heading(sec.get(english), first, t));
                 }
             }
@@ -1566,10 +1554,8 @@ impl SettingsWindow {
                         .cursor_pointer()
                         .w_full()
                         .flex_none()
-                        .min_h(px(46.))
-                        .py(px(7.))
-                        .border_b_1()
-                        .border_color(t.line)
+                        .min_h(px(40.))
+                        .py(px(8.))
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -1589,7 +1575,6 @@ impl SettingsWindow {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .text_size(t.text_md)
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.text)
                                 .child(hit.title),
                         )
@@ -1629,6 +1614,7 @@ impl SettingsWindow {
         }
 
         let category = self.nav.category;
+        items.push(self.render_page_title(category.label(english), t));
         match category {
             Category::Shortcuts => {
                 items.extend(shortcuts::render_shortcuts_page(
@@ -1774,6 +1760,11 @@ impl SettingsWindow {
     }
 }
 
+/// The one large line that names a settings page.
+pub(super) fn page_title_size(t: ThemeTokens) -> gpui::Pixels {
+    px((f32::from(t.text_md) * 1.7).round())
+}
+
 /// Hover and press fill of a clickable row. It reaches past the text on both
 /// sides while the row's lines stay aligned with the page. Call it before
 /// adding the row's own children, which paint above it.
@@ -1787,6 +1778,7 @@ pub(super) fn row_wash(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
             .bottom_0()
             .left(px(-10.))
             .right(px(-10.))
+            .rounded(t.r_sm)
             .group_hover(GROUP, move |s| s.bg(t.hover))
             .group_active(GROUP, move |s| s.bg(t.selected)),
     )
@@ -1844,9 +1836,9 @@ impl Render for SettingsWindow {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
-                                    .pt(px(18.))
-                                    .pb(px(40.))
-                                    .px(px(24.))
+                                    .pt(px(24.))
+                                    .pb(px(48.))
+                                    .px(px(32.))
                                     .flex()
                                     .flex_col()
                                     .children(items),

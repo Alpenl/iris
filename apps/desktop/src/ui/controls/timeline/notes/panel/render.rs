@@ -6,7 +6,6 @@ use crate::ui::{
         button::{ButtonSize, ButtonStyle, ButtonVariant, style_button},
         command_button, ellipsis_text,
         icons::{self, Glyph, IconSize},
-        list::active_accent_bar,
         modal::modal_backdrop,
         surface::{BadgeTone, badge, badge_pill},
     },
@@ -214,11 +213,7 @@ impl Desktop {
                 .rounded(t.r_sm)
                 .border_1()
                 .border_color(rgba(0))
-                .when(selected, |v| {
-                    v.bg(t.selected)
-                        .text_color(t.text)
-                        .child(active_accent_bar(t))
-                })
+                .when(selected, |v| v.bg(t.selected).text_color(t.text))
                 .when(!selected, |v| v.text_color(t.text_muted))
                 .child(
                     div()

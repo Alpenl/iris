@@ -333,6 +333,7 @@ pub(in crate::ui) struct PermissionAuditGroup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct BundledPluginSummary {
     pub id: String,
+    pub name: String,
     pub version: String,
     pub summary: String,
     pub installed: bool,
@@ -1054,6 +1055,7 @@ impl PluginCenter {
                 };
                 BundledPluginSummary {
                     id: manifest.id.clone(),
+                    name: manifest.name.clone(),
                     version: manifest.version.clone(),
                     summary,
                     installed: self.has_installed_bundle(package),

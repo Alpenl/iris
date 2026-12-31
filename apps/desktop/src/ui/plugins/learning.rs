@@ -238,7 +238,7 @@ impl Desktop {
             window: cx.entity_id(),
             profile: (client.profile_id(), client.session_id()),
             load: self.command_owner(),
-            target: self.current_progress(),
+            target: self.current_media(),
         })
     }
 

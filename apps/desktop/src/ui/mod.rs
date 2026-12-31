@@ -3,8 +3,8 @@
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
-    Bounds, Context, Div, Entity, FocusHandle, MouseButton, PathPromptOptions, Pixels, Role,
-    SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
+    Bounds, Context, Div, Entity, FocusHandle, PathPromptOptions, Pixels, Role, SharedString,
+    Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
@@ -28,6 +28,7 @@ mod document;
 mod feed;
 mod feedback;
 mod gallery;
+mod home;
 mod input;
 mod jump;
 mod kit;
@@ -85,20 +86,6 @@ pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBu
 
 type Shutdown = Shared<Task<Result<(), Error>>>;
 
-struct EmptyCta<'a> {
-    id: &'static str,
-    label: &'static str,
-    key: Option<SharedString>,
-    focus: &'a FocusHandle,
-}
-
-#[derive(Clone)]
-struct RecentItem {
-    title: String,
-    path: std::path::PathBuf,
-    focus: FocusHandle,
-}
-
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Stage,
@@ -131,7 +118,8 @@ pub(crate) struct Desktop {
     audio_prefs_applied: Option<LoadId>,
     stage_menu: Option<context_menu::ContextMenuState<ContextMenuTarget>>,
     local_favorites: std::collections::BTreeSet<String>,
-    recent_items: Vec<RecentItem>,
+    home: home::Home,
+    recent: Option<(iris_app::resume::MediaKey, std::path::PathBuf)>,
     workspace: workspaces::Workspace,
     profile: Option<crate::profile::ProfileClient>,
     history: Option<Rc<RefCell<crate::progress::History>>>,
@@ -311,7 +299,8 @@ impl Desktop {
             audio_prefs_applied: None,
             stage_menu: None,
             local_favorites: std::collections::BTreeSet::new(),
-            recent_items: Vec::new(),
+            home: home::Home::default(),
+            recent: None,
             workspace: workspaces::Workspace::new(cx),
             profile,
             history,
@@ -525,7 +514,7 @@ impl Desktop {
             } else {
                 self.tracking = None;
                 self.history = None;
-                self.recent_items.clear();
+                self.clear_recent_items(cx);
             }
         }
         if self.mode != startup::Mode::Normal
@@ -534,57 +523,6 @@ impl Desktop {
             self.apply_policy(Policy::from(prefs), window, cx);
         }
         self.local_preferences = prefs.clone();
-    }
-
-    pub(super) fn refresh_recent_items(&mut self, cx: &mut Context<Self>) {
-        if self.mode != startup::Mode::Normal
-            || !self.local_preferences.resume_playback
-            || self.reference.is_some()
-        {
-            self.recent_items.clear();
-            return;
-        }
-        let Some(client) = self.profile.clone() else {
-            return;
-        };
-        let Ok(reply) = client.submit(|db| {
-            db.list(iris_data::db::Collection::Queue, "recent/")
-                .unwrap_or_default()
-        }) else {
-            return;
-        };
-        cx.spawn(async move |weak, cx| {
-            let Ok(records) = reply.recv().await else {
-                return;
-            };
-            let paths: Vec<(String, std::path::PathBuf)> = records
-                .into_iter()
-                .rev()
-                .filter_map(|(_, rec)| {
-                    let text = std::str::from_utf8(&rec.value).ok()?.trim();
-                    let path = std::path::PathBuf::from(text);
-                    (path.is_absolute() && path.exists())
-                        .then(|| (startup::file_title(&path), path))
-                })
-                .take(5)
-                .collect();
-            let _ = weak.update(cx, |view, cx| {
-                if view.mode != startup::Mode::Normal || !view.local_preferences.resume_playback {
-                    view.recent_items.clear();
-                    return;
-                }
-                view.recent_items = paths
-                    .into_iter()
-                    .map(|(title, path)| RecentItem {
-                        title,
-                        path,
-                        focus: cx.focus_handle(),
-                    })
-                    .collect();
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(super) fn live_playback(&self) -> bool {
@@ -1319,227 +1257,6 @@ impl Desktop {
         }
     }
 
-    fn start_heading(label: &'static str, t: ThemeTokens) -> Div {
-        div()
-            .px(t.sp_2)
-            .pb(t.sp_1)
-            .text_size(t.text_lg)
-            .text_color(t.text_muted)
-            .child(label)
-    }
-
-    /// A plain text entry; only hover and keyboard focus draw a background.
-    fn start_row(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
-        row.w_full()
-            .h(t.control_h_md)
-            .px(t.sp_2)
-            .flex()
-            .items_center()
-            .gap(t.sp_3)
-            .rounded(t.r_sm)
-            .text_size(t.text_md)
-            .text_color(t.text)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.hover))
-            .active(move |s| s.bg(t.selected))
-            .focus_visible(move |s| s.bg(t.hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    }
-
-    fn render_empty_cta<F>(
-        spec: EmptyCta<'_>,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        cx: &Context<Self>,
-        invoke: F,
-    ) -> Stateful<Div>
-    where
-        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
-    {
-        Self::start_row(
-            kit::command_button(spec.id, spec.label, spec.focus, cx, invoke),
-            t,
-        )
-        .child(kit::ellipsis_text(spec.label).flex_1())
-        .when_some(spec.key, |row, key| {
-            row.child(
-                div()
-                    .flex_none()
-                    .font_family(a.mono())
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(key),
-            )
-        })
-    }
-
-    fn render_empty_state(
-        &self,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let open_file_key = self.key_hint(ShortcutCommand::OpenFile);
-        let open_folder_key = self.key_hint(ShortcutCommand::OpenFolder);
-        let palette_key = self.key_hint(ShortcutCommand::OpenPalette);
-        let column = px((300. * t.ui_scale).round());
-        let normal_mode = self.mode == startup::Mode::Normal;
-        let is_safe = self.mode == startup::Mode::Safe;
-        let is_private = self.mode == startup::Mode::Private;
-
-        let start = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(Self::start_heading(a.label("开始", "Start"), t))
-            .child(Self::render_empty_cta(
-                EmptyCta {
-                    id: "open",
-                    label: a.label("打开文件", "Open file"),
-                    key: open_file_key,
-                    focus: &self.open_focus,
-                },
-                a,
-                t,
-                cx,
-                |view, window, cx| view.activate_open(false, window, cx),
-            ))
-            .child(Self::render_empty_cta(
-                EmptyCta {
-                    id: "empty-open-folder",
-                    label: a.label("打开文件夹", "Open folder"),
-                    key: open_folder_key,
-                    focus: &self.empty_folder_focus,
-                },
-                a,
-                t,
-                cx,
-                |view, window, cx| view.activate_open(true, window, cx),
-            ))
-            .when(normal_mode, |rows| {
-                rows.child(Self::render_empty_cta(
-                    EmptyCta {
-                        id: "empty-manage-sources",
-                        label: a.label("管理来源", "Manage sources"),
-                        key: None,
-                        focus: &self.empty_sources_focus,
-                    },
-                    a,
-                    t,
-                    cx,
-                    Self::begin_sources,
-                ))
-            })
-            .child(Self::render_empty_cta(
-                EmptyCta {
-                    id: "empty-palette",
-                    label: a.label("命令面板", "Command palette"),
-                    key: palette_key,
-                    focus: &self.empty_palette_focus,
-                },
-                a,
-                t,
-                cx,
-                Self::begin_palette,
-            ));
-
-        div()
-            .id("empty-state-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .my_auto()
-                    .px(px(24.))
-                    .py(px(20.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(20.))
-                    .child(start.max_w(column))
-                    .when(is_private || is_safe, |d| {
-                        let dot = if is_safe { t.danger } else { t.accent };
-                        let note = if is_safe {
-                            a.label(
-                                "安全模式已启用 · 仅播放本地媒体，插件与第三方主题已禁用",
-                                "Safe mode active · Local playback only; plugins and third-party themes disabled",
-                            )
-                        } else {
-                            a.label(
-                                "隐私窗口 · 本次不写入播放历史、进度或本机诊断",
-                                "Private window · History, progress, and local diagnostics are not saved",
-                            )
-                        };
-                        d.child(
-                            div()
-                                .mt(px(2.))
-                                .px(px(10.))
-                                .py(t.sp_1)
-                                .rounded(t.r_md)
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.line)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(dot))
-                                .child(note),
-                        )
-                    })
-                    .when(
-                        normal_mode
-                            && self.local_preferences.resume_playback
-                            && !self.recent_items.is_empty(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("welcome-recent-files")
-                                    .w_full()
-                                    .max_w(column)
-                                    .flex()
-                                    .flex_col()
-                                    .child(Self::start_heading(
-                                        a.label("继续观看", "Continue watching"),
-                                        t,
-                                    ))
-                                    .children(self.recent_items.iter().enumerate().map(
-                                        |(idx, item)| {
-                                            let path = item.path.clone();
-                                            let id = SharedString::from(format!(
-                                                "welcome-recent-{idx}"
-                                            ));
-                                            let row = kit::command_button(
-                                                id,
-                                                item.title.clone(),
-                                                &item.focus,
-                                                cx,
-                                                move |view, window, cx| {
-                                                    view.prepare_inputs(
-                                                        startup::Selection::Paths(vec![
-                                                            path.clone(),
-                                                        ]),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            );
-                                            Self::start_row(row, t).child(
-                                                kit::ellipsis_text(item.title.clone()).flex_1(),
-                                            )
-                                        },
-                                    )),
-                            )
-                        },
-                    ),
-            )
-    }
-
     pub(in crate::ui) fn current_favorite_uri(&self) -> Option<String> {
         let path = self.inputs.current_path(&self.player)?;
         path.is_absolute()
@@ -2119,7 +1836,7 @@ impl Render for Desktop {
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .children(clock_pill)
             .when(video_canvas, |v| v.child(self.subtitle_lines(window)))
-            .when(empty, |v| v.child(self.render_empty_state(a, t, cx)))
+            .when(empty, |v| v.child(self.render_home(a, t, cx)))
             .when(phase == Phase::Opening, |v| {
                 v.child(
                     div()

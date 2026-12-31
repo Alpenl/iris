@@ -46,6 +46,8 @@ impl fmt::Debug for Record {
     }
 }
 
+const RECENT_LIMIT: usize = 20;
+
 #[derive(Clone, Copy)]
 pub struct Change<'a> {
     pub collection: Collection,
@@ -101,6 +103,9 @@ impl From<rusqlite::Error> for DbError {
         }
     }
 }
+
+/// The path of a recent file with its raw progress record.
+pub type Recent = (String, Option<Vec<u8>>);
 
 pub struct Database<'p> {
     // Drop the connection before releasing the writer lock.
@@ -395,6 +400,62 @@ impl<'p> Database<'p> {
     /// preserving playlists, downloads, and selection state.
     pub fn clear_recent(&mut self, session: u64) -> Result<usize, DbError> {
         self.delete_prefix(session, Collection::Queue, "recent/")
+    }
+
+    /// Put a local file at the head of the recent list. The key orders by time
+    /// and ends in the media identity, which finds its `progress/` record.
+    pub fn touch_recent(
+        &mut self,
+        session: u64,
+        media: &str,
+        path: &str,
+        now_ms: u64,
+    ) -> Result<(), DbError> {
+        let old = self.list(Collection::Queue, "recent/")?;
+        // A clock set back must not hide the file that was just opened.
+        let latest = old
+            .iter()
+            .filter_map(|(key, _)| key.split('/').nth(1)?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let at = now_ms.max(latest.saturating_add(1));
+        let key = format!("recent/{at:020}/{media}");
+        self.commit(
+            session,
+            &[Change {
+                collection: Collection::Queue,
+                key: &key,
+                expected: None,
+                value: path.as_bytes(),
+            }],
+        )?;
+        let suffix = format!("/{media}");
+        let (same, other): (Vec<_>, Vec<_>) = old
+            .into_iter()
+            .partition(|(key, rec)| key.ends_with(&suffix) || rec.value == path.as_bytes());
+        let surplus = (other.len() + 1).saturating_sub(RECENT_LIMIT);
+        for (key, _) in same.into_iter().chain(other.into_iter().take(surplus)) {
+            self.delete_prefix(session, Collection::Queue, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Recent local files, newest first, each with its raw progress record.
+    pub fn recent(&self) -> Result<Vec<Recent>, DbError> {
+        let mut items = Vec::new();
+        for (key, rec) in self.list(Collection::Queue, "recent/")?.into_iter().rev() {
+            let Ok(path) = String::from_utf8(rec.value) else {
+                continue;
+            };
+            let progress = match key.splitn(3, '/').nth(2) {
+                Some(media) => self
+                    .get(Collection::Progress, &format!("progress/{media}"))?
+                    .map(|rec| rec.value),
+                None => None,
+            };
+            items.push((path, progress));
+        }
+        Ok(items)
     }
 
     /// Delete `recent/` entries (and any UTF-8 path/URI-valued `progress/`

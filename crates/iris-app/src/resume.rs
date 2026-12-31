@@ -852,6 +852,14 @@ impl Resume {
 // Progress v1: version byte followed by 1..64 fixed records. Each stores
 // two (seconds: u64, nanoseconds: u32) pairs and 16 coverage words, all LE.
 const MAX_CHOICES: usize = 64;
+/// The single saved position in a raw progress record, for a list or card.
+pub fn saved(record: &[u8]) -> Option<Progress> {
+    match &decode(record)?[..] {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
 const RECORD_SIZE: usize = 2 * 12 + 16 * 8;
 
 fn encode(progress: &[Progress]) -> Vec<u8> {

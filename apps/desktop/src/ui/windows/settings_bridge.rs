@@ -380,7 +380,7 @@ fn build_plugins_snapshot(
         .bundled_summaries(english)
         .into_iter()
         .map(|b| BundledEntry {
-            name: b.id.clone(),
+            name: b.name,
             id: b.id,
             version: b.version,
             summary: b.summary,

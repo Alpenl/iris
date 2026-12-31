@@ -673,7 +673,11 @@ fn details_rows(body: &str, a: Appearance) -> impl Iterator<Item = Div> + use<> 
                     kit::ellipsis_text(value.to_owned())
                         .flex_1()
                         .text_right()
-                        .font_family(a.mono())
+                        // Figures line up in the mono face. Han text would only
+                        // fall back to a heavier font there.
+                        .when(!value.chars().any(|c| c >= '\u{2e80}'), |v| {
+                            v.font_family(a.mono())
+                        })
                         .text_color(t.text),
                 ),
             DetailLine::Heading(heading) => div()

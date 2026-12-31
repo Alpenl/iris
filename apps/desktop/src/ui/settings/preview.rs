@@ -278,13 +278,7 @@ fn mini_window(
         .flex_col()
         .gap(px(6.))
         .child(div().h(px(13.)).bg(t.hover))
-        .child(
-            div()
-                .h(px(13.))
-                .bg(t.selected)
-                .border_l_2()
-                .border_color(t.accent),
-        )
+        .child(div().h(px(13.)).rounded(px(2.)).bg(t.selected))
         .child(div().h(px(13.)).bg(t.hover))
         .child(div().h(px(13.)).bg(t.hover));
 
@@ -310,9 +304,10 @@ fn mini_window(
         .w_full()
         .h(px(212.))
         .overflow_hidden()
+        .rounded(t.r_lg)
         .bg(t.bg)
         .border_1()
-        .border_color(t.line_strong)
+        .border_color(t.line)
         .flex()
         .flex_col()
         .when(!frameless, |d| {
@@ -320,6 +315,7 @@ fn mini_window(
                 div()
                     .flex_none()
                     .h(px(16.))
+                    .rounded_t(t.r_lg)
                     .px(px(6.))
                     .bg(t.titlebar_bg)
                     .border_b_1()
@@ -366,9 +362,7 @@ fn theme_card(
         .gap(px(6.))
         .text_size(t.text_sm)
         .line_height(relative(1.25))
-        .when(selected, |d| {
-            d.text_color(t.text).font_weight(FontWeight::MEDIUM)
-        })
+        .when(selected, |d| d.text_color(t.text))
         .when(!selected, |d| {
             d.text_color(t.text_dim)
                 .hover(move |s| s.text_color(t.text))
@@ -383,6 +377,7 @@ fn theme_card(
                 .w_full()
                 .h(px(88.))
                 .p(px(2.))
+                .rounded(t.r_md + px(4.))
                 .border_2()
                 .border_color(if selected { t.accent } else { rgba(0) })
                 .child(
@@ -390,6 +385,7 @@ fn theme_card(
                         .relative()
                         .size_full()
                         .overflow_hidden()
+                        .rounded(t.r_md)
                         .bg(swatch_tokens.bg)
                         .border_1()
                         .border_color(swatch_tokens.line_strong)
@@ -511,9 +507,7 @@ pub(super) fn appearance_hero(
                             .items_center()
                             .gap(px(5.))
                             .text_size(t.text_sm)
-                            .when(selected, |d| {
-                                d.text_color(t.text).font_weight(FontWeight::MEDIUM)
-                            })
+                            .when(selected, |d| d.text_color(t.text))
                             .when(!selected, |d| {
                                 d.text_color(t.text_dim)
                                     .hover(move |s| s.text_color(t.text))
@@ -568,9 +562,7 @@ pub(super) fn appearance_hero(
     div()
         .relative()
         .w_full()
-        .pb(px(18.))
-        .border_b_1()
-        .border_color(t.line)
+        .pb(px(8.))
         .when(highlighted, |d| {
             d.child(
                 div()
@@ -579,9 +571,8 @@ pub(super) fn appearance_hero(
                     .bottom_0()
                     .left(px(-10.))
                     .right(px(-10.))
-                    .bg(t.selected)
-                    .border_l_2()
-                    .border_color(t.accent),
+                    .rounded(t.r_sm)
+                    .bg(t.accent_tint),
             )
         })
         .flex()
@@ -672,9 +663,7 @@ pub(super) fn subtitle_preview(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .pb(px(12.))
-        .border_b_1()
-        .border_color(t.line)
+        .pb(px(8.))
         .child(
             div()
                 .id("settings-subtitle-preview")
@@ -688,13 +677,15 @@ pub(super) fn subtitle_preview(
                 .w_full()
                 .h(px(150.))
                 .overflow_hidden()
+                .rounded(t.r_lg)
                 .border_1()
-                .border_color(t.line_strong)
+                .border_color(t.line)
                 .child(
                     img(scene.clone())
                         .absolute()
                         .inset_0()
                         .size_full()
+                        .rounded(t.r_lg)
                         .object_fit(ObjectFit::Cover),
                 )
                 .child(

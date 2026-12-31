@@ -12,7 +12,7 @@ use iris_app::{
 };
 use iris_base::rt::CancelToken;
 use iris_data::ProfileMode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 impl Desktop {
     /// A verified selection can carry explicit annotations without an
@@ -37,12 +37,19 @@ impl Desktop {
             .filter(|candidate| *candidate == target)
     }
 
+    /// The media that notes, marks and other annotations may attach to.
+    pub(super) fn current_media(&self) -> Option<Target> {
+        self.current_progress()
+            .filter(|target| !target.media.is_loose())
+    }
+
     pub(super) fn reset_progress(&mut self) {
         if let Some(cancel) = self.progress_cancel.take() {
             cancel.cancel();
         }
         self.tracking = None;
         self.target = None;
+        self.recent = None;
         self.skip = None;
     }
 
@@ -99,7 +106,9 @@ impl Desktop {
             let identity = match (history_enabled, verified) {
                 (false, _) => Ok(None),
                 (_, Some(media)) => Ok(Some(media)),
-                (_, None) => crate::library::resolve(&client, path, worker_cancel.clone()).await,
+                (_, None) => crate::library::resolve(&client, path.clone(), worker_cancel.clone())
+                    .await
+                    .map(|key| key.or_else(|| crate::library::loose(&client, &path))),
             };
             let rule = match folder {
                 Some(folder) if !worker_cancel.is_cancelled() => {
@@ -164,6 +173,11 @@ impl Desktop {
                             {
                                 view.message = Some(view.resume_notice());
                             }
+                            // Recorded with the first saved position, so a photo
+                            // or an unplayable file never enters the list.
+                            view.recent = (view.source_playback.is_none()
+                                && !view.reference_mode().preview())
+                            .then(|| (target.media, request.path().to_owned()));
                             view.tracking = Some(track);
                         } else {
                             view.target = None;
@@ -288,6 +302,12 @@ impl Desktop {
             return;
         };
         let previous = self.retiring.take();
+        let recent = self
+            .recent
+            .take()
+            .filter(|(_, path)| path.is_absolute())
+            .and_then(|(media, path)| Some((media, path.to_str()?.to_owned())))
+            .zip(self.profile.clone());
         let target = self.target;
         // Keep the receipt alive through native destruction and app quit.
         // The task only waits for the profile worker on the foreground loop.
@@ -297,6 +317,23 @@ impl Desktop {
                 None => Ok(()),
             };
             let outcome = save.await;
+            if outcome.is_ok()
+                && let Some(((media, path), client)) = recent
+            {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis() as u64);
+                let key = format!(
+                    "{}/{}/{}",
+                    media.profile.0, media.content.0, media.revision.0
+                );
+                let write = client
+                    .submit_wait(move |db| db.touch_recent(db.session_id(), &key, &path, now))
+                    .await;
+                if let Ok(write) = write {
+                    let _ = write.recv().await;
+                }
+            }
             if outcome == Ok(true) {
                 let _ = view.update(cx, |view, cx| {
                     if view.current_progress() == target && !view.resume_choices().is_empty() {

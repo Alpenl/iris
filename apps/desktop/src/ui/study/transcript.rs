@@ -132,7 +132,7 @@ fn read(path: &Path, duration: Duration) -> Option<Lines> {
 
 impl Desktop {
     fn transcript_cut(&self) -> Option<Cut> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         let state = self.player.state();
         let duration = state.duration?;
         (!self.reference_mode().preview()

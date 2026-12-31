@@ -1,7 +1,7 @@
 //! Direction C "Modular panels" visual tokens, WCAG contrast math, and layout metrics.
 //!
-//! All built-in themes follow main's modular visual language: crisp `0px` default
-//! radii (`r_xs..r_lg`), `1px` `line`/`line_strong` hairlines, layered surfaces
+//! All built-in themes share one modular visual language: small radii that grow with
+//! the surface (`r_xs..r_lg`), `1px` `line`/`line_strong` hairlines, layered surfaces
 //! (`bg` -> `surface` -> `surface_raised` -> `hover` -> `selected`), four calibrated
 //! WCAG AA text tiers (`text`, `text_muted`, `text_dim`, `text_faint`), and
 //! `Space Grotesk` + `IBM Plex Mono` typography scaled across all four `UiSize` tiers.
@@ -27,7 +27,6 @@ pub const TIMELINE_ACTIVE_H: f32 = 6.;
 pub const TIMELINE_HIT_H: f32 = 18.;
 
 const SHARP_END_RADIUS_PX: f32 = 1.;
-const PILL_END_RADIUS_PX: f32 = 99.;
 const PILL_RADIUS_PX: f32 = 999.;
 const MIN_TEXT_CONTRAST: f32 = 4.5;
 
@@ -143,7 +142,6 @@ pub struct ThemeTokens {
     pub danger_tint: Rgba,
     pub overlay: Rgba,
     pub badge_bg: Rgba,
-    pub badge_border: Rgba,
     pub titlebar_bg: Rgba,
     pub dock_bg: Rgba,
     pub sidebar_bg: Rgba,
@@ -159,7 +157,8 @@ pub struct ThemeTokens {
     pub timeline_ab: Rgba,
     pub timeline_marker: Rgba,
 
-    // Radii (`0px` default Direction C modular corners; `r_pill = 999px`)
+    // Radii grow with the surface: marks, controls, control frames, dialogs.
+    // A frame is rounder than what it holds by the gap between them.
     pub r_xs: Pixels,
     pub r_sm: Pixels,
     pub r_md: Pixels,
@@ -302,7 +301,6 @@ impl ThemeTokens {
             danger_tint,
             overlay,
             badge_bg: bg,
-            badge_border: line,
             titlebar_bg,
             dock_bg,
             sidebar_bg,
@@ -315,10 +313,10 @@ impl ThemeTokens {
             timeline_fill: accent,
             timeline_ab: text,
             timeline_marker: accent,
-            r_xs: px(0.),
-            r_sm: px(0.),
-            r_md: px(0.),
-            r_lg: px(0.),
+            r_xs: px(3.),
+            r_sm: px(4.),
+            r_md: px(6.),
+            r_lg: px(10.),
             r_pill: px(PILL_RADIUS_PX),
             sp_1: sp(SPACE_XS),
             sp_2: sp(SPACE_SM),
@@ -358,43 +356,17 @@ impl ThemeTokens {
         !self.is_light
     }
 
-    /// Derives rounded corner tokens for custom themes that request non-zero corner radii.
-    /// Built-in Direction C themes keep `0px` corners by default.
-    pub fn with_corner_radius(mut self, radius: f32) -> Self {
-        let r = if radius.is_finite() {
-            radius.clamp(0., 32.)
-        } else {
-            0.
-        };
-        self.r_lg = px(r);
-        self.r_md = px((r * 0.65).round().clamp(0., 32.));
-        self.r_sm = px((r * 0.40).round().clamp(0., 32.));
-        self.r_xs = px((r * 0.25).round().clamp(0., 32.));
-        self
-    }
-
-    /// End-cap radius for timeline bars: crisp `1px` on Direction C sharp themes, pill when rounded.
+    /// End-cap radius for timeline bars.
     #[inline]
     pub fn timeline_end_radius(self) -> Pixels {
-        if f32::from(self.r_sm) > 0. {
-            px(PILL_END_RADIUS_PX)
-        } else {
-            px(SHARP_END_RADIUS_PX)
-        }
+        px(SHARP_END_RADIUS_PX)
     }
 
-    /// `(width, height, radius)` for the timeline scrub thumb: slim modular bar on Direction C
-    /// (`4×10` idle, `6×12` active, `1px` radius) or circular knob on rounded themes.
+    /// `(width, height, radius)` for the timeline scrub thumb, a slim upright bar.
     #[inline]
     pub fn timeline_thumb_geometry(self, active: bool) -> (f32, f32, Pixels) {
-        if f32::from(self.r_sm) > 0. {
-            let size = if active { 12. } else { 10. };
-            (size, size, px(PILL_END_RADIUS_PX))
-        } else if active {
-            (6., 12., px(SHARP_END_RADIUS_PX))
-        } else {
-            (4., 10., px(SHARP_END_RADIUS_PX))
-        }
+        let (w, h) = if active { (6., 12.) } else { (4., 10.) };
+        (w, h, px(SHARP_END_RADIUS_PX))
     }
 
     /// Layered drop shadow calibrated for floating docks, palette spotlight, and modals.

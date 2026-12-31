@@ -209,6 +209,29 @@ pub fn poster(
     if previous == Some(source.stamp) {
         return Ok(None);
     }
+    // Openings are often black.
+    still(&source, "10%", SIZE, stop).map(Some)
+}
+
+/// A larger frame from where the user stopped watching a local video.
+pub fn resume_frame(
+    path: &Path,
+    at: Duration,
+    size: (u32, u32),
+    stop: &CancelToken,
+) -> Result<thumbnail::Thumbnail, Error> {
+    let source = Grant::capture(path).ok_or(Error::Open)?;
+    still(&source, &format!("{:.3}", at.as_secs_f64()), size, stop)
+}
+
+/// The nearest keyframe is good enough and does not decode up to an exact
+/// position.
+fn still(
+    source: &Grant,
+    start: &str,
+    size: (u32, u32),
+    stop: &CancelToken,
+) -> Result<thumbnail::Thumbnail, Error> {
     let _slot = loop {
         if stop.is_cancelled() {
             return Err(Error::Closed);
@@ -218,20 +241,18 @@ pub fn poster(
             Err(_) => thread::park_timeout(Duration::from_millis(16)),
         }
     };
-    // Openings are often black. The nearest keyframe is good enough and does
-    // not decode up to an exact position.
-    let shot = capture(&source, "10%", false, || !stop.is_cancelled());
+    let shot = capture(source, start, false, size, || !stop.is_cancelled());
     let shot = shot.ok_or(if stop.is_cancelled() {
         Error::Closed
     } else {
         Error::Open
     })?;
-    Ok(Some(thumbnail::Thumbnail {
+    Ok(thumbnail::Thumbnail {
         revision: source.stamp,
         width: shot.width,
         height: shot.height,
         bgra: shot.bgra,
-    }))
+    })
 }
 
 fn open(start: &str, exact: bool) -> iris_mpv::Result<Arc<Mpv>> {
@@ -261,7 +282,13 @@ fn decode(
     target: Duration,
     live: impl Fn() -> bool,
 ) -> Option<Thumbnail> {
-    let shot = capture(source, &format!("{:.6}", target.as_secs_f64()), true, live)?;
+    let shot = capture(
+        source,
+        &format!("{:.6}", target.as_secs_f64()),
+        true,
+        SIZE,
+        live,
+    )?;
     Some(Thumbnail {
         load,
         at: shot.at,
@@ -278,7 +305,13 @@ struct Shot {
     bgra: Vec<u8>,
 }
 
-fn capture(source: &Grant, start: &str, exact: bool, live: impl Fn() -> bool) -> Option<Shot> {
+fn capture(
+    source: &Grant,
+    start: &str,
+    exact: bool,
+    size: (u32, u32),
+    live: impl Fn() -> bool,
+) -> Option<Shot> {
     let until = Instant::now() + LIMIT;
     let ready = || live() && Instant::now() < until;
     if !ready() || !source.valid() {
@@ -311,7 +344,7 @@ fn capture(source: &Grant, start: &str, exact: bool, live: impl Fn() -> bool) ->
                 _ => {}
             }
         }
-        if let Some(frame) = renderer.present(Some(SIZE), false, Instant::now()).ok()? {
+        if let Some(frame) = renderer.present(Some(size), false, Instant::now()).ok()? {
             picture = Some(frame);
         }
         if restarted

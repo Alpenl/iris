@@ -103,8 +103,6 @@ pub fn modal_header(
         .items_center()
         .justify_between()
         .gap(t.sp_2)
-        .border_b_1()
-        .border_color(t.line)
         .children(back)
         .child(
             vstack(2.)
@@ -142,26 +140,27 @@ pub fn modal_body(
         .min_h(px(0.))
         .overflow_y_scroll()
         .when_some(scroll, |d, h| d.track_scroll(h))
-        .p(px(16.))
+        .px(px(16.))
+        .pt(t.sp_1)
+        .pb(px(16.))
         .flex()
         .flex_col()
         .gap(t.sp_3)
 }
 
-/// Modal actions under a hairline, right-aligned with the primary one last.
+/// Modal actions, right-aligned with the primary one last.
 pub fn modal_footer(t: ThemeTokens) -> Div {
     div()
         .w_full()
         .flex_none()
         .px(px(16.))
-        .py(px(10.))
+        .pt(t.sp_2)
+        .pb(px(16.))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_end()
         .gap(t.sp_2)
-        .border_t_1()
-        .border_color(t.line)
 }
 
 /// Full-window transparent click/scroll backdrop for anchored popovers and context menus.
@@ -233,7 +232,7 @@ pub fn menu_panel(
         .p(t.sp_1)
         .flex()
         .flex_col()
-        .rounded(t.r_md)
+        .rounded(t.r_sm + t.sp_1)
         .bg(t.surface_raised)
         .border_1()
         .border_color(t.line_strong)
@@ -381,7 +380,7 @@ pub fn menu_stepper(
         .children(reset)
         .child(
             stepper_frame(t)
-                .child(nudge(less, Glyph::Minus).rounded_none())
+                .child(nudge(less, Glyph::Minus))
                 .child(
                     div()
                         .id(id)
@@ -389,7 +388,7 @@ pub fn menu_stepper(
                         .aria_label(format!("{title} {value}"))
                         .child(stepper_value(value, t)),
                 )
-                .child(nudge(more, Glyph::Plus).rounded_none()),
+                .child(nudge(more, Glyph::Plus)),
         )
 }
 
@@ -429,7 +428,7 @@ mod tests {
     use gpui::{Styled, px};
 
     use super::super::tokens::ThemeTokens;
-    use super::{menu_divider, modal_backdrop, modal_card, modal_footer};
+    use super::{menu_divider, modal_backdrop, modal_card};
 
     #[test]
     fn modal_parts_use_theme_scrim_border_and_surface_across_all_themes() {
@@ -444,9 +443,6 @@ mod tests {
 
             let mut accent_card = modal_card("dlg2", "Confirm", 360., 400., true, t);
             assert_eq!(accent_card.style().border_color, Some(t.accent.into()));
-
-            let mut footer = modal_footer(t);
-            assert_eq!(footer.style().border_color, Some(t.line.into()));
 
             let mut div_line = menu_divider(t);
             assert_eq!(div_line.style().background, Some(t.line.into()));

@@ -300,7 +300,7 @@ impl Desktop {
     }
 
     pub(super) fn revoke_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let media = self.current_progress();
+        let media = self.current_media();
         if let Some(notes) = &mut self.study.notes {
             notes.refresh_media(media, window, cx);
         }

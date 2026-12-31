@@ -236,7 +236,7 @@ impl Desktop {
     /// Only the current selected row of an explicit directory grant can
     /// supply siblings. Browsing a different folder must not follow playback.
     pub(super) fn culling_folder(&self, scope: Scope) -> Option<Folder> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         let profile = self.profile.as_ref()?;
         if self.mode != Mode::Normal
             || target.mode != ProfileMode::Normal
@@ -270,7 +270,7 @@ impl Desktop {
     /// Attach only the host contribution created by the current approval.
     /// Neither a shortcut nor opening the panel may acquire new permissions.
     pub(super) fn bind_culling(&mut self, entry: Contribution, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.current_progress() else {
+        let Some(target) = self.current_media() else {
             return false;
         };
         if self.modal_open()

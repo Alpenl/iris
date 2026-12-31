@@ -4,7 +4,7 @@
 
 use gpui::{
     AccessibleAction, AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, MouseButton, Role, SharedString, Stateful, Window, div, prelude::*, px,
+    FontWeight, MouseButton, Role, SharedString, Stateful, Window, div, prelude::*, px, rgba,
 };
 
 use super::button::{Button, bind_in_row, resolve_action};
@@ -13,7 +13,10 @@ use super::surface::{section_label, tooltip_view};
 use super::tokens::ThemeTokens;
 use super::{hstack, vstack};
 
-/// Pure visual toggle pill indicator (`on` fills `t.accent`; off uses `t.bg` + `t.line_strong`).
+/// Gap between a recessed track and the controls in it.
+const FRAME_PAD: f32 = 2.;
+
+/// Pure visual toggle indicator (`on` fills `t.accent`; off uses `t.selected`).
 /// Safe to embed inside a single-focus `command_button` row without introducing nested buttons.
 pub fn toggle_indicator(on: bool, disabled: bool, t: ThemeTokens) -> Div {
     let track_h = (f32::from(t.control_h_sm) - 4.).max(18.);
@@ -22,21 +25,18 @@ pub fn toggle_indicator(on: bool, disabled: bool, t: ThemeTokens) -> Div {
     div()
         .w(px(track_w))
         .h(px(track_h))
-        .p(px(2.))
+        .p(px(3.))
         .flex_none()
         .flex()
         .items_center()
         .rounded(t.r_md)
-        .border_1()
-        .when(on, |d| d.justify_end().bg(t.accent).border_color(t.accent))
-        .when(!on, |d| {
-            d.justify_start().bg(t.bg).border_color(t.line_strong)
-        })
+        .when(on, |d| d.justify_end().bg(t.accent))
+        .when(!on, |d| d.justify_start().bg(t.selected))
         .when(disabled, |d| d.opacity(0.45))
         .child(
             div()
                 .size(px(thumb))
-                .rounded(t.r_sm)
+                .rounded(t.r_xs)
                 .bg(if on { t.on_accent } else { t.text_dim }),
         )
 }
@@ -76,7 +76,7 @@ pub fn toggle(
     };
     let track_h = (f32::from(t.control_h_sm) - 2.).max(20.);
     let track_w = (track_h * (40. / 22.)).round();
-    let thumb = (track_h - 8.).max(10.);
+    let thumb = (track_h - 6.).max(10.);
     let row =
         base.accessibility_id(id)
             .role(Role::Switch)
@@ -88,18 +88,17 @@ pub fn toggle(
             })
             .w(px(track_w))
             .h(px(track_h))
-            .p(px(3.))
+            .p(px(2.))
             .flex_none()
             .flex()
             .items_center()
             .rounded(t.r_md)
             .border_1()
-            .when(on, |d| d.justify_end().bg(t.accent).border_color(t.accent))
-            .when(!on, |d| {
-                d.justify_start().bg(t.bg).border_color(t.line_strong)
-            })
+            .border_color(rgba(0))
+            .when(on, |d| d.justify_end().bg(t.accent))
+            .when(!on, |d| d.justify_start().bg(t.selected))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().size(px(thumb)).rounded(t.r_sm).bg(if on {
+            .child(div().size(px(thumb)).rounded(t.r_xs).bg(if on {
                 t.on_accent
             } else {
                 t.text_dim
@@ -124,7 +123,7 @@ pub fn check_indicator(checked: bool, t: ThemeTokens) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(t.r_sm)
+        .rounded(t.r_xs)
         .border_1()
         .border_color(if checked { t.accent } else { t.line_strong })
         .bg(if checked { t.accent } else { t.bg })
@@ -164,7 +163,7 @@ pub fn checkbox(
         .py(px(3.))
         .rounded(t.r_sm)
         .border_1()
-        .border_color(gpui::rgba(0))
+        .border_color(rgba(0))
         .flex()
         .items_center()
         .gap(t.sp_2)
@@ -195,38 +194,37 @@ pub fn with_check_indicator(row: Stateful<Div>, checked: bool, t: ThemeTokens) -
     row.child(check_indicator(checked, t))
 }
 
-/// Framed outer container for a horizontal segmented option control.
+/// Recessed track that holds the options of a segmented control.
 pub fn segmented_bar(t: ThemeTokens) -> Div {
     div()
         .max_w_full()
         .flex()
         .flex_wrap()
         .items_center()
+        .p(px(FRAME_PAD))
         .rounded(t.r_md)
-        .overflow_hidden()
-        .border_1()
-        .border_color(t.line_strong)
         .bg(t.bg)
 }
 
 /// Decorates an individual segment `Stateful<Div>` inside [`segmented_bar`].
 pub fn style_segment(
     el: Stateful<Div>,
-    index: usize,
     active: bool,
     disabled: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let enabled = !disabled;
     el.flex_1()
-        .h(t.control_h_sm)
+        .h(t.control_h_sm - px(2.))
         .px(px(10.))
+        .rounded(t.r_sm)
+        .border_1()
+        .border_color(rgba(0))
         .flex()
         .items_center()
         .justify_center()
         .text_size(t.text_sm)
         .whitespace_nowrap()
-        .when(index > 0, |d| d.border_l_1().border_color(t.line))
         .when(active, |d| {
             d.bg(t.selected)
                 .font_weight(FontWeight::MEDIUM)
@@ -238,21 +236,21 @@ pub fn style_segment(
                 .when(!active, |d| {
                     d.hover(move |s| s.bg(t.hover).text_color(t.text))
                 })
-                .focus_visible(move |s| s.border_1().border_color(t.accent))
+                .focus_visible(move |s| s.border_color(t.accent))
         })
         .when(!enabled, |d| d.opacity(0.45).cursor_default())
 }
 
-fn segment_cell(index: usize, label: &str, active: bool, t: ThemeTokens) -> Div {
+fn segment_cell(label: &str, active: bool, t: ThemeTokens) -> Div {
     div()
-        .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+        .h(px((f32::from(t.control_h_sm) - 4.).max(18.)))
         .px(px(8.))
+        .rounded(t.r_sm)
         .flex()
         .items_center()
         .justify_center()
         .text_size(t.text_xs)
         .whitespace_nowrap()
-        .when(index > 0, |d| d.border_l_1().border_color(t.line))
         .when(active, |d| {
             d.bg(t.selected)
                 .font_weight(FontWeight::MEDIUM)
@@ -272,7 +270,7 @@ pub fn segmented_pick(
 ) -> Div {
     segmented_bar(t).children(options.iter().enumerate().map(|(i, &(label, active))| {
         let pick = pick.clone();
-        segment_cell(i, label, active, t)
+        segment_cell(label, active, t)
             .id(("segment", i))
             .px(px(6.))
             .when(!active, |d| {
@@ -319,7 +317,7 @@ pub fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
                     let _ = weak_ax.update(cx, |this, cx| on_select(this, value, w, cx));
                 }
             });
-        style_segment(el, i, active, false, t)
+        style_segment(el, active, false, t)
     }))
 }
 
@@ -339,16 +337,14 @@ impl StepAvailability {
     }
 }
 
-/// Outer bordered frame for custom or composed steppers (`t.bg` + `1px` `t.line_strong`).
+/// Recessed track for custom or composed steppers.
 pub fn stepper_frame(t: ThemeTokens) -> Div {
     div()
         .flex_none()
         .flex()
         .items_center()
+        .p(px(FRAME_PAD))
         .rounded(t.r_md)
-        .overflow_hidden()
-        .border_1()
-        .border_color(t.line_strong)
         .bg(t.bg)
 }
 
@@ -382,18 +378,10 @@ pub fn stepper(
     on_inc: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let dec = Button::compact_icon(dec_id, Glyph::Minus, dec_label, t)
-        .rounded_none()
-        .border_0()
-        .border_r_1()
-        .border_color(t.line)
         .disabled(!steps.decrease)
         .stop_mouse_down(MouseButton::Left)
         .on_press_in_row(on_dec);
     let inc = Button::compact_icon(inc_id, Glyph::Plus, inc_label, t)
-        .rounded_none()
-        .border_0()
-        .border_l_1()
-        .border_color(t.line)
         .disabled(!steps.increase)
         .stop_mouse_down(MouseButton::Left)
         .on_press_in_row(on_inc);
@@ -507,9 +495,7 @@ pub fn setting_row(
         .justify_between()
         .gap_x(t.sp_4)
         .gap_y(t.sp_2)
-        .pb(t.sp_3)
-        .border_b_1()
-        .border_color(t.line)
+        .py(t.sp_1)
         .child(
             div()
                 .flex_1()
@@ -554,9 +540,7 @@ pub fn setting_card(heading: Option<SharedString>, rows: Vec<AnyElement>, t: The
                 .w_full()
                 .p(t.sp_3)
                 .rounded(t.r_md)
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.line)
+                .bg(t.bg)
                 .children(rows),
         )
 }

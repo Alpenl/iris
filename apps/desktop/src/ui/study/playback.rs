@@ -20,7 +20,7 @@ use std::{
 
 impl Desktop {
     pub(super) fn study_scene(&self, entry: &Contribution) -> Option<Scene> {
-        let target = self.current_progress()?;
+        let target = self.current_media()?;
         let state = self.player.state();
         if target != entry.target
             || self.subtitle_owner() != Some(target.load)

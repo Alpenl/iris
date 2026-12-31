@@ -166,7 +166,7 @@ impl Contribution {
     }
 
     pub(super) fn live(&self, view: &Desktop, cx: &Context<Desktop>) -> bool {
-        view.current_progress() == Some(self.target)
+        view.current_media() == Some(self.target)
             && view.command_owner() == Some(self.target.load)
             && view.approved_study(&self.auth, self.target, cx)
     }

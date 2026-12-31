@@ -174,13 +174,13 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
                     .focus_visible(move |s| s.border_color(t.text))
             }),
         ButtonVariant::Secondary | ButtonVariant::Chip => base
-            .bg(if selected { t.selected } else { t.surface })
-            .border_color(t.line_strong)
+            .bg(if selected { t.selected } else { t.hover })
+            .border_color(rgba(0))
             .text_color(if selected { t.text } else { t.text_muted })
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .when(!selected, |d| {
-                        d.hover(move |s| s.bg(t.hover).text_color(t.text))
+                        d.hover(move |s| s.bg(t.selected).text_color(t.text))
                     })
                     .active(move |s| s.bg(t.selected))
                     .focus_visible(move |s| s.border_color(t.accent))
@@ -199,9 +199,8 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
                     .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
             }),
         ButtonVariant::Danger => base
-            .bg(if selected { t.danger_tint } else { t.bg })
-            .border_color(t.danger)
-            .font_weight(FontWeight::MEDIUM)
+            .bg(if selected { t.danger_tint } else { t.hover })
+            .border_color(rgba(0))
             .text_color(t.danger)
             .when(enabled, |d| {
                 d.cursor_pointer()

@@ -526,13 +526,11 @@ impl Desktop {
             let segments: Vec<_> = rows
                 .iter()
                 .filter(|(item, _)| matches!(item, Item::Run(command) if pick(*command)))
-                .enumerate()
-                .map(|(index, (item, focus))| {
+                .map(|(item, focus)| {
                     focused |= focus.is_focused(window);
                     let on = self.gallery_item_on(*item);
                     kit::style_segment(
                         control(*item, focus).aria_toggled(toggled(on)),
-                        index,
                         on,
                         false,
                         t,

@@ -614,3 +614,38 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
         vec!["a.mkv2".to_owned()]
     );
 }
+
+#[test]
+fn recent_files_are_ordered_unique_bounded_and_carry_progress() {
+    let dir = TempDir::new().unwrap();
+    let profile = profile(&dir);
+    let session = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    db.commit(
+        session,
+        &[change(Collection::Progress, "progress/1/2/3", None, b"p")],
+    )
+    .unwrap();
+    db.touch_recent(session, "1/2/3", "/v/a.mkv", 100).unwrap();
+    db.touch_recent(session, "1/4/5", "/v/b.mkv", 200).unwrap();
+    // The clock went back, and the file is already listed.
+    db.touch_recent(session, "1/2/3", "/v/a.mkv", 50).unwrap();
+    assert_eq!(
+        db.recent().unwrap(),
+        [
+            ("/v/a.mkv".to_owned(), Some(b"p".to_vec())),
+            ("/v/b.mkv".to_owned(), None),
+        ]
+    );
+    // The same path with new contents replaces the old identity.
+    db.touch_recent(session, "1/4/6", "/v/b.mkv", 300).unwrap();
+    assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(2));
+    for i in 0..30 {
+        db.touch_recent(session, &format!("2/{i}/1"), &format!("/v/{i}"), 400 + i)
+            .unwrap();
+    }
+    let recent = db.recent().unwrap();
+    assert_eq!(recent.len(), RECENT_LIMIT);
+    assert_eq!(recent[0].0, "/v/29");
+    assert_eq!(db.clear_recent(session), Ok(RECENT_LIMIT));
+}

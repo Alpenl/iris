@@ -24,7 +24,8 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 const FLOATING_DOCK_MAX_W: f32 = 760.;
 const DOCK_MENU_W: f32 = 260.;
-const VOLUME_TRACK_W: f32 = 54.;
+const VOLUME_BARS: usize = 10;
+const VOLUME_BAR_SLOT: f32 = 6.;
 
 #[derive(Clone, Copy)]
 enum Button {
@@ -319,35 +320,38 @@ pub(super) fn delay_label(ms: i32) -> String {
     }
 }
 
-fn segmented_volume_track(volume: u8, muted: bool, limit: u8, t: kit::ThemeTokens) -> gpui::Div {
-    let bars: usize = 8;
-    let effective = if muted { 0. } else { f32::from(volume) };
-    let max_vol = f32::from(limit.max(100));
-    let filled = ((effective / max_vol) * bars as f32).round() as usize;
-    let boost_threshold = if limit > 100 {
-        ((100. / max_vol) * bars as f32).round() as usize
-    } else {
-        bars
-    };
-    let boost_unlit = kit::tokens::with_alpha(t.accent, 0.30);
+/// Bars that are lit. Any audible level lights at least one.
+fn lit_volume_bars(volume: u8, muted: bool, limit: u8) -> usize {
+    if muted {
+        return 0;
+    }
+    let lit = audio::volume_fraction(volume, limit) * VOLUME_BARS as f32;
+    ((lit - 1e-4).ceil().max(0.) as usize).min(VOLUME_BARS)
+}
+
+/// Even bars, brighter under the pointer. The last three mark the boost range.
+fn volume_bars(volume: u8, muted: bool, limit: u8, t: kit::ThemeTokens) -> gpui::Div {
+    let lit = lit_volume_bars(volume, muted, limit);
+    let boost_from = if limit > 100 { 7 } else { VOLUME_BARS };
     div()
-        .w_full()
-        .h(px(14.))
         .flex()
-        .items_end()
-        .justify_between()
-        .gap(px(2.))
-        .children((0..bars).map(|i| {
-            let h = (4. + (i as f32) * (10. / (bars - 1) as f32)).round();
-            let is_boost = i >= boost_threshold;
-            let color = if i < filled {
-                if is_boost { t.accent } else { t.text_muted }
-            } else if is_boost {
-                boost_unlit
-            } else {
-                t.timeline_track
-            };
-            div().flex_1().h(px(h)).rounded(px(1.)).bg(color)
+        .items_center()
+        .children((0..VOLUME_BARS).map(move |i| {
+            let boost = i >= boost_from;
+            div().w(px(VOLUME_BAR_SLOT)).flex_none().child(
+                div()
+                    .w(px(4.))
+                    .h(px(10.))
+                    .rounded(px(1.))
+                    .map(|bar| match (i < lit, boost) {
+                        (true, true) => bar.bg(t.accent),
+                        (true, false) => bar
+                            .bg(t.text_dim)
+                            .group_hover("dock-volume", move |s| s.bg(t.text)),
+                        (false, true) => bar.bg(kit::tokens::with_alpha(t.accent, 0.30)),
+                        (false, false) => bar.bg(t.line_strong),
+                    }),
+            )
         }))
 }
 
@@ -659,7 +663,7 @@ impl Desktop {
         if matches!(slider, Slider::Time) {
             description
                 .push_str(a.label("。按住 Shift 拖动精调", ". Shift-drag for fine adjustment"));
-            if self.current_progress().is_some() {
+            if self.current_media().is_some() {
                 description.push_str(a.label(
                     "，右键标记当前播放位置",
                     ". Right-click to mark the current position",
@@ -693,7 +697,7 @@ impl Desktop {
         let measured = bounds.clone();
         let focus = focus.clone();
         let track_w = if shown {
-            VOLUME_TRACK_W * t.ui_scale
+            VOLUME_BARS as f32 * VOLUME_BAR_SLOT + 2.
         } else {
             0.
         };
@@ -802,12 +806,9 @@ impl Desktop {
                         }
                         cx.stop_propagation();
                     }))
-                    .child(segmented_volume_track(
-                        state.volume,
-                        state.muted,
-                        volume_limit,
-                        t,
-                    ))
+                    .when(shown, |v| {
+                        v.child(volume_bars(state.volume, state.muted, volume_limit, t))
+                    })
             }
         };
         for (action, up) in [
@@ -1312,6 +1313,7 @@ impl Desktop {
         let boosted = !state.muted && state.volume > 100;
         let volume = group()
             .id("dock-volume")
+            .group("dock-volume")
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                 if view.audio_controls.volume_hover != *hovered {
                     view.audio_controls.volume_hover = *hovered;
@@ -1320,17 +1322,24 @@ impl Desktop {
             }))
             .child(self.button(Button::Mute, window, cx))
             .child(self.slider(Slider::Volume, track, cx))
-            .when(boosted, |v| {
+            .when(boosted || (track && !vis.compact), |v| {
                 v.child(
                     div()
                         .id("vol-readout")
                         .flex_none()
-                        .pl(px(4.))
+                        .min_w(px((f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.)))
+                        .text_right()
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .font_family(a.mono())
                         .text_size(t.text_sm)
-                        .text_color(t.accent)
+                        .text_color(if state.muted {
+                            t.text_faint
+                        } else if boosted {
+                            t.accent
+                        } else {
+                            t.text_dim
+                        })
                         .tooltip(kit::tooltip_view(
                             t,
                             a.label("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
@@ -1348,7 +1357,7 @@ impl Desktop {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(format!("{}%", state.volume)),
+                        .child(if state.muted { 0 } else { state.volume }.to_string()),
                 )
             });
 
@@ -1837,6 +1846,18 @@ mod tests {
             timestamp_min_w(Some(Duration::from_secs(40_000)), Duration::ZERO, 0., 11.)
                 > hour_start
         );
+    }
+
+    #[test]
+    fn volume_bars_light_from_the_first_audible_step_to_the_limit() {
+        assert_eq!(lit_volume_bars(0, false, 100), 0);
+        assert_eq!(lit_volume_bars(1, false, 100), 1);
+        assert_eq!(lit_volume_bars(50, false, 100), 5);
+        assert_eq!(lit_volume_bars(100, false, 100), 10);
+        assert_eq!(lit_volume_bars(100, true, 100), 0);
+        assert_eq!(lit_volume_bars(100, false, 200), 7);
+        assert_eq!(lit_volume_bars(101, false, 200), 8);
+        assert_eq!(lit_volume_bars(200, false, 200), 10);
     }
 
     #[test]

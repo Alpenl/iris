@@ -136,12 +136,10 @@ impl Desktop {
         )
         .relative()
         .min_h(row_height(t))
-        .px(px(16.))
-        .rounded_none()
+        .px(px(8.))
+        .rounded(t.r_sm)
         .border_0()
-        .when(selected, |v| {
-            v.bg(t.selected).child(kit::active_accent_bar(t))
-        })
+        .when(selected, |v| v.bg(t.selected))
         .into_any_element()
     }
 
@@ -188,7 +186,8 @@ impl Desktop {
             .flex_none()
             .items_center()
             .gap(px(12.))
-            .px(px(16.))
+            .px(px(8.))
+            .rounded(t.r_sm)
             .h(row_height(t))
             .text_size(t.text_md)
             .text_color(if enabled { t.text } else { t.text_dim })
@@ -231,8 +230,6 @@ impl Desktop {
                     .child(description),
             );
         }
-        // The track is measured as the second child, so the bar comes last.
-        row = row.when(selected, |v| v.child(kit::active_accent_bar(t)));
         let Some(target) = target.filter(|_| enabled) else {
             return row
                 .a11y_synthetic_children(move |tree| {

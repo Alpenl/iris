@@ -6,7 +6,10 @@ pub(crate) mod relink;
 
 use crate::{profile::ProfileClient, startup};
 use directory::Directory;
-use iris_app::{LocalBatch, OpenIntent, file_intent, resume::MediaKey};
+use iris_app::{
+    LocalBatch, OpenIntent, file_intent,
+    resume::{MediaKey, ProfileId},
+};
 use iris_base::{fs_util::FileStamp, rt::CancelToken};
 use iris_data::library::{IndexError, LibraryIndex, Scan};
 use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
@@ -98,6 +101,23 @@ pub(crate) async fn resolve(
         .await
         .map_err(|error| error.message(false))?
         .map(|(_, key)| key))
+}
+
+/// Progress for a file the user opened directly. Reads metadata only: hashing
+/// a whole film just to remember its position would hold up playback.
+pub(crate) fn loose(client: &ProfileClient, path: &std::path::Path) -> Option<MediaKey> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(MediaKey::loose(
+        ProfileId(client.profile_id()),
+        path.to_str()?,
+        meta.len(),
+        modified.as_nanos(),
+    ))
 }
 
 pub(crate) async fn resolve_entry(
