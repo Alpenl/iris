@@ -18,6 +18,8 @@ const FEATURE: &str = "home-feature";
 const FRAME: (u32, u32) = (880, 495);
 const FEATURE_WIDTH: f32 = 440.;
 const SIDE_WIDTH: f32 = 248.;
+const GAP: f32 = 48.;
+const MARGIN: f32 = 32.;
 const OTHERS: usize = 3;
 
 struct Item {
@@ -425,7 +427,8 @@ impl Desktop {
         let feature = self.home.items.first();
         let others = self.home.items.get(1..).unwrap_or_default();
         let scaled = |width: f32| px((width * t.ui_scale).round());
-        let main = div()
+        // Side by side, the feature takes the slack. Stacked, both columns share one width.
+        let mut main = div()
             .flex_1()
             .min_w(scaled(300.))
             .max_w(scaled(FEATURE_WIDTH))
@@ -434,10 +437,11 @@ impl Desktop {
                 None => main.child(Self::home_welcome(a, t)),
             })
             .children(self.home_mode_note(a, t).map(|note| note.mt(px(24.))));
+        main.style().flex_grow = Some(1000.);
         let side = div()
             .flex_1()
             .min_w(scaled(SIDE_WIDTH))
-            .max_w(scaled(SIDE_WIDTH))
+            .max_w(scaled(FEATURE_WIDTH))
             .flex()
             .flex_col()
             .gap(px(24.))
@@ -483,13 +487,14 @@ impl Desktop {
             .child(
                 div()
                     .w_full()
+                    .max_w(scaled(FEATURE_WIDTH + SIDE_WIDTH) + px(GAP + 2. * MARGIN))
                     .flex_none()
-                    .my_auto()
-                    .p(px(32.))
+                    .m_auto()
+                    .p(px(MARGIN))
                     .flex()
                     .flex_wrap()
                     .justify_center()
-                    .gap_x(px(48.))
+                    .gap_x(px(GAP))
                     .gap_y(px(32.))
                     .child(main)
                     .child(side),
