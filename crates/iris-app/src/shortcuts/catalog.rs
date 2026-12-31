@@ -115,6 +115,9 @@ commands! {
     PlayHighlights, "play_highlights", Playback, Playback, ["ctrl-alt-h"; 4], "开启或退出精彩片段连播", "Toggle Highlight Playback";
     NoteHighlight, "note_highlight", Playback, Playback, ["ctrl-alt-n"; 4], "高能点记笔记", "Add Highlight to Notes";
     JumpToTime, "jump_to_time", Playback, Playback, ["secondary-g", "secondary-g", "g", "secondary-g"], "跳转到指定时间", "Jump to Time";
+    NoteTime, "note_time", Playback, Playback, ["alt-t"; 4], "把当前时间记到笔记", "Add Time to Notes";
+    NoteFrame, "note_frame", Playback, Visual, ["alt-f"; 4], "把画面或位置记到笔记", "Add Frame or Point to Notes";
+    NoteCaption, "note_caption", Playback, Playback, ["alt-c"; 4], "把当前字幕记到笔记", "Add Subtitle to Notes";
     AddTimeMarker, "add_time_marker", Playback, Playback, ["shift-m"; 4], "在当前时间添加标记", "Add Time Marker";
     PrevTimeMarker, "prev_time_marker", Playback, Playback, ["alt-["; 4], "上一个时间标记", "Previous Time Marker";
     NextTimeMarker, "next_time_marker", Playback, Playback, ["alt-]"; 4], "下一个时间标记", "Next Time Marker";

@@ -297,7 +297,7 @@ impl Desktop {
                         pointer,
                         track.origin.x.into(),
                         track.origin.y.into(),
-                        window.viewport_size().width.into(),
+                        view.gallery.stage(window).width.into(),
                     );
                 }
                 view.request_frame(window, cx);

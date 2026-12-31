@@ -18,6 +18,7 @@ use iris_media::Frame;
 
 mod geometry;
 mod grid;
+mod points;
 
 struct Mounted {
     id: LoadId,
@@ -42,6 +43,8 @@ pub(super) struct Photo {
     dblclick_follow: bool,
     zoom_menu: bool,
     grid: Option<grid::Grid>,
+    orientation: points::Orientation,
+    pick: Option<points::Pick>,
 }
 
 impl Photo {
@@ -49,6 +52,8 @@ impl Photo {
         self.frame = None;
         self.drag = None;
         self.zoom_menu = false;
+        self.orientation = Default::default();
+        self.pick = None;
         self.view.prepare(same_album, self.default_actual);
     }
 
@@ -134,7 +139,7 @@ impl Desktop {
     // The input bar, chrome visibility and a docked gallery may change without a
     // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
-        let full = window.viewport_size();
+        let full = self.gallery.stage(window);
         let metrics = self.appearance.metrics();
         // Bars that lie on the picture take no room from it.
         let (title, inputs, dock) = if self.chrome_over_picture(window) {
@@ -274,7 +279,8 @@ impl Desktop {
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .when(movable, |v| {
+            .when(self.photo.picking(), |v| v.cursor(CursorStyle::Crosshair))
+            .when(movable && !self.photo.picking(), |v| {
                 v.cursor(if self.photo.drag.is_some() {
                     CursorStyle::ClosedHand
                 } else {
@@ -284,7 +290,7 @@ impl Desktop {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                    if !view.photo_current(id) {
+                    if !view.photo_current(id) || view.pick_press(event, window, cx) {
                         return;
                     }
                     let Some(at) = view.photo_anchor(window, event.position) else {
@@ -350,7 +356,8 @@ impl Desktop {
                     cx.stop_propagation();
                 }
             }))
-            .child(pixels);
+            .child(pixels)
+            .children(self.note_points(g, a));
         for (action, available, pan) in [
             (AccessibleAction::ScrollUp, y < px(0.), [0., 64.]),
             (
@@ -376,6 +383,7 @@ impl Desktop {
         }
         stage
             .child(area)
+            .children(self.pick_hint(a))
             .when_some(self.photo_zoom_overlay(id, g, a, t, cx), |s, el| {
                 s.child(el)
             })
@@ -485,7 +493,7 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let [left, right] = self.gallery.insets(window);
-        let width = f32::from(window.viewport_size().width) - left - right;
+        let width = f32::from(self.gallery.stage(window).width) - left - right;
         let logical_w = width / t.ui_scale.max(1.);
         let compact = kit::compact(width, a);
         let tight = compact || logical_w < 840.;

@@ -20,6 +20,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 const AB_TICK_W: f32 = 3.;
 const MARKER_TICK_W: f32 = 2.;
+const NOTE_TICK_W: f32 = 2.;
+const NOTE_TICK_H: f32 = 8.;
 const CHAPTER_TICK_W: f32 = 1.;
 const RAIL_CENTER_Y: f32 = TIMELINE_HIT_H * 0.5;
 const CURVE_SAMPLES: usize = 256;
@@ -35,6 +37,8 @@ pub(super) struct Rail {
     chapters_valid: bool,
     watched: Option<Watched>,
     pub notes: Option<Rc<Markers>>,
+    /// Moments that the open note points at.
+    moments: Vec<Duration>,
 }
 
 impl Desktop {
@@ -79,6 +83,7 @@ impl Desktop {
             chapters_valid,
             watched,
             notes: self.timeline_notes(),
+            moments: self.notes.moments().to_vec(),
         }
     }
 }
@@ -378,7 +383,22 @@ impl Rail {
             }
         }
 
-        // 5. A-B loop endpoint ticks (3px clamped inside track bounds).
+        // 5. Moments of the open note: short and neutral, unlike the
+        // colored marks that the user put on the timeline itself.
+        let moment_y = if curved.is_some() {
+            CURVE_BASELINE_Y - NOTE_TICK_H
+        } else {
+            track_top + track_h * 0.5 - NOTE_TICK_H * 0.5
+        };
+        for at in &self.moments {
+            if let Some(ratio) = scale.position(*at) {
+                let left =
+                    (ratio * width - NOTE_TICK_W * 0.5).clamp(0., (width - NOTE_TICK_W).max(0.));
+                stroke(left, moment_y, NOTE_TICK_W, NOTE_TICK_H, t.text);
+            }
+        }
+
+        // 6. A-B loop endpoint ticks (3px clamped inside track bounds).
         let ab_y = if curved.is_some() {
             2.
         } else {

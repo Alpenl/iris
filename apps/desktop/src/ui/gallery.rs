@@ -101,6 +101,8 @@ const DOCK_MIN_W: f32 = 480.;
 pub(super) struct Gallery {
     /// The bars lie on the picture, so this panel does as well.
     pub(super) over_picture: bool,
+    /// Taken from the right of the window by docked notes.
+    pub(super) beside_width: gpui::Pixels,
     pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
     strip: Option<filmstrip::Strip>,
@@ -132,6 +134,7 @@ impl Gallery {
     pub(super) fn new(cx: &Context<Desktop>) -> Self {
         Self {
             over_picture: false,
+            beside_width: px(0.),
             trigger: cx.focus_handle().tab_index(13).tab_stop(true),
             panel: None,
             strip: None,
@@ -374,8 +377,15 @@ impl Gallery {
         }
     }
 
+    /// The window less the notes beside the player.
+    pub(super) fn stage(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let mut size = window.viewport_size();
+        size.width -= self.beside_width;
+        size
+    }
+
     fn layout(&self, window: &Window) -> Layout {
-        let size = window.viewport_size();
+        let size = self.stage(window);
         let floating = window.is_fullscreen()
             || self.over_picture
             || self.panel.as_ref().is_some_and(|p| p.preview);
@@ -397,7 +407,7 @@ impl Gallery {
         let mut sides = [0.; 2];
         if self.panel.is_some() {
             let layout = self.layout(window);
-            let left = f32::from(window.viewport_size().width) - layout.width;
+            let left = f32::from(self.stage(window).width) - layout.width;
             if layout.mode == Mode::Side && left >= DOCK_MIN_W {
                 sides[usize::from(self.dock.right)] = layout.width;
             }
@@ -856,7 +866,7 @@ impl Desktop {
                 || !self
                     .gallery
                     .rows
-                    .strip_range(window.viewport_size().width.into())
+                    .strip_range(self.gallery.stage(window).width.into())
                     .contains(&index))
         {
             return;
@@ -886,7 +896,7 @@ impl Desktop {
         let viewport = if gallery.strip.is_some() {
             let page = gallery
                 .rows
-                .strip_range(window.viewport_size().width.into())
+                .strip_range(gallery.stage(window).width.into())
                 .len();
             page as f32 * gallery.rows.height()
         } else if gallery.panel.is_some() {

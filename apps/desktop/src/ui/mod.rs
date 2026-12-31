@@ -257,6 +257,8 @@ impl Desktop {
                 view.gallery.cancel_drag(cx);
                 view.cancel_speed(cx);
                 view.photo.release(cx);
+            } else {
+                view.offer_to_notes(window, cx);
             }
         })
         .detach();
@@ -641,6 +643,9 @@ impl Desktop {
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_after_notes(window, cx) {
+            return;
+        }
         input::forget_window_appearance(window, cx);
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
@@ -734,6 +739,7 @@ impl Desktop {
             self.stop_slideshow(window, cx);
         }
         self.photo.prepare(same_album);
+        self.note_load(request.id());
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
         self.decoding = video::Decoding::default();
@@ -770,6 +776,7 @@ impl Desktop {
             .filter(|name| !name.is_empty());
         // A modal or a gallery selection retains focus during automatic advancement.
         if !self.modal_open()
+            && !self.notes_focused(window, cx)
             && !self.gallery.focused(window)
             && !self.gallery.slideshow_focused(window)
         {
@@ -902,7 +909,9 @@ impl Desktop {
             } else {
                 "无法播放此文件，请检查文件是否完整或选择其他文件"
             });
+            self.note_load_failed(id, cx);
             if !self.modal_open()
+                && !self.notes_focused(window, cx)
                 && !self.gallery.focused(window)
                 && !self.gallery.slideshow_focused(window)
             {
@@ -1022,6 +1031,7 @@ impl Desktop {
             }
         }
         let promoted = self.confirm_reference(id, &update.receipts);
+        self.arrive_from_notes(id, cx);
         self.observe_progress(&update.receipts, cx);
         self.transport_observed(id, &update.receipts, cx);
         if (previous_phase != Phase::Playing || promoted)
@@ -1055,6 +1065,7 @@ impl Desktop {
         if (update.state.paused || update.state.ended) && self.speed.is_holding() {
             self.cancel_speed(cx);
         }
+        let applied = update.receipts.clone();
         for receipt in update.receipts {
             #[cfg(all(feature = "devtools", iris_native_video_probe))]
             if let Some(trial) = &mut self.seek_trial {
@@ -1097,6 +1108,7 @@ impl Desktop {
             });
         }
         if update.state.still_image {
+            self.track_note_photo(&applied);
             self.photo
                 .mount(id, update.frame.as_ref(), update.full_size, cx);
             if update.state.animation_failed {
@@ -1118,6 +1130,8 @@ impl Desktop {
         }
         self.slideshow_frame(id, window, cx);
         self.placement_media(window, cx);
+        self.follow_notes(cx);
+        self.offer_to_notes(window, cx);
         if let Some(action) = self.player.advance_on_eof(id) {
             self.dispatch_queue(action, false, window, cx);
         }
@@ -1778,12 +1792,15 @@ impl Render for Desktop {
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
         self.gallery.over_picture = self.chrome_over_picture(window);
+        self.gallery.beside_width = self.notes_width(window).into();
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
+        self.draw_notes_focus(window, cx);
         let hidden = self.draw_bars(window);
         let a = self.workspace_appearance(cx);
         input::sync_window_appearance(window, a, cx);
+        self.dress_notes(a, cx);
         let t = a.tokens();
 
         let over_picture = self.gallery.over_picture;
@@ -1920,15 +1937,35 @@ impl Render for Desktop {
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
                     .children(header)
-                    .map(|v| self.gallery_stage(v, stage, dock, window, cx))
-                    .children(floating_header)
-                    .when_some(
-                        self.workspace_bar(window, cx, controls::time_label),
-                        |v, bar| v.child(bar),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("playback-stage")
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .map(|v| self.gallery_stage(v, stage, dock, window, cx))
+                                    .children(floating_header)
+                                    .when_some(
+                                        self.workspace_bar(window, cx, controls::time_label),
+                                        |v, bar| v.child(bar),
+                                    )
+                                    .when_some(self.script_panel_overlay(window, cx), |v, panel| {
+                                        v.child(panel)
+                                    })
+                                    .children(self.notes_no_room(a, window)),
+                            )
+                            .children(self.notes_panel(a, window, cx)),
                     )
-                    .when_some(self.script_panel_overlay(window, cx), |v, panel| {
-                        v.child(panel)
-                    }),
+                    .children(self.notes_drag_layer(cx)),
             )
             .when_some(self.speed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.more_overlay(window, cx), |v, panel| v.child(panel))

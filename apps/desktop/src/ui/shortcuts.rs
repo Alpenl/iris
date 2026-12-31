@@ -6,7 +6,7 @@ mod pointer;
 mod profile;
 pub(in crate::ui) use profile::{GestureRows, gesture_rows, recorded_gestures};
 
-use super::Desktop;
+use super::{Desktop, notes::Insert};
 use dispatch::Decision;
 pub(super) use dispatch::WindowKeys;
 use gpui::{Context, Div, KeyDownEvent, KeyUpEvent, Keystroke, Stateful, Window, prelude::*};
@@ -85,7 +85,9 @@ impl Desktop {
             Decision::Command(command) => {
                 // The palette and shortcuts share command availability and
                 // recheck the original load immediately before execution.
-                if !self.execute_command(command, owner, window, cx) {
+                if !self.note_command(command, window, cx)
+                    && !self.execute_command(command, owner, window, cx)
+                {
                     return None;
                 }
             }
@@ -108,6 +110,28 @@ impl Desktop {
         window.prevent_default();
         cx.stop_propagation();
         None
+    }
+
+    /// Notes take something from the player while they follow this window.
+    fn note_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let still = self.player.state().still_image;
+        let insert = match command {
+            Command::NoteTime => Insert::Time,
+            Command::NoteCaption => Insert::Caption,
+            Command::NoteFrame if still => Insert::Point,
+            Command::NoteFrame => Insert::Frame,
+            _ => return false,
+        };
+        let open = self.notes.followed();
+        if open {
+            self.capture_note(insert, window, cx);
+        }
+        open
     }
 
     /// Release against the accepted press even when Shift was released

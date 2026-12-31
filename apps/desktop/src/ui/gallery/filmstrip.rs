@@ -288,7 +288,7 @@ impl Desktop {
         let range = if stale {
             0..0
         } else {
-            rows.strip_range(window.viewport_size().width.into())
+            rows.strip_range(self.gallery.stage(window).width.into())
         };
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
