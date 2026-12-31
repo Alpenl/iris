@@ -1,15 +1,45 @@
 //! The row of open notes and the buttons beside it.
 use super::super::NotesEvent;
 use super::{NotesView, popup::Popup, tabs::Tab};
-use crate::ui::kit::{self, Button, Glyph, ThemeTokens};
+use crate::ui::{
+    kit::{self, Button, Glyph, ThemeTokens},
+    window_drag,
+};
 use gpui::{
     AnyElement, Context, Div, ElementId, FocusHandle, MouseButton, MouseDownEvent, Role,
-    StyleRefinement, Window, div, point, prelude::*, px,
+    SharedString, StyleRefinement, Window, div, point, prelude::*, px,
 };
 
 const TAB_MIN: f32 = 96.;
 const TAB_MAX: f32 = 200.;
 const HOVER: &str = "note-tab";
+
+/// A tab on its way to another place in the row.
+#[derive(Clone)]
+struct Carried {
+    id: u64,
+    title: SharedString,
+    t: ThemeTokens,
+}
+
+impl Render for Carried {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.t;
+        div()
+            .max_w(px(TAB_MAX))
+            .h(strip_h(t))
+            .px(t.sp_3)
+            .flex()
+            .items_center()
+            .rounded(t.r_sm)
+            .border_1()
+            .border_color(t.line_strong)
+            .bg(t.bg)
+            .text_size(t.text_sm)
+            .text_color(t.text)
+            .child(kit::ellipsis_text(self.title.clone()))
+    }
+}
 
 /// Keyboard focus of one control, kept by the window that draws it.
 pub(super) fn focus(
@@ -98,6 +128,26 @@ impl NotesView {
                 view.open_menu(event.position, Some(id), cx);
             }),
         )
+        // The player's window moves with any press that nobody keeps.
+        .on_mouse_down(MouseButton::Left, |_, _, _| window_drag::keep_press())
+        .on_drag(
+            Carried {
+                id,
+                title: title.clone(),
+                t,
+            },
+            |carried, _, _, cx| cx.new(|_| carried.clone()),
+        )
+        .drag_over::<Carried>(move |style, carried, _, _| {
+            if carried.id == id {
+                style
+            } else {
+                style.bg(t.accent_tint)
+            }
+        })
+        .on_drop(cx.listener(move |view, carried: &Carried, _, cx| {
+            view.move_tab(carried.id, Some(id), cx);
+        }))
         .group(HOVER)
         .relative()
         .flex_none()
@@ -275,7 +325,11 @@ impl NotesView {
                     .children(tabs),
             )
             .child(div().flex_none().px(t.sp_1).child(new))
-            .child(div().flex_1())
+            .child(div().flex_1().h_full().on_drop(cx.listener(
+                |view, carried: &Carried, _, cx| {
+                    view.move_tab(carried.id, None, cx);
+                },
+            )))
             .child(
                 div()
                     .flex_none()

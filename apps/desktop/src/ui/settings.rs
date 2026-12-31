@@ -458,7 +458,20 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = shortcuts::handle_recorder_key(self, event, window, cx);
+        if shortcuts::handle_recorder_key(self, event, window, cx) {
+            return;
+        }
+        let stroke = &event.keystroke;
+        if stroke.key == "w" && stroke.modifiers == gpui::Modifiers::secondary_key(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.close(window, cx);
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_appearance(window, cx);
+        window.remove_window();
     }
 
     fn has_notice(&self) -> bool {
@@ -1797,8 +1810,7 @@ impl Render for SettingsWindow {
             self.appearance,
             window,
             move |window, cx| {
-                let _ = weak.update(cx, |view, cx| view.forget_appearance(window, cx));
-                window.remove_window();
+                let _ = weak.update(cx, |view, cx| view.close(window, cx));
             },
         );
 

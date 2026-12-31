@@ -17,7 +17,7 @@ use iris_data::{
     annotations::NoteId,
     db::{Database, DbError},
 };
-use iris_editor::{Editor, EditorEvent};
+use iris_editor::{Editor, EditorEvent, Selection};
 use iris_plugin_host::highlights::NoteTarget;
 use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
@@ -101,6 +101,12 @@ pub(super) fn neighbor(at: usize, left: usize) -> Option<usize> {
     (left > 0).then(|| at.min(left - 1))
 }
 
+/// Take the item at `from` out and put it where `to` was.
+pub(super) fn carry<T>(items: &mut Vec<T>, from: usize, to: usize) {
+    let item = items.remove(from);
+    items.insert(to, item);
+}
+
 /// What closing a tab still needs.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Leave {
@@ -181,13 +187,12 @@ impl NotesView {
                 view.creating = false;
                 match opened {
                     Ok(mut opened) => {
-                        let end = start.len();
+                        let quoted = !start.is_empty();
                         opened.text = start;
                         let id = view.add(opened, false, cx);
                         view.activate(id, cx);
-                        if end > 0 {
+                        if quoted {
                             view.want(id, Job::Keep, cx);
-                            view.go_to(end, cx);
                         }
                         view.pump(Some(id), cx);
                     }
@@ -225,6 +230,14 @@ impl NotesView {
             editor.conceal(Rc::new(is_own), cx);
             editor.set_text(&opened.text, cx);
             editor
+        });
+        // Writing goes on where the text stops, never in front of its heading.
+        let fresh = editor.clone();
+        self.later(cx, move |_, window, cx| {
+            fresh.update(cx, |editor, cx| {
+                let end = editor.text().len();
+                editor.select(Selection::caret(end), window, cx);
+            });
         });
         self.next_tab += 1;
         let id = self.next_tab;
@@ -327,6 +340,17 @@ impl NotesView {
         let at = self.tabs.iter().position(|tab| Some(tab.id) == self.active);
         if let Some(at) = at {
             self.activate(self.tabs[step(at, self.tabs.len(), back)].id, cx);
+        }
+    }
+
+    /// Put a dragged tab in the place of another, or last.
+    pub(super) fn move_tab(&mut self, id: u64, place: Option<u64>, cx: &mut Context<Self>) {
+        let at = |id| self.tabs.iter().position(|tab| tab.id == id);
+        // Either may have closed during the drag.
+        let to = place.map_or(self.tabs.len().checked_sub(1), at);
+        if let Some((from, to)) = at(id).zip(to) {
+            carry(&mut self.tabs, from, to);
+            self.activate(id, cx);
         }
     }
 

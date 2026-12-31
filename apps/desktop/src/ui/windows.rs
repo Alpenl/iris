@@ -370,6 +370,17 @@ pub fn launch(
                 ..Windows::default()
             });
             cx.on_window_closed(Windows::closed).detach();
+            // Settings and notes have windows without a player that could quit.
+            cx.observe_keystrokes(|event, window, cx| {
+                let stroke = &event.keystroke;
+                if stroke.key == "q"
+                    && stroke.modifiers == gpui::Modifiers::secondary_key(cx)
+                    && window.window_handle().downcast::<Desktop>().is_none()
+                {
+                    cx.defer(Windows::quit_any);
+                }
+            })
+            .detach();
             let cleanup = Rc::clone(&launched);
             cx.on_app_quit(move |cx| {
                 // Native quit can arrive during the debounced resize, without

@@ -942,8 +942,16 @@ impl Desktop {
         if !closing && self.player.phase() == Phase::Closed {
             return;
         }
-        // What a note leaves unused is still not meant for the player.
+        // What a note leaves unused is not meant for the player, except for
+        // the shortcuts that work while typing anywhere.
         if !closing && !self.modal_open() && self.notes_focused(window, cx) {
+            if let Some(key) = self.shortcut_down(owner, Focus::Text, key, window, cx)
+                && key.keystroke.modifiers.secondary(cx)
+                && self.window_key(owner, &key, window, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
         }
         if !closing {

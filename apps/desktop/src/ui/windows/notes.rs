@@ -41,7 +41,6 @@ pub(super) struct Host {
     refocus: bool,
     leaving: Leaving,
     _events: Subscription,
-    _keys: Subscription,
 }
 
 /// Quitting waits for the text. When storing fails the first attempt is
@@ -96,16 +95,6 @@ impl Windows {
         let look = super::apply_appearance(kit::install_fonts(cx), &prefs);
         let view = cx.new(|cx| NotesView::new(client, look, cx));
         let events = cx.subscribe(&view, |_, event, cx| Self::notes_event(event.clone(), cx));
-        // The window of the notes belongs to no player that could quit for it.
-        let keys = cx.observe_keystrokes(|event, window, cx| {
-            let stroke = &event.keystroke;
-            if stroke.key == "q"
-                && stroke.modifiers == gpui::Modifiers::secondary_key(cx)
-                && window.window_handle().downcast::<NotesWindow>().is_some()
-            {
-                cx.defer(Self::quit_any);
-            }
-        });
         cx.global_mut::<Self>().notes = Some(Host {
             view: view.clone(),
             owner,
@@ -116,7 +105,6 @@ impl Windows {
             refocus: false,
             leaving: Leaving::default(),
             _events: events,
-            _keys: keys,
         });
         Some(view)
     }

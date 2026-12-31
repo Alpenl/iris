@@ -85,7 +85,8 @@ impl Desktop {
             .unwrap_or_default()
     }
 
-    /// Keys typed into docked notes never reach the player.
+    /// Keys typed into docked notes never reach the player, except for the
+    /// shortcuts that work while typing anywhere.
     pub(in crate::ui) fn notes_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.notes
             .panel

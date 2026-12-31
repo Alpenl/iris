@@ -3,7 +3,7 @@ use super::{
     follow::destination,
     keep::{Waiting, pieces},
     progress::{Job, Progress},
-    tabs::{Leave, leave, neighbor, step},
+    tabs::{Leave, carry, leave, neighbor, step},
 };
 use crate::{
     profile::ProfileWorker,
@@ -47,6 +47,19 @@ fn tabs_wrap_around_and_closing_moves_to_a_neighbour() {
     assert_eq!(neighbor(1, 2), Some(1));
     assert_eq!(neighbor(2, 2), Some(1));
     assert_eq!(neighbor(0, 0), None);
+}
+
+#[test]
+fn a_dragged_tab_takes_the_place_it_is_dropped_on() {
+    let moved = |from, to| {
+        let mut tabs = vec!['a', 'b', 'c'];
+        carry(&mut tabs, from, to);
+        String::from_iter(tabs)
+    };
+    assert_eq!(moved(0, 1), "bac");
+    assert_eq!(moved(0, 2), "bca");
+    assert_eq!(moved(2, 0), "cab");
+    assert_eq!(moved(1, 1), "abc");
 }
 
 #[test]
