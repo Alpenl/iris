@@ -21,7 +21,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Cursor, Write},
     path::{Path, PathBuf},
@@ -294,7 +294,7 @@ impl MarkHistory {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NoteId([u8; 16]);
 
 impl NoteId {
@@ -616,6 +616,13 @@ impl Draft {
     pub fn id(&self) -> NoteId {
         self.card.id
     }
+    pub fn conflict_of(&self) -> Option<NoteId> {
+        self.card.conflict_of
+    }
+    /// Identifies the stored checkpoint. `None` before the first one.
+    pub fn revision(&self) -> Option<u64> {
+        self.checkpoint_revision
+    }
 
     // The frozen client has exactly one document per stem. Reuse that
     // identity within this destination even after a process interruption.
@@ -842,6 +849,29 @@ impl Draft {
             Some(self.card.assets),
         )
     }
+
+    /// The editor can hold a newer text than this draft, so the digest need
+    /// not be referenced here. Only this note's own pictures can be selected.
+    pub fn picture(&self, db: &Database<'_>, digest: &str) -> Result<Option<image::RgbaImage>> {
+        check_session(db, self.session)?;
+        if !valid_digest(digest) {
+            return Err(DbError::Invalid);
+        }
+        Ok(read_frame(&works(db)?, &self.card, digest)?.map(|frame| frame.pixels.into_rgba8()))
+    }
+}
+
+/// Rows left out of a listing. They never hide the readable ones.
+#[derive(Default)]
+pub struct Unreadable {
+    pub notes: Vec<NoteId>,
+    pub damaged_index_rows: usize,
+}
+
+/// The current version of a note: an interrupted edit, or its saved text.
+pub enum Latest {
+    Draft(Draft),
+    Saved(Note),
 }
 
 pub struct NoteSearch {
@@ -873,32 +903,77 @@ impl Database<'_> {
     /// Return identities only. A reader must obtain the current revision
     /// before editing or exporting. An empty query lists the note history.
     pub fn search_notes(&self, query: &str) -> Result<NoteSearch> {
-        let needle = CaseInsensitiveNeedle::new(query);
-        let mut scratch = String::new();
         let mut hits = Vec::new();
-        let mut unavailable = Vec::new();
-        let mut damaged_index_rows = 0;
-        for (key, row) in self.list(Collection::Notes, "")? {
-            let Ok(doc) = Document::read(self, &key, &row) else {
-                damaged_index_rows += 1;
-                continue;
-            };
-            match doc.contents(self) {
-                Ok(text) => {
-                    if needle.is_empty() || needle.matches_with_scratch(&text, &mut scratch) {
-                        hits.push((row.revision, doc.card.id));
-                    }
-                }
-                Err(DbError::Corrupt) => unavailable.push(doc.card.id),
-                Err(err) => return Err(err),
-            }
-        }
+        let missed = self.visit_notes(query, |note| hits.push((note.revision, note.id())))?;
         hits.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         Ok(NoteSearch {
             matches: hits.into_iter().map(|(_, id)| id).collect(),
-            unavailable,
-            damaged_index_rows,
+            unavailable: missed.notes,
+            damaged_index_rows: missed.damaged_index_rows,
         })
+    }
+
+    /// Every readable saved note containing `query`, in no particular order.
+    pub fn visit_notes(&self, query: &str, mut visit: impl FnMut(Note)) -> Result<Unreadable> {
+        let needle = CaseInsensitiveNeedle::new(query);
+        let mut scratch = String::new();
+        let mut missed = Unreadable::default();
+        for (key, row) in self.list(Collection::Notes, "")? {
+            let Ok(doc) = Document::read(self, &key, &row) else {
+                missed.damaged_index_rows += 1;
+                continue;
+            };
+            match doc.contents(self) {
+                Ok(markdown) => {
+                    if needle.is_empty() || needle.matches_with_scratch(&markdown, &mut scratch) {
+                        visit(Note {
+                            session: self.session_id(),
+                            revision: row.revision,
+                            doc,
+                            markdown,
+                        });
+                    }
+                }
+                Err(DbError::Corrupt) => missed.notes.push(doc.card.id),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(missed)
+    }
+
+    /// Notes bound to this file, or whose current text links into it by
+    /// digest. Each note appears once, interrupted edits first, newest first.
+    pub fn notes_about(&self, media: MediaKey, digest: Option<&str>) -> Result<Vec<Latest>> {
+        check_media(self, media)?;
+        let about = |target: NoteTarget, text: &str| {
+            target == NoteTarget::Media(media)
+                || digest.is_some_and(|digest| {
+                    References::read(text)
+                        .media
+                        .iter()
+                        .any(|link| link.as_deref() == Some(digest))
+                })
+        };
+        let mut drafts = self.drafts()?.open;
+        drafts.sort_by_key(|draft| std::cmp::Reverse(draft.revision()));
+        // An edit in progress supersedes the saved text, even when it no
+        // longer points at this file.
+        let mut edited = HashSet::new();
+        let mut found = Vec::new();
+        for draft in drafts {
+            if edited.insert(draft.id()) && about(draft.target(), &draft.markdown) {
+                found.push(Latest::Draft(draft));
+            }
+        }
+        let mut saved = Vec::new();
+        self.visit_notes("", |note| {
+            if !edited.contains(&note.id()) && about(note.target(), note.markdown()) {
+                saved.push(note);
+            }
+        })?;
+        saved.sort_by_key(|note| std::cmp::Reverse(note.revision));
+        found.extend(saved.into_iter().map(Latest::Saved));
+        Ok(found)
     }
 
     pub fn drafts(&self) -> Result<DraftRecovery> {
