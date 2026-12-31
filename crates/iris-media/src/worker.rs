@@ -279,6 +279,7 @@ impl Observed {
             state: self.state,
             still_revision: None,
             embedded_sensor: None,
+            full_size: None,
             timeline: self.timeline.snapshot(),
             source_color: self.color.snapshot(self.state.can_step_frames),
             output: self.output.clone(),
@@ -1117,6 +1118,7 @@ mod tests {
                 id,
                 still_revision: None,
                 embedded_sensor: None,
+                full_size: None,
                 timeline: None,
                 source_color: None,
                 state: State {

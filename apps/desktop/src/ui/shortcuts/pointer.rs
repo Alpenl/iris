@@ -271,6 +271,7 @@ impl Desktop {
                 view.shortcut_keys.pointer.moved(event);
                 if view.shortcut_keys.pointer.pulled(event)
                     && view.chrome_over_picture(window)
+                    && !view.photo.dragging()
                     && !window.is_fullscreen()
                     && !window.is_maximized()
                 {

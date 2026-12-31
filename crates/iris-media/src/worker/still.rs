@@ -5,7 +5,7 @@ use iris_base::{
     fs_util::{FileStamp, read_file_bounded},
     rt::CancelToken,
 };
-use iris_core::{Action, AudioLevels, Command, LoadId, Receipt, State};
+use iris_core::{Action, AudioLevels, Command, LoadId, Receipt, State, VideoAction};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek},
@@ -39,15 +39,20 @@ pub(super) fn is_jxl_signature(header: &[u8]) -> bool {
     header.starts_with(b"\xff\x0a") || header.starts_with(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
 }
 
-// Independent bounds on the file snapshot, decoded pixels and each GPU tile.
+// Independent bounds on the file snapshot and on one decoded source image.
 // Image codecs can also own scratch space. These are not a process RSS limit.
-const MAX_INPUT: usize = 64 * 1024 * 1024;
-const MAX_PIXELS: usize = 16 * 1024 * 1024;
-const MAX_EDGE: u32 = 8192;
+const MAX_INPUT: usize = 256 * 1024 * 1024;
+const MAX_PIXELS: usize = 256 * 1024 * 1024;
+const MAX_EDGE: u32 = 65_535;
+// A source beyond these is area-sampled down before it is shown, because the
+// window keeps several copies and one GPU texture has a limited edge.
+const SHOWN_PIXELS: usize = 32 * 1024 * 1024;
+const SHOWN_EDGE: u32 = 8192;
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 pub(super) struct Still {
     image: Image,
+    full_size: Option<(u32, u32)>,
     embedded_sensor: Option<(u32, u32)>,
     revision: FileStamp,
 }
@@ -58,6 +63,7 @@ enum Image {
 }
 
 struct Viewer<'a> {
+    full_size: Option<(u32, u32)>,
     embedded_sensor: Option<(u32, u32)>,
     id: LoadId,
     revision: FileStamp,
@@ -116,6 +122,12 @@ fn apply_still_command(viewer: &mut Viewer<'_>, current: &mut Frame, command: Co
         return false;
     }
     viewer.transform.apply(action);
+    if matches!(
+        action,
+        VideoAction::RotateClockwise | VideoAction::RotateCounterclockwise
+    ) {
+        viewer.full_size = viewer.full_size.map(|(w, h)| (h, w));
+    }
     true
 }
 
@@ -162,6 +174,7 @@ impl Viewer<'_> {
         self.shared.publish(Ok(Update {
             still_revision: Some(self.revision),
             embedded_sensor: self.embedded_sensor,
+            full_size: self.full_size,
             timeline: None,
             source_color: None,
             output: Default::default(),
@@ -211,6 +224,7 @@ impl Still {
     ) -> Result<(), Error> {
         let mut viewer = Viewer {
             embedded_sensor: self.embedded_sensor,
+            full_size: self.full_size,
             id,
             revision: self.revision,
             shared,
@@ -339,6 +353,7 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
         return Ok(Some(Still {
             image: Image::Sequence(plan, bytes),
             embedded_sensor: None,
+            full_size: None,
             revision,
         }));
     }
@@ -358,8 +373,10 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
+    let full_size = pixels.full_size();
     let frame = pixels.into_frame(stop)?;
     Ok(Some(Still {
+        full_size,
         image: Image::Single(frame),
         embedded_sensor,
         revision,
@@ -368,6 +385,8 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
 
 struct Pixels {
     size: (u32, u32),
+    /// Stored size of the source, only when `raw` was sampled down from it.
+    reduced_from: Option<(u32, u32)>,
     orientation: u8,
     raw: Vec<u8>,
 }
@@ -403,11 +422,34 @@ fn decoded(
 ) -> Result<Option<Pixels>, Error> {
     let mut pixels = Pixels {
         size,
+        reduced_from: None,
         orientation,
         raw,
     };
     icc::convert(&mut pixels, profile, stop)?;
+    let shown = shown_size(size);
+    if shown != size {
+        let raw = thumbnail::resample(size, &pixels.raw, shown, || stop.is_cancelled());
+        if stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        pixels.raw = raw.ok_or(Error::Open)?;
+        pixels.size = shown;
+        pixels.reduced_from = Some(size);
+    }
     Ok(Some(pixels))
+}
+
+/// The largest size with the same shape that the window shows directly.
+fn shown_size((w, h): (u32, u32)) -> (u32, u32) {
+    let (width, height) = (f64::from(w), f64::from(h));
+    let scale = (f64::from(SHOWN_EDGE) / width.max(height))
+        .min((SHOWN_PIXELS as f64 / (width * height)).sqrt());
+    if scale >= 1. {
+        return (w, h);
+    }
+    let edge = |value: f64| ((value * scale) as u32).max(1);
+    (edge(width), edge(height))
 }
 
 fn png(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
@@ -466,6 +508,8 @@ fn jpeg_sized(
         return Err(Error::Open);
     }
     let options = DecoderOptions::default()
+        .set_max_width(MAX_EDGE as usize)
+        .set_max_height(MAX_EDGE as usize)
         .set_strict_mode(true)
         .jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);

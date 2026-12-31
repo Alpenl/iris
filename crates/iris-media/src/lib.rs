@@ -128,6 +128,8 @@ pub struct Update {
     pub still_revision: Option<iris_base::fs_util::FileStamp>,
     /// Oriented sensor dimensions only when the displayed pixels come from an embedded JPEG.
     pub embedded_sensor: Option<(u32, u32)>,
+    /// Oriented size of a still whose frame was sampled down to be shown.
+    pub full_size: Option<(u32, u32)>,
     /// Latest snapshot for this load. Never merged across clocks or loads.
     pub timeline: Option<Arc<TimelineInfo>>,
     /// Observed decoder input for the current track, independent of frame coalescing.
@@ -500,6 +502,7 @@ mod receipt_tests {
                 state: State::default(),
                 still_revision: None,
                 embedded_sensor: None,
+                full_size: None,
                 timeline: None,
                 source_color: None,
                 output: Default::default(),

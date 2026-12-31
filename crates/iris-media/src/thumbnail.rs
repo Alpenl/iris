@@ -15,6 +15,7 @@ use std::{
 
 #[path = "thumbnail/raster.rs"]
 mod raster;
+pub(super) use raster::resample;
 
 /// GPUI-compatible pixels with the identity of the source file. Ordinary
 /// gallery tiles are at most 160 pixels on the long edge.
@@ -135,7 +136,7 @@ pub fn load_indexed(
 }
 
 /// Explicit reference image for a comparison. This keeps the oriented
-/// original within the playback decoder's limits. Never use for list rows.
+/// original at the size playback shows it. Never use for list rows.
 pub fn reference(path: &Path, stop: &CancelToken) -> Result<Thumbnail, Error> {
     read(path, None, None, stop, false)?.ok_or(Error::Open)
 }

@@ -412,6 +412,11 @@ impl Desktop {
             }
             self.window_activity(window, cx);
         }
+        // Opening holds the bars. A picture has no later clock or layout change
+        // that would start their countdown again.
+        if !self.placement.chrome.hidden && self.placement.idle.is_none() {
+            self.window_activity(window, cx);
+        }
         let media = self.media.as_ref().map(|m| m.id());
         let source = media.zip(self.video.layout().map(|layout| layout.display_pixels()));
         if self.placement.source == source {

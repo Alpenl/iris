@@ -130,15 +130,41 @@ fn rejects_a_large_snapshot_or_canvas_before_decoding_pixels() {
     let path = dir.path().join("oversize.png");
     std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    file.set_len(256 * 1024 * 1024 + 1).unwrap();
     drop(file);
     assert_eq!(load(&path).unwrap_err(), Error::ImageLimit);
-    for (w, h) in [(8193, 1), (4097, 4097)] {
+    for (w, h) in [(65_536, 1), (16_385, 16_384)] {
         let mut header = Vec::new();
         drop(png::Encoder::new(&mut header, w, h).write_header().unwrap());
         std::fs::write(&path, header).unwrap();
         assert_eq!(load(&path).unwrap_err(), Error::ImageLimit);
     }
+}
+
+#[test]
+fn a_picture_beyond_the_shown_size_is_reduced_and_keeps_its_full_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.png");
+    let mut bytes = Vec::new();
+    let mut writer = png::Encoder::new(&mut bytes, 16_384, 2)
+        .write_header()
+        .unwrap();
+    // Every output pixel covers a 2x2 block with the mean of 10 and 30.
+    writer.write_image_data(&[10, 30].repeat(16_384)).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let update = load(&path).unwrap();
+    assert_eq!(update.full_size, Some((16_384, 2)));
+    assert_eq!(pixels(update, (8192, 1)), [20, 20, 20, 255].repeat(8192));
+
+    let mut bytes = Vec::new();
+    let mut writer = png::Encoder::new(&mut bytes, 8192, 1)
+        .write_header()
+        .unwrap();
+    writer.write_image_data(&[7; 8192]).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(load(&path).unwrap().full_size, None);
 }
 
 #[test]

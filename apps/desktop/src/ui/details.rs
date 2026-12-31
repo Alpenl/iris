@@ -42,6 +42,7 @@ pub(super) struct Details {
     owner: Option<LoadId>,
     pixels: Option<(u32, u32)>,
     pub(super) embedded_sensor: Option<(u32, u32)>,
+    full_size: Option<(u32, u32)>,
     source_color: Option<Arc<iris_media::SourceColor>>,
     pending: Option<PathBuf>,
     photo: Option<Photo>,
@@ -97,6 +98,7 @@ impl Details {
         if frame.is_some() {
             self.stats.frame();
             self.embedded_sensor = update.embedded_sensor;
+            self.full_size = update.full_size;
             self.pixels = if let Some(Frame::Bgra { width, height, .. }) = frame {
                 Some((*width, *height))
             } else {
@@ -157,7 +159,7 @@ impl Desktop {
             return None;
         }
         let mut parts = Vec::with_capacity(3);
-        if let Some((w, h)) = self.details.pixels {
+        if let Some((w, h)) = self.details.full_size.or(self.details.pixels) {
             parts.push(format!("{w}×{h}"));
         }
         if let Some(color) = self.details.source_color.as_deref() {
@@ -205,6 +207,9 @@ impl Desktop {
             self.video.layout(),
             self.details.captions,
         );
+        if let Some((width, height)) = self.details.full_size {
+            body.push_str(&format!("原图尺寸\t{width} × {height} px\n"));
+        }
         if let Some((width, height)) = self.details.embedded_sensor {
             body.push_str(&format!(
                 "显示内容\tDNG 内嵌 JPEG 预览\n传感器尺寸\t{width} × {height} px\n"

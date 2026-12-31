@@ -100,10 +100,10 @@ fn still_limits_apply_before_reduction_and_animation_never_becomes_a_still() {
     let path = dir.path().join("tile.png");
     let stop = CancelToken::new();
     let mut data = Vec::new();
-    let mut writer = png::Encoder::new(&mut data, 8193, 1)
+    let mut writer = png::Encoder::new(&mut data, 65_536, 1)
         .write_header()
         .unwrap();
-    writer.write_image_data(&[12; 8193]).unwrap();
+    writer.write_image_data(&[12; 65_536]).unwrap();
     writer.finish().unwrap();
     fs::write(&path, &data).unwrap();
     assert!(matches!(load(&path, None, &stop), Err(Error::ImageLimit)));

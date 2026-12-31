@@ -46,6 +46,17 @@ fn ifd0(data: &[u8]) -> Option<u8> {
 }
 
 impl Pixels {
+    /// Displayed size of the source, only when these pixels were reduced.
+    pub(super) fn full_size(&self) -> Option<(u32, u32)> {
+        self.reduced_from.map(|(w, h)| {
+            if self.orientation >= 5 {
+                (h, w)
+            } else {
+                (w, h)
+            }
+        })
+    }
+
     pub(super) fn into_frame(self, stop: &CancelToken) -> Result<Frame, Error> {
         self.frame(stop)
     }

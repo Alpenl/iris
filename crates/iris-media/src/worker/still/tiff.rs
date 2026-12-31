@@ -108,7 +108,7 @@ pub(super) fn decode(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, 
     }
     validate_ifd0(data)?;
     let mut limits = Limits::default();
-    limits.decoding_buffer_size = MAX_PIXELS * 8;
+    limits.decoding_buffer_size = MAX_PIXELS * 4;
     limits.intermediate_buffer_size = MAX_INPUT;
     limits.ifd_value_size = MAX_ICC_BYTES;
     let mut decoder = Decoder::new(Cursor::new(data))

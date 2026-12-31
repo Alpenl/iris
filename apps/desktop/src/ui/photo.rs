@@ -52,11 +52,18 @@ impl Photo {
         self.view.prepare(same_album, self.default_actual);
     }
 
-    pub(super) fn mount(&mut self, id: LoadId, frame: Option<&Frame>, cx: &Context<Desktop>) {
+    /// Zoom works in pixels of the file, also when the frame was reduced.
+    pub(super) fn mount(
+        &mut self,
+        id: LoadId,
+        frame: Option<&Frame>,
+        full_size: Option<(u32, u32)>,
+        cx: &Context<Desktop>,
+    ) {
         let Some(Frame::Bgra { width, height, .. }) = frame else {
             return;
         };
-        let source = [*width, *height];
+        let source = full_size.map_or([*width, *height], |(w, h)| [w, h]);
         if let Some(current) = &mut self.frame
             && current.id == id
         {
@@ -81,6 +88,11 @@ impl Photo {
             grid: cx.focus_handle().tab_index(11).tab_stop(true),
             filmstrip: cx.focus_handle().tab_index(12).tab_stop(true),
         });
+    }
+
+    /// The pointer is moving a zoomed picture inside the window.
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub(super) fn button_focused(&self, window: &Window) -> bool {
@@ -128,16 +140,17 @@ impl Desktop {
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
         let full = window.viewport_size();
         let metrics = self.appearance.metrics();
-        let (title, inputs) = if self.hide_chrome(window) {
-            (0., 0.)
+        // Bars that lie on the picture take no room from it.
+        let (title, inputs, dock) = if self.chrome_over_picture(window) {
+            (0., 0., 0.)
         } else {
-            (metrics.title, self.input_bar_height())
+            (metrics.title, self.input_bar_height(), metrics.dock)
         };
         Geometry::new(
             coordinates(point(full.width, full.height)),
             self.photo.frame.as_ref()?.source,
             f64::from(window.scale_factor()),
-            [title, inputs, metrics.dock].map(f64::from),
+            [title, inputs, dock].map(f64::from),
             self.gallery.insets(window).map(f64::from),
         )
     }

@@ -2,34 +2,54 @@
 //! until after reduction, when the existing orientation pass is inexpensive.
 pub const EDGE: usize = 160;
 
-/// Input has already passed the still decoder's dimension and allocation
+/// Sample a gallery tile. Input has already passed the still decoder's dimension and allocation
 /// limits. Leave small images alone, including their native channel count.
 pub fn reduce(
     (width, height): (u32, u32),
     raw: Vec<u8>,
     cancelled: impl Fn() -> bool,
 ) -> Option<((u32, u32), Vec<u8>)> {
-    let (w, h) = (width as usize, height as usize);
-    let pixels = w.checked_mul(h)?;
+    let longest = width.max(height) as usize;
+    if longest <= EDGE {
+        channels((width, height), &raw)?;
+        return (!cancelled()).then_some(((width, height), raw));
+    }
+    let scale = |value: u32| ((value as usize * EDGE + longest / 2) / longest).max(1) as u32;
+    let size = (scale(width), scale(height));
+    resample((width, height), &raw, size, cancelled).map(|raw| (size, raw))
+}
+
+fn channels((width, height): (u32, u32), raw: &[u8]) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
     let channels = raw.len().checked_div(pixels)?;
-    if !(1..=4).contains(&channels) || pixels * channels != raw.len() || cancelled() {
+    ((1..=4).contains(&channels) && pixels * channels == raw.len()).then_some(channels)
+}
+
+/// Average the source area of each output pixel. Returns straight RGBA.
+pub fn resample(
+    (width, height): (u32, u32),
+    raw: &[u8],
+    (to_width, to_height): (u32, u32),
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let channels = channels((width, height), raw)?;
+    if cancelled() {
         return None;
     }
-    let longest = w.max(h);
-    if longest <= EDGE {
-        return Some(((width, height), raw));
-    }
-    let scale = |value: usize| ((value * EDGE + longest / 2) / longest).max(1);
-    let (dw, dh) = (scale(w), scale(h));
-    let mut out = Vec::with_capacity(dw * dh * 4);
-    let mut line = [[0_u64; 4]; EDGE];
+    let (w, h) = (width as usize, height as usize);
+    let (dw, dh) = (to_width as usize, to_height as usize);
+    let pixels = w * h;
+    let mut out = Vec::new();
+    out.try_reserve_exact(dw.checked_mul(dh)?.checked_mul(4)?)
+        .ok()?;
+    let mut line = vec![[0_u64; 4]; dw];
     let area = pixels as u64;
 
     // Measure each overlap exactly in units of 1/dw by 1/dh source pixels.
     // Every output pixel then has an area of w*h units. Accumulate colors
     // premultiplied, then return straight RGBA to the shared orientation pass.
     for y in 0..dh {
-        line[..dw].fill([0; 4]);
+        line.fill([0; 4]);
         let (y0, y1) = (y * h, (y + 1) * h);
         for sy in y0 / dh..y1.div_ceil(dh) {
             if cancelled() {
@@ -37,7 +57,7 @@ pub fn reduce(
             }
             let wy = ((sy + 1) * dh).min(y1) - (sy * dh).max(y0);
             let bytes = &raw[sy * w * channels..(sy + 1) * w * channels];
-            for (x, sum) in line[..dw].iter_mut().enumerate() {
+            for (x, sum) in line.iter_mut().enumerate() {
                 let (x0, x1) = (x * w, (x + 1) * w);
                 for sx in x0 / dw..x1.div_ceil(dw) {
                     let wx = ((sx + 1) * dw).min(x1) - (sx * dw).max(x0);
@@ -56,12 +76,12 @@ pub fn reduce(
                 }
             }
         }
-        for &[r, g, b, a] in &line[..dw] {
+        for &[r, g, b, a] in &line {
             let color = |total: u64| ((total + a / 2) / a.max(1)) as u8;
             out.extend_from_slice(&[color(r), color(g), color(b), ((a + area / 2) / area) as u8]);
         }
     }
-    Some(((dw as u32, dh as u32), out))
+    Some(out)
 }
 
 #[cfg(test)]

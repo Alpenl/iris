@@ -156,6 +156,7 @@ impl<'a> Frames<'a> {
             plays,
             shown: 0,
             canvas: Pixels {
+                reduced_from: None,
                 size,
                 orientation,
                 raw: buffer(len)?,

@@ -159,6 +159,7 @@ mod tests {
     #[test]
     fn srgb_preserves_each_code_including_fully_transparent_rgb() {
         let mut pixels = Pixels {
+            reduced_from: None,
             size: (256, 1),
             orientation: 1,
             raw: (0u8..=255).flat_map(|v| [v, 255 - v, v / 2, v]).collect(),
@@ -172,6 +173,7 @@ mod tests {
     #[test]
     fn grayscale_transfer_keeps_the_original_stride_and_alpha() {
         let mut pixels = Pixels {
+            reduced_from: None,
             size: (2, 1),
             orientation: 1,
             raw: vec![128, 17, 64, 219],
@@ -203,6 +205,7 @@ mod tests {
     #[test]
     fn cancellation_precedes_profile_parsing() {
         let mut pixels = Pixels {
+            reduced_from: None,
             size: (1, 1),
             orientation: 1,
             raw: vec![1, 2, 3],

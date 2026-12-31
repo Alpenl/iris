@@ -300,10 +300,10 @@ impl Desktop {
         self.placement.policy.frameless
     }
 
-    /// The title bar and controls lie on the picture and hide with the
-    /// pointer. Without a video there is no picture to lay them on.
+    /// The title bar and controls lie on the content and hide with the
+    /// pointer. A frameless window has no bars of its own, whatever it shows.
     pub(in crate::ui) fn chrome_over_picture(&self, window: &Window) -> bool {
-        self.video.layout().is_some() && (window.is_fullscreen() || self.frameless())
+        self.frameless() || (window.is_fullscreen() && self.video.layout().is_some())
     }
 
     /// Height that a title bar on the picture takes from what lies below it.
@@ -475,11 +475,12 @@ impl Desktop {
 
     fn may_hide(&self, window: &Window) -> bool {
         if !self.chrome_over_picture(window)
-            || !self.placement.timed
-            || !self.focus.is_focused(window)
+            // Keep the bars while the keyboard moves through them. A button
+            // that was merely clicked also has the focus, but needs no bars.
+            || (window.last_input_was_keyboard() && !self.focus.is_focused(window))
             || self.modal_open()
             || self.choosing
-            || self.player.phase() != Phase::Playing
+            || matches!(self.player.phase(), Phase::Opening | Phase::Closed)
         {
             return false;
         }

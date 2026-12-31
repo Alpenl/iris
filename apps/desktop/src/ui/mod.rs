@@ -935,8 +935,8 @@ impl Desktop {
             Err(Error::ImageLimit) => {
                 self.failed(id, window, cx);
                 self.message = Some(self.appearance.label(
-                    "图片超出预览限制，请选择较小的图片",
-                    "Image exceeds the preview size limit. Choose a smaller image.",
+                    "图片过大，无法打开（上限约 2.6 亿像素、256 MB）",
+                    "Image too large to open (limit about 268 megapixels, 256 MB)",
                 ));
                 return;
             }
@@ -1093,7 +1093,8 @@ impl Desktop {
             });
         }
         if update.state.still_image {
-            self.photo.mount(id, update.frame.as_ref(), cx);
+            self.photo
+                .mount(id, update.frame.as_ref(), update.full_size, cx);
             if update.state.animation_failed {
                 self.message = Some(self.appearance.label(
                     "动图已停止，保留最后一帧",
@@ -1236,11 +1237,7 @@ impl Desktop {
     }
 
     fn activate_open(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hide_chrome(window)
-            || self.modal_open()
-            || self.choosing
-            || self.player.phase() == Phase::Closed
-        {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         self.gallery.cancel_drag(cx);
@@ -1863,7 +1860,21 @@ impl Render for Desktop {
             });
 
         let dock = if still {
-            Some(self.render_photo_dock(window, cx).into_any_element())
+            (!hide_chrome).then(|| {
+                let dock = self.render_photo_dock(window, cx);
+                if over_picture {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .child(dock)
+                        .into_any_element()
+                } else {
+                    dock.into_any_element()
+                }
+            })
         } else if active && !hide_chrome {
             Some(self.render_playback_dock(window, cx).into_any_element())
         } else {

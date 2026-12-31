@@ -20,6 +20,7 @@ fn all_eight_exif_transforms_match_a_nonsquare_grid() {
             b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0".to_vec();
         exif[24] = tag;
         let pixels = Pixels {
+            reduced_from: None,
             size: (3, 2),
             orientation: orientation::read(Some(&exif)),
             raw: vec![1, 2, 3, 4, 5, 6],
@@ -171,10 +172,7 @@ fn cancelled_or_replaced_file_cannot_publish_a_late_frame() {
 fn extended_webp_cannot_hide_an_oversized_lossy_frame() {
     // One-pixel VP8X canvas hiding an inconsistent 8193x1 VP8 frame.
     let data = b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x01\x20\x01\0";
-    assert!(matches!(
-        webp(data, &CancelToken::new()),
-        Err(Error::ImageLimit)
-    ));
+    assert!(matches!(webp(data, &CancelToken::new()), Err(Error::Open)));
 }
 
 #[test]
@@ -299,6 +297,7 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     let noop = || {};
     let mut viewer = Viewer {
         embedded_sensor: None,
+        full_size: Some((30, 20)),
         id,
         revision: stamp,
         shared: &shared,
@@ -352,6 +351,7 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     publish_batch(&viewer, &current, true, vec![Receipt::Applied(cw)]);
     let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
     assert!(update.video.is_none());
+    assert_eq!(update.full_size, Some((20, 30)));
     assert_eq!(update.receipts, vec![Receipt::Applied(cw)]);
     assert_eq!(
         pixels(update.frame.as_ref().unwrap()),
@@ -363,6 +363,7 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     assert!(session.observe(next_id, state));
     let mut fresh = Viewer {
         embedded_sensor: None,
+        full_size: None,
         id: next_id,
         revision: stamp,
         shared: &shared,
