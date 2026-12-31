@@ -136,11 +136,4 @@ let body = Document::editor("body", "study")
 
 ## 实窗回归
 
-脚本直接打开本体笔记，无需安装插件。覆盖拖选和浮动工具栏、图片四角缩放、裁剪与取消、对齐、图注、重置、撤销、保存后重新打开和原图字节校验、查找替换、待办与缩进、帧图回看、保存再打开和跟播取消。调试构建通过布局计数检查滚动是否复用排版。控制台的耗时包括驱动通信，不能当成单帧渲染时间。
-
-需要 ffmpeg、图形桌面和空闲的本机 8178 端口。脚本自动临时启动服务，请先停止手动运行的示例服务。第一条用确定性响应检查摘要字段，第二条在 macOS 上生成英语语音并执行真实本地识别。两条都会使用临时配置和合成视频。
-
-```sh
-python3 -B scripts/test-study-window.py
-uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize
-```
+旧版内置笔记的实窗脚本 `test-study-window.py` 已随旧界面删除，可在[主线基准](https://github.com/Alpenl/iris/tree/a0453e73/scripts)查看。它的结果不能证明新的笔记窗口可用。

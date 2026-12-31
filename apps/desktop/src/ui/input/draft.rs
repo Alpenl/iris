@@ -129,9 +129,9 @@ impl Draft {
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
             Purpose::PlaylistName { english } => (256, playlist_error(english)),
-            Purpose::Search { english }
-            | Purpose::NoteSearch { english }
-            | Purpose::ViewerSearch { english } => (240, search_error(english)),
+            Purpose::Search { english } | Purpose::ViewerSearch { english } => {
+                (240, search_error(english))
+            }
             Purpose::FeedDraft { english } => (
                 iris_app::feed::DRAFT_BYTES,
                 if english {
@@ -148,12 +148,9 @@ impl Draft {
                     "请使用单行地址，最多 240 字节。"
                 },
             ),
-            Purpose::Feedback { .. } | Purpose::Study | Purpose::NoteEdit { .. } => (
+            Purpose::Feedback { .. } | Purpose::Study => (
                 4 * FeedbackPreview::MAX_CHARS,
-                if matches!(
-                    self.purpose,
-                    Purpose::Feedback { english: true } | Purpose::NoteEdit { english: true }
-                ) {
+                if matches!(self.purpose, Purpose::Feedback { english: true }) {
                     "Enter a single line of up to 4,000 characters."
                 } else {
                     "请使用单行文字，最多 4,000 字"
@@ -181,10 +178,7 @@ impl Draft {
         }
         if matches!(
             self.purpose,
-            Purpose::Feedback { .. }
-                | Purpose::Study
-                | Purpose::NoteEdit { .. }
-                | Purpose::FeedDraft { .. }
+            Purpose::Feedback { .. } | Purpose::Study | Purpose::FeedDraft { .. }
         ) {
             // A replacement can join graphemes on either side. Validate the
             // complete result before changing the draft, selection or IME mark.
@@ -198,9 +192,7 @@ impl Draft {
                 self.error = Some(
                     if matches!(
                         self.purpose,
-                        Purpose::Feedback { english: true }
-                            | Purpose::NoteEdit { english: true }
-                            | Purpose::FeedDraft { english: true }
+                        Purpose::Feedback { english: true } | Purpose::FeedDraft { english: true }
                     ) {
                         "A combined character is too long. Simplify it and try again."
                     } else {
@@ -263,10 +255,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_note_fields_reject_overflow_without_losing_composition() {
+    fn single_line_fields_reject_overflow_without_losing_composition() {
         for (purpose, count) in [
-            (Purpose::NoteEdit { english: true }, 4000),
-            (Purpose::NoteSearch { english: false }, 80),
+            (Purpose::Feedback { english: true }, 4000),
             (Purpose::ViewerSearch { english: true }, 80),
             (Purpose::FeedDraft { english: true }, 170),
         ] {

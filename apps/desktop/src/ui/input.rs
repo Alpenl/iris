@@ -65,13 +65,7 @@ pub(super) enum Purpose {
     ViewerSearch {
         english: bool,
     },
-    NoteSearch {
-        english: bool,
-    },
     FeedDraft {
-        english: bool,
-    },
-    NoteEdit {
         english: bool,
     },
 }
@@ -377,21 +371,6 @@ impl Render for SingleLine {
                 "viewer-find-hint",
                 "viewer-find-text",
             ),
-            Purpose::NoteSearch { english } => (
-                "notes-search-field",
-                if english {
-                    "Search saved notes"
-                } else {
-                    "搜索已保存笔记"
-                },
-                if english {
-                    "Enter to search, Esc to go back. Up to 240 bytes."
-                } else {
-                    "回车搜索，Esc 返回。搜索词最多 240 字节。"
-                },
-                "notes-search-hint",
-                "notes-search-text",
-            ),
             Purpose::FeedDraft { english } => (
                 "feed-draft-field",
                 if english {
@@ -406,17 +385,6 @@ impl Render for SingleLine {
                 },
                 "feed-draft-hint",
                 "feed-draft-text",
-            ),
-            Purpose::NoteEdit { english } => (
-                "notes-edit-field",
-                if english { "Note text" } else { "笔记文字" },
-                if english {
-                    "One line, up to 4,000 characters. Enter saves this note."
-                } else {
-                    "请输入单行文字，最多 4,000 字。按回车保存作品。"
-                },
-                "notes-edit-hint",
-                "notes-edit-text",
             ),
         };
         let message = self.draft.error.unwrap_or(hint);

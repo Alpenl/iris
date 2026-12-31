@@ -296,10 +296,6 @@ impl Desktop {
             self.photo_marks_key(event, window, cx);
             return;
         }
-        if self.study.notes.is_some() {
-            self.notes_key(event, window, cx);
-            return;
-        }
         let Some(panel) = self.study.panel.as_ref() else {
             return;
         };
@@ -370,9 +366,6 @@ impl Desktop {
     pub(in crate::ui) fn study_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.study.marks.is_open() {
             return self.study.marks.render(cx);
-        }
-        if let Some(notes) = &self.study.notes {
-            return Some(notes.render(cx));
         }
         let entry = self.study.entry.as_ref()?;
         let panel = self.study.panel.as_ref()?;

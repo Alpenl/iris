@@ -111,7 +111,6 @@ impl Link<'_> {
         foreground(self.window)
             && !view.choosing
             && !view.non_study_modal_open()
-            && view.study.notes.is_none()
             && !view.study.marks.is_open()
             && !panel.discard
             && panel.review.is_none()

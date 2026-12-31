@@ -599,7 +599,7 @@ impl Desktop {
             }
             Item::Notes => {
                 self.dismiss_palette(window, cx);
-                self.begin_notes(window, cx);
+                self.open_notes(window, cx);
             }
             Item::Plugins => {
                 self.dismiss_palette(window, cx);

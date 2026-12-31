@@ -4,7 +4,6 @@ mod access;
 mod actions;
 mod audio;
 mod marks;
-mod notes;
 mod panel;
 mod playback;
 #[cfg(test)]
@@ -52,8 +51,6 @@ pub(super) struct Study {
     pub(super) bindings: ExtensionBindings<Registration>,
     panel: Option<Panel>,
     marks: marks::State,
-    notes: Option<notes::Notes>,
-    note_return: Option<notes::Citation>,
     deliveries: Deliveries,
     pending_seek: Option<iris_app::Command>,
     seek: u64,
@@ -63,7 +60,7 @@ pub(super) struct Study {
 
 impl Study {
     pub(super) fn is_open(&self) -> bool {
-        self.panel.is_some() || self.notes.is_some() || self.marks.is_open()
+        self.panel.is_some() || self.marks.is_open()
     }
 }
 
@@ -132,10 +129,6 @@ impl Desktop {
     // when focus returns. Keep the text, invalidate the old controls.
     fn pause_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.study.marks.pause(window, cx) {
-            return;
-        }
-        if let Some(notes) = &mut self.study.notes {
-            notes.pause(window, cx);
             return;
         }
         let Some(panel) = self.study.panel.as_mut() else {
@@ -284,9 +277,6 @@ impl Desktop {
         if !self.photo_marks_current() {
             self.study.marks = marks::State::default();
         }
-        if self.player.phase() == iris_app::Phase::Closed {
-            self.study.notes = None;
-        }
         if let Some(entry) = self.study.entry.take() {
             self.study.bindings.revoke(entry.auth.owner());
         }
@@ -300,10 +290,6 @@ impl Desktop {
     }
 
     pub(super) fn revoke_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let media = self.current_media();
-        if let Some(notes) = &mut self.study.notes {
-            notes.refresh_media(media, window, cx);
-        }
         let visible = self.study.panel.is_some();
         let unsent = self
             .study
@@ -316,8 +302,11 @@ impl Desktop {
             });
         self.close_study(window, cx);
         self.retire_study();
+        // Keep only the text the user typed. The former target, plugin and
+        // receipt never decide where it goes.
         if let Some((target, text)) = unsent {
-            self.retain_note_input(target, text, window, cx);
+            let owner = (target.media.profile.0, target.session);
+            self.open_note_excerpt(owner, text, window, cx);
         }
         if visible {
             self.message = Some(DENIED);

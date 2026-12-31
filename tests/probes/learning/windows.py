@@ -1,8 +1,9 @@
 """Windows UIA for local SubRip excerpts in a disposable devtools profile.
 
 An idle, visible desktop is required. With no package this exercises denial
-and an empty restart. The optional notebook run uses replay's exact offline
-fixture test, never a user profile, external trust store or clipboard.
+only. The optional notebook run uses replay's exact offline fixture test,
+never a user profile, external trust store or clipboard. Reading the saved
+excerpt back after a restart is not covered.
 """
 import argparse
 import base64
@@ -88,11 +89,11 @@ START = r"""
     $null = Get-IrisFocus 'open-palette' '命令面板' $true
     Invoke-IrisButton $script:focused
     $palette = Get-ProfileDialog '命令面板'
-    $entry = Get-ProfileResult $palette '__TITLE__' '__ENTRY__' '__TITLE__'
+    $entry = Get-ProfileResult $palette '插件中心' 'palette-plugins' '插件中心'
     Assert-IrisOwner $entry
-    if (!$entry.Current.HasKeyboardFocus -or $entry.Current.AutomationId -cne '__ENTRY__') { throw 'wrong entry' }
+    if (!$entry.Current.HasKeyboardFocus -or $entry.Current.AutomationId -cne 'palette-plugins') { throw 'wrong entry' }
     Invoke-IrisButton $entry
-    $null = Get-ProfileDialog '__TITLE__'
+    $null = Get-ProfileDialog '插件中心'
 """
 
 
@@ -235,21 +236,6 @@ PICK = r"""
 """
 
 
-EMPTY = r"""
-    Read-Study 'notes-status' '没有找到笔记。' $types::StatusBar
-    Absent-Study 'notes-document notes-links study-srt-line study-srt-choose'
-    [Console]::WriteLine(('{0} history empty' -f $player.Id))
-"""
-
-
-REOPEN = r"""
-    Read-Study 'notes-status' '已保存笔记按最新修订排列，草稿在最后。' $types::StatusBar
-    Check-Document 'notes-document' '^当前媒体笔记  1 / 1 · 修订 [1-9][0-9]*$' (Expected-Quote)
-    Absent-Study 'notes-next study-srt-line study-srt-choose'
-    [Console]::WriteLine(('{0} verified saved media excerpt after restart' -f $player.Id))
-"""
-
-
 END = r"""
     $pause = Get-IrisFocus 'transport' '播放' $true
     Test-IrisRange 'position' __TIME__ $false
@@ -287,16 +273,11 @@ def helper(stage):
         common = replace_once(common, marker, base._keymap_api(library.PICKER_API) + marker)
         common += section(profile.PROFILE, "    function Get-ProfileDialog(", "    function Get-ProfileSearch(")
         body = picker() + PICK
-    elif stage in ("deny", "install", "empty", "reopen"):
+    elif stage in ("deny", "install"):
         common += (section(source, "    function Pause-IrisTrack()", "    function Open-IrisChapters()")
                    + section(source, "    function Test-IrisText(", "    function Get-IrisReturn()")
                    + section(profile.PROFILE, "    function Get-ProfileDialog(", "    function Get-ProfileReturn()"))
-        if stage in ("deny", "install"):
-            body = (START.replace("__ENTRY__", "palette-plugins").replace("__TITLE__", "插件中心")
-                    + REVIEW + (DENY if stage == "deny" else INSTALL))
-        else:
-            body = (START.replace("__ENTRY__", "palette-notes").replace("__TITLE__", "本机笔记与导出")
-                    + (EMPTY if stage == "empty" else REOPEN) + "\n    Press-Study 'notes-close' '关闭'\n")
+        body = START + REVIEW + (DENY if stage == "deny" else INSTALL)
     else:
         raise RuntimeError("unknown study UIA stage")
     if stage == "install":
@@ -349,32 +330,23 @@ def expected(stage):
             button("study-srt-remove", "移除转写"), button("study-close", "关闭"),
             paused, clock(12), "nodes removed",
         ]
+    if stage not in ("deny", "install"):
+        raise RuntimeError("unknown study UIA stage")
     rows = [
         button("transport", "暂停"), paused, clock(2), button("open-palette", "命令面板"),
         dialog("命令面板"), "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+        "text 插件中心", button("palette-plugins", "插件中心"), dialog("插件中心"),
+        button("plugins-install-review", "核验本测试资料的离线包和独立公钥"),
     ]
-    if stage in ("deny", "install"):
-        rows += [
-            "text 插件中心", button("palette-plugins", "插件中心"), dialog("插件中心"),
-            button("plugins-install-review", "核验本测试资料的离线包和独立公钥"),
+    if stage == "install":
+        return rows + [
+            dialog("审核离线测试包"), button("plugins-install-confirm", "审核离线测试包，仅安装，不授权"),
+            button("plugins-review-run", "查看 studio.notebook 的可用功能和授权"), dialog("本窗功能和权限"),
+            button("plugins-run-option-0", "+ 读取字幕片段"), button("plugins-run-approve", "同意并打开"),
+            dialog("学习笔记"),
         ]
-        if stage == "install":
-            return rows + [
-                dialog("审核离线测试包"), button("plugins-install-confirm", "审核离线测试包，仅安装，不授权"),
-                button("plugins-review-run", "查看 studio.notebook 的可用功能和授权"), dialog("本窗功能和权限"),
-                button("plugins-run-option-0", "+ 读取字幕片段"), button("plugins-run-approve", "同意并打开"),
-                dialog("学习笔记"),
-            ]
-        rows += ["missing fixture denied", button("plugins-close", "关闭插件中心")]
-    elif stage in ("empty", "reopen"):
-        rows += [
-            "text 本机笔记与导出", button("palette-notes", "本机笔记与导出"), dialog("本机笔记与导出"),
-            "history empty" if stage == "empty" else "verified saved media excerpt after restart",
-            button("notes-close", "关闭"),
-        ]
-    else:
-        raise RuntimeError("unknown study UIA stage")
-    return rows + [paused, clock(2), "nodes removed"]
+    return rows + ["missing fixture denied", button("plugins-close", "关闭插件中心"),
+                   paused, clock(2), "nodes removed"]
 
 
 def validate(pid, stage, output):
@@ -521,8 +493,7 @@ def run(binary, host=None, candidate=None):
             raise RuntimeError("expected a registered video")
         probe = dict(env, IRIS_UIA_CLIP=digest)
         # Always prove denial before introducing any test-only material.
-        for stage in ("deny", "empty"):
-            window(binary, root, env, fixture, stage, probe)
+        window(binary, root, env, fixture, "deny", probe)
         if candidate is not None:
             stage_package(root, env, fixture, host, candidate)
             srt = root / "input/chapter.srt"
@@ -537,14 +508,11 @@ def run(binary, host=None, candidate=None):
             candidate.original(candidate.package)
             if srt.read_bytes() != SRT:
                 raise RuntimeError("selected transcript changed")
-            # No live guest or source file can supply the restarted note.
-            srt.rename(root / "retired.srt")
-            window(binary, root, env, fixture, "reopen", probe)
         if sha256(clip.read_bytes()).hexdigest() != digest:
             raise RuntimeError("synthetic media changed")
-    print("Verified Windows devtools denial and empty restart")
+    print("Verified Windows devtools denial")
     if candidate is not None:
-        print("Verified test notebook SubRip selection, explicit seek, excerpt and restart")
+        print("Verified test notebook SubRip selection, explicit seek and saved excerpt")
 
 
 def main(argv=None):

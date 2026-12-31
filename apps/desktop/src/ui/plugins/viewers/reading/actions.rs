@@ -332,6 +332,6 @@ impl Desktop {
         let prior = self.viewer_picker.as_ref().and_then(|p| p.prior.upgrade());
         self.release_viewer(cx);
         window.focus(prior.as_ref().unwrap_or(&self.focus), cx);
-        self.begin_viewer_annotation(profile, excerpt, window, cx);
+        self.open_note_excerpt(profile, excerpt, window, cx);
     }
 }

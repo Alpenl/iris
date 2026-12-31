@@ -230,7 +230,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - [视频与大图组合试跑](../tests/probes/media_pressure/run.py)只在空闲、无遮挡的 Windows 交互桌面运行。普通程序在独立临时资料中播放 90 秒红蓝交替无声片，三次转发打开 4096×3072 图片。每轮连续缩放 16 次，核对原窗时钟、比例读数和 100%、200% 时同一取样点的实际颜色。关闭图片窗后，系统仍可能短暂合成已关闭图片的红色或蓝色中心条带。先在原窗横向 35%、50%、65% 三点确认同为红色或同为蓝色，才开始连续复查颜色切换、进度和进程资源。其间出现混色立即失败。`sample_ms[17] - sample_ms[16]` 保留最后一次缩放读回至原窗三点确认及状态采样的完整耗时。最后验证资料锁释放。只读取已核实前台目标窗口内未被遮挡的合成色点，期间不要切换窗口。
 - JSON 中 `zoom_ack_ms` 记录发出动作到 UIA 报告比例的时间。`observed_peak` 是各轮缩放采样最大值，`idle` 是至少 1.6 秒恢复观察后的线程、句柄、工作集和私有内存。`rising_after_idle` 指连续三轮递增的项目，需按[性能判定](PERFORMANCE.md)复测。此命令无法证明声音、丢帧、内部积压、任务取消、调度优先级和纹理释放。离线反例用 `python3 -B tests/probes/media_pressure/test_run.py`。
 - Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设。用 Tab 聚焦主题，分别用回车和辅助功能从跟随本窗切到石墨、OLED。另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、名称、旧控件失效和播放进度。配色及恢复后的画面另做目视复核。来源和参考窗只检查入口，跳过系统文件选择器。
-- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。分别用显式资料和隔离 APPDATA 下不带资料参数的默认首启，只用自启进程的目录选择器将两张合成静图加入测试资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。另用 `--legacy` 在登记图片后执行旧标记和目录规则导入，核对重复导入无写入、原件不变，再在窗口回读两张图片。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。用“找回原文”只读预览追加前的初稿，返回后核对旧确认控件失效。重新打开预览并确认另存新草稿。再重启应只有两份已保存作品和一份原文草稿，修订号和正文不变，原文仍可预览且不再提供重复恢复。程序退出释放资料后比较三份 Markdown 原件的身份、时间和内容摘要。未覆盖旧笔记导入、附件导出或写入时强制中断。
+- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。分别用显式资料和隔离 APPDATA 下不带资料参数的默认首启，只用自启进程的目录选择器将两张合成静图加入测试资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。另用 `--legacy` 在登记图片后执行旧标记和目录规则导入，核对重复导入无写入、原件不变，再在窗口回读两张图片。未覆盖笔记窗口、旧笔记导入、附件导出或写入时强制中断。
 - Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
@@ -316,7 +316,7 @@ python -B scripts/probe_feedback_uia.py --bin "$dev"
 以下操作另用普通构建、全新测试资料和独立导出目录手工复验，系统选择器、剪贴板及实际读屏分别留证。
 
 - [时间标记](ACCEPTANCE.md#m2-1e)。在已入库、无章节的合成视频 8.500 秒连建两枚标记，24.500 秒再建一枚。暂停在 32.500 秒，从命令面板打开“时间标记与导出”。方向键应逐枚选择且不跳转，列表聚焦时按回车定位。仅选第二枚时，复制 Markdown 核对 `Marker 2` 与媒体摘要，另存 FFmetadata 仅有一个 `START=8500`。选全部后应有两个 8500 和一个 24500。取消时不创建文件，目标已存在时不得覆盖。另一窗已改标记时应拒绝旧操作。
-- [本机笔记与导出](ACCEPTANCE.md#m2-1f)。用含正常、缺失和损坏帧图的笔记导出至资料目录外的新 ZIP。将“未能导出的附件”中每条完整引用与 `note.json` 核对，缺失和损坏须可区分。返回后原文仍在。
+- [笔记窗口](ACCEPTANCE.md#m2-1f)。用含正常、缺失和损坏帧图的笔记导出至资料目录外的新 ZIP。将“未能导出的附件”中每条完整引用与 `note.json` 核对，缺失和损坏须可区分。返回后原文仍在。
 - [离线反馈](ACCEPTANCE.md#m4-2b)。确认文字和合成截图预览后，用同尺寸的另一张图替换原文件。取消导出，再次选择目录。`iris-feedback.zip` 应仅含 `iris-feedback.txt` 和 `screenshot.png`，文字与可见像素均应匹配先前预览。显式保存草稿，重启后只可恢复作者原文，不能恢复截图或附加诊断的授权。
 
 ### 受控流媒体、音频路由、指针手势与远端图库
@@ -485,7 +485,7 @@ python3 -B tests/probes/learning/replay.py \
 
 [回放驱动](../tests/probes/learning/replay.py)先核对两包身份和四个摘要，再逐包在独立临时目录运行 `install_learning_fixture` 和 `offline_signed_learning_panel`。每次必须恰好通过指定用例，合计四次。交接归档被替换、用例零匹配或重复都应失败。将最后一行的两个选项及其值换成 `--inputs-only` 仅核对输入，结果应为 `runtime_executed=false` 和 `tests_passed=0`。
 
-在空闲且解锁的 Windows 测试桌面，使用同一源码构建带 `devtools` 的 Iris。先运行 `python -B tests/probes/learning/windows.py --bin "$player"`，确认缺包时拒绝调用，重开后没有新增笔记。再加上上文的 `--host-test` 和三个 `--notebook-*` 参数，使用独立核验的开发样包检查选择本地 SRT、授权摘录、定位和重开回查。任一输入缺失都不能把拒绝路径记作成功摘录。测试只用临时资料，本地 SRT 由探针生成，不验证语音识别。
+在空闲且解锁的 Windows 测试桌面，使用同一源码构建带 `devtools` 的 Iris。先运行 `python -B tests/probes/learning/windows.py --bin "$player"`，确认缺包时拒绝调用。再加上上文的 `--host-test` 和三个 `--notebook-*` 参数，使用独立核验的开发样包检查选择本地 SRT、授权摘录和定位。笔记在重启后能否读回不在此探针内，需在笔记窗口另行验收。任一输入缺失都不能把拒绝路径记作成功摘录。测试只用临时资料，本地 SRT 由探针生成，不验证语音识别。
 
 临时材料不进入普通版信任源。真实来源、普通版安装与授权、三端实窗操作、跨插件追加和卸载后作品恢复仍按验收表另测。
 
@@ -856,7 +856,6 @@ python3 -B scripts/test-photo-culling.py --bin target/debug/iris
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --preset-guard target/473-examples/example.virtual-audio.irisplugin
 python3 -B scripts/test-panel-windows.py --bin target/debug/iris --examples target/473-examples
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
-python3 -B scripts/test-study-window.py --bin target/debug/iris
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --catalog-navigation target/473-examples/example.virtual-audio.irisplugin
 ```
 
@@ -1048,7 +1047,7 @@ cargo build --locked -p iris --features iris/devtools
 
 ## 学习笔记与语音端点
 
-按[笔记指南](PLUGIN_STUDY.md)构建本地 devtools 本体，无需安装插件，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+以下是旧版内置笔记的实测记录。所用脚本 `test-study-window.py` 只适用于旧界面，已随之删除，可在[主线基准](https://github.com/Alpenl/iris/tree/a0453e73/scripts)查看。新的笔记窗口没有对应的实窗脚本，三个平台均未验证。
 
 macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。2026-12-25 已在 Windows 11 Build 26300（`3840×2160 @ 175% DPI`）补跑固定响应模式并修复 175% 分数 DPI 图像题注 `clamp` 崩溃与 devtools 选区工具栏探针过期坐标（`test-study-window.py` 全量通过：`10 keys 47.7 ms`、`wheel 26.1 ms`、`extra layouts 0`），详见下文 [2026-12-25 Windows 11 综合验收](#2026-12-25-windows-11-175-dpi-综合验收与缺陷收口350--353--259--269)。未验证线上模型、中文识别准确率与 Windows 本地 PocketSphinx `--recognize`。
 

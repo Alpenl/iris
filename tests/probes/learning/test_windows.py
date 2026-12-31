@@ -15,7 +15,7 @@ import zipfile
 import windows as probe
 
 
-STAGES = ("deny", "empty", "install", "pick", "reopen")
+STAGES = ("deny", "install", "pick")
 
 
 def transcript(pid, stage):
@@ -79,8 +79,6 @@ class ObservationTests(unittest.TestCase):
                       "选择本地转写 SRT", "Test-IrisRetired 'jump'", "chapter.srt", "ReadOnly"):
             self.assertIn(guard, pick)
         self.assertLess(pick.index("Press-Study 'study-save'"), pick.index("Press-Study 'study-srt-jump'"))
-        self.assertIn("Expected-Quote", probe.helper("reopen"))
-        self.assertIn("当前媒体笔记  1 / 1", probe.helper("reopen"))
         with patch.object(probe.library, "PICKER_API", ""):
             with self.assertRaises(RuntimeError):
                 probe.helper("pick")
@@ -168,7 +166,7 @@ class SessionTests(unittest.TestCase):
 
         def emit(path, name, root, env):
             self.assertEqual((path, name, root), (host, "install_learning_fixture", self.root))
-            self.assertEqual(self.events, ["deny", "empty"])
+            self.assertEqual(self.events, ["deny"])
             self.assertEqual(env["IRIS_LEARNING_SHA256"], digest)
             self.assertEqual(env["IRIS_LEARNING_WASM_SHA256"], sample.wasm_digest)
             out = Path(env["IRIS_LEARNING_FIXTURE_DIR"])
@@ -200,9 +198,9 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(env["IRIS_UIA_PID"], str(pid))
             self.assertEqual(env["IRIS_UIA_PRIOR"], "7123" if stage == "pick" else "0")
             self.assertEqual(env["IRIS_UIA_CLIP"], sha256((cwd / "media/clip.y4m").read_bytes()).hexdigest())
-            if stage in ("deny", "empty"):
+            if stage == "deny":
                 self.assertFalse((self.fixture / "trust").exists())
-            if stage in ("install", "pick"):
+            else:
                 self.assertEqual(env["IRIS_UIA_ARCHIVE"].replace(" ", ""), digest)
                 self.assertEqual((cwd / "input/chapter.srt").read_bytes(), probe.SRT)
             if stage == "pick":
@@ -210,8 +208,6 @@ class SessionTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired("private contents", timeout)
                 if fault == "changed":
                     (cwd / "input/chapter.srt").write_bytes(b"replaced")
-            if stage == "reopen":
-                self.assertFalse((cwd / "input/chapter.srt").exists())
             if stage != "install":
                 self.players[-1].poll.return_value = self.players[-1].wait.return_value
             if stage == "install" and fault == "owner":
@@ -228,22 +224,22 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(host_run.call_count, int(notebook))
         self.assertFalse(self.root.exists())
 
-    def test_denial_and_clean_reopen_even_without_a_package(self):
+    def test_denial_runs_without_a_package(self):
         self.exercise(notebook=False)
-        self.assertEqual(self.events, ["deny", "empty"])
-        self.assertEqual(len(self.players), 2)
+        self.assertEqual(self.events, ["deny"])
+        self.assertEqual(len(self.players), 1)
 
-    def test_exact_local_fixture_same_live_window_and_new_process_for_history(self):
+    def test_exact_local_fixture_installs_and_picks_in_the_same_live_window(self):
         self.exercise()
         self.assertEqual(self.events, list(STAGES))
-        self.assertEqual(len(self.players), 4)
+        self.assertEqual(len(self.players), 2)
         for player in self.players:
             player.wait.assert_called_once_with(timeout=3)
             player.kill.assert_not_called()
 
     def test_failures_stop_before_another_action_and_suppress_raw_contents(self):
-        for fault, count in (("module", 0), ("import", 0), ("replaced", 2), ("owner", 3),
-                             ("timeout", 4), ("changed", 4), ("exit", 1)):
+        for fault, count in (("module", 0), ("import", 0), ("replaced", 1), ("owner", 2),
+                             ("timeout", 3), ("changed", 3), ("exit", 1)):
             with self.subTest(fault=fault):
                 with self.assertRaises((ValueError, RuntimeError)) as error:
                     self.exercise(fault=fault)

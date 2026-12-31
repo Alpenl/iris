@@ -84,6 +84,19 @@ class LayerBoundaryTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, f"{owner} missing required.*{dep['name']}"):
                             checks.check_workspace_edges(self.packages)
 
+    def test_the_editor_may_use_native_ui_but_no_iris_package(self):
+        pkg = self.packages["iris-editor"]
+        with patch.dict(pkg, dependencies=[dict(name="gpui")]):
+            checks.check_workspace_edges(self.packages)
+        # Unlisted names count too, so a crate added later cannot slip through.
+        for target in sorted({"iris-import", "iris-future"} | EXPECTED_EDGES.keys() - {"iris-editor"}):
+            for kind in (None, "dev", "build"):
+                edge = dict(name=target, kind=kind)
+                with self.subTest(target=target, kind=kind), patch.dict(pkg, dependencies=[dict(name="gpui"), edge]):
+                    with self.assertRaisesRegex(AssertionError, f"{target}.*iris-editor forbidden workspace|"
+                                                f"iris-editor forbidden workspace.*{target}"):
+                        checks.check_workspace_edges(self.packages)
+
     def test_headless_adapters_do_not_import_each_other_or_a_desktop(self):
         for owner in ("iris-data", "iris-script", "iris-plugin-host", "iris-cli", "iris-updater", "iris-pdf-worker"):
             tree = f"{owner} v0.0.67\n" + "".join(f"|-- {dep} v0.0.1\n" for dep in sorted(EXPECTED_EDGES[owner]))

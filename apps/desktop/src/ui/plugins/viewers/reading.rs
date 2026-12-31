@@ -89,8 +89,8 @@ impl Control {
             Forget => ("viewer-reading-forget", "清除书签", "Clear bookmark"),
             Annotate => (
                 "viewer-reading-annotate",
-                "转到本机笔记批注",
-                "Annotate in local notes",
+                "引用到新笔记",
+                "Quote in a new note",
             ),
             ExportSummary => (
                 "viewer-reading-export-summary",

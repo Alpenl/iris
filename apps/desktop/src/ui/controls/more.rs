@@ -284,7 +284,7 @@ impl Desktop {
             Item::Subtitles => self.show_subtitles(self.subtitle_owner(), window, cx),
             Item::Audio => self.show_audio(window, cx),
             Item::Speed => self.show_speed(owner, window, cx),
-            Item::Notes => self.begin_notes(window, cx),
+            Item::Notes => self.open_notes(window, cx),
             Item::Color => self.begin_color(window, cx),
             Item::Decode => self.begin_decode(window, cx),
             _ => {

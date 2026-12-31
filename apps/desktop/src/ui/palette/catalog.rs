@@ -320,8 +320,8 @@ impl Item {
                 "time markers chapters copy export markdown ffmetadata 逐枚 章节 复制 跳转",
             ),
             Self::Notes => (
-                "本机笔记与导出".into(),
-                "notes media history draft edit export 作品 随手记 媒体笔记 历史 草稿 编辑",
+                "笔记".into(),
+                "notes markdown media history draft edit window dock right split preview insert time frame caption photo point link jump recover original export 作品 随手记 媒体笔记 历史 草稿 编辑 独立窗口 贴右侧 分屏 预览 插入 时间 画面 字幕 图片位置 链接 点时间跳转 找回原文 导出",
             ),
             Self::Sources => ("浏览 WebDAV 来源".into(), "browse webdav source"),
             Self::Feed => ("浏览合成信息流".into(), "browse sample feed"),
@@ -361,7 +361,7 @@ impl Item {
             Self::Plugins => "Plugin center".into(),
             Self::Resume(choice) => choice.label(true),
             Self::TimeMarkers => "Time markers and export".into(),
-            Self::Notes => "Local notes and export".into(),
+            Self::Notes => "Notes".into(),
             Self::PhotoMarks => "Current photo rating and color label".into(),
             Self::Sources => "Browse WebDAV sources".into(),
             Self::Feed => "Browse sample feed".into(),
@@ -855,7 +855,13 @@ mod tests {
                     profile,
                     ..Menu::default()
                 };
-                for query in ["媒体笔记 导出", "notes export", "草稿"] {
+                for query in [
+                    "媒体笔记 导出",
+                    "notes export",
+                    "草稿",
+                    "点时间跳转",
+                    "dock right",
+                ] {
                     let rows = results(
                         menu,
                         Page::Commands,

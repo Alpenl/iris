@@ -1355,7 +1355,7 @@ fn schedule_dev_snapshot(
                         "plugins" => view.begin_plugins(window, cx),
                         "sources" => view.begin_sources(window, cx),
                         "feed" => view.begin_feed(window, cx),
-                        "notes" => view.begin_notes(window, cx),
+                        "notes" => view.open_notes(window, cx),
                         "details" => view.begin_details(window, cx),
                         "study" => {
                             let _ = view.begin_study(window, cx);

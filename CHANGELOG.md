@@ -4,12 +4,21 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+### 笔记
+
+- 笔记改用独立窗口，也可以贴在播放器右侧，取代原来的对话框。编辑和预览可以分屏。
+- 可以插入当前时间、画面、字幕和图片位置，点击后回到视频、音频或图片的对应位置。从媒体也能查看提到它的笔记。
+- 停用插件不影响笔记。附件缺失或媒体无法关联时保留引用并提示，不会换成名字相似的文件。
+
 ### 许可
 
 - Iris 改为只按 MIT 许可发布。此前已发布的版本仍可按 MIT 或 Apache-2.0 使用。
 
 ### English
 
+- Notes now open in their own window, or docked to the right of the player, replacing the old dialog. Editing and preview can be shown side by side.
+- Insert the current time, frame, caption or a point in a photo, then click it to return to that place in the video, audio or photo. You can also see which notes mention the open file.
+- Notes work with every plugin disabled. Missing attachments and unmatched media keep their references and show a notice. Iris never substitutes a file with a similar name.
 - Iris is now released under the MIT License only. Versions already published remain available under MIT or Apache-2.0.
 
 ## [v0.0.67] — 2026-12-28
