@@ -34,9 +34,9 @@ use super::{
 };
 use catalog::{ControlKind, SearchHit, SearchTarget, SettingId, SettingSpec, SubpageLink};
 use gpui::{
-    AccessibleAction, AnyElement, App, Bounds, Context, Div, Entity, FontWeight, KeyDownEvent,
-    MouseButton, RenderImage, Role, ScrollHandle, SharedString, Stateful, Subscription, Task,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    AccessibleAction, AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, RenderImage, Role, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use iris_data::{
     backup::BackupSections,
@@ -131,6 +131,8 @@ pub(in crate::ui) struct SettingsWindow {
     actions: SettingsActions,
     appearance: Appearance,
     nav: JumpState,
+    /// Where keys go while no control has the focus.
+    focus: FocusHandle,
     search: Entity<SingleLine>,
     _search_watch: Subscription,
     query: String,
@@ -178,12 +180,16 @@ impl SettingsWindow {
         let mono_font_input = cx.new(|cx| font_line_entity(english, &mono_init, cx));
         let sub_font_input = cx.new(|cx| font_line_entity(english, &sub_init, cx));
 
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+
         let preview_scene = preview::build_preview_scene();
         Self {
             state: initial,
             actions,
             appearance,
             nav: JumpState::default(),
+            focus,
             search,
             _search_watch: search_watch,
             query: String::new(),
@@ -1826,6 +1832,7 @@ impl Render for SettingsWindow {
                 self.appearance.ui_font_name().to_owned(),
             ))
             .text_size(t.text_md)
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_root_key))
             .children(titlebar)
             .child(
