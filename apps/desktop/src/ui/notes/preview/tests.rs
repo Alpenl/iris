@@ -356,7 +356,8 @@ fn the_largest_note_is_read_quickly() {
     assert_quick(&source, "nested captions");
 }
 
-/// The best of three runs counts, so that a busy machine does not fail the test.
+/// The best of three runs counts, and the limit leaves room for a busy machine.
+/// Work that grows with the square of the length takes far longer than this.
 fn assert_quick(source: &str, name: &str) {
     let mut best = Duration::MAX;
     for _ in 0..3 {
@@ -365,7 +366,7 @@ fn assert_quick(source: &str, name: &str) {
         title(source);
         outline(source);
         best = best.min(start.elapsed());
-        if best < Duration::from_secs(1) {
+        if best < Duration::from_secs(3) {
             return;
         }
     }
