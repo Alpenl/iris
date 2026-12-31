@@ -95,6 +95,9 @@ impl Panel {
     }
 }
 
+/// Room that the controls need next to a panel over the picture.
+const DOCK_MIN_W: f32 = 480.;
+
 pub(super) struct Gallery {
     /// The bars lie on the picture, so this panel does as well.
     pub(super) over_picture: bool,
@@ -381,6 +384,33 @@ impl Gallery {
             floating,
             self.rows.compact,
         )
+    }
+
+    /// Whether a panel stands at a side of the window, up to its top.
+    pub(super) fn beside(&self, window: &Window) -> bool {
+        self.panel.is_some() && self.layout(window).mode != Mode::Bottom
+    }
+
+    /// Width that a panel over the picture takes from floating controls, if
+    /// it leaves them enough room.
+    pub(super) fn dock_sides(&self, window: &Window) -> [f32; 2] {
+        let mut sides = [0.; 2];
+        if self.panel.is_some() {
+            let layout = self.layout(window);
+            let left = f32::from(window.viewport_size().width) - layout.width;
+            if layout.mode == Mode::Side && left >= DOCK_MIN_W {
+                sides[usize::from(self.dock.right)] = layout.width;
+            }
+        }
+        sides
+    }
+
+    /// The panel or filmstrip reaches the lower edge where the controls float.
+    pub(super) fn above_dock(&self, window: &Window) -> bool {
+        self.strip.is_some()
+            || (self.panel.is_some()
+                && self.insets(window) == [0.; 2]
+                && self.dock_sides(window) == [0.; 2])
     }
 
     /// Shared by rendering and the photo viewport's pointer conversion.

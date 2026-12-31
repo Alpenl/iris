@@ -490,6 +490,7 @@ impl Render for SingleLine {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                            crate::ui::window_drag::keep_press();
                             window.focus(&view.focus, cx);
                             if view.draft.mark.is_none()
                                 && let Some(index) = view.index(event.position)

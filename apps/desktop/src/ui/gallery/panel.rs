@@ -535,7 +535,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .w(px(layout.width))
-            .bottom_0()
+            .bottom(px(self.dock_clearance(window)))
             .bg(floating_bg)
             .font_family(t.font_ui)
             .text_color(t.text)

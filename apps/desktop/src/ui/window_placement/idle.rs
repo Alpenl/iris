@@ -15,6 +15,8 @@ pub struct Zones {
     pub window: f32,
     pub header: f32,
     pub dock: f32,
+    /// Another panel lies under the pointer and keeps the lower edge.
+    pub covered: bool,
 }
 
 #[derive(Default)]
@@ -62,7 +64,7 @@ impl Idle {
         let away = self.rested || !self.inside;
         Hidden {
             header: away || y > zones.header,
-            dock: away || y < zones.window - zones.dock,
+            dock: away || zones.covered || y < zones.window - zones.dock,
         }
     }
 }
@@ -76,6 +78,7 @@ mod tests {
         window: 600.,
         header: 32.,
         dock: 90.,
+        covered: false,
     };
     const NONE: Hidden = Hidden {
         header: true,
@@ -97,6 +100,11 @@ mod tests {
         assert!(!top.header && top.dock);
         let bottom = idle.hidden(590., ZONES);
         assert!(bottom.header && !bottom.dock);
+        let covered = Zones {
+            covered: true,
+            ..ZONES
+        };
+        assert_eq!(idle.hidden(590., covered), NONE);
     }
 
     #[test]

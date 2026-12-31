@@ -91,10 +91,6 @@ impl Photo {
     }
 
     /// The pointer is moving a zoomed picture inside the window.
-    pub(super) fn dragging(&self) -> bool {
-        self.drag.is_some()
-    }
-
     pub(super) fn button_focused(&self, window: &Window) -> bool {
         self.grid.as_ref().is_some_and(|g| g.focused(window))
             || self.frame.as_ref().is_some_and(|frame| {
@@ -302,6 +298,7 @@ impl Desktop {
                             cx.stop_propagation();
                         }
                     } else if movable {
+                        crate::ui::window_drag::keep_press();
                         view.photo.drag = Some(at);
                         cx.notify();
                     }

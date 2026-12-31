@@ -80,6 +80,7 @@ impl Desktop {
                     let Some(panel) = &mut view.gallery.panel else {
                         return;
                     };
+                    crate::ui::window_drag::keep_press();
                     panel.preview = false;
                     window.focus(&panel.grip, cx);
                     let layout = view.gallery.layout(window);

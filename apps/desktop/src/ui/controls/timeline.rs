@@ -334,6 +334,7 @@ impl Desktop {
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     if view.timeline_range() == Some(range) && on_slider(event.position, down.get())
                     {
+                        crate::ui::window_drag::keep_press();
                         window.focus(&view.timeline.focus, cx);
                         if let Some(tracking) = &mut view.tracking {
                             tracking.interrupt();

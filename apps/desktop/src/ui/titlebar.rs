@@ -1,5 +1,8 @@
 //! The host title bar: window lights and pin, sidebar, file name and settings.
-use super::{Desktop, kit};
+use super::{
+    Desktop, kit,
+    window_drag::{grip_window, pull_window},
+};
 use crate::platform::{
     self,
     window_placement::{self as native, WindowLight},
@@ -7,12 +10,12 @@ use crate::platform::{
 use crate::startup;
 use gpui::{
     AccessibleAction, App, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
-    MouseMoveEvent, Pixels, Point, Rgba, Role, Stateful, Window, WindowControlArea, WindowId, div,
-    linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    MouseMoveEvent, Rgba, Role, Stateful, Window, WindowControlArea, div, linear_color_stop,
+    linear_gradient, prelude::*, px, rgb,
 };
 use iris_app::shortcuts::Command as ShortcutCommand;
 use kit::{Glyph, ThemeTokens, icons};
-use std::{cell::Cell, time::Instant};
+use std::time::Instant;
 
 /// AppKit's own spacing between the last light and the first control.
 const LIGHTS_GAP: f32 = 12.;
@@ -24,14 +27,8 @@ const CAPTION_WIDTH: f32 = 40.;
 const CAPTION_ICON: f32 = 11.;
 /// The top edge of a restored window stays available for resizing.
 const RESIZE_EDGE: f32 = 4.;
-/// Pointer movement before initiating a macOS titlebar drag.
-const DRAG_THRESHOLD: f32 = 4.;
 const LIGHT_GROUP: &str = "pin-light";
 const CAPTION_GROUP: &str = "caption";
-
-thread_local! {
-    static PENDING_DRAG: Cell<Option<(WindowId, Point<Pixels>)>> = const { Cell::new(None) };
-}
 
 /// One rollover shared by the native lights and the pin.
 #[derive(Default)]
@@ -92,14 +89,6 @@ impl LightHover {
     }
 }
 
-fn clear_pending_drag(id: WindowId) {
-    PENDING_DRAG.with(|slot| {
-        if slot.get().is_some_and(|(owner, _)| owner == id) {
-            slot.set(None);
-        }
-    });
-}
-
 /// Fill from top to bottom, then the rim, sampled from the native lights.
 fn light_colors(flat: bool, dark: bool, active: bool) -> [Rgba; 3] {
     match (flat, dark, active) {
@@ -123,36 +112,13 @@ pub(super) fn drag_region(area: Stateful<Div>, window: &Window) -> Stateful<Div>
             v.child(caption_area(WindowControlArea::Drag, window))
         });
     }
-    let id = window.window_handle().window_id();
-    area.on_mouse_down(MouseButton::Left, move |event, window, _| {
+    area.on_mouse_down(MouseButton::Left, |event, window, _| {
         if event.click_count >= 2 {
-            clear_pending_drag(id);
             window.titlebar_double_click();
-        } else {
-            PENDING_DRAG.with(|slot| slot.set(Some((id, event.position))));
         }
+        grip_window(event, window);
     })
-    .on_mouse_move(move |event: &MouseMoveEvent, window, _| {
-        if event.pressed_button != Some(MouseButton::Left) {
-            clear_pending_drag(id);
-            return;
-        }
-        let origin = PENDING_DRAG.with(|slot| slot.get());
-        let Some((owner, start)) = origin else {
-            return;
-        };
-        if owner != id {
-            return;
-        }
-        let dx = f32::from(event.position.x - start.x);
-        let dy = f32::from(event.position.y - start.y);
-        if dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD {
-            clear_pending_drag(id);
-            window.start_window_move();
-        }
-    })
-    .on_mouse_up(MouseButton::Left, move |_, _, _| clear_pending_drag(id))
-    .on_mouse_up_out(MouseButton::Left, move |_, _, _| clear_pending_drag(id))
+    .on_mouse_move(|event: &MouseMoveEvent, window, cx| pull_window(event, window, cx))
 }
 
 fn caption_area(area: WindowControlArea, window: &Window) -> Div {

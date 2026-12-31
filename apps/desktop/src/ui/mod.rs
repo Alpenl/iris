@@ -52,6 +52,7 @@ mod study;
 mod subtitles;
 mod titlebar;
 mod video;
+mod window_drag;
 mod window_placement;
 mod windows;
 mod workspaces;
@@ -1829,7 +1830,7 @@ impl Render for Desktop {
         };
         let clock_pill = self.render_fullscreen_clock(window, a, t, cx);
         let stage = self
-            .stage_gestures(stage, window, cx)
+            .stage_gestures(stage, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .children(clock_pill)
             .when(video_canvas, |v| v.child(self.subtitle_lines(window)))
@@ -1863,10 +1864,11 @@ impl Render for Desktop {
             (!hidden.dock).then(|| {
                 let dock = self.render_photo_dock(window, cx);
                 if over_picture {
+                    let [left, right] = self.gallery.dock_sides(window);
                     div()
                         .absolute()
-                        .left_0()
-                        .right_0()
+                        .left(px(left))
+                        .right(px(right))
                         .bottom_0()
                         .occlude()
                         .child(dock)

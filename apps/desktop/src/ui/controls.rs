@@ -564,7 +564,8 @@ impl Desktop {
 
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
-        let width = f32::from(window.viewport_size().width) - left - right;
+        let [over_left, over_right] = self.gallery.dock_sides(window);
+        let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
         let width = if self.dock_floats(window) {
             width.min(FLOATING_DOCK_MAX_W)
         } else {
@@ -765,6 +766,7 @@ impl Desktop {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            crate::ui::window_drag::keep_press();
                             if available(view)
                                 && let Some(progress) =
                                     fraction(event.position.x, down_bounds.get())
@@ -1684,10 +1686,11 @@ impl Desktop {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(timeline)
                 .child(footer);
+            let [left, right] = self.gallery.dock_sides(window);
             div()
                 .absolute()
-                .left_0()
-                .right_0()
+                .left(px(left))
+                .right(px(right))
                 .bottom(px(8.))
                 .px(px(12.))
                 .flex()

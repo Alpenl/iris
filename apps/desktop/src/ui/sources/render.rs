@@ -404,6 +404,7 @@ impl Render for AuthField {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _: &MouseDownEvent, window, cx| {
+                            crate::ui::window_drag::keep_press();
                             window.focus(&view.focus, cx);
                             cx.stop_propagation();
                         }),

@@ -386,7 +386,7 @@ impl Desktop {
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(12.))
+            .bottom(px(12. + self.dock_clearance(window)))
             .flex()
             .justify_center()
             .child(

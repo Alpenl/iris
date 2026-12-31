@@ -110,6 +110,32 @@ pub(super) fn align_lights(window: &Window, height: f32) {
     }
 }
 
+/// GPUI 0.3 holds its window lock across this AppKit call, and the move
+/// notifications inside it wait for the same lock. Call AppKit directly.
+pub(super) fn drag(window: &Window) {
+    const LEFT_DOWN: usize = 1;
+    const LEFT_DRAGGED: usize = 6;
+    let Ok(view) = view(window) else {
+        return;
+    };
+    // SAFETY: Main thread. The retained window outlives a nested event loop,
+    // and AppKit accepts only a left press or drag of this same window.
+    unsafe {
+        let win: *mut Object = msg_send![*view, window];
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        let event: *mut Object = msg_send![app, currentEvent];
+        if win.is_null() || event.is_null() {
+            return;
+        }
+        let kind: usize = msg_send![event, type];
+        let source: *mut Object = msg_send![event, window];
+        if matches!(kind, LEFT_DOWN | LEFT_DRAGGED) && source == win {
+            let win = StrongPtr::retain(win);
+            let _: () = msg_send![*win, performWindowDragWithEvent: event];
+        }
+    }
+}
+
 pub(super) fn show_lights(window: &Window, visible: bool) {
     let Ok(view) = view(window) else {
         return;

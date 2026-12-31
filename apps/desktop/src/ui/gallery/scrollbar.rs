@@ -64,6 +64,7 @@ impl UniformListDecoration for Scrollbar {
                     let Some(panel) = &mut view.gallery.panel else {
                         return;
                     };
+                    crate::ui::window_drag::keep_press();
                     panel.preview = false;
                     window.focus(&panel.list, cx);
                     let pointer = f32::from(event.position.y);

@@ -3,9 +3,10 @@
 use super::geometry::{Next, Pin};
 use super::idle::{Hidden, Zones};
 use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
+use crate::ui::window_drag::{PULLED, grip_window, pull_window};
 use gpui::{
-    Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Styled, Window, canvas, px,
+    Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window, canvas, px,
 };
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
@@ -333,7 +334,26 @@ impl Desktop {
             } else {
                 0.
             };
-            timeline + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP
+            // The photo controls lie flush with the lower edge.
+            let gap = if self.player.state().still_image {
+                0.
+            } else {
+                crate::ui::kit::FLOAT_GAP
+            };
+            timeline + f32::from(t.dock_h) + gap
+        } else {
+            0.
+        }
+    }
+
+    /// Height that a panel or filmstrip leaves to the controls below it.
+    pub(in crate::ui) fn dock_clearance(&self, window: &Window) -> f32 {
+        let shown = matches!(
+            self.player.phase(),
+            Phase::Playing | Phase::Paused | Phase::Ended
+        );
+        if shown && self.gallery.above_dock(window) {
+            self.floating_dock(window)
         } else {
             0.
         }
@@ -348,8 +368,8 @@ impl Desktop {
             a.label("已恢复窗口边框", "Window frame restored")
         } else {
             a.label(
-                "无边框窗口：移到上下边缘显示按钮，拖动画面移动窗口",
-                "Frameless: point at the top or bottom edge for controls, drag the picture to move",
+                "无边框窗口：移到上下边缘显示按钮，按住任意位置拖动窗口",
+                "Frameless: point at the top or bottom edge for controls, drag anywhere to move",
             )
         });
         // Keep the picture where it is and give the bars their own room back.
@@ -503,14 +523,24 @@ impl Desktop {
         } else {
             0.
         };
-        self.placement.chrome.hidden(
-            f32::from(window.mouse_position().y),
+        let pointer = window.mouse_position();
+        let [left, right] = self.gallery.dock_sides(window);
+        let width = f32::from(window.viewport_size().width);
+        let x = f32::from(pointer.x);
+        let mut hidden = self.placement.chrome.hidden(
+            f32::from(pointer.y),
             Zones {
                 window: f32::from(window.viewport_size().height),
                 header: f32::from(t.titlebar_h) + self.input_bar_height(),
                 dock: timeline + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP + DOCK_REACH,
+                covered: x < left || x > width - right,
             },
-        )
+        );
+        // A side panel stands below the title bar and must not jump under the
+        // pointer. What lies above the controls must not either.
+        hidden.header &= !self.gallery.beside(window);
+        hidden.dock &= !self.gallery.above_dock(window);
+        hidden
     }
 
     /// Record what this frame draws, so that a pointer event repaints only
@@ -529,17 +559,26 @@ impl Desktop {
             |_, _, _| (),
             move |_, (), window, _| {
                 let [moved, released] = [view.clone(), view.clone()];
+                // Any press may move the window. What needs the drag for
+                // itself takes the press back when it gets the event.
+                window.on_mouse_event(|event: &MouseDownEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture {
+                        grip_window(event, window);
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let pressed = event.pressed_button.is_some();
                         let at = Some(event.position);
                         let _ = moved
                             .update(cx, |view, cx| view.pointer_moved(at, pressed, window, cx));
+                        pull_window(event, window, cx);
                     }
                 });
                 // The pointer may stay where a drag ended.
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
+                    // A pulled window keeps its bars until the pointer moves again.
+                    if phase == DispatchPhase::Capture && event.position != PULLED {
                         let at = Some(event.position);
                         let _ = released
                             .update(cx, |view, cx| view.pointer_moved(at, false, window, cx));

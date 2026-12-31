@@ -110,10 +110,11 @@ pub(crate) fn hover_lights(window: &Window, inside: bool) {
 
 /// Continue a pressed pointer as a window move. Call it from a mouse event.
 pub(crate) fn drag(window: &Window) {
+    #[cfg(target_os = "macos")]
+    macos::drag(window);
     #[cfg(target_os = "windows")]
     windows::drag(window);
-    // GPUI's Win32 window does not implement this request.
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     window.start_window_move();
 }
 
