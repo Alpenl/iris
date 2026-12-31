@@ -21,7 +21,7 @@ spec.loader.exec_module(checks)
 # Keep this independent of Cargo.toml and the gate. The updater has its own
 # executable. No direct desktop -> updater edge or import tool is wired yet.
 EXPECTED_EDGES = {
-    "iris": {"iris-app", "iris-base", "iris-media", "iris-data", "iris-plugin-host", "iris-updater"},
+    "iris": {"iris-app", "iris-base", "iris-media", "iris-data", "iris-editor", "iris-plugin-host", "iris-updater"},
     "iris-app": {"iris-core", "iris-base"},
     "iris-core": set(),
     "iris-media": {"iris-core", "iris-base", "iris-mpv"},

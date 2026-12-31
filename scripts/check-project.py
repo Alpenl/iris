@@ -1152,7 +1152,7 @@ TREE_OPTIONS = [
 # Only edges already wired in the desktop are mandatory. See the direct
 # dependency table at the start of docs/ARCHITECTURE.md, not the frozen graph.
 HOST_EDGES = {
-    "iris": {"iris-app", "iris-media", "iris-base", "iris-data", "iris-plugin-host", "iris-updater"},
+    "iris": {"iris-app", "iris-media", "iris-base", "iris-data", "iris-editor", "iris-plugin-host", "iris-updater"},
     "iris-app": {"iris-core", "iris-base"},
     "iris-core": set(),
     "iris-media": {"iris-base", "iris-core", "iris-mpv"},

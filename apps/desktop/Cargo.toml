@@ -13,6 +13,7 @@ devtools = ["dep:block2"]
 iris-app = { path = "../../crates/iris-app" }
 iris-base = { path = "../../crates/iris-base" }
 iris-media = { path = "../../crates/iris-media" }
+iris-editor = { path = "../../crates/iris-editor" }
 iris-data = { path = "../../crates/iris-data" }
 iris-plugin-host = { path = "../../crates/iris-plugin-host" }
 iris-updater = { path = "../../crates/iris-updater" }

@@ -2725,6 +2725,7 @@ dependencies = [
  "iris-app",
  "iris-base",
  "iris-data",
+ "iris-editor",
  "iris-media",
  "iris-plugin-host",
  "iris-updater",

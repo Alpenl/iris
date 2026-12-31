@@ -207,6 +207,41 @@ impl fmt::Display for TimeLink {
     }
 }
 
+/// A numbered place on a photo, in ten-thousandths of its width and height.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointLink {
+    pub x: u16,
+    pub y: u16,
+    pub media: String,
+}
+
+impl PointLink {
+    pub const UNIT: u16 = 10_000;
+
+    pub fn parse(fragment: &str) -> Option<Self> {
+        let (at, media) = fragment.strip_prefix("#p=")?.split_once("&media=")?;
+        let (x, y) = at.split_once(',')?;
+        let part = |raw: &str| {
+            raw.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| raw.parse::<u16>().ok())
+                .flatten()
+                .filter(|v| *v <= Self::UNIT)
+        };
+        valid_digest(media).then_some(Self {
+            x: part(x)?,
+            y: part(y)?,
+            media: media.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for PointLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#p={},{}&media={}", self.x, self.y, self.media)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorLabel {
     Red,

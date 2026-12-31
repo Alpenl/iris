@@ -34,6 +34,7 @@ mod jump;
 mod kit;
 mod lyrics;
 mod media_keys;
+mod notes;
 mod output;
 mod palette;
 mod photo;
@@ -165,6 +166,7 @@ pub(crate) struct Desktop {
     script_panel: Option<plugins::ScriptPanel>,
     script_bookmarks: Vec<std::time::Duration>,
     study: study::Study,
+    notes: notes::Capture,
     #[cfg(feature = "devtools")]
     plugin_examples: Option<Entity<plugins::PluginCenter>>,
     plugins: Option<plugins::Panel>,
@@ -346,6 +348,7 @@ impl Desktop {
             script_panel: None,
             script_bookmarks: Vec::new(),
             study: Default::default(),
+            notes: Default::default(),
             #[cfg(feature = "devtools")]
             plugin_examples: None,
             plugins: None,
