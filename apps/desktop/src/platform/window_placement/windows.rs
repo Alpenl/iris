@@ -4,10 +4,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITORINFO},
+    UI::Input::KeyboardAndMouse::ReleaseCapture,
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetClientRect, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
-        IsIconic, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-        WS_EX_TOPMOST,
+        GWL_EXSTYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTCAPTION, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsIconic, IsWindow, PostMessageW, SC_MOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_SYSCOMMAND, WS_EX_TOPMOST,
     },
 };
 
@@ -55,6 +56,20 @@ pub(super) fn workspace(window: &Window, mut work: Bounds<Pixels>) -> Option<Bou
     work.size.width -= px((b.left + b.right) as f32 / dpi);
     work.size.height -= px((b.top + b.bottom) as f32 / dpi);
     Some(work)
+}
+
+pub(super) fn drag(window: &Window) {
+    // SC_MOVE with the caption hit code starts the system's own move loop.
+    const DRAG_MOVE: usize = SC_MOVE as usize | HTCAPTION as usize;
+    let Ok(hwnd) = handle(window) else {
+        return;
+    };
+    // SAFETY: The live GPUI window belongs to this thread. The message is
+    // posted, so the modal loop starts after GPUI has released its borrow.
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_SYSCOMMAND, DRAG_MOVE, 0);
+    }
 }
 
 fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Apply {

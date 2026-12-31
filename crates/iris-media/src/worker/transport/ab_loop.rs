@@ -272,7 +272,7 @@ mod tests {
         current.has_frame = false;
         current.no_video = true;
         current.state.paused = true;
-        current.property("track-list", Value::AudioTracks(vec![3, 17]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
         current.property("aid", Value::Str("3".into()));
         current
     }
@@ -286,7 +286,7 @@ mod tests {
         for (name, updated) in [
             ("aid", Value::Str("17".into())),
             ("aid", Value::Str("3".into())),
-            ("track-list", Value::AudioTracks(vec![3, 42])),
+            ("track-list", crate::worker::tests::audio_tracks(&[3, 42])),
             ("duration", Value::Double(15.)),
         ] {
             assert_eq!(r.start_loop(mark, &current, read), None);
@@ -301,7 +301,7 @@ mod tests {
         }
         let late = clock(r.last, 5.);
         assert_eq!(r.start_loop(mark, &current, read), None);
-        current.property("track-list", Value::AudioTracks(vec![3, 42]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 42]));
         assert_eq!(
             r.observe_loop(&mut current, &late, |_, _| panic!()),
             Ok(None)
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn reconfiguring_audio_does_not_discard_an_unchanged_video_clock() {
         let mut current = timed();
-        current.property("track-list", Value::AudioTracks(vec![3]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3]));
         current.property("aid", Value::Str("3".into()));
         let mut r = Receipts::default();
         assert_eq!(

@@ -133,16 +133,28 @@ impl LocalBatch {
     }
 }
 
+const VIDEO: [&str; 23] = [
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "asf", "ogv", "3gp", "3g2", "mts",
+    "m2ts", "ts", "mpg", "mpeg", "vob", "m2v", "y4m", "rm", "rmvb", "mxf",
+];
+
+/// A name that promises moving pictures. Playback still decides by content.
+pub fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| VIDEO.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 pub fn file_intent(path: &Path) -> OpenIntent {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
         return OpenIntent::Unknown;
     };
     match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "flv" | "wmv" | "asf" | "ogv" | "3gp"
-        | "3g2" | "mts" | "m2ts" | "ts" | "mpg" | "mpeg" | "vob" | "m2v" | "y4m" | "rm"
-        | "rmvb" | "mxf" | "mp3" | "m4a" | "m4b" | "aac" | "alac" | "flac" | "opus" | "ogg"
-        | "oga" | "wav" | "aif" | "aiff" | "wma" | "ac3" | "eac3" | "dts" | "ape" | "wv"
-        | "mka" => OpenIntent::Media,
+        ext if VIDEO.contains(&ext) => OpenIntent::Media,
+        "mp3" | "m4a" | "m4b" | "aac" | "alac" | "flac" | "opus" | "ogg" | "oga" | "wav"
+        | "aif" | "aiff" | "wma" | "ac3" | "eac3" | "dts" | "ape" | "wv" | "mka" => {
+            OpenIntent::Media
+        }
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "gif" | "tiff" | "tif" | "bmp"
         | "webp" | "avif" | "heic" | "heif" | "jxl" | "dng" | "cr2" | "nef" | "arw" => {
             OpenIntent::Image

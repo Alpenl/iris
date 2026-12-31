@@ -370,7 +370,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Send-IrisKey 39
         Test-IrisRange 'volume' 42 $false
         Test-IrisRange 'position' 1.5 $false
-        $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'subtitle-settings' '字幕与同步'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
 
         # The audio panel owns Return and Escape. Enabling gain is explicit,
@@ -388,7 +388,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Test-IrisRange 'volume' 42 $false
         Test-IrisRange 'volume' 137 $true
         $null = Get-IrisFocus 'volume' '音量' $false
-        $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'subtitle-settings' '字幕与同步'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         Send-IrisKey 13
         $panel = Get-IrisDialog
@@ -401,7 +401,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Test-IrisRange 'volume' 100 $false
         Test-IrisRange 'volume' 42 $true
         $null = Get-IrisFocus 'volume' '音量' $false
-        $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'subtitle-settings' '字幕与同步'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'more' '更多'
@@ -1456,7 +1456,7 @@ def validate(pid, output, *, m2=False):
         volume = "volume ControlType.Slider 音量 "
         level = volume + "0/42/100"
         speed = "speed-options ControlType.Button 播放速度设置 focus=True"
-        subtitles = "subtitle-settings ControlType.Button 外挂字幕与同步 focus=True"
+        subtitles = "subtitle-settings ControlType.Button 字幕与同步 focus=True"
         audio = "audio-settings ControlType.Button 音轨与音画同步 focus=True"
         panel = "dialog ControlType.Window 音轨与音画同步 background=hidden"
         boost = "audio-boost ControlType.Button 开启音量增益（上限 200%） focus=True"

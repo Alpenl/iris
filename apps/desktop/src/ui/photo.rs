@@ -13,7 +13,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
     ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
 };
-use iris_app::{LoadId, shortcuts::Command};
+use iris_app::{LoadId, QueueStep, shortcuts::Command};
 use iris_media::Frame;
 
 mod geometry;
@@ -22,6 +22,7 @@ struct Mounted {
     id: LoadId,
     source: [u32; 2],
     identity: FocusHandle,
+    steps: [FocusHandle; 2],
     buttons: [FocusHandle; 6],
 }
 
@@ -56,6 +57,8 @@ impl Photo {
             // Reuse the handles across redraws but never across loads, even
             // if the two images have the same dimensions and title.
             identity: cx.focus_handle(),
+            // The arrow keys already turn pages, so Tab starts at the zoom.
+            steps: std::array::from_fn(|_| cx.focus_handle()),
             buttons: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(i as isize + 1).tab_stop(true)
             }),
@@ -353,17 +356,20 @@ impl Desktop {
             && let Some(pos) = self.player.queue_order().position(|entry| entry == row)
         {
             has_left_counter = true;
-            toolbar = toolbar.child(
-                hstack(if compact { 4. } else { 6. })
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .px(px(if compact { 4. } else { 6. }))
-                    .font_family(t.font_mono)
-                    .text_size(t.text_sm)
-                    .child(div().text_color(t.text).child((pos + 1).to_string()))
-                    .child(div().text_color(t.text_faint).child("/"))
-                    .child(div().text_color(t.text_dim).child(queue_total.to_string())),
-            );
+            let [previous, next] = &frame.steps;
+            let count = hstack(if compact { 4. } else { 6. })
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(4.))
+                .font_family(t.font_mono)
+                .text_size(t.text_sm)
+                .child(div().text_color(t.text).child((pos + 1).to_string()))
+                .child(div().text_color(t.text_faint).child("/"))
+                .child(div().text_color(t.text_dim).child(queue_total.to_string()));
+            toolbar = toolbar
+                .child(self.step_dock_button(QueueStep::Previous, previous, cx))
+                .child(count)
+                .child(self.step_dock_button(QueueStep::Next, next, cx));
         }
         if self.details.embedded_sensor.is_some() {
             let (aria, badge) = embedded_preview_labels(a, frame.source);

@@ -14,7 +14,7 @@ const LOCKS: [&str; 2] = [".iris-instance.lock", ".iris-profile-restore.lock"];
 const LEGACY: &str = "# Synthetic subset of the a0453e73 settings writer\n\
     remember_window_size = false\nseek_step = 2.5\nresume_playback = false\n\
     simultaneous_playback = false\nfullscreen_hide_ms = 3400\n\
-    always_on_top_mode = while_playing\nfit_window_to_video = on\nopen_window_size = 150%\n\
+    always_on_top_mode = while_playing\nfit_window_to_video = on\nwindow_frame = frameless\nopen_window_size = 150%\n\
     privacy_mode = true\ntelemetry_enabled = true\ntelemetry_errors = true\n\
     plugin_developer_mode = true\nunknown.future = discarded=example\n\
     account_token = synthetic-only\n";
@@ -59,8 +59,8 @@ fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
     assert_eq!(plan.status(), Status::Ready);
     assert_eq!(plan.source(), source.canonicalize().unwrap());
     assert_eq!(plan.source_bytes(), LEGACY.len() as u64);
-    assert_eq!(plan.changes().len(), 8);
-    assert_eq!(plan.difference_count(), 8);
+    assert_eq!(plan.changes().len(), 9);
+    assert_eq!(plan.difference_count(), 9);
     assert_eq!(plan.omitted(), 6);
     assert_eq!(plan.current(), &Preferences::default());
     assert_eq!(original, contents(&source));
@@ -70,7 +70,7 @@ fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
     let settings = root.join("settings.toml");
     let stamp = iris_base::fs_util::FileStamp::read(&settings).unwrap();
     let text = fs::read_to_string(&settings).unwrap();
-    assert_eq!(text.lines().count(), 8);
+    assert_eq!(text.lines().count(), 9);
     assert_eq!(text.len(), expected_len);
     assert_eq!(plan.write_bytes(), 0);
     assert_eq!(contents(root).len(), before.len() + 1);
@@ -95,6 +95,7 @@ fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
             always_on_top_mode: "while_playing".to_owned(),
             open_window_size: "150%".to_owned(),
             fit_window_to_video: true,
+            frameless_window: true,
             fullscreen_hide_ms: 3400,
         }
     );

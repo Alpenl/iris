@@ -235,6 +235,8 @@ pub enum SubtitleAction {
     Swap,
     DelayByMs(i32),
     ResetDelay,
+    /// A subtitle track inside the file. Replaces the primary external one.
+    Embedded(Option<u32>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

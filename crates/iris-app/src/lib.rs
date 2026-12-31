@@ -16,7 +16,7 @@ pub mod shortcuts;
 pub mod transport_target;
 
 pub use feedback::{FeedbackError, FeedbackPreview};
-pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent};
+pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent, is_video};
 pub use queue::{PlaybackMode, QueueAction, QueueStep, playlist};
 
 pub use iris_core::{

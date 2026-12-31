@@ -10,6 +10,7 @@ pub(in crate::ui) struct AudioControls {
     pub(super) mute: FocusHandle,
     pub(super) volume_hover: bool,
     pub(super) settings: FocusHandle,
+    pub(in crate::ui) names: std::sync::Arc<[iris_media::TrackName]>,
     panel: Option<Rc<Panel>>,
 }
 
@@ -28,6 +29,7 @@ impl AudioControls {
             settings: cx.focus_handle().tab_index(5).tab_stop(true),
             mute: cx.focus_handle().tab_index(4).tab_stop(true),
             volume_hover: false,
+            names: Default::default(),
             panel: None,
         }
     }
@@ -277,10 +279,15 @@ impl Desktop {
         let rule = || (false, kit::menu_divider(t).into_any_element());
         let mut lines: Vec<MenuLine> = Vec::new();
 
+        let word = a.label("音轨", "Track");
+        let names = super::track_labels(&self.audio_controls.names, word, a);
         for (item, _) in &panel.rows {
             if let Item::Track(choice) = *item {
-                let label =
-                    SharedString::from(format!("{} {}", a.label("音轨", "Track"), choice.ordinal));
+                let label = names
+                    .get(choice.ordinal - 1)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{word} {}", choice.ordinal));
+                let label = SharedString::from(label);
                 let chosen = state.audio == Some(choice);
                 lines.extend(control(*item, label.clone()).map(|button| {
                     let line = kit::menu_choice(button, label, chosen, t);

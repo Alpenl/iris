@@ -22,6 +22,8 @@ pub(super) struct Subtitles {
     pub(super) automatic: Option<SubtitleTrack>,
     pub(super) snapshot: SubtitleSnapshot,
     pub(super) visible: bool,
+    /// The embedded track that the show/hide command switched off.
+    rested: Option<u32>,
     layout: layout::Layout,
     panel: Option<Rc<panel::Panel>>,
     reading: [Option<Task<()>>; 2],
@@ -36,6 +38,7 @@ impl Subtitles {
             automatic: None,
             snapshot: SubtitleSnapshot::default(),
             visible: true,
+            rested: None,
             layout: layout::Layout::default(),
             panel: None,
             reading: [None, None],
@@ -52,6 +55,7 @@ impl Subtitles {
         self.panel = None;
         self.snapshot = SubtitleSnapshot::default();
         self.visible = true;
+        self.rested = None;
         self.layout = layout::Layout::default();
     }
 
@@ -94,7 +98,9 @@ impl Desktop {
         if self.subtitle_owner() != Some(id) {
             return;
         }
-        if self.subtitles.snapshot.tracks != snapshot.tracks {
+        if self.subtitles.snapshot.tracks != snapshot.tracks
+            || self.subtitles.snapshot.embedded != snapshot.embedded
+        {
             self.dismiss_subtitles(window, cx);
         }
         if self.subtitles.snapshot.selected != snapshot.selected
@@ -262,12 +268,14 @@ impl Desktop {
         }));
     }
 
-    pub(super) fn subtitle_lines(&self) -> Div {
+    pub(super) fn subtitle_lines(&self, window: &Window) -> Div {
         let layer = div().absolute().inset_0().child(self.subtitle_surface());
         if !self.subtitles.visible {
             return layer;
         }
         let layout = self.subtitles.layout;
+        // Stay readable above the controls while they lie on the picture.
+        let raised = self.floating_dock(window);
         let snapshot = &self.subtitles.snapshot;
         let paired = snapshot.primary.is_some() && snapshot.secondary.is_some();
         let spacing = if paired { layout.spacing() } else { 0. };
@@ -298,7 +306,7 @@ impl Desktop {
             .items_center()
             .justify_end()
             .pt(px(if self.message.is_some() { 56. } else { 16. }))
-            .pb(px(16.))
+            .pb(px(16. + raised))
             .when_some(snapshot.secondary.as_deref(), |d, text| {
                 d.child(line("secondary-cue", "副字幕", text, false))
             })

@@ -2,7 +2,7 @@
 use super::layout::{Adjustment, Layout};
 use super::{Desktop, Primary, Secondary, SubtitleAction, SubtitleSlot, command_button};
 use crate::ui::{
-    controls::delay_label,
+    controls::{delay_label, track_labels},
     kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, MenuLine, MenuScroll},
 };
 use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px};
@@ -27,6 +27,7 @@ enum Fold {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
+    Embedded(u32),
     Select(SubtitleSlot, Option<u32>),
     Remove(u32),
     Load(SubtitleSlot),
@@ -42,9 +43,10 @@ enum Item {
 
 impl Item {
     /// Every control in the order in which it is drawn.
-    fn all(tracks: &[u32]) -> Vec<Self> {
-        let tracks = || tracks.iter().copied();
+    fn all(snapshot: &SubtitleSnapshot) -> Vec<Self> {
+        let tracks = || snapshot.tracks.iter().copied();
         iter::once(Self::Select(Primary, None))
+            .chain((snapshot.embedded.iter()).map(|track| Self::Embedded(track.id)))
             .chain(tracks().flat_map(|id| [Self::Select(Primary, Some(id)), Self::Remove(id)]))
             .chain([
                 Self::Load(Primary),
@@ -76,6 +78,7 @@ impl Item {
         match self {
             Self::Select(at, None) => format!("subtitle-{}off", slot(at)),
             Self::Select(at, Some(id)) => format!("subtitle-{}track-{id}", slot(at)),
+            Self::Embedded(id) => format!("subtitle-embedded-{id}"),
             Self::Remove(id) => format!("subtitle-remove-{id}"),
             Self::Load(at) => format!("subtitle-{}load", slot(at)),
             Self::Fold(Fold::Second) => "subtitle-second".into(),
@@ -96,7 +99,15 @@ impl Item {
 
     fn visible(self, fold: Option<Fold>, snapshot: &SubtitleSnapshot, layout: Layout) -> bool {
         if snapshot.tracks.is_empty() {
-            return matches!(self, Self::Load(_));
+            return match self {
+                Self::Load(_) => true,
+                // The player draws an embedded track with the file's own style.
+                Self::Select(Primary, _) | Self::Embedded(_) | Self::Earlier | Self::Later => {
+                    !snapshot.embedded.is_empty()
+                }
+                Self::Reset => snapshot.delay_ms != 0,
+                _ => false,
+            };
         }
         let second = fold == Some(Fold::Second);
         let style = fold == Some(Fold::Style);
@@ -120,7 +131,7 @@ impl Desktop {
         let open = self.subtitles.is_open();
         let button = command_button(
             "subtitle-settings",
-            a.label("外挂字幕与同步", "Subtitles and sync"),
+            a.label("字幕与同步", "Subtitles and sync"),
             &self.subtitles.settings,
             cx,
             move |view, window, cx| view.show_subtitles(owner, window, cx),
@@ -154,7 +165,7 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let rows: Vec<_> = Item::all(&self.subtitles.snapshot.tracks)
+        let rows: Vec<_> = Item::all(&self.subtitles.snapshot)
             .into_iter()
             .map(|item| (item, cx.focus_handle()))
             .collect();
@@ -167,7 +178,10 @@ impl Desktop {
             fold: Cell::default(),
             scroll: MenuScroll::default(),
         };
-        let current = Item::Select(Primary, self.shown_subtitles()[0]);
+        let current = match self.subtitles.snapshot.embedded_selected {
+            Some(id) => Item::Embedded(id),
+            None => Item::Select(Primary, self.shown_subtitles()[0]),
+        };
         let shown = || {
             panel
                 .rows
@@ -281,6 +295,16 @@ impl Desktop {
             }
             // A selection made while a file is being read wins over the
             // outstanding drop, even if it lands in the other slot.
+            Item::Embedded(id) => {
+                self.cancel_subtitle_read();
+                self.subtitles.visible = true;
+                SubtitleAction::Embedded(Some(id))
+            }
+            Item::Select(Primary, None) => {
+                self.cancel_subtitle_read();
+                self.subtitles.rested = None;
+                self.no_primary_subtitle()
+            }
             Item::Select(slot, id) => {
                 self.cancel_subtitle_read();
                 if id.is_some() {
@@ -385,14 +409,14 @@ impl Desktop {
         };
         let mut lines: Vec<MenuLine> = Vec::new();
 
-        if snapshot.tracks.is_empty() {
+        if snapshot.tracks.is_empty() && snapshot.embedded.is_empty() {
             let note = kit::vstack(1.)
                 .flex_1()
                 .min_w(px(0.))
                 .child(
                     div()
                         .text_color(t.text_dim)
-                        .child(a.label("还没有外挂字幕", "No external subtitles")),
+                        .child(a.label("还没有字幕", "No subtitles")),
                 )
                 .child(
                     div()
@@ -412,7 +436,8 @@ impl Desktop {
             let Some((focused, button)) = control(Item::Select(Primary, id), full) else {
                 continue;
             };
-            let choice = kit::menu_choice(button, label, shown[0] == id, t);
+            let chosen = shown[0] == id && (id.is_some() || snapshot.embedded_selected.is_none());
+            let choice = kit::menu_choice(button, label, chosen, t);
             let remove = id.and_then(|id| {
                 let label = format!("{} {}", a.label("卸载", "Unload"), name(id));
                 let (focused, button) = control(Item::Remove(id), label.clone())?;
@@ -432,6 +457,20 @@ impl Desktop {
                 }
                 None => (focused, choice.into_any_element()),
             });
+            if id.is_none() {
+                let word = a.label("内嵌字幕", "Embedded");
+                let names = track_labels(&snapshot.embedded, word, a);
+                for (track, label) in snapshot.embedded.iter().zip(names) {
+                    let full = format!("{word}{colon}{label}");
+                    lines.extend(control(Item::Embedded(track.id), full).map(
+                        |(focused, button)| {
+                            let chosen = snapshot.embedded_selected == Some(track.id);
+                            let line = kit::menu_choice(button, label, chosen, t);
+                            (focused, line.into_any_element())
+                        },
+                    ));
+                }
+            }
         }
         lines.extend(load(Primary));
 
@@ -558,7 +597,7 @@ impl Desktop {
         Some(self.dock_menu(
             [
                 "subtitle-panel",
-                a.label("外挂字幕与同步", "Subtitles and sync"),
+                a.label("字幕与同步", "Subtitles and sync"),
             ],
             &panel.scroll,
             lines,
@@ -575,7 +614,7 @@ mod tests {
     use std::collections::HashSet;
 
     fn visible(snapshot: &SubtitleSnapshot, fold: Option<Fold>, layout: Layout) -> Vec<Item> {
-        Item::all(&snapshot.tracks)
+        Item::all(snapshot)
             .into_iter()
             .filter(|item| item.visible(fold, snapshot, layout))
             .collect()
@@ -590,6 +629,35 @@ mod tests {
                 [Item::Load(Primary), Item::Load(Secondary)]
             );
         }
+    }
+
+    fn embedded() -> SubtitleSnapshot {
+        SubtitleSnapshot {
+            embedded: (1..=2)
+                .map(|id| iris_media::TrackName {
+                    id,
+                    language: None,
+                    title: None,
+                })
+                .collect(),
+            ..SubtitleSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn an_embedded_track_brings_a_switch_and_timing_but_no_style() {
+        assert_eq!(
+            visible(&embedded(), Some(Fold::Style), Layout::default()),
+            [
+                Item::Select(Primary, None),
+                Item::Embedded(1),
+                Item::Embedded(2),
+                Item::Load(Primary),
+                Item::Load(Secondary),
+                Item::Earlier,
+                Item::Later,
+            ]
+        );
     }
 
     #[test]
@@ -633,7 +701,10 @@ mod tests {
 
     #[test]
     fn every_control_has_its_own_identity() {
-        let items = Item::all(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let items = Item::all(&SubtitleSnapshot {
+            tracks: (1..=8).collect(),
+            ..embedded()
+        });
         let ids: HashSet<_> = items.iter().map(|item| item.id()).collect();
         assert_eq!(ids.len(), items.len());
     }

@@ -89,6 +89,24 @@ pub(crate) fn align_lights(window: &Window, height: f32) {
     let _ = (window, height);
 }
 
+/// The native lights sit above everything Iris draws, so they hide with the
+/// title bar of a frameless window. AppKit keeps them itself in fullscreen.
+pub(crate) fn show_lights(window: &Window, visible: bool) {
+    #[cfg(target_os = "macos")]
+    macos::show_lights(window, visible || window.is_fullscreen());
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, visible);
+}
+
+/// Continue a pressed pointer as a window move. Call it from a mouse event.
+pub(crate) fn drag(window: &Window) {
+    #[cfg(target_os = "windows")]
+    windows::drag(window);
+    // GPUI's Win32 window does not implement this request.
+    #[cfg(not(target_os = "windows"))]
+    window.start_window_move();
+}
+
 /// `None` where the system has no window lights, or hides them in fullscreen.
 pub(crate) fn next_light(window: &Window) -> Option<WindowLight> {
     #[cfg(target_os = "macos")]

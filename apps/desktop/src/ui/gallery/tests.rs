@@ -6,6 +6,7 @@ fn episodes() -> Vec<Row> {
             id: 10_000 + 3 * slot as u64,
             slot,
             photo: slot % 2 == 0,
+            video: false,
         })
         .collect()
 }
@@ -201,6 +202,7 @@ fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
             id: 9,
             slot: 1010,
             photo: true,
+            video: false,
         },
     );
     let offset = list.replace(next.clone(), None, true, 130. * 48. + 5.);
@@ -221,7 +223,7 @@ fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
 }
 
 #[test]
-fn only_pictures_get_cover_rows_and_only_mixed_lists_offer_a_filter() {
+fn pictures_and_videos_get_cover_rows_and_only_mixed_lists_offer_a_filter() {
     let mut list = directory();
     assert!(list.covers() && list.filterable());
     let y = 40. * 48. + 6.;
@@ -234,6 +236,10 @@ fn only_pictures_get_cover_rows_and_only_mixed_lists_offer_a_filter() {
     let videos = episodes().into_iter().filter(|row| !row.photo).collect();
     list.replace(videos, None, false, 0.).unwrap();
     assert!(!list.covers() && !list.filterable());
+    let mut clips: Vec<_> = episodes().into_iter().filter(|row| !row.photo).collect();
+    clips[0].video = true;
+    list.replace(clips, None, false, 0.).unwrap();
+    assert!(list.covers() && !list.filterable() && !list.has_photos);
     let photos = episodes().into_iter().filter(|row| row.photo).collect();
     list.replace(photos, None, false, 0.).unwrap();
     assert!(list.covers() && !list.filterable());

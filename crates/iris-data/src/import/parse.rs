@@ -37,6 +37,11 @@ fn preference(key: &str, value: &str) -> Result<Option<Change>, ImportError> {
             "off" => false,
             _ => return Err(InvalidSource),
         }),
+        "window_frame" => Change::FramelessWindow(match value {
+            "frameless" => true,
+            "standard" => false,
+            _ => return Err(InvalidSource),
+        }),
         "always_on_top_mode" => match value {
             "never" | "always" | "while_playing" => Change::AlwaysOnTopMode(value.into()),
             _ => return Err(InvalidSource),
@@ -135,6 +140,7 @@ impl Mapping {
                 Change::AlwaysOnTopMode(s) => *s != current.always_on_top_mode,
                 Change::OpenWindowSize(s) => *s != current.open_window_size,
                 Change::FitWindowToVideo(b) => *b != current.fit_window_to_video,
+                Change::FramelessWindow(b) => *b != current.frameless_window,
                 Change::FullscreenHideMs(n) => *n != current.fullscreen_hide_ms,
             })
             .count()

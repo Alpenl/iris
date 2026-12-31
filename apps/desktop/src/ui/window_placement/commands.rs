@@ -231,6 +231,67 @@ impl Desktop {
         })
     }
 
+    pub(in crate::ui) fn frameless(&self) -> bool {
+        self.placement.policy.frameless
+    }
+
+    /// The title bar and controls lie on the picture and hide with the
+    /// pointer. Without a video there is no picture to lay them on.
+    pub(in crate::ui) fn chrome_over_picture(&self, window: &Window) -> bool {
+        self.video.layout().is_some() && (window.is_fullscreen() || self.frameless())
+    }
+
+    /// Height that a title bar on the picture takes from what lies below it.
+    pub(in crate::ui) fn floating_header(&self, window: &Window) -> f32 {
+        if self.chrome_over_picture(window) && !self.hide_chrome(window) {
+            f32::from(self.appearance.tokens().titlebar_h) + self.input_bar_height()
+        } else {
+            0.
+        }
+    }
+
+    /// Height that the controls take from the lower edge of the picture.
+    pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
+        if self.chrome_over_picture(window) && !self.hide_chrome(window) {
+            let t = self.appearance.tokens();
+            crate::ui::timeline_height(t) + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP
+        } else {
+            0.
+        }
+    }
+
+    pub(in crate::ui) fn toggle_frameless(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.frameless();
+        self.placement.policy.frameless = on;
+        if self.mode == crate::startup::Mode::Normal {
+            cx.global_mut::<super::LayoutState>().edit_frameless(on);
+        }
+        let a = self.appearance;
+        self.message = Some(if !on {
+            a.label("已恢复窗口边框", "Window frame restored")
+        } else {
+            a.label(
+                "已切换为无边框窗口，拖动画面可移动窗口",
+                "Frameless window on. Drag the picture to move the window",
+            )
+        });
+        // Keep the picture where it is and give the bars their own room back.
+        if mode(window) == Mode::Windowed
+            && let Some((id, _)) = self.placement.source
+        {
+            let goal = if on {
+                Goal::Scale(Scale::Current, id)
+            } else {
+                let mut frame = rect(window.bounds());
+                frame.h += self.chrome_height();
+                Goal::Bounds(frame)
+            };
+            self.place(goal, window, cx);
+        }
+        self.window_activity(window, cx);
+        cx.notify();
+    }
+
     pub(in crate::ui) fn window_key(
         &mut self,
         owner: Option<LoadId>,
@@ -263,8 +324,9 @@ impl Desktop {
         }
         if m.control || m.platform {
             if name == "b" && m.shift && !m.alt && (m.control != m.platform) {
-                self.message = Some("当前窗口系统不支持在运行中切换窗口边框");
-                cx.notify();
+                if !event.is_held {
+                    self.toggle_frameless(window, cx);
+                }
                 return true;
             }
             return false;
@@ -328,9 +390,8 @@ impl Desktop {
     }
 
     fn may_hide(&self, window: &Window) -> bool {
-        if !window.is_fullscreen()
+        if !self.chrome_over_picture(window)
             || !self.placement.timed
-            || self.video.layout().is_none()
             || !self.focus.is_focused(window)
             || self.modal_open()
             || self.choosing

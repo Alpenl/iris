@@ -176,7 +176,7 @@ impl Desktop {
             }
             Item::Run(Command::Filmstrip) => files && self.filmstrip_available(),
             Item::Run(Command::Filter(_)) => files && gallery.rows.filterable(),
-            Item::Run(Command::Compact(_)) => files && gallery.rows.has_photos,
+            Item::Run(Command::Compact(_)) => files && gallery.rows.has_covers,
             Item::Run(_) => true,
         }
     }

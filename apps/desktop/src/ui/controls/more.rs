@@ -59,13 +59,14 @@ enum Item {
     ClearLoop,
     Notes,
     Info,
+    Frameless,
     Color,
     Decode,
 }
 
 impl Item {
     /// The keyboard visits these in the order in which they are drawn.
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::Subtitles,
         Self::Audio,
         Self::Speed,
@@ -84,6 +85,7 @@ impl Item {
         Self::ClearLoop,
         Self::Notes,
         Self::Info,
+        Self::Frameless,
         Self::Color,
         Self::Decode,
     ];
@@ -122,6 +124,7 @@ impl Item {
             Self::ClearLoop => "ab-loop-action",
             Self::Notes => "more-notes",
             Self::Info => "media-info",
+            Self::Frameless => "more-frameless",
             Self::Color => "video-color",
             Self::Decode => "video-decode",
         }
@@ -143,6 +146,7 @@ impl Item {
             Self::ClearLoop => a.label("清除 A-B 循环", "Clear A-B loop"),
             Self::Notes => a.label("笔记", "Notes"),
             Self::Info => a.label("媒体信息", "Media info"),
+            Self::Frameless => a.label("无边框窗口", "Frameless window"),
             Self::Color => a.label("画面调节", "Picture adjustments"),
             Self::Decode => a.label("解码与隔行修复", "Decoding and deinterlacing"),
         }
@@ -157,6 +161,7 @@ impl Item {
             Self::Jump => Glyph::Next,
             Self::Notes => Glyph::PanelRight,
             Self::Info => Glyph::Info,
+            Self::Frameless => Glyph::Frameless,
             _ => Glyph::Video,
         }
     }
@@ -166,6 +171,7 @@ impl Item {
             Self::Screenshot => Some(Command::TakeScreenshot),
             Self::Jump => Some(Command::JumpToTime),
             Self::Info => Some(Command::ToggleInfo),
+            Self::Frameless => Some(Command::ToggleWindowFrame),
             _ => None,
         }
     }
@@ -193,6 +199,9 @@ impl Desktop {
                 self.video.layout().is_some() && available(Command::CycleAspect)
             }
             Item::Screenshot | Item::Jump | Item::Info => item.command().is_some_and(available),
+            Item::Frameless => {
+                self.video.layout().is_some() && available(Command::ToggleWindowFrame)
+            }
             Item::PrevChapter | Item::NextChapter => state.chapter.is_some(),
             Item::ClearLoop => state.ab_loop != AbLoop::Off,
             Item::Notes => self.mode == crate::startup::Mode::Normal && self.profile.is_some(),
@@ -545,6 +554,10 @@ impl Desktop {
         }
         lines.extend(row(Item::Notes, None));
         lines.extend(row(Item::Info, None));
+        lines.extend(row(
+            Item::Frameless,
+            self.frameless().then(|| a.label("已开启", "On").into()),
+        ));
         if focus(Item::Color).is_some() {
             lines.push(rule());
             lines.extend(row(Item::Color, None));

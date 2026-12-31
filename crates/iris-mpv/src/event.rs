@@ -5,6 +5,32 @@ use std::ffi::{CStr, c_char, c_int};
 use crate::sys;
 mod timeline;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Audio,
+    Subtitle,
+}
+
+/// One selectable track inside the media file. The language and the title are
+/// the file's own words, so they are for display only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Track {
+    pub kind: TrackKind,
+    pub id: u32,
+    pub language: String,
+    pub title: String,
+}
+
+// Event logging must not repeat text out of the user's file.
+impl std::fmt::Debug for Track {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Track")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Value of an observed property.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -13,7 +39,7 @@ pub enum Value {
     Int(i64),
     Double(f64),
     Str(String),
-    AudioTracks(Vec<u32>),
+    Tracks(Vec<Track>),
     Chapters(Vec<std::time::Duration>),
     SeekableRanges(Vec<std::ops::Range<std::time::Duration>>),
 }
@@ -24,8 +50,8 @@ pub enum Format {
     Int,
     Double,
     Str,
-    /// Only the audio IDs are copied out of the track-list node.
-    AudioTracks,
+    /// Audio and subtitle entries of the track-list node.
+    Tracks,
     /// Copy only the timestamps in chapter-list and demuxer-cache-state.
     Timeline,
 }
@@ -37,7 +63,7 @@ impl Format {
             Format::Int => sys::MPV_FORMAT_INT64,
             Format::Double => sys::MPV_FORMAT_DOUBLE,
             Format::Str => sys::MPV_FORMAT_STRING,
-            Format::AudioTracks | Format::Timeline => sys::MPV_FORMAT_NODE,
+            Format::Tracks | Format::Timeline => sys::MPV_FORMAT_NODE,
         }
     }
 }
@@ -401,8 +427,32 @@ unsafe fn field_node<'a>(result: &'a sys::mpv_node, field: &[u8]) -> Option<&'a 
     None
 }
 
-/// Extract just the audio IDs. Never keep event memory, titles or paths.
-unsafe fn audio_tracks(node: &sys::mpv_node) -> Option<Vec<u32>> {
+/// Longer names are dropped, not cut: a file can carry anything here.
+const MAX_TRACK_TEXT: usize = 256;
+
+/// # Safety
+/// `track` must be a live libmpv map node.
+unsafe fn field_text(track: &sys::mpv_node, field: &[u8]) -> Option<String> {
+    // SAFETY: the caller keeps the map alive.
+    let node = unsafe { field_node(track, field)? };
+    if node.format != sys::MPV_FORMAT_STRING {
+        return None;
+    }
+    // SAFETY: the tag above selects the string member.
+    let ptr = unsafe { node.u.string };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null libmpv string is NUL terminated.
+    let text = unsafe { CStr::from_ptr(ptr) };
+    (text.to_bytes().len() <= MAX_TRACK_TEXT).then(|| text.to_string_lossy().into_owned())
+}
+
+/// Copy the audio and subtitle entries out of the event. No path leaves it.
+///
+/// # Safety
+/// `node` must be a live libmpv property result.
+unsafe fn tracks(node: &sys::mpv_node) -> Option<Vec<Track>> {
     if node.format != sys::MPV_FORMAT_NODE_ARRAY {
         return None;
     }
@@ -412,31 +462,31 @@ unsafe fn audio_tracks(node: &sys::mpv_node) -> Option<Vec<u32>> {
     if len > 1024 || (len != 0 && list.values.is_null()) {
         return None;
     }
-    let mut ids = Vec::new();
+    let mut tracks: Vec<Track> = Vec::new();
     for i in 0..len {
         // SAFETY: libmpv supplies len values, borrowed until the next event.
         let track = unsafe { &*list.values.add(i) };
         // SAFETY: the track map belongs to the same libmpv event.
-        let kind = unsafe { field_node(track, b"type")? };
-        if kind.format != sys::MPV_FORMAT_STRING {
+        let kind = match unsafe { field_text(track, b"type")? }.as_str() {
+            "audio" => TrackKind::Audio,
+            "sub" => TrackKind::Subtitle,
+            _ => continue,
+        };
+        // SAFETY: same live map as above.
+        let id = u32::try_from(unsafe { node_int(track, b"id")? }).ok()?;
+        if id == 0 || tracks.iter().any(|t| t.kind == kind && t.id == id) {
             return None;
         }
-        // SAFETY: a non-null libmpv string is NUL terminated.
-        let ptr = unsafe { kind.u.string };
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: checked the tag and pointer above, no borrow escapes.
-        if unsafe { CStr::from_ptr(ptr) }.to_bytes() == b"audio" {
-            // SAFETY: same live map as above.
-            let id = u32::try_from(unsafe { node_int(track, b"id")? }).ok()?;
-            if id == 0 || ids.contains(&id) {
-                return None;
-            }
-            ids.push(id);
-        }
+        // SAFETY: same live map as above.
+        let text = |field: &[u8]| unsafe { field_text(track, field) }.unwrap_or_default();
+        tracks.push(Track {
+            kind,
+            id,
+            language: text(b"lang"),
+            title: text(b"title"),
+        });
     }
-    Some(ids)
+    Some(tracks)
 }
 
 /// # Safety
@@ -463,7 +513,7 @@ unsafe fn decode_property(p: &sys::mpv_event_property) -> (String, Value) {
                 sys::MPV_FORMAT_DOUBLE => Value::Double(*p.data.cast::<f64>()),
                 sys::MPV_FORMAT_STRING => Value::Str(lossy(*p.data.cast::<*const c_char>())),
                 sys::MPV_FORMAT_NODE if name == "track-list" => {
-                    audio_tracks(&*p.data.cast()).map_or(Value::None, Value::AudioTracks)
+                    tracks(&*p.data.cast()).map_or(Value::None, Value::Tracks)
                 }
                 sys::MPV_FORMAT_NODE if name == "chapter-list" => {
                     timeline::chapters(&*p.data.cast()).map_or(Value::None, Value::Chapters)
@@ -501,7 +551,7 @@ mod tests {
     use super::{EndReason, Event, Value, decode_event, decode_raw_frame, node_int};
 
     #[test]
-    fn track_lists_ignore_non_audio_and_reject_invalid_ids_and_lengths() {
+    fn track_lists_ignore_video_and_reject_invalid_ids_and_lengths() {
         let mut keys = [c"type".as_ptr().cast_mut(), c"id".as_ptr().cast_mut()];
         let mut fields = [
             sys::mpv_node {
@@ -544,7 +594,8 @@ mod tests {
             };
             // SAFETY: both maps and all strings live through decoding.
             // Invalid counts only appear alongside a null item pointer.
-            unsafe { super::audio_tracks(&node) }
+            unsafe { super::tracks(&node) }
+                .map(|tracks| tracks.iter().map(|track| track.id).collect::<Vec<_>>())
         };
         assert_eq!(parse(&mut fields, 1, false), Some(vec![17]));
         assert_eq!(parse(&mut fields, 2, false), None);
@@ -552,6 +603,12 @@ mod tests {
         assert_eq!(parse(&mut fields, 1, false), None);
         fields[1].format = sys::MPV_FORMAT_NONE;
         assert_eq!(parse(&mut fields, 1, false), None);
+        fields[1] = sys::mpv_node {
+            u: sys::mpv_node_u { int64: 17 },
+            format: sys::MPV_FORMAT_INT64,
+        };
+        fields[0].u.string = c"sub".as_ptr().cast_mut();
+        assert_eq!(parse(&mut fields, 1, false), Some(vec![17]));
         fields[0].u.string = c"video".as_ptr().cast_mut();
         assert_eq!(parse(&mut fields, 1, false), Some(vec![]));
         fields[0].u.string = ptr::null_mut();

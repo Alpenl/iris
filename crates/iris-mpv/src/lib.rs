@@ -16,7 +16,7 @@ mod stream;
 pub use stream::{LiveStream, LiveWriter, Push};
 pub(crate) mod sys;
 
-pub use event::{EndReason, Event, Format, RawFrame, Value};
+pub use event::{EndReason, Event, Format, RawFrame, Track, TrackKind, Value};
 pub use render::RenderHandle;
 
 /// A property may have no value yet even when the command succeeded.

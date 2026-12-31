@@ -223,12 +223,12 @@ impl Desktop {
                 row,
                 glyph,
                 previews::ArtSpec {
-                    width: if row.photo { 24. } else { 16. },
-                    height: if row.photo { 18. } else { 16. },
+                    width: if row.pictured() { 24. } else { 16. },
+                    height: if row.pictured() { 18. } else { 16. },
                     current,
                     selected,
-                    framed: row.photo,
-                    cover: row.photo,
+                    framed: row.pictured(),
+                    cover: row.pictured(),
                 },
                 t,
             )
@@ -503,11 +503,14 @@ impl Desktop {
         let t = a.tokens();
         let layout = gallery.layout(window);
         let mount = gallery.mount.clone();
-        let floating_bg = if layout.mode == Mode::Side && window.is_fullscreen() {
-            t.overlay
-        } else {
-            t.surface
-        };
+        // The title bar lies on the picture here, not above this panel.
+        let top = px(self.floating_header(window));
+        let floating_bg =
+            if layout.mode == Mode::Side && (window.is_fullscreen() || gallery.over_picture) {
+                t.overlay
+            } else {
+                t.surface
+            };
         let shell = div()
             .id("gallery-panel")
             .role(Role::Group)
@@ -529,7 +532,7 @@ impl Desktop {
             .font_family(t.font_ui)
             .text_color(t.text)
             .when(layout.mode == Mode::Docked, |el| {
-                el.top_0()
+                el.top(top)
                     .when(gallery.dock.right, |el| {
                         el.right_0().border_l_1().border_color(t.line)
                     })
@@ -538,7 +541,7 @@ impl Desktop {
                     })
             })
             .when(layout.mode == Mode::Side, |el| {
-                el.top_0()
+                el.top(top)
                     .shadow(t.elevation_shadow())
                     .when(gallery.dock.right, |el| {
                         el.right_0().border_l_1().border_color(t.line_strong)

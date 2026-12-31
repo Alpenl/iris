@@ -38,7 +38,13 @@ impl Grant {
         }
     }
 
-    pub(super) fn load(self, path: &Path, known: Option<FileStamp>, stop: &CancelToken) -> Loaded {
+    pub(super) fn load(
+        self,
+        path: &Path,
+        video: bool,
+        known: Option<FileStamp>,
+        stop: &CancelToken,
+    ) -> Loaded {
         let map = |tile: thumbnail::Thumbnail| TilePixels {
             revision: Some(tile.revision),
             width: tile.width,
@@ -46,6 +52,12 @@ impl Grant {
             bgra: tile.bgra,
         };
         match self {
+            Self::Local if video => {
+                iris_media::poster(path, None, known, stop).map(|opt| opt.map(map))
+            }
+            Self::Indexed(stamp) if video => {
+                iris_media::poster(path, Some(stamp), known, stop).map(|opt| opt.map(map))
+            }
             Self::Local => thumbnail::load(path, known, stop).map(|opt| opt.map(map)),
             Self::Indexed(stamp) => {
                 thumbnail::load_indexed(path, stamp, known, stop).map(|opt| opt.map(map))
@@ -186,7 +198,7 @@ mod tests {
         let visible = batch.items()[job.row.slot].path().unwrap();
         let tile = Grant::for_slot(None, job.row.slot)
             .unwrap()
-            .load(visible, None, &job.stop)
+            .load(visible, false, None, &job.stop)
             .unwrap()
             .unwrap();
         assert_eq!((tile.width, tile.height), (107, 160));
@@ -206,13 +218,17 @@ mod tests {
             id: 42,
             slot: 398,
             photo: true,
+            video: false,
         };
         let indexed = || Grant::for_slot(Some(&stamps), row.slot).unwrap();
         let mut queue = Queue::<Error>::default();
         let mut cache = Cache::default();
         queue.show([(397, row)].into_iter());
         let first = queue.claim().unwrap();
-        let tile = indexed().load(&path, None, &first.stop).unwrap().unwrap();
+        let tile = indexed()
+            .load(&path, false, None, &first.stop)
+            .unwrap()
+            .unwrap();
         assert_eq!(tile.revision, Some(scanned));
         assert!(queue.finish(&first, || {
             assert!(cache.replace(row.id, tile.revision).is_none());
@@ -227,7 +243,7 @@ mod tests {
         let reload = queue.claim().unwrap();
         let known = cache.get(row.id).copied();
         assert_eq!(known, Some(scanned));
-        let stale = indexed().load(&path, known, &reload.stop);
+        let stale = indexed().load(&path, false, known, &reload.stop);
         assert!(matches!(stale, Err(Error::Open)));
         assert!(queue.finish(&reload, || {
             assert_eq!(cache.replace(row.id, None), known);
@@ -237,22 +253,25 @@ mod tests {
         assert!(queue.retry(row, &Error::Open));
         let retry = queue.claim().unwrap();
         assert!(matches!(
-            indexed().load(&path, None, &retry.stop),
+            indexed().load(&path, false, None, &retry.stop),
             Err(Error::Open)
         ));
         let local = Grant::for_slot(None, row.slot).unwrap();
-        let fresh = local.load(&path, known, &retry.stop).unwrap().unwrap();
+        let fresh = local
+            .load(&path, false, known, &retry.stop)
+            .unwrap()
+            .unwrap();
         assert_ne!(fresh.revision, Some(scanned));
         // A cache hit for the replacement also cannot bypass the scan.
         assert!(matches!(
-            indexed().load(&path, fresh.revision, &retry.stop),
+            indexed().load(&path, false, fresh.revision, &retry.stop),
             Err(Error::Open)
         ));
         let rescanned = HashMap::from([(row.slot, fresh.revision.unwrap())]);
         let current = Grant::for_slot(Some(&rescanned), row.slot).unwrap();
         assert!(
             current
-                .load(&path, fresh.revision, &retry.stop)
+                .load(&path, false, fresh.revision, &retry.stop)
                 .unwrap()
                 .is_none()
         );
@@ -296,6 +315,7 @@ mod tests {
                     id: slot as u64 + 1,
                     slot,
                     photo: slot % 2 == 0,
+                    video: false,
                 },
             )
         });
@@ -312,7 +332,7 @@ mod tests {
             .grant(ReadPurpose::Open, 0..src_a.size(), expires)
             .unwrap();
         let tile = Grant::Remote(handle_a)
-            .load(Path::new("/unused"), None, &job_a.stop)
+            .load(Path::new("/unused"), false, None, &job_a.stop)
             .unwrap()
             .unwrap();
         assert_eq!((tile.width, tile.height), (160, 80));
@@ -330,7 +350,7 @@ mod tests {
             .unwrap();
         src_b.revoke_all();
         assert!(matches!(
-            Grant::Remote(handle_b).load(Path::new("/unused"), None, &job_b.stop),
+            Grant::Remote(handle_b).load(Path::new("/unused"), false, None, &job_b.stop),
             Err(Error::Open)
         ));
 

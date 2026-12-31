@@ -4,7 +4,7 @@ mod music;
 mod text;
 pub use text::{MAX_SUBTITLE_BYTES, SubtitleTrack};
 
-use crate::{Error, Playback};
+use crate::{Error, Playback, TrackName};
 use SubtitleSlot::{Primary, Secondary};
 use iris_core::{Action, Command, LoadId, SubtitleAction, SubtitleSlot};
 use std::{
@@ -20,6 +20,10 @@ const MAX_DELAY_MS: i32 = 60_000;
 pub struct SubtitleSnapshot {
     /// Load-local, non-reused track identifiers. No filename or URL.
     pub tracks: Vec<u32>,
+    /// Subtitle tracks inside the file. The player draws the chosen one into
+    /// the picture, in place of a primary external track.
+    pub embedded: Arc<[TrackName]>,
+    pub embedded_selected: Option<u32>,
     pub selected: [Option<u32>; 2],
     pub delay_ms: i32,
     /// Primary cues take precedence. Offset is already applied.
@@ -35,6 +39,7 @@ impl fmt::Debug for SubtitleSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubtitleSnapshot")
             .field("tracks", &self.tracks)
+            .field("embedded_selected", &self.embedded_selected)
             .field("selected", &self.selected)
             .field("delay_ms", &self.delay_ms)
             .finish_non_exhaustive()
@@ -106,6 +111,9 @@ pub(super) struct Subtitles {
     input: SubtitleInput,
     tracks: Vec<(u32, SubtitleTrack)>,
     last_id: u32,
+    embedded: Arc<[TrackName]>,
+    showing: Option<u32>,
+    embedded_changed: bool,
     selected: [Option<u32>; 2],
     delay_ms: i32,
     tags: music::Tags,
@@ -146,7 +154,7 @@ impl Subtitles {
             SubtitleAction::Swap => self.selected.swap(0, 1),
             SubtitleAction::Remove(id) => return self.remove(id),
             SubtitleAction::DelayByMs(ms) => {
-                if self.tracks.is_empty() {
+                if self.tracks.is_empty() && self.embedded.is_empty() {
                     return false;
                 }
                 self.delay_ms = self
@@ -155,8 +163,54 @@ impl Subtitles {
                     .clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
             }
             SubtitleAction::ResetDelay => self.delay_ms = 0,
+            SubtitleAction::Embedded(id) => {
+                if id.is_some_and(|id| !self.embedded.iter().any(|track| track.id == id)) {
+                    return false;
+                }
+                if id.is_some() {
+                    self.selected[0] = None;
+                }
+            }
         }
         true
+    }
+
+    /// The property write that brings the player's own subtitle in line with
+    /// an action that was just applied.
+    pub(super) fn player_write(&self, action: SubtitleAction) -> Option<[String; 3]> {
+        let (name, value) = match action {
+            SubtitleAction::DelayByMs(_) | SubtitleAction::ResetDelay => (
+                "sub-delay",
+                format!("{:.3}", f64::from(self.delay_ms) / 1000.),
+            ),
+            SubtitleAction::Embedded(id) if id != self.showing => (
+                "sid",
+                id.map_or_else(|| "no".to_owned(), |id| id.to_string()),
+            ),
+            // Two primary lines would cover each other.
+            _ if self.selected[0].is_some() && self.showing.is_some() => ("sid", "no".to_owned()),
+            _ => return None,
+        };
+        Some(["set".to_owned(), name.to_owned(), value])
+    }
+
+    pub(super) fn embedded_tracks(&mut self, tracks: &[iris_mpv::Track]) {
+        let tracks: Arc<[_]> = tracks.iter().map(TrackName::new).collect();
+        if self.embedded != tracks {
+            self.embedded = tracks;
+            self.embedded_changed = true;
+        }
+    }
+
+    pub(super) fn embedded_selected(&mut self, id: Option<u32>) {
+        if self.showing != id {
+            self.showing = id;
+            self.embedded_changed = true;
+        }
+    }
+
+    pub(super) fn take_embedded_change(&mut self) -> bool {
+        std::mem::take(&mut self.embedded_changed)
     }
 
     fn insert(&mut self, track: SubtitleTrack) -> Option<u32> {
@@ -192,7 +246,7 @@ impl Subtitles {
                 *slot = None;
             }
         }
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.embedded.is_empty() {
             self.delay_ms = 0;
         }
         true
@@ -259,6 +313,10 @@ impl Subtitles {
         let after = starts.partition_point(|start| display_time(start) <= position);
         SubtitleSnapshot {
             tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
+            embedded: Arc::clone(&self.embedded),
+            embedded_selected: self
+                .showing
+                .filter(|id| self.embedded.iter().any(|track| track.id == *id)),
             selected: self.selected,
             delay_ms: self.delay_ms,
             previous: before

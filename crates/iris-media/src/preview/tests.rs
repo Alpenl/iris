@@ -159,3 +159,27 @@ fn recovery_cannot_start_a_replaced_original_or_reuse_its_load() {
     assert!(matches!(playback.take(), Some(Err(Error::Open))));
     playback.shutdown().unwrap();
 }
+
+#[test]
+fn a_poster_needs_no_player_and_respects_the_observed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("video.mkv");
+    fs::write(&path, crate::timeline::CLIP).unwrap();
+    let stamp = FileStamp::read(&path).unwrap();
+    let stop = CancelToken::new();
+    let tile = poster(&path, stamp, None, &stop).unwrap().unwrap();
+    assert_eq!(Some(tile.revision), stamp);
+    assert_eq!(tile.bgra.len(), (tile.width * tile.height * 4) as usize);
+    assert!(poster(&path, stamp, stamp, &stop).unwrap().is_none());
+    fs::write(&path, b"not a video").unwrap();
+    assert!(matches!(
+        poster(&path, stamp, None, &stop),
+        Err(Error::Open)
+    ));
+    assert!(matches!(poster(&path, None, None, &stop), Err(Error::Open)));
+    stop.cancel();
+    assert!(matches!(
+        poster(&path, None, None, &stop),
+        Err(Error::Closed)
+    ));
+}

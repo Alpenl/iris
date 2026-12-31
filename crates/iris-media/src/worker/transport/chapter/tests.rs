@@ -10,7 +10,7 @@ fn audio() -> Observed {
         audio_output: true,
         ..Observed::default()
     };
-    current.property("track-list", Value::AudioTracks(vec![3, 17]));
+    current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
     current.property("aid", Value::Str("3".into()));
     current.state.chapter = Some(Chapter {
         ordinal: 1,

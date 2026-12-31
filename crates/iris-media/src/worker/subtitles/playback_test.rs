@@ -244,7 +244,10 @@ fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
     playback.send(remove).unwrap();
     assert_eq!(
         wait(Some(Receipt::Applied(remove))).subtitles,
-        SubtitleSnapshot::default()
+        SubtitleSnapshot {
+            embedded: current.subtitles.embedded,
+            ..SubtitleSnapshot::default()
+        }
     );
     playback.shutdown().unwrap();
 }

@@ -344,10 +344,10 @@ impl Desktop {
         }
         let requested = self.placement.requested.take();
         if previous != Some(now) {
-            let scale = self
-                .placement
-                .zoom
-                .or(self.placement.policy.fit.then_some(Scale::Current));
+            let scale =
+                self.placement
+                    .zoom
+                    .or(self.placement.policy.fits().then_some(Scale::Current));
             if let (Some(scale), Some((id, _))) = (scale, self.placement.source) {
                 self.place(commands::Goal::Recover(scale, id), window, cx);
             } else {
@@ -361,7 +361,7 @@ impl Desktop {
         {
             self.placement.zoom = None;
             if requested.is_none()
-                && self.placement.policy.fit
+                && self.placement.policy.fits()
                 && let Some((id, _)) = self.placement.source
             {
                 self.place(commands::Goal::Scale(Scale::Current, id), window, cx);
@@ -369,13 +369,21 @@ impl Desktop {
         }
     }
 
-    fn scaled(&self, scale: Scale, current: Rect, output: Output) -> Option<Rect> {
-        let (_, picture) = self.placement.source?;
+    fn chrome_height(&self) -> f32 {
         let t = self.appearance.tokens();
-        let chrome = f32::from(t.titlebar_h)
+        f32::from(t.titlebar_h)
             + super::timeline_height(t)
             + f32::from(t.dock_h)
-            + self.input_bar_height();
+            + self.input_bar_height()
+    }
+
+    fn scaled(&self, scale: Scale, current: Rect, output: Output) -> Option<Rect> {
+        let (_, picture) = self.placement.source?;
+        let chrome = if self.placement.policy.frameless {
+            0.
+        } else {
+            self.chrome_height()
+        };
         target(
             scale,
             picture,
@@ -435,7 +443,7 @@ impl Desktop {
         if let Some(scale) =
             self.placement
                 .zoom
-                .or(self.placement.policy.fit.then_some(Scale::Current))
+                .or(self.placement.policy.fits().then_some(Scale::Current))
         {
             self.place(commands::Goal::Scale(scale, id), window, cx);
         }

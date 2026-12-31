@@ -36,10 +36,10 @@ impl<F> Default for Queue<F> {
 impl<F> Queue<F> {
     pub fn show(&mut self, rows: impl Iterator<Item = (usize, Row)>) {
         // Bound the input walk too, even if a layout reports a huge range
-        // of mixed or entirely non-photo rows.
+        // of mixed or entirely rows without pictures.
         let visible: Vec<_> = rows
             .take(MAX_VISIBLE * 2)
-            .filter(|(_, row)| row.photo)
+            .filter(|(_, row)| row.pictured())
             .take(MAX_VISIBLE)
             .collect();
         if visible == self.visible {
@@ -168,6 +168,7 @@ mod tests {
             id: slot as u64 + 9,
             slot,
             photo: slot.is_multiple_of(2),
+            video: false,
         }
     }
 
@@ -311,11 +312,13 @@ mod tests {
             id: 397,
             slot: 396,
             photo: true,
+            video: false,
         };
         let b = Row {
             id: 398,
             slot: 397,
             photo: true,
+            video: false,
         };
         let visible = [(395, a), (396, b)];
         jobs.show(visible.into_iter());

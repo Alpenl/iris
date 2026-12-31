@@ -189,6 +189,7 @@ pub struct Preferences {
     pub always_on_top_mode: String,
     pub open_window_size: String,
     pub fit_window_to_video: bool,
+    pub frameless_window: bool,
     pub fullscreen_hide_ms: u16,
 }
 
@@ -202,13 +203,14 @@ impl Default for Preferences {
             always_on_top_mode: "never".into(),
             open_window_size: "default".into(),
             fit_window_to_video: false,
+            frameless_window: false,
             fullscreen_hide_ms: 2000,
         }
     }
 }
 
 impl Preferences {
-    fn changes(&self) -> [Change; 8] {
+    fn changes(&self) -> [Change; 9] {
         [
             Change::SeekStep(self.seek_step),
             Change::ResumePlayback(self.resume_playback),
@@ -217,6 +219,7 @@ impl Preferences {
             Change::AlwaysOnTopMode(self.always_on_top_mode.clone()),
             Change::OpenWindowSize(self.open_window_size.clone()),
             Change::FitWindowToVideo(self.fit_window_to_video),
+            Change::FramelessWindow(self.frameless_window),
             Change::FullscreenHideMs(self.fullscreen_hide_ms),
         ]
     }
@@ -265,6 +268,9 @@ impl Preferences {
                 "fit_window_to_video" => {
                     prefs.fit_window_to_video = item.as_bool().ok_or_else(invalid)?
                 }
+                "frameless_window" => {
+                    prefs.frameless_window = item.as_bool().ok_or_else(invalid)?
+                }
                 "fullscreen_hide_ms" => {
                     prefs.fullscreen_hide_ms = item
                         .as_integer()
@@ -288,6 +294,7 @@ pub enum Change {
     AlwaysOnTopMode(String),
     OpenWindowSize(String),
     FitWindowToVideo(bool),
+    FramelessWindow(bool),
     FullscreenHideMs(u16),
 }
 
@@ -301,6 +308,7 @@ impl Change {
             Self::AlwaysOnTopMode(s) => ("always_on_top_mode", Value::from(s.as_str())),
             Self::OpenWindowSize(s) => ("open_window_size", Value::from(s.as_str())),
             Self::FitWindowToVideo(b) => ("fit_window_to_video", Value::from(*b)),
+            Self::FramelessWindow(b) => ("frameless_window", Value::from(*b)),
             Self::FullscreenHideMs(n) => ("fullscreen_hide_ms", Value::from(i64::from(*n))),
         }
     }

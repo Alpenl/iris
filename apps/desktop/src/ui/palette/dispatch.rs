@@ -120,6 +120,7 @@ impl Desktop {
             Operation::Window => self.new_window(window, cx),
             Operation::PrivateWindow => return self.new_private_window(window, cx),
             Operation::Fullscreen => self.toggle_display(window, cx),
+            Operation::Frameless => self.toggle_frameless(window, cx),
             Operation::Palette => self.begin_palette(false, window, cx),
             Operation::Settings => self.begin_palette(true, window, cx),
             Operation::Preset => return self.cycle_preset(window, cx),

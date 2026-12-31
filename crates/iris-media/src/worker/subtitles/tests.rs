@@ -298,3 +298,38 @@ fn ambiguous_ass_event_headers_cannot_silently_fall_back_to_fixed_columns() {
         assert!(SubtitleTrack::parse("ass", &source).is_none());
     }
 }
+
+#[test]
+fn an_embedded_track_and_a_primary_file_replace_each_other() {
+    let session = session();
+    let action = |id| command(&session, SubtitleAction::Embedded(id));
+    let write = |name: &str, value: &str| Some(["set", name, value].map(str::to_owned));
+    let mut deck = Subtitles::new(action(None).id(), SubtitleInput::default());
+    assert!(!deck.apply(action(Some(1))));
+    deck.embedded_tracks(&[iris_mpv::Track {
+        kind: iris_mpv::TrackKind::Subtitle,
+        id: 1,
+        language: "jpn".to_owned(),
+        title: String::new(),
+    }]);
+    assert!(deck.take_embedded_change() && !deck.take_embedded_change());
+    assert!(attach(&mut deck, &session, Primary, SRT, "srt"));
+    assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));
+
+    assert!(!deck.apply(action(Some(2))));
+    assert!(deck.apply(action(Some(1))));
+    let show = SubtitleAction::Embedded(Some(1));
+    assert_eq!(deck.player_write(show), write("sid", "1"));
+    deck.embedded_selected(Some(1));
+    assert_eq!(deck.player_write(show), None);
+    let snapshot = deck.snapshot(Duration::from_secs(1));
+    assert_eq!(snapshot.embedded_selected, Some(1));
+    assert_eq!(snapshot.selected, [None, Some(2)]);
+
+    let external = SubtitleAction::Select(Primary, Some(1));
+    assert!(deck.apply(command(&session, external)));
+    assert_eq!(deck.player_write(external), write("sid", "no"));
+    let delay = SubtitleAction::DelayByMs(-250);
+    assert!(deck.apply(command(&session, delay)));
+    assert_eq!(deck.player_write(delay), write("sub-delay", "-0.250"));
+}

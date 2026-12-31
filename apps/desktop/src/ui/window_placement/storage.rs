@@ -69,6 +69,7 @@ pub(super) enum Open {
 pub(super) struct Policy {
     pub open: Open,
     pub fit: bool,
+    pub frameless: bool,
     pub pin: Pin,
     pub hide: Duration,
 }
@@ -91,6 +92,7 @@ impl From<&Preferences> for Policy {
                 _ => Open::Keep,
             },
             fit: prefs.fit_window_to_video,
+            frameless: prefs.frameless_window,
             pin: match prefs.always_on_top_mode.as_str() {
                 "always" => Pin::Always,
                 "while_playing" => Pin::WhilePlaying,
@@ -101,12 +103,20 @@ impl From<&Preferences> for Policy {
     }
 }
 
+impl Policy {
+    /// A frameless window has nowhere to put black bars.
+    pub(super) fn fits(&self) -> bool {
+        self.fit || self.frameless
+    }
+}
+
 /// The profile worker reads this copy only after the UI has finished.
 /// No profile, file, or configuration handle crosses that boundary.
 #[derive(Clone, Copy, Default)]
 struct Changes {
     pending: Option<Saved>,
     pin_edit: Option<Pin>,
+    frameless_edit: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -132,6 +142,17 @@ impl LayoutState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pin_edit = Some(pin);
+    }
+
+    pub(super) fn edit_frameless(&mut self, on: bool) {
+        if self.frozen {
+            return;
+        }
+        self.policy.frameless = on;
+        self.changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frameless_edit = Some(on);
     }
 
     pub(super) fn activate(&mut self, id: WindowId) {
@@ -231,13 +252,18 @@ impl<'profile> Layout<'profile> {
             .changes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut edits = Vec::new();
         if let Some(pin) = changed.pin_edit {
             let value = match pin {
                 Pin::Always => "always",
                 Pin::Never => "never",
                 Pin::WhilePlaying => "while_playing",
             };
-            config.commit(base, &[Change::AlwaysOnTopMode(value.to_owned())])?;
+            edits.push(Change::AlwaysOnTopMode(value.to_owned()));
+        }
+        edits.extend(changed.frameless_edit.map(Change::FramelessWindow));
+        if !edits.is_empty() {
+            config.commit(base, &edits)?;
         }
         if config.preferences().remember_window_size
             && let Some(store) = &mut self.store
@@ -278,11 +304,13 @@ mod tests {
         state.activate(a);
         state.remember(a, first);
         state.edit_pin(Pin::Always);
+        state.edit_frameless(true);
         state.activate(b);
         state.remember(b, last);
         state.freeze();
         state.activate(a);
         state.edit_pin(Pin::Never);
+        state.edit_frameless(false);
         state.remember(a, first);
         // A close or delayed resize on the selected window cannot move it either.
         state.remember(b, first);
@@ -293,6 +321,7 @@ mod tests {
         let reopened = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
         assert_eq!(reopened.state().original, Some(last));
         assert_eq!(reopened.state().policy.pin, Pin::Always);
+        assert!(reopened.state().policy.frameless);
         assert_eq!(config.preferences().seek_step, 10.);
     }
 

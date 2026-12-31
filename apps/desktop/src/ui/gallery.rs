@@ -96,6 +96,8 @@ impl Panel {
 }
 
 pub(super) struct Gallery {
+    /// The bars lie on the picture, so this panel does as well.
+    pub(super) over_picture: bool,
     pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
     strip: Option<filmstrip::Strip>,
@@ -122,6 +124,7 @@ pub(super) struct Gallery {
 impl Gallery {
     pub(super) fn new(cx: &Context<Desktop>) -> Self {
         Self {
+            over_picture: false,
             trigger: cx.focus_handle().tab_index(13).tab_stop(true),
             panel: None,
             strip: None,
@@ -341,7 +344,9 @@ impl Gallery {
 
     fn layout(&self, window: &Window) -> Layout {
         let size = window.viewport_size();
-        let floating = window.is_fullscreen() || self.panel.as_ref().is_some_and(|p| p.preview);
+        let floating = window.is_fullscreen()
+            || self.over_picture
+            || self.panel.as_ref().is_some_and(|p| p.preview);
         self.dock.layout(
             [size.width.into(), size.height.into()],
             floating,
@@ -416,6 +421,7 @@ impl Desktop {
                     id: gallery.next_id,
                     slot,
                     photo: true,
+                    video: false,
                 }
             })
             .collect();

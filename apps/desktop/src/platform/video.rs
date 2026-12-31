@@ -1,7 +1,9 @@
 //! The GPUI window owns the presentation endpoint. The renderer may fall
 //! back during setup, so the frame actually received decides what to display.
 use super::photo_actions::capture::{Cues, Displayed, Plane, Snapshot};
-use gpui::{App, Bounds, Div, ObjectFit, RenderImage, Window, canvas, img, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Div, ObjectFit, Pixels, RenderImage, Window, canvas, img, prelude::*, px, size,
+};
 use iris_media::{Error, Frame, VideoAspect, VideoLayout, VideoOutput};
 use std::sync::Arc;
 
@@ -138,10 +140,20 @@ impl Video {
     }
 
     pub(crate) fn compose(&self, stage: Div) -> Div {
+        self.layer(stage, None)
+    }
+
+    /// Album art is rarely exactly square. Crop it rather than leave bars.
+    pub(crate) fn compose_cover(&self, square: Div, radius: Pixels) -> Div {
+        self.layer(square, Some(radius))
+    }
+
+    fn layer(&self, stage: Div, cover: Option<Pixels>) -> Div {
         #[cfg(target_os = "macos")]
         if let Some(surface) = self.surface.as_ref()
             && let Some(native) = surface.visible()
         {
+            surface.fit(cover);
             // Keep GPUI focus and hit testing above the passive native view.
             let stage = stage
                 .child(native.clone())
@@ -153,7 +165,11 @@ impl Video {
         }
         stage.when_some(self.image.clone(), |v, image| {
             let Some(layout) = self.layout.filter(|&layout| uses_custom_rect(layout)) else {
-                return v.child(img(image).size_full().object_fit(ObjectFit::Contain));
+                let image = img(image).size_full();
+                return v.child(match cover {
+                    Some(radius) => image.rounded(radius).object_fit(ObjectFit::Cover),
+                    None => image.object_fit(ObjectFit::Contain),
+                });
             };
             // Override only the destination rectangle. GPUI clips the
             // centered crop and retains the same image atlas entry on resize.

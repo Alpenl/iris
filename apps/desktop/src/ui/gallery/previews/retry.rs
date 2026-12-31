@@ -22,7 +22,9 @@ impl Gallery {
         if !self.previews.owner.same(&self.mount) {
             return None;
         }
-        self.previews.queue.failure(self.rows.selected()?.id)
+        // A video without a readable frame simply keeps its icon.
+        let row = self.rows.selected().filter(|row| row.photo)?;
+        self.previews.queue.failure(row.id)
     }
 
     pub(in crate::ui::gallery) fn retry_focused(&self, window: &Window) -> bool {

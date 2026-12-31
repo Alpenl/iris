@@ -1,6 +1,6 @@
 //! An optional, single-frame decoder with its own clock, renderer and events.
 //! It receives a revision of the selected input, never the playback client.
-use super::{Error, Frame, Playback, Shared, VideoOutput, renderer::Renderer};
+use super::{Error, Frame, Playback, Shared, VideoOutput, renderer::Renderer, thumbnail};
 use iris_base::{
     fs_util::FileStamp,
     rt::{CancelToken, ThreadRole, spawn_thread},
@@ -55,19 +55,21 @@ impl Grant {
 // Even across many windows allow only one low-priority decoder. Busy callers
 // retain the time label and can retry only if the latest pointer is still live.
 static BUSY: AtomicBool = AtomicBool::new(false);
-struct Slot;
+// A list full of videos must not take the slot from the hover preview.
+static POSTER: AtomicBool = AtomicBool::new(false);
+struct Slot(&'static AtomicBool);
 
 impl Slot {
-    fn acquire() -> Result<Self, Error> {
-        BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self)
+    fn acquire(flag: &'static AtomicBool) -> Result<Self, Error> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self(flag))
             .map_err(|_| Error::Busy)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        BUSY.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -98,7 +100,7 @@ impl Playback {
         {
             return Err(Error::Busy);
         }
-        let slot = Slot::acquire()?;
+        let slot = Slot::acquire(&BUSY)?;
         let id = self.id;
         let shared = Arc::clone(&self.shared);
         let worker = spawn_thread(ThreadRole::VideoPreviewWorker, move || {
@@ -144,7 +146,7 @@ impl Playback {
 
 impl SoftwareProbe {
     pub fn check(self, cancel: &CancelToken) -> Option<SoftwareResume> {
-        let _slot = Slot::acquire().ok()?;
+        let _slot = Slot::acquire(&BUSY).ok()?;
         let frame = decode(&self.source, self.load, self.position, || {
             !cancel.is_cancelled()
         })?;
@@ -192,7 +194,47 @@ impl SoftwareResume {
     }
 }
 
-fn open(at: Duration) -> iris_mpv::Result<Arc<Mpv>> {
+/// One frame from early in a local video, for a list row. The arguments and
+/// `Ok(None)` mean the same as in `thumbnail::load_indexed`.
+pub fn poster(
+    path: &Path,
+    observed: Option<FileStamp>,
+    previous: Option<FileStamp>,
+    stop: &CancelToken,
+) -> Result<Option<thumbnail::Thumbnail>, Error> {
+    let source = Grant::capture(path).ok_or(Error::Open)?;
+    if observed.is_some_and(|stamp| stamp != source.stamp) {
+        return Err(Error::Open);
+    }
+    if previous == Some(source.stamp) {
+        return Ok(None);
+    }
+    let _slot = loop {
+        if stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        match Slot::acquire(&POSTER) {
+            Ok(slot) => break slot,
+            Err(_) => thread::park_timeout(Duration::from_millis(16)),
+        }
+    };
+    // Openings are often black. The nearest keyframe is good enough and does
+    // not decode up to an exact position.
+    let shot = capture(&source, "10%", false, || !stop.is_cancelled());
+    let shot = shot.ok_or(if stop.is_cancelled() {
+        Error::Closed
+    } else {
+        Error::Open
+    })?;
+    Ok(Some(thumbnail::Thumbnail {
+        revision: source.stamp,
+        width: shot.width,
+        height: shot.height,
+        bgra: shot.bgra,
+    }))
+}
+
+fn open(start: &str, exact: bool) -> iris_mpv::Result<Arc<Mpv>> {
     let mut client = super::local::local_client()?;
     for (name, value) in [
         ("pause", "yes"),
@@ -203,11 +245,11 @@ fn open(at: Duration) -> iris_mpv::Result<Arc<Mpv>> {
         ("demuxer-readahead-secs", "0"),
         ("demuxer-max-bytes", "4MiB"),
         ("vd-lavc-threads", "1"),
-        ("hr-seek", "yes"),
+        ("hr-seek", if exact { "yes" } else { "no" }),
     ] {
         client.set_option(name, value)?;
     }
-    client.set_option("start", &format!("{:.6}", at.as_secs_f64()))?;
+    client.set_option("start", start)?;
     client.initialize()?;
     client.bind_event_thread()?;
     Ok(Arc::new(client))
@@ -219,12 +261,30 @@ fn decode(
     target: Duration,
     live: impl Fn() -> bool,
 ) -> Option<Thumbnail> {
+    let shot = capture(source, &format!("{:.6}", target.as_secs_f64()), true, live)?;
+    Some(Thumbnail {
+        load,
+        at: shot.at,
+        width: shot.width,
+        height: shot.height,
+        bgra: shot.bgra,
+    })
+}
+
+struct Shot {
+    at: Duration,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+fn capture(source: &Grant, start: &str, exact: bool, live: impl Fn() -> bool) -> Option<Shot> {
     let until = Instant::now() + LIMIT;
     let ready = || live() && Instant::now() < until;
     if !ready() || !source.valid() {
         return None;
     }
-    let client = open(target).ok()?;
+    let client = open(start, exact).ok()?;
     let mut renderer =
         Renderer::new(RenderHandle::new(client.clone()), VideoOutput::Software).ok()?;
     if !ready() || !source.valid() {
@@ -268,8 +328,7 @@ fn decode(
                 .or_else(|_| client.get_property_f64("time-pos"))
                 .ok()?;
             let at = Duration::try_from_secs_f64(seconds).ok()?;
-            return (ready() && source.valid()).then_some(Thumbnail {
-                load,
+            return (ready() && source.valid()).then_some(Shot {
                 at,
                 width,
                 height,

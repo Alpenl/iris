@@ -2,22 +2,28 @@
 //! Only AppKit's main thread touches the view or layer. No presentation
 //! callbacks can enter the player or keep its render context alive.
 
-use gpui::{App, Div, NativeView, Window, rgb};
+use gpui::{App, Div, NativeView, Pixels, Window, rgb};
 use iris_media::{SurfaceFrame, VideoLayout};
 use objc::rc::StrongPtr;
 use objc::runtime::{NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
-use std::ptr::{self, NonNull};
+use std::{
+    cell::Cell,
+    ptr::{self, NonNull},
+};
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
     static kCAGravityResizeAspect: *mut Object;
+    static kCAGravityResizeAspectFill: *mut Object;
 }
 
 pub(crate) struct VideoSurface {
     view: NativeView,
     layer: StrongPtr,
     picture: StrongPtr,
+    /// Corner radius while the plane is an album cover, `None` for a video.
+    cover: Cell<Option<Pixels>>,
     current: Option<SurfaceFrame>,
 }
 
@@ -57,6 +63,7 @@ impl VideoSurface {
                 view,
                 layer,
                 picture,
+                cover: Cell::new(None),
                 current: None,
             })
         }
@@ -64,6 +71,27 @@ impl VideoSurface {
 
     pub(crate) fn visible(&self) -> Option<&NativeView> {
         self.current.as_ref().map(|_| &self.view)
+    }
+
+    /// A cover fills its square and is cropped. A video keeps every pixel.
+    pub(crate) fn fit(&self, cover: Option<Pixels>) {
+        if self.cover.replace(cover) == cover {
+            return;
+        }
+        let radius = f64::from(cover.map_or(0., f32::from));
+        // SAFETY: Rendering runs on the main thread and the layer is retained.
+        unsafe {
+            let gravity = if cover.is_some() {
+                kCAGravityResizeAspectFill
+            } else {
+                kCAGravityResizeAspect
+            };
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions:YES];
+            let _: () = msg_send![*self.layer, setContentsGravity:gravity];
+            let _: () = msg_send![*self.layer, setCornerRadius:radius];
+            let _: () = msg_send![class!(CATransaction), commit];
+        }
     }
 
     /// Keep the completed surface immutable until a read-only capture has copied its rows.

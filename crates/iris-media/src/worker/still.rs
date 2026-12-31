@@ -91,6 +91,7 @@ impl Viewer<'_> {
             timeline: None,
             source_color: None,
             output: Default::default(),
+            audio_names: Default::default(),
             subtitles: Default::default(),
             stats: Default::default(),
             id: self.id,

@@ -23,12 +23,14 @@ mod preview;
 mod renderer;
 #[cfg(test)]
 mod timeline;
+mod track;
 mod worker;
 
 pub use geometry::VideoLayout;
 pub use iris_core::VideoAspect;
 pub use landmarks::TimelineInfo;
-pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail};
+pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail, poster};
+pub use track::TrackName;
 pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
@@ -124,6 +126,8 @@ pub struct Update {
     /// Observed decoder input for the current track, independent of frame coalescing.
     pub source_color: Option<Arc<SourceColor>>,
     pub output: iris_core::audio_output::OutputSnapshot,
+    /// The file's own names, in the order of `State::audio`.
+    pub audio_names: Arc<[TrackName]>,
     pub subtitles: SubtitleSnapshot,
     /// Real playback counters observed from the active media backend.
     pub stats: PlaybackStats,
@@ -435,6 +439,7 @@ mod receipt_tests {
                 timeline: None,
                 source_color: None,
                 output: Default::default(),
+                audio_names: Default::default(),
                 subtitles: Default::default(),
                 stats: PlaybackStats::default(),
                 frame: None,

@@ -3,11 +3,13 @@ mod chapters;
 pub(super) mod inputs;
 mod more;
 mod timeline;
+mod tracks;
 
 pub(super) use super::kit::command_button;
 pub(super) use audio::AudioControls;
 pub(super) use more::More;
 pub(super) use timeline::Timeline;
+pub(super) use tracks::track_labels;
 
 use super::{Desktop, kit};
 use accesskit::ActionData;
@@ -429,23 +431,29 @@ impl Desktop {
             || self.modal_open()
             || self.choosing
             || !self.player.is_current(owner)
-            || self.player.state().still_image
         {
             return;
         }
         self.gallery.cancel_drag(cx);
         self.cancel_preview(cx);
         self.cancel_speed(cx);
+        if self.step_slideshow(step, window, cx) {
+            return;
+        }
         self.checkpoint_progress(cx);
         if let Some(action) = self.player.step_queue(step) {
             self.queue_action(action, window, cx);
         }
     }
 
+    fn dock_floats(&self, window: &Window) -> bool {
+        window.is_fullscreen() || self.chrome_over_picture(window)
+    }
+
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
         let width = f32::from(window.viewport_size().width) - left - right;
-        let width = if window.is_fullscreen() {
+        let width = if self.dock_floats(window) {
             width.min(FLOATING_DOCK_MAX_W)
         } else {
             width
@@ -453,7 +461,7 @@ impl Desktop {
         DockVisibility::for_width(width, self.workspace_appearance(cx).tokens().ui_scale)
     }
 
-    fn step_dock_button(
+    pub(super) fn step_dock_button(
         &self,
         step: QueueStep,
         focus: &gpui::FocusHandle,
@@ -1053,7 +1061,7 @@ impl Desktop {
         let state = self.player.state();
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let floating = window.is_fullscreen();
+        let floating = self.dock_floats(window);
         let vis = self.dock_visibility(window, cx);
         let pad_x = dock_row_pad_x(vis.compact);
         let elapsed = time_label(state.position);

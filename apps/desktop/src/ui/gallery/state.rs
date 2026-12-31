@@ -75,6 +75,14 @@ pub struct Row {
     /// Lookup in this immutable source snapshot. Not an element identity.
     pub slot: usize,
     pub photo: bool,
+    pub video: bool,
+}
+
+impl Row {
+    /// Photos show themselves, videos show one of their frames.
+    pub fn pictured(self) -> bool {
+        self.photo || self.video
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +159,7 @@ pub struct Rows {
     pub filter: Filter,
     pub source_has_photos: bool,
     pub has_photos: bool,
+    pub has_covers: bool,
     pub photo_count: usize,
     pub compact: bool,
     /// The explicit selection can be hidden by a temporary filter.
@@ -197,9 +206,9 @@ impl Rows {
         self.at(self.cursor?)
     }
 
-    /// Only pictures have covers, so a list without them stays on short rows.
+    /// Audio has no covers, so a list of nothing else stays on short rows.
     pub fn covers(&self) -> bool {
-        self.has_photos && !self.compact
+        self.has_covers && !self.compact
     }
 
     /// Both kinds are present, or a filter already hides one of them.
@@ -353,6 +362,7 @@ impl Rows {
             .filter(|&&i| self.source[i].photo)
             .count();
         self.has_photos = self.photo_count > 0;
+        self.has_covers = self.visible.iter().any(|&i| self.source[i].pictured());
         self.cursor = self
             .wanted
             .and_then(|id| self.closest(id))

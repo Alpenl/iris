@@ -637,7 +637,13 @@ impl Receipts {
                     || !self.output.begin_effects(device, effects, Instant::now()))
                 .then_some(action);
             }
-            Action::Subtitle(_) => return (!observed.subtitles.apply(command)).then_some(action),
+            Action::Subtitle(change) => {
+                if !observed.subtitles.apply(command) {
+                    return Some(action);
+                }
+                let write = observed.subtitles.player_write(change)?;
+                client.command_with_reply(id, &write.each_ref().map(String::as_str))
+            }
             Action::VideoAdjust(target) => {
                 let now = Instant::now();
                 let Some(change) = adjustment::Change::new(target, observed, now) else {
@@ -853,7 +859,7 @@ mod tests {
         let id = session.begin().unwrap();
         let now = Instant::now();
         let (mut r, mut current) = paused_without_clock(now);
-        current.property("track-list", Value::AudioTracks(vec![7, 17]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[7, 17]));
         assert!(session.observe(id, current.state));
         let track = session.command(Action::CycleAudio).unwrap();
         let speed = session.command(Action::SpeedPercent(150)).unwrap();
@@ -1079,7 +1085,7 @@ mod tests {
             ..Receipts::default()
         };
         let mut current = Observed::default();
-        current.property("track-list", Value::AudioTracks(vec![3, 17]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
         current.property("aid", Value::Str("3".to_owned()));
         assert_eq!(current.audio_target(Action::CycleAudio), Some(17));
         current.property("current-ao", Value::Str("null".to_owned()));
@@ -1484,7 +1490,10 @@ mod tests {
     fn direct_selection_checks_the_actual_list_again_before_a_deferred_switch() {
         let now = Instant::now();
         let mut current = Observed::default();
-        current.property("track-list", Value::AudioTracks(vec![3, 17, 42]));
+        current.property(
+            "track-list",
+            crate::worker::tests::audio_tracks(&[3, 17, 42]),
+        );
         current.property("aid", Value::Str("3".into()));
         let choice = iris_core::AudioTrack {
             ordinal: 3,
@@ -1499,7 +1508,10 @@ mod tests {
         };
         current.seeking = true;
         wait(&mut receipts, &current, now);
-        current.property("track-list", Value::AudioTracks(vec![3, 42, 17]));
+        current.property(
+            "track-list",
+            crate::worker::tests::audio_tracks(&[3, 42, 17]),
+        );
         current.seeking = false;
         assert_eq!(current.audio_target(action), None);
         assert_eq!(
@@ -1508,7 +1520,10 @@ mod tests {
         );
         assert!(receipts.ready());
         // Returning to the original order does not revive the old menu.
-        current.property("track-list", Value::AudioTracks(vec![3, 17, 42]));
+        current.property(
+            "track-list",
+            crate::worker::tests::audio_tracks(&[3, 17, 42]),
+        );
         assert_eq!(current.audio_target(action), None);
     }
 
@@ -1516,7 +1531,7 @@ mod tests {
     fn a_selected_track_keeps_its_own_failure_identity_through_pause_and_resume() {
         let now = Instant::now();
         let mut current = Observed::default();
-        current.property("track-list", Value::AudioTracks(vec![3, 17]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
         current.property("aid", Value::Str("3".into()));
         current.property("current-ao", Value::Str("null".into()));
         let action = Action::SelectAudio(iris_core::AudioTrack {
@@ -1530,7 +1545,7 @@ mod tests {
         let select = request(&mut receipts, &current, now, Request::Select(17));
         current.state.paused = true;
         current.property("aid", Value::Str("17".into()));
-        current.property("track-list", Value::AudioTracks(vec![3, 17]));
+        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
         receipts.audio_event(&Event::AudioReconfig, &mut current, now);
         assert_eq!(receipts.reply(select, 0), Reply::Done);
         let rate = request(&mut receipts, &current, now, Request::SampleRate);

@@ -760,6 +760,7 @@ impl Desktop {
         self.observe_lyrics(&update);
         self.observe_output(id, &update.output, &update.receipts, window, cx);
         self.observe_video_controls(id, &update.receipts, window, cx);
+        self.audio_controls.names = update.audio_names;
         self.observe_subtitles(id, update.subtitles, window, cx);
         self.study_tick(&update.receipts, cx);
         self.transcript_tick(&update.receipts, window, cx);
@@ -1253,6 +1254,7 @@ impl Render for Desktop {
         let state = self.player.state();
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
+        self.gallery.over_picture = self.chrome_over_picture(window);
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
@@ -1261,7 +1263,23 @@ impl Render for Desktop {
         input::sync_window_appearance(window, a, cx);
         let t = a.tokens();
 
+        let over_picture = self.gallery.over_picture;
         let header = self.render_titlebar(a, t, window, cx);
+        let header = (!hide_chrome).then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .children(self.render_input_bar(cx))
+                .when(over_picture, |v| v.absolute().top_0().left_0().occlude())
+        });
+        let (header, floating_header) = if over_picture {
+            (None, header)
+        } else {
+            (header, None)
+        };
 
         let video_canvas = active && !still && !self.show_lyrics();
         let stage = div()
@@ -1290,9 +1308,9 @@ impl Render for Desktop {
                 .compose_capture(stage, self.capture_cues(window, a.font()))
         };
         let stage = self
-            .stage_gestures(stage, cx)
+            .stage_gestures(stage, window, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
-            .when(video_canvas, |v| v.child(self.subtitle_lines()))
+            .when(video_canvas, |v| v.child(self.subtitle_lines(window)))
             .when(empty, |v| v.child(self.render_empty_state(a, t, cx)))
             .when(phase == Phase::Opening, |v| {
                 v.child(
@@ -1309,7 +1327,10 @@ impl Render for Desktop {
                 )
             })
             .when_some(self.message, |v, message| {
-                v.child(Self::render_stage_status(message, active, t))
+                v.child(
+                    Self::render_stage_status(message, active, t)
+                        .mt(px(self.floating_header(window))),
+                )
             });
 
         let dock = if still {
@@ -1353,11 +1374,9 @@ impl Render for Desktop {
                         body.role(Role::Group)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
-                    .when(!hide_chrome, |body| {
-                        body.child(header)
-                            .when_some(self.render_input_bar(cx), |body, bar| body.child(bar))
-                    })
+                    .children(header)
                     .map(|v| self.gallery_stage(v, stage, dock, window, cx))
+                    .children(floating_header)
                     .when_some(
                         self.workspace_bar(window, cx, controls::time_label),
                         |v, bar| v.child(bar),

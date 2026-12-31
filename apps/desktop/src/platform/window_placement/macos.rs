@@ -3,7 +3,7 @@ use gpui::{Bounds, Pixels, Window, point, px};
 use objc::{
     msg_send,
     rc::StrongPtr,
-    runtime::{Object, YES},
+    runtime::{NO, Object, YES},
     sel, sel_impl,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -105,6 +105,24 @@ pub(super) fn align_lights(window: &Window, height: f32) {
     let to = point(inset(light.width), inset(light.height));
     if px(light.x as f32) != to.x || px(light.y as f32) != to.y {
         window.set_traffic_light_position(to);
+    }
+}
+
+pub(super) fn show_lights(window: &Window, visible: bool) {
+    let Ok(view) = view(window) else {
+        return;
+    };
+    // SAFETY: The retained view belongs to the live window on the main
+    // thread. Messaging a missing window or button is a no-op.
+    unsafe {
+        let win: *mut Object = msg_send![*view, window];
+        for button in 0..3usize {
+            let light: *mut Object = msg_send![win, standardWindowButton: button];
+            let hidden: objc::runtime::BOOL = msg_send![light, isHidden];
+            if (hidden != NO) == visible {
+                let _: () = msg_send![light, setHidden: if visible { NO } else { YES }];
+            }
+        }
     }
 }
 

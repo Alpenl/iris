@@ -119,7 +119,7 @@ impl Desktop {
             self.parent_title.clone()
         }
         .filter(|_| !narrow && width >= 680.);
-        let bar_bg = if window.is_fullscreen() {
+        let bar_bg = if window.is_fullscreen() || self.chrome_over_picture(window) {
             t.overlay
         } else {
             t.bg
@@ -196,6 +196,7 @@ impl Desktop {
         });
 
         native::align_lights(window, f32::from(t.titlebar_h));
+        native::show_lights(window, !self.hide_chrome(window));
         let light = native::next_light(window);
         let inset = match light {
             Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,

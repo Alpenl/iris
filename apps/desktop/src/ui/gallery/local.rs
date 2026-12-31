@@ -2,7 +2,7 @@
 //! playback state or slot numbers into cross-gesture identities.
 use super::state::Row;
 use iris_app::playlist::{SourceBrowser, SourceRow};
-use iris_app::{LocalBatch, OpenIntent, file_intent};
+use iris_app::{LocalBatch, OpenIntent, file_intent, is_video};
 
 pub(super) struct Snapshot {
     pub rows: Vec<Row>,
@@ -63,6 +63,7 @@ pub(super) fn source(batch: &LocalBatch, browser: &SourceBrowser) -> Option<Snap
                 id: browser.row(index)?.id().0,
                 slot: index + 1,
                 photo: file_intent(item.path()?) == OpenIntent::Image,
+                video: is_video(item.path()?),
             })
         })
         .collect::<Option<_>>()?;
@@ -91,6 +92,7 @@ pub(super) fn index(batch: &LocalBatch, next_id: &mut u64) -> Snapshot {
                 id: *next_id,
                 slot,
                 photo,
+                video: is_video(item.path()?),
             })
         })
         .collect();

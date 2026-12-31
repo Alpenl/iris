@@ -43,7 +43,7 @@ async fn read(job: Job, path: PathBuf, grant: Grant, known: Option<FileStamp>) -
     SLOTS.0.send(()).await.map_err(|_| Error::Closed)?;
     let _slot = Slot;
     if matches!(grant, Grant::Remote(_)) {
-        return grant.load(&path, None, &job.stop);
+        return grant.load(&path, job.row.video, None, &job.stop);
     }
     let valid = || {
         !job.stop.is_cancelled() && startup::resolve_local(&path).as_deref() == Some(path.as_path())
@@ -51,7 +51,7 @@ async fn read(job: Job, path: PathBuf, grant: Grant, known: Option<FileStamp>) -
     if !valid() {
         return Err(Error::Open);
     }
-    let result = grant.load(&path, known, &job.stop)?;
+    let result = grant.load(&path, job.row.video, known, &job.stop)?;
     if valid() {
         Ok(result)
     } else {
@@ -347,7 +347,7 @@ impl Desktop {
             .when(spec.framed, |el| {
                 el.bg(t.bg).border_1().border_color(frame_border)
             });
-        if row.photo
+        if row.pictured()
             && previews.owner.same(&self.gallery.mount)
             && previews.queue.verified(row.id)
             && let Some(tile) = previews.tiles.get(row.id)

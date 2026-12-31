@@ -144,7 +144,7 @@ impl Desktop {
                 .role(Role::Image)
                 .aria_label(a.label("内嵌专辑封面", "Embedded album cover"))
                 .flex_none()
-                .child(self.video.compose(square))
+                .child(self.video.compose_cover(square, t.r_lg))
         } else {
             div()
                 .id("music-no-cover")

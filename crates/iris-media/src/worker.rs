@@ -2,9 +2,10 @@ use super::{
     Error, Frame, PlaybackStats, Shared, Update, VideoLayout, geometry::Transform,
     renderer::Renderer,
 };
+use crate::TrackName;
 use iris_core::audio_output::{OutputSnapshot, OutputStatus};
 use iris_core::{Action, AudioLevels, AudioTrack, Chapter, Command, LoadId, Receipt, State};
-use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value};
+use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, TrackKind, Value};
 use std::{
     path::Path,
     sync::{Arc, atomic::Ordering, mpsc::Receiver},
@@ -103,7 +104,8 @@ fn open_with_sink<const TIMED_NULL: bool>(
         ("dheight", Format::Int),
         ("vid", Format::Str),
         ("aid", Format::Str),
-        ("track-list", Format::AudioTracks),
+        ("sid", Format::Str),
+        ("track-list", Format::Tracks),
         ("speed", Format::Double),
         ("audio-pitch-correction", Format::Flag),
         ("seeking", Format::Flag),
@@ -155,6 +157,7 @@ struct Observed {
     pending_video: Vec<Command>,
     aid: Option<u32>,
     tracks: Vec<u32>,
+    audio_names: Arc<[TrackName]>,
     track_revision: u64,
     chapter_count: usize,
     chapter_ordinal: Option<usize>,
@@ -254,9 +257,11 @@ impl Observed {
         let song_changed = self
             .subtitles
             .refresh_song(audio, !self.no_video && self.has_frame);
+        let captions_changed = self.subtitles.take_embedded_change();
         let stats = self.stats();
         let stats_changed = stats != self.published_stats;
         if !song_changed
+            && !captions_changed
             && !self.timeline.changed()
             && !self.color.changed()
             && !self.output_changed
@@ -277,6 +282,7 @@ impl Observed {
             timeline: self.timeline.snapshot(),
             source_color: self.color.snapshot(self.state.can_step_frames),
             output: self.output.clone(),
+            audio_names: Arc::clone(&self.audio_names),
             subtitles: self.subtitles.snapshot(self.state.position),
             stats,
             video,
@@ -446,11 +452,19 @@ impl Observed {
                 };
                 self.refresh_audio();
             }
+            ("sid", value) => self.subtitles.embedded_selected(match value {
+                Value::Str(v) => v.parse::<u32>().ok().filter(|&n| n > 0),
+                _ => None,
+            }),
             ("track-list", value) => {
-                let tracks = match value {
-                    Value::AudioTracks(ids) => ids,
+                let (audio, captions): (Vec<_>, Vec<_>) = match value {
+                    Value::Tracks(tracks) => tracks,
                     _ => Vec::new(),
-                };
+                }
+                .into_iter()
+                .partition(|track| track.kind == TrackKind::Audio);
+                self.subtitles.embedded_tracks(&captions);
+                let tracks: Vec<_> = audio.iter().map(|track| track.id).collect();
                 // track-list also reports selection changes. Only a changed
                 // ID sequence invalidates choices, including a reorder.
                 if self.tracks != tracks {
@@ -460,9 +474,11 @@ impl Observed {
                         NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     {
                         self.tracks = tracks;
+                        self.audio_names = audio.iter().map(TrackName::new).collect();
                         self.track_revision = revision;
                     } else {
                         self.tracks.clear();
+                        self.audio_names = Arc::default();
                     }
                     self.refresh_audio();
                 }
@@ -739,6 +755,19 @@ fn pump(
 mod tests {
     use super::*;
     use iris_core::VideoAction;
+
+    pub(super) fn audio_tracks(ids: &[u32]) -> Value {
+        Value::Tracks(
+            ids.iter()
+                .map(|&id| iris_mpv::Track {
+                    kind: TrackKind::Audio,
+                    id,
+                    language: String::new(),
+                    title: String::new(),
+                })
+                .collect(),
+        )
+    }
 
     #[test]
     fn chapter_index_and_count_may_arrive_in_either_order() {
@@ -1056,6 +1085,7 @@ mod tests {
                     ..State::default()
                 },
                 output: Default::default(),
+                audio_names: Default::default(),
                 subtitles: Default::default(),
                 stats: PlaybackStats::default(),
                 frame,

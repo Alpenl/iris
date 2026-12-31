@@ -1,6 +1,7 @@
 //! Only the rendered media stage owns these events. A release never borrows
 //! a press from another item, and an unassigned event remains with GPUI.
 use super::Desktop;
+use crate::platform::window_placement as native;
 use gpui::{
     Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, prelude::*,
@@ -22,6 +23,8 @@ pub(super) struct Pointer {
     first: Option<Target>,
     deferred: Option<gpui::Task<()>>,
     scroll: Option<Scroll>,
+    /// Where a press landed that may still turn into a window move.
+    grip: Option<Point<Pixels>>,
 }
 
 struct Press {
@@ -42,10 +45,12 @@ struct Scroll {
 
 impl Press {
     fn close(&self, position: Point<Pixels>) -> bool {
-        let dx = f32::from(self.position.x - position.x);
-        let dy = f32::from(self.position.y - position.y);
-        dx.hypot(dy) <= 5.
+        near(self.position, position)
     }
+}
+
+fn near(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    f32::from(a.x - b.x).hypot(f32::from(a.y - b.y)) <= 5.
 }
 
 impl Pointer {
@@ -55,6 +60,7 @@ impl Pointer {
         if event.first_mouse || event.modifiers.modified() {
             return;
         }
+        self.grip = (event.button == MouseButton::Left).then_some(event.position);
         let (gesture, first) = match event.button {
             MouseButton::Left if event.click_count == 1 => {
                 if map.gesture(target.content, Gesture::DoubleClick).is_some() {
@@ -92,7 +98,16 @@ impl Pointer {
         }
     }
 
+    /// True once, when a held press leaves the slop that a click allows.
+    fn pulled(&mut self, event: &MouseMoveEvent) -> bool {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.grip = None;
+        }
+        self.grip.take_if(|at| !near(*at, event.position)).is_some()
+    }
+
     fn up(&mut self, target: Target, map: &Keymap, event: &MouseUpEvent) -> Option<Command> {
+        self.grip = None;
         let press = self.press.take()?;
         if press.target != target
             || event.button != press.button
@@ -207,15 +222,21 @@ impl Desktop {
         }
     }
 
-    pub(in crate::ui) fn stage_gestures(&self, stage: Div, cx: &Context<Self>) -> Div {
+    pub(in crate::ui) fn stage_gestures(
+        &self,
+        stage: Div,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let Some(owner) = self.command_owner() else {
             return stage;
         };
         let content = self.shortcut_content();
         let target = Target { owner, content };
-        if !Gesture::ALL
-            .iter()
-            .any(|&slot| self.keymap.gesture(content, slot).is_some())
+        if !self.chrome_over_picture(window)
+            && !Gesture::ALL
+                .iter()
+                .any(|&slot| self.keymap.gesture(content, slot).is_some())
         {
             return stage;
         }
@@ -246,8 +267,17 @@ impl Desktop {
             .on_mouse_down_out(
                 cx.listener(|view, _, _, _| view.shortcut_keys.pointer = Pointer::default()),
             )
-            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, window, _| {
                 view.shortcut_keys.pointer.moved(event);
+                if view.shortcut_keys.pointer.pulled(event)
+                    && view.chrome_over_picture(window)
+                    && !window.is_fullscreen()
+                    && !window.is_maximized()
+                {
+                    // The system takes over and may never report the release.
+                    view.shortcut_keys.pointer = Pointer::default();
+                    native::drag(window);
+                }
             }));
         for button in [
             MouseButton::Left,
