@@ -2,7 +2,7 @@
 //! including any queue changes. Database snapshots exclude settings and works.
 
 use crate::Profile;
-use iris_base::fs_util::FileStamp;
+use iris_base::{fs_util::FileStamp, text::has_control_or_bidi};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::{collections::HashSet, fmt, io, path::Path};
 
@@ -16,6 +16,7 @@ const RECORD_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_ROWS: usize = 65_536;
 const PAGE_ROWS: usize = 4096;
+const FAVORITE_PREFIX: &str = "favorite/";
 
 /// Persisted discriminants. Only ordinary local records belong here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +396,132 @@ impl<'p> Database<'p> {
     pub fn clear_recent(&mut self, session: u64) -> Result<usize, DbError> {
         self.delete_prefix(session, Collection::Queue, "recent/")
     }
+
+    /// Delete `recent/` entries (and any UTF-8 path/URI-valued `progress/`
+    /// entries starting with `file://` or `/`) for which `should_prune`
+    /// returns true. Binary `Resume` checkpoints are never guessed or dropped.
+    pub fn prune_missing(
+        &mut self,
+        session: u64,
+        mut should_prune: impl FnMut(&str) -> bool,
+    ) -> Result<usize, DbError> {
+        if session != self.session_id() {
+            return Err(DbError::Stale);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        self.check()?;
+        let mut targets = Vec::new();
+        for (key, rec) in self.list(Collection::Queue, "recent/")? {
+            if let Ok(text) = std::str::from_utf8(&rec.value) {
+                let target = text.trim();
+                if !target.is_empty() && should_prune(target) {
+                    targets.push((Collection::Queue as i64, key));
+                }
+            }
+        }
+        for (key, rec) in self.list(Collection::Progress, "progress/")? {
+            if let Ok(text) = std::str::from_utf8(&rec.value) {
+                let target = text.trim();
+                if (target.starts_with("file://") || target.starts_with('/'))
+                    && should_prune(target)
+                {
+                    targets.push((Collection::Progress as i64, key));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.profile().publish_guard()?;
+        self.check()?;
+        let lease = &self.lease;
+        let stamp = self.stamp.ok_or(DbError::Stale)?;
+        let result = schema::delete_keys(&mut self.conn, lease.profile.id(), &targets, || {
+            lease.check_identity(&stamp)
+        });
+        if matches!(result, Ok(n) if n > 0) || result.is_err() {
+            self.stamp = lease
+                .current_stamp()
+                .ok()
+                .filter(|new| new.object_id() == stamp.object_id());
+        }
+        result
+    }
+
+    /// Check whether a media URI or absolute path is bookmarked as a favorite.
+    pub fn is_favorite(&self, uri: &str) -> Result<bool, DbError> {
+        let key = favorite_key(uri)?;
+        Ok(self.get(Collection::Library, &key)?.is_some())
+    }
+
+    /// List all bookmarked favorite URIs/paths in ascending key order.
+    pub fn list_favorites(&self) -> Result<Vec<String>, DbError> {
+        Ok(self
+            .list(Collection::Library, FAVORITE_PREFIX)?
+            .into_iter()
+            .filter_map(|(key, _)| key.strip_prefix(FAVORITE_PREFIX).map(str::to_owned))
+            .collect())
+    }
+
+    /// Toggle a favorite bookmark. Returns `Ok(true)` if storage changed,
+    /// `Ok(false)` when already in the requested state.
+    pub fn set_favorite(
+        &mut self,
+        session: u64,
+        uri: &str,
+        favorite: bool,
+    ) -> Result<bool, DbError> {
+        if session != self.session_id() {
+            return Err(DbError::Stale);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        let key = favorite_key(uri)?;
+        if favorite {
+            if self.get(Collection::Library, &key)?.is_some() {
+                return Ok(false);
+            }
+            self.commit(
+                session,
+                &[Change {
+                    collection: Collection::Library,
+                    key: &key,
+                    expected: None,
+                    value: b"1",
+                }],
+            )?;
+            Ok(true)
+        } else {
+            let _guard = self.profile().publish_guard()?;
+            self.check()?;
+            let lease = &self.lease;
+            let stamp = self.stamp.ok_or(DbError::Stale)?;
+            let targets = [(Collection::Library as i64, key)];
+            let deleted =
+                schema::delete_keys(&mut self.conn, lease.profile.id(), &targets, || {
+                    lease.check_identity(&stamp)
+                })?;
+            if deleted > 0 {
+                self.stamp = lease
+                    .current_stamp()
+                    .ok()
+                    .filter(|new| new.object_id() == stamp.object_id());
+            }
+            Ok(deleted > 0)
+        }
+    }
+}
+
+pub(crate) fn favorite_key(uri: &str) -> Result<String, DbError> {
+    if uri.is_empty() || has_control_or_bidi(uri) {
+        return Err(DbError::Invalid);
+    }
+    let key = format!("{FAVORITE_PREFIX}{uri}");
+    check_key(&key)?;
+    Ok(key)
 }
 
 pub(crate) fn check_snapshot(path: &Path, stamp: FileStamp) -> Result<(), DbError> {

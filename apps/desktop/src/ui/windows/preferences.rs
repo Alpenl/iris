@@ -189,6 +189,7 @@ pub(in crate::ui) fn apply_change(prefs: &mut Preferences, change: &Change) {
         Change::SubBorder(v) => prefs.sub_border = *v,
         Change::SubShadow(v) => prefs.sub_shadow = *v,
         Change::SubBgOpacity(v) => prefs.sub_bg_opacity = *v,
+        Change::SecondarySubPos(v) => prefs.secondary_sub_pos = *v,
         Change::AssOverride(v) => prefs.ass_override = v.clone(),
         Change::AudioPitch(v) => prefs.audio_pitch = *v,
         Change::AudioPassthrough(v) => prefs.audio_passthrough = v.clone(),

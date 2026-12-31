@@ -221,6 +221,20 @@ impl View {
                     ))
             }
         };
+        let row_ctx = match &self.page {
+            Page::List(store) => {
+                let rows = store.list().rows();
+                rows.get(index).map(|r| {
+                    (
+                        self.scope.session,
+                        r.track.media,
+                        index > 0,
+                        index + 1 < rows.len(),
+                    )
+                })
+            }
+            Page::Catalog(_) => None,
+        };
         Some(
             div()
                 .id(("playlist-option", node))
@@ -257,6 +271,23 @@ impl View {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.select_playlist_row(&click, index, node, window, cx)
                 }))
+                .when_some(row_ctx, |el, (session, media, can_up, can_down)| {
+                    el.on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                            let path = view.playlist_row_path(session, media);
+                            view.open_playlist_row_menu(
+                                index,
+                                path,
+                                (can_up, can_down),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                })
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         view.select_playlist_row(&select, index, node, window, cx)

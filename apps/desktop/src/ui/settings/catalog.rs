@@ -58,8 +58,9 @@ pub(crate) enum SettingId {
     SubBgOpacity,
     AudioPitch,
     AudioPassthrough,
-    // Tracks advanced (6)
+    // Tracks advanced (7)
     AssOverride,
+    SecondarySubPos,
     AudioGain,
     DownmixNormalize,
     DownmixLfe,
@@ -114,6 +115,7 @@ impl SettingId {
             Self::AudioPitch => "audio_pitch",
             Self::AudioPassthrough => "audio_passthrough",
             Self::AssOverride => "ass_override",
+            Self::SecondarySubPos => "secondary_sub_pos",
             Self::AudioGain => "audio_gain",
             Self::DownmixNormalize => "downmix_normalize",
             Self::DownmixLfe => "downmix_lfe",
@@ -1075,7 +1077,7 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         keywords: "audio passthrough spdif dolby dts ac3 透传 杜比",
         kind: ControlKind::Segmented(OPT_PASSTHROUGH),
     },
-    // Tracks advanced (6)
+    // Tracks advanced (7)
     SettingSpec {
         id: SettingId::AssOverride,
         category: Category::Tracks,
@@ -1088,6 +1090,25 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         )),
         keywords: "subtitle ass ssa override 字幕 覆盖",
         kind: ControlKind::Segmented(OPT_ASS_OVERRIDE),
+    },
+    SettingSpec {
+        id: SettingId::SecondarySubPos,
+        category: Category::Tracks,
+        advanced: true,
+        section: Some(SECTION_SUBTITLES),
+        title: LocalizedText::new("副字幕位置", "Secondary subtitle position"),
+        desc: Some(LocalizedText::new(
+            "副字幕独立显示时的垂直位置（0 为默认顶部）",
+            "Vertical position for secondary subtitle (0 uses default)",
+        )),
+        keywords: "secondary subtitle pos 副字幕 位置 第二字幕",
+        kind: ControlKind::Stepper {
+            min: 0.0,
+            max: 150.0,
+            step: 5.0,
+            unit: "%",
+            decimals: 0,
+        },
     },
     SettingSpec {
         id: SettingId::AudioGain,
@@ -1361,6 +1382,7 @@ pub(crate) fn stepper_value(id: SettingId, prefs: &Preferences) -> f64 {
         SettingId::SubBorder => prefs.sub_border,
         SettingId::SubShadow => prefs.sub_shadow,
         SettingId::SubBgOpacity => f64::from(prefs.sub_bg_opacity),
+        SettingId::SecondarySubPos => f64::from(prefs.secondary_sub_pos),
         SettingId::AudioGain => prefs.audio_gain,
         SettingId::DownmixCenter => prefs.downmix_center,
         SettingId::DownmixSurround => prefs.downmix_surround,
@@ -1482,6 +1504,9 @@ pub(crate) fn change_for_stepper(id: SettingId, value: f64) -> Option<Change> {
         SettingId::SubBorder => Change::SubBorder(round_half.clamp(0.0, 10.0)),
         SettingId::SubShadow => Change::SubShadow(round_half.clamp(0.0, 10.0)),
         SettingId::SubBgOpacity => Change::SubBgOpacity(value.round().clamp(0.0, 100.0) as u16),
+        SettingId::SecondarySubPos => {
+            Change::SecondarySubPos(value.round().clamp(0.0, 150.0) as u16)
+        }
         SettingId::AudioGain => Change::AudioGain(round_half.clamp(-12.0, 12.0)),
         SettingId::DownmixCenter => Change::DownmixCenter(round_half.clamp(-12.0, 12.0)),
         SettingId::DownmixSurround => Change::DownmixSurround(round_half.clamp(-12.0, 12.0)),
@@ -1536,6 +1561,7 @@ pub(crate) fn reset_change(id: SettingId) -> Change {
         SettingId::AudioPitch => Change::AudioPitch(d.audio_pitch),
         SettingId::AudioPassthrough => Change::AudioPassthrough(d.audio_passthrough),
         SettingId::AssOverride => Change::AssOverride(d.ass_override),
+        SettingId::SecondarySubPos => Change::SecondarySubPos(d.secondary_sub_pos),
         SettingId::AudioGain => Change::AudioGain(d.audio_gain),
         SettingId::DownmixNormalize => Change::DownmixNormalize(d.downmix_normalize),
         SettingId::DownmixLfe => Change::DownmixLfe(d.downmix_lfe),
@@ -1591,6 +1617,7 @@ pub(crate) fn is_default(id: SettingId, prefs: &Preferences) -> bool {
         SettingId::AudioPitch => prefs.audio_pitch == d.audio_pitch,
         SettingId::AudioPassthrough => prefs.audio_passthrough == d.audio_passthrough,
         SettingId::AssOverride => prefs.ass_override == d.ass_override,
+        SettingId::SecondarySubPos => prefs.secondary_sub_pos == d.secondary_sub_pos,
         SettingId::AudioGain => (prefs.audio_gain - d.audio_gain).abs() < 1e-6,
         SettingId::DownmixNormalize => prefs.downmix_normalize == d.downmix_normalize,
         SettingId::DownmixLfe => prefs.downmix_lfe == d.downmix_lfe,
@@ -1693,7 +1720,12 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     }
     let mut hits = Vec::new();
 
-    if theme_matches(&needle) {
+    if theme_matches(&needle)
+        || state
+            .plugin_themes
+            .iter()
+            .any(|pt| contains_ci(&pt.label, &needle) || contains_ci(&pt.plugin_id, &needle))
+    {
         hits.push(SearchHit {
             title: if english { "Theme" } else { "主题" }.to_owned(),
             breadcrumb: breadcrumb(Category::Appearance, false, english),

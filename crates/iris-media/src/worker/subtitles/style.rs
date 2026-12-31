@@ -7,6 +7,18 @@ pub const MAX_SUBTITLE_SHADOW_OFFSET: f64 = 10.0;
 pub const DEFAULT_SUBTITLE_BORDER_SIZE: f64 = 3.0;
 pub const DEFAULT_SUBTITLE_SHADOW_OFFSET: f64 = 0.0;
 pub const DEFAULT_SUBTITLE_BG_OPACITY: u8 = 0;
+pub const DEFAULT_SECONDARY_SUB_POS: u16 = 0;
+pub const MAX_SECONDARY_SUB_POS: u16 = 150;
+
+/// Clamps secondary subtitle vertical position (`0..=150%`) for mpv `secondary-sub-pos`.
+pub const fn secondary_sub_pos_value(pos: u16) -> f64 {
+    let clamped = if pos > MAX_SECONDARY_SUB_POS {
+        MAX_SECONDARY_SUB_POS
+    } else {
+        pos
+    };
+    clamped as f64
+}
 
 /// Preferred embedded subtitle language list mapped to mpv `slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -241,6 +253,14 @@ mod tests {
         assert_eq!(subtitle_back_color_hex(50), "#80000000");
         assert_eq!(subtitle_back_color_hex(100), "#FF000000");
         assert_eq!(subtitle_back_color_hex(200), "#FF000000");
+    }
+
+    #[test]
+    fn secondary_sub_pos_clamps_to_mpv_bounds() {
+        assert_eq!(secondary_sub_pos_value(0), 0.0);
+        assert_eq!(secondary_sub_pos_value(25), 25.0);
+        assert_eq!(secondary_sub_pos_value(150), 150.0);
+        assert_eq!(secondary_sub_pos_value(250), 150.0);
     }
 
     #[test]

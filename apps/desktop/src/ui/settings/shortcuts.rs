@@ -388,6 +388,27 @@ pub(super) fn render_shortcuts_page(
         ));
     }
 
+    items.push(
+        div()
+            .w_full()
+            .flex_none()
+            .pt(px(8.))
+            .text_size(t.text_sm)
+            .text_color(t.text_dim)
+            .child(if snap.persisted {
+                if english {
+                    "Scheme and custom bindings are saved to your profile automatically."
+                } else {
+                    "按键方案与自定义绑定会自动保存到当前资料。"
+                }
+            } else if english {
+                "Privacy or temporary window: shortcut changes apply to this window only."
+            } else {
+                "当前为隐私或临时窗口，快捷键更改仅在本次窗口内生效。"
+            })
+            .into_any_element(),
+    );
+
     // Filter rows by query and modified-only toggle.
     let needle = view.shortcut_query.trim().to_lowercase();
     let mut last_group: Option<String> = None;

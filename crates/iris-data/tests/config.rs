@@ -377,3 +377,77 @@ fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
     config.restore(restored).unwrap();
     assert_eq!(Config::open(&profile).unwrap().preferences(), &expected);
 }
+
+#[test]
+fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
+    use iris_data::config::{KEYMAP_MAX_BYTES, SavedKeymap, SavedPresets};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    let rev = config.revision();
+    assert_eq!(config.preferences().secondary_sub_pos, 0);
+    assert!(config.commit(rev, &[Change::SecondarySubPos(151)]).is_err());
+    let next = config.commit(rev, &[Change::SecondarySubPos(120)]).unwrap();
+    assert_eq!(config.preferences().secondary_sub_pos, 120);
+    config.commit(next, &[Change::SecondarySubPos(0)]).unwrap();
+
+    for bad in [
+        SavedKeymap {
+            scheme: "".into(),
+            payload: "{}".into(),
+        },
+        SavedKeymap {
+            scheme: "bad scheme".into(),
+            payload: "{}".into(),
+        },
+        SavedKeymap {
+            scheme: "iris".into(),
+            payload: "".into(),
+        },
+        SavedKeymap {
+            scheme: "iris".into(),
+            payload: "x".repeat(KEYMAP_MAX_BYTES + 1),
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    let map = SavedKeymap {
+        scheme: "mpv".into(),
+        payload: r#"{"overrides":{}}"#.into(),
+    };
+    map.validate().unwrap();
+    let mut km = DeviceFile::keymap(&profile).unwrap();
+    assert_eq!(km.read::<SavedKeymap>().unwrap(), None);
+    km.commit(&map).unwrap();
+    assert_eq!(
+        DeviceFile::keymap(&profile)
+            .unwrap()
+            .read::<SavedKeymap>()
+            .unwrap(),
+        Some(map)
+    );
+
+    let presets = SavedPresets {
+        payload: r#"{"presets":[]}"#.into(),
+    };
+    presets.validate().unwrap();
+    let mut pf = DeviceFile::presets(&profile).unwrap();
+    assert_eq!(pf.read::<SavedPresets>().unwrap(), None);
+    pf.commit(&presets).unwrap();
+    assert_eq!(
+        DeviceFile::presets(&profile)
+            .unwrap()
+            .read::<SavedPresets>()
+            .unwrap(),
+        Some(presets)
+    );
+    let bad_path = profile.root().unwrap().join("keymap.json");
+    fs::write(&bad_path, r#"{"scheme":"mpv","payload":"{}","extra":1}"#).unwrap();
+    assert!(
+        DeviceFile::keymap(&profile)
+            .unwrap()
+            .read::<SavedKeymap>()
+            .is_err()
+    );
+}

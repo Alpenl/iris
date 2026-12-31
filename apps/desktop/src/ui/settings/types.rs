@@ -3,8 +3,10 @@
 //! preserves a strict one-way edge: `windows -> settings -> {kit, input}`.
 
 use gpui::{App, SharedString, Window};
-use iris_data::config::Change;
-use iris_data::config::Preferences;
+use iris_data::{
+    backup::BackupSections,
+    config::{Change, Preferences},
+};
 
 /// All seven categories in the Settings sidebar matching `mock/index.html`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -142,6 +144,9 @@ pub(in crate::ui) struct GeneralSnapshot {
     pub history_status: Option<SharedString>,
     pub recent_count: usize,
     pub progress_count: usize,
+    pub bookmarks_count: usize,
+    pub shortcuts_persisted: bool,
+    pub presets_persisted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +206,7 @@ pub(in crate::ui) struct ShortcutsSnapshot {
     pub rows: Vec<ShortcutRow>,
     pub conflict: Option<ShortcutConflict>,
     pub status: Option<SharedString>,
+    pub persisted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +278,16 @@ pub(in crate::ui) struct AboutSnapshot {
     pub links: Vec<AboutLink>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginThemeEntry {
+    pub plugin_id: String,
+    pub theme_id: String,
+    pub label: String,
+    pub window_rgb: u32,
+    pub panel_rgb: u32,
+    pub accent_rgb: u32,
+}
+
 /// Complete read-only snapshot pushed from `ui::windows` into `SettingsWindow`.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct SettingsState {
@@ -282,6 +298,7 @@ pub(in crate::ui) struct SettingsState {
     pub alternate_mono: Option<&'static str>,
     pub installed_ui_fonts: Vec<String>,
     pub installed_mono_fonts: Vec<String>,
+    pub plugin_themes: Vec<PluginThemeEntry>,
     pub general: GeneralSnapshot,
     pub presets: PresetsSnapshot,
     pub gestures: Vec<GestureRow>,
@@ -297,8 +314,9 @@ pub(in crate::ui) enum SettingsCommand {
     SetLocalRecording(bool),
     ClearErrorCounts,
     RevealProfileDir,
-    BackupExport,
-    BackupRestore,
+    BackupExport(BackupSections),
+    BackupRestore(BackupSections),
+    PruneMissing,
     ClearRecent,
     ClearProgress,
     OpenFileAssociationsHelp,

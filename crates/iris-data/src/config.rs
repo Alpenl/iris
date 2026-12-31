@@ -3,6 +3,7 @@
 mod recovery;
 pub use recovery::DamagedFile;
 mod selected;
+pub(crate) use selected::external;
 pub use selected::{PreferenceBackup, PreferenceCopy};
 
 use crate::{Profile, profile::next_session};
@@ -22,6 +23,10 @@ const LIMIT: usize = 1024 * 1024;
 const SETTINGS: &str = "settings.toml";
 const BACKUP: &str = "preferences.backup.json";
 const LAYOUT: &str = "window-layout.json";
+const KEYMAP: &str = "keymap.json";
+const PRESETS: &str = "presets.json";
+pub const KEYMAP_MAX_BYTES: usize = 64 * 1024;
+pub const PRESETS_MAX_BYTES: usize = 64 * 1024;
 
 fn invalid() -> io::Error {
     ErrorKind::InvalidData.into()
@@ -329,6 +334,8 @@ preferences! {
     downmix_lfe, DownmixLfe: bool = false;
     downmix_center, DownmixCenter: f64 = 0.0;
     downmix_surround, DownmixSurround: f64 = 0.0;
+    /// Vertical position of the secondary subtitle slot (0..=150, mpv `secondary-sub-pos`).
+    secondary_sub_pos, SecondarySubPos: u16 = 0u16;
 }
 
 fn valid_font_name(name: &str, allow_empty: bool) -> bool {
@@ -356,7 +363,7 @@ fn valid_screenshot_dir(dir: &str) -> bool {
 }
 
 impl Preferences {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         let choices: [(&str, &[&str]); 19] = [
             (
                 &self.always_on_top_mode,
@@ -408,6 +415,7 @@ impl Preferences {
             || !(-12.0..=12.0).contains(&self.audio_gain)
             || !(-12.0..=12.0).contains(&self.downmix_center)
             || !(-12.0..=12.0).contains(&self.downmix_surround)
+            || self.secondary_sub_pos > 150
         {
             return Err(invalid());
         }
@@ -584,6 +592,11 @@ impl<'a> Config<'a> {
             preview.source.verify()
         })
     }
+
+    pub(crate) fn replace_all(&mut self, preferences: &Preferences) -> io::Result<Revision> {
+        preferences.validate()?;
+        self.apply(self.revision, &preferences.changes(), || Ok(()))
+    }
 }
 
 /// Splice only value spans, without serializing unknown tables, comments or
@@ -672,6 +685,52 @@ pub struct DeviceFile<'a> {
     loaded: Option<TypeId>,
 }
 
+/// Portable keyboard shortcut snapshot stored separately from `settings.toml`.
+/// `payload` is an opaque UTF-8 JSON document owned by the caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedKeymap {
+    pub scheme: String,
+    pub payload: String,
+}
+
+impl SavedKeymap {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.scheme.is_empty()
+            || self.scheme.len() > 32
+            || !self
+                .scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || self.payload.is_empty()
+            || self.payload.len() > KEYMAP_MAX_BYTES
+            || self.payload.contains('\0')
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// Portable workspace presets snapshot stored separately from `settings.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedPresets {
+    pub payload: String,
+}
+
+impl SavedPresets {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.payload.is_empty()
+            || self.payload.len() > PRESETS_MAX_BYTES
+            || self.payload.contains('\0')
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 impl<'a> DeviceFile<'a> {
     pub fn layout(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, LAYOUT)
@@ -679,6 +738,14 @@ impl<'a> DeviceFile<'a> {
 
     pub fn controls(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, "playback-controls.json")
+    }
+
+    pub fn keymap(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, KEYMAP)
+    }
+
+    pub fn presets(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, PRESETS)
     }
 
     fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {

@@ -5,7 +5,11 @@ use super::{
     SettingsWindow,
     types::{Category, SettingsCommand, Subpage},
 };
-use crate::ui::kit::{self, BannerTone, ThemeTokens, form::toggle, icons};
+use crate::ui::kit::{
+    self, BannerTone, ThemeTokens,
+    form::{checkbox, toggle},
+    icons,
+};
 use gpui::{
     AccessibleAction, AnyElement, Context, FontWeight, Role, SharedString, div, prelude::*, px,
 };
@@ -360,74 +364,183 @@ pub(super) fn render_backup(
         );
     }
 
-    let e_exp = cx.entity().downgrade();
-    items.push(
-        view.render_action_row(
-            "settings-backup-export",
-            if english {
-                "Export profile backup"
-            } else {
-                "导出资料备份"
-            },
-            Some(if english {
-                "Creates a verified backup archive of settings, playlists, and library data"
-            } else {
-                "创建经校验的设置、列表与资料库备份"
-            }),
-            kit::Button::primary(
-                "settings-backup-export-btn",
-                if english {
-                    "Export backup"
-                } else {
-                    "导出备份"
-                },
-                t,
-            )
-            .h(t.control_h_md)
-            .disabled(!view.state.persisted)
-            .on_press(move |window, cx| {
-                let _ = e_exp.update(cx, |this, cx| {
-                    this.emit(SettingsCommand::BackupExport, window, cx);
-                });
-            })
-            .into_any_element(),
-            t,
-        ),
-    );
+    items.push(view.render_section_heading(
+        if english {
+            "Include in backup"
+        } else {
+            "备份与还原内容"
+        },
+        false,
+        t,
+    ));
 
-    let e_imp = cx.entity().downgrade();
-    items.push(
-        view.render_action_row(
-            "settings-backup-restore",
+    let sec = view.backup_sections;
+    let bookmarks_desc = if english {
+        format!("{} saved favorites in this profile", g.bookmarks_count)
+    } else {
+        format!("当前资料中的收藏与书签（{} 条）", g.bookmarks_count)
+    };
+    let sections: [(&str, &str, String, bool, u8); 4] = [
+        (
+            "settings-backup-sec-settings",
+            if english { "Settings" } else { "设置" },
             if english {
-                "Restore from backup file"
+                "Appearance, playback, tracks, and window preferences"
             } else {
-                "从文件还原"
-            },
-            Some(if english {
-                "Validates the archive before replacing local profile data"
-            } else {
-                "先校验备份包，再还原当前资料"
-            }),
-            kit::Button::secondary(
-                "settings-backup-restore-btn",
-                if english {
-                    "Restore"
-                } else {
-                    "从文件还原"
-                },
-                t,
-            )
-            .h(t.control_h_md)
-            .disabled(!view.state.persisted)
-            .on_press(move |window, cx| {
-                let _ = e_imp.update(cx, |this, cx| {
-                    this.emit(SettingsCommand::BackupRestore, window, cx);
-                });
-            })
-            .into_any_element(),
-            t,
+                "外观、播放、字幕音频与窗口偏好"
+            }
+            .to_owned(),
+            sec.settings,
+            0,
         ),
+        (
+            "settings-backup-sec-shortcuts",
+            if english { "Shortcuts" } else { "快捷键" },
+            if g.shortcuts_persisted {
+                if english {
+                    "Saved keymap scheme and custom bindings"
+                } else {
+                    "已保存的按键方案与自定义快捷键"
+                }
+            } else if english {
+                "No saved keymap file yet"
+            } else {
+                "当前尚未保存自定义快捷键文件"
+            }
+            .to_owned(),
+            sec.shortcuts,
+            1,
+        ),
+        (
+            "settings-backup-sec-presets",
+            if english {
+                "Workspace presets"
+            } else {
+                "工作区预设"
+            },
+            if g.presets_persisted {
+                if english {
+                    "Saved workspace layouts"
+                } else {
+                    "已保存的个人工作区布局"
+                }
+            } else if english {
+                "No saved presets file yet"
+            } else {
+                "当前尚未保存个人工作区预设"
+            }
+            .to_owned(),
+            sec.presets,
+            2,
+        ),
+        (
+            "settings-backup-sec-bookmarks",
+            if english { "Bookmarks" } else { "书签" },
+            bookmarks_desc,
+            sec.bookmarks,
+            3,
+        ),
+    ];
+
+    for (id, label, desc, checked, slot) in sections {
+        let e_cb = cx.entity().downgrade();
+        let cb_row = div()
+            .w_full()
+            .flex_none()
+            .min_h(px(42.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(t.line)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .child(checkbox(
+                id,
+                checked,
+                label,
+                None,
+                None,
+                t,
+                move |next, _, cx| {
+                    let _ = e_cb.update(cx, |this, cx| {
+                        match slot {
+                            0 => this.backup_sections.settings = *next,
+                            1 => this.backup_sections.shortcuts = *next,
+                            2 => this.backup_sections.presets = *next,
+                            _ => this.backup_sections.bookmarks = *next,
+                        }
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .pl(px(24.))
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(desc),
+            )
+            .into_any_element();
+        items.push(cb_row);
+    }
+
+    let can_act = view.state.persisted && sec.any();
+    let e_exp = cx.entity().downgrade();
+    let e_imp = e_exp.clone();
+    items.push(
+        div()
+            .w_full()
+            .flex_none()
+            .pt(px(14.))
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                kit::Button::secondary(
+                    "settings-backup-restore-btn",
+                    if english {
+                        "Restore from file"
+                    } else {
+                        "从文件还原"
+                    },
+                    t,
+                )
+                .h(t.control_h_md)
+                .disabled(!can_act)
+                .on_press(move |window, cx| {
+                    let _ = e_imp.update(cx, |this, cx| {
+                        this.emit(
+                            SettingsCommand::BackupRestore(this.backup_sections),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            )
+            .child(
+                kit::Button::primary(
+                    "settings-backup-export-btn",
+                    if english {
+                        "Export backup"
+                    } else {
+                        "导出备份"
+                    },
+                    t,
+                )
+                .h(t.control_h_md)
+                .disabled(!can_act)
+                .on_press(move |window, cx| {
+                    let _ = e_exp.update(cx, |this, cx| {
+                        this.emit(
+                            SettingsCommand::BackupExport(this.backup_sections),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            )
+            .into_any_element(),
     );
 
     items.push(
@@ -476,6 +589,32 @@ pub(super) fn render_history(
                 .into_any_element(),
         );
     }
+
+    items.push(render_confirm_danger_row(
+        view,
+        "prune-missing",
+        if english {
+            "Missing local files"
+        } else {
+            "清理失效记录"
+        },
+        if english {
+            "Remove recent and progress entries whose local files no longer exist"
+        } else {
+            "移除磁盘上已不存在的本地最近打开与播放进度记录"
+        },
+        if english { "Prune" } else { "清理" },
+        if english {
+            "Confirm prune"
+        } else {
+            "确认清理"
+        },
+        !view.state.persisted,
+        SettingsCommand::PruneMissing,
+        t,
+        english,
+        cx,
+    ));
 
     let recent_desc = if english {
         format!(

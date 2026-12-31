@@ -212,6 +212,19 @@ pub enum VideoAction {
     Aspect(VideoAspect),
 }
 
+impl VideoAction {
+    /// Quarter-turn rotations and axis flips supported directly on still pixels.
+    pub const fn applies_to_still(self) -> bool {
+        matches!(
+            self,
+            Self::RotateClockwise
+                | Self::RotateCounterclockwise
+                | Self::FlipHorizontal
+                | Self::FlipVertical
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoAspect {
     #[default]
@@ -375,6 +388,7 @@ impl Session {
         let id = self.active?;
         if self.phase == Phase::Opening
             || (self.state.still_image
+                && !matches!(action, Action::Video(video) if video.applies_to_still())
                 && !(self.state.can_toggle_animation() && action == Action::Toggle))
         {
             return None;
@@ -707,8 +721,23 @@ mod tests {
             Action::Replay,
             Action::Volume(5),
             Action::SpeedPercent(125),
+            Action::Video(VideoAction::ZoomIn),
+            Action::Video(VideoAction::ZoomOut),
+            Action::Video(VideoAction::CycleAspect),
+            Action::Video(VideoAction::Aspect(VideoAspect::Ratio16x9)),
         ] {
             assert!(session.command(action).is_none());
+        }
+        for action in [
+            VideoAction::RotateClockwise,
+            VideoAction::RotateCounterclockwise,
+            VideoAction::FlipHorizontal,
+            VideoAction::FlipVertical,
+        ] {
+            assert_eq!(
+                session.command(Action::Video(action)).unwrap().action(),
+                Action::Video(action)
+            );
         }
         let video = session.begin().unwrap();
         assert!(!session.state().still_image);

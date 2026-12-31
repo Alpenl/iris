@@ -18,6 +18,7 @@ use std::{
 use std::path::PathBuf;
 
 mod account;
+mod context_menu;
 mod controls;
 use controls::inputs;
 mod culling;
@@ -99,22 +100,17 @@ struct RecentItem {
     focus: FocusHandle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StageMenuItem {
-    Toggle,
-    Mute,
-    Prev,
-    Next,
-    Frameless,
-    Pin,
-    Screenshot,
-    Settings,
-}
-
-struct StageMenu {
-    position: gpui::Point<Pixels>,
-    rows: Vec<(StageMenuItem, FocusHandle)>,
-    scroll: kit::MenuScroll,
+#[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    Stage,
+    GalleryFile {
+        index: usize,
+        path: Option<std::path::PathBuf>,
+    },
+    GalleryPlaylist {
+        index: usize,
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 pub(crate) struct Desktop {
@@ -134,7 +130,8 @@ pub(crate) struct Desktop {
     hardware_decoding: bool,
     hwdec_applied: Option<LoadId>,
     audio_prefs_applied: Option<LoadId>,
-    stage_menu: Option<Rc<StageMenu>>,
+    stage_menu: Option<context_menu::ContextMenuState<ContextMenuTarget>>,
+    local_favorites: std::collections::BTreeSet<String>,
     recent_items: Vec<RecentItem>,
     workspace: workspaces::Workspace,
     profile: Option<crate::profile::ProfileClient>,
@@ -236,6 +233,7 @@ impl Desktop {
         details.apply_preferences(&preferences);
         let mut subtitles = subtitles::Subtitles::new(cx);
         subtitles.apply_style(windows::subtitle_style_from_preferences(&preferences));
+        subtitles.apply_secondary_sub_pos(preferences.secondary_sub_pos);
         let dock_floating = preferences.dock_style == "floating";
         let fine_tools = preferences.fine_tools;
         let music_mode_fit = preferences.music_mode_fit;
@@ -245,10 +243,13 @@ impl Desktop {
             windows::timeline_visibility_from_str(&preferences.timeline_visibility);
         let hardware_decoding = preferences.hardware_decoding;
         let device_controls = devices::Controls::for_window(mode, profile.as_ref(), cx);
-        let (keymap, route) = device_controls
+        let (mut keymap, route) = device_controls
             .as_ref()
             .and_then(devices::Controls::restore)
             .unwrap_or_default();
+        if mode == startup::Mode::Normal {
+            windows::apply_saved_keymap(&mut keymap, cx);
+        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let handle = cx.weak_entity();
@@ -309,6 +310,7 @@ impl Desktop {
             hwdec_applied: None,
             audio_prefs_applied: None,
             stage_menu: None,
+            local_favorites: std::collections::BTreeSet::new(),
             recent_items: Vec::new(),
             workspace: workspaces::Workspace::new(cx),
             profile,
@@ -457,6 +459,13 @@ impl Desktop {
             self.subtitles.apply_style(next_sub_style.clone());
             if let Some(media) = &self.media {
                 let _ = media.set_subtitle_style(next_sub_style);
+            }
+        }
+        if prefs.secondary_sub_pos != self.subtitles.secondary_sub_pos {
+            self.subtitles
+                .apply_secondary_sub_pos(prefs.secondary_sub_pos);
+            if let Some(media) = &self.media {
+                media.set_secondary_sub_pos(prefs.secondary_sub_pos);
             }
         }
         if prefs.audio_pitch != self.local_preferences.audio_pitch
@@ -894,6 +903,7 @@ impl Desktop {
             Ok(media) => {
                 media.set_visible(window.is_visible());
                 let _ = media.set_subtitle_style(self.subtitles.style.clone());
+                media.set_secondary_sub_pos(self.subtitles.secondary_sub_pos);
                 self.media = Some(media);
                 cx.spawn_in(window, async move |view, cx| {
                     while wake.recv().await.is_ok() {
@@ -1183,7 +1193,9 @@ impl Desktop {
         let action = windows::configured_action(self.mode, action, self.player.state(), cx);
         let state = self.player.state();
         if self.player.phase() == Phase::Closed
-            || (state.still_image && !(state.can_toggle_animation() && action == Action::Toggle))
+            || (state.still_image
+                && !(state.can_toggle_animation() && action == Action::Toggle)
+                && !matches!(action, Action::Video(v) if v.applies_to_still()))
             || (matches!(action, Action::VideoAdjust(_)) && !self.permits_color(action))
             || link
                 .as_ref()
@@ -1610,6 +1622,63 @@ impl Desktop {
             )
     }
 
+    pub(in crate::ui) fn current_favorite_uri(&self) -> Option<String> {
+        let path = self.inputs.current_path(&self.player)?;
+        path.is_absolute()
+            .then(|| path.to_str())
+            .flatten()
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .map(str::to_owned)
+    }
+
+    pub(in crate::ui) fn is_favorite_uri(&self, uri: &str, cx: &gpui::App) -> bool {
+        if self.mode == startup::Mode::Normal {
+            windows::is_favorite(uri, cx)
+        } else {
+            self.local_favorites.contains(uri)
+        }
+    }
+
+    pub(in crate::ui) fn toggle_favorite_uri(&mut self, uri: String, cx: &mut Context<Self>) {
+        if uri.is_empty() || uri.len() > 4096 {
+            return;
+        }
+        if self.mode == startup::Mode::Normal {
+            windows::toggle_favorite(self.mode, uri, cx);
+        } else if !self.local_favorites.remove(&uri) {
+            self.local_favorites.insert(uri);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn toggle_current_favorite(&mut self, cx: &mut Context<Self>) {
+        if let Some(uri) = self.current_favorite_uri() {
+            self.toggle_favorite_uri(uri, cx);
+        }
+    }
+
+    fn cycle_speed_quick(&mut self, cx: &mut Context<Self>) {
+        const SPEEDS: &[u16] = &[75, 100, 125, 150, 200];
+        let current = self.player.state().speed_percent;
+        let next = SPEEDS
+            .iter()
+            .copied()
+            .find(|&s| s > current)
+            .unwrap_or(SPEEDS[0]);
+        self.perform(Action::SpeedPercent(next), cx);
+    }
+
+    fn cycle_audio_quick(&mut self, cx: &mut Context<Self>) {
+        if self.player.state().audio.is_some_and(|t| t.count > 1) {
+            self.perform(Action::CycleAudio, cx);
+        }
+    }
+
+    fn toggle_subtitles_quick(&mut self, cx: &mut Context<Self>) {
+        self.subtitles.visible = !self.subtitles.visible;
+        cx.notify();
+    }
+
     pub(super) fn open_stage_menu(
         &mut self,
         position: gpui::Point<Pixels>,
@@ -1619,25 +1688,189 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
-        let items = [
-            StageMenuItem::Toggle,
-            StageMenuItem::Mute,
-            StageMenuItem::Prev,
-            StageMenuItem::Next,
-            StageMenuItem::Frameless,
-            StageMenuItem::Pin,
-            StageMenuItem::Screenshot,
-            StageMenuItem::Settings,
+        let a = self.workspace_appearance(cx);
+        let state = self.player.state();
+        let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
+        let fav_uri = self.current_favorite_uri();
+        let is_fav = fav_uri
+            .as_deref()
+            .is_some_and(|uri| self.is_favorite_uri(uri, cx));
+        let has_multi_audio = state.audio.is_some_and(|t| t.count > 1);
+        let has_subs = !self.subtitles.snapshot.tracks.is_empty()
+            || !self.subtitles.snapshot.embedded.is_empty()
+            || self.subtitles.snapshot.primary.is_some()
+            || self.subtitles.snapshot.secondary.is_some();
+        let is_photo = state.still_image;
+        use context_menu::MenuEntry;
+        let mut entries = vec![
+            MenuEntry::action(
+                "toggle",
+                if state.paused {
+                    a.label("播放", "Play")
+                } else {
+                    a.label("暂停", "Pause")
+                },
+            )
+            .shortcut("Space"),
+            MenuEntry::toggle("mute", a.label("静音", "Mute"), state.muted).shortcut("M"),
+            MenuEntry::action("prev", a.label("上一个", "Previous")).enabled(can_step),
+            MenuEntry::action("next", a.label("下一个", "Next")).enabled(can_step),
+            MenuEntry::Separator,
         ];
-        let rows: Vec<_> = items.into_iter().map(|i| (i, cx.focus_handle())).collect();
-        if let Some((_, focus)) = rows.first() {
-            window.focus(focus, cx);
+        if !is_photo {
+            entries.push(MenuEntry::action(
+                "speed",
+                format!(
+                    "{} ({:.2}×)",
+                    a.label("切换倍速", "Cycle speed"),
+                    f64::from(state.speed_percent) / 100.
+                ),
+            ));
+            entries.push(
+                MenuEntry::toggle(
+                    "subs",
+                    a.label("显示字幕", "Show subtitles"),
+                    self.subtitles.visible,
+                )
+                .enabled(has_subs),
+            );
+            entries.push(
+                MenuEntry::action("audio", a.label("切换音轨", "Next audio track"))
+                    .enabled(has_multi_audio),
+            );
         }
-        self.stage_menu = Some(Rc::new(StageMenu {
-            position,
-            rows,
-            scroll: kit::MenuScroll::default(),
-        }));
+        entries.push(MenuEntry::action(
+            "rotate",
+            a.label("顺时针旋转 90°", "Rotate 90° CW"),
+        ));
+        entries.push(MenuEntry::action(
+            "flip-h",
+            a.label("水平翻转", "Flip horizontal"),
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(fav_uri.is_some()),
+        );
+        entries.push(MenuEntry::toggle(
+            "frameless",
+            a.label("无边框窗口", "Frameless window"),
+            self.frameless(),
+        ));
+        entries.push(MenuEntry::toggle(
+            "pin",
+            a.label("窗口置顶", "Keep on top"),
+            self.pinned(),
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action("screenshot", a.label("截图", "Screenshot"))
+                .enabled(self.screenshot_available()),
+        );
+        entries.push(
+            MenuEntry::action("copy-frame", a.label("复制画面", "Copy frame"))
+                .enabled(self.screenshot_available()),
+        );
+        entries.push(
+            MenuEntry::action("details", a.label("媒体信息", "Media info"))
+                .enabled(self.details_available()),
+        );
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::action("settings", a.label("设置…", "Settings…")));
+        self.stage_menu = Some(context_menu::ContextMenuState::new(
+            [f32::from(position.x), f32::from(position.y)],
+            entries,
+            ContextMenuTarget::Stage,
+        ));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn open_gallery_file_menu(
+        &mut self,
+        index: usize,
+        slot: usize,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() || self.choosing {
+            return;
+        }
+        let Some((_, _)) = self.gallery_row_info(index) else {
+            return;
+        };
+        let path = self
+            .inputs
+            .gallery_batch()
+            .items()
+            .get(slot)
+            .and_then(|item| item.path())
+            .map(std::path::Path::to_owned);
+        let uri = path
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 4096);
+        let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
+        let has_local = path.as_deref().is_some_and(|p| p.is_absolute());
+        let a = self.workspace_appearance(cx);
+        use context_menu::MenuEntry;
+        let entries = vec![
+            MenuEntry::action("play", a.label("打开 / 播放", "Play / Open")),
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(uri.is_some()),
+            MenuEntry::Separator,
+            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
+                .enabled(has_local),
+            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
+        ];
+        self.stage_menu = Some(context_menu::ContextMenuState::new(
+            [f32::from(position.x), f32::from(position.y)],
+            entries,
+            ContextMenuTarget::GalleryFile { index, path },
+        ));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn open_playlist_row_menu(
+        &mut self,
+        index: usize,
+        path: Option<std::path::PathBuf>,
+        (can_up, can_down): (bool, bool),
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() || self.choosing {
+            return;
+        }
+        let uri = path
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 4096);
+        let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
+        let has_local = path.as_deref().is_some_and(|p| p.is_absolute());
+        let a = self.workspace_appearance(cx);
+        use context_menu::MenuEntry;
+        let entries = vec![
+            MenuEntry::action("play", a.label("播放", "Play")),
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(uri.is_some()),
+            MenuEntry::Separator,
+            MenuEntry::action("move-up", a.label("上移", "Move up")).enabled(can_up),
+            MenuEntry::action("move-down", a.label("下移", "Move down")).enabled(can_down),
+            MenuEntry::Separator,
+            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
+                .enabled(has_local),
+            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
+        ];
+        self.stage_menu = Some(context_menu::ContextMenuState::new(
+            [f32::from(position.x), f32::from(position.y)],
+            entries,
+            ContextMenuTarget::GalleryPlaylist { index, path },
+        ));
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1648,6 +1881,119 @@ impl Desktop {
         }
     }
 
+    fn context_menu_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.stage_menu.as_mut() else {
+            return;
+        };
+        match menu.handle_key(&event.keystroke.key) {
+            context_menu::ContextMenuKey::Moved => {
+                cx.notify();
+            }
+            context_menu::ContextMenuKey::Activate(id) => {
+                self.activate_context_menu(id, window, cx);
+            }
+            context_menu::ContextMenuKey::Dismiss => {
+                self.dismiss_stage_menu(window, cx);
+            }
+            context_menu::ContextMenuKey::Ignore => {}
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn activate_context_menu(
+        &mut self,
+        action_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.stage_menu.take() else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        match menu.target {
+            ContextMenuTarget::Stage => match action_id {
+                "toggle" => self.perform(Action::Toggle, cx),
+                "mute" => self.perform(self.player.toggle_mute(), cx),
+                "prev" => {
+                    if let Some(a) = self.player.step_queue(iris_app::QueueStep::Previous) {
+                        self.queue_action(a, window, cx);
+                    }
+                }
+                "next" => {
+                    if let Some(a) = self.player.step_queue(iris_app::QueueStep::Next) {
+                        self.queue_action(a, window, cx);
+                    }
+                }
+                "speed" => self.cycle_speed_quick(cx),
+                "subs" => self.toggle_subtitles_quick(cx),
+                "audio" => self.cycle_audio_quick(cx),
+                "rotate" => self.perform(Action::Video(iris_app::VideoAction::RotateClockwise), cx),
+                "flip-h" => self.perform(Action::Video(iris_app::VideoAction::FlipHorizontal), cx),
+                "favorite" => self.toggle_current_favorite(cx),
+                "frameless" => self.toggle_frameless(window, cx),
+                "pin" => self.press_pin(window, cx),
+                "screenshot" => self.begin_screenshot(window, cx),
+                "copy-frame" => self.begin_screenshot(window, cx),
+                "details" => self.begin_details(window, cx),
+                "settings" => self.open_settings(window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::GalleryFile { index, path } => match action_id {
+                "play" => {
+                    self.activate_gallery_row(index, window, cx);
+                }
+                "favorite" => {
+                    if let Some(uri) = path.as_deref().and_then(|p| p.to_str()) {
+                        self.toggle_favorite_uri(uri.to_owned(), cx);
+                    }
+                }
+                "reveal" => {
+                    if let Some(path) = path.filter(|p| p.is_absolute()) {
+                        cx.reveal_path(&path);
+                    }
+                }
+                "copy-path" => {
+                    if let Some(path) = path.filter(|p| p.is_absolute()) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            path.display().to_string(),
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            ContextMenuTarget::GalleryPlaylist { index, path } => match action_id {
+                "play" => self.playlist_context_action(index, "play", window, cx),
+                "move-up" => self.playlist_context_action(index, "up", window, cx),
+                "move-down" => self.playlist_context_action(index, "down", window, cx),
+                "favorite" => {
+                    if let Some(uri) = path.as_deref().and_then(|p| p.to_str()) {
+                        self.toggle_favorite_uri(uri.to_owned(), cx);
+                    }
+                }
+                "reveal" => {
+                    if let Some(path) = path.filter(|p| p.is_absolute()) {
+                        cx.reveal_path(&path);
+                    }
+                }
+                "copy-path" => {
+                    if let Some(path) = path.filter(|p| p.is_absolute()) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            path.display().to_string(),
+                        ));
+                    }
+                }
+                _ => {}
+            },
+        }
+        cx.notify();
+    }
+
     fn stage_menu_overlay(
         &self,
         window: &Window,
@@ -1655,112 +2001,33 @@ impl Desktop {
     ) -> Option<impl IntoElement + use<>> {
         let menu = self.stage_menu.as_ref()?;
         let a = self.workspace_appearance(cx);
-        let t = a.tokens();
-        let state = self.player.state();
-        let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
-        let label = |item: StageMenuItem| match item {
-            StageMenuItem::Toggle if state.paused => a.label("播放", "Play"),
-            StageMenuItem::Toggle => a.label("暂停", "Pause"),
-            StageMenuItem::Mute if state.muted => a.label("取消静音", "Unmute"),
-            StageMenuItem::Mute => a.label("静音", "Mute"),
-            StageMenuItem::Prev => a.label("上一个", "Previous"),
-            StageMenuItem::Next => a.label("下一个", "Next"),
-            StageMenuItem::Frameless if self.frameless() => {
-                a.label("恢复窗口边框", "Restore window frame")
-            }
-            StageMenuItem::Frameless => a.label("无边框窗口", "Frameless window"),
-            StageMenuItem::Pin if self.pinned() => a.label("取消置顶", "Unpin window"),
-            StageMenuItem::Pin => a.label("窗口置顶", "Keep on top"),
-            StageMenuItem::Screenshot => a.label("截图", "Screenshot"),
-            StageMenuItem::Settings => a.label("设置…", "Settings…"),
+        let size = window.viewport_size();
+        let viewport = [f32::from(size.width), f32::from(size.height)];
+        let weak_select = cx.weak_entity();
+        let weak_dismiss = weak_select.clone();
+        let menu_id = match menu.target {
+            ContextMenuTarget::Stage => "stage-context-menu",
+            ContextMenuTarget::GalleryFile { .. } => "gallery-file-context-menu",
+            ContextMenuTarget::GalleryPlaylist { .. } => "playlist-row-context-menu",
         };
-        let glyph = |item: StageMenuItem| match item {
-            StageMenuItem::Toggle if state.paused => Glyph::Play,
-            StageMenuItem::Toggle => Glyph::Pause,
-            StageMenuItem::Mute if state.muted => Glyph::Volume,
-            StageMenuItem::Mute => Glyph::VolumeMute,
-            StageMenuItem::Prev => Glyph::Prev,
-            StageMenuItem::Next => Glyph::Next,
-            StageMenuItem::Frameless => Glyph::Frameless,
-            StageMenuItem::Pin => Glyph::Pin,
-            StageMenuItem::Screenshot => Glyph::Camera,
-            StageMenuItem::Settings => Glyph::Settings,
-        };
-        let lines: Vec<kit::MenuLine> = menu
-            .rows
-            .iter()
-            .filter_map(|&(item, ref focus)| {
-                let enabled = match item {
-                    StageMenuItem::Prev | StageMenuItem::Next => can_step,
-                    StageMenuItem::Screenshot => self.screenshot_available(),
-                    _ => true,
-                };
-                if !enabled && matches!(item, StageMenuItem::Prev | StageMenuItem::Next) {
-                    return None;
-                }
-                let text = label(item);
-                let button = kit::command_button(
-                    SharedString::from(format!("stage-menu-{item:?}")),
-                    text,
-                    focus,
-                    cx,
-                    move |view, window, cx| {
-                        view.dismiss_stage_menu(window, cx);
-                        match item {
-                            StageMenuItem::Toggle => view.perform(Action::Toggle, cx),
-                            StageMenuItem::Mute => view.perform(view.player.toggle_mute(), cx),
-                            StageMenuItem::Prev => {
-                                if let Some(a) =
-                                    view.player.step_queue(iris_app::QueueStep::Previous)
-                                {
-                                    view.queue_action(a, window, cx);
-                                }
-                            }
-                            StageMenuItem::Next => {
-                                if let Some(a) = view.player.step_queue(iris_app::QueueStep::Next) {
-                                    view.queue_action(a, window, cx);
-                                }
-                            }
-                            StageMenuItem::Frameless => view.toggle_frameless(window, cx),
-                            StageMenuItem::Pin => view.press_pin(window, cx),
-                            StageMenuItem::Screenshot => view.begin_screenshot(window, cx),
-                            StageMenuItem::Settings => view.open_settings(window, cx),
-                        }
-                    },
-                );
-                let line = kit::menu_line(button, t).child(kit::menu_label(glyph(item), text, t));
-                Some((focus.is_focused(window), line.into_any_element()))
-            })
-            .collect();
-        let width = (196. * t.ui_scale.max(1.)).min(280.);
-        let view = window.viewport_size();
-        let left = menu
-            .position
-            .x
-            .min((view.width - px(width + 8.)).max(px(8.)));
-        let top = menu.position.y.min((view.height - px(240.)).max(px(8.)));
-        let weak = cx.weak_entity();
-        Some(
-            kit::menu_backdrop("stage-menu-backdrop", move |window, cx| {
-                let _ = weak.update(cx, |view, cx| view.dismiss_stage_menu(window, cx));
-            })
-            .child(
-                kit::menu_panel(
-                    "stage-context-menu",
-                    width,
-                    f32::from(view.height - top - px(8.)).max(120.),
-                    &menu.scroll,
-                    lines,
-                    t,
-                )
-                .left(left)
-                .top(top)
-                .role(Role::Menu)
-                .aria_label(a.label("画面菜单", "Stage menu"))
-                .font_family(a.ui_font_name().to_owned())
-                .text_color(t.text),
-            ),
-        )
+        Some(context_menu::render_context_menu(
+            menu_id,
+            menu.origin,
+            &menu.entries,
+            menu.selected,
+            a,
+            viewport,
+            move |id, window, cx| {
+                let _ = weak_select.update(cx, |view, cx| {
+                    view.activate_context_menu(id, window, cx);
+                });
+            },
+            move |window, cx| {
+                let _ = weak_dismiss.update(cx, |view, cx| {
+                    view.dismiss_stage_menu(window, cx);
+                });
+            },
+        ))
     }
 
     fn render_fullscreen_clock(
@@ -2018,6 +2285,9 @@ impl Render for Desktop {
                 v.child(panel)
             })
             .when_some(self.stage_menu_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.titlebar_preset_overlay(t, window, cx), |v, panel| {
                 v.child(panel)
             })
             .when_some(self.audio_overlay(window, cx), |v, panel| v.child(panel))

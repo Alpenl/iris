@@ -213,12 +213,25 @@ impl Workspace {
 
 impl Desktop {
     pub(super) fn workspace_appearance(&self, cx: &Context<Self>) -> Appearance {
-        self.workspace
+        if let Some(theme) = self
+            .workspace
             .active
             .as_ref()
             .filter(|active| active.current(self, cx))
             .and_then(|active| active.theme)
-            .map_or(self.appearance, |theme| theme.apply(self.appearance))
+        {
+            return theme.apply(self.appearance);
+        }
+        if self.local_preferences.theme.starts_with("plugin:")
+            && let Some(colors) = self.plugin_center.read(cx).plugin_theme_colors(
+                self.plugins_profile_mode(),
+                &self.local_preferences.theme,
+                self.appearance.colors(),
+            )
+        {
+            return self.appearance.with_palette(colors);
+        }
+        self.appearance
     }
 
     fn show_workspace(&mut self, active: Active, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,8 +1,11 @@
 //! Appearance page top visual block (live 16:10 mini-window preview + 3×2 theme
 //! swatch grid) and Tracks page live subtitle preview canvas.
 
-use super::catalog::timeline_caption;
-use crate::ui::kit::{ThemeTokens, builtin_themes, icons, tokens::with_alpha};
+use super::{catalog::timeline_caption, types::PluginThemeEntry};
+use crate::ui::kit::{
+    ThemeTokens, builtin_themes, icons,
+    tokens::{rgb_opaque, with_alpha},
+};
 use gpui::{
     AccessibleAction, App, Bounds, Div, FontWeight, ObjectFit, RenderImage, Role, SharedString,
     Stateful, Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
@@ -416,14 +419,15 @@ fn theme_card(
 }
 
 /// Top visual block of the Appearance page: live preview on the left, 3×2 theme
-/// swatch grid on the right.
+/// swatch grid on the right, plus optional authorized plugin theme swatches below.
 pub(super) fn appearance_hero(
     prefs: &Preferences,
+    plugin_themes: &[PluginThemeEntry],
     scene: &Arc<RenderImage>,
     t: ThemeTokens,
     english: bool,
     highlighted: bool,
-    on_select_theme: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
+    on_select_theme: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let themes = builtin_themes();
     let scale = (f32::from(t.text_md) / 13.).max(1.);
@@ -436,17 +440,130 @@ pub(super) fn appearance_hero(
                 .map(|(i, info)| {
                     let idx = start + i;
                     let selected = prefs.theme.eq_ignore_ascii_case(info.id);
+                    let id = info.id.to_owned();
+                    let cb = on_select_theme.clone();
                     div().flex_1().min_w(px(0.)).child(theme_card(
                         idx,
                         info.id,
                         info.display_name(english),
                         selected,
                         t,
-                        on_select_theme.clone(),
+                        move |_, window, cx| cb(id.clone(), window, cx),
                     ))
                 }),
         )
     };
+
+    let plugin_strip = (!plugin_themes.is_empty()).then(|| {
+        div()
+            .w_full()
+            .pt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(t.text_sm)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_dim)
+                    .child(if english {
+                        "Plugin themes"
+                    } else {
+                        "插件主题"
+                    }),
+            )
+            .child(
+                div()
+                    .id("settings-plugin-themes")
+                    .role(Role::Group)
+                    .aria_label(if english {
+                        "Plugin themes"
+                    } else {
+                        "插件主题"
+                    })
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(plugin_themes.iter().enumerate().map(|(idx, pt)| {
+                        let selected = prefs.theme == pt.theme_id;
+                        let theme_id = pt.theme_id.clone();
+                        let theme_id_ax = theme_id.clone();
+                        let label = pt.label.clone();
+                        let cb1 = on_select_theme.clone();
+                        let cb2 = on_select_theme.clone();
+                        let bg = rgb_opaque(pt.window_rgb);
+                        let panel = rgb_opaque(pt.panel_rgb);
+                        let accent = rgb_opaque(pt.accent_rgb);
+                        div()
+                            .id(("settings-plugin-theme", idx))
+                            .accessibility_id(SharedString::from(format!(
+                                "settings-plugin-theme-{}",
+                                pt.plugin_id
+                            )))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .aria_selected(selected)
+                            .cursor_pointer()
+                            .w(px(108.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(t.text_sm)
+                            .when(selected, |d| {
+                                d.text_color(t.text).font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!selected, |d| {
+                                d.text_color(t.text_dim)
+                                    .hover(move |s| s.text_color(t.text))
+                            })
+                            .focus_visible(move |s| s.border_color(t.accent))
+                            .on_click(move |_, window, cx| cb1(theme_id.clone(), window, cx))
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                cb2(theme_id_ax.clone(), window, cx);
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(56.))
+                                    .p(px(2.))
+                                    .border_2()
+                                    .border_color(if selected { t.accent } else { rgba(0) })
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size_full()
+                                            .overflow_hidden()
+                                            .bg(bg)
+                                            .border_1()
+                                            .border_color(t.line_strong)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .right_0()
+                                                    .left(relative(0.68))
+                                                    .bg(panel)
+                                                    .border_l_1()
+                                                    .border_color(t.line),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(6.))
+                                                    .bottom(px(7.))
+                                                    .w(relative(0.44))
+                                                    .h(px(3.))
+                                                    .bg(accent),
+                                            ),
+                                    ),
+                            )
+                            .child(div().w_full().text_center().child(label))
+                    })),
+            )
+    });
 
     div()
         .relative()
@@ -468,36 +585,43 @@ pub(super) fn appearance_hero(
             )
         })
         .flex()
-        .items_start()
-        .gap(px(20.))
+        .flex_col()
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.))
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(mini_window(prefs, scene, t, english))
+                .items_start()
+                .gap(px(20.))
                 .child(
                     div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(timeline_caption(prefs, english)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(mini_window(prefs, scene, t, english))
+                        .child(
+                            div()
+                                .text_size(t.text_sm)
+                                .text_color(t.text_dim)
+                                .child(timeline_caption(prefs, english)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-theme-grid")
+                        .role(Role::Group)
+                        .aria_label(if english { "Theme" } else { "主题" })
+                        .w(px(grid_w))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(grid_row(0))
+                        .child(grid_row(3)),
                 ),
         )
-        .child(
-            div()
-                .id("settings-theme-grid")
-                .role(Role::Group)
-                .aria_label(if english { "Theme" } else { "主题" })
-                .w(px(grid_w))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(grid_row(0))
-                .child(grid_row(3)),
-        )
+        .children(plugin_strip)
 }
 
 /// Live subtitle style preview matching `mock/index.html`'s `subs()` block.

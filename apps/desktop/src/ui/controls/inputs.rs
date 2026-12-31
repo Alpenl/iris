@@ -159,6 +159,14 @@ impl Inputs {
         self.navigation.visible_target(player)
     }
 
+    pub(in crate::ui) fn current_path(
+        &self,
+        player: &iris_app::Player,
+    ) -> Option<&std::path::Path> {
+        let slot = self.gallery_target(player)?;
+        self.gallery_batch().items().get(slot)?.path()
+    }
+
     pub(in crate::ui) fn gallery_photos(
         &self,
         player: &iris_app::Player,

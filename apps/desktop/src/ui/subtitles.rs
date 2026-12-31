@@ -23,6 +23,7 @@ pub(super) struct Subtitles {
     pub(super) snapshot: SubtitleSnapshot,
     pub(super) visible: bool,
     pub(super) style: iris_media::SubtitleStyle,
+    pub(super) secondary_sub_pos: u16,
     /// The embedded track that the show/hide command switched off.
     rested: Option<u32>,
     layout: layout::Layout,
@@ -40,6 +41,7 @@ impl Subtitles {
             snapshot: SubtitleSnapshot::default(),
             visible: true,
             style: iris_media::SubtitleStyle::default(),
+            secondary_sub_pos: iris_media::DEFAULT_SECONDARY_SUB_POS,
             rested: None,
             layout: layout::Layout::default(),
             panel: None,
@@ -51,6 +53,10 @@ impl Subtitles {
 
     pub(super) fn apply_style(&mut self, style: iris_media::SubtitleStyle) {
         self.style = style;
+    }
+
+    pub(super) fn apply_secondary_sub_pos(&mut self, pos: u16) {
+        self.secondary_sub_pos = pos.min(iris_media::MAX_SECONDARY_SUB_POS);
     }
 
     pub(super) fn clear(&mut self) {
@@ -338,16 +344,38 @@ impl Desktop {
                 .when(!shadow.is_empty(), |d| d.shadow(shadow))
                 .child(text.to_owned())
         };
+        let sec_pos = if !layout.follow {
+            self.subtitles.secondary_sub_pos.min(100)
+        } else {
+            0
+        };
+        let top_pad = px(if self.message.is_some() { 56. } else { 16. });
+        let bottom_pad = px(16. + raised);
         layer
             .overflow_hidden()
             .flex()
             .flex_col()
             .items_center()
             .justify_end()
-            .pt(px(if self.message.is_some() { 56. } else { 16. }))
-            .pb(px(16. + raised))
+            .pt(top_pad)
+            .pb(bottom_pad)
             .when_some(snapshot.secondary.as_deref(), |d, text| {
-                d.child(line("secondary-cue", "副字幕", text, false))
+                let cue = line("secondary-cue", "副字幕", text, false);
+                if sec_pos > 0 {
+                    d.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .when(sec_pos > 0, |col| {
+                                col.pt(relative((f32::from(sec_pos) / 100.).clamp(0., 0.8)))
+                            })
+                            .child(cue),
+                    )
+                } else {
+                    d.child(cue)
+                }
             })
             .when(!layout.follow, |d| d.child(div().flex_1()))
             .when(spacing > 0., |d| {

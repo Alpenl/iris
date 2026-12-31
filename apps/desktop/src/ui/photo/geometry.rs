@@ -123,6 +123,7 @@ pub enum Change {
     Width,
     Actual(Option<[f64; 2]>),
     Zoom(f64, Option<[f64; 2]>),
+    ZoomTo(f64),
     Pan([f64; 2]),
     Peek(Option<[f64; 2]>),
     Keep,
@@ -308,6 +309,18 @@ impl View {
                     Mode::Fit
                 } else {
                     self.anchored(g, ratio, anchor.unwrap_or_else(|| g.size.map(|n| n * 0.5)))
+                }
+            }
+            ZoomTo(target) => {
+                if !target.is_finite() || target <= 0. {
+                    return;
+                }
+                let [min, max] = g.limits();
+                let ratio = target.clamp(min, max);
+                if (ratio / g.fit() - 1.).abs() <= 1e-9 {
+                    Mode::Fit
+                } else {
+                    self.anchored(g, ratio, g.size.map(|n| n * 0.5))
                 }
             }
         };

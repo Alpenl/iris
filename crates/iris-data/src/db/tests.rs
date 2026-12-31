@@ -526,3 +526,91 @@ fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid(
     assert_eq!(reopened.list(Collection::Progress, "").unwrap().len(), 2);
     assert_eq!(reopened.list(Collection::Queue, "").unwrap().len(), 2);
 }
+
+#[test]
+fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let profile = profile(&dir);
+    let session = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    db.commit(
+        session,
+        &[
+            change(Collection::Queue, "recent/1", None, b"/missing/a.mkv"),
+            change(Collection::Queue, "recent/2", None, b"/live/b.mkv"),
+            change(
+                Collection::Queue,
+                "recent/3",
+                None,
+                b"https://example.invalid/stream.mp4",
+            ),
+            change(
+                Collection::Progress,
+                "progress/1/1/1",
+                None,
+                b"\x01binary-resume",
+            ),
+            change(
+                Collection::Progress,
+                "progress/1/2/1",
+                None,
+                b"file:///missing/c.mkv",
+            ),
+            change(
+                Collection::Progress,
+                "folder-skip/v1/abc",
+                None,
+                b"/missing/d.mkv",
+            ),
+        ],
+    )
+    .unwrap();
+    let pruned = db
+        .prune_missing(session, |target| target.contains("/missing/"))
+        .unwrap();
+    assert_eq!(pruned, 2);
+    assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(2));
+    assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(1));
+    assert!(
+        db.get(Collection::Progress, "folder-skip/v1/abc")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db.prune_missing(session, |target| target.contains("/missing/")),
+        Ok(0)
+    );
+    assert_eq!(
+        db.prune_missing(session.wrapping_add(1), |_| true),
+        Err(DbError::Stale)
+    );
+
+    assert_eq!(db.set_favorite(session, "a.mkv", true), Ok(true));
+    assert_eq!(db.set_favorite(session, "a.mkv", true), Ok(false));
+    assert_eq!(db.set_favorite(session, "a.mkv2", true), Ok(true));
+    assert_eq!(db.is_favorite("a.mkv"), Ok(true));
+    assert_eq!(db.is_favorite("a.mkv2"), Ok(true));
+    assert_eq!(
+        db.list_favorites().unwrap(),
+        vec!["a.mkv".to_owned(), "a.mkv2".to_owned()]
+    );
+    assert_eq!(db.set_favorite(session, "a.mkv", false), Ok(true));
+    assert_eq!(db.set_favorite(session, "a.mkv", false), Ok(false));
+    assert_eq!(db.is_favorite("a.mkv"), Ok(false));
+    assert_eq!(db.is_favorite("a.mkv2"), Ok(true));
+    assert_eq!(
+        db.set_favorite(session, "bad\nuri", true),
+        Err(DbError::Invalid)
+    );
+    assert_eq!(
+        db.set_favorite(session.wrapping_add(1), "x", true),
+        Err(DbError::Stale)
+    );
+    drop(db);
+
+    let reopened = Database::open_current(&profile).unwrap();
+    assert_eq!(
+        reopened.list_favorites().unwrap(),
+        vec!["a.mkv2".to_owned()]
+    );
+}

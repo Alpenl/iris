@@ -33,6 +33,13 @@ impl Render for Caption {
     }
 }
 
+pub(in crate::ui) struct PhotoGridEntry {
+    pub index: usize,
+    pub id: u64,
+    pub title: String,
+    pub current: bool,
+}
+
 pub(super) struct Strip {
     pub focus: FocusHandle,
     close: FocusHandle,
@@ -50,6 +57,122 @@ impl Strip {
 impl Desktop {
     pub(in crate::ui) fn filmstrip_open(&self) -> bool {
         self.gallery.strip.is_some()
+    }
+
+    pub(in crate::ui) fn gallery_photo_entries(&self) -> Vec<PhotoGridEntry> {
+        let gallery = &self.gallery;
+        if self.gallery_stale() {
+            return Vec::new();
+        }
+        let target = gallery.rows.target();
+        let mut out = Vec::new();
+        for index in 0..gallery.rows.len() {
+            let Some(row) = gallery.rows.at(index) else {
+                continue;
+            };
+            if !row.photo {
+                continue;
+            }
+            let title = if let Some(album) = &gallery.album {
+                let Some(name) = album.title(row.slot) else {
+                    continue;
+                };
+                name.to_owned()
+            } else {
+                let Some(input) = self.inputs.gallery_batch().items().get(row.slot) else {
+                    continue;
+                };
+                let Some(path) = input.path() else {
+                    continue;
+                };
+                crate::startup::file_title(path)
+            };
+            out.push(PhotoGridEntry {
+                index,
+                id: row.id,
+                title,
+                current: target == Some(row.slot),
+            });
+        }
+        out
+    }
+
+    pub(in crate::ui) fn gallery_photo_art(
+        &self,
+        index: usize,
+        width: f32,
+        height: f32,
+        current: bool,
+        selected: bool,
+        t: ThemeTokens,
+    ) -> Option<Div> {
+        let row = self.gallery.rows.at(index)?;
+        Some(self.gallery_art(
+            row,
+            Glyph::Photo,
+            previews::ArtSpec {
+                width,
+                height,
+                current,
+                selected,
+                framed: true,
+                cover: true,
+            },
+            t,
+        ))
+    }
+
+    pub(in crate::ui) fn request_gallery_previews(
+        &self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        previews::visible(
+            cx.weak_entity(),
+            self.gallery.mount.clone(),
+            range,
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::ui) fn open_gallery_photo(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.gallery_enabled() || self.gallery_stale() || !self.gallery.files() {
+            return false;
+        }
+        let Some(row) = self.gallery.rows.at(index).filter(|row| row.photo) else {
+            return false;
+        };
+        let selection = match (self.gallery.source, self.inputs.gallery_source()) {
+            (None, None) => None,
+            (Some(stamp), Some(browser)) => {
+                let Some(selected) = stamp.selected(browser, row) else {
+                    return false;
+                };
+                Some(selected)
+            }
+            _ => return false,
+        };
+        let previous = self.gallery.rows.selected();
+        self.gallery.rows.select(index);
+        self.gallery.browsed(previous, window, cx);
+        if self.gallery.slideshow_active() {
+            self.stop_slideshow(window, cx);
+        }
+        if self.gallery.album.is_some() {
+            self.open_album_photo(row.slot, window, cx);
+        } else if let Some(selected) = selection {
+            self.open_source_row(row.slot, selected, window, cx);
+        } else {
+            self.open_gallery_row(row.slot, window, cx);
+        }
+        true
     }
 
     pub(in crate::ui) fn filmstrip_available(&self) -> bool {

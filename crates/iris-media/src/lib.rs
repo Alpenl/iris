@@ -34,9 +34,10 @@ pub use track::TrackName;
 pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;
 pub use worker::subtitles::style::{
-    DEFAULT_SUBTITLE_BG_OPACITY, DEFAULT_SUBTITLE_BORDER_SIZE, DEFAULT_SUBTITLE_SHADOW_OFFSET,
-    MAX_SUBTITLE_BORDER_SIZE, MAX_SUBTITLE_FONT_CHARS, MAX_SUBTITLE_SHADOW_OFFSET,
-    SubtitleAssOverride, SubtitleLang, SubtitleStyle, SubtitleStyleError, subtitle_back_color_hex,
+    DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUBTITLE_BG_OPACITY, DEFAULT_SUBTITLE_BORDER_SIZE,
+    DEFAULT_SUBTITLE_SHADOW_OFFSET, MAX_SECONDARY_SUB_POS, MAX_SUBTITLE_BORDER_SIZE,
+    MAX_SUBTITLE_FONT_CHARS, MAX_SUBTITLE_SHADOW_OFFSET, SubtitleAssOverride, SubtitleLang,
+    SubtitleStyle, SubtitleStyleError, secondary_sub_pos_value, subtitle_back_color_hex,
     validate_subtitle_font,
 };
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
@@ -177,6 +178,7 @@ struct Shared {
     visible: AtomicBool,
     /// Percent of the picture height below embedded captions.
     caption_lift: AtomicU32,
+    secondary_sub_pos: AtomicU32,
     subtitle_style: Mutex<SubtitleStyle>,
     subtitle_style_version: AtomicU64,
     preview_source: std::sync::OnceLock<preview::Grant>,
@@ -196,6 +198,7 @@ impl Shared {
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),
             caption_lift: AtomicU32::new(0),
+            secondary_sub_pos: AtomicU32::new(u32::MAX),
             subtitle_style: Mutex::new(SubtitleStyle::default()),
             subtitle_style_version: AtomicU64::new(0),
             preview_source: Default::default(),
@@ -391,6 +394,19 @@ impl Playback {
     pub fn lift_captions(&self, percent: u32) {
         let percent = percent.min(100);
         if self.shared.caption_lift.swap(percent, Ordering::Relaxed) != percent {
+            self.wake();
+        }
+    }
+
+    /// Sets mpv `secondary-sub-pos` (`0..=150%`, clamped via [`secondary_sub_pos_value`]).
+    pub fn set_secondary_sub_pos(&self, pos: u16) {
+        let clamped = u32::from(pos.min(MAX_SECONDARY_SUB_POS));
+        if self
+            .shared
+            .secondary_sub_pos
+            .swap(clamped, Ordering::Relaxed)
+            != clamped
+        {
             self.wake();
         }
     }

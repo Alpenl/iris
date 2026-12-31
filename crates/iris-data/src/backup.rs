@@ -6,19 +6,24 @@
 //! and a retry accepts only byte-identical files. The repair operation never
 //! rolls back a database or restores an earlier version of an edited note.
 mod files;
+mod selective;
+pub use selective::{
+    BackupSections, SELECTIVE_BACKUP_LIMIT, SelectiveBackupReport, export_selective,
+    preview_selective_sections, restore_selective,
+};
 
 use crate::{
     Profile,
     annotations::{self, NoteId},
+    config::external,
     db::{self, Collection, Database, DbError, Record},
-    profile::{LEGACY_JOURNALS, LEGACY_LOCKS, LEGACY_SETTINGS, single_file},
+    profile::single_file,
 };
 use files::{MAX_FILES, Originals, Transfer, directory};
-use iris_base::fs_util::{self, FileStamp};
+use iris_base::fs_util::FileStamp;
 use std::{
     collections::BTreeSet,
-    io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, DbError>;
@@ -42,36 +47,6 @@ pub struct Report {
     /// Original file bytes and, when applicable, the SQLite snapshot size.
     /// Temporary staging, journals and filesystem overhead are additional.
     pub write_bytes: u64,
-}
-
-pub(crate) fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
-    if !selection.is_absolute() || selection.components().any(|c| c == Component::ParentDir) {
-        return Err(DbError::Invalid);
-    }
-    let meta = selection.symlink_metadata()?;
-    if fs_util::is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(DbError::Invalid);
-    }
-    let folder = selection.canonicalize()?;
-    let local = profile.root()?;
-    if folder.starts_with(local) || local.starts_with(&folder) {
-        return Err(DbError::Invalid);
-    }
-    // Never write inside another selected profile or a legacy installation.
-    for ancestor in folder.ancestors() {
-        for name in ["profile.id", LEGACY_SETTINGS]
-            .into_iter()
-            .chain(LEGACY_LOCKS)
-            .chain(LEGACY_JOURNALS)
-        {
-            match ancestor.join(name).symlink_metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-                Ok(_) => return Err(DbError::Invalid),
-            }
-        }
-    }
-    Ok(folder)
 }
 
 fn database_stamp(folder: &Path) -> Result<FileStamp> {

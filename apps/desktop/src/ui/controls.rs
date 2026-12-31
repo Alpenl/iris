@@ -80,6 +80,39 @@ fn dock_ink(t: kit::ThemeTokens) -> f32 {
 /// Text inset of the clickable elapsed time: 2px padding and a 1px focus border.
 const CLOCK_INSET: f32 = 3.;
 
+const TOOLBAR_BASELINE_BUTTONS: usize = 4;
+const MAX_VISIBLE_STATUS_BADGES: usize = 2;
+
+/// Live occupancy of optional plugin/stream slots so empty slots reclaim
+/// width for core controls instead of reserving phantom space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DockSlotOccupancy {
+    toolbar_buttons: usize,
+    status_badges: usize,
+    has_stream_variant: bool,
+}
+
+impl DockSlotOccupancy {
+    #[cfg(test)]
+    const WORST_CASE: Self = Self {
+        toolbar_buttons: TOOLBAR_BASELINE_BUTTONS,
+        status_badges: MAX_VISIBLE_STATUS_BADGES,
+        has_stream_variant: true,
+    };
+
+    fn reclaimed_width_for_kind(self, is_photo: bool) -> f32 {
+        let free_tb = TOOLBAR_BASELINE_BUTTONS.saturating_sub(self.toolbar_buttons) as f32 * 24.0;
+        let free_status =
+            MAX_VISIBLE_STATUS_BADGES.saturating_sub(self.status_badges) as f32 * 32.0;
+        let free_variant = if !is_photo && !self.has_stream_variant {
+            18.0
+        } else {
+            0.0
+        };
+        free_tb + free_status + free_variant
+    }
+}
+
 /// Which controls fit in the dock. The playback menu lists the others, so
 /// both must read the same answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,28 +122,61 @@ struct DockVisibility {
     loop_tag: bool,
     speed: bool,
     audio: bool,
+    audio_lang: bool,
     subtitles: bool,
+    favorite: bool,
+    info: bool,
+    toolbar_inline: usize,
+    status_inline: usize,
 }
 
 impl DockVisibility {
+    #[cfg(test)]
     fn for_width(width: f32, ui_scale: f32) -> Self {
+        Self::for_width_with_occupancy(width, ui_scale, false, DockSlotOccupancy::WORST_CASE)
+    }
+
+    fn for_width_with_occupancy(
+        width: f32,
+        ui_scale: f32,
+        is_photo: bool,
+        occupancy: DockSlotOccupancy,
+    ) -> Self {
         let scale = if ui_scale.is_finite() && ui_scale > 0. {
             ui_scale
         } else {
             1.
         };
-        let width = if width.is_finite() {
+        let base = if width.is_finite() {
             width.max(0.) / scale
         } else {
             0.
         };
+        let effective = base + occupancy.reclaimed_width_for_kind(is_photo);
+        let toolbar_inline = if base >= 760. {
+            occupancy.toolbar_buttons.min(TOOLBAR_BASELINE_BUTTONS)
+        } else if base >= 600. {
+            occupancy.toolbar_buttons.min(2)
+        } else {
+            0
+        };
+        let status_inline = if base >= 700. {
+            occupancy.status_badges.min(MAX_VISIBLE_STATUS_BADGES)
+        } else {
+            0
+        };
         Self {
-            compact: width < 680.,
-            volume_track: width >= 760.,
-            loop_tag: width >= 640.,
-            speed: width >= 600.,
-            audio: width >= 540.,
-            subtitles: width >= 460.,
+            compact: base < 680.,
+            volume_track: base >= 760. || effective >= 820.,
+            loop_tag: base >= 640. || effective >= 720.,
+            speed: base >= 600. || effective >= 680.,
+            audio: base >= 540. || effective >= 620.,
+            audio_lang: base >= 660.,
+            subtitles: base >= 460. || effective >= 540.,
+            favorite: base >= 520.,
+            info: base >= 560.,
+            toolbar_inline,
+            status_inline,
         }
     }
 }
@@ -482,6 +548,16 @@ impl Desktop {
         window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
+    fn dock_slot_occupancy(&self, cx: &Context<Self>) -> DockSlotOccupancy {
+        let mode = self.plugins_profile_mode();
+        let center = self.plugin_center.read(cx);
+        DockSlotOccupancy {
+            toolbar_buttons: center.toolbar_items(mode).len(),
+            status_badges: center.status_badges(mode).len(),
+            has_stream_variant: false,
+        }
+    }
+
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
         let width = f32::from(window.viewport_size().width) - left - right;
@@ -490,7 +566,14 @@ impl Desktop {
         } else {
             width
         };
-        DockVisibility::for_width(width, self.workspace_appearance(cx).tokens().ui_scale)
+        let is_photo = self.player.state().still_image;
+        let occupancy = self.dock_slot_occupancy(cx);
+        DockVisibility::for_width_with_occupancy(
+            width,
+            self.workspace_appearance(cx).tokens().ui_scale,
+            is_photo,
+            occupancy,
+        )
     }
 
     pub(super) fn step_dock_button(
@@ -899,11 +982,7 @@ impl Desktop {
                 return;
             }
             if self.stage_menu.is_some() {
-                if key.keystroke.key == "escape" {
-                    self.dismiss_stage_menu(window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
+                self.context_menu_key(key, window, cx);
                 return;
             }
             if self.gallery_menu_open() {
@@ -1210,6 +1289,10 @@ impl Desktop {
             [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
         });
         let [frame_back_h, frame_fwd_h, ab_h] = fine_handles.read(cx).clone();
+        let extra_handles = window.use_keyed_state("dock-extra-btns", cx, |_, cx| {
+            [cx.focus_handle(), cx.focus_handle()]
+        });
+        let [fav_h, info_h] = extra_handles.read(cx).clone();
         let dock_handles = dock_handles.read(cx);
         let owner = self.media.as_ref().map(|media| media.id());
         let gap = px(if vis.compact { 2. } else { 4. });
@@ -1269,9 +1352,29 @@ impl Desktop {
                 )
             });
 
+        let audio_lang_tag = (vis.audio && vis.audio_lang)
+            .then(|| {
+                let ord = state.audio?.ordinal;
+                let lang = self
+                    .audio_controls
+                    .names
+                    .get(ord.checked_sub(1)?)?
+                    .language
+                    .as_deref()?;
+                let short = lang
+                    .split(['-', '_'])
+                    .next()
+                    .unwrap_or(lang)
+                    .chars()
+                    .take(3)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                (!short.is_empty()).then_some(short)
+            })
+            .flatten();
         let audio = vis.audio.then(|| {
             let button = self.button(Button::Audio, window, cx);
-            match state.audio.filter(|track| track.count > 1) {
+            let inner = match state.audio.filter(|track| track.count > 1) {
                 Some(track) => div()
                     .id("audio-track")
                     .accessibility_id("audio-track")
@@ -1286,6 +1389,34 @@ impl Desktop {
                     .child(button)
                     .into_any_element(),
                 None => button.into_any_element(),
+            };
+            match audio_lang_tag {
+                Some(tag) => div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(inner)
+                    .child(
+                        div()
+                            .id("audio-lang-badge")
+                            .accessibility_id("audio-lang-badge")
+                            .flex_none()
+                            .px(px(3.))
+                            .h(px(16.))
+                            .rounded(t.r_xs)
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.line)
+                            .flex()
+                            .items_center()
+                            .font_family(a.mono())
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(tag),
+                    )
+                    .into_any_element(),
+                None => inner,
             }
         });
         let fine_tools =
@@ -1364,7 +1495,121 @@ impl Desktop {
                 .child("A-B");
                 group().child(back_btn).child(fwd_btn).child(ab_btn)
             });
+        let fav_uri = self.current_favorite_uri();
+        let is_fav = fav_uri
+            .as_deref()
+            .is_some_and(|uri| self.is_favorite_uri(uri, cx));
+        let favorite_btn = vis.favorite.then(|| {
+            let can_fav = fav_uri.is_some();
+            let label = if is_fav {
+                a.label("取消收藏", "Remove favorite")
+            } else {
+                a.label("收藏", "Favorite")
+            };
+            kit::style_icon_button(
+                command_button("dock-favorite", label, &fav_h, cx, move |view, _, cx| {
+                    if can_fav {
+                        view.toggle_current_favorite(cx);
+                    }
+                })
+                .tooltip(kit::tooltip_view(t, label, None)),
+                if is_fav { Glyph::StarFill } else { Glyph::Star },
+                is_fav,
+                false,
+                !can_fav,
+                t,
+            )
+        });
+        let info_btn = vis.info.then(|| {
+            let can_info = self.details_available();
+            let label = a.label("媒体信息", "Media info");
+            kit::style_icon_button(
+                command_button("dock-info", label, &info_h, cx, move |view, window, cx| {
+                    if can_info {
+                        view.begin_details(window, cx);
+                    }
+                })
+                .tooltip(kit::tooltip_view(t, label, None)),
+                Glyph::Info,
+                self.details.is_open(),
+                false,
+                !can_info,
+                t,
+            )
+        });
+        let plugin_mode = self.plugins_profile_mode();
+        let plugin_toolbar_items: Vec<_> = if vis.toolbar_inline > 0 {
+            self.plugin_center
+                .read(cx)
+                .toolbar_items(plugin_mode)
+                .into_iter()
+                .take(vis.toolbar_inline)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plugin_status_items: Vec<_> = if vis.status_inline > 0 {
+            self.plugin_center
+                .read(cx)
+                .status_badges(plugin_mode)
+                .into_iter()
+                .take(vis.status_inline)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let options = group()
+            .when(!plugin_status_items.is_empty(), |v| {
+                v.children(
+                    plugin_status_items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, badge)| {
+                            div()
+                                .id(("plugin-status-badge", i))
+                                .flex_none()
+                                .px(px(5.))
+                                .h(px(18.))
+                                .rounded(t.r_xs)
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.line)
+                                .flex()
+                                .items_center()
+                                .text_size(t.text_xs)
+                                .text_color(t.text_muted)
+                                .child(badge.label)
+                        }),
+                )
+            })
+            .when(!plugin_toolbar_items.is_empty(), |v| {
+                v.children(
+                    plugin_toolbar_items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let plugin_id = item.plugin_id;
+                            let label = item.label;
+                            kit::style_mono_button(
+                                div()
+                                    .id(("plugin-toolbar-item", i))
+                                    .role(Role::Button)
+                                    .aria_label(label.clone())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.begin_plugins_for(Some(&plugin_id), window, cx);
+                                    }))
+                                    .px(px(5.))
+                                    .child(label),
+                                false,
+                                false,
+                                t,
+                            )
+                        }),
+                )
+            })
+            .children(favorite_btn)
+            .children(info_btn)
             .when(vis.subtitles, |v| v.child(self.subtitle_button(cx)))
             .children(audio)
             .when(vis.speed, |v| v.child(self.speed_button(cx)))
@@ -1607,5 +1852,21 @@ mod tests {
         assert_eq!(at(400., 1.), [false; 4]);
         assert_eq!(at(960., 2.), [false, false, false, true]);
         assert_eq!(at(f32::NAN, 1.), [false; 4]);
+    }
+
+    #[test]
+    fn empty_optional_slots_reclaim_dock_width_without_starving_core_controls() {
+        let empty = DockSlotOccupancy {
+            toolbar_buttons: 0,
+            status_badges: 0,
+            has_stream_variant: false,
+        };
+        assert_eq!(empty.reclaimed_width_for_kind(false), 178.);
+        assert_eq!(empty.reclaimed_width_for_kind(true), 160.);
+        let v = DockVisibility::for_width_with_occupancy(660., 1., false, empty);
+        assert!(v.volume_track);
+        assert!(v.speed);
+        assert!(v.audio);
+        assert!(v.subtitles);
     }
 }

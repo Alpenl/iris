@@ -208,3 +208,44 @@ pub(super) fn delete_prefix(
     tx.commit()?;
     Ok(deleted)
 }
+
+pub(super) fn delete_keys(
+    conn: &mut Connection,
+    profile: u64,
+    targets: &[(i64, String)],
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+) -> Result<usize, DbError> {
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let _ = revision(&tx, profile)?;
+    let mut deleted = 0usize;
+    {
+        let mut del_change = if version == VERSION {
+            Some(tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?)
+        } else {
+            None
+        };
+        let mut del_record =
+            tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
+        for (collection, key) in targets {
+            if let Some(stmt) = del_change.as_mut() {
+                stmt.execute(params![collection, key])?;
+            }
+            deleted += del_record.execute(params![collection, key])?;
+        }
+    }
+    if deleted == 0 {
+        return Ok(0);
+    }
+    let highest: i64 =
+        tx.query_row("SELECT coalesce(max(revision),0) FROM records", [], |row| {
+            row.get(0)
+        })?;
+    tx.execute("UPDATE state SET revision=?1 WHERE slot=1", [highest])?;
+    before_commit()?;
+    tx.commit()?;
+    Ok(deleted)
+}

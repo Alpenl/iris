@@ -165,8 +165,11 @@ impl Plan {
         let animated = frames.count > 1;
         viewer.state.animated_image = animated;
         viewer.state.paused = !animated;
-        viewer.first_frame(path, first.frame)?;
+        let mut current = first.frame;
+        let initial = super::clone_frame(&current).ok_or(Error::ImageLimit)?;
+        viewer.first_frame(path, initial)?;
         if !animated {
+            viewer.present_static(&mut current, commands);
             return Ok(());
         }
         let mut delay = first.delay;
@@ -176,12 +179,18 @@ impl Plan {
             let started = Instant::now();
             let last = frames.finished();
             if last && frames.plays != 0 && round >= frames.plays {
-                wait(viewer, &commands, started, delay)?;
+                wait(viewer, &mut current, &commands, started, delay)?;
                 // A finite animation stops on its final frame. Toggle
                 // explicitly replays the picture, never the video queue.
                 viewer.state.paused = true;
                 viewer.publish(None, Vec::new());
-                wait(viewer, &commands, Instant::now(), Duration::ZERO)?;
+                wait(
+                    viewer,
+                    &mut current,
+                    &commands,
+                    Instant::now(),
+                    Duration::ZERO,
+                )?;
                 delay = Duration::ZERO;
                 round = 0;
             }
@@ -193,11 +202,22 @@ impl Plan {
             };
             // At most one future frame. Charge decoding time against the
             // current frame and drain controls before replacing its pixels.
-            wait(viewer, &commands, started, delay)?;
+            wait(viewer, &mut current, &commands, started, delay)?;
             check(stop)?;
             match next {
-                Ok(next) => {
-                    viewer.publish(Some(next.frame), Vec::new());
+                Ok(mut next) => {
+                    if !super::transform_frame(&mut next.frame, viewer.transform) {
+                        viewer.state.animated_image = false;
+                        viewer.state.animation_failed = true;
+                        viewer.state.paused = true;
+                        viewer.publish(None, Vec::new());
+                        return Ok(());
+                    }
+                    let Some(copy) = super::clone_frame(&next.frame) else {
+                        return Err(Error::ImageLimit);
+                    };
+                    current = next.frame;
+                    viewer.publish(Some(copy), Vec::new());
                     delay = next.delay;
                 }
                 Err(_) => {
@@ -214,6 +234,7 @@ impl Plan {
 
 fn wait(
     viewer: &mut Viewer<'_>,
+    current: &mut Frame,
     commands: &Receiver<Command>,
     mut since: Instant,
     mut remaining: Duration,
@@ -228,19 +249,23 @@ fn wait(
         }
         since = now;
         let mut receipts = Vec::new();
+        let mut updated = false;
         for command in commands.try_iter() {
-            let accepted = command.id() == viewer.id
+            if command.id() == viewer.id
                 && command.action() == Action::Toggle
-                && viewer.state.can_toggle_animation();
-            if accepted {
+                && viewer.state.can_toggle_animation()
+            {
                 viewer.state.paused = !viewer.state.paused;
+                receipts.push(Receipt::Applied(command));
+            } else if super::apply_still_command(viewer, current, command) {
+                updated = true;
                 receipts.push(Receipt::Applied(command));
             } else {
                 receipts.push(Receipt::Rejected(command));
             }
         }
         if !receipts.is_empty() {
-            viewer.publish(None, receipts);
+            super::publish_batch(viewer, current, updated, receipts);
         }
         running = !viewer.state.paused && shared.visible.load(Ordering::Relaxed);
         if !running {

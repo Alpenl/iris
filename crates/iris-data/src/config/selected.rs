@@ -3,9 +3,8 @@
 use super::{BACKUP, Config, ImDocument, LIMIT, Preferences, decode_backup};
 use crate::{
     Profile,
-    backup::external,
     db::{self, DbError},
-    profile::single_file,
+    profile::{LEGACY_JOURNALS, LEGACY_LOCKS, LEGACY_SETTINGS, single_file},
 };
 use iris_base::fs_util::{
     self, FileStamp,
@@ -13,10 +12,40 @@ use iris_base::fs_util::{
 };
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, DbError>;
+
+pub(crate) fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
+    if !selection.is_absolute() || selection.components().any(|c| c == Component::ParentDir) {
+        return Err(DbError::Invalid);
+    }
+    let meta = selection.symlink_metadata()?;
+    if fs_util::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(DbError::Invalid);
+    }
+    let folder = selection.canonicalize()?;
+    let local = profile.root()?;
+    if folder.starts_with(local) || local.starts_with(&folder) {
+        return Err(DbError::Invalid);
+    }
+    // Never write inside another selected profile or a legacy installation.
+    for ancestor in folder.ancestors() {
+        for name in ["profile.id", LEGACY_SETTINGS]
+            .into_iter()
+            .chain(LEGACY_LOCKS)
+            .chain(LEGACY_JOURNALS)
+        {
+            match ancestor.join(name).symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(DbError::Invalid),
+            }
+        }
+    }
+    Ok(folder)
+}
 
 struct Snapshot {
     folder: PathBuf,

@@ -443,18 +443,34 @@ impl Desktop {
             }
             "f11" | "f12" if native::CAN_PRESENT => {
                 let index = usize::from(name == "f12");
-                if let Some(display) = displays(cx).get(index) {
-                    self.cancel_preview(cx);
-                    self.cancel_speed(cx);
-                    self.place(Goal::Audience(display.id()), window, cx);
-                } else {
-                    self.message = Some("目标显示器不可用");
-                }
+                self.fullscreen_on_display(index, window, cx);
+                return true;
             }
             _ => self.message = Some(native::NO_DISPLAY),
         }
         cx.notify();
         true
+    }
+
+    pub(in crate::ui) fn fullscreen_on_display(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !native::CAN_PRESENT {
+            self.message = Some(native::NO_DISPLAY);
+            cx.notify();
+            return;
+        }
+        if let Some(display) = displays(cx).get(index) {
+            self.cancel_preview(cx);
+            self.cancel_speed(cx);
+            self.place(Goal::Audience(display.id()), window, cx);
+        } else {
+            self.message = Some("目标显示器不可用");
+        }
+        cx.notify();
     }
 
     fn may_hide(&self, window: &Window) -> bool {

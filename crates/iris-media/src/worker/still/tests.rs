@@ -280,3 +280,96 @@ fn animated_apng_gif_and_webp_reject_stale_cancelled_or_replaced_frames() {
         assert!(shared.latest.lock().unwrap().is_none(), "{name}");
     }
 }
+
+#[test]
+fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
+    use iris_core::VideoAction;
+
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let state = State {
+        still_image: true,
+        paused: true,
+        ..State::default()
+    };
+    assert!(session.observe(id, state));
+    let shared = Shared::new(VideoOutput::Software);
+    let tmp = tempfile::tempfile().unwrap();
+    let stamp = FileStamp::from_file(&tmp, &tmp.metadata().unwrap()).unwrap();
+    let noop = || {};
+    let mut viewer = Viewer {
+        embedded_sensor: None,
+        id,
+        revision: stamp,
+        shared: &shared,
+        notify: &noop,
+        state,
+        transform: Transform::default(),
+    };
+    let mut current = Frame::Bgra {
+        width: 3,
+        height: 2,
+        bgra: (1u8..=6).flat_map(|v| [v, 0, 0, 255]).collect(),
+    };
+
+    let pixels = |frame: &Frame| match frame {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => (
+            *width,
+            *height,
+            bgra.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+        ),
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => panic!("unexpected surface"),
+    };
+
+    for (action, expected) in [
+        (VideoAction::RotateClockwise, (2, 3, vec![4, 1, 5, 2, 6, 3])),
+        (VideoAction::FlipHorizontal, (2, 3, vec![1, 4, 2, 5, 3, 6])),
+        (
+            VideoAction::RotateCounterclockwise,
+            (3, 2, vec![4, 5, 6, 1, 2, 3]),
+        ),
+        (VideoAction::FlipVertical, (3, 2, vec![1, 2, 3, 4, 5, 6])),
+    ] {
+        let cmd = session.command(Action::Video(action)).unwrap();
+        assert!(apply_still_command(&mut viewer, &mut current, cmd));
+        assert_eq!(pixels(&current), expected);
+    }
+
+    // Publishing sends a transformed copy with video: None and Applied receipt.
+    let cw = session
+        .command(Action::Video(VideoAction::RotateClockwise))
+        .unwrap();
+    assert!(apply_still_command(&mut viewer, &mut current, cw));
+    publish_batch(&viewer, &current, true, vec![Receipt::Applied(cw)]);
+    let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
+    assert!(update.video.is_none());
+    assert_eq!(update.receipts, vec![Receipt::Applied(cw)]);
+    assert_eq!(
+        pixels(update.frame.as_ref().unwrap()),
+        (2, 3, vec![4, 1, 5, 2, 6, 3])
+    );
+
+    // A stale command from an earlier load is rejected.
+    let next_id = session.begin().unwrap();
+    assert!(session.observe(next_id, state));
+    let mut fresh = Viewer {
+        embedded_sensor: None,
+        id: next_id,
+        revision: stamp,
+        shared: &shared,
+        notify: &noop,
+        state,
+        transform: Transform::default(),
+    };
+    assert_eq!(fresh.transform, Transform::default());
+    assert!(!apply_still_command(&mut fresh, &mut current, cw));
+}

@@ -18,8 +18,9 @@ mod types;
 pub(in crate::ui) use types::SnapshotConfig;
 pub(in crate::ui) use types::{
     AboutLink, AboutSnapshot, BundledEntry, Category, GeneralSnapshot, GestureRow, PermissionGroup,
-    PluginEntry, PluginPermission, PluginsSnapshot, PresetEntry, PresetsSnapshot, SettingsActions,
-    SettingsCommand, SettingsState, ShortcutConflict, ShortcutRow, ShortcutsSnapshot, Subpage,
+    PluginEntry, PluginPermission, PluginThemeEntry, PluginsSnapshot, PresetEntry, PresetsSnapshot,
+    SettingsActions, SettingsCommand, SettingsState, ShortcutConflict, ShortcutRow,
+    ShortcutsSnapshot, Subpage,
 };
 
 use super::{
@@ -37,7 +38,10 @@ use gpui::{
     MouseButton, RenderImage, Role, ScrollHandle, SharedString, Stateful, Subscription, Task,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
-use iris_data::config::{Change, Preferences};
+use iris_data::{
+    backup::BackupSections,
+    config::{Change, Preferences},
+};
 use std::{sync::Arc, time::Duration};
 
 const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>"#;
@@ -138,6 +142,7 @@ pub(in crate::ui) struct SettingsWindow {
     ui_font_input: Entity<SingleLine>,
     mono_font_input: Entity<SingleLine>,
     sub_font_input: Entity<SingleLine>,
+    backup_sections: BackupSections,
     confirm_key: Option<String>,
     scroll: ScrollHandle,
     preview_scene: Arc<RenderImage>,
@@ -190,6 +195,7 @@ impl SettingsWindow {
             ui_font_input,
             mono_font_input,
             sub_font_input,
+            backup_sections: BackupSections::default(),
             confirm_key: None,
             scroll: ScrollHandle::new(),
             preview_scene,
@@ -1655,6 +1661,7 @@ impl SettingsWindow {
                 items.push(
                     preview::appearance_hero(
                         &self.state.preferences,
+                        &self.state.plugin_themes,
                         &self.preview_scene,
                         t,
                         english,
@@ -1662,7 +1669,7 @@ impl SettingsWindow {
                         move |theme_id, window, cx| {
                             let _ = entity.update(cx, |this, cx| {
                                 this.emit(
-                                    SettingsCommand::Save(Change::Theme(theme_id.into())),
+                                    SettingsCommand::Save(Change::Theme(theme_id)),
                                     window,
                                     cx,
                                 );

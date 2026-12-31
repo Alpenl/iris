@@ -338,3 +338,124 @@ fn replacing_an_empty_repair_directory_invalidates_the_review() {
     assert_eq!(plan.repair(&db), Err(DbError::Stale));
     assert!(documents(&works).is_empty());
 }
+
+#[test]
+fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() {
+    use iris_data::{
+        backup::{BackupSections, export_selective, preview_selective_sections, restore_selective},
+        config::{Change, Config, DeviceFile, SavedKeymap, SavedPresets},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest_dir = folder(tmp.path(), "exports");
+    let archive = dest_dir.join("iris-profile-backup.json");
+    let src_root = folder(tmp.path(), "src");
+    let src = Profile::open(&src_root, ProfileMode::Normal).unwrap();
+    let mut src_db = Database::open(&src).unwrap();
+    let mut cfg = Config::open(&src).unwrap();
+    cfg.commit(cfg.revision(), &[Change::SecondarySubPos(95)])
+        .unwrap();
+    let km = SavedKeymap {
+        scheme: "iina".into(),
+        payload: r#"{"overrides":{"toggle_pause":"p"}}"#.into(),
+    };
+    let mut km_file = DeviceFile::keymap(&src).unwrap();
+    let _ = km_file.read::<SavedKeymap>().unwrap();
+    km_file.commit(&km).unwrap();
+    let presets = SavedPresets {
+        payload: r#"{"presets":[{"id":"focus"}]}"#.into(),
+    };
+    let mut pf = DeviceFile::presets(&src).unwrap();
+    let _ = pf.read::<SavedPresets>().unwrap();
+    pf.commit(&presets).unwrap();
+    src_db
+        .set_favorite(src.session_id(), "file:///film/a.mkv", true)
+        .unwrap();
+    src_db
+        .set_favorite(src.session_id(), "file:///film/b.mkv", true)
+        .unwrap();
+
+    let empty_sel = BackupSections {
+        settings: false,
+        shortcuts: false,
+        presets: false,
+        bookmarks: false,
+    };
+    assert_eq!(
+        export_selective(&src_db, &archive, empty_sel),
+        Err(DbError::Invalid)
+    );
+    let exported = export_selective(&src_db, &archive, BackupSections::default()).unwrap();
+    assert!(exported.settings && exported.shortcuts);
+    assert_eq!((exported.presets, exported.bookmarks), (1, 2));
+    assert!(exported.bytes > 0);
+    // Existing target is never overwritten.
+    assert!(export_selective(&src_db, &archive, BackupSections::default()).is_err());
+    assert_eq!(
+        preview_selective_sections(&archive).unwrap(),
+        BackupSections::default()
+    );
+
+    // Restore only bookmarks + shortcuts into a fresh profile.
+    let dst_root = folder(tmp.path(), "dst");
+    let dst = Profile::open(&dst_root, ProfileMode::Normal).unwrap();
+    let mut dst_db = Database::open(&dst).unwrap();
+    let subset = BackupSections {
+        settings: false,
+        shortcuts: true,
+        presets: false,
+        bookmarks: true,
+    };
+    let restored = restore_selective(&mut dst_db, &archive, subset).unwrap();
+    assert!(!restored.settings && restored.shortcuts);
+    assert_eq!((restored.presets, restored.bookmarks), (0, 2));
+    assert_eq!(
+        Config::open(&dst).unwrap().preferences().secondary_sub_pos,
+        0
+    );
+    assert_eq!(
+        DeviceFile::keymap(&dst)
+            .unwrap()
+            .read::<SavedKeymap>()
+            .unwrap(),
+        Some(km)
+    );
+    assert_eq!(
+        dst_db.list_favorites().unwrap(),
+        vec![
+            "file:///film/a.mkv".to_owned(),
+            "file:///film/b.mkv".to_owned()
+        ]
+    );
+    assert_eq!(
+        DeviceFile::presets(&dst)
+            .unwrap()
+            .read::<SavedPresets>()
+            .unwrap(),
+        None
+    );
+
+    // Read-only DB cannot restore even settings/shortcuts/presets.
+    drop(dst_db);
+    let mut ro = Database::open_read_only(&dst).unwrap();
+    assert_eq!(
+        restore_selective(&mut ro, &archive, BackupSections::default()),
+        Err(DbError::ReadOnly)
+    );
+    drop(ro);
+
+    // Tampered archive is rejected before any write.
+    let tampered = dest_dir.join("tampered.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+    json["payload"]["settings"]["secondary_sub_pos"] = 42.into();
+    fs::write(&tampered, serde_json::to_vec(&json).unwrap()).unwrap();
+    let mut dst_db = Database::open_current(&dst).unwrap();
+    assert_eq!(
+        restore_selective(&mut dst_db, &tampered, BackupSections::default()),
+        Err(DbError::Corrupt)
+    );
+    assert_eq!(
+        Config::open(&dst).unwrap().preferences().secondary_sub_pos,
+        0
+    );
+}

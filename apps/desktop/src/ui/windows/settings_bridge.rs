@@ -8,9 +8,10 @@ use crate::{
         feedback, kit, plugins,
         settings::{
             AboutLink, AboutSnapshot, BundledEntry, GeneralSnapshot, GestureRow, PermissionGroup,
-            PluginEntry, PluginPermission, PluginsSnapshot, SettingsCommand, SettingsState,
-            ShortcutConflict, ShortcutRow, ShortcutsSnapshot,
+            PluginEntry, PluginPermission, PluginThemeEntry, PluginsSnapshot, SettingsCommand,
+            SettingsState, ShortcutConflict, ShortcutRow, ShortcutsSnapshot,
         },
+        shortcuts,
     },
 };
 use gpui::{App, ClipboardItem, SharedString, WeakEntity, Window, WindowHandle};
@@ -19,7 +20,11 @@ use iris_app::{
     shortcuts::{Chord, Command, Content, Edit, Gesture, GestureAction, Group, Preview, Scheme},
 };
 use iris_base::rt::CancelToken;
-use iris_data::{backup, db::Collection};
+use iris_data::{
+    backup::{self, BackupSections},
+    config::{DeviceFile, SavedKeymap, SavedPresets},
+    db::Collection,
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -34,6 +39,11 @@ pub(super) struct BridgeState {
     pub(super) history_status: Option<SharedString>,
     pub(super) recent_count: usize,
     pub(super) progress_count: usize,
+    pub(super) bookmarks_count: usize,
+    pub(super) favorites: BTreeSet<String>,
+    pub(super) saved_keymap: Option<SavedKeymap>,
+    pub(super) shortcuts_persisted: bool,
+    pub(super) presets_persisted: bool,
     pub(super) profile_root: Option<PathBuf>,
     pub(super) counts_loaded: bool,
 }
@@ -49,9 +59,54 @@ impl Default for BridgeState {
             history_status: None,
             recent_count: 0,
             progress_count: 0,
+            bookmarks_count: 0,
+            favorites: BTreeSet::new(),
+            saved_keymap: None,
+            shortcuts_persisted: false,
+            presets_persisted: false,
             profile_root: None,
             counts_loaded: false,
         }
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn local_uri_missing(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        if !path_part.starts_with('/') {
+            return false;
+        }
+        let Some(decoded) = percent_decode(path_part) else {
+            return false;
+        };
+        let path = Path::new(&decoded);
+        path.is_absolute() && !path.exists()
+    } else if trimmed.starts_with('/') {
+        let path = Path::new(trimmed);
+        path.is_absolute() && !path.exists()
+    } else {
+        false
     }
 }
 
@@ -260,6 +315,7 @@ fn build_shortcuts_snapshot(target: Option<&Desktop>, bridge: &BridgeState) -> S
         rows,
         conflict,
         status: bridge.shortcut_status.clone(),
+        persisted: bridge.shortcuts_persisted,
     }
 }
 
@@ -371,7 +427,125 @@ fn build_about_snapshot(english: bool) -> AboutSnapshot {
     }
 }
 
+pub(in crate::ui) fn is_favorite(uri: &str, cx: &App) -> bool {
+    cx.try_global::<Windows>()
+        .is_some_and(|w| w.bridge.favorites.contains(uri))
+}
+
+pub(in crate::ui) fn toggle_favorite(mode: startup::Mode, uri: String, cx: &mut App) {
+    if mode != startup::Mode::Normal {
+        return;
+    }
+    let (client, next) = {
+        let windows = cx.global_mut::<Windows>();
+        let next = !windows.bridge.favorites.contains(&uri);
+        if next {
+            windows.bridge.favorites.insert(uri.clone());
+        } else {
+            windows.bridge.favorites.remove(&uri);
+        }
+        windows.bridge.bookmarks_count = windows.bridge.favorites.len();
+        (windows.profile.clone(), next)
+    };
+    Windows::sync_settings_for(mode, None, None, cx);
+    let Some(client) = client else {
+        return;
+    };
+    let uri_write = uri.clone();
+    let Ok(reply) = client.submit(move |db| db.set_favorite(db.session_id(), &uri_write, next))
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let result = reply.recv().await;
+        if !matches!(result, Ok(Ok(_))) {
+            cx.update(|cx| {
+                let windows = cx.global_mut::<Windows>();
+                if next {
+                    windows.bridge.favorites.remove(&uri);
+                } else {
+                    windows.bridge.favorites.insert(uri);
+                }
+                windows.bridge.bookmarks_count = windows.bridge.favorites.len();
+                Windows::sync_settings_for(mode, None, None, cx);
+            });
+        }
+    })
+    .detach();
+}
+
+pub(in crate::ui) fn apply_saved_keymap(keymap: &mut iris_app::shortcuts::Keymap, cx: &App) {
+    if let Some(saved) = cx
+        .try_global::<Windows>()
+        .and_then(|w| w.bridge.saved_keymap.as_ref())
+        && let Ok(preview) = shortcuts::preview_json(keymap, saved.payload.as_bytes())
+    {
+        let _ = keymap.confirm(preview);
+    }
+}
+
 impl Windows {
+    fn persist_and_broadcast_keymap(
+        mode: startup::Mode,
+        owner: &WeakEntity<Desktop>,
+        cx: &mut App,
+    ) {
+        if mode != startup::Mode::Normal {
+            return;
+        }
+        let Some(source) = find_target_window(mode, owner, cx) else {
+            return;
+        };
+        let encoded = source.read(cx).ok().and_then(|view| {
+            let bytes = shortcuts::export_json(&view.keymap).ok()?;
+            let payload = String::from_utf8(bytes).ok()?;
+            let scheme = view.keymap.scheme().id().to_owned();
+            let saved = SavedKeymap { scheme, payload };
+            saved.validate().ok()?;
+            Some(saved)
+        });
+        let Some(saved) = encoded else {
+            return;
+        };
+        let source_id = source.window_id();
+        let others: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<Desktop>())
+            .filter(|h| {
+                h.window_id() != source_id
+                    && h.read(cx).is_ok_and(|v| v.mode == startup::Mode::Normal)
+            })
+            .collect();
+        for other in others {
+            let payload = saved.payload.clone();
+            let _ = other.update(cx, |view, _, cx| {
+                if let Ok(preview) = shortcuts::preview_json(&view.keymap, payload.as_bytes()) {
+                    let _ = view.keymap.confirm(preview);
+                    cx.notify();
+                }
+            });
+        }
+        let client = {
+            let windows = cx.global_mut::<Self>();
+            windows.bridge.saved_keymap = Some(saved.clone());
+            windows.bridge.shortcuts_persisted = windows.profile.is_some();
+            windows.profile.clone()
+        };
+        let Some(client) = client else {
+            return;
+        };
+        let saved_write = saved.clone();
+        let _ = client.submit(move |db| {
+            let Ok(mut file) = DeviceFile::keymap(db.profile()) else {
+                return;
+            };
+            if file.read::<SavedKeymap>().is_ok() {
+                let _ = file.commit(&saved_write);
+            }
+        });
+    }
+
     pub(super) fn refresh_settings_metadata(mode: startup::Mode, cx: &mut App) {
         if mode != startup::Mode::Normal {
             return;
@@ -386,18 +560,42 @@ impl Windows {
         let Some(client) = client else {
             return;
         };
+        let persistent = client.persistent();
         let Ok(reply) = client.submit(|db| {
             let root = db.profile().root().ok().map(Path::to_path_buf);
             let recent = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
             let progress = db
                 .count_prefix(Collection::Progress, "progress/")
                 .unwrap_or(0);
-            (root, recent, progress)
+            let favorites: BTreeSet<String> = db
+                .list_favorites()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let saved_keymap = DeviceFile::keymap(db.profile())
+                .and_then(|mut f| f.read::<SavedKeymap>())
+                .ok()
+                .flatten();
+            let presets_persisted = DeviceFile::presets(db.profile())
+                .and_then(|mut f| f.read::<SavedPresets>())
+                .ok()
+                .flatten()
+                .is_some();
+            (
+                root,
+                recent,
+                progress,
+                favorites,
+                saved_keymap,
+                presets_persisted,
+            )
         }) else {
             return;
         };
         cx.spawn(async move |cx| {
-            let Ok((root, recent, progress)) = reply.recv().await else {
+            let Ok((root, recent, progress, favorites, saved_keymap, presets_persisted)) =
+                reply.recv().await
+            else {
                 return;
             };
             cx.update(|cx| {
@@ -408,7 +606,33 @@ impl Windows {
                 windows.bridge.profile_root = root;
                 windows.bridge.recent_count = recent;
                 windows.bridge.progress_count = progress;
+                windows.bridge.bookmarks_count = favorites.len();
+                windows.bridge.favorites = favorites;
+                windows.bridge.shortcuts_persisted = persistent;
+                windows.bridge.presets_persisted = presets_persisted;
+                if let Some(ref saved) = saved_keymap {
+                    windows.bridge.saved_keymap = Some(saved.clone());
+                }
                 windows.bridge.counts_loaded = true;
+                if let Some(saved) = saved_keymap {
+                    let targets: Vec<_> = cx
+                        .windows()
+                        .into_iter()
+                        .filter_map(|h| h.downcast::<Desktop>())
+                        .filter(|h| h.read(cx).is_ok_and(|v| v.mode == startup::Mode::Normal))
+                        .collect();
+                    for handle in targets {
+                        let payload = saved.payload.clone();
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if let Ok(preview) =
+                                shortcuts::preview_json(&view.keymap, payload.as_bytes())
+                            {
+                                let _ = view.keymap.confirm(preview);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
                 Self::sync_settings_for(mode, None, None, cx);
             });
         })
@@ -469,6 +693,9 @@ impl Windows {
             history_status: bridge.history_status.clone(),
             recent_count: bridge.recent_count,
             progress_count: bridge.progress_count,
+            bookmarks_count: bridge.bookmarks_count,
+            shortcuts_persisted: bridge.shortcuts_persisted,
+            presets_persisted: bridge.presets_persisted,
         };
         let presets = target
             .map(|v| v.presets_snapshot(appearance))
@@ -476,6 +703,24 @@ impl Windows {
         let gestures = build_gesture_rows(target);
         let shortcuts = build_shortcuts_snapshot(target, bridge);
         let plugins = build_plugins_snapshot(target, bridge, english, cx);
+        let plugin_themes = target
+            .map(|v| {
+                let window_mode = v.plugins_profile_mode();
+                v.plugin_center
+                    .read(cx)
+                    .plugin_themes(window_mode)
+                    .into_iter()
+                    .map(|item| PluginThemeEntry {
+                        plugin_id: item.plugin_id,
+                        theme_id: item.theme_id,
+                        label: item.label,
+                        window_rgb: item.window_rgb,
+                        panel_rgb: item.panel_rgb,
+                        accent_rgb: item.accent_rgb,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let about = build_about_snapshot(english);
         SettingsState {
             preferences: prefs,
@@ -490,6 +735,7 @@ impl Windows {
             gestures,
             shortcuts,
             plugins,
+            plugin_themes,
             about,
         }
     }
@@ -551,8 +797,13 @@ impl Windows {
                     cx.reveal_path(&root);
                 }
             }
-            SettingsCommand::BackupExport => Self::run_backup_flow(mode, owner, true, cx),
-            SettingsCommand::BackupRestore => Self::run_backup_flow(mode, owner, false, cx),
+            SettingsCommand::BackupExport(sections) => {
+                Self::run_backup_flow(mode, owner, true, sections, cx)
+            }
+            SettingsCommand::BackupRestore(sections) => {
+                Self::run_backup_flow(mode, owner, false, sections, cx)
+            }
+            SettingsCommand::PruneMissing => Self::run_prune_missing(mode, owner, cx),
             SettingsCommand::ClearRecent => Self::run_clear_history(mode, owner, true, cx),
             SettingsCommand::ClearProgress => Self::run_clear_history(mode, owner, false, cx),
             SettingsCommand::OpenFileAssociationsHelp => {
@@ -687,6 +938,7 @@ impl Windows {
                         let _ = view.keymap.confirm(preview);
                         cx.notify();
                     });
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 cx.global_mut::<Self>().bridge.pending_conflict = None;
                 Self::sync_settings_for(mode, Some(owner), None, cx);
@@ -779,9 +1031,13 @@ impl Windows {
                         }
                     });
                 }
+                let persist = pending.is_none() && status_msg.is_some();
                 let bridge = &mut cx.global_mut::<Self>().bridge;
                 bridge.pending_conflict = pending;
                 bridge.shortcut_status = status_msg;
+                if persist {
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
+                }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::ShortcutApplyConflict => {
@@ -793,6 +1049,7 @@ impl Windows {
                         let _ = view.keymap.confirm(preview);
                         cx.notify();
                     });
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
@@ -811,6 +1068,7 @@ impl Windows {
                             cx.notify();
                         }
                     });
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 cx.global_mut::<Self>().bridge.pending_conflict = None;
                 Self::sync_settings_for(mode, Some(owner), None, cx);
@@ -821,6 +1079,7 @@ impl Windows {
                         view.keymap.reset_all();
                         cx.notify();
                     });
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 cx.global_mut::<Self>().bridge.pending_conflict = None;
                 Self::sync_settings_for(mode, Some(owner), None, cx);
@@ -1027,13 +1286,77 @@ impl Windows {
         .detach();
     }
 
+    fn run_prune_missing(mode: startup::Mode, owner: WeakEntity<Desktop>, cx: &mut App) {
+        if mode != startup::Mode::Normal {
+            return;
+        }
+        let client = cx.global::<Self>().profile.clone();
+        let Some(client) = client else {
+            return;
+        };
+        let english = preferences::resolved_english(&cx.global::<Self>().preferences.language);
+        let Ok(reply) = client.submit(|db| {
+            let pruned = db.prune_missing(db.session_id(), local_uri_missing)?;
+            let recent = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
+            let progress = db
+                .count_prefix(Collection::Progress, "progress/")
+                .unwrap_or(0);
+            Ok::<_, iris_data::db::DbError>((pruned, recent, progress))
+        }) else {
+            return;
+        };
+        cx.spawn(async move |cx| {
+            let result = reply.recv().await;
+            cx.update(|cx| {
+                let windows = cx.global_mut::<Self>();
+                match result {
+                    Ok(Ok((pruned, recent, progress))) => {
+                        windows.bridge.recent_count = recent;
+                        windows.bridge.progress_count = progress;
+                        windows.bridge.history_status = Some(
+                            if english {
+                                format!("Removed {pruned} missing local record(s).")
+                            } else {
+                                format!("已清理 {pruned} 条失效的本地记录。")
+                            }
+                            .into(),
+                        );
+                    }
+                    _ => {
+                        windows.bridge.history_status = Some(
+                            if english {
+                                "Could not prune missing records. Check the profile folder."
+                            } else {
+                                "未能清理失效记录，请检查资料目录。"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                let targets: Vec<_> = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<Desktop>())
+                    .collect();
+                for handle in targets {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.refresh_recent_items(cx);
+                    });
+                }
+                Self::sync_settings_for(mode, Some(owner), None, cx);
+            });
+        })
+        .detach();
+    }
+
     fn run_backup_flow(
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
         export: bool,
+        sections: BackupSections,
         cx: &mut App,
     ) {
-        if mode != startup::Mode::Normal {
+        if mode != startup::Mode::Normal || !sections.any() {
             return;
         }
         let client = cx.global::<Self>().profile.clone();
@@ -1053,9 +1376,9 @@ impl Windows {
                         "选择备份保存文件夹"
                     }
                 } else if english {
-                    "Choose backup folder to inspect"
+                    "Choose backup folder to restore"
                 } else {
-                    "选择要检查的备份文件夹"
+                    "选择要恢复的备份文件夹"
                 }
                 .into(),
             ),
@@ -1069,18 +1392,11 @@ impl Windows {
             };
             let reply = if export {
                 client.submit(move |db| {
-                    backup::create(db, &folder)
-                        .map(|r| (r.revision, r.notes, r.drafts))
-                        .map_err(|_| ())
+                    backup::export_selective(db, &folder, sections).map_err(|_| ())
                 })
             } else {
                 client.submit(move |db| {
-                    backup::preview_repair(db, &folder)
-                        .map(|p| {
-                            let r = p.report();
-                            (r.revision, r.notes, r.drafts)
-                        })
-                        .map_err(|_| ())
+                    backup::restore_selective(db, &folder, sections).map_err(|_| ())
                 })
             };
             let Ok(reply) = reply else {
@@ -1089,24 +1405,53 @@ impl Windows {
             let result = reply.recv().await;
             cx.update(|cx| {
                 let status = match (export, result) {
-                    (true, Ok(Ok((revision, notes, drafts)))) => if english {
-                        format!("Backup created (rev {revision}, {notes} notes, {drafts} drafts).")
+                    (true, Ok(Ok(r))) => if english {
+                        format!(
+                            "Exported (settings: {}, shortcuts: {}, presets: {}, bookmarks: {}).",
+                            if r.settings { "yes" } else { "no" },
+                            if r.shortcuts { "yes" } else { "no" },
+                            r.presets,
+                            r.bookmarks,
+                        )
                     } else {
-                        format!("已创建备份（修订 {revision}，{notes} 条笔记，{drafts} 份草稿）。")
+                        format!(
+                            "已导出备份（设置：{}，快捷键：{}，预设：{}，收藏：{}）。",
+                            if r.settings { "是" } else { "否" },
+                            if r.shortcuts { "是" } else { "否" },
+                            r.presets,
+                            r.bookmarks,
+                        )
                     },
-                    (false, Ok(Ok((revision, notes, drafts)))) => if english {
-                        format!("Backup verified (rev {revision}, {notes} notes, {drafts} drafts). Use --restore-profile while closed to apply.")
-                    } else {
-                        format!("备份校验通过（修订 {revision}，{notes} 条笔记，{drafts} 份草稿）。请在关闭应用后运行 --restore-profile 恢复。")
-                    },
+                    (false, Ok(Ok(r))) => {
+                        let windows = cx.global_mut::<Self>();
+                        windows.bridge.counts_loaded = false;
+                        if english {
+                            format!(
+                                "Restored (settings: {}, shortcuts: {}, presets: {}, bookmarks: {}).",
+                                if r.settings { "yes" } else { "no" },
+                                if r.shortcuts { "yes" } else { "no" },
+                                r.presets,
+                                r.bookmarks,
+                            )
+                        } else {
+                            format!(
+                                "已恢复备份（设置：{}，快捷键：{}，预设：{}，收藏：{}）。",
+                                if r.settings { "是" } else { "否" },
+                                if r.shortcuts { "是" } else { "否" },
+                                r.presets,
+                                r.bookmarks,
+                            )
+                        }
+                    }
                     _ => if english {
-                        "Backup operation failed. Choose an empty writable folder or valid backup."
+                        "Backup operation failed. Check folder permissions and selected sections."
                     } else {
-                        "备份操作失败，请检查文件夹是否为空且可写。"
+                        "备份操作失败，请检查文件夹及所选项目。"
                     }
                     .to_owned(),
                 };
                 cx.global_mut::<Self>().bridge.backup_status = Some(status.into());
+                Self::refresh_settings_metadata(mode, cx);
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             });
         })
@@ -1151,7 +1496,7 @@ impl Windows {
             let Some(handle) = target else {
                 return;
             };
-            let message = cx.update(|cx| {
+            let (message, imported) = cx.update(|cx| {
                 handle
                     .update(cx, |view, _, _| {
                         let a = view.appearance;
@@ -1165,10 +1510,11 @@ impl Windows {
                                 &token,
                                 a,
                             ) {
-                                Ok(()) => {
-                                    a.label("已导出快捷键。", "Shortcuts exported.").to_owned()
-                                }
-                                Err(err) => err.to_owned(),
+                                Ok(()) => (
+                                    a.label("已导出快捷键。", "Shortcuts exported.").to_owned(),
+                                    false,
+                                ),
+                                Err(err) => (err.to_owned(), false),
                             }
                         } else {
                             match Desktop::import_keymap_file(
@@ -1180,15 +1526,18 @@ impl Windows {
                             ) {
                                 Ok(preview) => {
                                     let _ = view.keymap.confirm(preview);
-                                    Desktop::keymap_import_message(Some(scope), a)
+                                    (Desktop::keymap_import_message(Some(scope), a), true)
                                 }
-                                Err(err) => err.to_owned(),
+                                Err(err) => (err.to_owned(), false),
                             }
                         }
                     })
                     .unwrap_or_default()
             });
             cx.update(|cx| {
+                if imported {
+                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
+                }
                 cx.global_mut::<Self>().bridge.shortcut_status = Some(message.into());
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             });

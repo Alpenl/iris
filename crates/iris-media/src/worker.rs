@@ -637,6 +637,18 @@ fn apply_subtitle_style(client: &Mpv, shared: &Shared, version: &mut u64) {
     style.apply_async(client);
 }
 
+fn apply_secondary_sub_pos(client: &Mpv, shared: &Shared, applied: &mut u32) {
+    let next = shared.secondary_sub_pos.load(Ordering::Relaxed);
+    if next == u32::MAX || next == *applied {
+        return;
+    }
+    *applied = next;
+    let _ = client.set_property_f64_async(
+        "secondary-sub-pos",
+        crate::secondary_sub_pos_value(next as u16),
+    );
+}
+
 fn pump(
     id: LoadId,
     path: &str,
@@ -666,7 +678,9 @@ fn pump(
         .restore(&client, shared.audio)
         .map_err(|_| Error::Audio)?;
     let mut subtitle_style_version = 0u64;
+    let mut secondary_sub_pos = u32::MAX;
     apply_subtitle_style(&client, shared, &mut subtitle_style_version);
+    apply_secondary_sub_pos(&client, shared, &mut secondary_sub_pos);
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
@@ -706,6 +720,7 @@ fn pump(
             let _ = client.set_property_f64_async("sub-pos", f64::from(100 - lift));
         }
         apply_subtitle_style(&client, shared, &mut subtitle_style_version);
+        apply_secondary_sub_pos(&client, shared, &mut secondary_sub_pos);
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
         receipts.settle(failure);
         current.refresh_output(receipts.output.snapshot());

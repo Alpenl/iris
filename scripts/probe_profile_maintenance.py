@@ -598,7 +598,8 @@ class Maintenance(restart.Player):
                       sub_shadow=0.0, sub_bg_opacity=0, ass_override="scale",
                       audio_pitch=True, audio_passthrough="off", audio_gain=0.0,
                       downmix_normalize=False, downmix_lfe=False,
-                      downmix_center=0.0, downmix_surround=0.0)
+                      downmix_center=0.0, downmix_surround=0.0,
+                      secondary_sub_pos=0)
         payload = dict(version=2, profile=other, preferences=values)
         record = encode(dict(payload=payload, digest=list(hashlib.sha256(encode(payload)).digest())))
         fields = dict(status="ready", source_bytes=len(original), write_bytes=len(record), omitted=1)

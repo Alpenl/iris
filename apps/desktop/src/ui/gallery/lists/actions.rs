@@ -557,4 +557,36 @@ impl Desktop {
         self.gallery.lists.view = Some(view);
         cx.notify();
     }
+
+    pub(in crate::ui) fn playlist_row_path(
+        &self,
+        session: u64,
+        media: MediaKey,
+    ) -> Option<PathBuf> {
+        self.gallery.lists.grants.path(session, media).cloned()
+    }
+
+    pub(in crate::ui) fn playlist_context_action(
+        &mut self,
+        index: usize,
+        action: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.gallery.lists.view.as_mut() else {
+            return;
+        };
+        if index >= view.count() {
+            return;
+        }
+        view.cursor = index;
+        view.controls(cx);
+        let button = match action {
+            "play" => Button::Play,
+            "up" => Button::Up,
+            "down" => Button::Down,
+            _ => return,
+        };
+        self.list_action(button, window, cx);
+    }
 }

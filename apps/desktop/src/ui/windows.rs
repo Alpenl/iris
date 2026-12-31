@@ -43,6 +43,7 @@ pub(super) use preferences::{
     playback_mode_to_str, subtitle_style_from_preferences, timeline_visibility_from_str,
 };
 pub(super) use reference::{Reference, ReferenceMode};
+pub(in crate::ui) use settings_bridge::{apply_saved_keymap, is_favorite, toggle_favorite};
 
 struct SettingsHost {
     handle: WindowHandle<SettingsWindow>,
@@ -678,6 +679,7 @@ impl Windows {
                 .insert(window.window_handle().window_id(), root.clone());
             if !windows.quitting {
                 initialize(&root, window, cx);
+                Self::refresh_settings_metadata(mode, cx);
             }
             root
         });
@@ -1150,6 +1152,16 @@ fn schedule_dev_snapshot(
             "hms" => Some("hms"),
             _ => None,
         });
+    let photo_grid = std::env::var("IRIS_DEV_SNAPSHOT_PHOTO_GRID").is_ok_and(|v| v.trim() == "1");
+    let photo_zoom = std::env::var("IRIS_DEV_SNAPSHOT_PHOTO_ZOOM").is_ok_and(|v| v.trim() == "1");
+    let rotate_cw = std::env::var("IRIS_DEV_SNAPSHOT_ROTATE_CW").is_ok_and(|v| v.trim() == "1");
+    let context_menu_kind = std::env::var("IRIS_DEV_SNAPSHOT_CONTEXT_MENU")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "stage" => Some("stage"),
+            "gallery" => Some("gallery"),
+            _ => None,
+        });
     let settings_advanced =
         std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED").is_ok_and(|v| v.trim() == "1");
     let settings_query = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_QUERY")
@@ -1279,6 +1291,57 @@ fn schedule_dev_snapshot(
             }
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(220))
+                .await;
+        }
+        if photo_grid {
+            cx.update(|cx| {
+                let _ = handle.update(cx, |view, _, cx| view.set_photo_grid_open(true, cx));
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+        }
+        if photo_zoom {
+            cx.update(|cx| {
+                let _ = handle.update(cx, |view, _, cx| view.open_photo_zoom_menu(true, cx));
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+        }
+        if rotate_cw {
+            cx.update(|cx| {
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.perform(
+                        iris_app::Action::Video(iris_app::VideoAction::RotateClockwise),
+                        cx,
+                    );
+                });
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+        }
+        if let Some(menu_kind) = context_menu_kind {
+            cx.update(|cx| {
+                let _ = handle.update(cx, |view, window, cx| match menu_kind {
+                    "stage" => view.open_stage_menu(gpui::point(px(260.), px(160.)), window, cx),
+                    "gallery" => {
+                        if let Some((slot, _)) = view.gallery_row_info(0) {
+                            view.open_gallery_file_menu(
+                                0,
+                                slot,
+                                gpui::point(px(260.), px(160.)),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    _ => {}
+                });
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(140))
                 .await;
         }
         let started = cx.update(|cx| {

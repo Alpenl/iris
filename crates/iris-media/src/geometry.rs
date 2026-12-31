@@ -4,7 +4,7 @@
 use iris_core::{VideoAction, VideoAspect};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Transform {
+pub(crate) struct Transform {
     turns: u8,
     zoom_steps: i8,
     horizontal: bool,
@@ -13,7 +13,7 @@ pub(super) struct Transform {
 }
 
 impl Transform {
-    pub(super) fn apply(&mut self, action: VideoAction) {
+    pub(crate) fn apply(&mut self, action: VideoAction) {
         use VideoAction::*;
         use VideoAspect::*;
         match action {
@@ -40,7 +40,7 @@ impl Transform {
         }
     }
 
-    pub(super) fn layout(self, width: i64, height: i64, degrees: i64) -> Option<VideoLayout> {
+    pub(crate) fn layout(self, width: i64, height: i64, degrees: i64) -> Option<VideoLayout> {
         if width <= 0 || height <= 0 || degrees % 90 != 0 {
             return None;
         }
@@ -198,6 +198,21 @@ impl VideoLayout {
     }
 }
 
+/// Applies a presentation transform directly to a tightly-packed BGRA buffer,
+/// swapping `width` and `height` on quarter-turn rotations. Leaves the buffer
+/// untouched if dimensions are invalid or allocation fails.
+pub(crate) fn apply_frame_transform(
+    transform: Transform,
+    width: &mut u32,
+    height: &mut u32,
+    bgra: &mut Vec<u8>,
+) -> bool {
+    let Some(layout) = transform.layout(i64::from(*width), i64::from(*height), 0) else {
+        return false;
+    };
+    layout.orient_bgra(width, height, bgra)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +356,32 @@ mod tests {
         let (mut w, mut h) = (u32::MAX, u32::MAX);
         assert!(!layout.orient_bgra(&mut w, &mut h, &mut bytes));
         assert_eq!(bytes, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn apply_frame_transform_handles_noop_and_incremental_rotations() {
+        let mut w = 3;
+        let mut h = 2;
+        let mut bytes: Vec<u8> = (1..=6).flat_map(|v| [v, 0, 0, 255]).collect();
+        assert!(apply_frame_transform(
+            Transform::default(),
+            &mut w,
+            &mut h,
+            &mut bytes
+        ));
+        assert_eq!((w, h), (3, 2));
+        let mut cw = Transform::default();
+        cw.apply(RotateClockwise);
+        assert!(apply_frame_transform(cw, &mut w, &mut h, &mut bytes));
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            vec![4, 1, 5, 2, 6, 3]
+        );
     }
 }

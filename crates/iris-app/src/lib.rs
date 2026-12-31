@@ -278,8 +278,12 @@ mod tests {
         assert_eq!(player.state().chapter, None);
         assert_eq!(player.adjust_audio_delay(0), Action::AudioDelayMs(0));
         assert_eq!(player.adjust_speed(0), Action::SpeedPercent(100));
+        let still_rotate = player.command(rotate).unwrap();
+        assert_eq!(still_rotate.id(), next.id());
+        assert_eq!(still_rotate.action(), rotate);
         for stale in [
-            rotate,
+            Action::Video(VideoAction::CycleAspect),
+            Action::Video(VideoAction::ZoomIn),
             Action::NextChapter,
             Action::CycleAbLoop,
             Action::Mute(false),

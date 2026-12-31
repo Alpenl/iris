@@ -775,6 +775,25 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(in crate::ui) fn gallery_row_info(&self, index: usize) -> Option<(usize, bool)> {
+        let row = self.gallery.rows.at(index)?;
+        Some((row.slot, row.photo))
+    }
+
+    pub(in crate::ui) fn activate_gallery_row(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.gallery.rows.at(index) else {
+            return;
+        };
+        let mount = self.gallery.mount.clone();
+        self.gallery.rows.cursor = Some(index);
+        self.gallery_pick(&mount, index, row, Pick::Enter, window, cx);
+    }
+
     fn gallery_pick(
         &mut self,
         mount: &Mount,

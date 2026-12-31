@@ -1,11 +1,11 @@
 //! Decode one local picture on the existing media worker. A recognized image
 //! that fails validation must not be retried through an unbounded decoder.
-use crate::{Error, Frame, Shared, Update};
+use crate::{Error, Frame, Shared, Update, geometry::Transform};
 use iris_base::{
     fs_util::{FileStamp, read_file_bounded},
     rt::CancelToken,
 };
-use iris_core::{AudioLevels, Command, LoadId, Receipt, State};
+use iris_core::{Action, AudioLevels, Command, LoadId, Receipt, State};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek},
@@ -64,6 +64,80 @@ struct Viewer<'a> {
     shared: &'a Shared,
     notify: &'a dyn Fn(),
     state: State,
+    transform: Transform,
+}
+
+fn clone_frame(frame: &Frame) -> Option<Frame> {
+    match frame {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bgra.len()).ok()?;
+            copy.extend_from_slice(bgra);
+            Some(Frame::Bgra {
+                width: *width,
+                height: *height,
+                bgra: copy,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => None,
+    }
+}
+
+fn transform_frame(frame: &mut Frame, transform: Transform) -> bool {
+    match frame {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => crate::geometry::apply_frame_transform(transform, width, height, bgra),
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => false,
+    }
+}
+
+fn apply_still_command(viewer: &mut Viewer<'_>, current: &mut Frame, command: Command) -> bool {
+    if command.id() != viewer.id {
+        return false;
+    }
+    let Action::Video(action) = command.action() else {
+        return false;
+    };
+    if !action.applies_to_still() {
+        return false;
+    }
+    let mut step = Transform::default();
+    step.apply(action);
+    if !transform_frame(current, step) {
+        return false;
+    }
+    viewer.transform.apply(action);
+    true
+}
+
+fn publish_batch(viewer: &Viewer<'_>, current: &Frame, updated: bool, mut receipts: Vec<Receipt>) {
+    let frame = if updated {
+        match clone_frame(current) {
+            Some(copy) => Some(copy),
+            None => {
+                for receipt in &mut receipts {
+                    if let Receipt::Applied(cmd) = *receipt
+                        && matches!(cmd.action(), Action::Video(_))
+                    {
+                        *receipt = Receipt::Rejected(cmd);
+                    }
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    viewer.publish(frame, receipts);
 }
 
 impl Viewer<'_> {
@@ -102,6 +176,27 @@ impl Viewer<'_> {
         }));
         (self.notify)();
     }
+
+    fn present_static(&mut self, current: &mut Frame, commands: Receiver<Command>) {
+        while !self.shared.stop.is_cancelled() {
+            let mut receipts = Vec::new();
+            let mut updated = false;
+            for command in commands.try_iter() {
+                if apply_still_command(self, current, command) {
+                    updated = true;
+                    receipts.push(Receipt::Applied(command));
+                } else {
+                    receipts.push(Receipt::Rejected(command));
+                }
+            }
+            if !receipts.is_empty() {
+                publish_batch(self, current, updated, receipts);
+            }
+            if !self.shared.stop.is_cancelled() {
+                thread::park();
+            }
+        }
+    }
 }
 
 impl Still {
@@ -128,11 +223,16 @@ impl Still {
                 volume_boost: levels.volume_boost,
                 ..State::default()
             },
+            transform: Transform::default(),
         };
         let result = match self.image {
-            Image::Single(frame) => {
-                drop(commands);
-                viewer.first_frame(path, frame)
+            Image::Single(mut frame) => {
+                let first = clone_frame(&frame).ok_or(Error::ImageLimit)?;
+                let ok = viewer.first_frame(path, first);
+                if ok.is_ok() {
+                    viewer.present_static(&mut frame, commands);
+                }
+                ok
             }
             Image::Sequence(plan, bytes) => plan.present(&bytes, &mut viewer, path, commands),
         };
@@ -140,8 +240,7 @@ impl Still {
             return Ok(());
         }
         result?;
-        // A single frame or interrupted sequence needs no further timer,
-        // decoded canvas, compressed source, or command channel.
+        // A failed sequence keeps its last published frame until cancelled.
         while !shared.stop.is_cancelled() {
             thread::park();
         }

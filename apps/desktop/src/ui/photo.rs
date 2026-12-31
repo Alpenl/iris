@@ -13,10 +13,11 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
     ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
 };
-use iris_app::{LoadId, QueueStep, shortcuts::Command};
+use iris_app::{Action, LoadId, QueueStep, VideoAction, shortcuts::Command};
 use iris_media::Frame;
 
 mod geometry;
+mod grid;
 
 struct Mounted {
     id: LoadId,
@@ -24,6 +25,11 @@ struct Mounted {
     identity: FocusHandle,
     steps: [FocusHandle; 2],
     buttons: [FocusHandle; 6],
+    scale: FocusHandle,
+    rotate: FocusHandle,
+    flip_h: FocusHandle,
+    slideshow: FocusHandle,
+    grid: FocusHandle,
     filmstrip: FocusHandle,
 }
 
@@ -34,12 +40,15 @@ pub(super) struct Photo {
     drag: Option<[f64; 2]>,
     default_actual: bool,
     dblclick_follow: bool,
+    zoom_menu: bool,
+    grid: Option<grid::Grid>,
 }
 
 impl Photo {
     pub(super) fn prepare(&mut self, same_album: bool) {
         self.frame = None;
         self.drag = None;
+        self.zoom_menu = false;
         self.view.prepare(same_album, self.default_actual);
     }
 
@@ -65,15 +74,26 @@ impl Photo {
             buttons: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(i as isize + 1).tab_stop(true)
             }),
-            filmstrip: cx.focus_handle().tab_index(7).tab_stop(true),
+            scale: cx.focus_handle().tab_index(7).tab_stop(true),
+            rotate: cx.focus_handle().tab_index(8).tab_stop(true),
+            flip_h: cx.focus_handle().tab_index(9).tab_stop(true),
+            slideshow: cx.focus_handle().tab_index(10).tab_stop(true),
+            grid: cx.focus_handle().tab_index(11).tab_stop(true),
+            filmstrip: cx.focus_handle().tab_index(12).tab_stop(true),
         });
     }
 
     pub(super) fn button_focused(&self, window: &Window) -> bool {
-        self.frame.as_ref().is_some_and(|frame| {
-            frame.buttons.iter().any(|handle| handle.is_focused(window))
-                || frame.filmstrip.is_focused(window)
-        })
+        self.grid.as_ref().is_some_and(|g| g.focused(window))
+            || self.frame.as_ref().is_some_and(|frame| {
+                frame.buttons.iter().any(|handle| handle.is_focused(window))
+                    || frame.scale.is_focused(window)
+                    || frame.rotate.is_focused(window)
+                    || frame.flip_h.is_focused(window)
+                    || frame.slideshow.is_focused(window)
+                    || frame.grid.is_focused(window)
+                    || frame.filmstrip.is_focused(window)
+            })
     }
 
     pub(super) fn release(&mut self, cx: &mut Context<Desktop>) {
@@ -93,6 +113,14 @@ impl Desktop {
     pub(in crate::ui) fn set_photo_prefs(&mut self, default_actual: bool, dblclick_follow: bool) {
         self.photo.default_actual = default_actual;
         self.photo.dblclick_follow = dblclick_follow;
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(in crate::ui) fn open_photo_zoom_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.photo.zoom_menu != open {
+            self.photo.zoom_menu = open;
+            cx.notify();
+        }
     }
 
     // The input bar, chrome visibility and a docked gallery may change without a
@@ -152,9 +180,17 @@ impl Desktop {
     pub(super) fn photo_key(
         &mut self,
         event: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.photo_grid_key(event, window, cx) {
+            return true;
+        }
+        if self.photo.zoom_menu && event.keystroke.key == "escape" {
+            self.photo.zoom_menu = false;
+            cx.notify();
+            return true;
+        }
         let Some(frame) = &self.photo.frame else {
             return false;
         };
@@ -216,6 +252,7 @@ impl Desktop {
             };
         let [w, h] = frame.source;
         let a = self.workspace_appearance(cx);
+        let t = a.tokens();
         let label = photo_aria_label(a, [w, h], self.details.embedded_sensor);
         let help =
             super::shortcuts::photo_help(&self.keymap, self.details.embedded_sensor.is_some(), a);
@@ -327,7 +364,110 @@ impl Desktop {
                 });
             }
         }
-        stage.child(area)
+        stage
+            .child(area)
+            .when_some(self.photo_zoom_overlay(id, g, a, t, cx), |s, el| {
+                s.child(el)
+            })
+            .when_some(self.photo_grid_overlay(window, cx), |s, el| s.child(el))
+    }
+
+    fn photo_zoom_overlay(
+        &self,
+        id: LoadId,
+        g: Geometry,
+        a: kit::Appearance,
+        t: kit::ThemeTokens,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if !self.photo.zoom_menu {
+            return None;
+        }
+        let view = self.photo.view;
+        let entries = [
+            (
+                "photo-zoom-fit",
+                a.label("适应窗口", "Fit to window"),
+                view.fits(),
+                Change::Fit,
+            ),
+            (
+                "photo-zoom-actual",
+                a.label("1:1 原始大小", "1:1 Actual size"),
+                view.actual(g),
+                Change::Actual(None),
+            ),
+            (
+                "photo-zoom-width",
+                a.label("适应宽度", "Fit width"),
+                view.fits_width(),
+                Change::Width,
+            ),
+            ("photo-zoom-50", "50%", false, Change::ZoomTo(0.5)),
+            ("photo-zoom-100", "100%", false, Change::ZoomTo(1.0)),
+            ("photo-zoom-200", "200%", false, Change::ZoomTo(2.0)),
+        ];
+        Some(
+            div()
+                .id("photo-zoom-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.photo.zoom_menu = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("photo-zoom-menu")
+                        .role(Role::Menu)
+                        .aria_label(a.label("缩放预设", "Zoom presets"))
+                        .absolute()
+                        .right(px(14.))
+                        .bottom(px(8.))
+                        .w(px(176.))
+                        .p(px(4.))
+                        .rounded(t.r_md)
+                        .bg(t.surface_raised)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .shadow(t.popover_shadow())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(entries.into_iter().map(|(item_id, label, active, change)| {
+                            div()
+                                .id(item_id)
+                                .role(Role::MenuItem)
+                                .aria_label(label)
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(t.r_sm)
+                                .cursor_pointer()
+                                .bg(if active { t.selected } else { gpui::rgba(0) })
+                                .hover(move |s| s.bg(t.hover))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.photo.zoom_menu = false;
+                                    view.change_photo(id, change, window, cx);
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(t.text_sm)
+                                .text_color(if active { t.accent } else { t.text })
+                                .child(label)
+                                .when(active, |el| {
+                                    el.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+                                })
+                        })),
+                ),
+        )
     }
 
     pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -336,15 +476,30 @@ impl Desktop {
         let t = a.tokens();
         let [left, right] = self.gallery.insets(window);
         let width = f32::from(window.viewport_size().width) - left - right;
+        let logical_w = width / t.ui_scale.max(1.);
         let compact = kit::compact(width, a);
+        let tight = compact || logical_w < 840.;
+        let ultra_tight = logical_w < 580.;
         let mut toolbar = div()
             .h(t.dock_h)
             .w_full()
             .flex_none()
             .flex()
             .items_center()
-            .px(px(if compact { 6. } else { 10. }))
-            .gap(px(if compact { 2. } else { 4. }))
+            .px(px(if ultra_tight {
+                4.
+            } else if tight {
+                6.
+            } else {
+                10.
+            }))
+            .gap(px(if ultra_tight {
+                1.
+            } else if tight {
+                2.
+            } else {
+                4.
+            }))
             .bg(t.bg)
             .border_t_1()
             .border_color(t.line_strong)
@@ -386,6 +541,7 @@ impl Desktop {
         }
         if self.details.embedded_sensor.is_some() {
             let (aria, badge) = embedded_preview_labels(a, frame.source);
+            let compact_badge = format!("DNG {}×{}", frame.source[0], frame.source[1]);
             if has_left_counter {
                 toolbar = toolbar.child(dock_sep(t));
             }
@@ -397,7 +553,13 @@ impl Desktop {
                     .aria_label(aria)
                     .flex_none()
                     .h(t.control_h_sm)
-                    .px(px(8.))
+                    .px(px(if ultra_tight {
+                        5.
+                    } else if tight {
+                        6.
+                    } else {
+                        8.
+                    }))
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -409,8 +571,11 @@ impl Desktop {
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
                     .whitespace_nowrap()
+                    .tooltip(kit::tooltip_view(t, badge.clone(), None))
                     .child(icons::render(Glyph::Preview, IconSize::Sm, t.text_dim, t))
-                    .child(badge),
+                    .when(!ultra_tight, |el| {
+                        el.child(if tight { compact_badge } else { badge })
+                    }),
             );
         }
         toolbar = toolbar.child(div().flex_1().min_w_0());
@@ -530,11 +695,11 @@ impl Desktop {
                         t,
                     )
                     .h(t.icon_hit)
-                    .px(px(if compact { 5. } else { 7. }))
+                    .px(px(if tight { 5. } else { 7. }))
                     .gap(px(4.))
                     .child(glyph_el);
-                    if compact && !matches!(change, Width) {
-                        styled
+                    if tight {
+                        styled.min_w(t.icon_hit)
                     } else {
                         styled.child(caption)
                     }
@@ -544,27 +709,161 @@ impl Desktop {
             toolbar = toolbar.child(button);
             if matches!(change, Zoom(step, _) if step < 0.) {
                 let zoom = view.layout(g).zoom_label();
-                toolbar = toolbar.child(
-                    div()
-                        .id("photo-scale")
-                        .accessibility_id("photo-scale")
-                        .role(Role::Status)
-                        .aria_label(zoom_status_label(a, &zoom))
-                        .flex_none()
-                        .min_w(px(scale_min_w))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(t.font_mono)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
-                        .whitespace_nowrap()
-                        .child(zoom),
-                );
+                let scale_label = zoom_status_label(a, &zoom);
+                let scale_btn = command_button(
+                    "photo-scale",
+                    scale_label,
+                    &frame.scale,
+                    cx,
+                    |view, _, cx| {
+                        view.photo.zoom_menu = !view.photo.zoom_menu;
+                        cx.notify();
+                    },
+                )
+                .aria_expanded(self.photo.zoom_menu)
+                .flex_none()
+                .min_w(px(scale_min_w))
+                .h(t.icon_hit)
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(t.r_sm)
+                .cursor_pointer()
+                .bg(if self.photo.zoom_menu {
+                    t.selected
+                } else {
+                    gpui::rgba(0)
+                })
+                .hover(move |s| s.bg(t.hover))
+                .font_family(t.font_mono)
+                .text_size(t.text_sm)
+                .text_color(if self.photo.zoom_menu {
+                    t.accent
+                } else {
+                    t.text_muted
+                })
+                .whitespace_nowrap()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, _, window, cx| {
+                        view.photo.zoom_menu = false;
+                        view.change_photo(id, Fit, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .tooltip(kit::tooltip_view(
+                    t,
+                    a.label(
+                        "缩放预设 · 右键适应窗口",
+                        "Zoom presets · right-click to fit",
+                    ),
+                    None,
+                ))
+                .child(zoom);
+                toolbar = toolbar.child(scale_btn);
             }
         }
+        for (btn_id, glyph, label, cmd, action, focus) in [
+            (
+                "photo-rotate-cw",
+                Glyph::Rotate,
+                a.label("顺时针旋转 90°", "Rotate 90° CW"),
+                Command::RotateCw,
+                VideoAction::RotateClockwise,
+                &frame.rotate,
+            ),
+            (
+                "photo-flip-h",
+                Glyph::FlipH,
+                a.label("水平镜像翻转", "Flip horizontally"),
+                Command::ToggleHflip,
+                VideoAction::FlipHorizontal,
+                &frame.flip_h,
+            ),
+        ] {
+            let btn = command_button(btn_id, label, focus, cx, move |view, _, cx| {
+                if view.photo_current(id) {
+                    view.perform(Action::Video(action), cx);
+                }
+            })
+            .tooltip(kit::tooltip_view(t, label, self.key_hint(cmd)));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, glyph, false, false, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
+        }
+        if self.slideshow_available() {
+            let active = self.gallery.slideshow_active();
+            let (label, glyph) = if active {
+                (a.label("停止幻灯片", "Stop slideshow"), Glyph::Pause)
+            } else {
+                (a.label("播放幻灯片", "Start slideshow"), Glyph::Play)
+            };
+            let btn = command_button(
+                "photo-slideshow-toggle",
+                label,
+                &frame.slideshow,
+                cx,
+                move |view, window, cx| {
+                    if view.gallery.slideshow_active() {
+                        view.stop_slideshow(window, cx);
+                    } else {
+                        view.slideshow_command(false, window, cx);
+                    }
+                },
+            )
+            .aria_toggled(active.into())
+            .tooltip(kit::tooltip_view(t, label, None));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, glyph, false, active, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
+        }
         if self.filmstrip_available() {
+            let grid_on = self.photo_grid_open();
+            let grid_label = if grid_on {
+                a.label("关闭照片网格", "Close photo grid")
+            } else {
+                a.label("照片网格", "Photo grid")
+            };
+            let grid_ink = if grid_on { t.accent } else { t.text_dim };
+            let grid_icon = div()
+                .size(px(12.))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .children([0, 1].map(|_| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().size(px(5.)).bg(grid_ink))
+                        .child(div().size(px(5.)).bg(grid_ink))
+                }));
+            let grid_btn = command_button(
+                "photo-grid-toggle",
+                grid_label,
+                &frame.grid,
+                cx,
+                |view, window, cx| view.toggle_photo_grid(window, cx),
+            )
+            .aria_toggled(grid_on.into())
+            .flex_none()
+            .h(t.icon_hit)
+            .min_w(t.icon_hit)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(t.r_sm)
+            .cursor_pointer()
+            .bg(if grid_on { t.selected } else { gpui::rgba(0) })
+            .hover(move |s| s.bg(t.hover))
+            .tooltip(kit::tooltip_view(t, grid_label, None))
+            .child(grid_icon);
+            toolbar = toolbar.child(grid_btn);
+
             let strip_on = self.filmstrip_open();
             let label = if strip_on {
                 a.label("隐藏缩略图条", "Hide filmstrip")

@@ -140,6 +140,13 @@ impl Desktop {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.gallery_pick(&pointer, index, row, Pick::Click(node), window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.open_gallery_file_menu(index, row.slot, event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     view.gallery_pick(&mount, index, row, Pick::Select(node), window, cx)

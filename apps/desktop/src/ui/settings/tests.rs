@@ -22,6 +22,7 @@ fn sample_state() -> SettingsState {
         alternate_mono: Some("Menlo"),
         installed_ui_fonts: vec!["PingFang SC".into()],
         installed_mono_fonts: vec!["Menlo".into()],
+        plugin_themes: Vec::new(),
         general: GeneralSnapshot::default(),
         presets: PresetsSnapshot::default(),
         gestures: Vec::new(),
@@ -234,7 +235,7 @@ fn reset_visibility_matches_preferences_default_for_all_49_fields() {
         apply_change(&mut modified, reset_change(SettingId::Theme));
         assert!(is_default(SettingId::Theme, &modified));
     }
-    assert_eq!(SETTINGS.len() + 1, 49);
+    assert_eq!(SETTINGS.len() + 1, 50);
 }
 
 #[test]
@@ -243,7 +244,7 @@ fn jump_expands_advanced_and_epoch_guards_stale_clear() {
     assert_eq!(nav.category, Category::Appearance);
     assert_eq!(advanced_count(Category::Appearance), 9);
     assert_eq!(advanced_count(Category::Playback), 8);
-    assert_eq!(advanced_count(Category::Tracks), 6);
+    assert_eq!(advanced_count(Category::Tracks), 7);
 
     let (e1, slot1) = nav.jump_to(SettingId::HardwareDecoding, Category::Playback, true);
     assert_eq!(nav.category, Category::Playback);
@@ -350,5 +351,6 @@ fn apply_change(prefs: &mut Preferences, change: Change) {
         Change::DownmixLfe(v) => prefs.downmix_lfe = v,
         Change::DownmixCenter(v) => prefs.downmix_center = v,
         Change::DownmixSurround(v) => prefs.downmix_surround = v,
+        Change::SecondarySubPos(v) => prefs.secondary_sub_pos = v,
     }
 }

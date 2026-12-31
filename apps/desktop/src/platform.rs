@@ -44,6 +44,7 @@ pub(crate) fn double_click_interval() -> std::time::Duration {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn utc_time() -> (u32, u32, u32) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -56,9 +57,9 @@ fn utc_time() -> (u32, u32, u32) {
     )
 }
 
-/// Hour, minute, and second in the system time zone on macOS.
-/// Falls back to UTC on targets without `libc` / `Win32_System_SystemInformation`
-/// in `apps/desktop`'s locked dependency set.
+/// Hour, minute, and second in the system time zone using platform APIs with
+/// zero extra crate dependencies (`NSCalendar` on macOS, `GetLocalTime` on
+/// Windows, POSIX `localtime_r` on Linux/other Unix).
 pub(crate) fn local_time() -> (u32, u32, u32) {
     #[cfg(target_os = "macos")]
     {
@@ -90,7 +91,95 @@ pub(crate) fn local_time() -> (u32, u32, u32) {
             }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Layout-matching FFI output struct populated by GetLocalTime.
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        // SAFETY: `GetLocalTime` is provided by kernel32 and writes a valid
+        // `SYSTEMTIME` value into the non-null stack buffer `st`.
+        unsafe { GetLocalTime(&mut st) };
+        (
+            u32::from(st.hour).min(23),
+            u32::from(st.minute).min(59),
+            u32::from(st.second).min(59),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Layout-matching FFI output struct populated by POSIX localtime_r.
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const u8,
+        }
+        unsafe extern "C" {
+            fn time(tloc: *mut i64) -> i64;
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let mut tm = Tm {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        };
+        // SAFETY: `time` accepts a null pointer and returns epoch seconds;
+        // `localtime_r` writes into the stack-allocated `Tm` and returns null on error.
+        let ok = unsafe {
+            let now = time(std::ptr::null_mut());
+            !localtime_r(&now, &mut tm).is_null()
+        };
+        if ok {
+            (
+                tm.tm_hour.clamp(0, 23) as u32,
+                tm.tm_min.clamp(0, 59) as u32,
+                tm.tm_sec.clamp(0, 59) as u32,
+            )
+        } else {
+            utc_time()
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         utc_time()
     }
@@ -248,5 +337,14 @@ pub fn options(cx: &gpui::App) -> WindowOptions {
         // from the pin light and hold back clicks on the buttons.
         app_owns_titlebar_drag: true,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_time_returns_valid_clock_components() {
+        let (h, m, s) = super::local_time();
+        assert!(h < 24 && m < 60 && s < 60, "invalid time {h}:{m}:{s}");
     }
 }

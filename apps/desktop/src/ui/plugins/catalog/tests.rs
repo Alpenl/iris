@@ -354,3 +354,26 @@ fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
             .contains("Disabled")
     );
 }
+
+#[test]
+fn plugin_themes_toolbar_and_status_badges_respect_mode_and_grants() {
+    let center = installed();
+    let themes = center.plugin_themes(ProfileMode::Normal);
+    assert_eq!(themes.len(), 1);
+    assert_eq!(themes[0].theme_id, "plugin:example.slate-minimal");
+    assert_eq!(themes[0].label, "石板极简");
+    assert!(center.plugin_themes(ProfileMode::Private).is_empty());
+    let base = crate::ui::kit::Appearance::default().colors();
+    let colors = center
+        .plugin_theme_colors(ProfileMode::Normal, &themes[0].theme_id, base)
+        .unwrap();
+    assert_eq!(colors.scrim, base.scrim);
+    assert_eq!(colors.window, 0x0B0D10);
+    assert!(
+        center
+            .plugin_theme_colors(ProfileMode::Normal, "example.slate-minimal", base)
+            .is_none()
+    );
+    assert!(center.toolbar_items(ProfileMode::Normal).is_empty());
+    assert!(center.status_badges(ProfileMode::Normal).is_empty());
+}

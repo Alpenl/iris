@@ -338,6 +338,104 @@ pub(in crate::ui) struct BundledPluginSummary {
     pub installed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginThemeSummary {
+    pub plugin_id: String,
+    pub theme_id: String,
+    pub label: String,
+    pub window_rgb: u32,
+    pub panel_rgb: u32,
+    pub accent_rgb: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginToolbarItem {
+    pub plugin_id: String,
+    pub command_id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginStatusBadge {
+    pub plugin_id: String,
+    pub label: String,
+}
+
+fn sanitize_label(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty()
+        || text.chars().count() > max_chars
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn parse_hex_rgb(raw: &Option<String>, fallback: u32) -> u32 {
+    let Some(text) = raw.as_deref() else {
+        return fallback;
+    };
+    let Some(hex) = text.trim().strip_prefix('#') else {
+        return fallback;
+    };
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).unwrap_or(fallback),
+        8 => u32::from_str_radix(&hex[..6], 16).unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+fn channel_luminance(byte: u32) -> f64 {
+    let c = f64::from(byte) / 255.0;
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let lum = |rgb: u32| {
+        0.2126 * channel_luminance((rgb >> 16) & 0xff)
+            + 0.7152 * channel_luminance((rgb >> 8) & 0xff)
+            + 0.0722 * channel_luminance(rgb & 0xff)
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn theme_colors(
+    base: crate::ui::kit::Colors,
+    spec: &iris_plugin_host::UiThemeSpec,
+) -> Option<crate::ui::kit::Colors> {
+    let colors = crate::ui::kit::Colors {
+        window: parse_hex_rgb(&spec.window_bg, base.window),
+        panel: parse_hex_rgb(&spec.panel, base.panel),
+        hover: parse_hex_rgb(&spec.hover, base.hover),
+        selected: parse_hex_rgb(&spec.selected, base.selected),
+        line: parse_hex_rgb(&spec.line, base.line),
+        text: parse_hex_rgb(&spec.text, base.text),
+        muted: parse_hex_rgb(&spec.text_muted, base.muted),
+        dim: parse_hex_rgb(&spec.text_dim, base.dim),
+        faint: parse_hex_rgb(&spec.text_faint, base.faint),
+        accent: parse_hex_rgb(&spec.accent, base.accent),
+        track: parse_hex_rgb(&spec.timeline_track, base.track),
+        // Never allow a plugin theme to weaken the backdrop scrim.
+        scrim: base.scrim,
+    };
+    [colors.window, colors.panel, colors.hover, colors.selected]
+        .into_iter()
+        .all(|bg| {
+            contrast_ratio(colors.text, bg) >= 4.5
+                && contrast_ratio(colors.muted, bg) >= 3.0
+                && contrast_ratio(colors.accent, bg) >= 3.0
+        })
+        .then_some(colors)
+}
+
 pub(in crate::ui) fn plugins_dir(profile_root: &std::path::Path) -> std::path::PathBuf {
     profile_root.join("plugins")
 }
@@ -993,6 +1091,91 @@ impl PluginCenter {
         };
         snapshot.selected = index;
         self.apply(window, &snapshot, Change::Revoke(capability))
+    }
+
+    pub(in crate::ui) fn plugin_themes(&self, window: ProfileMode) -> Vec<PluginThemeSummary> {
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return Vec::new();
+        }
+        let base = crate::ui::kit::Appearance::default().colors();
+        self.index
+            .declarations()
+            .filter(|(owner, _)| self.installed.authorized(owner))
+            .filter_map(|(owner, manifest)| {
+                let spec = manifest.theme.as_ref()?;
+                let colors = theme_colors(base, spec)?;
+                Some(PluginThemeSummary {
+                    plugin_id: owner.id().to_owned(),
+                    theme_id: format!("plugin:{}", owner.id()),
+                    label: sanitize_label(spec.name.as_deref(), 40)
+                        .unwrap_or_else(|| owner.id().to_owned()),
+                    window_rgb: colors.window,
+                    panel_rgb: colors.panel,
+                    accent_rgb: colors.accent,
+                })
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn plugin_theme_colors(
+        &self,
+        window: ProfileMode,
+        theme_id: &str,
+        base: crate::ui::kit::Colors,
+    ) -> Option<crate::ui::kit::Colors> {
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return None;
+        }
+        let plugin_id = theme_id.strip_prefix("plugin:")?;
+        let (_, manifest) = self
+            .index
+            .declarations()
+            .find(|(owner, _)| owner.id() == plugin_id && self.installed.authorized(owner))?;
+        theme_colors(base, manifest.theme.as_ref()?)
+    }
+
+    pub(in crate::ui) fn toolbar_items(&self, window: ProfileMode) -> Vec<PluginToolbarItem> {
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        for (owner, manifest) in self.index.declarations() {
+            if !self.installed.authorized(owner)
+                || self.status(owner) == Status::Disabled
+                || !self.grant(owner, Capability::UiToolbar).granted()
+            {
+                continue;
+            }
+            for command in &manifest.commands {
+                if let Some(label) = sanitize_label(Some(command.title.as_str()), 32) {
+                    items.push(PluginToolbarItem {
+                        plugin_id: owner.id().to_owned(),
+                        command_id: command.id.clone(),
+                        label,
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    pub(in crate::ui) fn status_badges(&self, window: ProfileMode) -> Vec<PluginStatusBadge> {
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return Vec::new();
+        }
+        self.index
+            .declarations()
+            .filter(|(owner, _)| {
+                self.installed.authorized(owner)
+                    && self.status(owner) != Status::Disabled
+                    && self.grant(owner, Capability::UiStatus).granted()
+            })
+            .map(|(owner, manifest)| PluginStatusBadge {
+                plugin_id: owner.id().to_owned(),
+                label: sanitize_label(Some(manifest.name.as_str()), 24)
+                    .unwrap_or_else(|| owner.id().to_owned()),
+            })
+            .collect()
     }
 }
 
