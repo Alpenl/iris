@@ -53,14 +53,13 @@ pub(super) fn inserts(kind: Kind) -> &'static [Insert] {
     }
 }
 
-pub(super) fn insert_hint(insert: Insert) -> Option<SharedString> {
+pub(super) fn insert_hint(insert: Insert) -> SharedString {
     let key = match insert {
         Insert::Time => "T",
-        Insert::Frame => "F",
+        Insert::Frame | Insert::Point => "F",
         Insert::Caption => "C",
-        Insert::Point => return None,
     };
-    Some(format!("{}{key}", if IS_MACOS { "⌥" } else { "Alt+" }).into())
+    format!("{}{key}", if IS_MACOS { "⌥" } else { "Alt+" }).into()
 }
 
 pub(super) fn main_hint(key: &str) -> SharedString {
@@ -104,11 +103,13 @@ impl NotesView {
             },
             Command::Step { back } => self.step_tab(back, cx),
             Command::Insert(insert) => {
-                let offered = self
-                    .media
-                    .as_ref()
-                    .is_some_and(|media| inserts(media.kind).contains(&insert));
-                if !offered {
+                let kind = self.media.as_ref().map(|media| media.kind);
+                // The same key marks a place in a photo, as in the player.
+                let insert = match (insert, kind) {
+                    (Insert::Frame, Some(Kind::Photo)) => Insert::Point,
+                    _ => insert,
+                };
+                if !kind.is_some_and(|kind| inserts(kind).contains(&insert)) {
                     return false;
                 }
                 cx.emit(NotesEvent::Insert(insert));

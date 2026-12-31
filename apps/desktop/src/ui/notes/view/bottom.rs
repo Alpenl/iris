@@ -38,13 +38,13 @@ impl NotesView {
             .accessibility_id(id)
             .focus_handle(&focus(window, id, cx))
             .on_activate(cx, move |_, _, cx| cx.emit(NotesEvent::Insert(insert)))
-            .children(keys::insert_hint(insert).map(|hint| {
+            .child(
                 div()
                     .flex_none()
                     .text_size(t.text_xs)
                     .text_color(t.text_faint)
-                    .child(hint)
-            }))
+                    .child(keys::insert_hint(insert)),
+            )
             .into_any_element()
     }
 
