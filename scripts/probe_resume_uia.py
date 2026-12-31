@@ -257,10 +257,7 @@ def validate(pid, stage, output):
 
     if stage == "save":
         seek(15.5)
-        menu("open_settings")
-        button("palette-open_settings", "打开设置")
-        expect("dialog ControlType.Window 设置 background=hidden")
-        search("本目录")
+        menu("本目录")
         expect("folder-skip-intro ControlType.Button 本目录 · 跳过片头至当前位置（现为 0 秒） observed")
         expect("folder-skip-outro ControlType.Button 本目录 · 从当前位置跳过片尾（现为 0 秒） observed")
         expect("choices intro outro")

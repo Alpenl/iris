@@ -260,6 +260,10 @@ impl Session {
         Some(self.preferences()?.0)
     }
 
+    pub(super) fn saved_preferences(&self) -> Preferences {
+        self.settings.preferences.clone().unwrap_or_default()
+    }
+
     pub(super) fn client(&self) -> Option<ProfileClient> {
         self.worker.as_ref().map(ProfileWorker::client)
     }

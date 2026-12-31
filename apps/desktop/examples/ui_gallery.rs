@@ -17,14 +17,14 @@ use gpui::{
     WindowOptions, div, prelude::*, px, relative, rgba, size,
 };
 use kit::{
-    Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Change, Glyph,
-    IconSize, ListRowStyle, RowDensity, ThemeTokens, UiSize, badge, badge_pill, builtin_themes,
+    Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
+    ListRowStyle, RowDensity, ThemeTokens, UiSize, badge, badge_pill, builtin_themes,
     check_indicator, command_button, divider_h, dock_sep, ellipsis_text, floating_dock, hbetween,
     hstack, icons, input_box, keycap, panel_header, section_label, segmented_pick, status_banner,
     stepper_frame, stepper_value, style_button, style_icon_button, style_list_row, theme_swatch,
     toggle_indicator, vstack,
 };
-use model::{Control, Key, LENGTH, STEP, Sample};
+use model::{AppearanceSetting, Control, Key, LENGTH, STEP, Sample};
 use std::{cell::Cell, rc::Rc};
 
 struct Gallery {
@@ -99,7 +99,7 @@ impl Gallery {
             }
             if control == Control::Reset {
                 *view = Self::new(view.sample.appearance, cx);
-                view.focus(Control::Setting(Change::Theme), window, cx);
+                view.focus(Control::Setting(AppearanceSetting::Theme), window, cx);
             } else if let Some(active) = view.focused(window) {
                 if !view.sample.state(active).enabled() {
                     view.focus(control, window, cx);
@@ -117,11 +117,12 @@ impl Gallery {
         let mods = stroke.modifiers;
         if mods == gpui::Modifiers::secondary_key(cx) && matches!(name, "-" | "=" | "0") {
             if !event.is_held {
-                self.sample.appearance.scale(match name {
-                    "-" => -1,
-                    "=" => 1,
-                    _ => 0,
+                let next = self.sample.appearance.ui_size().scaled(match name {
+                    "-" => std::cmp::Ordering::Less,
+                    "=" => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
                 });
+                self.sample.appearance = self.sample.appearance.with_size(next);
                 cx.notify();
             }
         } else {
@@ -160,7 +161,7 @@ impl Gallery {
             a.label("关闭", "Off")
         };
         let (name, hint) = match control {
-            Setting(change) => (a.title(change), a.value(change).to_owned()),
+            Setting(setting) => (setting.title(a), setting.value(a).to_owned()),
             Width => (
                 a.label("窗口宽度", "Window width"),
                 format!("{width:.0} px"),
@@ -553,7 +554,7 @@ impl Gallery {
             .child(panel_header(
                 a.label("Direction C 控件样本", "Direction C Kit"),
                 Some(a.theme_info().id.into()),
-                Some(badge_pill(a.value(Change::Size), true, t).into_any_element()),
+                Some(badge_pill(a.ui_size().display_name(a.english()), true, t).into_any_element()),
                 t,
             ))
             .child(
@@ -875,7 +876,7 @@ fn main() -> Result<(), &'static str> {
                 let view = cx.new(|cx| Gallery::new(a, cx));
                 let first = view
                     .read(cx)
-                    .handle(Control::Setting(Change::Theme))
+                    .handle(Control::Setting(AppearanceSetting::Theme))
                     .clone();
                 window.focus(&first, cx);
                 if check {

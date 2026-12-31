@@ -132,17 +132,7 @@ impl Mapping {
     pub fn differences(&self, current: &Preferences) -> usize {
         self.changes
             .iter()
-            .filter(|change| match change {
-                Change::SeekStep(n) => *n != current.seek_step,
-                Change::ResumePlayback(b) => *b != current.resume_playback,
-                Change::SimultaneousPlayback(b) => *b != current.simultaneous_playback,
-                Change::RememberWindowSize(b) => *b != current.remember_window_size,
-                Change::AlwaysOnTopMode(s) => *s != current.always_on_top_mode,
-                Change::OpenWindowSize(s) => *s != current.open_window_size,
-                Change::FitWindowToVideo(b) => *b != current.fit_window_to_video,
-                Change::FramelessWindow(b) => *b != current.frameless_window,
-                Change::FullscreenHideMs(n) => *n != current.fullscreen_hide_ms,
-            })
+            .filter(|change| **change != change.from_preferences(current))
             .count()
     }
 }

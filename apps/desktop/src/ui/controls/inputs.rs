@@ -973,10 +973,10 @@ mod tests {
 
     #[test]
     fn subtitle_status_names_the_same_one_based_item_in_both_languages() {
-        let mut appearance = Appearance::default();
+        let appearance = Appearance::default();
         let matched = OpenIntent::Subtitle { media: Some(2) };
         assert_eq!(destination(matched, appearance), "字幕 · 匹配第 3 项");
-        appearance.apply(crate::ui::kit::Change::Language);
+        let appearance = appearance.with_english(true);
         assert_eq!(
             destination(matched, appearance),
             "Subtitle · Matches item 3"

@@ -196,11 +196,11 @@ fn hidden_routes_and_stale_editor_actions_are_not_available_after_mount_changes(
 
 #[test]
 fn built_in_colors_roundtrip_without_leaking_into_the_other_window_or_the_editor() {
-    use crate::ui::kit::Change;
+    use crate::ui::kit::UiSize;
 
-    let mut base = Appearance::default();
-    base.apply(Change::Size);
-    base.apply(Change::Language);
+    let base = Appearance::default()
+        .with_size(UiSize::Large)
+        .with_english(true);
     let peer = Slot::Compare.layout(None).unwrap();
     let mut draft = Slot::Browse.layout(None).unwrap();
     assert!(draft.theme().is_none());

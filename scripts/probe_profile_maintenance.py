@@ -549,7 +549,7 @@ class Maintenance(restart.Player):
         require(snapshot(self.profile) == before, "unresolved or empty media changed the library")
 
     def preference_copies(self, identity):
-        """Exercise the separate v1 preference copy in a fresh profile only."""
+        """Exercise the separate v2 preference copy in a fresh profile only."""
         main = snapshot(self.profile)
         library_copy = snapshot(self.archive)
         parent = self.case / "c"
@@ -574,14 +574,22 @@ class Maintenance(restart.Player):
         source.write_bytes(original)
         before = snapshot(root)
 
-        # Independently calculate the v1 payload, byte quota and digest.
+        # Independently calculate the v2 payload, byte quota and digest.
         def encode(value):
             return json.dumps(value, separators=(",", ":")).encode("ascii")
 
         values = dict(seek_step=2.5, resume_playback=False, simultaneous_playback=True,
                       remember_window_size=True, always_on_top_mode="never",
-                      open_window_size="default", fit_window_to_video=False, fullscreen_hide_ms=2000)
-        payload = dict(version=1, profile=other, preferences=values)
+                      open_window_size="default", fit_window_to_video=False,
+                      frameless_window=False, fullscreen_hide_ms=2000,
+                      theme="graphite", ui_size="standard", language="zh",
+                      ui_font="iris", mono_font="iris", timeline_style="energy",
+                      timeline_visibility="always", dock_style="docked",
+                      sidebar_side="right", sidebar_edge_reveal=False,
+                      end_behavior="pause", hold_speed=200, speed_step=10,
+                      single_window=False, hardware_decoding=True,
+                      screenshot_format="png", screenshot_subtitles=True)
+        payload = dict(version=2, profile=other, preferences=values)
         record = encode(dict(payload=payload, digest=list(hashlib.sha256(encode(payload)).digest())))
         fields = dict(status="ready", source_bytes=len(original), write_bytes=len(record), omitted=1)
         token = review(self, backup, take, fields, decision="cancel")

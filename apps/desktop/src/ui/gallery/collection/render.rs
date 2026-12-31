@@ -701,8 +701,7 @@ mod tests {
     #[test]
     fn disconnect_count_and_path_are_unambiguous_in_either_language() {
         let zh = Appearance::default();
-        let mut en = zh;
-        en.apply(crate::ui::kit::Change::Language);
+        let en = zh.with_english(true);
         let path = Path::new("本地 ⭐");
         assert_eq!(
             offline_review(path, 2, zh),

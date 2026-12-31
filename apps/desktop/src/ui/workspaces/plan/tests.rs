@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::kit::Change;
 
 fn read() -> WorkbenchViewDoc {
     let raw = include_bytes!("../../../../../../examples/plugins/reading-layout/assets/main.json");
@@ -79,8 +78,7 @@ fn closing_or_reloading_one_theme_only_retires_its_own_overlay() {
         ))
         .unwrap();
     let left = Appearance::default();
-    let mut right = left;
-    right.apply(Change::Theme);
+    let right = left.with_theme("oled").unwrap();
     let a = Plan::review(&index, &owner, None, left.colors()).unwrap();
     let b = Plan::review(&index, &owner, None, right.colors()).unwrap();
     assert_eq!(a.directory, Some(false));

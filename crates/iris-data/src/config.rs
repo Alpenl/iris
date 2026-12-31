@@ -179,62 +179,169 @@ impl StartupFile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Preferences {
-    /// Seconds per small seek.
-    pub seek_step: f64,
-    pub resume_playback: bool,
-    pub simultaneous_playback: bool,
-    pub remember_window_size: bool,
-    pub always_on_top_mode: String,
-    pub open_window_size: String,
-    pub fit_window_to_video: bool,
-    pub frameless_window: bool,
-    pub fullscreen_hide_ms: u16,
+/// The three spellings a preference can take in the settings file.
+trait Stored: Sized {
+    fn read(item: &toml_edit::Item) -> Option<Self>;
+    fn write(&self) -> Value;
 }
 
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            seek_step: 5.,
-            resume_playback: true,
-            simultaneous_playback: true,
-            remember_window_size: true,
-            always_on_top_mode: "never".into(),
-            open_window_size: "default".into(),
-            fit_window_to_video: false,
-            frameless_window: false,
-            fullscreen_hide_ms: 2000,
-        }
+impl Stored for bool {
+    fn read(item: &toml_edit::Item) -> Option<Self> {
+        item.as_bool()
     }
+    fn write(&self) -> Value {
+        Value::from(*self)
+    }
+}
+
+impl Stored for f64 {
+    fn read(item: &toml_edit::Item) -> Option<Self> {
+        item.as_float()
+            .or_else(|| item.as_integer().map(|n| n as f64))
+    }
+    fn write(&self) -> Value {
+        Value::from(*self)
+    }
+}
+
+impl Stored for u16 {
+    fn read(item: &toml_edit::Item) -> Option<Self> {
+        item.as_integer()?.try_into().ok()
+    }
+    fn write(&self) -> Value {
+        Value::from(i64::from(*self))
+    }
+}
+
+impl Stored for String {
+    fn read(item: &toml_edit::Item) -> Option<Self> {
+        item.as_str().map(Into::into)
+    }
+    fn write(&self) -> Value {
+        Value::from(self.as_str())
+    }
+}
+
+/// One row per preference: its key, its edit, its type and its default. A
+/// missing row cannot be saved, restored or read back.
+macro_rules! preferences {
+    ($($(#[$doc:meta])* $field:ident, $change:ident: $kind:ty = $default:expr;)*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub struct Preferences {
+            $($(#[$doc])* pub $field: $kind,)*
+        }
+
+        impl Default for Preferences {
+            fn default() -> Self {
+                Self { $($field: $default.into(),)* }
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Change {
+            $($change($kind),)*
+        }
+
+        impl Change {
+            fn field(&self) -> (&'static str, Value) {
+                match self {
+                    $(Self::$change(value) => (stringify!($field), value.write()),)*
+                }
+            }
+
+            /// The same preference as it stands in `source`.
+            pub fn from_preferences(&self, source: &Preferences) -> Self {
+                match self {
+                    $(Self::$change(_) => Self::$change(source.$field.clone()),)*
+                }
+            }
+        }
+
+        impl Preferences {
+            fn changes(&self) -> Vec<Change> {
+                vec![$(Change::$change(self.$field.clone()),)*]
+            }
+
+            fn read(&mut self, key: &str, item: &toml_edit::Item) -> io::Result<()> {
+                match key {
+                    $(stringify!($field) => {
+                        self.$field = Stored::read(item).ok_or_else(invalid)?;
+                    })*
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+preferences! {
+    /// Seconds per small seek.
+    seek_step, SeekStep: f64 = 5.;
+    resume_playback, ResumePlayback: bool = true;
+    simultaneous_playback, SimultaneousPlayback: bool = true;
+    remember_window_size, RememberWindowSize: bool = true;
+    always_on_top_mode, AlwaysOnTopMode: String = "never";
+    open_window_size, OpenWindowSize: String = "default";
+    fit_window_to_video, FitWindowToVideo: bool = false;
+    frameless_window, FramelessWindow: bool = false;
+    fullscreen_hide_ms, FullscreenHideMs: u16 = 2000u16;
+    theme, Theme: String = "graphite";
+    ui_size, UiSize: String = "standard";
+    language, Language: String = "zh";
+    ui_font, UiFont: String = "iris";
+    mono_font, MonoFont: String = "iris";
+    /// An energy curve needs data. Without it the bar looks standard.
+    timeline_style, TimelineStyle: String = "energy";
+    timeline_visibility, TimelineVisibility: String = "always";
+    dock_style, DockStyle: String = "docked";
+    sidebar_side, SidebarSide: String = "right";
+    sidebar_edge_reveal, SidebarEdgeReveal: bool = false;
+    end_behavior, EndBehavior: String = "pause";
+    /// Percent while the right arrow is held. Zero leaves the key alone.
+    hold_speed, HoldSpeed: u16 = 200u16;
+    /// Percentage points per press.
+    speed_step, SpeedStep: u16 = 10u16;
+    single_window, SingleWindow: bool = false;
+    hardware_decoding, HardwareDecoding: bool = true;
+    screenshot_format, ScreenshotFormat: String = "png";
+    screenshot_subtitles, ScreenshotSubtitles: bool = true;
 }
 
 impl Preferences {
-    fn changes(&self) -> [Change; 9] {
-        [
-            Change::SeekStep(self.seek_step),
-            Change::ResumePlayback(self.resume_playback),
-            Change::SimultaneousPlayback(self.simultaneous_playback),
-            Change::RememberWindowSize(self.remember_window_size),
-            Change::AlwaysOnTopMode(self.always_on_top_mode.clone()),
-            Change::OpenWindowSize(self.open_window_size.clone()),
-            Change::FitWindowToVideo(self.fit_window_to_video),
-            Change::FramelessWindow(self.frameless_window),
-            Change::FullscreenHideMs(self.fullscreen_hide_ms),
-        ]
-    }
-
     fn validate(&self) -> io::Result<()> {
-        if !(1.0..=60.0).contains(&self.seek_step)
-            || !matches!(
-                self.always_on_top_mode.as_str(),
-                "never" | "always" | "while_playing"
-            )
-            || !matches!(
-                self.open_window_size.as_str(),
-                "default" | "50%" | "100%" | "150%" | "200%" | "fullscreen"
-            )
+        let choices: [(&str, &[&str]); 13] = [
+            (
+                &self.always_on_top_mode,
+                &["never", "always", "while_playing"],
+            ),
+            (
+                &self.open_window_size,
+                &["default", "50%", "100%", "150%", "200%", "fullscreen"],
+            ),
+            (
+                &self.theme,
+                &["graphite", "oled", "studio", "glacier", "daylight", "paper"],
+            ),
+            (&self.ui_size, &["small", "standard", "large", "xlarge"]),
+            (&self.language, &["zh", "en"]),
+            (&self.ui_font, &["iris", "system"]),
+            (&self.mono_font, &["iris", "system"]),
+            (&self.timeline_style, &["standard", "energy"]),
+            (&self.timeline_visibility, &["hover", "always", "hidden"]),
+            (&self.dock_style, &["docked", "floating"]),
+            (&self.sidebar_side, &["left", "right"]),
+            (
+                &self.end_behavior,
+                &["pause", "next", "repeat_all", "loop", "shuffle"],
+            ),
+            (&self.screenshot_format, &["png", "jpeg"]),
+        ];
+        if choices.iter().any(|(value, all)| !all.contains(value))
+            || !(1.0..=60.0).contains(&self.seek_step)
             || !(1000..=10000).contains(&self.fullscreen_hide_ms)
+            || ![0, 200, 250, 300].contains(&self.hold_speed)
+            || ![1, 5, 10, 25].contains(&self.speed_step)
         {
             return Err(invalid());
         }
@@ -245,72 +352,10 @@ impl Preferences {
         let document = ImDocument::parse(text).map_err(|_| invalid())?;
         let mut prefs = Self::default();
         for (key, item) in document.as_table() {
-            match key {
-                "seek_step" => {
-                    prefs.seek_step = item
-                        .as_float()
-                        .or_else(|| item.as_integer().map(|n| n as f64))
-                        .ok_or_else(invalid)?;
-                }
-                "resume_playback" => prefs.resume_playback = item.as_bool().ok_or_else(invalid)?,
-                "simultaneous_playback" => {
-                    prefs.simultaneous_playback = item.as_bool().ok_or_else(invalid)?
-                }
-                "remember_window_size" => {
-                    prefs.remember_window_size = item.as_bool().ok_or_else(invalid)?
-                }
-                "always_on_top_mode" => {
-                    prefs.always_on_top_mode = item.as_str().ok_or_else(invalid)?.into()
-                }
-                "open_window_size" => {
-                    prefs.open_window_size = item.as_str().ok_or_else(invalid)?.into()
-                }
-                "fit_window_to_video" => {
-                    prefs.fit_window_to_video = item.as_bool().ok_or_else(invalid)?
-                }
-                "frameless_window" => {
-                    prefs.frameless_window = item.as_bool().ok_or_else(invalid)?
-                }
-                "fullscreen_hide_ms" => {
-                    prefs.fullscreen_hide_ms = item
-                        .as_integer()
-                        .and_then(|n| n.try_into().ok())
-                        .ok_or_else(invalid)?
-                }
-                _ => {}
-            }
+            prefs.read(key, item)?;
         }
         prefs.validate()?;
         Ok(prefs)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Change {
-    SeekStep(f64),
-    ResumePlayback(bool),
-    SimultaneousPlayback(bool),
-    RememberWindowSize(bool),
-    AlwaysOnTopMode(String),
-    OpenWindowSize(String),
-    FitWindowToVideo(bool),
-    FramelessWindow(bool),
-    FullscreenHideMs(u16),
-}
-
-impl Change {
-    fn field(&self) -> (&'static str, Value) {
-        match self {
-            Self::SeekStep(n) => ("seek_step", Value::from(*n)),
-            Self::ResumePlayback(b) => ("resume_playback", Value::from(*b)),
-            Self::SimultaneousPlayback(b) => ("simultaneous_playback", Value::from(*b)),
-            Self::RememberWindowSize(b) => ("remember_window_size", Value::from(*b)),
-            Self::AlwaysOnTopMode(s) => ("always_on_top_mode", Value::from(s.as_str())),
-            Self::OpenWindowSize(s) => ("open_window_size", Value::from(s.as_str())),
-            Self::FitWindowToVideo(b) => ("fit_window_to_video", Value::from(*b)),
-            Self::FramelessWindow(b) => ("frameless_window", Value::from(*b)),
-            Self::FullscreenHideMs(n) => ("fullscreen_hide_ms", Value::from(i64::from(*n))),
-        }
     }
 }
 
@@ -436,7 +481,7 @@ impl<'a> Config<'a> {
 
     fn backup_bytes(&self) -> io::Result<Vec<u8>> {
         let payload = PortablePreferences {
-            version: 1,
+            version: 2,
             profile: self.file.profile.id(),
             preferences: self.preferences.clone(),
         };
@@ -528,7 +573,7 @@ struct Backup {
 
 fn decode_backup(bytes: &[u8], profile_id: u64) -> io::Result<Preferences> {
     let backup: Backup = bounded_json::decode_exact(bytes, LIMIT).map_err(|_| invalid())?;
-    if backup.payload.version != 1
+    if backup.payload.version != 2
         || backup.payload.profile != profile_id
         || backup.payload.digest()? != backup.digest
     {

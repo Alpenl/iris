@@ -190,7 +190,7 @@ impl Case {
             Format::Png
         };
         let options = &view.details.capture;
-        if self == Self::Plain && (options.captions || options.format != Format::Png) {
+        if self == Self::Plain && (!options.captions || options.format != Format::Png) {
             return Err("unexpected capture defaults");
         }
         if options.captions != captions {

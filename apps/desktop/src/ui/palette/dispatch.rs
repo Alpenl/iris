@@ -121,14 +121,10 @@ impl Desktop {
             Operation::PrivateWindow => return self.new_private_window(window, cx),
             Operation::Fullscreen => self.toggle_display(window, cx),
             Operation::Frameless => self.toggle_frameless(window, cx),
-            Operation::Palette => self.begin_palette(false, window, cx),
-            Operation::Settings => self.begin_palette(true, window, cx),
+            Operation::Palette => self.begin_palette(window, cx),
+            Operation::Settings => self.open_settings(window, cx),
             Operation::Preset => return self.cycle_preset(window, cx),
-            Operation::Scale(direction) => {
-                self.cancel_preview(cx);
-                self.appearance.scale(direction);
-                cx.notify();
-            }
+            Operation::Scale(direction) => self.scale_ui(direction.cmp(&0), window, cx),
             Operation::Directory => self.toggle_directory(window, cx),
             Operation::Details => self.begin_details(window, cx),
             Operation::Filmstrip => self.toggle_filmstrip(window, cx),

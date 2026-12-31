@@ -1,15 +1,11 @@
 use super::*;
-use crate::ui::kit::Change;
 use iris_app::{FeedbackPreview, diagnostics::Scope};
 
 #[test]
 fn privacy_explains_local_removal_with_the_controls_available_in_each_language() {
     use super::super::{Command, Page};
-    let mut a = Appearance::default();
     for english in [false, true] {
-        if english {
-            a.apply(Change::Language);
-        }
+        let a = Appearance::default().with_english(english);
         let text = document([Status::Unavailable; 2], a);
         for (action, page) in [
             (Command::ClearErrors, Page::Errors(Some(true))),
@@ -55,8 +51,7 @@ fn clearing_revokes_the_review_and_preserves_running_or_paused_counting() {
 
 #[test]
 fn a_late_error_requires_another_review_even_if_the_user_just_paused() {
-    let mut a = Appearance::default();
-    a.apply(Change::Language);
+    let a = Appearance::default().with_english(true);
     let mut d = Diagnostics::new(Scope::Normal);
     d.record_error(Fault::Open);
     let (_, old) = inspect(Mode::Normal, &d, |_| {});

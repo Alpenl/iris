@@ -54,9 +54,14 @@ pub(super) struct Details {
 }
 
 impl Details {
+    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
+        self.capture.apply_preferences(prefs);
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self {
             show_stats: self.show_stats,
+            capture: self.capture,
             ..Self::default()
         };
     }

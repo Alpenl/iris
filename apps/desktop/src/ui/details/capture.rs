@@ -13,10 +13,17 @@ use gpui::{Context, PathPromptOptions, Window};
 use iris_base::rt::CancelToken;
 use std::io::ErrorKind;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Options {
     pub(super) format: Format,
     pub(super) captions: bool,
+}
+
+impl Options {
+    pub(in crate::ui) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
+        self.format = crate::ui::windows::capture_format_from_str(&prefs.screenshot_format);
+        self.captions = prefs.screenshot_subtitles;
+    }
 }
 
 impl Desktop {
@@ -98,16 +105,24 @@ impl Desktop {
                     Format::Png => Format::Jpeg,
                     Format::Jpeg => Format::Png,
                 };
+                let next = options.format;
                 if let Some(dialog) = self.share_details(&token) {
                     dialog.status = "格式只影响保存。复制始终使用无损像素。";
                 }
+                let value = crate::ui::windows::capture_format_to_str(next);
+                self.save_preference(
+                    iris_data::config::Change::ScreenshotFormat(value.to_owned()),
+                    cx,
+                );
                 return;
             }
             Action::CaptureCaptions => {
                 options.captions = !options.captions;
+                let next = options.captions;
                 if let Some(dialog) = self.share_details(&token) {
                     dialog.status = "只叠加当前可见的主副字幕，画面自带文字不变。";
                 }
+                self.save_preference(iris_data::config::Change::ScreenshotSubtitles(next), cx);
                 return;
             }
             Action::SaveFrame | Action::CopyFrame => {}

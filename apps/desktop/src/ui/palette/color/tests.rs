@@ -8,7 +8,7 @@ fn either_language_reaches_the_same_color_controls_from_settings_and_search() {
     for english in [false, true] {
         let mut menu = Menu::default();
         if english {
-            menu.appearance.apply(kit::Change::Language);
+            menu.appearance = menu.appearance.with_english(true);
         }
         let items = |page, content, query: &str| {
             results(menu, page, content, &map, query, |cmd| {
@@ -18,22 +18,20 @@ fn either_language_reaches_the_same_color_controls_from_settings_and_search() {
             .map(|row| row.item)
             .collect::<Vec<_>>()
         };
-        for page in [Page::Settings, Page::Commands] {
-            for query in ["亮度", "gamma", "饱和度", "contrast", "video color"] {
-                assert_eq!(
-                    items(page, Content::Video, query),
-                    [Item::Page(Page::Color)]
-                );
-            }
-            for other in [
-                Content::Idle,
-                Content::Image,
-                Content::Audio,
-                Content::Document,
-            ] {
-                assert!(!items(page, other, "").contains(&Item::Page(Page::Color)));
-                assert!(items(Page::Color, other, "").is_empty());
-            }
+        for query in ["亮度", "gamma", "饱和度", "contrast", "video color"] {
+            assert_eq!(
+                items(Page::Commands, Content::Video, query),
+                [Item::Page(Page::Color)]
+            );
+        }
+        for other in [
+            Content::Idle,
+            Content::Image,
+            Content::Audio,
+            Content::Document,
+        ] {
+            assert!(!items(Page::Commands, other, "").contains(&Item::Page(Page::Color)));
+            assert!(items(Page::Color, other, "").is_empty());
         }
         assert_eq!(
             items(Page::Color, Content::Video, ""),

@@ -1,9 +1,6 @@
 use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
 use crate::ui::{
-    kit::{
-        Change, Glyph, IconSize, builtin_themes, ellipsis_text, icons, theme_swatch,
-        toggle_indicator,
-    },
+    kit::{Glyph, IconSize, builtin_themes, ellipsis_text, icons, theme_swatch, toggle_indicator},
     semantic_control::{
         ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
     },
@@ -81,14 +78,9 @@ impl Action {
             Self::Change(Edit::Theme) => {
                 let label = layout.theme().map_or_else(
                     || a.label("跟随本窗", "Use window theme"),
-                    |mut theme| {
-                        if a.english() {
-                            theme.apply(Change::Language);
-                        }
-                        theme.value(Change::Theme)
-                    },
+                    |theme| theme.theme_info().display_name(a.english()),
                 );
-                return ("theme", format!("{} · {label}", a.title(Change::Theme)));
+                return ("theme", format!("{} · {label}", a.label("主题", "Theme")));
             }
             Self::Change(Edit::Buttons) => {
                 return (

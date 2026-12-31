@@ -149,6 +149,11 @@ impl Gallery {
         }
     }
 
+    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
+        self.dock.right = prefs.sidebar_side == "right";
+        self.hover = prefs.sidebar_edge_reveal;
+    }
+
     fn top(&self) -> f32 {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
@@ -647,8 +652,16 @@ impl Desktop {
                 }
                 self.choose_library_directory(window, cx);
             }
-            Command::Right(right) => gallery.dock.right = right,
-            Command::Hover => gallery.hover = !gallery.hover,
+            Command::Right(right) => {
+                gallery.dock.right = right;
+                let value = if right { "right" } else { "left" };
+                self.save_preference(iris_data::config::Change::SidebarSide(value.to_owned()), cx);
+            }
+            Command::Hover => {
+                gallery.hover = !gallery.hover;
+                let next = gallery.hover;
+                self.save_preference(iris_data::config::Change::SidebarEdgeReveal(next), cx);
+            }
             Command::Compact(compact) => {
                 if compact != gallery.rows.compact {
                     gallery.previews.suspend(window);

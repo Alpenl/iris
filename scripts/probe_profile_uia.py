@@ -40,7 +40,7 @@ PROFILE = r"""
     function Invoke-ProfileButton($button) {
         Assert-IrisOwner $button
         if (!$button.Current.HasKeyboardFocus -or $button.Current.AutomationId -cnotin
-            'open-palette', 'palette-open_settings', 'palette-appearance', 'palette-back', 'palette-plugins',
+            'open-palette', 'palette-guide', 'palette-back', 'palette-plugins',
             'plugins-refresh', 'plugins-close') { throw 'unexpected action' }
         Invoke-IrisButton $button
     }
@@ -114,34 +114,21 @@ PROFILE = r"""
     function Test-ProfileSettings($launcher) {
         Invoke-ProfileButton $launcher
         $page = Get-ProfileDialog '命令面板'
-        $settings = Get-ProfileResult $page 'open_settings' 'palette-open_settings' '打开设置'
+        $guide = Get-ProfileResult $page 'getting started' 'palette-guide' '帮助与入门'
         $value = [System.Windows.Automation.ValuePattern]::Pattern
         $oldQuery = (Find-IrisNode 'palette-search' $page).GetCurrentPattern($value)
-        $oldSettings = $settings.GetCurrentPattern($invoke)
-        Invoke-ProfileButton $settings
-        $page = Get-ProfileDialog '设置'
-        $appearance = Get-ProfileResult $page 'appearance' 'palette-appearance' '外观'
-        $oldAppearance = $appearance.GetCurrentPattern($invoke)
-        Invoke-ProfileButton $appearance
-        $page = Get-ProfileDialog '外观'
+        $oldGuide = $guide.GetCurrentPattern($invoke)
+        Invoke-ProfileButton $guide
+        $page = Get-ProfileDialog '帮助与入门'
         $null = Get-ProfileSearch $page
-        # Check the controls in order without changing any preferences.
-        $null = Get-IrisTab 'appearance-theme' '主题'
-        $null = Get-IrisTab 'appearance-size' '界面大小'
-        $null = Get-IrisTab 'appearance-language' '语言'
         Send-IrisKey 27
-        $page = Get-ProfileDialog '设置'
-        $null = Get-IrisFocus 'palette-appearance' '外观' $false $page
-        Test-IrisRetired 'appearance' { $oldAppearance.Invoke() }
-        $back = Get-IrisFocus 'palette-back' '返回' $true $page
-        Invoke-ProfileButton $back
 
         $page = Get-ProfileDialog '命令面板'
-        $null = Get-IrisFocus 'palette-open_settings' '打开设置' $false $page
-        Test-IrisRetired 'settings' { $oldSettings.Invoke() }
+        $null = Get-IrisFocus 'palette-guide' '帮助与入门' $false $page
+        Test-IrisRetired 'guide' { $oldGuide.Invoke() }
         Test-IrisRetired 'query' { $oldQuery.SetValue('插件中心') }
         $current = Find-IrisNode 'palette-search' $page
-        if ($current.GetCurrentPattern($value).Current.Value -cne 'open_settings' -or
+        if ($current.GetCurrentPattern($value).Current.Value -cne 'getting started' -or
             (Find-IrisNode 'palette-plugins' $page)) { throw 'query not restored' }
         [Console]::WriteLine(('{0} query restored' -f $player.Id))
         Send-IrisKey 27
@@ -276,22 +263,15 @@ def validate(pid, stage, output):
         launcher = "open-palette ControlType.Button 命令面板 focus=True"
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
-        settings = "palette-open_settings ControlType.Button 打开设置 focus=True"
+        guide = "palette-guide ControlType.Button 帮助与入门 focus=True"
         expected.extend([time, launcher, "gallery ControlType.Button 图库侧栏 focus=True",
                          "settings ControlType.Button 设置 focus=True", launcher])
         if not private:
             expected.extend([
-                panel, search, "text open_settings", settings,
-                "dialog ControlType.Window 设置 background=hidden", search, "text appearance",
-                "palette-appearance ControlType.Button 外观 focus=True",
-                "dialog ControlType.Window 外观 background=hidden", search,
-                "appearance-theme ControlType.Button 主题 focus=True",
-                "appearance-size ControlType.Button 界面大小 focus=True",
-                "appearance-language ControlType.Button 语言 focus=True",
-                "dialog ControlType.Window 设置 background=hidden",
-                "palette-appearance ControlType.Button 外观 focus=True", "retired appearance rejected",
-                "palette-back ControlType.Button 返回 focus=True", panel, settings,
-                "retired settings rejected", "retired query rejected", "query restored", launcher,
+                panel, search, "text getting started", guide,
+                "dialog ControlType.Window 帮助与入门 background=hidden", search,
+                panel, guide,
+                "retired guide rejected", "retired query rejected", "query restored", launcher,
             ])
         plugins = "dialog ControlType.Window 插件中心 background=hidden"
         expected.extend([panel, search, "text 插件中心", "palette-plugins ControlType.Button 插件中心 focus=True"])

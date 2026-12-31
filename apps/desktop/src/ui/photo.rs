@@ -598,13 +598,12 @@ fn embedded_preview_labels(a: super::kit::Appearance, [w, h]: [u32; 2]) -> (Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::kit::{Appearance, Change};
+    use crate::ui::kit::Appearance;
 
     #[test]
     fn photo_labels_preserve_default_chinese_and_provide_english() {
         let zh = Appearance::default();
-        let mut en = Appearance::default();
-        en.apply(Change::Language);
+        let en = Appearance::default().with_english(true);
 
         assert_eq!(
             photo_aria_label(zh, [4096, 3072], None),

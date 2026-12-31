@@ -5,7 +5,7 @@ mod recovery;
 pub(super) use recovery::Recovery;
 
 use super::kit::Appearance;
-pub(super) use decode::{DecodeChoice, Decoding, actual};
+pub(super) use decode::{DecodeChoice, Decoding, actual, video_ready};
 use iris_app::{Action, VideoAction};
 use iris_media::VideoLayout;
 

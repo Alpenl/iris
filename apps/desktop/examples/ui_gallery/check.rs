@@ -5,7 +5,7 @@ pub(super) mod faults;
 
 #[cfg(target_os = "macos")]
 use super::macos_probe as ax;
-use super::{Change, Control, Gallery};
+use super::{AppearanceSetting, Control, Gallery};
 use gpui::{App, Entity, Window, px};
 #[cfg(not(target_os = "macos"))]
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
@@ -35,13 +35,13 @@ pub(super) fn run(
 
 use Control::*;
 const STEPS: &[(Control, &str)] = &[
-    (Setting(Change::Theme), "space"),
-    (Setting(Change::Theme), "tab"),
-    (Setting(Change::Size), "space"),
-    (Setting(Change::Size), "space"),
-    (Setting(Change::Size), "tab"),
-    (Setting(Change::Language), "enter"),
-    (Setting(Change::Language), "f6"),
+    (Setting(AppearanceSetting::Theme), "space"),
+    (Setting(AppearanceSetting::Theme), "tab"),
+    (Setting(AppearanceSetting::Size), "space"),
+    (Setting(AppearanceSetting::Size), "space"),
+    (Setting(AppearanceSetting::Size), "tab"),
+    (Setting(AppearanceSetting::Language), "enter"),
+    (Setting(AppearanceSetting::Language), "f6"),
     (Width, "tab"),
     (Floating, "enter"),
     (Floating, "tab"),
@@ -57,7 +57,7 @@ const STEPS: &[(Control, &str)] = &[
     (Position, "right"),
     (Position, "shift-f6"),
     (Width, "shift-f6"),
-    (Setting(Change::Theme), ""),
+    (Setting(AppearanceSetting::Theme), ""),
 ];
 
 struct Check {
@@ -118,7 +118,7 @@ impl Check {
             if self.step == 0 {
                 // AppKit creates the tree lazily on the first native query.
                 // Query this window's content view BEFORE waiting for GPUI.
-                if !ax::inspect(window, Change::Theme.id(), Some("主题"))? {
+                if !ax::inspect(window, AppearanceSetting::Theme.id(), Some("主题"))? {
                     return Ok(false);
                 }
                 if ax::input(window)? {
@@ -135,7 +135,7 @@ impl Check {
                 let sample = &self.view.read(cx).sample;
                 return Ok(!sample.appearance.english()
                     && sample.submissions == 1
-                    && ax::button_updated(window, Change::Language.id(), "语言")?);
+                    && ax::button_updated(window, AppearanceSetting::Language.id(), "语言")?);
             }
         }
         let (expected, name) = STEPS[self.step];
@@ -201,8 +201,16 @@ impl Check {
             return Err("activation lost or duplicated");
         }
         if name.is_empty() {
-            if sample.appearance.value(Change::Theme) != "OLED True Black"
-                || sample.appearance.value(Change::Size) != "Extra large"
+            if sample
+                .appearance
+                .theme_info()
+                .display_name(sample.appearance.english())
+                != "OLED True Black"
+                || sample
+                    .appearance
+                    .ui_size()
+                    .display_name(sample.appearance.english())
+                    != "Extra large"
                 || !sample.busy
                 || !sample.floating
                 || sample.seconds != 80
@@ -212,8 +220,8 @@ impl Check {
             }
             #[cfg(target_os = "macos")]
             if self.require_tree {
-                if !ax::inspect(window, Change::Language.id(), Some("Language"))?
-                    || !ax::press(window, Change::Language.id())?
+                if !ax::inspect(window, AppearanceSetting::Language.id(), Some("Language"))?
+                    || !ax::press(window, AppearanceSetting::Language.id())?
                 {
                     return Err("native language button unavailable");
                 }

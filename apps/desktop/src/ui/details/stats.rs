@@ -314,7 +314,6 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::kit::Change;
     use iris_app::AudioTrack;
 
     #[test]
@@ -367,8 +366,7 @@ mod tests {
         assert!(zh.contains("预览队列 活跃 2 / 待处理 5"));
         assert!(zh.contains("活动纹理 15（画面 1 / 缩略图 14）"));
 
-        let mut en_appearance = Appearance::default();
-        en_appearance.apply(Change::Language);
+        let en_appearance = Appearance::default().with_english(true);
         let en = format_stats(en_appearance, video_snapshot());
         assert!(en.contains("Window received 42 frames"));
         assert!(en.contains("Received 29.8 fps"));

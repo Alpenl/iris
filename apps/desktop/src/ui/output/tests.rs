@@ -1,6 +1,6 @@
 use super::menu::{Row, device_name};
 use super::model::{Item, Level, Model, Page, Step};
-use crate::ui::kit::{Appearance, Change};
+use crate::ui::kit::Appearance;
 use iris_app::{Action, LoadId, Player, Receipt, State, audio_output::*};
 
 fn snapshot(revision: u64) -> OutputSnapshot {
@@ -291,8 +291,7 @@ fn every_visible_control_has_a_unique_action_or_confirmed_selection() {
     let mut snap = snapshot(13);
     snap.policy.downmix.surround = MixLevel::new(0.5);
     let (player, id, model) = started(&snap);
-    let mut en = Appearance::default();
-    assert!(en.apply(Change::Language));
+    let en = Appearance::default().with_english(true);
     let zh = Appearance::default();
     assert_eq!(model.caption(Item::Page(Page::Devices), en), "Devices");
     assert_eq!(model.caption(Item::Page(Page::Devices), zh), "设备");

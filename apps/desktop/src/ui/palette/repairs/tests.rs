@@ -21,7 +21,7 @@ fn repair_is_only_in_safe_mode_and_never_an_ordinary_profile_maintenance_permiss
             profile,
             ..Menu::default()
         };
-        for page in [Page::Commands, Page::Settings, Page::Maintenance] {
+        for page in [Page::Commands, Page::Maintenance] {
             let rows = results(
                 menu,
                 page,

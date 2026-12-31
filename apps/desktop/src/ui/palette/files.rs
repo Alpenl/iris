@@ -298,10 +298,10 @@ mod tests {
 
     #[test]
     fn preview_names_the_content_or_warns_about_all_overrides() {
-        let mut a = crate::ui::kit::Appearance::default();
+        let a = crate::ui::kit::Appearance::default();
         assert!(import_message(Some(Content::Audio), a).contains("音频"));
         assert!(import_message(None, a).contains("单独调整"));
-        a.apply(crate::ui::kit::Change::Language);
+        let a = a.with_english(true);
         assert!(import_message(Some(Content::Video), a).contains("Video only"));
         assert!(import_message(None, a).contains("individual content types"));
         assert_eq!(Issue::from(FileError::Binding(Error::Scoped)), Issue::Scope);
@@ -336,11 +336,10 @@ mod tests {
             panic!("oversized import accepted");
         };
         assert_eq!(issue, Issue::Read);
-        let mut a = crate::ui::kit::Appearance::default();
-        for _ in 0..2 {
+        for english in [false, true] {
+            let a = crate::ui::kit::Appearance::default().with_english(english);
             assert!(!issue.label(a).contains("private-test-shortcuts"));
             assert!(issue.label(a).contains("256 KiB"));
-            a.apply(crate::ui::kit::Change::Language);
         }
         assert_eq!(map.export(), Keymap::default().export());
     }

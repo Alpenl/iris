@@ -1,100 +1,211 @@
-//! Apply the field shown in a mounted row against that row's original
-//! revision. Only the profile writer may decide whether rebasing is safe.
+//! Preference edits share one serial queue per normal profile session.
+//! Updates apply optimistically across regular windows and roll back on failure.
+//! Private, safe and diagnostic windows stay strictly window-local.
 use super::{Desktop, Playback, ProfileClient, Windows};
 use crate::{
+    platform::photo_actions::capture::Format,
     profile::{Pending, PreferenceEdit, SubmitError},
     startup::Mode,
+    ui::{
+        kit::{Appearance, UiSize},
+        window_placement::Policy,
+    },
 };
-use gpui::{App, Context, Window, WindowId};
-use iris_app::Phase;
+use gpui::{App, Context, WeakEntity, Window};
+use iris_app::PlaybackMode;
 use iris_data::config::{Change, Preferences, Revision};
-use std::{collections::HashMap, io::ErrorKind, time::Duration};
+use std::{collections::VecDeque, io::ErrorKind};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) enum TimelineVisibility {
+    #[default]
+    Always,
+    Hover,
+    Hidden,
+}
+
+pub(in crate::ui) fn ui_size_from_str(value: &str) -> UiSize {
+    match value {
+        "small" => UiSize::Small,
+        "large" => UiSize::Large,
+        "xlarge" => UiSize::XLarge,
+        _ => UiSize::Standard,
+    }
+}
+
+pub(in crate::ui) fn ui_size_to_str(size: UiSize) -> &'static str {
+    match size {
+        UiSize::Small => "small",
+        UiSize::Standard => "standard",
+        UiSize::Large => "large",
+        UiSize::XLarge => "xlarge",
+    }
+}
+
+pub(in crate::ui) fn timeline_visibility_from_str(value: &str) -> TimelineVisibility {
+    match value {
+        "hover" => TimelineVisibility::Hover,
+        "hidden" => TimelineVisibility::Hidden,
+        _ => TimelineVisibility::Always,
+    }
+}
+
+pub(in crate::ui) fn playback_mode_from_str(value: &str) -> PlaybackMode {
+    match value {
+        "next" => PlaybackMode::Next,
+        "repeat_all" => PlaybackMode::RepeatAll,
+        "loop" => PlaybackMode::Loop,
+        "shuffle" => PlaybackMode::Shuffle,
+        _ => PlaybackMode::Pause,
+    }
+}
+
+pub(in crate::ui) fn playback_mode_to_str(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::Pause => "pause",
+        PlaybackMode::Next => "next",
+        PlaybackMode::RepeatAll => "repeat_all",
+        PlaybackMode::Loop => "loop",
+        PlaybackMode::Shuffle => "shuffle",
+    }
+}
+
+pub(in crate::ui) fn capture_format_from_str(value: &str) -> Format {
+    match value {
+        "jpeg" => Format::Jpeg,
+        _ => Format::Png,
+    }
+}
+
+pub(in crate::ui) fn capture_format_to_str(format: Format) -> &'static str {
+    match format {
+        Format::Png => "png",
+        Format::Jpeg => "jpeg",
+    }
+}
+
+pub(in crate::ui) fn apply_change(prefs: &mut Preferences, change: &Change) {
+    match change {
+        Change::SeekStep(v) => prefs.seek_step = *v,
+        Change::ResumePlayback(v) => prefs.resume_playback = *v,
+        Change::SimultaneousPlayback(v) => prefs.simultaneous_playback = *v,
+        Change::RememberWindowSize(v) => prefs.remember_window_size = *v,
+        Change::AlwaysOnTopMode(v) => prefs.always_on_top_mode = v.clone(),
+        Change::OpenWindowSize(v) => prefs.open_window_size = v.clone(),
+        Change::FitWindowToVideo(v) => prefs.fit_window_to_video = *v,
+        Change::FramelessWindow(v) => prefs.frameless_window = *v,
+        Change::FullscreenHideMs(v) => prefs.fullscreen_hide_ms = *v,
+        Change::Theme(v) => prefs.theme = v.clone(),
+        Change::UiSize(v) => prefs.ui_size = v.clone(),
+        Change::Language(v) => prefs.language = v.clone(),
+        Change::UiFont(v) => prefs.ui_font = v.clone(),
+        Change::MonoFont(v) => prefs.mono_font = v.clone(),
+        Change::TimelineStyle(v) => prefs.timeline_style = v.clone(),
+        Change::TimelineVisibility(v) => prefs.timeline_visibility = v.clone(),
+        Change::DockStyle(v) => prefs.dock_style = v.clone(),
+        Change::SidebarSide(v) => prefs.sidebar_side = v.clone(),
+        Change::SidebarEdgeReveal(v) => prefs.sidebar_edge_reveal = *v,
+        Change::EndBehavior(v) => prefs.end_behavior = v.clone(),
+        Change::HoldSpeed(v) => prefs.hold_speed = *v,
+        Change::SpeedStep(v) => prefs.speed_step = *v,
+        Change::SingleWindow(v) => prefs.single_window = *v,
+        Change::HardwareDecoding(v) => prefs.hardware_decoding = *v,
+        Change::ScreenshotFormat(v) => prefs.screenshot_format = v.clone(),
+        Change::ScreenshotSubtitles(v) => prefs.screenshot_subtitles = *v,
+    }
+}
+
+pub(in crate::ui) fn apply_changes(prefs: &mut Preferences, changes: &[Change]) {
+    for change in changes {
+        apply_change(prefs, change);
+    }
+}
+
+pub(in crate::ui) fn apply_appearance(base: Appearance, prefs: &Preferences) -> Appearance {
+    let themed = base.with_theme(&prefs.theme).unwrap_or(base);
+    themed
+        .with_size(ui_size_from_str(&prefs.ui_size))
+        .with_english(prefs.language == "en")
+        .with_system_ui(prefs.ui_font == "system")
+        .with_alternate_mono(prefs.mono_font == "system")
+        .with_timeline_curve(prefs.timeline_style == "energy")
+}
+
+pub(in crate::ui) fn appearance_reset_changes() -> Vec<Change> {
+    let defaults = Preferences::default();
+    vec![
+        Change::Theme(defaults.theme),
+        Change::UiSize(defaults.ui_size),
+        Change::Language(defaults.language),
+        Change::UiFont(defaults.ui_font),
+        Change::MonoFont(defaults.mono_font),
+        Change::TimelineStyle(defaults.timeline_style),
+    ]
+}
+
+fn error_notice(english: bool, kind: Option<ErrorKind>) -> &'static str {
+    match kind {
+        Some(ErrorKind::AlreadyExists) => {
+            if english {
+                "Settings file changed externally. Reverted to last saved values."
+            } else {
+                "配置文件已在外部更改，已恢复上次保存的设置"
+            }
+        }
+        Some(ErrorKind::PermissionDenied) => {
+            if english {
+                "Profile is unavailable for writing. Reverted to last saved values."
+            } else {
+                "资料暂时不可写，已恢复上次保存的设置"
+            }
+        }
+        _ => {
+            if english {
+                "Could not save settings. Reverted to last saved values."
+            } else {
+                "设置未能保存，已恢复上次保存的设置"
+            }
+        }
+    }
+}
 
 pub(super) struct Writes {
     revision: Revision,
+    persisted: Preferences,
     submitted: u64,
     applied: u64,
-    notices: HashMap<WindowId, u64>,
+    in_flight: bool,
+    queued: VecDeque<(u64, u64, Vec<Change>)>,
 }
 
 impl Writes {
-    pub(super) fn new(revision: Revision) -> Self {
+    pub(super) fn new(revision: Revision, preferences: Preferences) -> Self {
         Self {
             revision,
+            persisted: preferences,
             submitted: 0,
             applied: 0,
-            notices: HashMap::new(),
+            in_flight: false,
+            queued: VecDeque::new(),
         }
-    }
-
-    fn take_notice(&mut self, id: WindowId, order: u64) -> bool {
-        if self.notices.get(&id) != Some(&order) {
-            return false;
-        }
-        self.notices.remove(&id);
-        true
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
-    Seek(Duration),
-    Simultaneous(bool),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) struct Edit {
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct Edit {
     session: u64,
     base: Revision,
-    field: Field,
+    change: Change,
 }
 
-fn next_step(current: Duration) -> u64 {
-    [1, 2, 5, 10, 15, 30, 60]
-        .into_iter()
-        .find(|n| Duration::from_secs(*n) > current)
-        .unwrap_or(1)
-}
-
+#[cfg(test)]
 impl Edit {
-    pub(in crate::ui) fn id(self) -> &'static str {
-        match self.field {
-            Field::Seek(_) => "profile-seek-step",
-            Field::Simultaneous(_) => "profile-simultaneous-playback",
-        }
-    }
-
-    /// Its name, what else it answers to, and its English name.
-    pub(in crate::ui) fn names(self) -> (&'static str, &'static str, &'static str) {
-        match self.field {
-            Field::Seek(_) => (
-                "短跳步长",
-                "seek step skip seconds 定位 快进 快退 秒数",
-                "Seek step",
-            ),
-            Field::Simultaneous(_) => (
-                "多个窗口同时播放",
-                "simultaneous playback windows 并行 多窗口 互斥",
-                "Simultaneous playback",
-            ),
-        }
-    }
-
-    pub(in crate::ui) fn value(self, english: bool) -> String {
-        match (self.field, english) {
-            (Field::Seek(current), false) => format!("{} 秒", current.as_secs_f64()),
-            (Field::Seek(current), true) => format!("{} s", current.as_secs_f64()),
-            (Field::Simultaneous(true), false) => "开".into(),
-            (Field::Simultaneous(true), true) => "On".into(),
-            (Field::Simultaneous(false), false) => "关".into(),
-            (Field::Simultaneous(false), true) => "Off".into(),
-        }
-    }
-
-    fn change(self) -> Change {
-        match self.field {
-            Field::Seek(current) => Change::SeekStep(next_step(current) as f64),
-            Field::Simultaneous(current) => Change::SimultaneousPlayback(!current),
+    fn new(session: u64, base: Revision, change: Change) -> Self {
+        Self {
+            session,
+            base,
+            change,
         }
     }
 }
@@ -107,22 +218,7 @@ impl Windows {
             .then_some(active.session_id())
     }
 
-    fn choices(&self, mode: Mode, client: Option<&ProfileClient>) -> Option<[Edit; 2]> {
-        let session = self.edit_session(mode, client)?;
-        let base = self.edits.as_ref()?.revision;
-        Some(
-            [
-                Field::Seek(self.playback.step),
-                Field::Simultaneous(self.playback.simultaneous),
-            ]
-            .map(|field| Edit {
-                session,
-                base,
-                field,
-            }),
-        )
-    }
-
+    #[cfg(test)]
     fn submit_edit(
         &mut self,
         mode: Mode,
@@ -136,13 +232,107 @@ impl Windows {
         let order = writes.submitted.checked_add(1).ok_or(SubmitError::Closed)?;
         let pending = client
             .ok_or(SubmitError::Disabled)?
-            .edit_preferences(edit.base, vec![edit.change()])?;
+            .edit_preferences(edit.base, vec![edit.change])?;
         writes.submitted = order;
         Ok((order, pending))
     }
 
+    fn enqueue_changes(
+        &mut self,
+        mode: Mode,
+        client: Option<&ProfileClient>,
+        changes: Vec<Change>,
+    ) -> Result<Option<(u64, u64, Pending<PreferenceEdit>)>, SubmitError> {
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let session = self
+            .edit_session(mode, client)
+            .ok_or(SubmitError::Disabled)?;
+        let writes = self.edits.as_mut().ok_or(SubmitError::Disabled)?;
+        let order = writes.submitted.checked_add(1).ok_or(SubmitError::Closed)?;
+        if writes.in_flight {
+            writes.submitted = order;
+            writes.queued.push_back((session, order, changes));
+            return Ok(None);
+        }
+        let pending = client
+            .ok_or(SubmitError::Disabled)?
+            .edit_preferences(writes.revision, changes)?;
+        writes.submitted = order;
+        writes.in_flight = true;
+        Ok(Some((session, order, pending)))
+    }
+
+    fn complete_queued(
+        &mut self,
+        session: u64,
+        order: u64,
+        result: (Revision, Preferences),
+        client: Option<&ProfileClient>,
+    ) -> Result<Option<(u64, Pending<PreferenceEdit>)>, SubmitError> {
+        if self.quitting
+            || self
+                .profile
+                .as_ref()
+                .is_none_or(|p| p.session_id() != session)
+        {
+            return Ok(None);
+        }
+        let Some(writes) = self.edits.as_mut() else {
+            return Ok(None);
+        };
+        writes.in_flight = false;
+        if order > writes.applied && order <= writes.submitted {
+            writes.applied = order;
+            writes.revision = result.0;
+            writes.persisted = result.1;
+        }
+        while let Some((q_session, q_order, q_changes)) = writes.queued.pop_front() {
+            if q_session != session {
+                continue;
+            }
+            let Some(client) = client.filter(|p| p.session_id() == session) else {
+                writes.queued.clear();
+                return Err(SubmitError::Disabled);
+            };
+            let pending = client.edit_preferences(writes.revision, q_changes)?;
+            writes.in_flight = true;
+            return Ok(Some((q_order, pending)));
+        }
+        let persisted = writes.persisted.clone();
+        self.apply_global_snapshot(persisted);
+        Ok(None)
+    }
+
+    fn rollback_queued(&mut self, session: u64) -> Option<Preferences> {
+        if self.quitting
+            || self
+                .profile
+                .as_ref()
+                .is_none_or(|p| p.session_id() != session)
+        {
+            return None;
+        }
+        let writes = self.edits.as_mut()?;
+        writes.in_flight = false;
+        writes.queued.clear();
+        let persisted = writes.persisted.clone();
+        self.apply_global_snapshot(persisted.clone());
+        Some(persisted)
+    }
+
+    fn apply_global_snapshot(&mut self, prefs: Preferences) {
+        if self.playback.simultaneous != prefs.simultaneous_playback {
+            self.latest_playing = None;
+        }
+        self.playback = Playback::from(&prefs);
+        self.preferences = prefs;
+    }
+
     // Config is serialized on the writer, but foreground tasks may wake in
     // reverse order. A later successful snapshot includes every prior commit.
+    #[cfg(test)]
     fn publish_edit(&mut self, session: u64, order: u64, result: (Revision, Preferences)) -> bool {
         if self.quitting
             || self
@@ -160,120 +350,223 @@ impl Windows {
         }
         writes.applied = order;
         writes.revision = result.0;
-        if self.playback.simultaneous != result.1.simultaneous_playback {
-            self.latest_playing = None;
-        }
-        self.playback = Playback::from(&result.1);
+        writes.persisted = result.1.clone();
+        self.apply_global_snapshot(result.1);
         true
+    }
+
+    pub(super) fn save_changes(
+        mode: Mode,
+        origin: Option<WeakEntity<Desktop>>,
+        changes: Vec<Change>,
+        cx: &mut App,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        if mode != Mode::Normal {
+            if let Some(origin) = origin.as_ref() {
+                let target_id = origin.entity_id();
+                let handle = cx.windows().into_iter().find_map(|h| {
+                    let h = h.downcast::<Desktop>()?;
+                    h.read(cx)
+                        .ok()
+                        .filter(|_| {
+                            cx.global::<Self>()
+                                .owners
+                                .get(&h.window_id())
+                                .is_some_and(|e| e.entity_id() == target_id)
+                        })
+                        .map(|_| h)
+                });
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        let mut prefs = view.local_preferences.clone();
+                        apply_changes(&mut prefs, &changes);
+                        view.apply_preferences(&prefs, Some(window), cx);
+                        view.local_preferences = prefs;
+                        cx.notify();
+                    });
+                } else {
+                    let _ = origin.update(cx, |view, cx| {
+                        let mut prefs = view.local_preferences.clone();
+                        apply_changes(&mut prefs, &changes);
+                        view.apply_preferences(&prefs, None, cx);
+                        view.local_preferences = prefs;
+                        cx.notify();
+                    });
+                }
+            }
+            Self::sync_settings_for(mode, origin, None, cx);
+            return;
+        }
+
+        let (snapshot, policy, client, should_persist, queued_start) = {
+            let windows = cx.global_mut::<Self>();
+            if windows.quitting {
+                return;
+            }
+            let mut next = windows.preferences.clone();
+            apply_changes(&mut next, &changes);
+            windows.apply_global_snapshot(next.clone());
+            let policy = Policy::from(&next);
+            let editable = windows.edits.is_some();
+            let client = windows.profile.clone();
+            let start = if editable {
+                Some(windows.enqueue_changes(Mode::Normal, client.as_ref(), changes))
+            } else {
+                None
+            };
+            (next, policy, client, editable, start)
+        };
+
+        cx.global_mut::<super::LayoutState>().policy = policy;
+        Self::broadcast_normal_preferences(&snapshot, policy, None, cx);
+        Self::sync_settings_for(Mode::Normal, None, None, cx);
+
+        if !should_persist {
+            return;
+        }
+        match queued_start {
+            Some(Ok(Some((session, order, pending)))) => {
+                Self::pump_preference_queue(session, order, pending, client, cx);
+            }
+            Some(Ok(None)) => {}
+            Some(Err(_)) | None => {
+                let session = client.as_ref().map(ProfileClient::session_id);
+                if let Some(session) = session {
+                    Self::rollback_and_broadcast(session, Some(ErrorKind::PermissionDenied), cx);
+                }
+            }
+        }
+    }
+
+    fn pump_preference_queue(
+        session: u64,
+        mut order: u64,
+        mut pending: Pending<PreferenceEdit>,
+        client: Option<ProfileClient>,
+        cx: &mut App,
+    ) {
+        cx.spawn(async move |cx| {
+            loop {
+                let result = pending.recv().await;
+                let step = cx.update(|cx| match result {
+                    Ok(Ok(snapshot)) => {
+                        let next = cx.global_mut::<Self>().complete_queued(
+                            session,
+                            order,
+                            snapshot,
+                            client.as_ref(),
+                        );
+                        match next {
+                            Ok(Some(item)) => Some(Ok(item)),
+                            Ok(None) => {
+                                let persisted = cx.global::<Self>().preferences.clone();
+                                let policy = Policy::from(&persisted);
+                                cx.global_mut::<super::LayoutState>().policy = policy;
+                                Self::broadcast_normal_preferences(&persisted, policy, None, cx);
+                                Self::sync_settings_for(Mode::Normal, None, None, cx);
+                                None
+                            }
+                            Err(_) => Some(Err(Some(ErrorKind::PermissionDenied))),
+                        }
+                    }
+                    Ok(Err(error)) => Some(Err(Some(error.kind()))),
+                    Err(_) => Some(Err(None)),
+                });
+                match step {
+                    Some(Ok((next_order, next_pending))) => {
+                        order = next_order;
+                        pending = next_pending;
+                    }
+                    Some(Err(kind)) => {
+                        cx.update(|cx| Self::rollback_and_broadcast(session, kind, cx));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn rollback_and_broadcast(session: u64, kind: Option<ErrorKind>, cx: &mut App) {
+        let Some(persisted) = cx.global_mut::<Self>().rollback_queued(session) else {
+            return;
+        };
+        let policy = Policy::from(&persisted);
+        cx.global_mut::<super::LayoutState>().policy = policy;
+        let notice = error_notice(persisted.language == "en", kind);
+        Self::broadcast_normal_preferences(&persisted, policy, Some(notice), cx);
+        Self::sync_settings_for(Mode::Normal, None, Some(notice.into()), cx);
+    }
+
+    fn broadcast_normal_preferences(
+        prefs: &Preferences,
+        policy: Policy,
+        notice: Option<&'static str>,
+        cx: &mut App,
+    ) {
+        let targets: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<Desktop>())
+            .collect();
+        for handle in targets {
+            let _ = handle.update(cx, |view, window, cx| {
+                if view.mode != Mode::Normal {
+                    return;
+                }
+                view.apply_preferences(prefs, Some(window), cx);
+                view.apply_policy(policy, window, cx);
+                if let Some(notice) = notice {
+                    view.message = Some(notice);
+                }
+                cx.notify();
+            });
+        }
     }
 }
 
 impl Desktop {
-    pub(in crate::ui) fn playback_choices(&self, cx: &App) -> Option<[Edit; 2]> {
-        if self.player.phase() == Phase::Closed || self.choosing {
-            return None;
-        }
-        cx.try_global::<Windows>()?
-            .choices(self.mode, self.profile.as_ref())
+    pub(in crate::ui) fn save_preference(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.save_preferences(vec![change], cx);
     }
 
-    pub(in crate::ui) fn save_playback_choice(
+    pub(in crate::ui) fn save_preferences(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
+        if self.player.phase() == iris_app::Phase::Closed || changes.is_empty() {
+            return;
+        }
+        let mode = self.mode;
+        let origin = Some(cx.weak_entity());
+        cx.defer(move |cx| Windows::save_changes(mode, origin, changes, cx));
+    }
+
+    pub(in crate::ui) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_preview(cx);
+        self.restore_workspace(window, cx);
+        self.save_preferences(appearance_reset_changes(), cx);
+    }
+
+    pub(in crate::ui) fn scale_ui(
         &mut self,
-        edit: Edit,
-        window: &Window,
+        direction: std::cmp::Ordering,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
-            return;
-        }
-        let id = window.window_handle().window_id();
-        let owner = self.command_owner();
-        let entity = cx.entity_id();
-        let windows = cx.global_mut::<Windows>();
-        if windows
-            .owners
-            .get(&id)
-            .is_none_or(|view| view.entity_id() != entity)
-        {
-            return;
-        }
-        let Ok((order, pending)) = windows.submit_edit(self.mode, self.profile.as_ref(), edit)
-        else {
-            if let Some(writes) = &mut windows.edits {
-                writes.notices.remove(&id);
-            }
-            self.message = Some(self.appearance.label(
-                "资料暂时不可写，请重新打开设置后重试",
-                "Profile unavailable. Reopen settings and try again.",
-            ));
+        self.cancel_preview(cx);
+        let next = self.appearance.ui_size().scaled(direction);
+        let value = ui_size_to_str(next).to_owned();
+        if self.mode != Mode::Normal {
+            let mut prefs = self.local_preferences.clone();
+            prefs.ui_size = value;
+            self.apply_preferences(&prefs, Some(window), cx);
+            self.local_preferences = prefs;
             cx.notify();
             return;
-        };
-        if let Some(writes) = &mut windows.edits {
-            writes.notices.insert(id, order);
         }
-        self.message = Some(
-            self.appearance
-                .label("正在保存播放设置", "Saving playback settings"),
-        );
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            let result = pending.recv().await;
-            cx.update(|cx| {
-                let windows = cx.global_mut::<Windows>();
-                let message = match result {
-                    Ok(Ok(snapshot)) => {
-                        // An earlier successful edit may already be included
-                        // in a peer's result. Its own window still needs a reply.
-                        windows.publish_edit(edit.session, order, snapshot);
-                        (
-                            "普通窗口的播放设置已保存",
-                            "Playback settings saved for regular windows",
-                        )
-                    }
-                    Ok(Err(error)) if error.kind() == ErrorKind::AlreadyExists => (
-                        "设置已更改，请重新打开设置后再选择",
-                        "Settings changed. Reopen settings and choose again.",
-                    ),
-                    _ => (
-                        "播放设置未保存，请检查资料目录",
-                        "Could not save playback settings. Check the profile folder.",
-                    ),
-                };
-                // An accepted profile edit outlives the source window, but
-                // only that live window and media may receive its notice.
-                if windows.quitting
-                    || windows
-                        .profile
-                        .as_ref()
-                        .is_none_or(|p| p.session_id() != edit.session)
-                    || !windows
-                        .edits
-                        .as_mut()
-                        .is_some_and(|w| w.take_notice(id, order))
-                    || windows
-                        .owners
-                        .get(&id)
-                        .is_none_or(|view| view.entity_id() != entity)
-                {
-                    return;
-                }
-                let _ = weak.update(cx, |view, cx| {
-                    if view.mode == Mode::Normal
-                        && view.player.phase() != Phase::Closed
-                        && view.command_owner() == owner
-                        && view
-                            .profile
-                            .as_ref()
-                            .is_some_and(|p| p.session_id() == edit.session)
-                    {
-                        view.message = Some(view.appearance.label(message.0, message.1));
-                        cx.notify();
-                    }
-                });
-            });
-        })
-        .detach();
+        self.save_preference(Change::UiSize(value), cx);
     }
 }
 
@@ -283,7 +576,7 @@ mod tests {
     use crate::profile::{Location, ProfileWorker};
     use futures::executor::block_on;
     use iris_data::ProfileMode;
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, time::Duration};
 
     fn open(parent: &Path, existing: Option<u64>) -> (ProfileWorker, Windows) {
         let location = match existing {
@@ -298,22 +591,45 @@ mod tests {
                 inspect: false,
             },
         };
-        let (worker, (revision, playback)) = block_on(ProfileWorker::start_with(
+        let (worker, (revision, preferences)) = block_on(ProfileWorker::start_with(
             location,
             ProfileMode::Normal,
             |_, config| {
                 let c = config.unwrap();
-                ((c.revision(), Playback::from(c.preferences())), None)
+                ((c.revision(), c.preferences().clone()), None)
             },
         ))
         .unwrap();
+        let playback = Playback::from(&preferences);
         let windows = Windows {
             profile: Some(worker.client()),
             playback,
-            edits: Some(Writes::new(revision)),
+            edits: Some(Writes::new(revision, preferences.clone())),
+            preferences,
             ..Windows::default()
         };
         (worker, windows)
+    }
+
+    #[test]
+    fn apply_change_and_appearance_cover_preference_values() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.seek_step, 5.0);
+        assert!(prefs.simultaneous_playback);
+        apply_change(&mut prefs, &Change::Theme("oled".into()));
+        apply_change(&mut prefs, &Change::UiSize("large".into()));
+        apply_change(&mut prefs, &Change::Language("en".into()));
+        apply_change(&mut prefs, &Change::UiFont("system".into()));
+        apply_change(&mut prefs, &Change::MonoFont("system".into()));
+        apply_change(&mut prefs, &Change::TimelineStyle("standard".into()));
+        let base = Appearance::new(Some("Test Mono"));
+        let updated = apply_appearance(base, &prefs);
+        assert_eq!(updated.theme_id(), "oled");
+        assert_eq!(updated.ui_size(), UiSize::Large);
+        assert!(updated.english());
+        assert!(updated.system_ui());
+        assert!(updated.alternate_mono());
+        assert!(!updated.timeline_curve());
     }
 
     #[test]
@@ -329,22 +645,19 @@ mod tests {
         windows.history = Some(std::rc::Rc::new(std::cell::RefCell::new(
             crate::progress::History::new(first.clone()),
         )));
-        let [seek, simultaneous] = windows.choices(Mode::Normal, Some(&first)).unwrap();
+        let base = windows.edits.as_ref().unwrap().revision;
+        let seek = Edit::new(session, base, Change::SeekStep(10.0));
+        let simultaneous = Edit::new(session, base, Change::SimultaneousPlayback(false));
         assert!(windows.normal(Mode::Normal).unwrap().history.is_some());
-        assert!(windows.choices(Mode::Normal, None).is_none());
-        assert_eq!(seek.id(), "profile-seek-step");
-        assert_eq!(seek.value(false), "5 秒");
-        assert_eq!(simultaneous.value(true), "On");
+        assert!(windows.edit_session(Mode::Normal, None).is_none());
         for (mode, edit) in [
-            (Mode::Private, seek),
-            (Mode::Private, simultaneous),
-            (Mode::Safe, seek),
+            (Mode::Private, seek.clone()),
+            (Mode::Private, simultaneous.clone()),
+            (Mode::Safe, seek.clone()),
             #[cfg(feature = "devtools")]
-            (Mode::Probe, simultaneous),
+            (Mode::Probe, simultaneous.clone()),
         ] {
             assert!(windows.normal(mode).is_none());
-            // Even a retained ordinary row and a real client are insufficient.
-            assert!(windows.choices(mode, Some(&first)).is_none());
             assert!(matches!(
                 windows.submit_edit(mode, Some(&first), edit),
                 Err(SubmitError::Disabled)
@@ -352,45 +665,29 @@ mod tests {
         }
         assert!(!settings.exists());
         let (a, one) = windows
-            .submit_edit(Mode::Normal, Some(&first), seek)
+            .submit_edit(Mode::Normal, Some(&first), seek.clone())
             .unwrap();
         let (b, both) = windows
             .submit_edit(Mode::Normal, Some(&second), simultaneous)
             .unwrap();
         let (_, stale) = windows
-            .submit_edit(Mode::Normal, Some(&second), seek)
+            .submit_edit(Mode::Normal, Some(&second), seek.clone())
             .unwrap();
         let both = block_on(both.recv()).unwrap().unwrap();
         let first_only = block_on(one.recv()).unwrap().unwrap();
-        let one_window = WindowId::from(1u64);
-        let peer = WindowId::from(2u64);
-        let writes = windows.edits.as_mut().unwrap();
-        writes.notices.insert(one_window, a);
-        writes.notices.insert(peer, b);
         assert_eq!(
             block_on(stale.recv()).unwrap().unwrap_err().kind(),
             ErrorKind::AlreadyExists
         );
         assert!(windows.publish_edit(session, b, both.clone()));
-        assert!(windows.edits.as_mut().unwrap().take_notice(peer, b));
         assert!(!windows.publish_edit(session, a, first_only));
-        let writes = windows.edits.as_mut().unwrap();
-        assert!(writes.take_notice(one_window, a));
-        writes.notices.insert(one_window, b);
-        assert!(!writes.take_notice(one_window, a));
-        assert!(writes.take_notice(one_window, b));
-        assert!(!writes.take_notice(one_window, b));
         assert!(!windows.publish_edit(session, b, both.clone()));
         assert_eq!(windows.playback.step, Duration::from_secs(10));
         assert!(!windows.playback.simultaneous);
         let saved = fs::read(&settings).unwrap();
-        assert!(windows.choices(Mode::Private, None).is_none());
-        assert!(matches!(
-            windows.submit_edit(Mode::Private, Some(&second), simultaneous),
-            Err(SubmitError::Disabled)
-        ));
+        assert!(windows.edit_session(Mode::Private, None).is_none());
         windows.quitting = true;
-        assert!(windows.choices(Mode::Normal, Some(&second)).is_none());
+        assert!(windows.edit_session(Mode::Normal, Some(&second)).is_none());
         writer.shutdown().unwrap();
 
         let (reopened, mut current) = open(&parent, Some(id));
@@ -398,7 +695,6 @@ mod tests {
         assert_ne!(client.session_id(), session);
         assert_eq!(current.playback.step, Duration::from_secs(10));
         assert!(!current.playback.simultaneous);
-        assert!(current.choices(Mode::Normal, Some(&first)).is_none());
         assert!(matches!(
             current.submit_edit(Mode::Normal, Some(&client), seek),
             Err(SubmitError::Disabled)
@@ -410,34 +706,27 @@ mod tests {
 
     #[test]
     fn matching_values_after_two_peer_edits_do_not_restore_the_old_revision() {
-        use crate::ui::kit::{Appearance, Change as Display};
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
         let (writer, mut windows) = open(&parent, None);
         let first = writer.client();
         let peer = writer.client();
-        let [seek, stale] = windows.choices(Mode::Normal, Some(&first)).unwrap();
-        let original = Appearance::default();
-        let mut appearance = original;
-        for change in [Display::Theme, Display::Size, Display::Language] {
-            assert!(appearance.apply(change));
-        }
-        assert_ne!(appearance.colors(), original.colors());
-        assert_ne!(appearance.metrics(), original.metrics());
-        assert_eq!(stale.value(original.english()), "开");
-        assert_eq!(stale.value(appearance.english()), "On");
+        let base = windows.edits.as_ref().unwrap().revision;
+        let session = first.session_id();
+        let seek = Edit::new(session, base, Change::SeekStep(10.0));
+        let stale = Edit::new(session, base, Change::SimultaneousPlayback(false));
         for expected in [false, true] {
-            let [_, choice] = windows.choices(Mode::Normal, Some(&peer)).unwrap();
+            let cur_base = windows.edits.as_ref().unwrap().revision;
+            let choice = Edit::new(session, cur_base, Change::SimultaneousPlayback(expected));
             let (order, reply) = windows
                 .submit_edit(Mode::Normal, Some(&peer), choice)
                 .unwrap();
             let snapshot = block_on(reply.recv()).unwrap().unwrap();
-            assert!(windows.publish_edit(peer.session_id(), order, snapshot));
+            assert!(windows.publish_edit(session, order, snapshot));
             assert_eq!(windows.playback.simultaneous, expected);
         }
-        let [_, current] = windows.choices(Mode::Normal, Some(&first)).unwrap();
-        assert_eq!(current.value(false), stale.value(false));
-        assert_ne!(current.base, stale.base);
+        let current_base = windows.edits.as_ref().unwrap().revision;
+        assert_ne!(current_base, stale.base);
         let settings = parent.join("iris-next/settings.toml");
         let saved = fs::read(&settings).unwrap();
         let (_, rejected) = windows
@@ -448,14 +737,12 @@ mod tests {
             ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(&settings).unwrap(), saved);
-        // The unchanged field from that same page can still be rebased.
+        // The unchanged field from that same base can still be rebased.
         let (order, reply) = windows
             .submit_edit(Mode::Normal, Some(&first), seek)
             .unwrap();
         let snapshot = block_on(reply.recv()).unwrap().unwrap();
-        assert!(windows.publish_edit(first.session_id(), order, snapshot));
-        assert!(appearance.apply(Display::Reset));
-        assert_eq!(appearance, original);
+        assert!(windows.publish_edit(session, order, snapshot));
         writer.shutdown().unwrap();
         let (reopened, current) = open(&parent, Some(first.profile_id()));
         assert!(current.playback.simultaneous);
@@ -469,7 +756,8 @@ mod tests {
         let parent = dir.path().canonicalize().unwrap();
         let (writer, mut windows) = open(&parent, None);
         let client = writer.client();
-        let [seek, _] = windows.choices(Mode::Normal, Some(&client)).unwrap();
+        let base = windows.edits.as_ref().unwrap().revision;
+        let seek = Edit::new(client.session_id(), base, Change::SeekStep(10.0));
         let path = parent.join("iris-next/settings.toml");
         fs::write(&path, b"unknown = 7\nseek_step = 2.5\n").unwrap();
         let (_, pending) = windows
@@ -479,7 +767,66 @@ mod tests {
         assert_eq!(windows.playback.step, Duration::from_secs(5));
         writer.shutdown().unwrap();
         assert_eq!(fs::read(path).unwrap(), b"unknown = 7\nseek_step = 2.5\n");
-        assert_eq!(next_step(Duration::from_millis(2500)), 5);
-        assert_eq!(next_step(Duration::from_secs(60)), 1);
+    }
+
+    #[test]
+    fn serial_queue_coerces_rapid_edits_and_rolls_back_on_external_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (writer, mut windows) = open(&parent, None);
+        let client = writer.client();
+        let session = client.session_id();
+        let (s1, o1, p1) = windows
+            .enqueue_changes(
+                Mode::Normal,
+                Some(&client),
+                vec![Change::Theme("oled".into())],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1, session);
+        assert!(
+            windows
+                .enqueue_changes(
+                    Mode::Normal,
+                    Some(&client),
+                    vec![Change::Theme("studio".into())]
+                )
+                .unwrap()
+                .is_none()
+        );
+        let snap1 = block_on(p1.recv()).unwrap().unwrap();
+        let (o2, p2) = windows
+            .complete_queued(session, o1, snap1, Some(&client))
+            .unwrap()
+            .unwrap();
+        let snap2 = block_on(p2.recv()).unwrap().unwrap();
+        assert!(
+            windows
+                .complete_queued(session, o2, snap2, Some(&client))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(windows.preferences.theme, "studio");
+
+        let path = parent.join("iris-next/settings.toml");
+        fs::write(&path, b"theme = \"daylight\"\n").unwrap();
+        let (_, _o3, p3) = windows
+            .enqueue_changes(
+                Mode::Normal,
+                Some(&client),
+                vec![Change::Theme("glacier".into())],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            block_on(p3.recv()).unwrap().unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let rolled = windows.rollback_queued(session).unwrap();
+        assert_eq!(rolled.theme, "studio");
+        assert_eq!(windows.preferences.theme, "studio");
+        assert_eq!(fs::read(&path).unwrap(), b"theme = \"daylight\"\n");
+        writer.shutdown().unwrap();
     }
 }

@@ -18,18 +18,21 @@ fn luminance(rgb: u32) -> f64 {
 
 #[test]
 fn builtin_palettes_keep_legible_text_on_all_interactive_backgrounds() {
-    let mut a = Appearance::default();
-    for (name, window, accent) in [
-        ("石墨模块", 0x0e0f11, 0xff5b1f),
-        ("OLED 纯黑暗房", 0x000000, 0xff5b1f),
-        ("胶片暖灰审片", 0x141312, 0xe59934),
-        ("冰川高对比", 0x0b0e14, 0x38bdf8),
-        ("明亮日间审片", 0xf5f6f8, 0xb83b0b),
-        ("柔纸浅灰", 0xefece6, 0x9a4406),
-    ] {
+    let expected = [
+        ("graphite", "石墨模块", 0x0e0f11, 0xff5b1f),
+        ("oled", "OLED 纯黑暗房", 0x000000, 0xff5b1f),
+        ("studio", "胶片暖灰审片", 0x141312, 0xe59934),
+        ("glacier", "冰川高对比", 0x0b0e14, 0x38bdf8),
+        ("daylight", "明亮日间审片", 0xf5f6f8, 0xb83b0b),
+        ("paper", "柔纸浅灰", 0xefece6, 0x9a4406),
+    ];
+    for (id, name, window, accent) in expected {
+        let a = Appearance::default()
+            .with_theme(id)
+            .expect("built-in theme must resolve");
         let p = a.colors();
         assert_eq!(
-            (a.value(Change::Theme), p.window, p.accent),
+            (a.theme_info().display_name(false), p.window, p.accent),
             (name, window, accent)
         );
         for bg in [p.window, p.panel, p.hover, p.selected] {
@@ -42,22 +45,26 @@ fn builtin_palettes_keep_legible_text_on_all_interactive_backgrounds() {
                 );
             }
         }
-        a.apply(Change::Theme);
     }
-    assert_eq!(a, Appearance::default());
+    assert_eq!(Appearance::default().theme_id(), "graphite");
+    assert_eq!(Appearance::default().with_theme("missing"), None);
 }
 
 #[test]
 fn scale_clamps_and_keeps_buttons_inside_the_title_bar() {
-    let mut a = Appearance::default();
-    a.scale(-1);
-    a.scale(-1);
-    for (text, row, dock, icon, title) in [
-        (12., 28., 30., 16., 30.),
-        (13., 28., 30., 16., 32.),
-        (15., 32., 34., 18., 36.),
-        (17., 36., 38., 20., 40.),
+    use std::cmp::Ordering;
+
+    let mut size = UiSize::Standard
+        .scaled(Ordering::Less)
+        .scaled(Ordering::Less);
+    for (expected, text, row, dock, icon, title) in [
+        (UiSize::Small, 12., 28., 30., 16., 30.),
+        (UiSize::Standard, 13., 28., 30., 16., 32.),
+        (UiSize::Large, 15., 32., 34., 18., 36.),
+        (UiSize::XLarge, 17., 36., 38., 20., 40.),
     ] {
+        assert_eq!(size, expected);
+        let a = Appearance::default().with_size(size);
         let m = a.metrics();
         assert_eq!(
             (m.text, m.row, m.dock, m.icon, m.title),
@@ -66,36 +73,52 @@ fn scale_clamps_and_keeps_buttons_inside_the_title_bar() {
         assert!(m.icon + 4. <= m.icon_hit() && m.icon_hit() <= 32. && m.control_md + 2. <= m.dock);
         assert!(m.control_sm + 6. <= m.title);
         assert!(m.text * 1.8 <= m.row);
-        a.scale(1);
+        size = size.scaled(Ordering::Greater);
     }
-    assert_eq!(a.metrics().text, 17.);
-    assert!(compact(824., a));
-    a.scale(0);
-    assert_eq!(a, Appearance::default());
-    assert!(!compact(824., a));
-    assert!(compact(430., a));
+    let max = Appearance::default().with_size(size);
+    assert_eq!(max.ui_size(), UiSize::XLarge);
+    assert_eq!(max.metrics().text, 17.);
+    assert!(compact(824., max));
+    let reset = max.with_size(max.ui_size().scaled(Ordering::Equal));
+    assert_eq!(reset, Appearance::default());
+    assert!(!compact(824., reset));
+    assert!(compact(430., reset));
 }
 
 #[test]
-fn reset_preserves_detected_fonts_and_cycling_never_changes_another_preference() {
-    let mut a = Appearance::new(Some("Test Mono"));
-    let initial = a;
-    assert_eq!(a.font(), "Space Grotesk");
-    assert_eq!(a.mono(), "IBM Plex Mono");
-    for setting in Change::ALL {
-        if setting != Change::Reset {
-            let before = a.value(setting);
-            assert!(a.apply(setting));
-            assert_ne!(a.value(setting), before);
-        }
-    }
-    assert_eq!(a.mono(), "Test Mono");
-    assert_eq!(a.label("中文", "English"), "English");
-    assert_eq!(a.value(Change::Theme), "OLED True Black");
-    assert_eq!(a.value(Change::Size), "Large");
-    assert!(a.apply(Change::Reset));
-    assert_eq!(a, initial);
-    assert!(!Appearance::default().apply(Change::Mono));
+fn reset_preserves_detected_fonts_and_setters_never_change_another_preference() {
+    let initial = Appearance::new(Some("Test Mono"));
+    assert_eq!(initial.font(), "Space Grotesk");
+    assert_eq!(initial.mono(), "IBM Plex Mono");
+    assert!(initial.has_alternate_mono());
+    assert!(!initial.alternate_mono());
+    assert!(!initial.system_ui());
+
+    let updated = initial
+        .with_theme("oled")
+        .expect("oled theme")
+        .with_size(UiSize::Large)
+        .with_english(true)
+        .with_system_ui(true)
+        .with_alternate_mono(true)
+        .with_timeline_curve(true);
+    assert_eq!(updated.theme_id(), "oled");
+    assert_eq!(updated.theme_info().display_name(true), "OLED True Black");
+    assert_eq!(updated.ui_size(), UiSize::Large);
+    assert_eq!(updated.ui_size().display_name(true), "Large");
+    assert_eq!(updated.font(), ".SystemUIFont");
+    assert!(updated.system_ui());
+    assert_eq!(updated.mono(), "Test Mono");
+    assert!(updated.alternate_mono());
+    assert!(updated.timeline_curve());
+    assert_eq!(updated.label("中文", "English"), "English");
+    assert_eq!(updated.reset(), initial);
+
+    let no_alt = Appearance::default();
+    assert!(!no_alt.has_alternate_mono());
+    let attempted = no_alt.with_alternate_mono(true);
+    assert!(!attempted.alternate_mono());
+    assert_eq!(attempted.mono(), "IBM Plex Mono");
 }
 
 #[test]
@@ -137,10 +160,11 @@ fn unavailable_controls_keep_selection_and_explain_why() {
 
 #[test]
 fn temporary_palette_leaves_the_original_and_all_non_color_preferences_untouched() {
-    let mut base = Appearance::new(Some("Test Mono"));
-    for change in [Change::Language, Change::Font, Change::Mono, Change::Size] {
-        base.apply(change);
-    }
+    let base = Appearance::new(Some("Test Mono"))
+        .with_english(true)
+        .with_system_ui(true)
+        .with_alternate_mono(true)
+        .with_size(UiSize::Large);
     let mut custom = base.colors();
     custom.accent = 0x55aaee;
     let temporary = base.with_palette(custom);
@@ -149,27 +173,21 @@ fn temporary_palette_leaves_the_original_and_all_non_color_preferences_untouched
     assert_eq!(temporary.mono(), base.mono());
     assert_eq!(temporary.font(), base.font());
     assert_eq!(temporary.english(), base.english());
+    assert_eq!(temporary.system_ui(), base.system_ui());
+    assert_eq!(temporary.alternate_mono(), base.alternate_mono());
     assert_eq!(base.colors().accent, 0xff5b1f);
 }
 
 #[test]
 fn a_timeline_style_is_a_preference_and_reset_restores_the_plain_track() {
-    let mut a = Appearance::default();
+    let a = Appearance::default();
     assert!(!a.timeline_curve());
-    assert_eq!(a.value(Change::TimelineCurve), "标准");
-    assert!(a.apply(Change::TimelineCurve));
-    assert!(a.timeline_curve());
-    assert!(a.value(Change::TimelineCurve).contains("无数据"));
-    a.apply(Change::Language);
-    assert_eq!(a.title(Change::TimelineCurve), "Timeline style");
-    assert_eq!(
-        a.value(Change::TimelineCurve),
-        "Energy (standard without data)"
-    );
-    let overlay = a.with_palette(Appearance::default().colors());
+    let enabled = a.with_timeline_curve(true).with_english(true);
+    assert!(enabled.timeline_curve());
+    assert!(enabled.english());
+    let overlay = enabled.with_palette(Appearance::default().colors());
     assert!(overlay.timeline_curve());
-    a.apply(Change::Reset);
-    assert!(!a.timeline_curve());
+    assert!(!enabled.reset().timeline_curve());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! External copies keep the existing v1 record and its same-profile binding.
+//! External copies keep the existing record and its same-profile binding.
 //! Both directions are create-only. A retry rechecks even an exact match.
 use super::{BACKUP, Config, ImDocument, LIMIT, Preferences, decode_backup};
 use crate::{
@@ -148,7 +148,7 @@ impl PreferenceBackup {
 
 enum Step {
     WriteBackup(NewFile, Vec<u8>),
-    RestoreMissing(Preferences),
+    RestoreMissing(Box<Preferences>),
     AlreadyMatches,
 }
 
@@ -202,7 +202,7 @@ impl<'p> PreferenceCopy<'p> {
         let preferences = decode_backup(bytes, profile.id())?;
         let (step, write_bytes) = if config.file.bytes().is_none() {
             let size = config.preview_bytes(&preferences.changes())? as u64;
-            (Step::RestoreMissing(preferences), size)
+            (Step::RestoreMissing(Box::new(preferences)), size)
         } else if config.preferences == preferences {
             (Step::AlreadyMatches, 0)
         } else {

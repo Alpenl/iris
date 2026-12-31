@@ -809,8 +809,7 @@ mod tests {
 
     #[test]
     fn zoom_and_escape_instructions_follow_attachment_consent() {
-        let mut en = Appearance::default();
-        en.apply(crate::ui::kit::Change::Language);
+        let en = Appearance::default().with_english(true);
         for a in [Appearance::default(), en] {
             for enlarged in [true, false] {
                 let pending = picture_description(a, true, enlarged);

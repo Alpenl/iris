@@ -108,8 +108,7 @@ mod tests {
     #[test]
     fn export_errors_have_localized_recovery_steps_without_the_selected_path() {
         let zh = Appearance::default();
-        let mut en = zh;
-        en.apply(crate::ui::kit::Change::Language);
+        let en = zh.with_english(true);
         for (error, cn, english) in [
             (SaveError::Exists, "其他文件夹", "another folder"),
             (
@@ -149,8 +148,7 @@ mod tests {
             review.prompt(Appearance::default()),
             "新建 iris-feedback.zip"
         );
-        let mut english = Appearance::default();
-        english.apply(crate::ui::kit::Change::Language);
+        let english = Appearance::default().with_english(true);
         assert_eq!(review.prompt(english), "Create iris-feedback.zip");
         owner.clear_local();
         assert!(review.for_picker(&owner).is_none());

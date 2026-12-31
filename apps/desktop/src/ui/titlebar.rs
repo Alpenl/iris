@@ -84,15 +84,14 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let label = a.label("设置", "Settings");
-        let open = self.palette_shows_settings();
         let button = kit::command_button(
             "settings",
             label,
             &self.settings_focus,
             cx,
-            |view, window, cx| view.begin_palette(true, window, cx),
+            |view, window, cx| view.open_settings(window, cx),
         );
-        kit::style_title_button(button, Glyph::Settings, open, t).tooltip(kit::tooltip_view(
+        kit::style_title_button(button, Glyph::Settings, false, t).tooltip(kit::tooltip_view(
             t,
             label,
             self.key_hint(ShortcutCommand::OpenSettings),

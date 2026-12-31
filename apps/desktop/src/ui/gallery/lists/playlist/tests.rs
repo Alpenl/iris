@@ -7,13 +7,13 @@ use std::fs;
 
 #[test]
 fn playlist_errors_can_be_reread_after_switching_languages() {
-    let mut a = Appearance::default();
+    let a = Appearance::default();
     let status = Issue::Folder.labels();
     assert_eq!(
         a.label(status.0, status.1),
         "请先在图库添加目录，清单和媒体须在同一目录。"
     );
-    a.apply(crate::ui::kit::Change::Language);
+    let a = a.with_english(true);
     assert_eq!(
         a.label(status.0, status.1),
         "Add the media folder in Gallery. Choose a playlist inside it."
@@ -198,8 +198,7 @@ fn confirmed_unicode_occurrences_survive_reopen_export_and_reimport_without_gran
         assert_eq!(review.missing, ["2. 失联.flac"]);
         assert_eq!(review.files.len(), 3);
         assert!(review.message(Appearance::default()).contains("失联.flac"));
-        let mut en = Appearance::default();
-        en.apply(crate::ui::kit::Change::Language);
+        let en = Appearance::default().with_english(true);
         let english = review.message(en);
         for part in [
             "Create playlist “夜晚”",

@@ -209,8 +209,7 @@ mod tests {
         let actual = image::load_from_memory(&selected.png).unwrap().into_rgba8();
         assert_eq!(actual.as_raw(), &[255, 255, 255, 255, 22, 33, 44, 255]);
         let picture = selected.mount();
-        let mut en = Appearance::default();
-        en.apply(crate::ui::kit::Change::Language);
+        let en = Appearance::default().with_english(true);
         for a in [Appearance::default(), en] {
             use super::super::render::picture_name;
             let pending = picture_name(a, &picture, true);

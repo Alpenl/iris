@@ -447,7 +447,7 @@ impl Desktop {
     }
 
     fn dock_floats(&self, window: &Window) -> bool {
-        window.is_fullscreen() || self.chrome_over_picture(window)
+        window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
@@ -1106,40 +1106,47 @@ impl Desktop {
                         })
                 })
         };
-        let timeline_row_h = super::timeline_height(t);
+        let timeline_shown = self.timeline_visible(window);
+        let timeline_row_h = if timeline_shown {
+            super::timeline_height(t)
+        } else {
+            0.
+        };
         let edge = pad_x + dock_ink(t);
-        let timeline = div()
-            .id(&self.timeline.focus)
-            .h(px(timeline_row_h))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(t.sp_2)
-            .pl(px(if live { edge } else { edge - CLOCK_INSET }))
-            .pr(px(edge))
-            .text_size(t.text_sm)
-            .child(clock)
-            .when(live && state.duration.is_none(), |v| {
-                v.child(self.live_timeline_track(cx))
-            })
-            .when_some(state.duration, |v, total| {
-                v.child(self.slider(Slider::Time, true, cx)).child(
-                    div()
-                        .flex_none()
-                        .min_w(px(right_min_w))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .font_family(a.mono())
-                        .text_color(t.text_dim)
-                        .whitespace_nowrap()
-                        .child(if state.ended {
-                            format!("{} · {}", a.label("已结束", "Ended"), time_label(total))
-                        } else {
-                            time_label(total)
-                        }),
-                )
-            });
+        let timeline = timeline_shown.then(|| {
+            div()
+                .id(&self.timeline.focus)
+                .h(px(timeline_row_h))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(t.sp_2)
+                .pl(px(if live { edge } else { edge - CLOCK_INSET }))
+                .pr(px(edge))
+                .text_size(t.text_sm)
+                .child(clock)
+                .when(live && state.duration.is_none(), |v| {
+                    v.child(self.live_timeline_track(cx))
+                })
+                .when_some(state.duration, |v, total| {
+                    v.child(self.slider(Slider::Time, true, cx)).child(
+                        div()
+                            .flex_none()
+                            .min_w(px(right_min_w))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .font_family(a.mono())
+                            .text_color(t.text_dim)
+                            .whitespace_nowrap()
+                            .child(if state.ended {
+                                format!("{} · {}", a.label("已结束", "Ended"), time_label(total))
+                            } else {
+                                time_label(total)
+                            }),
+                    )
+                })
+        });
 
         // These handles belong to one load, so a retained system action cannot
         // reach the item that replaces it.
@@ -1261,10 +1268,18 @@ impl Desktop {
                 place.set(dock);
             }
         };
+        let hover_listener = cx.listener(|view, hovered: &bool, _, cx| {
+            if view.dock_hover != *hovered {
+                view.dock_hover = *hovered;
+                cx.notify();
+            }
+        });
         if floating {
             // Keep the floating dock card free of `overflow_hidden` so the hover
             // preview card (`seek-preview`) can float cleanly above Row 0.
             let card = div()
+                .on_children_prepainted(measure)
+                .id("playback-dock-card")
                 .w_full()
                 .max_w(px(FLOATING_DOCK_MAX_W))
                 .flex()
@@ -1275,11 +1290,11 @@ impl Desktop {
                 .border_color(t.line_strong)
                 .shadow(t.elevation_shadow())
                 .occlude()
+                .on_hover(hover_listener)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .on_children_prepainted(measure)
-                .child(timeline)
+                .children(timeline)
                 .child(footer);
             div()
                 .absolute()
@@ -1290,8 +1305,11 @@ impl Desktop {
                 .flex()
                 .justify_center()
                 .child(card)
+                .into_any_element()
         } else {
             div()
+                .on_children_prepainted(measure)
+                .id("playback-dock")
                 .flex_none()
                 .w_full()
                 .flex()
@@ -1299,10 +1317,11 @@ impl Desktop {
                 .bg(t.bg)
                 .border_t_1()
                 .border_color(t.line_strong)
+                .on_hover(hover_listener)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_children_prepainted(measure)
-                .child(timeline)
+                .children(timeline)
                 .child(footer)
+                .into_any_element()
         }
     }
 
@@ -1386,12 +1405,11 @@ mod tests {
 
     #[test]
     fn live_clock_exposes_elapsed_text_through_accesskit_value_for_role_label() {
-        use crate::ui::kit::{Appearance, Change};
+        use crate::ui::kit::Appearance;
         use gpui::Element;
 
         let zh = Appearance::default();
-        let mut en = Appearance::default();
-        assert!(en.apply(Change::Language));
+        let en = Appearance::default().with_english(true);
 
         for (appearance, expected) in [(zh, "直播  00:05"), (en, "Live  00:05")] {
             let element = live_clock(appearance, &time_label(Duration::from_secs(5)));

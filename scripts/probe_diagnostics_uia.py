@@ -278,8 +278,8 @@ def expected(stage):
         return observed
 
     play = focus("transport", "播放")
-    help_button = focus("settings", "设置")
-    guide = [help_button, dialog("设置"), "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    help_button = focus("open-palette", "命令面板")
+    guide = [help_button, dialog("命令面板"), "palette-search ControlType.Edit 搜索命令和设置 focus=True",
              "text getting started", focus("palette-guide", "帮助与入门"), dialog("帮助与入门"), "palette-search ControlType.Edit 搜索命令和设置 focus=True",
              "guide local navigation", focus("palette-feedback", "离线反馈")]
     edit = [dialog("帮助与离线反馈"), "feedback-field ControlType.Edit 反馈内容 focus=True",

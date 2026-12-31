@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::kit::Change;
 use iris_app::Player;
 
 fn playing() -> (Player, LoadId, State) {
@@ -18,8 +17,7 @@ fn playing() -> (Player, LoadId, State) {
 
 #[test]
 fn five_stable_choices_emit_the_exact_playback_actions_in_two_languages() {
-    let mut en = Appearance::default();
-    en.apply(Change::Language);
+    let en = Appearance::default().with_english(true);
     let mut ids = std::collections::BTreeSet::new();
     for (choice, action, zh, english) in [
         (
@@ -161,8 +159,7 @@ fn only_the_matching_receipt_can_finish_a_request_and_the_readback_owns_the_valu
 fn active_hardware_and_requested_mode_are_independent() {
     let (player, id, mut state) = playing();
     let settings = Decoding::default();
-    let mut en = Appearance::default();
-    en.apply(Change::Language);
+    let en = Appearance::default().with_english(true);
     state.hwdec_active = Some(true);
     assert!(settings.status(id, state, en).contains("still active"));
     state.hwdec = Some(Hwdec::AutoSafe);

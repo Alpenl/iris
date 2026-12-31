@@ -90,7 +90,7 @@ impl Desktop {
                 }
             }
             Decision::ResetAppearance => {
-                self.apply_appearance(super::kit::Change::Reset, window, cx);
+                self.reset_appearance(window, cx);
             }
             Decision::Region(reverse) => self.move_region(reverse, window, cx),
             // A reserved extension key never falls through to player

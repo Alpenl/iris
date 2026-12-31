@@ -45,9 +45,7 @@ def samples():
         "retired add rejected", "same paused clip",
     ]
     save = [
-        "clock 1.300/60 1770", position(15.5), *MENU, "text open_settings",
-        button("palette-open_settings", "打开设置"),
-        "dialog ControlType.Window 设置 background=hidden", SEARCH, "text 本目录",
+        "clock 1.300/60 1770", position(15.5), *MENU, "text 本目录",
         "folder-skip-intro ControlType.Button 本目录 · 跳过片头至当前位置（现为 0 秒） observed",
         "folder-skip-outro ControlType.Button 本目录 · 从当前位置跳过片尾（现为 0 秒） observed",
         "choices intro outro", button("folder-skip-intro", "本目录 · 跳过片头至当前位置（现为 0 秒）"),

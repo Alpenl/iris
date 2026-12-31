@@ -20,10 +20,8 @@ PLAY = button("transport", "播放")
 LAUNCH = button("open-palette", "命令面板")
 SEARCH = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
 COMMANDS = "dialog ControlType.Window 命令面板 background=hidden"
-SETTINGS = "dialog ControlType.Window 设置 background=hidden"
-OPEN = [LAUNCH, COMMANDS, SEARCH, "text open_settings",
-        button("palette-open_settings", "打开设置"), SETTINGS, SEARCH, "text 本目录"]
-CLOSE = [button("palette-back", "返回"), COMMANDS, button("palette-back", "关闭"), LAUNCH]
+OPEN = [LAUNCH, COMMANDS, SEARCH, "text 本目录"]
+CLOSE = [button("palette-back", "关闭"), LAUNCH]
 EMPTY = "choices intro outro"
 INTRO = "choices intro outro clear-intro undo"
 BOTH = "choices intro outro clear-intro clear-outro clear"
@@ -46,7 +44,7 @@ def review(action, label, before, after, cancel=False):
         button("palette-cancel", "取消"),
     ]
     if cancel:
-        return rows + [SETTINGS, rows[0], "retired apply rejected", *rules(0, 0, EMPTY), *CLOSE]
+        return rows + [COMMANDS, rows[0], "retired apply rejected", *rules(0, 0, EMPTY), *CLOSE]
     return rows + [button("palette-apply", "确认应用"), LAUNCH, SAVED]
 
 
@@ -169,7 +167,7 @@ class FolderSkipTests(unittest.TestCase):
                 "GetWindowThreadProcessId(hwnd, out owner)", "GetForegroundWindow() == hwnd",
                 "$nodes.Count -gt 1", "Assert-IrisOwner $node", "Assert-IrisOwner $button",
                 "$player.CloseMainWindow()", "$player.WaitForExit(7000)", "Find-IrisNode 'launch-mode'",
-                "Get-ProfileDialog '设置'", "Get-IrisTab 'palette-apply'", "Get-IrisTab 'palette-cancel'",
+                "Get-ProfileDialog '命令面板'", "Get-IrisTab 'palette-apply'", "Get-IrisTab 'palette-cancel'",
                 "Find-IrisNode 'palette-review'", "GetCurrentPattern($valuePattern).Current",
                 "Test-IrisRetired 'apply'", "$v.Value, $v.Maximum", "Wait-Position 15",
             ):

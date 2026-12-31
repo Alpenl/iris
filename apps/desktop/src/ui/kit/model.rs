@@ -135,6 +135,32 @@ impl UiSize {
             Self::XLarge => 17.,
         }) / 12.
     }
+
+    /// Steps one tier down (`Less`), resets to `Standard` (`Equal`), or steps
+    /// one tier up (`Greater`), clamping at `Small` and `XLarge`.
+    pub fn scaled(self, direction: std::cmp::Ordering) -> Self {
+        match direction {
+            std::cmp::Ordering::Less => Self::from_index(self.index().saturating_sub(1)),
+            std::cmp::Ordering::Equal => Self::Standard,
+            std::cmp::Ordering::Greater => {
+                Self::from_index((self.index() + 1).min(Self::ALL.len() - 1))
+            }
+        }
+    }
+
+    /// Localized tier name for pickers and badges.
+    pub const fn display_name(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Small, false) => "小",
+            (Self::Standard, false) => "标准",
+            (Self::Large, false) => "大",
+            (Self::XLarge, false) => "特大",
+            (Self::Small, true) => "Small",
+            (Self::Standard, true) => "Standard",
+            (Self::Large, true) => "Large",
+            (Self::XLarge, true) => "Extra large",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,51 +251,6 @@ const SIZES: [Metrics; 4] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Theme,
-    Size,
-    Language,
-    Font,
-    Mono,
-    TimelineCurve,
-    Reset,
-}
-
-impl Change {
-    pub const ALL: [Self; 7] = [
-        Self::Theme,
-        Self::Size,
-        Self::Language,
-        Self::Font,
-        Self::Mono,
-        Self::TimelineCurve,
-        Self::Reset,
-    ];
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Theme => "theme",
-            Self::Size => "size",
-            Self::Language => "language",
-            Self::Font => "ui-font",
-            Self::Mono => "mono-font",
-            Self::TimelineCurve => "timeline-style",
-            Self::Reset => "reset",
-        }
-    }
-    pub fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Theme => ("主题", "Theme"),
-            Self::Size => ("界面大小", "Interface size"),
-            Self::Language => ("语言", "Language"),
-            Self::Font => ("界面字体", "Interface font"),
-            Self::Mono => ("等宽字体", "Monospace font"),
-            Self::TimelineCurve => ("时间轴样式", "Timeline style"),
-            Self::Reset => ("恢复默认外观", "Reset appearance"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Appearance {
     theme: usize,
     colors: Colors,
@@ -329,6 +310,32 @@ impl Appearance {
             ..self
         }
     }
+    /// Returns a copy switched between Chinese (`false`) and English (`true`).
+    pub fn with_english(self, english: bool) -> Self {
+        Self { english, ..self }
+    }
+    /// Returns a copy switched between bundled Space Grotesk (`false`) and system UI font (`true`).
+    pub fn with_system_ui(self, system_ui: bool) -> Self {
+        Self { system_ui, ..self }
+    }
+    /// Returns a copy toggling the detected alternate monospace font when available.
+    pub fn with_alternate_mono(self, use_alternate: bool) -> Self {
+        Self {
+            use_alternate: use_alternate && self.alternate_mono.is_some(),
+            ..self
+        }
+    }
+    /// Returns a copy toggling the energy-curve timeline style.
+    pub fn with_timeline_curve(self, timeline_curve: bool) -> Self {
+        Self {
+            timeline_curve,
+            ..self
+        }
+    }
+    /// Returns default appearance while preserving the detected alternate monospace font.
+    pub fn reset(self) -> Self {
+        Self::new(self.alternate_mono)
+    }
     pub fn theme_id(self) -> &'static str {
         THEMES[self.theme].id
     }
@@ -375,6 +382,15 @@ impl Appearance {
             "IBM Plex Mono"
         }
     }
+    pub fn system_ui(self) -> bool {
+        self.system_ui
+    }
+    pub fn alternate_mono(self) -> bool {
+        self.use_alternate && self.alternate_mono.is_some()
+    }
+    pub fn has_alternate_mono(self) -> bool {
+        self.alternate_mono.is_some()
+    }
     pub fn timeline_curve(self) -> bool {
         self.timeline_curve
     }
@@ -383,57 +399,6 @@ impl Appearance {
     }
     pub fn label<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
         if self.english { en } else { zh }
-    }
-    pub fn title(self, change: Change) -> &'static str {
-        let (zh, en) = change.names();
-        self.label(zh, en)
-    }
-    pub fn value(self, change: Change) -> &'static str {
-        match change {
-            Change::Theme => self.label(THEMES[self.theme].zh, THEMES[self.theme].en),
-            Change::Size => self.label(
-                ["小", "标准", "大", "特大"][self.size],
-                ["Small", "Standard", "Large", "Extra large"][self.size],
-            ),
-            Change::Language => self.label("简体中文", "English"),
-            Change::Font if self.system_ui => self.label("系统字体", "System font"),
-            Change::Font => self.font(),
-            Change::Mono => self.mono(),
-            Change::TimelineCurve if self.timeline_curve() => {
-                self.label("高能（无数据时显示标准）", "Energy (standard without data)")
-            }
-            Change::TimelineCurve => self.label("标准", "Standard"),
-            Change::Reset => "",
-        }
-    }
-    pub fn supports(self, change: Change) -> bool {
-        change != Change::Mono || self.alternate_mono.is_some()
-    }
-    /// A shortcut stops at either endpoint. The settings row cycles.
-    pub fn scale(&mut self, direction: i8) {
-        self.size = match direction.cmp(&0) {
-            std::cmp::Ordering::Less => self.size.saturating_sub(1),
-            std::cmp::Ordering::Equal => 1,
-            std::cmp::Ordering::Greater => (self.size + 1).min(SIZES.len() - 1),
-        };
-    }
-    pub fn apply(&mut self, change: Change) -> bool {
-        if !self.supports(change) {
-            return false;
-        }
-        match change {
-            Change::Theme => {
-                self.theme = (self.theme + 1) % THEMES.len();
-                *self = self.with_palette(THEMES[self.theme].colors);
-            }
-            Change::Size => self.size = (self.size + 1) % SIZES.len(),
-            Change::Language => self.english = !self.english,
-            Change::Font => self.system_ui = !self.system_ui,
-            Change::Mono => self.use_alternate = !self.use_alternate,
-            Change::TimelineCurve => self.timeline_curve = !self.timeline_curve,
-            Change::Reset => *self = Self::new(self.alternate_mono),
-        }
-        true
     }
 }
 

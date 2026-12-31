@@ -26,7 +26,7 @@ fn keyboard_and_queued_activation_respect_the_latest_availability() {
 #[test]
 fn region_cycle_is_reversible_and_sliders_clamp_without_wraparound() {
     let mut sample = Sample::new(Appearance::default());
-    let order = [Setting(Change::Theme), Width, Position];
+    let order = [Setting(AppearanceSetting::Theme), Width, Position];
     for i in 0..order.len() {
         assert_eq!(
             sample.key(order[i], "f6", false),
@@ -82,11 +82,11 @@ fn the_matrix_preserves_local_state_identity_and_exactly_one_action_per_submissi
                     }
                     sample.activate(Width);
                 }
-                sample.activate(Setting(Change::Language));
+                sample.activate(Setting(AppearanceSetting::Language));
             }
-            sample.activate(Setting(Change::Size));
+            sample.activate(Setting(AppearanceSetting::Size));
         }
-        sample.activate(Setting(Change::Theme));
+        sample.activate(Setting(AppearanceSetting::Theme));
     }
     assert_eq!(count, 288);
     assert!(sample.activate(Reset));

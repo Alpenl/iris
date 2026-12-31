@@ -76,10 +76,7 @@ COMMON = r"""
     function Open-Cuts($intro, $credits, $undo) {
         $start = Get-IrisFocus 'open-palette' '命令面板' $true
         Invoke-IrisButton $start
-        $commands = Get-ProfileDialog '命令面板'
-        $settings = Get-ProfileResult $commands 'open_settings' 'palette-open_settings' '打开设置'
-        Invoke-IrisButton $settings
-        $page = Get-ProfileDialog '设置'
+        $page = Get-ProfileDialog '命令面板'
         $field = Get-ProfileSearch $page
         Test-IrisText $field '本目录'
         Read-Cuts $page $intro $credits $undo
@@ -87,10 +84,7 @@ COMMON = r"""
     }
 
     function Close-Cuts($page) {
-        $back = Get-IrisFocus 'palette-back' '返回' $true $page
-        Invoke-IrisButton $back
-        $commands = Get-ProfileDialog '命令面板'
-        $close = Get-IrisFocus 'palette-back' '关闭' $true $commands
+        $close = Get-IrisFocus 'palette-back' '关闭' $true $page
         Invoke-IrisButton $close
         $null = Get-ProfileReturn
     }
@@ -132,7 +126,7 @@ COMMON = r"""
         if ($cancel) {
             $old = (Find-IrisNode 'palette-apply' $review).GetCurrentPattern($invoke)
             Invoke-IrisButton $dismiss
-            $page = Get-ProfileDialog '设置'
+            $page = Get-ProfileDialog '命令面板'
             $null = Get-IrisFocus $id $label $false $page
             Test-IrisRetired 'apply' { $old.Invoke() }
             Read-Cuts $page $intro $credits $undo
@@ -292,15 +286,10 @@ def validate(pid, stage, output):
     def settings(intro, credits, undo=False):
         button("open-palette", "命令面板")
         dialog("命令面板")
-        search("open_settings")
-        button("palette-open_settings", "打开设置")
-        dialog("设置")
         search("本目录")
         choices(intro, credits, undo)
 
     def close():
-        button("palette-back", "返回")
-        dialog("命令面板")
         button("palette-back", "关闭")
         button("open-palette", "命令面板")
 
@@ -316,7 +305,7 @@ def validate(pid, stage, output):
                f"|片头　{before[0]} 秒 → {after[0]} 秒|片尾倒数　{before[1]} 秒 → {after[1]} 秒")
         button("palette-cancel", "取消")
         if cancel:
-            dialog("设置")
+            dialog("命令面板")
             button("folder-skip-" + key, name)
             expect("retired apply rejected")
             choices(*before, undo)

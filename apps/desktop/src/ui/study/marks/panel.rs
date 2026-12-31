@@ -473,7 +473,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Button, Edit};
-    use crate::ui::kit::Change;
     use std::collections::HashSet;
 
     #[test]
@@ -485,8 +484,7 @@ mod tests {
         let controls = Button::choices(false, true);
         assert_eq!(controls.len(), 19);
         let zh = Appearance::default();
-        let mut en = zh;
-        assert!(en.apply(Change::Language));
+        let en = zh.with_english(true);
         for rejected in [false, true] {
             let mut ids = HashSet::new();
             for button in &controls {

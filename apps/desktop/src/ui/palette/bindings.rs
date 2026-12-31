@@ -241,11 +241,11 @@ mod tests {
         let change = map
             .edit_gesture(Video, Gesture::Middle, Some(GestureAction::Fullscreen))
             .unwrap();
-        let mut a = Appearance::default();
+        let a = Appearance::default();
         let summary = Review::new(&map, &change, None, a).text(a);
         assert!(summary.contains("1 项冲突"));
         assert!(summary.contains("视频 · 鼠标中键") && summary.contains("切换静音 → 切换全屏"));
-        a.apply(crate::ui::kit::Change::Language);
+        let a = a.with_english(true);
         let summary = Review::new(&map, &change, None, a).text(a);
         assert!(
             summary.contains("1 conflict") && summary.contains("Toggle mute → Toggle fullscreen")
@@ -265,8 +265,7 @@ mod tests {
         assert!(summary.contains("PotPlayer"));
         assert!(summary.contains("媒体信息") && summary.contains("tab"));
         assert!(summary.contains("切换画面比例") && summary.contains("f6"));
-        let mut a = Appearance::default();
-        a.apply(crate::ui::kit::Change::Language);
+        let a = Appearance::default().with_english(true);
         let localized = Review::new(&current, &candidate, None, a).text(a);
         assert!(localized.contains(ToggleInfo.en()) && localized.contains("tab"));
         assert!(localized.contains(CycleAspect.en()) && localized.contains("f6"));

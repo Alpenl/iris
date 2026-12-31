@@ -102,7 +102,7 @@ class Observations(unittest.TestCase):
             self.assertIn("Active($handle, $player.Id)", code)
             self.assertNotRegex(code, r"(?i)SendKeys|Clipboard|WebRequest|Start-Process|SetForegroundWindow")
             actions = set(re.findall(r"Invoke-Feedback '([^']+)'", code))
-            self.assertEqual(actions, {"settings", "palette-guide", "palette-feedback",
+            self.assertEqual(actions, {"open-palette", "palette-guide", "palette-feedback",
                                        "feedback-errors", "feedback-privacy"})
             if stage == "off":
                 self.assertIn("disabled=True toggle=Off", code)

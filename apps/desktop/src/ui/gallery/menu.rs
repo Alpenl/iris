@@ -262,7 +262,11 @@ impl Desktop {
         // The next panel remembers the current focus as the place to return to.
         self.dismiss_gallery_menu(window, cx);
         match item {
-            Item::Mode(mode) => self.player.set_playback_mode(mode),
+            Item::Mode(mode) => {
+                self.player.set_playback_mode(mode);
+                let value = crate::ui::windows::playback_mode_to_str(mode);
+                self.save_preference(iris_data::config::Change::EndBehavior(value.to_owned()), cx);
+            }
             Item::Open(command) => {
                 self.execute_command(command, self.command_owner(), window, cx);
             }

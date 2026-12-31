@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::kit::Change;
 use iris_app::Player;
 
 fn open() -> (Player, Colors, Target, State) {
@@ -180,8 +179,7 @@ fn numeric_inputs_and_labels_cover_the_same_four_signed_axes() {
     assert_eq!(Axis::key("left", -100, false), Some(-100));
     assert_eq!(Axis::key("left", 65, false), Some(64));
     assert_eq!(Axis::key("tab", 40, false), None);
-    let mut en = Appearance::default();
-    en.apply(Change::Language);
+    let en = Appearance::default().with_english(true);
     let mut ids = std::collections::BTreeSet::new();
     for choice in Choice::ALL {
         assert!(ids.insert(choice.id()));

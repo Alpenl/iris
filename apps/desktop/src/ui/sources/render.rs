@@ -1674,14 +1674,13 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{kit::Change, sources::AuthMode};
+    use crate::ui::sources::AuthMode;
     use iris_plugin_host::webdav::{Error, WebDavAuth};
 
     #[test]
     fn sources_messages_and_warnings_preserve_chinese_defaults_and_localize_to_english() {
         let zh = Appearance::default();
-        let mut en = Appearance::default();
-        en.apply(Change::Language);
+        let en = Appearance::default().with_english(true);
         assert!(!zh.english() && en.english());
 
         // Preserve default Chinese strings expected by existing probes.
@@ -1781,8 +1780,7 @@ mod tests {
     #[test]
     fn webdav_selected_files_route_non_media_through_viewers_without_pdf_bypass() {
         let zh = Appearance::default();
-        let mut en = Appearance::default();
-        en.apply(Change::Language);
+        let en = Appearance::default().with_english(true);
 
         // Verify the unified viewer review action label is localized cleanly.
         assert_eq!(

@@ -584,8 +584,7 @@ mod tests {
     #[test]
     fn lyrics_labels_preserve_default_chinese_and_provide_english() {
         let zh = crate::ui::kit::Appearance::default();
-        let mut en = zh;
-        en.apply(crate::ui::kit::Change::Language);
+        let en = zh.with_english(true);
 
         assert_eq!(
             empty_lyrics_label(zh, true, false),

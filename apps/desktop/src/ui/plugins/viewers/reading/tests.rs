@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::kit::Change;
 use iris_base::fs_util::FileStamp;
 use std::{collections::HashSet, fs};
 
@@ -126,8 +125,7 @@ fn find_reveals_exact_offsets_in_a_passage_and_reports_the_character_index() {
     assert_eq!(view.sections.index(), Some(1));
     assert_eq!(view.viewport.anchor().unwrap().byte, 12);
     let zh = Appearance::default();
-    let mut en = zh;
-    assert!(en.apply(Change::Language));
+    let en = zh.with_english(true);
     let label = view.hit_label(text, hit, zh).unwrap();
     assert!(label.contains("第 2 / 3 处") && label.contains("第 2 段，第 3 个字符"));
     assert!(
@@ -349,8 +347,7 @@ fn reading_never_supplies_a_page_key_or_exports_a_source_grant() {
         assert!(!source.contains(&Action::Read(control)));
     }
     let zh = Appearance::default();
-    let mut en = zh;
-    assert!(en.apply(Change::Language));
+    let en = zh.with_english(true);
     let mut ids = HashSet::new();
     for action in local {
         assert!(action.locator(Some(&page)).is_err());

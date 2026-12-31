@@ -188,7 +188,7 @@ class WindowsUIATests(unittest.TestCase):
         self.assertEqual(code.count("PostMessageW(hwnd,"), 5)
         for expected in ["GetForegroundWindow() == hwnd", "GetWindowThreadProcessId(hwnd, out owner)",
                          "GetClientRect(hwnd, out current)", "owner == pid", "rect.bottom < 320",
-                         "Send-IrisKey 37", "Test-IrisRetired 'conflict'", "主题 OLED",
+                         "Send-IrisKey 37", "Test-IrisRetired 'conflict'",
                          "单击画面    播放或暂停 → 未设置", "双击画面    切换全屏 → 打开命令面板（替换原手势）",
                          "Test-IrisRetired 'gesture'", "Test-IrisRange 'position'", "Wait-Iris 'advancing'",
                          "Get-ProfileResult", "Stop-Clip", "Click-Stage 1", "Click-Stage 2"]:
@@ -304,7 +304,6 @@ class WindowsUIATests(unittest.TestCase):
             self.assertEqual(expected.count("keymap picked 视频快捷键"), int(importing))
             self.assertEqual(expected.count("retired gesture rejected"), int(not importing))
             self.assertEqual(expected.count("retired conflict rejected"), int(not importing))
-            self.assertEqual(expected.count("text 主题 OLED"), int(not importing))
             self.assertEqual(expected.count("text 中键 切换静音"), int(importing))
             self.assertEqual(expected.count("palette-apply ControlType.Button 确认应用 focus=True"), 2 if importing else 3)
             probe._compare(73, "\n".join(rows), expected)

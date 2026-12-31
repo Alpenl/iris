@@ -39,10 +39,10 @@ pub(super) struct Speed {
 impl Default for Speed {
     fn default() -> Self {
         Self {
-            // A tenth per press, and three times the speed while held.
+            // Matches Preferences::default(): 0.10× per press, 2.0× while held.
             step: 2,
-            rate: 2,
-            right: false,
+            rate: 0,
+            right: true,
             direct: false,
             hold: Hold::default(),
             ramp: Ramp::default(),
@@ -102,6 +102,25 @@ impl Item {
 }
 
 impl Speed {
+    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
+        self.step = STEPS
+            .iter()
+            .position(|&s| s == prefs.speed_step as i16)
+            .unwrap_or(2);
+        match prefs.hold_speed {
+            0 => {
+                self.right = false;
+                if matches!(self.hold, Hold::Pending(_) | Hold::Active(Key::Right)) {
+                    self.disarm();
+                }
+            }
+            rate => {
+                self.right = true;
+                self.rate = RATES.iter().position(|&r| r == rate).unwrap_or(0);
+            }
+        }
+    }
+
     pub(super) fn step_points(&self) -> i16 {
         STEPS[self.step]
     }
@@ -454,14 +473,31 @@ impl Desktop {
                 self.perform(self.player.adjust_speed(step), cx);
             }
             Item::Rate(percent) => self.perform(Action::SpeedPercent(percent), cx),
-            Item::Step => self.speed.step = (self.speed.step + 1) % STEPS.len(),
-            Item::HoldRight => self.speed.right = !self.speed.right,
+            Item::Step => {
+                self.speed.step = (self.speed.step + 1) % STEPS.len();
+                let value = STEPS[self.speed.step] as u16;
+                self.save_preference(iris_data::config::Change::SpeedStep(value), cx);
+            }
+            Item::HoldRight => {
+                self.speed.right = !self.speed.right;
+                let value = if self.speed.right {
+                    RATES[self.speed.rate]
+                } else {
+                    0
+                };
+                self.save_preference(iris_data::config::Change::HoldSpeed(value), cx);
+            }
             Item::HoldDirect if self.boost_key(self.appearance).is_some() => {
                 self.dismiss_speed_menu(window, cx);
                 self.edit_speed_binding(window, cx);
             }
             Item::HoldDirect => self.speed.direct = !self.speed.direct,
-            Item::Boost => self.speed.rate = (self.speed.rate + 1) % RATES.len(),
+            Item::Boost => {
+                self.speed.rate = (self.speed.rate + 1) % RATES.len();
+                self.speed.right = true;
+                let value = RATES[self.speed.rate];
+                self.save_preference(iris_data::config::Change::HoldSpeed(value), cx);
+            }
             Item::Pitch => self.perform(
                 Action::PitchCorrection(!self.player.state().pitch_correction),
                 cx,
@@ -627,6 +663,11 @@ impl Desktop {
                         kit::segmented_pick(&options, t, move |index, _, cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 view.speed.step = index;
+                                let value = STEPS[index] as u16;
+                                view.save_preference(
+                                    iris_data::config::Change::SpeedStep(value),
+                                    cx,
+                                );
                                 cx.notify();
                             });
                         })
@@ -689,6 +730,12 @@ impl Desktop {
                         kit::segmented_pick(&options, t, move |index, _, cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 view.speed.rate = index;
+                                view.speed.right = true;
+                                let value = RATES[index];
+                                view.save_preference(
+                                    iris_data::config::Change::HoldSpeed(value),
+                                    cx,
+                                );
                                 cx.notify();
                             });
                         })
@@ -730,11 +777,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_defaults_are_a_tenth_per_press_and_three_times_while_held() {
+    fn the_defaults_are_a_tenth_per_press_and_two_times_while_held() {
         let speed = Speed::default();
         assert_eq!(speed.step_points(), 10);
-        assert_eq!(RATES[speed.rate], 300);
-        assert!(!speed.right && !speed.direct);
+        assert_eq!(RATES[speed.rate], 200);
+        assert!(speed.right && !speed.direct);
+
+        let mut prefs = iris_data::config::Preferences {
+            speed_step: 25,
+            hold_speed: 0,
+            ..Default::default()
+        };
+        let mut custom = Speed::default();
+        custom.apply_preferences(&prefs);
+        assert_eq!(custom.step_points(), 25);
+        assert!(!custom.right);
+
+        prefs.hold_speed = 300;
+        custom.apply_preferences(&prefs);
+        assert!(custom.right);
+        assert_eq!(RATES[custom.rate], 300);
     }
 
     #[test]

@@ -3,14 +3,17 @@
 use super::{
     Desktop,
     plugins::PluginCenter,
+    settings::{MainPanel, SettingsActions, SettingsState, SettingsWindow},
     window_placement::{self, LayoutState},
 };
 use crate::{platform, profile::ProfileClient, progress::History, startup};
 use futures::future::join_all;
 use gpui::{
-    App, AppContext, Context, Entity, Global, QuitMode, WeakEntity, Window, WindowId, WindowOptions,
+    App, AppContext, Context, Entity, Global, QuitMode, SharedString, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, px, size,
 };
 use iris_app::{LocalBatch, Phase};
+use iris_data::config::Preferences;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -33,12 +36,22 @@ mod restart;
 mod session;
 use playback::Playback;
 pub(super) use playback::configured_action;
-pub(super) use preferences::Edit as PlaybackEdit;
+pub(super) use preferences::{
+    TimelineVisibility, apply_appearance, capture_format_from_str, capture_format_to_str,
+    playback_mode_from_str, playback_mode_to_str, timeline_visibility_from_str,
+};
 pub(super) use reference::{Reference, ReferenceMode};
+
+struct SettingsHost {
+    handle: WindowHandle<SettingsWindow>,
+    mode: startup::Mode,
+    owner: WeakEntity<Desktop>,
+}
 
 #[derive(Default)]
 struct Windows {
     opening: usize,
+    preferences: Preferences,
     playback: Playback,
     edits: Option<preferences::Writes>,
     latest_playing: Option<iris_app::LoadId>,
@@ -52,12 +65,18 @@ struct Windows {
     fixture_session: Option<(u64, u64)>,
     history: Option<Rc<RefCell<History>>>,
     plugin_center: Option<Entity<PluginCenter>>,
+    settings: Option<SettingsHost>,
+    settings_opening: bool,
     // Native destruction can remove the GPUI root before the close observer
     // runs. Hold each owner only through its own worker's last join.
     owners: HashMap<WindowId, Entity<Desktop>>,
 }
 
 impl Global for Windows {}
+
+pub(super) fn ensure_history(mode: startup::Mode, cx: &mut App) -> Option<Rc<RefCell<History>>> {
+    Windows::ensure_history(mode, cx)
+}
 
 impl Desktop {
     pub(in crate::ui) fn repair_target(&self, cx: &App) -> Option<startup::safe::RepairTarget> {
@@ -279,8 +298,11 @@ pub fn launch(
                 .zip(profile.as_ref())
                 .filter(|(expected, client)| *expected == client.profile_id())
                 .map(|(id, client)| (id, client.session_id()));
+            let preferences = session.saved_preferences();
             let playback = session.playback();
-            let edits = session.editable_revision().map(preferences::Writes::new);
+            let edits = session
+                .editable_revision()
+                .map(|rev| preferences::Writes::new(rev, preferences.clone()));
             let history = profile
                 .clone()
                 .filter(|_| session.resume_playback())
@@ -329,6 +351,7 @@ pub fn launch(
             });
             cx.set_global(Windows {
                 startup,
+                preferences,
                 playback,
                 edits,
                 profile,
@@ -358,12 +381,19 @@ pub fn launch(
                 cx.set_global(platform::pdf::PdfEngine::default());
                 let windows = cx.global_mut::<Windows>();
                 windows.quitting = true;
+                let settings = windows.settings.take();
                 let failed = windows.cleanup_failed;
                 let history = windows.history.take();
                 windows.profile = None;
                 windows.edits = None;
                 let plugins = windows.plugin_center.take();
                 let owners = std::mem::take(&mut windows.owners);
+                if let Some(settings) = settings {
+                    let _ = settings.handle.update(cx, |view, window, cx| {
+                        view.forget_appearance(window, cx);
+                        window.remove_window();
+                    });
+                }
                 let tasks: Vec<_> = owners
                     .into_values()
                     .filter_map(|owner| owner.update(cx, Desktop::shutdown))
@@ -508,14 +538,47 @@ impl Windows {
     }
 
     fn open_forwarded(cx: &mut App, open: startup::forward::Open) {
-        let windows = cx.global::<Self>();
-        if windows.quitting
-            || !windows.owners.values().any(|owner| {
+        let (quitting, single_window, has_normal) = {
+            let windows = cx.global::<Self>();
+            let has_normal = windows.owners.values().any(|owner| {
                 let view = owner.read(cx);
                 view.mode == startup::Mode::Normal && view.player.phase() != Phase::Closed
-            })
-        {
+            });
+            (
+                windows.quitting,
+                windows.preferences.single_window,
+                has_normal,
+            )
+        };
+        if quitting || !has_normal {
             return;
+        }
+        if single_window {
+            let target = cx
+                .active_window()
+                .into_iter()
+                .chain(cx.windows())
+                .filter_map(|handle| handle.downcast::<Desktop>())
+                .find(|handle| {
+                    handle.read(cx).is_ok_and(|view| {
+                        view.mode == startup::Mode::Normal
+                            && view.reference.is_none()
+                            && view.player.phase() != Phase::Closed
+                    })
+                });
+            if let Some(target) = target {
+                let _ = target.update(cx, |view, window, cx| {
+                    if open.deliver(view.profile.clone(), |batch| {
+                        view.accept_inputs(batch, window, cx)
+                    }) {
+                        #[cfg(windows)]
+                        platform::request_foreground(window);
+                        #[cfg(not(windows))]
+                        window.activate_window();
+                    }
+                });
+                return;
+            }
         }
         // Do not replace a playing queue or guess a destination from focus.
         // The new regular window receives one pre-checked local batch.
@@ -570,13 +633,42 @@ impl Windows {
         }
         windows.opening += 1;
         let task = cx.open_window(options, move |window, cx| {
-            let normal = cx.global::<Self>().normal(mode);
-            let profile = normal.and_then(|w| w.profile.clone());
-            let history = normal.and_then(|w| w.history.clone());
-            let plugin_center = normal
-                .and_then(|w| w.plugin_center.clone())
-                .unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
-            let root = cx.new(|cx| Desktop::new(mode, profile, history, plugin_center, window, cx));
+            let (profile, history, plugin_center, preferences) = {
+                let windows = cx.global_mut::<Self>();
+                if let Some(normal) = windows.normal(mode) {
+                    if normal.preferences.resume_playback
+                        && normal.history.is_none()
+                        && let Some(client) = normal.profile.clone()
+                    {
+                        windows.history = Some(Rc::new(RefCell::new(History::new(client))));
+                    }
+                    let normal = windows.normal(mode).unwrap();
+                    let profile = normal.profile.clone();
+                    let history = normal
+                        .preferences
+                        .resume_playback
+                        .then(|| normal.history.clone())
+                        .flatten();
+                    let plugin_center = normal.plugin_center.clone();
+                    let preferences = normal.preferences.clone();
+                    (profile, history, plugin_center, preferences)
+                } else {
+                    (None, None, None, Preferences::default())
+                }
+            };
+            let plugin_center =
+                plugin_center.unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
+            let root = cx.new(|cx| {
+                Desktop::new(
+                    mode,
+                    preferences,
+                    profile,
+                    history,
+                    plugin_center,
+                    window,
+                    cx,
+                )
+            });
             let windows = cx.global_mut::<Self>();
             windows
                 .owners
@@ -626,7 +718,267 @@ impl Windows {
         .detach();
     }
 
+    pub(super) fn ensure_history(
+        mode: startup::Mode,
+        cx: &mut App,
+    ) -> Option<Rc<RefCell<History>>> {
+        let windows = cx.global_mut::<Self>();
+        if mode != startup::Mode::Normal || windows.quitting || !windows.preferences.resume_playback
+        {
+            return None;
+        }
+        if windows.history.is_none()
+            && let Some(client) = windows.profile.clone()
+        {
+            windows.history = Some(Rc::new(RefCell::new(History::new(client))));
+        }
+        windows.history.clone()
+    }
+
+    fn settings_state(
+        mode: startup::Mode,
+        owner: Option<&WeakEntity<Desktop>>,
+        notice: Option<SharedString>,
+        cx: &mut App,
+    ) -> SettingsState {
+        let base = super::kit::install_fonts(cx);
+        let alternate_mono = base
+            .has_alternate_mono()
+            .then(|| base.with_alternate_mono(true).mono());
+        if mode == startup::Mode::Normal {
+            let windows = cx.global::<Self>();
+            SettingsState {
+                preferences: windows.preferences.clone(),
+                persisted: windows.edits.is_some(),
+                notice,
+                alternate_mono,
+            }
+        } else {
+            let preferences = owner
+                .and_then(WeakEntity::upgrade)
+                .map(|entity| entity.read(cx).local_preferences.clone())
+                .unwrap_or_default();
+            SettingsState {
+                preferences,
+                persisted: false,
+                notice,
+                alternate_mono,
+            }
+        }
+    }
+
+    fn sync_settings_for(
+        mode: startup::Mode,
+        owner: Option<WeakEntity<Desktop>>,
+        notice: Option<SharedString>,
+        cx: &mut App,
+    ) {
+        let handle = {
+            let windows = cx.global::<Self>();
+            let Some(host) = windows.settings.as_ref() else {
+                return;
+            };
+            let matches = host.mode == mode
+                && (mode == startup::Mode::Normal
+                    || owner
+                        .as_ref()
+                        .is_some_and(|w| w.entity_id() == host.owner.entity_id()));
+            matches.then_some(host.handle)
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let state = Self::settings_state(mode, owner.as_ref(), notice, cx);
+        let title = if state.preferences.language == "en" {
+            "Settings"
+        } else {
+            "设置"
+        };
+        let _ = handle.update(cx, |view, window, cx| {
+            window.set_window_title(title);
+            view.sync(state, window, cx);
+        });
+    }
+
+    fn open_settings_window(mode: startup::Mode, owner: WeakEntity<Desktop>, cx: &mut App) {
+        let existing = {
+            let windows = cx.global_mut::<Self>();
+            if windows.quitting || windows.settings_opening {
+                return;
+            }
+            if let Some(host) = windows.settings.as_ref() {
+                let matches = host.mode == mode
+                    && (mode == startup::Mode::Normal
+                        || host.owner.entity_id() == owner.entity_id());
+                if matches {
+                    Some(Ok(host.handle))
+                } else {
+                    windows.settings.take().map(Err)
+                }
+            } else {
+                None
+            }
+        };
+        match existing {
+            Some(Ok(handle)) => {
+                Self::sync_settings_for(mode, Some(owner), None, cx);
+                let _ = handle.update(cx, |_, window, _| {
+                    #[cfg(windows)]
+                    platform::request_foreground(window);
+                    #[cfg(not(windows))]
+                    window.activate_window();
+                });
+                return;
+            }
+            Some(Err(stale)) => {
+                let _ = stale.handle.update(cx, |view, window, cx| {
+                    view.forget_appearance(window, cx);
+                    window.remove_window();
+                });
+            }
+            None => {}
+        }
+
+        let initial = Self::settings_state(mode, Some(&owner), None, cx);
+        let mut options = platform::options(cx);
+        options.window_bounds = Some(WindowBounds::centered(None, size(px(880.), px(660.)), cx));
+        options.window_min_size = Some(size(px(680.), px(480.)));
+        options.titlebar = Some(TitlebarOptions {
+            title: Some(
+                if initial.preferences.language == "en" {
+                    "Settings"
+                } else {
+                    "设置"
+                }
+                .into(),
+            ),
+            ..Default::default()
+        });
+        options.app_owns_titlebar_drag = false;
+
+        let save_owner = owner.clone();
+        let panel_owner = owner.clone();
+        let actions = SettingsActions {
+            save: Box::new(move |change, _, cx| {
+                Self::save_changes(mode, Some(save_owner.clone()), vec![change], cx);
+            }),
+            open_panel: Box::new(move |panel, _, cx| {
+                Self::open_main_panel(mode, panel_owner.clone(), panel, cx);
+            }),
+        };
+
+        cx.global_mut::<Self>().settings_opening = true;
+        let task = cx.open_window(options, move |window, cx| {
+            let root = cx.new(|cx| SettingsWindow::new(initial, actions, window, cx));
+            let weak = root.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| view.forget_appearance(window, cx));
+                true
+            });
+            root
+        });
+        cx.spawn(async move |cx| {
+            let result = task.await;
+            cx.update(|cx| {
+                let windows = cx.global_mut::<Self>();
+                windows.settings_opening = false;
+                match result {
+                    Ok(handle) if windows.quitting || windows.owners.is_empty() => {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.forget_appearance(window, cx);
+                            window.remove_window();
+                        });
+                    }
+                    Ok(handle) => {
+                        windows.settings = Some(SettingsHost {
+                            handle,
+                            mode,
+                            owner,
+                        });
+                        let _ = handle.update(cx, |_, window, _| {
+                            #[cfg(windows)]
+                            platform::request_foreground(window);
+                            #[cfg(not(windows))]
+                            window.activate_window();
+                        });
+                    }
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_main_panel(
+        mode: startup::Mode,
+        owner: WeakEntity<Desktop>,
+        panel: MainPanel,
+        cx: &mut App,
+    ) {
+        if cx.global::<Self>().quitting {
+            return;
+        }
+        let target = {
+            let owners = &cx.global::<Self>().owners;
+            let owner_id = owner.entity_id();
+            let matching_owner = cx
+                .windows()
+                .into_iter()
+                .filter_map(|h| h.downcast::<Desktop>())
+                .find(|handle| {
+                    owners
+                        .get(&handle.window_id())
+                        .is_some_and(|e| e.entity_id() == owner_id)
+                        && handle
+                            .read(cx)
+                            .is_ok_and(|v| v.mode == mode && v.player.phase() != Phase::Closed)
+                });
+            matching_owner.or_else(|| {
+                if mode != startup::Mode::Normal {
+                    return None;
+                }
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<Desktop>())
+                    .find(|handle| {
+                        handle.read(cx).is_ok_and(|v| {
+                            v.mode == startup::Mode::Normal
+                                && v.reference.is_none()
+                                && v.player.phase() != Phase::Closed
+                        })
+                    })
+            })
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let _ = target.update(cx, |view, window, cx| {
+            #[cfg(windows)]
+            platform::request_foreground(window);
+            #[cfg(not(windows))]
+            window.activate_window();
+            match panel {
+                MainPanel::Shortcuts => view.begin_shortcuts(window, cx),
+                MainPanel::Plugins => view.begin_plugins(window, cx),
+                MainPanel::Account => view.begin_account(window, cx),
+                MainPanel::Maintenance => view.begin_maintenance(window, cx),
+                MainPanel::Help => view.begin_help(window, cx),
+            }
+        });
+    }
+
     fn closed(cx: &mut App, id: WindowId) {
+        {
+            let windows = cx.global_mut::<Self>();
+            if windows
+                .settings
+                .as_ref()
+                .is_some_and(|host| host.handle.window_id() == id)
+            {
+                windows.settings = None;
+                return;
+            }
+        }
         let Some(owner) = cx.global::<Self>().owners.get(&id).cloned() else {
             return;
         };
@@ -646,9 +998,18 @@ impl Windows {
         .detach();
     }
 
-    fn quit_if_idle(cx: &App) {
-        let windows = cx.global::<Self>();
-        if windows.opening == 0 && windows.owners.is_empty() {
+    fn quit_if_idle(cx: &mut App) {
+        let should_quit = {
+            let windows = cx.global::<Self>();
+            windows.opening == 0 && windows.owners.is_empty()
+        };
+        if should_quit {
+            if let Some(settings) = cx.global_mut::<Self>().settings.take() {
+                let _ = settings.handle.update(cx, |view, window, cx| {
+                    view.forget_appearance(window, cx);
+                    window.remove_window();
+                });
+            }
             cx.quit();
         }
     }
@@ -660,6 +1021,15 @@ impl Desktop {
         self.history = None;
         self.profile = None;
         self.retiring.clone()
+    }
+
+    pub(in crate::ui) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
+        let mode = self.mode;
+        let owner = cx.weak_entity();
+        cx.defer(move |cx| Windows::open_settings_window(mode, owner, cx));
     }
 
     pub(super) fn new_window(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -745,21 +1115,59 @@ fn schedule_dev_snapshot(
         return;
     };
     let path = PathBuf::from(path);
-    let theme_steps: usize = std::env::var("IRIS_DEV_SNAPSHOT_THEME")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "0" | "graphite" => Some(0),
-            "1" | "oled" => Some(1),
-            "2" | "studio" | "warm-film" => Some(2),
-            "3" | "glacier" => Some(3),
-            "4" | "daylight" | "light" => Some(4),
-            "5" | "paper" | "warm-paper" => Some(5),
-            _ => None,
-        })
-        .unwrap_or(0);
+    let theme_id: Option<&'static str> =
+        std::env::var("IRIS_DEV_SNAPSHOT_THEME")
+            .ok()
+            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "graphite" => Some("graphite"),
+                "1" | "oled" => Some("oled"),
+                "2" | "studio" | "warm-film" => Some("studio"),
+                "3" | "glacier" => Some("glacier"),
+                "4" | "daylight" | "light" => Some("daylight"),
+                "5" | "paper" | "warm-paper" => Some("paper"),
+                _ => None,
+            });
     let english = std::env::var("IRIS_DEV_SNAPSHOT_LANG")
         .ok()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("en"));
+    let dock_style = std::env::var("IRIS_DEV_SNAPSHOT_DOCK")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "docked" => Some("docked"),
+            "floating" => Some("floating"),
+            _ => None,
+        });
+    let timeline_vis = std::env::var("IRIS_DEV_SNAPSHOT_TIMELINE")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Some("always"),
+            "hover" => Some("hover"),
+            "hidden" => Some("hidden"),
+            _ => None,
+        });
+    let sidebar_side = std::env::var("IRIS_DEV_SNAPSHOT_SIDEBAR")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some("left"),
+            "right" => Some("right"),
+            _ => None,
+        });
+    let settings_tab = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_TAB")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "general" => Some(super::settings::Category::General),
+            "appearance" => Some(super::settings::Category::Appearance),
+            "playback" => Some(super::settings::Category::Playback),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let settings_advanced =
+        std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED").is_ok_and(|v| v.trim() == "1");
+    let settings_query = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_QUERY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let settings_jump =
+        std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_JUMP").is_ok_and(|v| v.trim() == "1");
     let panel = std::env::var("IRIS_DEV_SNAPSHOT_PANEL")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase());
@@ -771,14 +1179,31 @@ fn schedule_dev_snapshot(
     let Some(handle) = window.window_handle().downcast::<Desktop>() else {
         return;
     };
-    if theme_steps > 0 || english {
+    if theme_id.is_some()
+        || english
+        || dock_style.is_some()
+        || timeline_vis.is_some()
+        || sidebar_side.is_some()
+    {
+        let mut prefs = cx.global::<Windows>().preferences.clone();
+        if let Some(theme) = theme_id {
+            prefs.theme = theme.to_owned();
+        }
+        if english {
+            prefs.language = "en".to_owned();
+        }
+        if let Some(dock) = dock_style {
+            prefs.dock_style = dock.to_owned();
+        }
+        if let Some(vis) = timeline_vis {
+            prefs.timeline_visibility = vis.to_owned();
+        }
+        if let Some(side) = sidebar_side {
+            prefs.sidebar_side = side.to_owned();
+        }
+        cx.global_mut::<Windows>().preferences = prefs.clone();
         root.update(cx, |view, cx| {
-            for _ in 0..theme_steps {
-                let _ = view.appearance.apply(super::kit::Change::Theme);
-            }
-            if english {
-                let _ = view.appearance.apply(super::kit::Change::Language);
-            }
+            view.apply_preferences(&prefs, None, cx);
             cx.notify();
         });
     }
@@ -786,38 +1211,84 @@ fn schedule_dev_snapshot(
         cx.background_executor()
             .timer(std::time::Duration::from_millis(delay_ms))
             .await;
+        let mut settings_capture = None;
         if let Some(panel_kind) = panel.as_deref() {
-            cx.update(|cx| {
-                let _ = handle.update(cx, |view, window, cx| match panel_kind {
-                    "palette" => view.begin_palette(false, window, cx),
-                    "settings" => view.begin_palette(true, window, cx),
-                    "help" => view.begin_help(window, cx),
-                    "gallery" => view.toggle_directory(window, cx),
-                    "more" => {
-                        let owner = view.media.as_ref().map(|media| media.id());
-                        view.show_more(owner, window, cx);
-                    }
-                    "feedback" => view.begin_feedback(window, cx),
-                    "plugins" => view.begin_plugins(window, cx),
-                    "sources" => view.begin_sources(window, cx),
-                    "feed" => view.begin_feed(window, cx),
-                    "notes" => view.begin_notes(window, cx),
-                    "details" => view.begin_details(window, cx),
-                    "study" => {
-                        let _ = view.begin_study(window, cx);
-                    }
-                    _ => {}
+            if panel_kind == "settings" {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |view, window, cx| view.open_settings(window, cx));
                 });
-            });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                let found = loop {
+                    let existing = cx.update(|cx| {
+                        cx.global::<Windows>()
+                            .settings
+                            .as_ref()
+                            .map(|host| host.handle)
+                    });
+                    if let Some(handle) = existing {
+                        break Some(handle);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(25))
+                        .await;
+                };
+                if let Some(settings_handle) = found {
+                    cx.update(|cx| {
+                        let _ = settings_handle.update(cx, |settings, window, cx| {
+                            settings.configure_snapshot(
+                                settings_tab,
+                                settings_advanced,
+                                settings_query.as_deref(),
+                                settings_jump,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                    settings_capture = Some(settings_handle);
+                }
+            } else {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |view, window, cx| match panel_kind {
+                        "palette" => view.begin_palette(window, cx),
+                        "help" => view.begin_help(window, cx),
+                        "gallery" => view.toggle_directory(window, cx),
+                        "more" => {
+                            let owner = view.media.as_ref().map(|media| media.id());
+                            view.show_more(owner, window, cx);
+                        }
+                        "feedback" => view.begin_feedback(window, cx),
+                        "plugins" => view.begin_plugins(window, cx),
+                        "sources" => view.begin_sources(window, cx),
+                        "feed" => view.begin_feed(window, cx),
+                        "notes" => view.begin_notes(window, cx),
+                        "details" => view.begin_details(window, cx),
+                        "study" => {
+                            let _ = view.begin_study(window, cx);
+                        }
+                        _ => {}
+                    });
+                });
+            }
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(180))
+                .timer(std::time::Duration::from_millis(220))
                 .await;
         }
         let started = cx.update(|cx| {
-            handle.update(cx, |_, window, _| {
-                window.refresh();
-                platform::capture_window_png(window, &path)
-            })
+            if let Some(settings_handle) = settings_capture {
+                settings_handle.update(cx, |_, window, _| {
+                    window.refresh();
+                    platform::capture_window_png(window, &path)
+                })
+            } else {
+                handle.update(cx, |_, window, _| {
+                    window.refresh();
+                    platform::capture_window_png(window, &path)
+                })
+            }
         });
         let result = match started {
             Ok(Ok(rx)) => {
@@ -847,7 +1318,15 @@ fn schedule_dev_snapshot(
             Err(err) => eprintln!("iris-snapshot: err {err}"),
         }
         if !keep_open {
-            let _ = cx.update(|cx| handle.update(cx, Desktop::request_close));
+            let _ = cx.update(|cx| {
+                if let Some(settings) = cx.global_mut::<Windows>().settings.take() {
+                    let _ = settings.handle.update(cx, |view, window, cx| {
+                        view.forget_appearance(window, cx);
+                        window.remove_window();
+                    });
+                }
+                handle.update(cx, Desktop::request_close)
+            });
         }
     })
     .detach();

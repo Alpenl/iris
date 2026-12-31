@@ -19,28 +19,26 @@ fn items(page: Page, content: Content, playing: bool, query: &str) -> Vec<Item> 
 #[test]
 fn ordinary_settings_and_search_reach_the_same_live_video_choices() {
     let entry = Item::Page(Page::Decode);
-    for page in [Page::Settings, Page::Commands] {
-        for query in [
-            "hwdec",
-            "硬件解码",
-            "软解",
-            "去隔行",
-            "deinterlace",
-            "反交错",
-        ] {
-            assert_eq!(items(page, Content::Video, true, query), [entry]);
-        }
-        for other in [
-            Content::Idle,
-            Content::Audio,
-            Content::Image,
-            Content::Document,
-        ] {
-            assert!(!items(page, other, true, "").contains(&entry));
-            assert!(items(Page::Decode, other, true, "").is_empty());
-        }
-        assert!(!items(page, Content::Video, false, "").contains(&entry));
+    for query in [
+        "hwdec",
+        "硬件解码",
+        "软解",
+        "去隔行",
+        "deinterlace",
+        "反交错",
+    ] {
+        assert_eq!(items(Page::Commands, Content::Video, true, query), [entry]);
     }
+    for other in [
+        Content::Idle,
+        Content::Audio,
+        Content::Image,
+        Content::Document,
+    ] {
+        assert!(!items(Page::Commands, other, true, "").contains(&entry));
+        assert!(items(Page::Decode, other, true, "").is_empty());
+    }
+    assert!(!items(Page::Commands, Content::Video, false, "").contains(&entry));
     assert_eq!(
         items(Page::Decode, Content::Video, true, ""),
         DecodeChoice::ALL.map(Item::Decode)
@@ -54,13 +52,12 @@ fn ordinary_settings_and_search_reach_the_same_live_video_choices() {
 
 #[test]
 fn switching_language_keeps_each_search_result_bound_to_the_same_video_control() {
-    use crate::ui::kit::Change;
     let map = Keymap::default();
     for english in [false, true] {
-        let mut menu = Menu::default();
-        if english {
-            menu.appearance.apply(Change::Language);
-        }
+        let menu = Menu {
+            appearance: Menu::default().appearance.with_english(english),
+            ..Menu::default()
+        };
         for (term, choice) in [
             ("硬解 auto", DecodeChoice::ALL[0]),
             ("software 软解", DecodeChoice::ALL[1]),

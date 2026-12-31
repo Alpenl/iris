@@ -1,5 +1,5 @@
 use super::{controls::Field, *};
-use crate::{profile::ProfileWorker, ui::kit::Change};
+use crate::profile::ProfileWorker;
 use futures::executor::block_on;
 use iris_app::{
     LocalBatch, LocalInput,
@@ -11,8 +11,7 @@ use iris_plugin_host::culling::{ColorLabel, Mark};
 #[test]
 fn cycles_preserve_the_other_fields_and_show_the_current_choice_in_both_languages() {
     let zh = Appearance::default();
-    let mut en = zh;
-    en.apply(Change::Language);
+    let en = zh.with_english(true);
     for (field, count) in [(Field::Rating, 7), (Field::Color, 9), (Field::Rejection, 3)] {
         let start = Criteria {
             rating: PhotoRatingFilter::Exact(4),

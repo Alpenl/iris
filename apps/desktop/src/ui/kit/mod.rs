@@ -46,7 +46,7 @@ pub(crate) use modal::{
 };
 #[allow(unused_imports)]
 pub(crate) use model::{
-    Appearance, BuiltinThemeInfo, Change, Colors, ControlState, Metrics, PanelBounds, UiSize,
+    Appearance, BuiltinThemeInfo, Colors, ControlState, Metrics, PanelBounds, UiSize,
     builtin_theme_id, builtin_themes, compact, panel_bounds,
 };
 #[allow(unused_imports)]

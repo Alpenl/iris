@@ -4,7 +4,7 @@
 mod oracle;
 
 use super::{MISSING_NAME, check_tree};
-use crate::{Appearance, Change, Control::*, Gallery, application, kit};
+use crate::{Appearance, AppearanceSetting, Control::*, Gallery, application, kit};
 use futures::{
     channel::oneshot,
     future::{self, Either},
@@ -78,7 +78,7 @@ async fn matrix(cx: &AsyncApp, appearance: Appearance) -> Result<()> {
 
 fn enable(view: &mut Gallery) -> Result<()> {
     if !view.sample.appearance.english() {
-        view.sample.activate(Setting(Change::Language));
+        view.sample.activate(Setting(AppearanceSetting::Language));
     }
     view.sample.activate(Account);
     view.sample.activate(Granted);

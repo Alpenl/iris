@@ -39,11 +39,11 @@ public static bool OwnedTransition(int pid) {
 
 COMMON = r"""
     function Invoke-Feedback($id, $label, $tab = $false) {
-        if ($id -cnotin 'settings', 'palette-guide', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
+        if ($id -cnotin 'open-palette', 'palette-guide', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
             'feedback-help', 'feedback-save', 'feedback-replace', 'feedback-preview', 'feedback-edit',
             'feedback-delete', 'feedback-restore', 'feedback-errors', 'feedback-privacy',
-            'feedback-pause-errors', 'feedback-resume-errors', 'open-palette', 'palette-new_window') { throw 'unsafe action' }
-        if ($privateMode -and $id -cnotin 'settings', 'palette-guide', 'palette-feedback', 'feedback-errors',
+            'feedback-pause-errors', 'feedback-resume-errors', 'palette-new_window') { throw 'unsafe action' }
+        if ($privateMode -and $id -cnotin 'open-palette', 'palette-guide', 'palette-feedback', 'feedback-errors',
             'feedback-preview') { throw 'private action' }
         if ($tab) { $button = Get-IrisTab $id $label }
         else { $button = Get-IrisFocus $id $label $true }
@@ -175,8 +175,8 @@ COMMON = r"""
     }
 
     function Open-Feedback($stored) {
-        Invoke-Feedback 'settings' '设置'
-        $field = Get-ProfileSearch (Get-ProfileDialog '设置')
+        Invoke-Feedback 'open-palette' '命令面板'
+        $field = Get-ProfileSearch (Get-ProfileDialog '命令面板')
         Test-IrisText $field 'getting started'
         Invoke-Feedback 'palette-guide' '帮助与入门'
         $guide = Get-ProfileDialog '帮助与入门'
@@ -203,7 +203,7 @@ COMMON = r"""
     }
 
     function Test-FeedbackReturn() {
-        $null = Get-IrisFocus 'settings' '设置' $false
+        $null = Get-IrisFocus 'open-palette' '命令面板' $false
         foreach ($id in 'feedback-dialog', 'feedback-field', 'feedback-body', 'palette-search', 'palette-feedback') {
             if (Find-IrisNode $id) { throw 'feedback still open' }
         }
@@ -513,9 +513,9 @@ def expected(stage):
     def review(actions):
         return page("反馈预览", "导出文字", "edit copy " + actions + "export")
 
-    help_button = button("settings", "设置")
+    help_button = button("open-palette", "命令面板")
     search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
-    open_page = [help_button, "dialog ControlType.Window 设置 background=hidden", search, "text getting started",
+    open_page = [help_button, "dialog ControlType.Window 命令面板 background=hidden", search, "text getting started",
                  button("palette-guide", "帮助与入门"),
                  "dialog ControlType.Window 帮助与入门 background=hidden",
                  search, "guide local navigation", button("palette-feedback", "离线反馈")]

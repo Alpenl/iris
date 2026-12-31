@@ -948,15 +948,6 @@ SHORTCUT_ACTIONS = r"""
     $null = Get-IrisFocus 'gesture-assign-toggle_playback' '播放或暂停' $false $entry
     Exit-Binding 'gesture-single_click_pause' $single
 
-    # The old theme filter stops matching. The same editor must receive focus
-    # before it can find the newly selected theme through the real hint.
-    $script:phase = 'theme'
-    $theme = Open-KeyPage 'appearance' 'palette-appearance' '外观'
-    $row = Get-ProfileResult $theme '主题 石墨模块' 'appearance-theme' '主题'
-    Invoke-IrisButton $row
-    $null = Get-ProfileResult $theme '主题 OLED' 'appearance-theme' '主题'
-    Close-KeyPage 'palette-appearance' '外观'
-
     $double = '视频 · 双击画面'
     foreach ($apply in $false, $true) {
         $script:phase = if ($apply) { 'double' } else { 'cancel' }
@@ -1409,10 +1400,6 @@ def shortcut_observations(*, importing):
         dialog(single)
         button("gesture-assign-toggle_playback", "播放或暂停")
         back("gesture-single_click_pause", single)
-        start(("appearance", "palette-appearance", "外观"))
-        for query in ("主题 石墨模块", "主题 OLED"):
-            result(query, "appearance-theme", "主题")
-        close("palette-appearance", "外观")
         for cancelled in (True, False):
             start()
             result("双击", "gesture-video_double_click", double)
@@ -1571,7 +1558,7 @@ def run(binary: Path, *, m2=False, local_accessibility=False, shortcuts=False, s
         if shortcut_import:
             print("Verified Windows scoped keymap import, audio isolation and local keyboard reset")
         else:
-            print("Verified Windows conflict cancellation, theme change and exclusive single and double clicks")
+            print("Verified Windows conflict cancellation and exclusive single and double clicks")
         return
     if local_accessibility:
         if m2:
@@ -1664,7 +1651,7 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True, help="Iris Next executable")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--m2", action="store_true", help="also verify Tab, volume, queue and chapters")
-    mode.add_argument("--shortcuts", action="store_true", help="check conflict cancellation, theme and mouse bindings")
+    mode.add_argument("--shortcuts", action="store_true", help="check conflict cancellation and mouse bindings")
     mode.add_argument("--shortcut-import", action="store_true", help="check a temporary video keymap via the owned picker")
     mode.add_argument("--local-accessibility", action="store_true",
                       help="verify guest diagnostics, offline feedback, restart and plugin controls (devtools)")

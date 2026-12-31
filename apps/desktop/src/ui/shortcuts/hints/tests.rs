@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::kit::Change;
 use iris_app::shortcuts::{Command::*, Content::*, Edit, Host, Scheme};
 
 fn edit(map: &mut Keymap, command: Command, content: Content, change: Edit<'_>) {
@@ -59,7 +58,7 @@ fn preview_cancellation_and_displacement_do_not_leave_stale_shortcuts() {
 #[test]
 fn interval_exposes_only_the_current_action_as_its_shortcut() {
     let mut map = Keymap::new(Host::Other, Scheme::Iris);
-    let mut a = Appearance::default();
+    let a = Appearance::default();
     edit(
         &mut map,
         CycleAbLoop,
@@ -81,7 +80,7 @@ fn interval_exposes_only_the_current_action_as_its_shortcut() {
     assert_eq!(clear_only.description.as_deref(), Some("清除 A-B 循环 F8"));
 
     edit(&mut map, ClearAbLoop, Video, Edit::Disable);
-    a.apply(Change::Language);
+    let a = a.with_english(true);
     let clear = button(&map, Video, ClearAbLoop, a);
     assert_eq!(clear.shortcut, None);
     assert_eq!(
@@ -95,7 +94,7 @@ fn interval_exposes_only_the_current_action_as_its_shortcut() {
 #[test]
 fn photo_help_follows_all_bindings_and_only_unclaimed_pan_directions() {
     let mut map = Keymap::new(Host::Other, Scheme::Iris);
-    let mut a = Appearance::default();
+    let a = Appearance::default();
     edit(&mut map, PhotoPeek, Image, Edit::Replace("f8"));
     edit(&mut map, PhotoPeek, Image, Edit::Add("shift-/"));
     edit(&mut map, ZoomOut, Image, Edit::Replace("up"));
@@ -108,7 +107,7 @@ fn photo_help_follows_all_bindings_and_only_unclaimed_pan_directions() {
     edit(&mut map, ZoomIn, Image, Edit::Replace("shift-down"));
     assert_eq!(photo_help(&map, false, a), None);
     edit(&mut map, PhotoPeek, Image, Edit::Reset);
-    a.apply(Change::Language);
+    let a = a.with_english(true);
     assert_eq!(
         photo_help(&map, false, a).as_deref(),
         Some("Hold Z to switch between actual size and fit.")

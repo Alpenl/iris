@@ -4,6 +4,7 @@ mod geometry;
 mod idle;
 mod storage;
 
+pub(in crate::ui) use storage::Policy;
 pub(crate) use storage::{Layout, LayoutState};
 
 use super::Desktop;
@@ -18,7 +19,7 @@ use gpui::{
 };
 use iris_app::{LoadId, Phase};
 use std::{rc::Rc, time::Duration};
-use storage::{Open, Policy};
+use storage::Open;
 
 fn rect(b: Bounds<Pixels>) -> Rect {
     Rect::new(
@@ -372,7 +373,7 @@ impl Desktop {
     fn chrome_height(&self) -> f32 {
         let t = self.appearance.tokens();
         f32::from(t.titlebar_h)
-            + super::timeline_height(t)
+            + self.effective_timeline_height(t)
             + f32::from(t.dock_h)
             + self.input_bar_height()
     }

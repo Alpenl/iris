@@ -195,9 +195,8 @@ mod tests {
     #[test]
     fn guest_help_names_the_actual_controls_in_both_languages() {
         use Command::*;
-        let mut en = Appearance::default();
-        en.apply(crate::ui::kit::Change::Language);
         let zh = Appearance::default();
+        let en = zh.with_english(true);
         for a in [zh, en] {
             let text = document(Storage::Written, a, true);
             for (command, page, pending) in [

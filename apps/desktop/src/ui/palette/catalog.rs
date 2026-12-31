@@ -1,14 +1,12 @@
 //! The same typed command and keymap supply labels, search and activation.
-use crate::ui::kit::{Appearance, Change};
+use crate::ui::kit::Appearance;
 use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
-use crate::ui::windows::{PlaybackEdit, ReferenceMode};
+use crate::ui::windows::ReferenceMode;
 use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Group, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Page {
     Commands,
-    Settings,
-    Appearance,
     Decode,
     Color,
     Account,
@@ -37,7 +35,6 @@ pub(super) enum Item {
     LocalRecording(bool),
     #[cfg(feature = "devtools")]
     Trial(crate::ui::account::trial::Choice),
-    Playback(PlaybackEdit),
     FolderSkip(crate::ui::skip::Edit),
     Reference(ReferenceMode),
     Notes,
@@ -47,7 +44,6 @@ pub(super) enum Item {
     Plugins,
     Sources,
     Feed,
-    Adjust(Change),
     Scheme(Scheme),
     AssignGesture(Option<GestureAction>),
     Record {
@@ -70,7 +66,6 @@ pub(super) struct Menu {
     #[cfg(feature = "devtools")]
     pub trial: bool,
     pub local_recording: Option<bool>,
-    pub playback: Option<[PlaybackEdit; 2]>,
     pub folder: Option<crate::ui::skip::Choices>,
 }
 
@@ -94,14 +89,12 @@ impl Menu {
                 self.trial && self.normal && self.profile && self.reference.is_none()
             }
             Item::LocalRecording(enabled) => self.local_recording == Some(!enabled),
-            Item::Playback(_) => self.normal && self.profile && self.playback.is_some(),
             Item::FolderSkip(_) => {
                 self.normal
                     && self.profile
                     && self.reference != Some(ReferenceMode::Preview)
                     && self.folder.is_some()
             }
-            Item::Adjust(change) => self.appearance.supports(change),
             _ => true,
         }
     }
@@ -197,8 +190,6 @@ impl Page {
         if a.english() {
             return match self {
                 Self::Commands => "Command palette".into(),
-                Self::Settings => "Settings".into(),
-                Self::Appearance => "Appearance".into(),
                 Self::Decode => "Decoding and deinterlacing".into(),
                 Self::Color => "Picture adjustments".into(),
                 Self::Account => "Account and sync".into(),
@@ -217,8 +208,6 @@ impl Page {
         }
         match self {
             Self::Commands => "命令面板".into(),
-            Self::Settings => "设置".into(),
-            Self::Appearance => "外观".into(),
             Self::Decode => "解码与隔行修复".into(),
             Self::Color => "画面调节".into(),
             Self::Account => "账号与同步".into(),
@@ -247,15 +236,11 @@ impl Item {
                 page.title(Appearance::default()),
                 match page {
                     Page::Commands => "command palette",
-                    Page::Settings => "settings preferences",
                     Page::Decode => {
                         "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 去隔行 反交错"
                     }
                     Page::Color => {
                         "video color colour brightness contrast saturation gamma 视频色彩 调色 亮度 对比度 饱和度 伽马"
-                    }
-                    Page::Appearance => {
-                        "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
                     }
                     Page::Account => {
                         "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权 diagnostics usage statistics automatic error reports 本机诊断 使用统计 自动错误摘要 清空错误计数"
@@ -294,7 +279,6 @@ impl Item {
             Self::Speed => ("播放速度设置".into(), "playback speed pitch 倍速 音调"),
             Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
             Self::Color(choice) => (choice.names().0.into(), choice.names().1),
-            Self::Playback(edit) => (edit.names().0.into(), edit.names().1),
             Self::FolderSkip(edit) => (
                 edit.label(false),
                 "skip intro outro credits folder 片头 片尾 跳过 文件夹",
@@ -341,7 +325,6 @@ impl Item {
             ),
             Self::Sources => ("浏览 WebDAV 来源".into(), "browse webdav source"),
             Self::Feed => ("浏览合成信息流".into(), "browse sample feed"),
-            Self::Adjust(change) => (change.names().0.into(), change.names().1),
             Self::Scheme(s) => (scheme_name(s).into(), s.id()),
             Self::AssignGesture(Some(action)) => (action.zh().into(), action.en()),
             Self::AssignGesture(None) => ("清除此手势".into(), "clear reset gesture"),
@@ -365,7 +348,6 @@ impl Item {
             Self::Speed => "Playback speed".into(),
             Self::Decode(choice) => choice.name(a).into(),
             Self::Color(choice) => choice.name(a).into(),
-            Self::Playback(edit) => a.label(edit.names().0, edit.names().2).into(),
             Self::FolderSkip(edit) => edit.label(true),
             Self::Reference(ReferenceMode::Play) => "New reference window".into(),
             Self::Reference(ReferenceMode::Preview) => "New silent preview window".into(),
@@ -383,7 +365,6 @@ impl Item {
             Self::PhotoMarks => "Current photo rating and color label".into(),
             Self::Sources => "Browse WebDAV sources".into(),
             Self::Feed => "Browse sample feed".into(),
-            Self::Adjust(change) => a.title(change).into(),
             Self::Scheme(s) => scheme_name(s).into(),
             Self::AssignGesture(Some(action)) => action.en().into(),
             Self::AssignGesture(None) => "Clear this gesture".into(),
@@ -467,8 +448,6 @@ pub(super) fn candidate(
             }
         }
         (_, Item::Maintenance(topic)) => topic.hint(a.english()).into(),
-        (_, Item::Adjust(setting)) => a.value(setting).into(),
-        (_, Item::Playback(edit)) => edit.value(a.english()),
         (_, Item::Reference(ReferenceMode::Play)) => a
             .label(
                 "队列独立，随主窗关闭",
@@ -565,22 +544,6 @@ pub(super) fn section(page: Page, item: Item, a: Appearance) -> Option<&'static 
         }
         (Page::Commands, Item::Resume(_)) => a.label("续播", "Resume"),
         (Page::Commands, _) => a.label("设置", "Settings"),
-        (Page::Settings, Item::Page(Page::Repairs)) => return None,
-        (
-            Page::Settings,
-            Item::Speed
-            | Item::Audio
-            | Item::FolderSkip(_)
-            | Item::Playback(_)
-            | Item::Page(Page::Decode | Page::Color),
-        ) => a.label("播放", "Playback"),
-        (Page::Settings, Item::Page(Page::Schemes | Page::Keys(_))) => {
-            a.label("快捷键", "Shortcuts")
-        }
-        (Page::Settings, Item::Page(Page::Guide | Page::Maintenance) | Item::Feedback) => {
-            a.label("帮助", "Help")
-        }
-        (Page::Settings, _) => a.label("通用", "General"),
         (Page::Keys(_), Item::Page(Page::Gesture(..))) => a.label("鼠标手势", "Mouse gestures"),
         (Page::Keys(_), Item::Page(Page::Editor(_, cmd))) => group(cmd),
         _ => return None,
@@ -597,37 +560,9 @@ pub(super) fn results(
 ) -> Vec<Candidate> {
     use Command::{OpenFile, OpenFolder, OpenPalette, OpenSettings};
     let mut items = Vec::new();
-    if menu.repair && matches!(page, Page::Commands | Page::Settings | Page::Maintenance) {
+    if menu.repair && matches!(page, Page::Commands | Page::Maintenance) {
         items.push(Item::Page(Page::Repairs));
     }
-    let settings = |items: &mut Vec<Item>| {
-        if available(Command::TogglePause) {
-            items.extend([Item::Speed, Item::Audio]);
-            if content == Content::Video {
-                items.extend([Item::Page(Page::Decode), Item::Page(Page::Color)]);
-                if let Some(folder) = menu.folder {
-                    items.extend(folder.edits().map(Item::FolderSkip));
-                }
-            }
-        }
-        if let Some(playback) = menu.playback {
-            items.extend(playback.map(Item::Playback));
-        }
-        items.extend([
-            Item::Page(Page::Appearance),
-            Item::Page(Page::Account),
-            Item::Plugins,
-        ]);
-        if page == Page::Settings && available(Command::TogglePrivacyMode) {
-            items.push(Item::Run(Command::TogglePrivacyMode));
-        }
-        items.push(Item::Page(Page::Schemes));
-        items.extend(Content::ALL.map(|scope| Item::Page(Page::Keys(scope))));
-        items.extend([Item::Page(Page::Guide), Item::Feedback]);
-        if !query.trim().is_empty() {
-            items.push(Item::Page(Page::Maintenance));
-        }
-    };
     match page {
         Page::Commands => {
             items.extend(
@@ -652,10 +587,26 @@ pub(super) fn results(
             let rest =
                 grouped(|cmd| !PRIMARY.contains(&cmd) && cmd != OpenPalette && available(cmd));
             items.extend(rest.into_iter().map(Item::Run));
-            settings(&mut items);
+            if available(Command::TogglePause) {
+                items.extend([Item::Speed, Item::Audio]);
+                if content == Content::Video {
+                    items.extend([Item::Page(Page::Decode), Item::Page(Page::Color)]);
+                    if let Some(folder) = menu.folder {
+                        items.extend(folder.edits().map(Item::FolderSkip));
+                    }
+                }
+            }
+            items.extend([
+                Item::Page(Page::Account),
+                Item::Plugins,
+                Item::Page(Page::Schemes),
+            ]);
+            items.extend(Content::ALL.map(|scope| Item::Page(Page::Keys(scope))));
+            items.extend([Item::Page(Page::Guide), Item::Feedback]);
+            if !query.trim().is_empty() {
+                items.push(Item::Page(Page::Maintenance));
+            }
         }
-        Page::Settings => settings(&mut items),
-        Page::Appearance => items.extend(Change::ALL.map(Item::Adjust)),
         Page::Decode => {
             if content == Content::Video && available(Command::TogglePause) {
                 items.extend(DecodeChoice::ALL.map(Item::Decode));
@@ -787,20 +738,30 @@ mod tests {
     #[test]
     fn privacy_command_opens_a_new_window_and_respects_the_live_route() {
         let map = Keymap::default();
-        for page in [Page::Commands, Page::Settings] {
-            for query in ["新建隐私窗口", "private window", "隐私模式"] {
-                let rows = results(Menu::default(), page, Content::Idle, &map, query, |cmd| {
-                    cmd == Command::TogglePrivacyMode
-                });
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].item, Item::Run(Command::TogglePrivacyMode));
-                assert_eq!(rows[0].name, "新建隐私窗口");
-                assert!(!rows[0].hint.is_empty());
-                assert!(
-                    results(Menu::default(), page, Content::Idle, &map, query, |_| false)
-                        .is_empty()
-                );
-            }
+        for query in ["新建隐私窗口", "private window", "隐私模式"] {
+            let rows = results(
+                Menu::default(),
+                Page::Commands,
+                Content::Idle,
+                &map,
+                query,
+                |cmd| cmd == Command::TogglePrivacyMode,
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].item, Item::Run(Command::TogglePrivacyMode));
+            assert_eq!(rows[0].name, "新建隐私窗口");
+            assert!(!rows[0].hint.is_empty());
+            assert!(
+                results(
+                    Menu::default(),
+                    Page::Commands,
+                    Content::Idle,
+                    &map,
+                    query,
+                    |_| false
+                )
+                .is_empty()
+            );
         }
     }
 
@@ -960,8 +921,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(!entries(Page::Commands).contains(&Item::Speed));
-        assert!(!entries(Page::Settings).contains(&Item::Audio));
-        assert!(entries(Page::Settings).contains(&Item::Page(Page::Guide)));
+        assert!(!entries(Page::Commands).contains(&Item::Audio));
+        assert!(entries(Page::Commands).contains(&Item::Page(Page::Guide)));
         assert!(entries(Page::Guide).contains(&Item::Feedback));
         assert!(entries(Page::Guide).contains(&Item::Run(Command::OpenFolder)));
         assert!(!entries(Page::Commands).contains(&Item::Run(Command::NextHighlight)));
@@ -1057,8 +1018,15 @@ mod tests {
     #[test]
     fn guest_page_only_links_available_local_commands_and_offline_feedback() {
         let map = Keymap::default();
-        for (page, query) in [(Page::Commands, "guest sync"), (Page::Settings, "账号")] {
-            let rows = results(Menu::default(), page, Content::Idle, &map, query, |_| false);
+        for query in ["guest sync", "账号"] {
+            let rows = results(
+                Menu::default(),
+                Page::Commands,
+                Content::Idle,
+                &map,
+                query,
+                |_| false,
+            );
             assert!(rows.iter().any(|r| r.item == Item::Page(Page::Account)));
         }
         let rows = results(
@@ -1083,7 +1051,7 @@ mod tests {
             ..Menu::default()
         };
         for query in ["google", "GitHub", "私库", "来源授权"] {
-            let rows = results(menu, Page::Settings, Content::Idle, &map, query, |_| false);
+            let rows = results(menu, Page::Commands, Content::Idle, &map, query, |_| false);
             let account = rows
                 .iter()
                 .find(|row| row.item == Item::Page(Page::Account))
@@ -1219,7 +1187,7 @@ mod tests {
         let map = Keymap::default();
         let pages = results(
             Menu::default(),
-            Page::Settings,
+            Page::Commands,
             Content::Idle,
             &map,
             "",
@@ -1253,7 +1221,7 @@ mod tests {
             profile: true,
             ..Menu::default()
         };
-        let pages = [Page::Commands, Page::Settings]
+        let pages = [Page::Commands]
             .into_iter()
             .chain(Content::ALL.map(Page::Keys));
         for page in pages {
@@ -1295,26 +1263,25 @@ mod tests {
     }
 
     #[test]
-    fn appearance_search_stays_bilingual_after_switching_and_rejects_missing_fonts() {
+    fn palette_search_stays_bilingual_after_switching_language() {
         let map = Keymap::default();
-        let mut menu = Menu::default();
-        assert!(!menu.permits(Item::Adjust(Change::Mono)));
-        menu.appearance = Appearance::new(Some("Test Mono"));
-        menu.appearance.apply(Change::Language);
+        let menu = Menu {
+            appearance: Appearance::new(Some("Test Mono")).with_english(true),
+            ..Menu::default()
+        };
+        assert_eq!(Page::Account.title(menu.appearance), "Account and sync");
         let rows = results(
             menu,
-            Page::Appearance,
+            Page::Commands,
             Content::Idle,
             &map,
-            "主题 theme",
+            "账号 sync",
             |_| false,
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "Theme");
-        assert_eq!(rows[0].hint, "Graphite Modular");
-        assert_eq!(Page::Account.title(menu.appearance), "Account and sync");
-        let rows = results(menu, Page::Appearance, Content::Idle, &map, "", |_| false);
-        assert_eq!(rows.len(), Change::ALL.len());
+        assert_eq!(rows[0].item, Item::Page(Page::Account));
+        assert_eq!(rows[0].name, "Account and sync");
+        assert_eq!(rows[0].hint, "Guest · Sign-in unavailable");
     }
 
     #[test]

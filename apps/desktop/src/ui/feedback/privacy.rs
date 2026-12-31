@@ -234,8 +234,7 @@ mod tests {
 
     #[test]
     fn english_diagnostics_explain_the_window_and_do_not_offer_a_recipient() {
-        let mut a = Appearance::default();
-        a.apply(crate::ui::kit::Change::Language);
+        let a = Appearance::default().with_english(true);
         let mut d = Diagnostics::new(Scope::Normal);
         d.record_error(Fault::Audio);
         let details = document(services(Mode::Normal, &d), a);

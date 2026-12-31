@@ -4,7 +4,7 @@ use crate::startup;
 use gpui::{Global, WindowId};
 use iris_data::{
     Profile,
-    config::{Change, Config, DeviceFile, Preferences, Revision},
+    config::{Config, DeviceFile, Preferences},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,12 +66,12 @@ pub(super) enum Open {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Policy {
-    pub open: Open,
-    pub fit: bool,
-    pub frameless: bool,
-    pub pin: Pin,
-    pub hide: Duration,
+pub(in crate::ui) struct Policy {
+    pub(super) open: Open,
+    pub(super) fit: bool,
+    pub(super) frameless: bool,
+    pub(super) pin: Pin,
+    pub(super) hide: Duration,
 }
 
 impl Default for Policy {
@@ -115,13 +115,11 @@ impl Policy {
 #[derive(Clone, Copy, Default)]
 struct Changes {
     pending: Option<Saved>,
-    pin_edit: Option<Pin>,
-    frameless_edit: Option<bool>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct LayoutState {
-    pub(super) policy: Policy,
+    pub(in crate::ui) policy: Policy,
     pub(super) original: Option<Saved>,
     active: Option<WindowId>,
     changes: Arc<Mutex<Changes>>,
@@ -133,28 +131,6 @@ pub(crate) struct LayoutState {
 impl Global for LayoutState {}
 
 impl LayoutState {
-    pub(super) fn edit_pin(&mut self, pin: Pin) {
-        if self.frozen {
-            return;
-        }
-        self.policy.pin = pin;
-        self.changes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pin_edit = Some(pin);
-    }
-
-    pub(super) fn edit_frameless(&mut self, on: bool) {
-        if self.frozen {
-            return;
-        }
-        self.policy.frameless = on;
-        self.changes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .frameless_edit = Some(on);
-    }
-
     pub(super) fn activate(&mut self, id: WindowId) {
         if self.writable && !self.frozen {
             self.active = Some(id);
@@ -179,7 +155,7 @@ impl LayoutState {
 /// This borrow outlives GPUI. A load error never creates a writable handle.
 pub(crate) struct Layout<'profile> {
     store: Option<DeviceFile<'profile>>,
-    base: Option<(u64, Revision)>,
+    session: Option<u64>,
     state: LayoutState,
 }
 
@@ -191,7 +167,7 @@ impl<'profile> Layout<'profile> {
     fn disabled() -> Self {
         Self {
             store: None,
-            base: None,
+            session: None,
             state: LayoutState::default(),
         }
     }
@@ -206,7 +182,7 @@ impl<'profile> Layout<'profile> {
             return Ok(Self::disabled());
         }
         let mut result = Self::disabled();
-        result.base = Some((profile.session_id(), config.revision()));
+        result.session = Some(profile.session_id());
         let prefs = config.preferences();
         result.state.policy = Policy::from(prefs);
         if prefs.remember_window_size {
@@ -237,7 +213,7 @@ impl<'profile> Layout<'profile> {
         profile: Option<&Profile>,
         config: Option<&mut Config<'_>>,
     ) -> io::Result<()> {
-        let Some((session, base)) = self.base else {
+        let Some(session) = self.session else {
             return Ok(());
         };
         if profile.is_none_or(|p| p.session_id() != session) {
@@ -252,19 +228,6 @@ impl<'profile> Layout<'profile> {
             .changes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut edits = Vec::new();
-        if let Some(pin) = changed.pin_edit {
-            let value = match pin {
-                Pin::Always => "always",
-                Pin::Never => "never",
-                Pin::WhilePlaying => "while_playing",
-            };
-            edits.push(Change::AlwaysOnTopMode(value.to_owned()));
-        }
-        edits.extend(changed.frameless_edit.map(Change::FramelessWindow));
-        if !edits.is_empty() {
-            config.commit(base, &edits)?;
-        }
         if config.preferences().remember_window_size
             && let Some(store) = &mut self.store
             && let Some(saved) = changed.pending
@@ -279,6 +242,7 @@ impl<'profile> Layout<'profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_data::config::Change;
 
     #[test]
     fn only_the_last_active_window_publishes_and_shutdown_cannot_steal_ownership() {
@@ -303,14 +267,10 @@ mod tests {
         };
         state.activate(a);
         state.remember(a, first);
-        state.edit_pin(Pin::Always);
-        state.edit_frameless(true);
         state.activate(b);
         state.remember(b, last);
         state.freeze();
         state.activate(a);
-        state.edit_pin(Pin::Never);
-        state.edit_frameless(false);
         state.remember(a, first);
         // A close or delayed resize on the selected window cannot move it either.
         state.remember(b, first);
@@ -320,8 +280,6 @@ mod tests {
         layout.finish(Some(&profile), Some(&mut config)).unwrap();
         let reopened = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
         assert_eq!(reopened.state().original, Some(last));
-        assert_eq!(reopened.state().policy.pin, Pin::Always);
-        assert!(reopened.state().policy.frameless);
         assert_eq!(config.preferences().seek_step, 10.);
     }
 
@@ -338,8 +296,7 @@ mod tests {
             startup::Mode::Probe,
         ] {
             let layout = Layout::open(mode, &profile, &config, true).unwrap();
-            let mut state = layout.state();
-            state.edit_pin(Pin::Always);
+            let state = layout.state();
             assert!(!state.writable);
             assert!(state.original.is_none());
             layout.finish(Some(&profile), Some(&mut config)).unwrap();
@@ -355,7 +312,6 @@ mod tests {
         let second = Profile::open(b.path(), iris_data::ProfileMode::Normal).unwrap();
         let mut config = Config::open(&first).unwrap();
         let layout = Layout::open(startup::Mode::Normal, &first, &config, false).unwrap();
-        layout.state().edit_pin(Pin::Always);
         assert_eq!(
             layout
                 .finish(Some(&second), Some(&mut config))
@@ -440,9 +396,7 @@ mod tests {
                 mode: Mode::Windowed,
             },
         );
-        state.edit_pin(Pin::Always);
         layout.finish(Some(&profile), Some(&mut config)).unwrap();
-        assert_eq!(config.preferences().always_on_top_mode, "always");
         assert_eq!(
             DeviceFile::layout(&profile)
                 .unwrap()

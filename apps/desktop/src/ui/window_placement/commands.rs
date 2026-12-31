@@ -193,6 +193,40 @@ impl Desktop {
         }
     }
 
+    pub(in crate::ui) fn apply_policy(
+        &mut self,
+        policy: super::Policy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.placement.policy;
+        self.placement.policy = policy;
+        if prev.pin != policy.pin
+            && let Err(message) = self
+                .placement
+                .pin
+                .set(window, policy.pin.wanted(self.placement.timed))
+        {
+            self.message = Some(message);
+        }
+        if prev.frameless != policy.frameless
+            && mode(window) == Mode::Windowed
+            && let Some((id, _)) = self.placement.source
+        {
+            let goal = if policy.frameless {
+                Goal::Scale(Scale::Current, id)
+            } else {
+                let mut frame = rect(window.bounds());
+                frame.h += self.chrome_height();
+                Goal::Bounds(frame)
+            };
+            self.place(goal, window, cx);
+        }
+        if prev.frameless != policy.frameless || prev.hide != policy.hide {
+            self.window_activity(window, cx);
+        }
+    }
+
     pub(in crate::ui) fn pinned(&self) -> bool {
         self.placement.policy.pin == Pin::Always
     }
@@ -221,9 +255,15 @@ impl Desktop {
             .pin
             .set(window, next.wanted(self.placement.timed))?;
         self.placement.policy.pin = next;
-        if self.mode == crate::startup::Mode::Normal {
-            cx.global_mut::<super::LayoutState>().edit_pin(next);
-        }
+        let value = match next {
+            Pin::Always => "always",
+            Pin::Never => "never",
+            Pin::WhilePlaying => "while_playing",
+        };
+        self.save_preference(
+            iris_data::config::Change::AlwaysOnTopMode(value.to_owned()),
+            cx,
+        );
         Ok(if next == Pin::Always {
             "此窗口已置顶"
         } else {
@@ -252,9 +292,14 @@ impl Desktop {
 
     /// Height that the controls take from the lower edge of the picture.
     pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
-        if self.chrome_over_picture(window) && !self.hide_chrome(window) {
+        if (self.chrome_over_picture(window) || self.dock_floating) && !self.hide_chrome(window) {
             let t = self.appearance.tokens();
-            crate::ui::timeline_height(t) + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP
+            let timeline = if self.timeline_visible(window) {
+                crate::ui::timeline_height(t)
+            } else {
+                0.
+            };
+            timeline + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP
         } else {
             0.
         }
@@ -263,9 +308,7 @@ impl Desktop {
     pub(in crate::ui) fn toggle_frameless(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.frameless();
         self.placement.policy.frameless = on;
-        if self.mode == crate::startup::Mode::Normal {
-            cx.global_mut::<super::LayoutState>().edit_frameless(on);
-        }
+        self.save_preference(iris_data::config::Change::FramelessWindow(on), cx);
         let a = self.appearance;
         self.message = Some(if !on {
             a.label("已恢复窗口边框", "Window frame restored")
@@ -401,11 +444,14 @@ impl Desktop {
         }
         let t = self.appearance.tokens();
         let y = f32::from(window.mouse_position().y);
+        let timeline = if self.timeline_visible(window) {
+            crate::ui::timeline_height(t)
+        } else {
+            0.
+        };
         !window.is_window_hovered()
             || (y > f32::from(t.titlebar_h) + self.input_bar_height()
-                && y < f32::from(window.viewport_size().height)
-                    - crate::ui::timeline_height(t)
-                    - f32::from(t.dock_h))
+                && y < f32::from(window.viewport_size().height) - timeline - f32::from(t.dock_h))
     }
 
     pub(in crate::ui) fn hide_chrome(&self, window: &Window) -> bool {

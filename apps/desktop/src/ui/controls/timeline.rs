@@ -86,6 +86,10 @@ impl Timeline {
     pub(super) fn pressing(&self) -> bool {
         self.scrub.pressed()
     }
+
+    pub(in crate::ui) fn active(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) || self.jump.is_focused(window) || self.pressing()
+    }
 }
 
 impl Desktop {

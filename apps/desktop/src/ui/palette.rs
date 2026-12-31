@@ -95,23 +95,24 @@ impl Palette {
 }
 
 impl Desktop {
-    pub(super) fn begin_palette(
-        &mut self,
-        settings: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let page = if settings {
-            Page::Settings
-        } else {
-            Page::Commands
-        };
-        self.start_palette(page, window, cx);
+    pub(super) fn begin_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Commands, window, cx);
     }
 
-    #[cfg(feature = "devtools")]
     pub(super) fn begin_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_palette(Page::Guide, window, cx);
+    }
+
+    pub(super) fn begin_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Schemes, window, cx);
+    }
+
+    pub(super) fn begin_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Account, window, cx);
+    }
+
+    pub(super) fn begin_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_palette(Page::Maintenance, window, cx);
     }
 
     pub(super) fn begin_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,7 +206,6 @@ impl Desktop {
     fn palette_menu(&self, cx: &Context<Self>) -> Menu {
         Menu {
             appearance: self.appearance,
-            playback: self.playback_choices(cx),
             folder: self.folder_choices(),
             normal: self.mode == crate::startup::Mode::Normal,
             repair: self.repair_target(cx).is_some(),
@@ -449,7 +449,6 @@ impl Desktop {
             Item::Page(Page::Repairs) => self.scan_repairs(window, cx),
             Item::Repair(index) => self.review_repair(index, window, cx),
             Item::Page(page) => self.palette_page(page, window, cx),
-            Item::Adjust(change) => self.apply_appearance(change, window, cx),
             Item::Decode(choice) => self.select_decode(choice, window, cx),
             Item::Color(choice) => self.select_color(choice, origin, window, cx),
             Item::Resume(choice) => {
@@ -486,10 +485,6 @@ impl Desktop {
                     cx.notify();
                 }
             },
-            Item::Playback(edit) => {
-                self.dismiss_palette(window, cx);
-                self.save_playback_choice(edit, window, cx);
-            }
             Item::Reference(mode) => {
                 self.dismiss_palette(window, cx);
                 if !self.new_reference(mode, window, cx) {
@@ -508,7 +503,10 @@ impl Desktop {
                 self.dismiss_palette(window, cx);
                 self.begin_feed(window, cx);
             }
-            Item::Run(Command::OpenSettings) => self.palette_page(Page::Settings, window, cx),
+            Item::Run(Command::OpenSettings) => {
+                self.dismiss_palette(window, cx);
+                self.open_settings(window, cx);
+            }
             Item::Import(scope) => self.pick_keymap(scope, false, window, cx),
             Item::Export(scope) => self.pick_keymap(scope, true, window, cx),
             Item::Scheme(_)
@@ -590,78 +588,6 @@ impl Desktop {
                 self.begin_plugins(window, cx);
             }
         }
-    }
-
-    /// A live size or language change must not remount the input, lose a
-    /// draft, or let a retained accessibility action refer to a different row.
-    pub(super) fn apply_appearance(
-        &mut self,
-        change: super::kit::Change,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.appearance.apply(change) {
-            return;
-        }
-        if change == super::kit::Change::Reset {
-            self.cancel_preview(cx);
-            self.restore_workspace(window, cx);
-        }
-        let language_changed = matches!(
-            change,
-            super::kit::Change::Language | super::kit::Change::Reset
-        );
-        if language_changed {
-            self.gallery
-                .update_playlist_language(self.appearance.english(), cx);
-        }
-        let menu = self.palette_menu(cx);
-        let Some(panel) = self
-            .palette
-            .as_mut()
-            .filter(|p| p.page == Page::Appearance && p.prompt.is_none())
-        else {
-            cx.notify();
-            return;
-        };
-        if language_changed {
-            panel.field.update(cx, |input, cx| {
-                input.draft.set_search_english(menu.appearance.english());
-                cx.notify();
-            });
-        }
-        let refreshed = results(
-            menu,
-            panel.page,
-            panel.nav.target.content,
-            &self.keymap,
-            &panel.query,
-            |_| false,
-        );
-        let mut previous = std::mem::take(&mut panel.rows);
-        let focused = previous
-            .iter()
-            .find(|row| row.focus.is_focused(window))
-            .map(|row| row.result.item);
-        panel.rows = refreshed
-            .into_iter()
-            .map(|result| {
-                let focus = previous
-                    .iter()
-                    .position(|row| row.result.item == result.item)
-                    .map(|index| previous.swap_remove(index).focus)
-                    .unwrap_or_else(|| cx.focus_handle());
-                Row { result, focus }
-            })
-            .collect();
-        if let Some(item) = focused {
-            if let Some(index) = panel.rows.iter().position(|row| row.result.item == item) {
-                panel.scroll.scroll_to_item(index);
-            } else {
-                window.focus(&panel.field.read(cx).focus.clone(), cx);
-            }
-        }
-        cx.notify();
     }
 
     pub(super) fn palette_key(

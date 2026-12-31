@@ -26,24 +26,13 @@ open-palette ControlType.Button 命令面板 focus=True
 SETTINGS = """\
 dialog ControlType.Window 命令面板 background=hidden
 palette-search ControlType.Edit 搜索命令和设置 focus=True
-text open_settings
-palette-open_settings ControlType.Button 打开设置 focus=True
-dialog ControlType.Window 设置 background=hidden
+text getting started
+palette-guide ControlType.Button 帮助与入门 focus=True
+dialog ControlType.Window 帮助与入门 background=hidden
 palette-search ControlType.Edit 搜索命令和设置 focus=True
-text appearance
-palette-appearance ControlType.Button 外观 focus=True
-dialog ControlType.Window 外观 background=hidden
-palette-search ControlType.Edit 搜索命令和设置 focus=True
-appearance-theme ControlType.Button 主题 focus=True
-appearance-size ControlType.Button 界面大小 focus=True
-appearance-language ControlType.Button 语言 focus=True
-dialog ControlType.Window 设置 background=hidden
-palette-appearance ControlType.Button 外观 focus=True
-retired appearance rejected
-palette-back ControlType.Button 返回 focus=True
 dialog ControlType.Window 命令面板 background=hidden
-palette-open_settings ControlType.Button 打开设置 focus=True
-retired settings rejected
+palette-guide ControlType.Button 帮助与入门 focus=True
+retired guide rejected
 retired query rejected
 query restored
 open-palette ControlType.Button 命令面板 focus=True
@@ -105,10 +94,9 @@ class ProfileUIATests(unittest.TestCase):
             ("private", "隐私窗口（实验）", "普通"), ("private", "隐私窗口只使用", "其他"),
             ("private", "0/25/40", "0/15/40"), ("save", "focus=True", "focus=False"),
             ("save", "background=hidden", "background=visible"),
-            ("save", "appearance-theme", "appearance-reset"),
-            ("save", "retired settings rejected", "retired settings accepted"),
+            ("save", "retired guide rejected", "retired guide accepted"),
             ("save", "ControlType.Edit", "ControlType.Text"),
-            ("save", "palette-open_settings", "palette-open_file"),
+            ("save", "palette-guide", "palette-open_file"),
             ("save", "plugins-refresh", "plugins-browse"),
         ):
             with self.subTest(stage=stage, before=before), self.assertRaises(RuntimeError):
@@ -132,8 +120,8 @@ class ProfileUIATests(unittest.TestCase):
         self.assertIn("Find-IrisNode 'plugins-examples'", script)
         self.assertNotIn("Invoke-IrisButton 'plugins-examples'", script)
         allowed = script.partition("function Invoke-ProfileButton")[2].partition("function Get-ProfileDialog")[0]
-        self.assertIn("'palette-appearance'", allowed)
-        self.assertNotRegex(allowed, r"'(plugins-browse|appearance-[^']+)'")
+        self.assertIn("'palette-guide'", allowed)
+        self.assertNotRegex(allowed, r"'(plugins-browse|palette-appearance|palette-open_settings|appearance-[^']+)'")
         self.assertNotRegex(script, r"(?i)Invoke-IrisButton .*browse|Send-IrisKey 13\b")
         with patch.object(probe.base, "UIA", "$window.CloseMainWindow()"):
             with self.assertRaises(RuntimeError):

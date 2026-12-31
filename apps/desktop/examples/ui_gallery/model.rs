@@ -1,10 +1,98 @@
 //! Local-only exercises. No player, network, clipboard or profile handles.
-use crate::kit::{Appearance, Change, ControlState};
+use crate::kit::{Appearance, ControlState, UiSize, builtin_themes};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceSetting {
+    Theme,
+    Size,
+    Language,
+    Font,
+    Mono,
+    TimelineCurve,
+    Reset,
+}
+
+impl AppearanceSetting {
+    pub const ALL: [Self; 7] = [
+        Self::Theme,
+        Self::Size,
+        Self::Language,
+        Self::Font,
+        Self::Mono,
+        Self::TimelineCurve,
+        Self::Reset,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Theme => "theme",
+            Self::Size => "size",
+            Self::Language => "language",
+            Self::Font => "ui-font",
+            Self::Mono => "mono-font",
+            Self::TimelineCurve => "timeline-style",
+            Self::Reset => "reset",
+        }
+    }
+
+    pub fn title(self, a: Appearance) -> &'static str {
+        let (zh, en) = match self {
+            Self::Theme => ("主题", "Theme"),
+            Self::Size => ("界面大小", "Interface size"),
+            Self::Language => ("语言", "Language"),
+            Self::Font => ("界面字体", "Interface font"),
+            Self::Mono => ("等宽字体", "Monospace font"),
+            Self::TimelineCurve => ("时间轴样式", "Timeline style"),
+            Self::Reset => ("恢复默认外观", "Reset appearance"),
+        };
+        a.label(zh, en)
+    }
+
+    pub fn value(self, a: Appearance) -> &'static str {
+        match self {
+            Self::Theme => a.theme_info().display_name(a.english()),
+            Self::Size => a.ui_size().display_name(a.english()),
+            Self::Language => a.label("简体中文", "English"),
+            Self::Font if a.system_ui() => a.label("系统字体", "System font"),
+            Self::Font => a.font(),
+            Self::Mono => a.mono(),
+            Self::TimelineCurve if a.timeline_curve() => {
+                a.label("高能（无数据时显示标准）", "Energy (standard without data)")
+            }
+            Self::TimelineCurve => a.label("标准", "Standard"),
+            Self::Reset => "",
+        }
+    }
+
+    pub fn supports(self, a: Appearance) -> bool {
+        self != Self::Mono || a.has_alternate_mono()
+    }
+
+    pub fn apply(self, a: &mut Appearance) -> bool {
+        if !self.supports(*a) {
+            return false;
+        }
+        *a = match self {
+            Self::Theme => {
+                let themes = builtin_themes();
+                let next = themes[(a.theme_index() + 1) % themes.len()].id;
+                a.with_theme(next).unwrap_or(*a)
+            }
+            Self::Size => a.with_size(UiSize::from_index((a.size_index() + 1) % UiSize::ALL.len())),
+            Self::Language => a.with_english(!a.english()),
+            Self::Font => a.with_system_ui(!a.system_ui()),
+            Self::Mono => a.with_alternate_mono(!a.alternate_mono()),
+            Self::TimelineCurve => a.with_timeline_curve(!a.timeline_curve()),
+            Self::Reset => a.reset(),
+        };
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Reset,
-    Setting(Change),
+    Setting(AppearanceSetting),
     Width,
     Floating,
     Account,
@@ -19,7 +107,7 @@ impl Control {
     pub fn all() -> Vec<Self> {
         use Control::*;
         std::iter::once(Reset)
-            .chain(Change::ALL.map(Setting))
+            .chain(AppearanceSetting::ALL.map(Setting))
             .chain([
                 Width, Floating, Account, Granted, Busy, Submit, Position, Mute,
             ])
@@ -96,7 +184,7 @@ impl Sample {
         let a = self.appearance;
         let mut state = ControlState::default();
         match control {
-            Setting(change) if !a.supports(change) => {
+            Setting(setting) if !setting.supports(a) => {
                 state.disabled = Some(a.label("未找到备用字体", "No alternate font"))
             }
             Account => state.selected = Some(self.account),
@@ -126,10 +214,9 @@ impl Sample {
         }
         match control {
             Reset => {
-                self.appearance.apply(Change::Reset);
-                *self = Self::new(self.appearance);
+                *self = Self::new(self.appearance.reset());
             }
-            Setting(change) => return self.appearance.apply(change),
+            Setting(setting) => return setting.apply(&mut self.appearance),
             Width => self.width = (self.width + 1) % WIDTHS.len(),
             Floating => self.floating = !self.floating,
             Account => self.account = !self.account,
@@ -150,7 +237,7 @@ impl Sample {
             "f6" => {
                 let region = (focus.region() + if reverse { 2 } else { 1 }) % 3;
                 Some(Key::Focus(
-                    [Setting(Change::Theme), Width, Position][region],
+                    [Setting(AppearanceSetting::Theme), Width, Position][region],
                 ))
             }
             "tab" => {

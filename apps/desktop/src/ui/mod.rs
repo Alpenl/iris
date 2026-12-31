@@ -41,6 +41,7 @@ mod progress_view;
 #[cfg(all(feature = "devtools", iris_native_video_probe))]
 mod seek_probe;
 mod semantic_control;
+mod settings;
 mod shortcuts;
 mod skip;
 mod sources;
@@ -52,6 +53,7 @@ mod video;
 mod window_placement;
 mod windows;
 mod workspaces;
+use window_placement::Policy;
 pub(crate) use window_placement::{Layout, LayoutState};
 
 pub use windows::launch;
@@ -94,6 +96,12 @@ pub(crate) struct Desktop {
     reference: Option<windows::Reference>,
     mode: startup::Mode,
     appearance: kit::Appearance,
+    local_preferences: iris_data::config::Preferences,
+    dock_floating: bool,
+    dock_hover: bool,
+    timeline_visibility: windows::TimelineVisibility,
+    hardware_decoding: bool,
+    hwdec_applied: Option<LoadId>,
     workspace: workspaces::Workspace,
     profile: Option<crate::profile::ProfileClient>,
     history: Option<Rc<RefCell<crate::progress::History>>>,
@@ -175,13 +183,27 @@ pub(crate) struct Desktop {
 impl Desktop {
     fn new(
         mode: startup::Mode,
+        preferences: iris_data::config::Preferences,
         profile: Option<crate::profile::ProfileClient>,
         history: Option<Rc<RefCell<crate::progress::History>>>,
         plugin_center: Entity<plugins::PluginCenter>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let appearance = kit::install_fonts(cx);
+        let base_appearance = kit::install_fonts(cx);
+        let appearance = windows::apply_appearance(base_appearance, &preferences);
+        let mut player = Player::default();
+        player.set_playback_mode(windows::playback_mode_from_str(&preferences.end_behavior));
+        let mut speed = speed::Speed::default();
+        speed.apply_preferences(&preferences);
+        let mut gallery = gallery::Gallery::new(cx);
+        gallery.apply_preferences(&preferences);
+        let mut details = details::Details::default();
+        details.apply_preferences(&preferences);
+        let dock_floating = preferences.dock_style == "floating";
+        let timeline_visibility =
+            windows::timeline_visibility_from_str(&preferences.timeline_visibility);
+        let hardware_decoding = preferences.hardware_decoding;
         let device_controls = devices::Controls::for_window(mode, profile.as_ref(), cx);
         let (keymap, route) = device_controls
             .as_ref()
@@ -233,6 +255,12 @@ impl Desktop {
             reference: None,
             mode,
             appearance,
+            local_preferences: preferences,
+            dock_floating,
+            dock_hover: false,
+            timeline_visibility,
+            hardware_decoding,
+            hwdec_applied: None,
             workspace: workspaces::Workspace::new(cx),
             profile,
             history,
@@ -241,7 +269,7 @@ impl Desktop {
             progress_cancel: None,
             skip: None,
             placement,
-            player: Player::default(),
+            player,
             media: None,
             device_controls,
             route,
@@ -263,12 +291,12 @@ impl Desktop {
             choosing: false,
             inputs: inputs::Inputs::new(cx),
             culling: Default::default(),
-            details: details::Details::default(),
+            details,
             document: None,
             sources: None,
             source_playback: None,
             remote_queue: sources::RemoteQueue::default(),
-            gallery: gallery::Gallery::new(cx),
+            gallery,
             plugin_center,
             contributions: Default::default(),
             script_window_id,
@@ -297,7 +325,7 @@ impl Desktop {
             timeline,
             volume_focus: tab(4),
             dock: Rc::default(),
-            speed: speed::Speed::default(),
+            speed,
             speed_focus: tab(5),
             audio_controls: controls::AudioControls::new(cx),
             more: controls::More::new(cx),
@@ -309,6 +337,73 @@ impl Desktop {
             feed: None,
             diagnostics: feedback::diagnostics(mode),
         }
+    }
+
+    fn timeline_visible(&self, window: &Window) -> bool {
+        match self.timeline_visibility {
+            windows::TimelineVisibility::Always => true,
+            windows::TimelineVisibility::Hidden => false,
+            windows::TimelineVisibility::Hover => self.dock_hover || self.timeline.active(window),
+        }
+    }
+
+    pub(super) fn effective_timeline_height(&self, t: ThemeTokens) -> f32 {
+        match self.timeline_visibility {
+            windows::TimelineVisibility::Always => timeline_height(t),
+            windows::TimelineVisibility::Hover | windows::TimelineVisibility::Hidden => 0.,
+        }
+    }
+
+    pub(super) fn apply_preferences(
+        &mut self,
+        prefs: &iris_data::config::Preferences,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_english = self.appearance.english();
+        let prev_hwdec = self.hardware_decoding;
+        let prev_resume = self.local_preferences.resume_playback;
+        self.appearance = windows::apply_appearance(self.appearance, prefs);
+        if self.appearance.english() != prev_english {
+            self.gallery
+                .update_playlist_language(self.appearance.english(), cx);
+        }
+        self.dock_floating = prefs.dock_style == "floating";
+        self.timeline_visibility =
+            windows::timeline_visibility_from_str(&prefs.timeline_visibility);
+        self.player
+            .set_playback_mode(windows::playback_mode_from_str(&prefs.end_behavior));
+        self.speed.apply_preferences(prefs);
+        self.gallery.apply_preferences(prefs);
+        self.details.apply_preferences(prefs);
+        self.hardware_decoding = prefs.hardware_decoding;
+        if self.hardware_decoding != prev_hwdec && video::video_ready(self.player.state()) {
+            let desired = if self.hardware_decoding {
+                iris_app::Hwdec::AutoSafe
+            } else {
+                iris_app::Hwdec::Off
+            };
+            if self.player.state().hwdec != Some(desired) {
+                self.perform(Action::Hwdec(desired), cx);
+            }
+        }
+        if prefs.resume_playback != prev_resume
+            && self.mode == startup::Mode::Normal
+            && !self.reference_mode().preview()
+        {
+            if prefs.resume_playback {
+                self.history = windows::ensure_history(self.mode, cx);
+            } else {
+                self.tracking = None;
+                self.history = None;
+            }
+        }
+        if self.mode != startup::Mode::Normal
+            && let Some(window) = window
+        {
+            self.apply_policy(Policy::from(prefs), window, cx);
+        }
+        self.local_preferences = prefs.clone();
     }
 
     pub(super) fn live_playback(&self) -> bool {
@@ -518,6 +613,7 @@ impl Desktop {
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
         self.decoding = video::Decoding::default();
+        self.hwdec_applied = None;
         self.colors = video::color::Colors::new(request.id());
         self.subtitles = subtitles::Subtitles::new(cx);
         self.lyrics = lyrics::Lyrics::new(cx);
@@ -746,6 +842,21 @@ impl Desktop {
             }
             self.diagnostics
                 .record_usage(iris_app::diagnostics::Metric::Open);
+        }
+        if self.hwdec_applied != Some(id)
+            && !update.state.still_image
+            && video::video_ready(update.state)
+            && update.state.hwdec.is_some()
+        {
+            self.hwdec_applied = Some(id);
+            let desired = if self.hardware_decoding {
+                iris_app::Hwdec::AutoSafe
+            } else {
+                iris_app::Hwdec::Off
+            };
+            if update.state.hwdec != Some(desired) {
+                self.perform(Action::Hwdec(desired), cx);
+            }
         }
         let promoted = self.confirm_reference(id, &update.receipts);
         self.observe_progress(&update.receipts, cx);

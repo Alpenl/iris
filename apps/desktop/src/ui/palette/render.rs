@@ -22,7 +22,6 @@ fn palette_row_id(item: Item, index: usize) -> SharedString {
         Item::AssignGesture(None) => "gesture-clear".into(),
         Item::Feedback => "palette-feedback".into(),
         Item::LocalRecording(_) => "palette-local-recording".into(),
-        Item::Playback(edit) => edit.id().into(),
         Item::FolderSkip(edit) => edit.id().into(),
         Item::Reference(mode) if mode.preview() => "palette-silent-preview".into(),
         Item::Reference(_) => "palette-reference".into(),
@@ -33,10 +32,8 @@ fn palette_row_id(item: Item, index: usize) -> SharedString {
         Item::Plugins => "palette-plugins".into(),
         Item::Sources => "palette-sources".into(),
         Item::Feed => "palette-feed".into(),
-        Item::Page(Page::Appearance) => "palette-appearance".into(),
         Item::Page(Page::Decode) => "palette-video-decode".into(),
         Item::Page(Page::Color) => "palette-video-color".into(),
-        Item::Adjust(change) => format!("appearance-{}", change.id()).into(),
         Item::Page(Page::Repairs) => "palette-repairs".into(),
         Item::Repair(index) => format!("repair-{index}").into(),
         Item::Maintenance(topic) => topic.id().into(),
@@ -87,20 +84,12 @@ fn row_value(page: Page, row: &Candidate, hint: &SharedString, a: Appearance) ->
                 }))
         });
     }
-    let swatch = (row.item == Item::Adjust(kit::Change::Theme)).then(|| {
-        let info = a.theme_info();
-        kit::theme_swatch(info.window, info.accent, false, t)
-    });
     (!hint.is_empty()).then(|| {
-        kit::hstack(8.)
-            .flex_shrink_1()
-            .min_w_0()
-            .children(swatch)
-            .child(
-                kit::ellipsis_text(hint.clone())
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim),
-            )
+        kit::hstack(8.).flex_shrink_1().min_w_0().child(
+            kit::ellipsis_text(hint.clone())
+                .text_size(t.text_sm)
+                .text_color(t.text_dim),
+        )
     })
 }
 
@@ -109,7 +98,7 @@ impl Desktop {
     pub(in crate::ui) fn menu_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let open = self.palette.is_some() && !self.palette_shows_settings();
+        let open = self.palette.is_some();
         let label = a.label("命令面板", "Commands");
         let keys = self
             .keymap
@@ -119,7 +108,7 @@ impl Desktop {
             label,
             &self.menu_focus,
             cx,
-            |view, window, cx| view.begin_palette(false, window, cx),
+            |view, window, cx| view.begin_palette(window, cx),
         )
         .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")));
         kit::style_title_button(button, Glyph::Menu, open, t).tooltip(kit::tooltip_view(
@@ -127,12 +116,6 @@ impl Desktop {
             label,
             keys.into_iter().next().map(Into::into),
         ))
-    }
-
-    pub(in crate::ui) fn palette_shows_settings(&self) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| palette.page != Page::Commands)
     }
 
     fn palette_row(
@@ -259,14 +242,6 @@ impl Desktop {
                 "拖入文件或文件夹。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。",
                 "Drop a file or folder. Use Jump to seek by time. Tab moves focus, F6 switches regions and Esc goes back. Feedback stays local.",
             ),
-            Page::Settings if self.playback_choices(cx).is_some() => a.label(
-                "短跳步长和同时播放会保存到资料，供普通窗口共用。外观和快捷键只影响本窗口。",
-                "Regular windows share saved seek and simultaneous playback settings. Appearance and shortcuts stay in this window.",
-            ),
-            Page::Settings => a.label(
-                "更改只影响本窗口。播放时可查看速度、音频、视频解码与色彩设置。",
-                "This window only. Playback adds speed, audio, video decoding and color settings.",
-            ),
             Page::Account => {
                 return Some(crate::ui::account::notice(
                     self.mode,
@@ -288,10 +263,6 @@ impl Desktop {
             Page::Color => a.label(
                 "仅对当前视频轨道生效。点按滑轨或用左右键微调，按住 Shift 每次调整 10。",
                 "This video track only. Click the track or use Left and Right. Hold Shift for steps of 10.",
-            ),
-            Page::Appearance => a.label(
-                "选择一项即可切换。更改只影响当前窗口。",
-                "Select a row to cycle its value in this window.",
             ),
             Page::Schemes => a.label(
                 "完整导入会替换本窗口的全部键位和手势。普通资料会保存手势，键位请另行导出。",

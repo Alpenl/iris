@@ -655,8 +655,7 @@ mod tests {
     fn english_playlist_actions_include_the_visible_caption_and_keep_their_ids() {
         use Button::*;
         let zh = Appearance::default();
-        let mut en = zh;
-        en.apply(crate::ui::kit::Change::Language);
+        let en = zh.with_english(true);
         for button in [
             Back, Refresh, Import, Export, Approve, New, Create, Open, Append, Next, Up, Down,
             Play, Save, Resume,
@@ -675,8 +674,7 @@ mod tests {
     #[test]
     fn playlist_size_uses_the_window_language_and_preserves_the_user_name() {
         let zh = Appearance::default();
-        let mut en = zh;
-        en.apply(crate::ui::kit::Change::Language);
+        let en = zh.with_english(true);
         let name = "片单 ⭐";
         assert_eq!(catalog_title(name, 1, en), "片单 ⭐ · 1 item");
         assert_eq!(catalog_title(name, 2, en), "片单 ⭐ · 2 items");

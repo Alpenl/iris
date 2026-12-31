@@ -97,6 +97,7 @@ fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
             fit_window_to_video: true,
             frameless_window: true,
             fullscreen_hide_ms: 3400,
+            ..Preferences::default()
         }
     );
 
