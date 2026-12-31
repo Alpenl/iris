@@ -548,6 +548,7 @@ impl Desktop {
         }
     }
 
+    /// The dock lies on the picture. Only the floating style is a narrow card.
     fn dock_floats(&self, window: &Window) -> bool {
         window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
@@ -566,7 +567,7 @@ impl Desktop {
         let [left, right] = self.gallery.insets(window);
         let [over_left, over_right] = self.gallery.dock_sides(window);
         let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
-        let width = if self.dock_floats(window) {
+        let width = if self.dock_floating {
             width.min(FLOATING_DOCK_MAX_W)
         } else {
             width
@@ -1671,14 +1672,20 @@ impl Desktop {
                 .on_children_prepainted(measure)
                 .id("playback-dock-card")
                 .w_full()
-                .max_w(px(FLOATING_DOCK_MAX_W))
                 .flex()
                 .flex_col()
-                .rounded(px(7.))
                 .bg(card_bg)
-                .border_1()
                 .border_color(t.line_strong)
-                .shadow(t.elevation_shadow())
+                .map(|v| {
+                    if self.dock_floating {
+                        v.max_w(px(FLOATING_DOCK_MAX_W))
+                            .rounded(px(7.))
+                            .border_1()
+                            .shadow(t.elevation_shadow())
+                    } else {
+                        v.border_t_1()
+                    }
+                })
                 .occlude()
                 .on_hover(hover_listener)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1691,8 +1698,8 @@ impl Desktop {
                 .absolute()
                 .left(px(left))
                 .right(px(right))
-                .bottom(px(8.))
-                .px(px(12.))
+                .when(!self.dock_floating, |v| v.bottom_0())
+                .when(self.dock_floating, |v| v.bottom(px(8.)).px(px(12.)))
                 .flex()
                 .justify_center()
                 .child(card)

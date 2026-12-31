@@ -334,13 +334,17 @@ impl Desktop {
             } else {
                 0.
             };
-            // The photo controls lie flush with the lower edge.
-            let gap = if self.player.state().still_image {
-                0.
-            } else {
-                crate::ui::kit::FLOAT_GAP
-            };
-            timeline + f32::from(t.dock_h) + gap
+            timeline + f32::from(t.dock_h) + self.dock_gap()
+        } else {
+            0.
+        }
+    }
+
+    /// Only the floating style leaves a gap below it. The photo controls
+    /// always lie flush with the lower edge.
+    fn dock_gap(&self) -> f32 {
+        if self.dock_floating && !self.player.state().still_image {
+            crate::ui::kit::FLOAT_GAP
         } else {
             0.
         }
@@ -532,7 +536,7 @@ impl Desktop {
             Zones {
                 window: f32::from(window.viewport_size().height),
                 header: f32::from(t.titlebar_h) + self.input_bar_height(),
-                dock: timeline + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP + DOCK_REACH,
+                dock: timeline + f32::from(t.dock_h) + self.dock_gap() + DOCK_REACH,
                 covered: x < left || x > width - right,
             },
         );
