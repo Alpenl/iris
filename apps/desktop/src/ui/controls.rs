@@ -253,6 +253,38 @@ pub(super) fn delay_label(ms: i32) -> String {
     }
 }
 
+fn segmented_volume_track(volume: u8, muted: bool, limit: u8, t: kit::ThemeTokens) -> gpui::Div {
+    let bars: usize = 8;
+    let effective = if muted { 0. } else { f32::from(volume) };
+    let max_vol = f32::from(limit.max(100));
+    let filled = ((effective / max_vol) * bars as f32).round() as usize;
+    let boost_threshold = if limit > 100 {
+        ((100. / max_vol) * bars as f32).round() as usize
+    } else {
+        bars
+    };
+    let boost_unlit = kit::tokens::with_alpha(t.accent, 0.30);
+    div()
+        .w_full()
+        .h(px(14.))
+        .flex()
+        .items_end()
+        .justify_between()
+        .gap(px(2.))
+        .children((0..bars).map(|i| {
+            let h = (4. + (i as f32) * (10. / (bars - 1) as f32)).round();
+            let is_boost = i >= boost_threshold;
+            let color = if i < filled {
+                if is_boost { t.accent } else { t.text_muted }
+            } else if is_boost {
+                boost_unlit
+            } else {
+                t.timeline_track
+            };
+            div().flex_1().h(px(h)).rounded(px(1.)).bg(color)
+        }))
+}
+
 impl Desktop {
     pub(super) fn progress_drag(&self) -> bool {
         self.timeline.pressing()
@@ -687,7 +719,12 @@ impl Desktop {
                         }
                         cx.stop_propagation();
                     }))
-                    .child(kit::track(a, id, progress, false))
+                    .child(segmented_volume_track(
+                        state.volume,
+                        state.muted,
+                        volume_limit,
+                        t,
+                    ))
             }
         };
         for (action, up) in [
@@ -861,6 +898,14 @@ impl Desktop {
                 self.more_key(key, window, cx);
                 return;
             }
+            if self.stage_menu.is_some() {
+                if key.keystroke.key == "escape" {
+                    self.dismiss_stage_menu(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if self.gallery_menu_open() {
                 self.gallery_menu_key(key, window, cx);
                 return;
@@ -886,6 +931,9 @@ impl Desktop {
             }
             if stroke.key == "f6" {
                 self.window_activity(window, cx);
+            }
+            if self.gallery.search_focused(window, cx) {
+                return;
             }
             if self.gallery_key(key, window, cx) {
                 return;
@@ -1158,6 +1206,10 @@ impl Desktop {
                     cx.focus_handle().tab_index(4).tab_stop(true),
                 ]
             });
+        let fine_handles = window.use_keyed_state("fine-tools", cx, |_, cx| {
+            [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
+        });
+        let [frame_back_h, frame_fwd_h, ab_h] = fine_handles.read(cx).clone();
         let dock_handles = dock_handles.read(cx);
         let owner = self.media.as_ref().map(|media| media.id());
         let gap = px(if vis.compact { 2. } else { 4. });
@@ -1236,6 +1288,82 @@ impl Desktop {
                 None => button.into_any_element(),
             }
         });
+        let fine_tools =
+            (self.fine_tools && !state.still_image && state.duration.is_some()).then(|| {
+                let can_step = state.can_step_frames;
+                let can_fwd = can_step && !state.ended;
+                let back_btn = kit::style_mono_button(
+                    command_button(
+                        "dock-frame-back",
+                        a.label("上一帧", "Previous frame"),
+                        &frame_back_h,
+                        cx,
+                        move |view, _, cx| {
+                            if can_step && owner.is_some_and(|id| view.player.is_current(id)) {
+                                view.perform(Action::FrameBack, cx);
+                            }
+                        },
+                    )
+                    .tooltip(kit::tooltip_view(
+                        t,
+                        a.label("上一帧", "Previous frame"),
+                        self.key_hint(iris_app::shortcuts::Command::FrameBack),
+                    )),
+                    false,
+                    !can_step,
+                    t,
+                )
+                .px(px(5.))
+                .child("−1f");
+                let fwd_btn = kit::style_mono_button(
+                    command_button(
+                        "dock-frame-fwd",
+                        a.label("下一帧", "Next frame"),
+                        &frame_fwd_h,
+                        cx,
+                        move |view, _, cx| {
+                            if can_fwd && owner.is_some_and(|id| view.player.is_current(id)) {
+                                view.perform(Action::FrameForward, cx);
+                            }
+                        },
+                    )
+                    .tooltip(kit::tooltip_view(
+                        t,
+                        a.label("下一帧", "Next frame"),
+                        self.key_hint(iris_app::shortcuts::Command::FrameForward),
+                    )),
+                    false,
+                    !can_fwd,
+                    t,
+                )
+                .px(px(5.))
+                .child("+1f");
+                let ab_active = state.ab_loop != iris_app::AbLoop::Off;
+                let ab_btn = kit::style_mono_button(
+                    command_button(
+                        "dock-ab-loop",
+                        a.label("A-B 循环", "A-B loop"),
+                        &ab_h,
+                        cx,
+                        move |view, _, cx| {
+                            if owner.is_some_and(|id| view.player.is_current(id)) {
+                                view.perform(Action::CycleAbLoop, cx);
+                            }
+                        },
+                    )
+                    .tooltip(kit::tooltip_view(
+                        t,
+                        a.label("A-B 循环", "A-B loop"),
+                        self.key_hint(iris_app::shortcuts::Command::CycleAbLoop),
+                    )),
+                    ab_active,
+                    false,
+                    t,
+                )
+                .px(px(6.))
+                .child("A-B");
+                group().child(back_btn).child(fwd_btn).child(ab_btn)
+            });
         let options = group()
             .when(vis.subtitles, |v| v.child(self.subtitle_button(cx)))
             .children(audio)
@@ -1256,6 +1384,7 @@ impl Desktop {
             .overflow_hidden()
             .child(transport)
             .child(volume)
+            .children(fine_tools)
             .when(vis.loop_tag, |v| {
                 v.children(self.loop_tag(&dock_handles[2], cx))
             })
@@ -1277,6 +1406,11 @@ impl Desktop {
         if floating {
             // Keep the floating dock card free of `overflow_hidden` so the hover
             // preview card (`seek-preview`) can float cleanly above Row 0.
+            let card_bg = if self.chrome_over_picture(window) {
+                t.overlay
+            } else {
+                t.dock_bg
+            };
             let card = div()
                 .on_children_prepainted(measure)
                 .id("playback-dock-card")
@@ -1284,8 +1418,8 @@ impl Desktop {
                 .max_w(px(FLOATING_DOCK_MAX_W))
                 .flex()
                 .flex_col()
-                .rounded(t.r_lg)
-                .bg(t.overlay)
+                .rounded(px(7.))
+                .bg(card_bg)
                 .border_1()
                 .border_color(t.line_strong)
                 .shadow(t.elevation_shadow())
@@ -1300,8 +1434,8 @@ impl Desktop {
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom(px(kit::FLOAT_GAP))
-                .px(px(kit::FLOAT_GAP))
+                .bottom(px(8.))
+                .px(px(12.))
                 .flex()
                 .justify_center()
                 .child(card)
@@ -1314,7 +1448,7 @@ impl Desktop {
                 .w_full()
                 .flex()
                 .flex_col()
-                .bg(t.bg)
+                .bg(t.dock_bg)
                 .border_t_1()
                 .border_color(t.line_strong)
                 .on_hover(hover_listener)

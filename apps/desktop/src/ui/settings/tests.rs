@@ -1,107 +1,157 @@
 use super::{
     JumpState, appearance_from_preferences,
     catalog::{
-        Category, ControlKind, MainPanel, SETTINGS, SearchTarget, SettingId, advanced_count,
-        change_for_segment, change_for_toggle, is_default, reset_change, scroll_slot_for, search,
-        selected_index, toggle_value,
+        ControlKind, SETTINGS, SearchTarget, SettingId, advanced_count, change_for_segment,
+        change_for_stepper, change_for_toggle, is_default, reset_change, scroll_slot_for, search,
+        selected_index, stepper_value, toggle_value,
+    },
+    types::{
+        AboutLink, AboutSnapshot, Category, GeneralSnapshot, PluginEntry, PluginsSnapshot,
+        PresetsSnapshot, SettingsState, ShortcutRow, ShortcutsSnapshot, Subpage,
     },
 };
 use crate::ui::kit::{UiSize, builtin_themes};
 use iris_data::config::{Change, Preferences};
 
+fn sample_state() -> SettingsState {
+    SettingsState {
+        preferences: Preferences::default(),
+        persisted: true,
+        resolved_english: false,
+        notice: None,
+        alternate_mono: Some("Menlo"),
+        installed_ui_fonts: vec!["PingFang SC".into()],
+        installed_mono_fonts: vec!["Menlo".into()],
+        general: GeneralSnapshot::default(),
+        presets: PresetsSnapshot::default(),
+        gestures: Vec::new(),
+        shortcuts: ShortcutsSnapshot {
+            rows: vec![ShortcutRow {
+                id: "toggle_pause".into(),
+                group_zh: "播放".into(),
+                group_en: "Playback".into(),
+                label_zh: "播放或暂停".into(),
+                label_en: "Play or pause".into(),
+                keys: vec!["Space".into()],
+                customized: false,
+            }],
+            ..ShortcutsSnapshot::default()
+        },
+        plugins: PluginsSnapshot {
+            available: true,
+            plugins: vec![PluginEntry {
+                id: "webdav".into(),
+                name: "WebDAV 远程存储".into(),
+                version: "0.0.13".into(),
+                enabled: true,
+                summary: "浏览 NAS".into(),
+                status_label: None,
+                is_error: false,
+                can_uninstall: true,
+                permissions: Vec::new(),
+                diagnostics: String::new(),
+            }],
+            ..PluginsSnapshot::default()
+        },
+        about: AboutSnapshot {
+            version: "0.0.67",
+            update_status: "离线模式".into(),
+            links: vec![AboutLink {
+                id: "releases".into(),
+                label_zh: "更新日志".into(),
+                label_en: "Changelog".into(),
+                desc_zh: "版本说明".into(),
+                desc_en: "Release notes".into(),
+                url: "https://github.com/Alpenl/iris/releases".into(),
+            }],
+            ..AboutSnapshot::default()
+        },
+    }
+}
+
 #[test]
-fn search_matches_zh_en_options_advanced_links_themes_and_empty() {
-    // Chinese title + option labels
-    let hits = search("悬浮胶囊", false);
-    assert!(hits.iter().any(|hit| {
-        matches!(
-            hit.target,
-            SearchTarget::Setting {
-                id: SettingId::DockStyle,
-                category: Category::Appearance,
-                advanced: false
-            }
-        )
-    }));
+fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
+    let state = sample_state();
 
-    // English option label
-    let hits = search("shuffle", true);
-    assert!(hits.iter().any(|hit| {
-        matches!(
-            hit.target,
-            SearchTarget::Setting {
-                id: SettingId::EndBehavior,
-                category: Category::Playback,
-                advanced: false
-            }
-        )
-    }));
+    // Hardware decoding alias "硬解"
+    let hw = search(&state, "硬解", false);
+    assert!(hw.iter().any(|hit| matches!(
+        hit.target,
+        SearchTarget::Setting {
+            id: SettingId::HardwareDecoding,
+            category: Category::Playback,
+            advanced: true
+        }
+    )));
 
-    // Advanced item carries category breadcrumb ("外观 › 高级" / "Appearance › Advanced")
-    let zh_adv = search("等宽字体", false);
-    let mono_zh = zh_adv
+    // Tracks subtitle advanced item + breadcrumb
+    let ass = search(&state, "ASS", true);
+    let hit = ass
         .iter()
         .find(|hit| {
             matches!(
                 hit.target,
                 SearchTarget::Setting {
-                    id: SettingId::MonoFont,
-                    ..
-                }
-            )
-        })
-        .expect("mono_font hit in zh");
-    assert_eq!(mono_zh.breadcrumb, "外观 › 高级");
-
-    let en_adv = search("artifacts", true);
-    let hw_en = en_adv
-        .iter()
-        .find(|hit| {
-            matches!(
-                hit.target,
-                SearchTarget::Setting {
-                    id: SettingId::HardwareDecoding,
-                    category: Category::Playback,
+                    id: SettingId::AssOverride,
+                    category: Category::Tracks,
                     advanced: true
                 }
             )
         })
-        .expect("hardware_decoding description hit in en");
-    assert_eq!(hw_en.breadcrumb, "Playback › Advanced");
+        .expect("ass_override hit");
+    assert_eq!(hit.breadcrumb, "Tracks & Audio › Advanced");
 
-    // Theme keyword and built-in theme names resolve to Theme
+    // Theme keyword & built-in names
     for q in ["主题", "theme", "冰川", "glacier", "OLED", "Warm Paper"] {
-        let hits = search(q, false);
+        let hits = search(&state, q, false);
         assert!(
-            hits.first().is_some_and(|hit| matches!(
-                hit.target,
+            hits.first().is_some_and(|h| matches!(
+                h.target,
                 SearchTarget::Setting {
                     id: SettingId::Theme,
                     category: Category::Appearance,
                     advanced: false
                 }
             )),
-            "expected Theme hit first for {q:?}, got {hits:?}"
+            "expected Theme hit first for {q:?}"
         );
     }
 
-    // Navigation link discovery
-    let nav = search("快捷键", false);
-    assert!(nav.iter().any(|hit| matches!(
-        hit.target,
-        SearchTarget::Link {
-            panel: MainPanel::Shortcuts,
-            category: Category::General
+    // Subpage search
+    assert!(search(&state, "备份", false).iter().any(|h| matches!(
+        h.target,
+        SearchTarget::Subpage {
+            category: Category::General,
+            subpage: Subpage::Backup
         }
     )));
 
-    // Empty / whitespace / unmatched
-    assert!(search("   ", false).is_empty());
-    assert!(search("definitely-no-such-setting-xyz", true).is_empty());
+    // Shortcuts & Plugins & About live entries
+    assert!(
+        search(&state, "播放或暂停", false)
+            .iter()
+            .any(|h| matches!(h.target, SearchTarget::ShortcutQuery(_)))
+    );
+    assert!(search(&state, "WebDAV", false).iter().any(|h| matches!(
+        h.target,
+        SearchTarget::Subpage {
+            category: Category::Plugins,
+            subpage: Subpage::PluginDetail(_)
+        }
+    )));
+    assert!(
+        search(&state, "更新日志", false)
+            .iter()
+            .any(|h| matches!(h.target, SearchTarget::Category(Category::About)))
+    );
+
+    // Empty / unmatched
+    assert!(search(&state, "   ", false).is_empty());
+    assert!(search(&state, "definitely-no-such-setting-xyz", true).is_empty());
 }
 
 #[test]
-fn reset_visibility_matches_preferences_default_for_all_26_fields() {
+fn reset_visibility_matches_preferences_default_for_all_49_fields() {
     let defaults = Preferences::default();
     assert!(is_default(SettingId::Theme, &defaults));
     for spec in SETTINGS {
@@ -116,13 +166,9 @@ fn reset_visibility_matches_preferences_default_for_all_26_fields() {
                 let toggled = change_for_toggle(spec.id, !current).expect("toggle change");
                 let mut modified = defaults.clone();
                 apply_change(&mut modified, toggled);
-                assert!(
-                    !is_default(spec.id, &modified),
-                    "{:?} should differ",
-                    spec.id
-                );
+                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
                 apply_change(&mut modified, reset_change(spec.id));
-                assert!(is_default(spec.id, &modified), "{:?} should reset", spec.id);
+                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
             }
             ControlKind::Segmented(options) => {
                 let def_idx = selected_index(spec.id, &defaults);
@@ -130,16 +176,54 @@ fn reset_visibility_matches_preferences_default_for_all_26_fields() {
                     let change = change_for_segment(spec.id, idx).expect("segment change");
                     let mut modified = defaults.clone();
                     apply_change(&mut modified, change);
-                    assert_eq!(selected_index(spec.id, &modified), idx);
-                    assert_eq!(is_default(spec.id, &modified), idx == def_idx);
+                    assert_eq!(selected_index(spec.id, &modified), idx, "{:?}", spec.id);
+                    assert_eq!(
+                        is_default(spec.id, &modified),
+                        idx == def_idx,
+                        "{:?}",
+                        spec.id
+                    );
                     apply_change(&mut modified, reset_change(spec.id));
-                    assert!(is_default(spec.id, &modified));
+                    assert!(is_default(spec.id, &modified), "{:?}", spec.id);
                 }
+            }
+            ControlKind::Stepper { min, max, step, .. } => {
+                let current = stepper_value(spec.id, &defaults);
+                let target = if current + step <= max {
+                    current + step
+                } else {
+                    min
+                };
+                let change = change_for_stepper(spec.id, target).expect("stepper change");
+                let mut modified = defaults.clone();
+                apply_change(&mut modified, change);
+                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
+                apply_change(&mut modified, reset_change(spec.id));
+                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+            }
+            ControlKind::FontWithPreset { .. } | ControlKind::FontOnly { .. } => {
+                let mut modified = defaults.clone();
+                let custom = match spec.id {
+                    SettingId::UiFont => Change::UiFont("PingFang SC".into()),
+                    SettingId::MonoFont => Change::MonoFont("Menlo".into()),
+                    SettingId::SubFont => Change::SubFont("Noto Sans".into()),
+                    _ => unreachable!(),
+                };
+                apply_change(&mut modified, custom);
+                assert!(!is_default(spec.id, &modified), "{:?}", spec.id);
+                apply_change(&mut modified, reset_change(spec.id));
+                assert!(is_default(spec.id, &modified), "{:?}", spec.id);
+            }
+            ControlKind::FolderPicker => {
+                let mut modified = defaults.clone();
+                apply_change(&mut modified, Change::ScreenshotDir("/tmp/shots".into()));
+                assert!(!is_default(spec.id, &modified));
+                apply_change(&mut modified, reset_change(spec.id));
+                assert!(is_default(spec.id, &modified));
             }
         }
     }
 
-    // Theme reset restores default theme across every built-in theme.
     for info in builtin_themes() {
         let mut modified = defaults.clone();
         modified.theme = info.id.into();
@@ -150,42 +234,39 @@ fn reset_visibility_matches_preferences_default_for_all_26_fields() {
         apply_change(&mut modified, reset_change(SettingId::Theme));
         assert!(is_default(SettingId::Theme, &modified));
     }
-    assert_eq!(SETTINGS.len() + 1, 26); // 25 rows + Theme swatch grid = 26 fields
+    assert_eq!(SETTINGS.len() + 1, 49);
 }
 
 #[test]
-fn jump_expands_advanced_and_generation_guards_stale_clear() {
+fn jump_expands_advanced_and_epoch_guards_stale_clear() {
     let mut nav = JumpState::default();
     assert_eq!(nav.category, Category::Appearance);
-    assert_eq!(nav.advanced_open, [false, false, false]);
-    assert!(advanced_count(Category::Appearance) == 5);
-    assert!(advanced_count(Category::Playback) == 4);
+    assert_eq!(advanced_count(Category::Appearance), 9);
+    assert_eq!(advanced_count(Category::Playback), 8);
+    assert_eq!(advanced_count(Category::Tracks), 6);
 
-    let (gen1, slot1) = nav.jump_to(SettingId::HardwareDecoding, Category::Playback, true);
+    let (e1, slot1) = nav.jump_to(SettingId::HardwareDecoding, Category::Playback, true);
     assert_eq!(nav.category, Category::Playback);
     assert!(nav.advanced_open[Category::Playback.index()]);
-    assert!(!nav.advanced_open[Category::Appearance.index()]);
+    assert!(!nav.advanced_open[Category::Tracks.index()]);
     assert!(nav.highlighted(SettingId::HardwareDecoding));
     assert_eq!(
         slot1,
         scroll_slot_for(SettingId::HardwareDecoding, Category::Playback)
     );
-    assert!(slot1 > 0);
 
-    // A second jump supersedes the first; stale timer cannot clear the new row.
-    let (gen2, _) = nav.jump_to(SettingId::MonoFont, Category::Appearance, true);
-    assert_ne!(gen1, gen2);
-    assert!(nav.advanced_open[Category::Appearance.index()]);
-    assert!(!nav.clear_if_gen(gen1));
-    assert!(nav.highlighted(SettingId::MonoFont));
-    assert!(nav.clear_if_gen(gen2));
-    assert!(!nav.highlighted(SettingId::MonoFont));
+    let (e2, _) = nav.jump_to(SettingId::DownmixSurround, Category::Tracks, true);
+    assert_ne!(e1, e2);
+    assert!(nav.advanced_open[Category::Tracks.index()]);
+    assert!(!nav.clear_if_epoch(e1));
+    assert!(nav.highlighted(SettingId::DownmixSurround));
+    assert!(nav.clear_if_epoch(e2));
+    assert!(!nav.highlighted(SettingId::DownmixSurround));
 
-    // Manual category switch clears any active highlight.
-    nav.jump_to(SettingId::SeekStep, Category::Playback, false);
-    assert!(nav.highlighted(SettingId::SeekStep));
-    nav.select_category(Category::General);
-    assert!(!nav.highlighted(SettingId::SeekStep));
+    nav.open_subpage(Category::General, Some(Subpage::Backup));
+    assert_eq!(nav.subpage, Some(Subpage::Backup));
+    nav.select_category(Category::About);
+    assert_eq!(nav.subpage, None);
 }
 
 #[test]
@@ -200,13 +281,22 @@ fn appearance_projection_mirrors_preferences() {
         ..Preferences::default()
     };
 
-    let appearance = appearance_from_preferences(&prefs, Some("Menlo"));
+    let appearance = appearance_from_preferences(&prefs, true, Some("Menlo"));
     assert_eq!(appearance.theme_id(), "daylight");
     assert_eq!(appearance.ui_size(), UiSize::XLarge);
     assert!(appearance.english());
     assert!(appearance.system_ui());
     assert!(appearance.alternate_mono());
     assert!(!appearance.timeline_curve());
+
+    let custom = Preferences {
+        ui_font: "PingFang SC".into(),
+        mono_font: "JetBrains Mono".into(),
+        ..Preferences::default()
+    };
+    let custom_a = appearance_from_preferences(&custom, false, Some("Menlo"));
+    assert_eq!(custom_a.ui_font_name(), "PingFang SC");
+    assert_eq!(custom_a.mono_font_name(), "JetBrains Mono");
 }
 
 fn apply_change(prefs: &mut Preferences, change: Change) {
@@ -237,5 +327,28 @@ fn apply_change(prefs: &mut Preferences, change: Change) {
         Change::HardwareDecoding(v) => prefs.hardware_decoding = v,
         Change::ScreenshotFormat(v) => prefs.screenshot_format = v,
         Change::ScreenshotSubtitles(v) => prefs.screenshot_subtitles = v,
+        Change::StartWindow(v) => prefs.start_window = v,
+        Change::MusicModeFit(v) => prefs.music_mode_fit = v,
+        Change::FineTools(v) => prefs.fine_tools = v,
+        Change::OsdPosition(v) => prefs.osd_position = v,
+        Change::FullscreenClock(v) => prefs.fullscreen_clock = v,
+        Change::ScreenshotDir(v) => prefs.screenshot_dir = v,
+        Change::ScreenshotClipboard(v) => prefs.screenshot_clipboard = v,
+        Change::PhotoDefaultView(v) => prefs.photo_default_view = v,
+        Change::PhotoDblclick(v) => prefs.photo_dblclick = v,
+        Change::PhotoFilmstrip(v) => prefs.photo_filmstrip = v,
+        Change::SubLang(v) => prefs.sub_lang = v,
+        Change::SubFont(v) => prefs.sub_font = v,
+        Change::SubBorder(v) => prefs.sub_border = v,
+        Change::SubShadow(v) => prefs.sub_shadow = v,
+        Change::SubBgOpacity(v) => prefs.sub_bg_opacity = v,
+        Change::AssOverride(v) => prefs.ass_override = v,
+        Change::AudioPitch(v) => prefs.audio_pitch = v,
+        Change::AudioPassthrough(v) => prefs.audio_passthrough = v,
+        Change::AudioGain(v) => prefs.audio_gain = v,
+        Change::DownmixNormalize(v) => prefs.downmix_normalize = v,
+        Change::DownmixLfe(v) => prefs.downmix_lfe = v,
+        Change::DownmixCenter(v) => prefs.downmix_center = v,
+        Change::DownmixSurround(v) => prefs.downmix_surround = v,
     }
 }

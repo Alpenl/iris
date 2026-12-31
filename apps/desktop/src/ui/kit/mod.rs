@@ -57,7 +57,7 @@ pub(crate) use surface::{
 };
 #[allow(unused_imports)]
 pub(crate) use tokens::{
-    DOCK_H, FLOAT_GAP, FONT_MONO, FONT_UI, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    FLOAT_GAP, FONT_MONO, FONT_UI, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     TIMELINE_ACTIVE_H, TIMELINE_HIT_H, TIMELINE_IDLE_H, ThemeTokens,
 };
 

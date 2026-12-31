@@ -88,7 +88,7 @@ fn name(scope: Option<Content>) -> &'static str {
     }
 }
 
-fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearance) -> String {
+pub(super) fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearance) -> String {
     match scope {
         Some(content) if a.english() => format!(
             "This import replaces shortcuts and gestures for {} only.",
@@ -102,6 +102,17 @@ fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearance) -> Stri
             )
             .to_owned(),
     }
+}
+
+pub(super) fn transfer_checked(
+    path: &Path,
+    map: &Keymap,
+    scope: Option<Content>,
+    export: bool,
+    token: &CancelToken,
+    a: crate::ui::kit::Appearance,
+) -> Result<Option<Preview>, &'static str> {
+    transfer(path, map, scope, export, token).map_err(|issue| issue.label(a))
 }
 
 fn save(path: &Path, bytes: &[u8], token: &CancelToken) -> io::Result<()> {

@@ -11,7 +11,11 @@ mod tests;
 use super::{Clipboard, pixels, save::encode_png, source::active};
 use frame::{Raster, crop_size};
 use gpui::{Div, RenderImage, canvas, prelude::*};
-use image::{ExtendedColorType, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
+use image::{
+    ExtendedColorType, RgbaImage,
+    codecs::{jpeg::JpegEncoder, webp::WebPEncoder},
+    imageops,
+};
 use iris_app::LoadId;
 use iris_base::{fs_util::new_file::NewFile, rt::CancelToken};
 use iris_media::{VideoAspect, VideoLayout};
@@ -105,6 +109,7 @@ pub(crate) enum Format {
     #[default]
     Png,
     Jpeg,
+    Webp,
 }
 
 impl Format {
@@ -112,6 +117,7 @@ impl Format {
         match self {
             Self::Png => "Iris-frame.png",
             Self::Jpeg => "Iris-frame.jpg",
+            Self::Webp => "Iris-frame.webp",
         }
     }
 }
@@ -200,6 +206,7 @@ fn encode_frame(
         None => Content::Clipboard(Clipboard::frame(cues.owner, width, height, &bgra, token)?),
         Some(Format::Png) => Content::File(encode_png(width, height, &bgra, token)?),
         Some(Format::Jpeg) => Content::File(jpeg(width, height, &bgra, token)?),
+        Some(Format::Webp) => Content::File(webp(width, height, &bgra, token)?),
     };
     active(token)?;
     Ok(Capture {
@@ -253,6 +260,17 @@ fn jpeg(w: u32, h: u32, bgra: &[u8], token: &CancelToken) -> io::Result<Vec<u8>>
     JpegEncoder::new_with_quality(&mut bytes, 92)
         .encode(&rgb, w, h, ExtendedColorType::Rgb8)
         .map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+fn webp(w: u32, h: u32, bgra: &[u8], token: &CancelToken) -> io::Result<Vec<u8>> {
+    let rgba = pixels::rgba(w, h, bgra)?;
+    active(token)?;
+    let mut bytes = Vec::new();
+    WebPEncoder::new_lossless(&mut bytes)
+        .encode(&rgba, w, h, ExtendedColorType::Rgba8)
+        .map_err(io::Error::other)?;
+    active(token)?;
     Ok(bytes)
 }
 

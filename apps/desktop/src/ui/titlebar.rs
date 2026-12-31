@@ -6,11 +6,13 @@ use crate::platform::{
 };
 use crate::startup;
 use gpui::{
-    AccessibleAction, Context, Div, MouseButton, Rgba, Role, Stateful, Window, WindowControlArea,
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    AccessibleAction, Context, Div, FocusHandle, FontWeight, MouseButton, MouseMoveEvent, Pixels,
+    Point, Rgba, Role, Stateful, Window, WindowControlArea, WindowId, div, linear_color_stop,
+    linear_gradient, prelude::*, px, rgb,
 };
 use iris_app::shortcuts::Command as ShortcutCommand;
 use kit::{Glyph, ThemeTokens, icons};
+use std::cell::Cell;
 
 /// AppKit's own spacing between the last light and the first control.
 const LIGHTS_GAP: f32 = 12.;
@@ -22,8 +24,22 @@ const CAPTION_WIDTH: f32 = 40.;
 const CAPTION_ICON: f32 = 11.;
 /// The top edge of a restored window stays available for resizing.
 const RESIZE_EDGE: f32 = 4.;
+/// Pointer movement before initiating a macOS titlebar drag.
+const DRAG_THRESHOLD: f32 = 4.;
 const LIGHT_GROUP: &str = "pin-light";
 const CAPTION_GROUP: &str = "caption";
+
+thread_local! {
+    static PENDING_DRAG: Cell<Option<(WindowId, Point<Pixels>)>> = const { Cell::new(None) };
+}
+
+fn clear_pending_drag(id: WindowId) {
+    PENDING_DRAG.with(|slot| {
+        if slot.get().is_some_and(|(owner, _)| owner == id) {
+            slot.set(None);
+        }
+    });
+}
 
 /// Fill from top to bottom, then the rim, sampled from the native lights.
 fn light_colors(flat: bool, dark: bool, active: bool) -> [Rgba; 3] {
@@ -40,7 +56,7 @@ fn light_colors(flat: bool, dark: bool, active: bool) -> [Rgba; 3] {
     .map(rgb)
 }
 
-/// Lets an empty stretch of a title bar move the window.
+/// Lets an empty stretch of a title bar move the window after a pointer drag threshold.
 pub(super) fn drag_region(area: Stateful<Div>, window: &Window) -> Stateful<Div> {
     if platform::DRAWS_CAPTION {
         // Win32 owns the move, the double click and the system menu.
@@ -48,13 +64,36 @@ pub(super) fn drag_region(area: Stateful<Div>, window: &Window) -> Stateful<Div>
             v.child(caption_area(WindowControlArea::Drag, window))
         });
     }
-    area.on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count == 2 {
+    let id = window.window_handle().window_id();
+    area.on_mouse_down(MouseButton::Left, move |event, window, _| {
+        if event.click_count >= 2 {
+            clear_pending_drag(id);
             window.titlebar_double_click();
         } else {
+            PENDING_DRAG.with(|slot| slot.set(Some((id, event.position))));
+        }
+    })
+    .on_mouse_move(move |event: &MouseMoveEvent, window, _| {
+        if event.pressed_button != Some(MouseButton::Left) {
+            clear_pending_drag(id);
+            return;
+        }
+        let origin = PENDING_DRAG.with(|slot| slot.get());
+        let Some((owner, start)) = origin else {
+            return;
+        };
+        if owner != id {
+            return;
+        }
+        let dx = f32::from(event.position.x - start.x);
+        let dy = f32::from(event.position.y - start.y);
+        if dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD {
+            clear_pending_drag(id);
             window.start_window_move();
         }
     })
+    .on_mouse_up(MouseButton::Left, move |_, _, _| clear_pending_drag(id))
+    .on_mouse_up_out(MouseButton::Left, move |_, _, _| clear_pending_drag(id))
 }
 
 fn caption_area(area: WindowControlArea, window: &Window) -> Div {
@@ -98,15 +137,48 @@ impl Desktop {
         ))
     }
 
+    fn frameless_button(
+        &self,
+        a: kit::Appearance,
+        t: ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.frameless();
+        let focus = window
+            .use_keyed_state::<FocusHandle>("frameless-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let label = if active {
+            a.label("恢复窗口边框", "Restore window border")
+        } else {
+            a.label("切换无边框窗口", "Toggle frameless window")
+        };
+        let button =
+            kit::command_button("frameless-toggle", label, &focus, cx, |view, window, cx| {
+                if !view.modal_open() {
+                    view.toggle_frameless(window, cx);
+                }
+            })
+            .aria_toggled(active.into());
+        kit::style_title_button(button, Glyph::Frameless, active, t).tooltip(kit::tooltip_view(
+            t,
+            label,
+            self.key_hint(ShortcutCommand::ToggleWindowFrame),
+        ))
+    }
+
     pub(super) fn render_titlebar(
         &self,
         a: kit::Appearance,
         t: ThemeTokens,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let width = f32::from(window.viewport_size().width);
         let narrow = kit::compact(width, a);
+        let sidebar_right = self.gallery.dock.right;
+        let show_brand = !narrow && width >= 560.;
         let indicator = self
             .mode
             .indicator()
@@ -121,7 +193,7 @@ impl Desktop {
         let bar_bg = if window.is_fullscreen() || self.chrome_over_picture(window) {
             t.overlay
         } else {
-            t.bg
+            t.titlebar_bg
         };
 
         let drag_area = div()
@@ -136,6 +208,20 @@ impl Desktop {
             .text_size(t.text_sm)
             .overflow_hidden()
             .map(|v| drag_region(v, window))
+            .when(show_brand, |v| {
+                v.child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .whitespace_nowrap()
+                        .child("IRIS"),
+                )
+                .when(!self.title.is_empty(), |v| {
+                    v.child(div().flex_none().text_color(t.text_faint).child("/"))
+                })
+            })
             .when(!self.title.is_empty(), |v| {
                 v.child(
                     div()
@@ -227,10 +313,12 @@ impl Desktop {
             // macOS reaches commands from the keyboard, so its corner holds
             // only the window lights.
             .when(!platform::IS_MACOS, |v| v.child(self.menu_button(cx)))
-            .child(self.gallery_button(cx))
+            .when(!sidebar_right, |v| v.child(self.gallery_button(cx)))
             .child(drag_area)
             .children(status)
+            .child(self.frameless_button(a, t, window, cx))
             .child(self.settings_button(cx))
+            .when(sidebar_right, |v| v.child(self.gallery_button(cx)))
             .when_some(light, |v, light| {
                 v.child(self.pin_light(light, a, t, window, cx))
             })

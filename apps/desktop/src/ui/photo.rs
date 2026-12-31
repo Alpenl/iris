@@ -24,6 +24,7 @@ struct Mounted {
     identity: FocusHandle,
     steps: [FocusHandle; 2],
     buttons: [FocusHandle; 6],
+    filmstrip: FocusHandle,
 }
 
 #[derive(Default)]
@@ -31,13 +32,15 @@ pub(super) struct Photo {
     frame: Option<Mounted>,
     view: View,
     drag: Option<[f64; 2]>,
+    default_actual: bool,
+    dblclick_follow: bool,
 }
 
 impl Photo {
     pub(super) fn prepare(&mut self, same_album: bool) {
         self.frame = None;
         self.drag = None;
-        self.view.prepare(same_album);
+        self.view.prepare(same_album, self.default_actual);
     }
 
     pub(super) fn mount(&mut self, id: LoadId, frame: Option<&Frame>, cx: &Context<Desktop>) {
@@ -62,13 +65,15 @@ impl Photo {
             buttons: std::array::from_fn(|i| {
                 cx.focus_handle().tab_index(i as isize + 1).tab_stop(true)
             }),
+            filmstrip: cx.focus_handle().tab_index(7).tab_stop(true),
         });
     }
 
     pub(super) fn button_focused(&self, window: &Window) -> bool {
-        self.frame
-            .as_ref()
-            .is_some_and(|frame| frame.buttons.iter().any(|handle| handle.is_focused(window)))
+        self.frame.as_ref().is_some_and(|frame| {
+            frame.buttons.iter().any(|handle| handle.is_focused(window))
+                || frame.filmstrip.is_focused(window)
+        })
     }
 
     pub(super) fn release(&mut self, cx: &mut Context<Desktop>) {
@@ -85,6 +90,11 @@ fn coordinates(point: Point<Pixels>) -> [f64; 2] {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn set_photo_prefs(&mut self, default_actual: bool, dblclick_follow: bool) {
+        self.photo.default_actual = default_actual;
+        self.photo.dblclick_follow = dblclick_follow;
+    }
+
     // The input bar, chrome visibility and a docked gallery may change without a
     // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
@@ -237,7 +247,10 @@ impl Desktop {
                     window.focus(&view.focus, cx);
                     if event.click_count == 2 {
                         view.photo.drag = None;
-                        view.change_photo(id, Change::Actual(Some(at)), window, cx);
+                        if !view.photo.dblclick_follow {
+                            view.change_photo(id, Change::Actual(Some(at)), window, cx);
+                            cx.stop_propagation();
+                        }
                     } else if movable {
                         view.photo.drag = Some(at);
                         cx.notify();
@@ -550,6 +563,32 @@ impl Desktop {
                         .child(zoom),
                 );
             }
+        }
+        if self.filmstrip_available() {
+            let strip_on = self.filmstrip_open();
+            let label = if strip_on {
+                a.label("隐藏缩略图条", "Hide filmstrip")
+            } else {
+                a.label("显示缩略图条", "Show filmstrip")
+            };
+            let btn = command_button(
+                "photo-filmstrip-toggle",
+                label,
+                &frame.filmstrip,
+                cx,
+                |view, window, cx| view.toggle_filmstrip(window, cx),
+            )
+            .aria_toggled(strip_on.into())
+            .tooltip(kit::tooltip_view(
+                t,
+                label,
+                self.key_hint(Command::ToggleFilmstrip),
+            ));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, Glyph::Filmstrip, false, strip_on, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
         }
         toolbar.child(dock_sep(t))
     }

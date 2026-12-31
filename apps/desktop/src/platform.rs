@@ -9,6 +9,7 @@ pub(crate) mod macos_sample;
 pub(crate) mod console;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod credentials;
+pub(crate) mod file_associations;
 #[cfg(target_os = "macos")]
 mod macos_surface;
 pub(crate) mod media_keys;
@@ -40,6 +41,58 @@ pub(crate) fn double_click_interval() -> std::time::Duration {
     {
         // gpui_platform_linux 0.3 uses this interval in both X11 and Wayland.
         Duration::from_millis(400)
+    }
+}
+
+fn utc_time() -> (u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let day = secs % 86_400;
+    (
+        (day / 3600) as u32,
+        ((day % 3600) / 60) as u32,
+        (day % 60) as u32,
+    )
+}
+
+/// Hour, minute, and second in the system time zone on macOS.
+/// Falls back to UTC on targets without `libc` / `Win32_System_SystemInformation`
+/// in `apps/desktop`'s locked dependency set.
+pub(crate) fn local_time() -> (u32, u32, u32) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc::{class, msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl};
+        // kCFCalendarUnitHour | kCFCalendarUnitMinute | kCFCalendarUnitSecond
+        const UNITS: usize = (1 << 5) | (1 << 6) | (1 << 7);
+        autoreleasepool(|| {
+            // SAFETY: Foundation class methods return valid objects or null;
+            // `components:fromDate:` accepts NSUInteger and NSDate* and its
+            // hour/minute/second getters return NSInteger.
+            unsafe {
+                let cal: *mut Object = msg_send![class!(NSCalendar), currentCalendar];
+                let date: *mut Object = msg_send![class!(NSDate), date];
+                if cal.is_null() || date.is_null() {
+                    return utc_time();
+                }
+                let comps: *mut Object = msg_send![cal, components: UNITS fromDate: date];
+                if comps.is_null() {
+                    return utc_time();
+                }
+                let hour: isize = msg_send![comps, hour];
+                let minute: isize = msg_send![comps, minute];
+                let second: isize = msg_send![comps, second];
+                (
+                    hour.clamp(0, 23) as u32,
+                    minute.clamp(0, 59) as u32,
+                    second.clamp(0, 59) as u32,
+                )
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        utc_time()
     }
 }
 

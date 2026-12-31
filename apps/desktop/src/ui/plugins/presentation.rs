@@ -17,41 +17,142 @@ use gpui::{
 use iris_plugin_host::Capability;
 use std::rc::Rc;
 
-pub(super) fn permission_name(capability: Capability) -> &'static str {
+pub(in crate::ui) fn capability_id(capability: Capability) -> &'static str {
     use Capability::*;
     match capability {
-        ReadState => "读取播放状态",
-        ControlPlayback => "控制播放和窗口",
-        MediaSource => "提供媒体来源",
-        UrlResolver => "解析媒体链接",
-        MediaEnhance => "补充媒体信息",
-        Annotations => "管理标注",
-        Secrets => "使用凭据存储",
-        Notifications => "发送通知",
-        UiSidebar => "显示侧栏",
-        UiDockPanel => "显示停靠面板",
-        UiTextChanges => "接收文本变更",
-        InsertVideoFrame => "插入视频帧",
-        ReadSubtitleCue => "读取字幕片段",
-        TranscribeAudio => "转写音频",
-        ReadMediaAudio => "读取媒体音频片段",
-        ReadSelectedResource => "按需读取本次选中的资源片段",
-        ReadLocalFiles => "读取指定本地文件",
-        UiStatus => "显示状态项",
-        UiOverlay => "叠加画面",
-        UiToolbar => "显示工具栏按钮",
-        UiModal => "显示对话框",
-        UiTheme => "更改主题",
-        NetHttp => "发送 HTTP 请求",
-        UploadSelection => "上传所选内容",
-        NetWs => "连接 WebSocket",
-        NetTcp => "建立 TCP 连接",
-        ReadChapters => "读取章节",
-        SubtitleTranslate => "发送字幕进行翻译",
+        ReadState => "read_state",
+        ControlPlayback => "control_playback",
+        MediaSource => "media_source",
+        UrlResolver => "url_resolver",
+        MediaEnhance => "media_enhance",
+        Annotations => "annotations",
+        Secrets => "secrets",
+        Notifications => "notifications",
+        UiSidebar => "ui_sidebar",
+        UiDockPanel => "ui_dock_panel",
+        UiTextChanges => "ui_text_changes",
+        InsertVideoFrame => "insert_video_frame",
+        ReadSubtitleCue => "read_subtitle_cue",
+        TranscribeAudio => "transcribe_audio",
+        ReadMediaAudio => "read_media_audio",
+        ReadSelectedResource => "read_selected_resource",
+        ReadLocalFiles => "read_local_files",
+        UiStatus => "ui_status",
+        UiOverlay => "ui_overlay",
+        UiToolbar => "ui_toolbar",
+        UiModal => "ui_modal",
+        UiTheme => "ui_theme",
+        NetHttp => "net_http",
+        UploadSelection => "upload_selection",
+        NetWs => "net_ws",
+        NetTcp => "net_tcp",
+        ReadChapters => "read_chapters",
+        SubtitleTranslate => "subtitle_translate",
     }
 }
 
-fn is_sensitive_capability(capability: Capability) -> bool {
+pub(in crate::ui) fn parse_capability_id(id: &str) -> Option<Capability> {
+    use Capability::*;
+    Some(match id {
+        "read_state" => ReadState,
+        "control_playback" => ControlPlayback,
+        "media_source" => MediaSource,
+        "url_resolver" => UrlResolver,
+        "media_enhance" => MediaEnhance,
+        "annotations" => Annotations,
+        "secrets" => Secrets,
+        "notifications" => Notifications,
+        "ui_sidebar" => UiSidebar,
+        "ui_dock_panel" => UiDockPanel,
+        "ui_text_changes" => UiTextChanges,
+        "insert_video_frame" => InsertVideoFrame,
+        "read_subtitle_cue" => ReadSubtitleCue,
+        "transcribe_audio" => TranscribeAudio,
+        "read_media_audio" => ReadMediaAudio,
+        "read_selected_resource" => ReadSelectedResource,
+        "read_local_files" => ReadLocalFiles,
+        "ui_status" => UiStatus,
+        "ui_overlay" => UiOverlay,
+        "ui_toolbar" => UiToolbar,
+        "ui_modal" => UiModal,
+        "ui_theme" => UiTheme,
+        "net_http" => NetHttp,
+        "upload_selection" => UploadSelection,
+        "net_ws" => NetWs,
+        "net_tcp" => NetTcp,
+        "read_chapters" => ReadChapters,
+        "subtitle_translate" => SubtitleTranslate,
+        _ => return None,
+    })
+}
+
+pub(in crate::ui) fn permission_label(capability: Capability, english: bool) -> &'static str {
+    use Capability::*;
+    match (capability, english) {
+        (ReadState, false) => "读取播放状态",
+        (ReadState, true) => "Read playback state",
+        (ControlPlayback, false) => "控制播放和窗口",
+        (ControlPlayback, true) => "Control playback and window",
+        (MediaSource, false) => "提供媒体来源",
+        (MediaSource, true) => "Provide media sources",
+        (UrlResolver, false) => "解析媒体链接",
+        (UrlResolver, true) => "Resolve media URLs",
+        (MediaEnhance, false) => "补充媒体信息",
+        (MediaEnhance, true) => "Enhance media metadata",
+        (Annotations, false) => "管理标注",
+        (Annotations, true) => "Manage annotations",
+        (Secrets, false) => "使用凭据存储",
+        (Secrets, true) => "Use credential storage",
+        (Notifications, false) => "发送通知",
+        (Notifications, true) => "Send notifications",
+        (UiSidebar, false) => "显示侧栏",
+        (UiSidebar, true) => "Show sidebar panel",
+        (UiDockPanel, false) => "显示停靠面板",
+        (UiDockPanel, true) => "Show dock panel",
+        (UiTextChanges, false) => "接收文本变更",
+        (UiTextChanges, true) => "Receive text changes",
+        (InsertVideoFrame, false) => "插入视频帧",
+        (InsertVideoFrame, true) => "Insert video frames",
+        (ReadSubtitleCue, false) => "读取字幕片段",
+        (ReadSubtitleCue, true) => "Read subtitle cues",
+        (TranscribeAudio, false) => "转写音频",
+        (TranscribeAudio, true) => "Transcribe audio",
+        (ReadMediaAudio, false) => "读取媒体音频片段",
+        (ReadMediaAudio, true) => "Read media audio clips",
+        (ReadSelectedResource, false) => "按需读取本次选中的资源片段",
+        (ReadSelectedResource, true) => "Read selected resource slices",
+        (ReadLocalFiles, false) => "读取指定本地文件",
+        (ReadLocalFiles, true) => "Read selected local files",
+        (UiStatus, false) => "显示状态项",
+        (UiStatus, true) => "Show status items",
+        (UiOverlay, false) => "叠加画面",
+        (UiOverlay, true) => "Draw video overlay",
+        (UiToolbar, false) => "显示工具栏按钮",
+        (UiToolbar, true) => "Show toolbar buttons",
+        (UiModal, false) => "显示对话框",
+        (UiModal, true) => "Show modal dialogs",
+        (UiTheme, false) => "更改主题",
+        (UiTheme, true) => "Change theme",
+        (NetHttp, false) => "发送 HTTP 请求",
+        (NetHttp, true) => "Send HTTP requests",
+        (UploadSelection, false) => "上传所选内容",
+        (UploadSelection, true) => "Upload selected content",
+        (NetWs, false) => "连接 WebSocket",
+        (NetWs, true) => "Open WebSocket connections",
+        (NetTcp, false) => "建立 TCP 连接",
+        (NetTcp, true) => "Open TCP connections",
+        (ReadChapters, false) => "读取章节",
+        (ReadChapters, true) => "Read chapters",
+        (SubtitleTranslate, false) => "发送字幕进行翻译",
+        (SubtitleTranslate, true) => "Send subtitles for translation",
+    }
+}
+
+pub(super) fn permission_name(capability: Capability) -> &'static str {
+    permission_label(capability, false)
+}
+
+pub(super) fn is_sensitive_capability(capability: Capability) -> bool {
     matches!(
         capability,
         Capability::UiTheme
@@ -66,28 +167,35 @@ fn is_sensitive_capability(capability: Capability) -> bool {
 
 /// What sets a permission apart from ordinary ones, and whether it sends
 /// anything out.
-fn risk(capability: Capability) -> Option<(&'static str, bool)> {
+pub(in crate::ui) fn permission_risk(
+    capability: Capability,
+    english: bool,
+) -> Option<(&'static str, bool)> {
     if consent::is_outbound(capability) {
-        Some(("外发", true))
+        Some((if english { "Outbound" } else { "外发" }, true))
     } else if is_sensitive_capability(capability) {
-        Some(("敏感", false))
+        Some((if english { "Sensitive" } else { "敏感" }, false))
     } else {
         None
     }
 }
 
-struct DetailMeta<'a> {
-    version: Option<&'a str>,
-    api: Option<&'a str>,
-    pinned: bool,
-    suspended: bool,
-    revoked: bool,
-    sha256: Option<&'a str>,
-    other: Vec<&'a str>,
+fn risk(capability: Capability) -> Option<(&'static str, bool)> {
+    permission_risk(capability, false)
+}
+
+pub(super) struct DetailMeta<'a> {
+    pub(super) version: Option<&'a str>,
+    pub(super) api: Option<&'a str>,
+    pub(super) pinned: bool,
+    pub(super) suspended: bool,
+    pub(super) revoked: bool,
+    pub(super) sha256: Option<&'a str>,
+    pub(super) other: Vec<&'a str>,
 }
 
 impl<'a> DetailMeta<'a> {
-    fn parse(detail: Option<&'a str>) -> Self {
+    pub(super) fn parse(detail: Option<&'a str>) -> Self {
         let mut meta = Self {
             version: None,
             api: None,

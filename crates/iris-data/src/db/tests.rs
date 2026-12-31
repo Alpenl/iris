@@ -455,3 +455,74 @@ fn diagnostics_cannot_create_migrate_or_write_records() {
     let reader = Database::open_read_only(&profile).unwrap();
     assert_eq!(reader.revision(), Ok(1));
 }
+
+#[test]
+fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid() {
+    let dir = TempDir::new().unwrap();
+    let profile = profile(&dir);
+    let session = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    assert_eq!(db.clear_progress(session), Ok(0));
+    assert_eq!(db.clear_recent(session), Ok(0));
+    assert_eq!(
+        db.delete_prefix(session, Collection::Progress, ""),
+        Err(DbError::Invalid)
+    );
+    assert_eq!(
+        db.delete_prefix(session.wrapping_add(1), Collection::Progress, "progress/"),
+        Err(DbError::Stale)
+    );
+    db.commit(
+        session,
+        &[
+            change(Collection::Progress, "folder-skip/v1/abc", None, b"skip"),
+            change(Collection::Progress, "viewer-passage/v1/def", None, b"mark"),
+            change(Collection::Progress, "progress/1/1/1", None, b"p1"),
+            change(Collection::Queue, "selected", None, b"sel"),
+            change(Collection::Queue, "download/1", None, b"dl"),
+            change(Collection::Queue, "recent/a", None, b"ra"),
+        ],
+    )
+    .unwrap();
+    // Make a progress entry the highest revision so deletion exercises state.revision resync.
+    db.commit(
+        session,
+        &[change(Collection::Progress, "progress/1/2/1", None, b"p2")],
+    )
+    .unwrap();
+    assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(2));
+    assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(1));
+    assert_eq!(db.count_prefix(Collection::Progress, "prog%"), Ok(0));
+    drop(db);
+
+    let mut reader = Database::open_read_only(&profile).unwrap();
+    assert_eq!(reader.clear_progress(session), Err(DbError::ReadOnly));
+    drop(reader);
+
+    let mut db = Database::open_current(&profile).unwrap();
+    assert_eq!(db.clear_progress(session), Ok(2));
+    assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(0));
+    assert_eq!(db.revision(), Ok(1));
+    assert!(
+        db.get(Collection::Progress, "folder-skip/v1/abc")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get(Collection::Progress, "viewer-passage/v1/def")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(db.clear_recent(session), Ok(1));
+    assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(0));
+    assert!(db.get(Collection::Queue, "selected").unwrap().is_some());
+    assert!(db.get(Collection::Queue, "download/1").unwrap().is_some());
+    assert_eq!(db.clear_progress(session), Ok(0));
+    drop(db);
+
+    // Reopening verifies state.revision, max(records.revision), and changes FK consistency.
+    let reopened = Database::open_current(&profile).unwrap();
+    assert_eq!(reopened.revision(), Ok(1));
+    assert_eq!(reopened.list(Collection::Progress, "").unwrap().len(), 2);
+    assert_eq!(reopened.list(Collection::Queue, "").unwrap().len(), 2);
+}

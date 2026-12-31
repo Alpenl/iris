@@ -3,7 +3,7 @@
 use super::{
     Desktop,
     plugins::PluginCenter,
-    settings::{MainPanel, SettingsActions, SettingsState, SettingsWindow},
+    settings::{SettingsActions, SettingsWindow},
     window_placement::{self, LayoutState},
 };
 use crate::{platform, profile::ProfileClient, progress::History, startup};
@@ -34,11 +34,13 @@ mod reference;
 #[cfg(feature = "devtools")]
 mod restart;
 mod session;
+mod settings_bridge;
 use playback::Playback;
 pub(super) use playback::configured_action;
 pub(super) use preferences::{
-    TimelineVisibility, apply_appearance, capture_format_from_str, capture_format_to_str,
-    playback_mode_from_str, playback_mode_to_str, timeline_visibility_from_str,
+    TimelineVisibility, apply_appearance, audio_effects_from_preferences, capture_format_from_str,
+    capture_format_to_str, output_policy_from_preferences, playback_mode_from_str,
+    playback_mode_to_str, subtitle_style_from_preferences, timeline_visibility_from_str,
 };
 pub(super) use reference::{Reference, ReferenceMode};
 
@@ -67,6 +69,7 @@ struct Windows {
     plugin_center: Option<Entity<PluginCenter>>,
     settings: Option<SettingsHost>,
     settings_opening: bool,
+    bridge: settings_bridge::BridgeState,
     // Native destruction can remove the GPUI root before the close observer
     // runs. Hold each owner only through its own worker's last join.
     owners: HashMap<WindowId, Entity<Desktop>>,
@@ -735,38 +738,6 @@ impl Windows {
         windows.history.clone()
     }
 
-    fn settings_state(
-        mode: startup::Mode,
-        owner: Option<&WeakEntity<Desktop>>,
-        notice: Option<SharedString>,
-        cx: &mut App,
-    ) -> SettingsState {
-        let base = super::kit::install_fonts(cx);
-        let alternate_mono = base
-            .has_alternate_mono()
-            .then(|| base.with_alternate_mono(true).mono());
-        if mode == startup::Mode::Normal {
-            let windows = cx.global::<Self>();
-            SettingsState {
-                preferences: windows.preferences.clone(),
-                persisted: windows.edits.is_some(),
-                notice,
-                alternate_mono,
-            }
-        } else {
-            let preferences = owner
-                .and_then(WeakEntity::upgrade)
-                .map(|entity| entity.read(cx).local_preferences.clone())
-                .unwrap_or_default();
-            SettingsState {
-                preferences,
-                persisted: false,
-                notice,
-                alternate_mono,
-            }
-        }
-    }
-
     fn sync_settings_for(
         mode: startup::Mode,
         owner: Option<WeakEntity<Desktop>>,
@@ -788,8 +759,8 @@ impl Windows {
         let Some(handle) = handle else {
             return;
         };
-        let state = Self::settings_state(mode, owner.as_ref(), notice, cx);
-        let title = if state.preferences.language == "en" {
+        let state = Self::build_settings_state(mode, owner.as_ref(), notice, cx);
+        let title = if state.resolved_english {
             "Settings"
         } else {
             "设置"
@@ -821,6 +792,7 @@ impl Windows {
         };
         match existing {
             Some(Ok(handle)) => {
+                Self::refresh_settings_metadata(mode, cx);
                 Self::sync_settings_for(mode, Some(owner), None, cx);
                 let _ = handle.update(cx, |_, window, _| {
                     #[cfg(windows)]
@@ -839,13 +811,14 @@ impl Windows {
             None => {}
         }
 
-        let initial = Self::settings_state(mode, Some(&owner), None, cx);
+        Self::refresh_settings_metadata(mode, cx);
+        let initial = Self::build_settings_state(mode, Some(&owner), None, cx);
         let mut options = platform::options(cx);
         options.window_bounds = Some(WindowBounds::centered(None, size(px(880.), px(660.)), cx));
         options.window_min_size = Some(size(px(680.), px(480.)));
         options.titlebar = Some(TitlebarOptions {
             title: Some(
-                if initial.preferences.language == "en" {
+                if initial.resolved_english {
                     "Settings"
                 } else {
                     "设置"
@@ -856,14 +829,10 @@ impl Windows {
         });
         options.app_owns_titlebar_drag = false;
 
-        let save_owner = owner.clone();
-        let panel_owner = owner.clone();
+        let cmd_owner = owner.clone();
         let actions = SettingsActions {
-            save: Box::new(move |change, _, cx| {
-                Self::save_changes(mode, Some(save_owner.clone()), vec![change], cx);
-            }),
-            open_panel: Box::new(move |panel, _, cx| {
-                Self::open_main_panel(mode, panel_owner.clone(), panel, cx);
+            on_command: Box::new(move |command, window, cx| {
+                Self::handle_settings_command(mode, cmd_owner.clone(), command, window, cx);
             }),
         };
 
@@ -909,12 +878,7 @@ impl Windows {
         .detach();
     }
 
-    fn open_main_panel(
-        mode: startup::Mode,
-        owner: WeakEntity<Desktop>,
-        panel: MainPanel,
-        cx: &mut App,
-    ) {
+    fn open_feedback(mode: startup::Mode, owner: WeakEntity<Desktop>, cx: &mut App) {
         if cx.global::<Self>().quitting {
             return;
         }
@@ -957,13 +921,7 @@ impl Windows {
             platform::request_foreground(window);
             #[cfg(not(windows))]
             window.activate_window();
-            match panel {
-                MainPanel::Shortcuts => view.begin_shortcuts(window, cx),
-                MainPanel::Plugins => view.begin_plugins(window, cx),
-                MainPanel::Account => view.begin_account(window, cx),
-                MainPanel::Maintenance => view.begin_maintenance(window, cx),
-                MainPanel::Help => view.begin_help(window, cx),
-            }
+            view.begin_help(window, cx);
         });
     }
 
@@ -1158,9 +1116,42 @@ fn schedule_dev_snapshot(
             "general" => Some(super::settings::Category::General),
             "appearance" => Some(super::settings::Category::Appearance),
             "playback" => Some(super::settings::Category::Playback),
+            "tracks" => Some(super::settings::Category::Tracks),
+            "shortcuts" => Some(super::settings::Category::Shortcuts),
+            "plugins" => Some(super::settings::Category::Plugins),
+            "about" => Some(super::settings::Category::About),
             _ => None,
         })
         .unwrap_or_default();
+    let settings_subpage = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_SUBPAGE")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "account" => Some(super::settings::Subpage::Account),
+            "files" => Some(super::settings::Subpage::Files),
+            "backup" => Some(super::settings::Subpage::Backup),
+            "history" => Some(super::settings::Subpage::History),
+            "presets" => Some(super::settings::Subpage::Presets),
+            "perms" | "plugin_perms" => Some(super::settings::Subpage::PluginPerms),
+            "add" | "plugin_add" => Some(super::settings::Subpage::PluginAdd),
+            _ => None,
+        });
+    let fine_tools = std::env::var("IRIS_DEV_SNAPSHOT_FINE_TOOLS").is_ok_and(|v| v.trim() == "1");
+    let osd_pos = std::env::var("IRIS_DEV_SNAPSHOT_OSD").ok().and_then(|raw| {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top_center" => Some("top_center"),
+            "top_left" => Some("top_left"),
+            "top_right" => Some("top_right"),
+            "bottom_center" => Some("bottom_center"),
+            _ => None,
+        }
+    });
+    let clock_mode = std::env::var("IRIS_DEV_SNAPSHOT_CLOCK")
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "hm" => Some("hm"),
+            "hms" => Some("hms"),
+            _ => None,
+        });
     let settings_advanced =
         std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED").is_ok_and(|v| v.trim() == "1");
     let settings_query = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_QUERY")
@@ -1184,6 +1175,9 @@ fn schedule_dev_snapshot(
         || dock_style.is_some()
         || timeline_vis.is_some()
         || sidebar_side.is_some()
+        || fine_tools
+        || osd_pos.is_some()
+        || clock_mode.is_some()
     {
         let mut prefs = cx.global::<Windows>().preferences.clone();
         if let Some(theme) = theme_id {
@@ -1200,6 +1194,15 @@ fn schedule_dev_snapshot(
         }
         if let Some(side) = sidebar_side {
             prefs.sidebar_side = side.to_owned();
+        }
+        if fine_tools {
+            prefs.fine_tools = true;
+        }
+        if let Some(pos) = osd_pos {
+            prefs.osd_position = pos.to_owned();
+        }
+        if let Some(clock) = clock_mode {
+            prefs.fullscreen_clock = clock.to_owned();
         }
         cx.global_mut::<Windows>().preferences = prefs.clone();
         root.update(cx, |view, cx| {
@@ -1239,10 +1242,13 @@ fn schedule_dev_snapshot(
                     cx.update(|cx| {
                         let _ = settings_handle.update(cx, |settings, window, cx| {
                             settings.configure_snapshot(
-                                settings_tab,
-                                settings_advanced,
-                                settings_query.as_deref(),
-                                settings_jump,
+                                super::settings::SnapshotConfig {
+                                    category: settings_tab,
+                                    subpage: settings_subpage.clone(),
+                                    advanced: settings_advanced,
+                                    query: settings_query.clone(),
+                                    jump_first: settings_jump,
+                                },
                                 window,
                                 cx,
                             );

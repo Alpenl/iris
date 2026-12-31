@@ -1,6 +1,6 @@
 use super::icons::Glyph;
 use super::model::fraction;
-use super::tokens::{composite, contrast_ratio, relative_luminance};
+use super::tokens::{composite, contrast_ratio, relative_luminance, rgb_opaque};
 use super::*;
 use gpui::{Overflow, SharedString, Styled, TextOverflow, WhiteSpace, px};
 
@@ -122,6 +122,51 @@ fn reset_preserves_detected_fonts_and_setters_never_change_another_preference() 
 }
 
 #[test]
+fn custom_font_names_validate_preserve_cjk_and_reset_cleanly() {
+    let base = Appearance::new(Some("Menlo"));
+    let ui = base.with_ui_font(Some("  Inter  "));
+    assert_eq!(ui.ui_font_name(), "Inter");
+    assert_eq!(ui.custom_ui_font(), Some("Inter"));
+    assert!(!ui.system_ui());
+    assert_eq!(ui.font(), "Space Grotesk");
+
+    let cjk = "苹方".repeat(40);
+    assert_eq!(cjk.chars().count(), 80);
+    let cjk_ui = base.with_ui_font(Some(&cjk));
+    assert_eq!(cjk_ui.ui_font_name(), cjk);
+
+    let too_long = "字".repeat(81);
+    assert_eq!(base.with_ui_font(Some(&too_long)).custom_ui_font(), None);
+    assert_eq!(
+        base.with_ui_font(Some("irf-reserved")).custom_ui_font(),
+        None
+    );
+    assert_eq!(base.with_ui_font(Some("IRF-Upper")).custom_ui_font(), None);
+    assert_eq!(base.with_ui_font(Some("bad\nfont")).custom_ui_font(), None);
+    assert_eq!(
+        base.with_ui_font(Some("system")).ui_font_name(),
+        ".SystemUIFont"
+    );
+    assert!(base.with_ui_font(Some("system")).system_ui());
+    assert_eq!(ui.with_ui_font(Some("iris")).custom_ui_font(), None);
+    assert_eq!(ui.with_system_ui(true).custom_ui_font(), None);
+
+    let mono = ui.with_mono_font(Some("JetBrains Mono"));
+    assert_eq!(mono.mono_font_name(), "JetBrains Mono");
+    assert_eq!(mono.custom_mono_font(), Some("JetBrains Mono"));
+    assert_eq!(
+        mono.with_mono_font(Some("system")).mono_font_name(),
+        "Menlo"
+    );
+    assert_eq!(
+        mono.with_mono_font(Some("iris")).mono_font_name(),
+        "IBM Plex Mono"
+    );
+    assert_eq!(mono.with_alternate_mono(true).custom_mono_font(), None);
+    assert_eq!(mono.reset(), base);
+}
+
+#[test]
 fn panel_and_track_bounds_are_finite_during_resize() {
     for width in [430., 640., 824., 1280.] {
         for height in [280., 420., 720.] {
@@ -224,6 +269,10 @@ fn theme_tokens_verify_wcag_aa_and_monotonic_tiers_across_all_six_builtin_themes
             ("bg", t.bg),
             ("surface", t.surface),
             ("surface_raised", t.surface_raised),
+            ("titlebar_bg", t.titlebar_bg),
+            ("dock_bg", t.dock_bg),
+            ("sidebar_bg", t.sidebar_bg),
+            ("card_bg", t.card_bg),
             ("hover", t.hover),
             ("selected", t.selected),
             ("overlay", composite(t.overlay, t.bg)),
@@ -335,6 +384,27 @@ fn theme_tokens_verify_wcag_aa_and_monotonic_tiers_across_all_six_builtin_themes
     let oled = ThemeTokens::for_theme("oled");
     assert!(contrast_ratio(oled.selected, oled.surface) >= 1.25);
     assert!(contrast_ratio(oled.hover, oled.surface) >= 1.12);
+    assert_eq!(
+        ThemeTokens::for_theme("graphite").titlebar_bg,
+        rgb_opaque(0x1b1d20)
+    );
+    assert_eq!(oled.titlebar_bg, rgb_opaque(0x050506));
+    assert_eq!(
+        ThemeTokens::for_theme("studio").titlebar_bg,
+        rgb_opaque(0x23201e)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("glacier").titlebar_bg,
+        rgb_opaque(0x161d2a)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("daylight").titlebar_bg,
+        rgb_opaque(0xeceef2)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("paper").titlebar_bg,
+        rgb_opaque(0xe6e2da)
+    );
     assert_eq!(builtin_theme_id("nonexistent"), None);
 }
 

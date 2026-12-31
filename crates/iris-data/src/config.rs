@@ -306,11 +306,58 @@ preferences! {
     hardware_decoding, HardwareDecoding: bool = true;
     screenshot_format, ScreenshotFormat: String = "png";
     screenshot_subtitles, ScreenshotSubtitles: bool = true;
+    start_window, StartWindow: String = "inherit";
+    music_mode_fit, MusicModeFit: bool = false;
+    fine_tools, FineTools: bool = false;
+    osd_position, OsdPosition: String = "top_center";
+    fullscreen_clock, FullscreenClock: String = "off";
+    screenshot_dir, ScreenshotDir: String = "";
+    screenshot_clipboard, ScreenshotClipboard: bool = false;
+    photo_default_view, PhotoDefaultView: String = "fit";
+    photo_dblclick, PhotoDblclick: String = "actual";
+    photo_filmstrip, PhotoFilmstrip: bool = true;
+    sub_lang, SubLang: String = "auto";
+    sub_font, SubFont: String = "";
+    sub_border, SubBorder: f64 = 3.0;
+    sub_shadow, SubShadow: f64 = 0.0;
+    sub_bg_opacity, SubBgOpacity: u16 = 0u16;
+    ass_override, AssOverride: String = "scale";
+    audio_pitch, AudioPitch: bool = true;
+    audio_passthrough, AudioPassthrough: String = "off";
+    audio_gain, AudioGain: f64 = 0.0;
+    downmix_normalize, DownmixNormalize: bool = false;
+    downmix_lfe, DownmixLfe: bool = false;
+    downmix_center, DownmixCenter: f64 = 0.0;
+    downmix_surround, DownmixSurround: f64 = 0.0;
+}
+
+fn valid_font_name(name: &str, allow_empty: bool) -> bool {
+    if name.is_empty() {
+        return allow_empty;
+    }
+    name.chars().count() <= 80
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && !name.to_ascii_lowercase().starts_with("irf-")
+}
+
+fn valid_screenshot_dir(dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    dir.len() <= 1024
+        && dir.trim_end() == dir
+        && !dir
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && std::path::Path::new(dir).is_absolute()
 }
 
 impl Preferences {
     fn validate(&self) -> io::Result<()> {
-        let choices: [(&str, &[&str]); 13] = [
+        let choices: [(&str, &[&str]); 19] = [
             (
                 &self.always_on_top_mode,
                 &["never", "always", "while_playing"],
@@ -324,9 +371,7 @@ impl Preferences {
                 &["graphite", "oled", "studio", "glacier", "daylight", "paper"],
             ),
             (&self.ui_size, &["small", "standard", "large", "xlarge"]),
-            (&self.language, &["zh", "en"]),
-            (&self.ui_font, &["iris", "system"]),
-            (&self.mono_font, &["iris", "system"]),
+            (&self.language, &["system", "zh", "en"]),
             (&self.timeline_style, &["standard", "energy"]),
             (&self.timeline_visibility, &["hover", "always", "hidden"]),
             (&self.dock_style, &["docked", "floating"]),
@@ -335,13 +380,34 @@ impl Preferences {
                 &self.end_behavior,
                 &["pause", "next", "repeat_all", "loop", "shuffle"],
             ),
-            (&self.screenshot_format, &["png", "jpeg"]),
+            (&self.screenshot_format, &["png", "jpeg", "webp"]),
+            (&self.start_window, &["inherit", "default"]),
+            (
+                &self.osd_position,
+                &["top_center", "top_left", "top_right", "bottom_center"],
+            ),
+            (&self.fullscreen_clock, &["off", "hm", "hms"]),
+            (&self.photo_default_view, &["fit", "actual"]),
+            (&self.photo_dblclick, &["actual", "follow"]),
+            (&self.sub_lang, &["auto", "zh-Hans", "zh-Hant", "en"]),
+            (&self.ass_override, &["no", "scale", "force", "strip"]),
+            (&self.audio_passthrough, &["off", "ac3_dts", "all"]),
         ];
         if choices.iter().any(|(value, all)| !all.contains(value))
+            || !valid_font_name(&self.ui_font, false)
+            || !valid_font_name(&self.mono_font, false)
+            || !valid_font_name(&self.sub_font, true)
+            || !valid_screenshot_dir(&self.screenshot_dir)
             || !(1.0..=60.0).contains(&self.seek_step)
             || !(1000..=10000).contains(&self.fullscreen_hide_ms)
             || ![0, 200, 250, 300].contains(&self.hold_speed)
             || ![1, 5, 10, 25].contains(&self.speed_step)
+            || !(0.0..=10.0).contains(&self.sub_border)
+            || !(0.0..=10.0).contains(&self.sub_shadow)
+            || self.sub_bg_opacity > 100
+            || !(-12.0..=12.0).contains(&self.audio_gain)
+            || !(-12.0..=12.0).contains(&self.downmix_center)
+            || !(-12.0..=12.0).contains(&self.downmix_surround)
         {
             return Err(invalid());
         }

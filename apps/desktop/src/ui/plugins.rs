@@ -16,6 +16,7 @@ pub(super) mod viewers;
 use super::{Desktop, kit::command_button};
 use crate::startup::Mode;
 pub(super) use catalog::PluginCenter;
+pub(in crate::ui) use catalog::plugins_dir;
 use catalog::{Change, Filters, Grant, PAGE_SIZE, Snapshot, Status};
 use gpui::{
     Context, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, WeakFocusHandle, Window, px,
@@ -23,6 +24,7 @@ use gpui::{
 use iris_app::Phase;
 use iris_plugin_host::ProfileMode;
 pub(super) use learning::Contributions;
+pub(in crate::ui) use presentation::parse_capability_id;
 pub(super) use script_panel::ScriptPanel;
 use std::rc::Rc;
 
@@ -355,7 +357,20 @@ impl Desktop {
         });
     }
 
+    pub(in crate::ui) fn plugins_profile_mode(&self) -> ProfileMode {
+        profile(self.mode)
+    }
+
     pub(super) fn begin_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_plugins_for(None, window, cx);
+    }
+
+    pub(in crate::ui) fn begin_plugins_for(
+        &mut self,
+        plugin_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
@@ -366,10 +381,18 @@ impl Desktop {
             .focused(cx)
             .unwrap_or_else(|| self.focus.clone())
             .downgrade();
-        let snapshot =
+        let mut snapshot =
             self.plugin_owner()
                 .read(cx)
                 .snapshot(profile(self.mode), Filters::default(), None);
+        if let Some(target_id) = plugin_id
+            && let Some(index) = snapshot
+                .items
+                .iter()
+                .position(|item| item.owner.id() == target_id)
+        {
+            snapshot.selected = index;
+        }
         let page = Page::new(
             snapshot,
             None,
@@ -378,7 +401,9 @@ impl Desktop {
             cx,
         );
         page.focus(
-            if page.snapshot.can_filter() {
+            if plugin_id.is_some() {
+                Action::Select(page.snapshot.selected)
+            } else if page.snapshot.can_filter() {
                 Action::Tag
             } else {
                 Action::Close
@@ -407,6 +432,49 @@ impl Desktop {
         });
         self.read_plugins(false, None, window, cx);
         cx.notify();
+    }
+
+    pub(in crate::ui) fn begin_plugin_package_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_for(None, window, cx);
+        if let Some((page, idle)) = self
+            .plugins
+            .as_ref()
+            .map(|panel| (panel.page.clone(), panel.loading.is_none()))
+            && idle
+            && page.has(Action::ReviewPackage)
+        {
+            self.plugin_action(&page, Action::ReviewPackage, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn begin_plugin_uninstall(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_for(Some(plugin_id), window, cx);
+        if let Some((page, idle)) = self
+            .plugins
+            .as_ref()
+            .map(|panel| (panel.page.clone(), panel.loading.is_none()))
+            && idle
+            && page.has(Action::ReviewUninstall)
+        {
+            self.plugin_action(&page, Action::ReviewUninstall, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn trigger_plugin_rescan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_for(None, window, cx);
     }
 
     fn plugin_action(

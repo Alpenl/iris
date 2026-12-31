@@ -11,18 +11,22 @@ use crate::platform::photo_actions::{
 };
 use gpui::{Context, PathPromptOptions, Window};
 use iris_base::rt::CancelToken;
-use std::io::ErrorKind;
+use std::{io::ErrorKind, path::PathBuf};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Options {
     pub(super) format: Format,
     pub(super) captions: bool,
+    pub(super) dir: String,
+    pub(super) clipboard: bool,
 }
 
 impl Options {
     pub(in crate::ui) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
         self.format = crate::ui::windows::capture_format_from_str(&prefs.screenshot_format);
         self.captions = prefs.screenshot_subtitles;
+        self.dir = prefs.screenshot_dir.clone();
+        self.clipboard = prefs.screenshot_clipboard;
     }
 }
 
@@ -103,7 +107,8 @@ impl Desktop {
             Action::CaptureFormat => {
                 options.format = match options.format {
                     Format::Png => Format::Jpeg,
-                    Format::Jpeg => Format::Png,
+                    Format::Jpeg => Format::Webp,
+                    Format::Webp => Format::Png,
                 };
                 let next = options.format;
                 if let Some(dialog) = self.share_details(&token) {
@@ -129,6 +134,8 @@ impl Desktop {
             _ => return,
         }
         let include = options.captions;
+        let default_dir = options.dir.clone();
+        let auto_copy = action == Action::SaveFrame && options.clipboard;
         let file = (action == Action::SaveFrame).then_some(options.format);
         let Some(owner) = self.command_owner() else {
             return;
@@ -136,11 +143,17 @@ impl Desktop {
         let Some(snapshot) = self.video.screenshot(owner) else {
             return;
         };
+        let clip_shot = auto_copy.then(|| self.video.screenshot(owner)).flatten();
         let Some(dialog) = self.share_details(&token) else {
             return;
         };
         let fonts = if include { Fonts::current(cx) } else { None };
-        let before = if file.is_none() {
+        let clip_fonts = if include && clip_shot.is_some() {
+            Fonts::current(cx)
+        } else {
+            None
+        };
+        let before = if file.is_none() || auto_copy {
             clipboard_epoch()
         } else {
             None
@@ -152,7 +165,10 @@ impl Desktop {
         let work = cx.background_executor().spawn(async move {
             // Do not pin multiple GPU surfaces while waiting behind encoders.
             let _one = ENCODE.try_lock().ok_or(ErrorKind::WouldBlock)?;
-            snapshot.prepare(include, file, fonts, &grant)
+            let clip =
+                clip_shot.and_then(|shot| shot.prepare(include, None, clip_fonts, &grant).ok());
+            let main = snapshot.prepare(include, file, fonts, &grant)?;
+            Ok::<_, std::io::Error>((main, clip))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
@@ -180,38 +196,54 @@ impl Desktop {
                             _ => "未能取得完整画面，未输出截图。",
                         };
                     }
-                    Ok(Capture {
-                        width,
-                        height,
-                        captions,
-                        content,
-                    }) => match content {
-                        Content::Clipboard(data) => {
-                            dialog.status = if data.publish_frame(owner, &token, before, window, cx)
-                            {
-                                dialog.saved_size = Some((width, height));
-                                if captions {
-                                    "已发送截图及字幕"
+                    Ok((
+                        Capture {
+                            width,
+                            height,
+                            captions,
+                            content,
+                        },
+                        clip,
+                    )) => {
+                        if let Some(Capture {
+                            content: Content::Clipboard(data),
+                            ..
+                        }) = clip
+                        {
+                            let _ = data.publish_frame(owner, &token, before, window, cx);
+                        }
+                        match content {
+                            Content::Clipboard(data) => {
+                                dialog.status =
+                                    if data.publish_frame(owner, &token, before, window, cx) {
+                                        dialog.saved_size = Some((width, height));
+                                        if captions {
+                                            "已发送截图及字幕"
+                                        } else {
+                                            "已发送截图，无叠加字幕"
+                                        }
+                                    } else {
+                                        "剪贴板已更改或系统未确认，请重试。"
+                                    };
+                            }
+                            Content::File(bytes) => {
+                                let Some(format) = file else { return };
+                                dialog.status = if default_dir.is_empty() {
+                                    "请选择新建截图的文件夹"
                                 } else {
-                                    "已发送截图，无叠加字幕"
-                                }
-                            } else {
-                                "剪贴板已更改或系统未确认，请重试。"
-                            };
+                                    "正在保存到默认截图文件夹…"
+                                };
+                                dialog.busy = true;
+                                let prepared = Prepared {
+                                    format,
+                                    dimensions: (width, height),
+                                    bytes,
+                                    captions,
+                                };
+                                view.save_capture(prepared, default_dir, token, window, cx);
+                            }
                         }
-                        Content::File(bytes) => {
-                            let Some(format) = file else { return };
-                            dialog.status = "请选择新建截图的文件夹";
-                            dialog.busy = true;
-                            let prepared = Prepared {
-                                format,
-                                dimensions: (width, height),
-                                bytes,
-                                captions,
-                            };
-                            view.save_capture(prepared, token, window, cx);
-                        }
-                    },
+                    }
                 }
                 cx.notify();
             });
@@ -222,11 +254,52 @@ impl Desktop {
     fn save_capture(
         &self,
         prepared: Prepared,
+        default_dir: String,
         token: CancelToken,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let name = prepared.format.filename();
+        let configured = (!default_dir.is_empty())
+            .then(|| PathBuf::from(&default_dir))
+            .filter(|p| p.is_absolute() && p.is_dir());
+        if let Some(folder) = configured {
+            let grant = token.clone();
+            let result = cx.background_executor().spawn(async move {
+                if grant.is_cancelled() {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let target = destination(&folder, name)?;
+                capture::save(target, &prepared.bytes, &grant)
+            });
+            cx.spawn_in(window, async move |view, cx| {
+                let mut saved = false;
+                let status = match result.await {
+                    Ok(()) => {
+                        saved = true;
+                        if prepared.captions {
+                            "已保存截图及字幕"
+                        } else {
+                            "已保存截图，无叠加字幕"
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        "默认目录已有同名文件或目标已更改，请换目录或手动选择。"
+                    }
+                    Err(_) => "无法保存到默认截图目录，请检查权限。",
+                };
+                let _ = view.update(cx, |view, cx| {
+                    if let Some(dialog) = view.share_details(&token) {
+                        dialog.status = status;
+                        dialog.saved_size = saved.then_some(prepared.dimensions);
+                        dialog.busy = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -299,6 +372,7 @@ impl Options {
         let (name, label) = action.label();
         let caption = match action {
             Action::CaptureFormat if self.format == Format::Jpeg => "格式 JPEG",
+            Action::CaptureFormat if self.format == Format::Webp => "格式 WebP",
             Action::CaptureCaptions if self.captions => "字幕 开",
             _ => label,
         };

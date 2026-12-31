@@ -76,6 +76,7 @@ impl Pane {
         side: &str,
         page: u32,
         count: u32,
+        a: kit::Appearance,
         t: ThemeTokens,
         cx: &Context<Desktop>,
     ) -> impl IntoElement + use<> {
@@ -90,8 +91,12 @@ impl Pane {
             .track_focus(&self.position)
             .accessibility_id(format!("pdf-{side}-position"))
             .role(Role::Slider)
-            .aria_label("页码")
-            .aria_description(format!("第 {page} 页，共 {count} 页。输入页码后按回车。"))
+            .aria_label(a.label("页码", "Page"))
+            .aria_description(if a.english() {
+                format!("Page {page} of {count}. Enter a page number and press Enter.")
+            } else {
+                format!("第 {page} 页，共 {count} 页。输入页码后按回车。")
+            })
             .aria_numeric_value(f64::from(page))
             .aria_min_numeric_value(1.)
             .aria_max_numeric_value(f64::from(count))
@@ -160,6 +165,7 @@ impl Pane {
         &self,
         index: usize,
         total: usize,
+        a: kit::Appearance,
         t: ThemeTokens,
         cx: &Context<Desktop>,
     ) -> impl IntoElement + use<> {
@@ -367,7 +373,7 @@ impl Pane {
                     command: Action::Go(PageTarget::Previous),
                     enabled: page.page > 1,
                 }))
-                .child(self.position(side, page.page, page.count, t, cx))
+                .child(self.position(side, page.page, page.count, a, t, cx))
                 .child(control(ControlSpec {
                     id: "next",
                     label: "下页".into(),
@@ -483,7 +489,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let doc = self.document.as_ref()?;
-        let t = self.appearance.tokens();
+        let a = self.appearance;
+        let t = a.tokens();
         let action =
             |id: &str,
              label: &str,
@@ -644,7 +651,7 @@ impl Desktop {
                             doc.panes
                                 .iter()
                                 .enumerate()
-                                .map(|(i, pane)| pane.panel(i, doc.panes.len(), t, cx)),
+                                .map(|(i, pane)| pane.panel(i, doc.panes.len(), a, t, cx)),
                         ),
                     )
                 })

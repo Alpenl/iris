@@ -213,10 +213,17 @@ impl View {
         }
     }
 
-    pub fn prepare(&mut self, same_album: bool) {
+    pub fn prepare(&mut self, same_album: bool, default_actual: bool) {
         self.release();
         if !same_album || !self.keep {
-            self.mode = Mode::Fit;
+            self.mode = if default_actual {
+                Mode::Scale {
+                    ratio: 1.,
+                    pan: [0., 0.],
+                }
+            } else {
+                Mode::Fit
+            };
         }
     }
 
@@ -502,17 +509,17 @@ mod tests {
         view.change(Pan([320., -240.]), screen);
         view.change(Keep, screen);
         view.change(Peek(None), screen);
-        view.prepare(true);
-        view.prepare(true); // A failed intermediate decode has no geometry.
+        view.prepare(true, false);
+        view.prepare(true, false); // A failed intermediate decode has no geometry.
         let next = geometry([800., 600.], [1600, 1200], 1.);
         assert_eq!(view.layout(next).origin, [-240., -420.]);
         let small = geometry([800., 600.], [400, 300], 1.);
         assert_eq!(view.layout(small).origin, [200., 150.]);
-        view.prepare(false);
+        view.prepare(false, false);
         assert!(view.fits() && view.keeping());
         view.change(Keep, screen);
         view.change(Width, screen);
-        view.prepare(true);
+        view.prepare(true, false);
         assert_eq!(view, View::default());
     }
 

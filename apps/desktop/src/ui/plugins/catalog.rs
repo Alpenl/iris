@@ -50,18 +50,31 @@ pub(super) enum Tag {
 }
 
 impl Tag {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Workspace => "工作区",
-            Self::Preset => "预设",
-            Self::Theme => "主题",
-            Self::Viewer => "内容查看器",
-            Self::Source => "来源",
-            Self::Command => "命令",
-            Self::Panel => "面板",
-            Self::Tool => "工具",
+    pub(super) fn label_bilingual(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::All, false) => "全部",
+            (Self::All, true) => "All",
+            (Self::Workspace, false) => "工作区",
+            (Self::Workspace, true) => "Workspace",
+            (Self::Preset, false) => "预设",
+            (Self::Preset, true) => "Preset",
+            (Self::Theme, false) => "主题",
+            (Self::Theme, true) => "Theme",
+            (Self::Viewer, false) => "内容查看器",
+            (Self::Viewer, true) => "Content viewer",
+            (Self::Source, false) => "来源",
+            (Self::Source, true) => "Source",
+            (Self::Command, false) => "命令",
+            (Self::Command, true) => "Command",
+            (Self::Panel, false) => "面板",
+            (Self::Panel, true) => "Panel",
+            (Self::Tool, false) => "工具",
+            (Self::Tool, true) => "Tool",
         }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.label_bilingual(false)
     }
 
     pub(super) fn next(self, directory: bool) -> Self {
@@ -100,17 +113,29 @@ pub(super) enum Status {
 }
 
 impl Status {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Enabled => "已启用",
-            Self::Running => "运行中",
-            Self::Granted => "已授权",
-            Self::Disabled => "未启用",
-            Self::Unverified => "未核验",
-            Self::Compatible => "版本兼容",
-            Self::Incompatible => "不兼容",
+    pub(super) fn label_bilingual(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::All, false) => "全部",
+            (Self::All, true) => "All",
+            (Self::Enabled, false) => "已启用",
+            (Self::Enabled, true) => "Enabled",
+            (Self::Running, false) => "运行中",
+            (Self::Running, true) => "Running",
+            (Self::Granted, false) => "已授权",
+            (Self::Granted, true) => "Granted",
+            (Self::Disabled, false) => "未启用",
+            (Self::Disabled, true) => "Disabled",
+            (Self::Unverified, false) => "未核验",
+            (Self::Unverified, true) => "Unverified",
+            (Self::Compatible, false) => "版本兼容",
+            (Self::Compatible, true) => "Compatible",
+            (Self::Incompatible, false) => "不兼容",
+            (Self::Incompatible, true) => "Incompatible",
         }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.label_bilingual(false)
     }
 
     pub(super) fn next(self, directory: bool) -> Self {
@@ -253,6 +278,68 @@ impl Snapshot {
 pub(super) enum Change {
     Revoke(Capability),
     Disable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginPermissionSummary {
+    pub capability: Capability,
+    pub capability_id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub granted: bool,
+    pub revocable: bool,
+    pub sensitive: bool,
+    pub outbound: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PluginSummary {
+    pub id: String,
+    pub version: Option<String>,
+    pub api_version: Option<String>,
+    pub status_label: &'static str,
+    pub is_error: bool,
+    pub enabled: bool,
+    pub can_disable: bool,
+    pub can_uninstall: bool,
+    pub configurable: bool,
+    pub pinned: bool,
+    pub suspended: bool,
+    pub revoked: bool,
+    pub sha256: Option<String>,
+    pub tags: Vec<&'static str>,
+    pub permissions: Vec<PluginPermissionSummary>,
+    pub diagnostics: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PermissionAuditEntry {
+    pub plugin_id: String,
+    pub enabled: bool,
+    pub granted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PermissionAuditGroup {
+    pub capability: Capability,
+    pub capability_id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub sensitive: bool,
+    pub outbound: bool,
+    pub entries: Vec<PermissionAuditEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct BundledPluginSummary {
+    pub id: String,
+    pub version: String,
+    pub summary: String,
+    pub installed: bool,
+}
+
+pub(in crate::ui) fn plugins_dir(profile_root: &std::path::Path) -> std::path::PathBuf {
+    profile_root.join("plugins")
 }
 
 impl PluginCenter {
@@ -636,6 +723,276 @@ impl PluginCenter {
             self.retire_owner_services(owner);
         }
         applied
+    }
+
+    fn format_item_diagnostics(&self, item: &Item, english: bool) -> String {
+        use std::fmt::Write;
+        let meta = super::presentation::DetailMeta::parse(item.detail.as_deref());
+        let status = item.status.label_bilingual(english);
+        let tags: Vec<_> = item
+            .tags
+            .iter()
+            .map(|tag| tag.label_bilingual(english))
+            .collect();
+        let sessions = item.owner.registration().map_or(0, |owner| {
+            self.sessions.iter().filter(|s| s.is_enabled(owner)).count()
+        });
+        let mut out = String::new();
+        let _ = writeln!(out, "ID: {}", item.owner.id());
+        if let Some(version) = meta.version {
+            let _ = writeln!(
+                out,
+                "{}: {version}",
+                if english { "Version" } else { "版本" }
+            );
+        }
+        if let Some(api) = meta.api {
+            let _ = writeln!(out, "API: {api}");
+        }
+        let _ = writeln!(out, "{}: {status}", if english { "Status" } else { "状态" });
+        let _ = writeln!(
+            out,
+            "{}: {sessions}",
+            if english {
+                "Active sessions"
+            } else {
+                "活动会话"
+            }
+        );
+        if !tags.is_empty() {
+            let sep = if english { ", " } else { "、" };
+            let _ = writeln!(
+                out,
+                "{}: {}",
+                if english { "Kinds" } else { "类别" },
+                tags.join(sep)
+            );
+        }
+        let mut flags = Vec::new();
+        if meta.pinned {
+            flags.push(if english { "pinned" } else { "已固定" });
+        }
+        if meta.suspended {
+            flags.push(if english { "suspended" } else { "已停用" });
+        }
+        if meta.revoked {
+            flags.push(if english { "revoked" } else { "已撤销" });
+        }
+        if !flags.is_empty() {
+            let sep = if english { ", " } else { "、" };
+            let _ = writeln!(
+                out,
+                "{}: {}",
+                if english { "Flags" } else { "标记" },
+                flags.join(sep)
+            );
+        }
+        if let Some(sha) = meta.sha256 {
+            let _ = writeln!(out, "SHA-256: {sha}");
+        }
+        let _ = writeln!(
+            out,
+            "{}: {}",
+            if english {
+                "Permissions"
+            } else {
+                "声明权限"
+            },
+            item.permissions.len()
+        );
+        for &(cap, grant) in &item.permissions {
+            let label = super::presentation::permission_label(cap, english);
+            let grant_label = match (grant, english) {
+                (Grant::User, false) => "已授权（用户）",
+                (Grant::User, true) => "granted (user)",
+                (Grant::Delegated, false) => "已授权（委托）",
+                (Grant::Delegated, true) => "granted (delegated)",
+                (Grant::Hint, false) => "提示",
+                (Grant::Hint, true) => "hint",
+                (Grant::None, false) => "未授权",
+                (Grant::None, true) => "not granted",
+            };
+            let _ = writeln!(out, "  - {label} [{grant_label}]");
+        }
+        let _ = write!(
+            out,
+            "{}",
+            if english {
+                "Runtime quota and plugin log history are not collected in this build."
+            } else {
+                "此构建不收集运行时配额或插件日志历史。"
+            }
+        );
+        out
+    }
+
+    pub(in crate::ui) fn summaries(
+        &self,
+        window: ProfileMode,
+        english: bool,
+    ) -> Vec<PluginSummary> {
+        let snapshot = self.project(window, Filters::default(), None, None);
+        let example = self.is_example_center();
+        snapshot
+            .items
+            .iter()
+            .map(|item| {
+                let meta = super::presentation::DetailMeta::parse(item.detail.as_deref());
+                let can_disable = item.can_disable();
+                let can_uninstall = !example
+                    && match &item.owner {
+                        Target::Live(owner) => self.installed.registered(owner),
+                        Target::Selection(_) => true,
+                        Target::Listing(_) => false,
+                    };
+                let permissions = item
+                    .permissions
+                    .iter()
+                    .map(|&(capability, grant)| {
+                        let granted = grant.granted();
+                        PluginPermissionSummary {
+                            capability,
+                            capability_id: super::presentation::capability_id(capability),
+                            label_zh: super::presentation::permission_label(capability, false),
+                            label_en: super::presentation::permission_label(capability, true),
+                            granted,
+                            revocable: can_disable && granted,
+                            sensitive: super::presentation::is_sensitive_capability(capability),
+                            outbound: super::consent::is_outbound(capability),
+                        }
+                    })
+                    .collect();
+                PluginSummary {
+                    id: item.owner.id().to_owned(),
+                    version: meta.version.map(str::to_owned),
+                    api_version: meta.api.map(str::to_owned),
+                    status_label: item.status.label_bilingual(english),
+                    is_error: matches!(item.status, Status::Unverified | Status::Incompatible)
+                        || meta.revoked,
+                    enabled: can_disable,
+                    can_disable,
+                    can_uninstall,
+                    configurable: item.configurable,
+                    pinned: meta.pinned,
+                    suspended: meta.suspended,
+                    revoked: meta.revoked,
+                    sha256: meta.sha256.map(str::to_owned),
+                    tags: item
+                        .tags
+                        .iter()
+                        .map(|tag| tag.label_bilingual(english))
+                        .collect(),
+                    permissions,
+                    diagnostics: self.format_item_diagnostics(item, english),
+                }
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn permissions_audit(
+        &self,
+        window: ProfileMode,
+    ) -> Vec<PermissionAuditGroup> {
+        let snapshot = self.project(window, Filters::default(), None, None);
+        let mut groups: std::collections::BTreeMap<&'static str, PermissionAuditGroup> =
+            std::collections::BTreeMap::new();
+        for item in &snapshot.items {
+            let enabled = item.can_disable();
+            let plugin_id = item.owner.id();
+            for &(capability, grant) in &item.permissions {
+                let id = super::presentation::capability_id(capability);
+                let group = groups.entry(id).or_insert_with(|| PermissionAuditGroup {
+                    capability,
+                    capability_id: id,
+                    label_zh: super::presentation::permission_label(capability, false),
+                    label_en: super::presentation::permission_label(capability, true),
+                    sensitive: super::presentation::is_sensitive_capability(capability),
+                    outbound: super::consent::is_outbound(capability),
+                    entries: Vec::new(),
+                });
+                group.entries.push(PermissionAuditEntry {
+                    plugin_id: plugin_id.to_owned(),
+                    enabled,
+                    granted: grant.granted(),
+                });
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    pub(in crate::ui) fn format_plugin_diagnostics(
+        &self,
+        window: ProfileMode,
+        plugin_id: &str,
+        english: bool,
+    ) -> Option<String> {
+        let snapshot = self.project(window, Filters::default(), None, None);
+        let item = snapshot
+            .items
+            .iter()
+            .find(|item| item.owner.id() == plugin_id)?;
+        Some(self.format_item_diagnostics(item, english))
+    }
+
+    pub(in crate::ui) fn bundled_summaries(&self, english: bool) -> Vec<BundledPluginSummary> {
+        let Ok(inventory) =
+            iris_plugin_host::catalog::bundled::Bundled::embedded(ProfileMode::Normal)
+        else {
+            return Vec::new();
+        };
+        inventory
+            .packages()
+            .iter()
+            .map(|package| {
+                let manifest = package.manifest();
+                let (state, _) = self.bundled_status(package);
+                let summary = if english {
+                    format!(
+                        "Bundled · API {}",
+                        manifest.api_version.as_deref().unwrap_or("unspecified")
+                    )
+                } else {
+                    state
+                };
+                BundledPluginSummary {
+                    id: manifest.id.clone(),
+                    version: manifest.version.clone(),
+                    summary,
+                    installed: self.has_installed_bundle(package),
+                }
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn disable_plugin(&mut self, window: ProfileMode, plugin_id: &str) -> bool {
+        let mut snapshot = self.project(window, Filters::default(), None, None);
+        let Some(index) = snapshot
+            .items
+            .iter()
+            .position(|item| item.owner.id() == plugin_id)
+        else {
+            return false;
+        };
+        snapshot.selected = index;
+        self.apply(window, &snapshot, Change::Disable)
+    }
+
+    pub(in crate::ui) fn revoke_plugin_permission(
+        &mut self,
+        window: ProfileMode,
+        plugin_id: &str,
+        capability: Capability,
+    ) -> bool {
+        let mut snapshot = self.project(window, Filters::default(), None, None);
+        let Some(index) = snapshot
+            .items
+            .iter()
+            .position(|item| item.owner.id() == plugin_id)
+        else {
+            return false;
+        };
+        snapshot.selected = index;
+        self.apply(window, &snapshot, Change::Revoke(capability))
     }
 }
 

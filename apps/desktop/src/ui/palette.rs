@@ -103,16 +103,34 @@ impl Desktop {
         self.start_palette(Page::Guide, window, cx);
     }
 
-    pub(super) fn begin_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_palette(Page::Schemes, window, cx);
+    pub(in crate::ui) fn keymap_import_message(
+        scope: Option<iris_app::shortcuts::Content>,
+        a: super::kit::Appearance,
+    ) -> String {
+        files::import_message(scope, a)
     }
 
-    pub(super) fn begin_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_palette(Page::Account, window, cx);
+    pub(in crate::ui) fn export_keymap_file(
+        path: &std::path::Path,
+        map: &iris_app::shortcuts::Keymap,
+        scope: Option<iris_app::shortcuts::Content>,
+        token: &iris_base::rt::CancelToken,
+        a: super::kit::Appearance,
+    ) -> Result<(), &'static str> {
+        files::transfer_checked(path, map, scope, true, token, a).map(|_| ())
     }
 
-    pub(super) fn begin_maintenance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_palette(Page::Maintenance, window, cx);
+    pub(in crate::ui) fn import_keymap_file(
+        path: &std::path::Path,
+        map: &iris_app::shortcuts::Keymap,
+        scope: Option<iris_app::shortcuts::Content>,
+        token: &iris_base::rt::CancelToken,
+        a: super::kit::Appearance,
+    ) -> Result<iris_app::shortcuts::Preview, &'static str> {
+        match files::transfer_checked(path, map, scope, false, token, a)? {
+            Some(preview) => Ok(preview),
+            None => Err(a.label("无法读取快捷键文件。", "Unable to read the shortcut file.")),
+        }
     }
 
     pub(super) fn begin_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {

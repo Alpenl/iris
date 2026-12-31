@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread::JoinHandle,
@@ -33,6 +33,12 @@ pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail, poster};
 pub use track::TrackName;
 pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;
+pub use worker::subtitles::style::{
+    DEFAULT_SUBTITLE_BG_OPACITY, DEFAULT_SUBTITLE_BORDER_SIZE, DEFAULT_SUBTITLE_SHADOW_OFFSET,
+    MAX_SUBTITLE_BORDER_SIZE, MAX_SUBTITLE_FONT_CHARS, MAX_SUBTITLE_SHADOW_OFFSET,
+    SubtitleAssOverride, SubtitleLang, SubtitleStyle, SubtitleStyleError, subtitle_back_color_hex,
+    validate_subtitle_font,
+};
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
 
 #[cfg(target_os = "macos")]
@@ -171,6 +177,8 @@ struct Shared {
     visible: AtomicBool,
     /// Percent of the picture height below embedded captions.
     caption_lift: AtomicU32,
+    subtitle_style: Mutex<SubtitleStyle>,
+    subtitle_style_version: AtomicU64,
     preview_source: std::sync::OnceLock<preview::Grant>,
     timed_video: AtomicBool,
 }
@@ -188,6 +196,8 @@ impl Shared {
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),
             caption_lift: AtomicU32::new(0),
+            subtitle_style: Mutex::new(SubtitleStyle::default()),
+            subtitle_style_version: AtomicU64::new(0),
             preview_source: Default::default(),
             timed_video: AtomicBool::new(false),
         }
@@ -383,6 +393,32 @@ impl Playback {
         if self.shared.caption_lift.swap(percent, Ordering::Relaxed) != percent {
             self.wake();
         }
+    }
+
+    /// Applies validated subtitle language and styling preferences via libmpv
+    /// property APIs (never command string concatenation).
+    pub fn set_subtitle_style(&self, style: SubtitleStyle) -> Result<(), SubtitleStyleError> {
+        let clean = style.validate()?;
+        let changed = {
+            let mut slot = self
+                .shared
+                .subtitle_style
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *slot == clean {
+                false
+            } else {
+                *slot = clean;
+                true
+            }
+        };
+        if changed {
+            self.shared
+                .subtitle_style_version
+                .fetch_add(1, Ordering::Release);
+            self.wake();
+        }
+        Ok(())
     }
 
     fn wake(&self) {

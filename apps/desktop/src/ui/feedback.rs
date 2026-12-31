@@ -27,6 +27,100 @@ use iris_base::rt::CancelToken;
 use picture::Picture;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct HelpLink {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub desc_zh: &'static str,
+    pub desc_en: &'static str,
+    pub url: &'static str,
+}
+
+pub(in crate::ui) fn help_links() -> [HelpLink; 5] {
+    [
+        HelpLink {
+            id: "releases",
+            label_zh: "更新日志",
+            label_en: "Release notes",
+            desc_zh: "查看已发布版本的变动说明",
+            desc_en: "Read published release notes",
+            url: help::RELEASES,
+        },
+        HelpLink {
+            id: "issues",
+            label_zh: "公开问题反馈",
+            label_en: "Public issues",
+            desc_zh: "在 GitHub 查看或提交问题",
+            desc_en: "Browse or report issues on GitHub",
+            url: help::ISSUES,
+        },
+        HelpLink {
+            id: "security",
+            label_zh: "报告安全漏洞",
+            label_en: "Report security issue",
+            desc_zh: "私密通道，仅维护者可见",
+            desc_en: "Private channel visible to maintainers only",
+            url: help::SECURITY,
+        },
+        HelpLink {
+            id: "source",
+            label_zh: "源代码",
+            label_en: "Source code",
+            desc_zh: "GitHub 主仓库",
+            desc_en: "GitHub repository",
+            url: help::SOURCE,
+        },
+        HelpLink {
+            id: "plugins",
+            label_zh: "社区插件组织",
+            label_en: "Plugin repositories",
+            desc_zh: "官方与社区插件源码仓库",
+            desc_en: "Official and community plugin repositories",
+            url: help::PLUGINS,
+        },
+    ]
+}
+
+pub(in crate::ui) struct LocalDiagnosticsSummary {
+    pub recording: Option<bool>,
+    pub count: usize,
+    pub preview: Option<LocalPreview>,
+}
+
+pub(in crate::ui) fn inspect_local_diagnostics(
+    mode: Mode,
+    diagnostics: &Diagnostics,
+    _a: Appearance,
+) -> LocalDiagnosticsSummary {
+    let (recording, preview) = privacy::inspect(mode, diagnostics, |_| {});
+    let count = super::account::local_status(mode, diagnostics)
+        .map_or(0, |s| usize::try_from(s.count).unwrap_or(usize::MAX));
+    LocalDiagnosticsSummary {
+        recording,
+        count,
+        preview,
+    }
+}
+
+pub(in crate::ui) fn set_local_diagnostics_recording(
+    mode: Mode,
+    diagnostics: &mut Diagnostics,
+    enabled: bool,
+    a: Appearance,
+) -> &'static str {
+    privacy::change_recording(mode, diagnostics, enabled, a)
+}
+
+pub(in crate::ui) fn clear_local_diagnostics(
+    mode: Mode,
+    diagnostics: &mut Diagnostics,
+    reviewed: Option<LocalPreview>,
+    a: Appearance,
+) -> &'static str {
+    privacy::clear_reviewed(mode, diagnostics, reviewed, a)
+}
+
 pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
     use iris_app::diagnostics::Scope;
     Diagnostics::new(match mode {

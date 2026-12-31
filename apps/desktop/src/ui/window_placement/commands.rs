@@ -159,6 +159,31 @@ impl Desktop {
         }));
     }
 
+    pub(in crate::ui) fn place_music_fit(
+        &mut self,
+        [w, h]: [f32; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mode(window) != Mode::Windowed || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        let Some(now) = output(window, cx) else {
+            return;
+        };
+        let current = rect(window.bounds());
+        let planned = Rect::new(
+            current.x + (current.w - w) * 0.5,
+            current.y + (current.h - h) * 0.5,
+            w,
+            h,
+        )
+        .constrain(now.work, self.placement.min);
+        if planned.valid() && !planned.near(current, 1.0) {
+            self.place(Goal::Bounds(planned), window, cx);
+        }
+    }
+
     pub(in crate::ui) fn toggle_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;

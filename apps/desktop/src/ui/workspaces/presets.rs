@@ -168,6 +168,181 @@ impl Desktop {
         active_scope(self.mode, self.player.phase(), profile, examples)
     }
 
+    pub(in crate::ui) fn presets_snapshot(
+        &self,
+        a: Appearance,
+    ) -> crate::ui::settings::PresetsSnapshot {
+        use crate::ui::settings::{PresetEntry, PresetsSnapshot};
+        let active_slot = self
+            .workspace
+            .active
+            .as_ref()
+            .and_then(|active| match &active.origin {
+                Origin::Host(host) if host.current(self) => Some(host.slot),
+                _ => None,
+            });
+        let has_personal = self
+            .workspace
+            .personal
+            .as_ref()
+            .is_some_and(|saved| saved.current(self.preset_profile()));
+        let mut items = vec![
+            PresetEntry {
+                id: "default".into(),
+                label: a.label("默认", "Default").into(),
+                desc: a
+                    .label(
+                        "使用当前外观与播放设置",
+                        "Use current appearance and playback settings",
+                    )
+                    .into(),
+                active: active_slot.is_none(),
+                deletable: false,
+            },
+            PresetEntry {
+                id: "browse".into(),
+                label: a.label("浏览", "Browse").into(),
+                desc: a
+                    .label("显示目录侧栏与常用工具", "Show sidebar and browsing tools")
+                    .into(),
+                active: active_slot == Some(Slot::Browse),
+                deletable: false,
+            },
+            PresetEntry {
+                id: "compare".into(),
+                label: a.label("逐帧对照", "Compare frames").into(),
+                desc: a
+                    .label(
+                        "启用参考窗与精确控制",
+                        "Reference window and precision controls",
+                    )
+                    .into(),
+                active: active_slot == Some(Slot::Compare),
+                deletable: false,
+            },
+        ];
+        if has_personal {
+            items.push(PresetEntry {
+                id: "personal".into(),
+                label: a.label("我的预设", "My preset").into(),
+                desc: a
+                    .label(
+                        "当前窗口保存的个人预设",
+                        "Personal preset saved for this window",
+                    )
+                    .into(),
+                active: active_slot == Some(Slot::Personal),
+                deletable: true,
+            });
+        }
+        let active_name = items
+            .iter()
+            .find(|item| item.active)
+            .map(|item| item.label.clone());
+        PresetsSnapshot {
+            active_name,
+            has_personal,
+            items,
+        }
+    }
+
+    pub(in crate::ui) fn select_preset_id(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.preset_profile() else {
+            return false;
+        };
+        let slot = match id {
+            "default" => {
+                self.restore_workspace(window, cx);
+                return true;
+            }
+            "browse" => Slot::Browse,
+            "compare" => Slot::Compare,
+            "personal" => Slot::Personal,
+            _ => return false,
+        };
+        let personal = self
+            .workspace
+            .personal
+            .as_ref()
+            .filter(|saved| saved.current(Some(profile)))
+            .map(|saved| &saved.layout);
+        let Ok(layout) = slot.layout(personal) else {
+            return false;
+        };
+        self.mount_preset(slot, Saved { profile, layout }, window, cx);
+        true
+    }
+
+    pub(in crate::ui) fn save_current_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.preset_profile() else {
+            return false;
+        };
+        let layout = match &self.workspace.active {
+            Some(Active {
+                origin: Origin::Host(host),
+                ..
+            }) if host.current(self) => host.saved.layout.clone(),
+            _ => {
+                let Ok(default_browse) = Slot::Browse.layout(None) else {
+                    return false;
+                };
+                default_browse
+            }
+        };
+        let saved = Saved { profile, layout };
+        self.workspace.personal = Some(saved.clone());
+        self.mount_preset(Slot::Personal, saved, window, cx);
+        true
+    }
+
+    pub(in crate::ui) fn delete_preset_id(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if id != "personal" {
+            return false;
+        }
+        self.workspace.personal = None;
+        self.restore_workspace(window, cx);
+        true
+    }
+
+    pub(in crate::ui) fn start_preset_transfer(
+        &mut self,
+        export: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.active.is_none() {
+            let _ = self.select_preset_id("browse", window, cx);
+        }
+        if let Some(Active {
+            origin: Origin::Host(host),
+            ..
+        }) = &mut self.workspace.active
+            && host.editor.is_none()
+        {
+            host.editor = Some(Editor {
+                draft: host.saved.layout.clone(),
+                notice: None,
+                transfer: None,
+            });
+        }
+        let owner = self.command_owner();
+        self.pick_preset(export, owner, window, cx);
+    }
+
     pub(in crate::ui) fn can_cycle_preset(&self) -> bool {
         self.preset_profile().is_some() && !self.choosing
     }

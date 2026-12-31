@@ -509,7 +509,7 @@ impl Desktop {
             if layout.mode == Mode::Side && (window.is_fullscreen() || gallery.over_picture) {
                 t.overlay
             } else {
-                t.surface
+                t.sidebar_bg
             };
         let shell = div()
             .id("gallery-panel")
@@ -591,6 +591,83 @@ impl Desktop {
         }
         shell
             .child(self.gallery_place(panel, a, cx))
+            .when_some(self.gallery.search.as_ref(), |el, search| {
+                let has_query = !self.gallery.search_query.is_empty();
+                let show_placeholder = {
+                    let draft = &search.read(cx).draft;
+                    draft.text.is_empty() && draft.mark.is_none()
+                };
+                el.child(
+                    div()
+                        .id("sidebar-search-input")
+                        .accessibility_id("sidebar-search-input")
+                        .flex_none()
+                        .w_full()
+                        .px(px(8.))
+                        .pb(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(26.))
+                                .px(px(7.))
+                                .rounded(t.r_sm)
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.line)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(kit::icons::render(
+                                    Glyph::Search,
+                                    IconSize::Sm,
+                                    t.text_faint,
+                                    t,
+                                ))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(24.))
+                                        .overflow_hidden()
+                                        .when(show_placeholder, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(t.text_sm)
+                                                    .text_color(t.text_dim)
+                                                    .child(
+                                                        a.label("筛选文件或列表", "Filter files"),
+                                                    ),
+                                            )
+                                        })
+                                        .child(search.clone()),
+                                )
+                                .when(has_query, |row| {
+                                    row.child(kit::style_icon_button(
+                                        command_button(
+                                            "sidebar-search-clear",
+                                            a.label("清除筛选", "Clear filter"),
+                                            &self.gallery.search_clear,
+                                            cx,
+                                            Self::clear_gallery_search,
+                                        ),
+                                        Glyph::Close,
+                                        true,
+                                        false,
+                                        false,
+                                        t,
+                                    ))
+                                }),
+                        ),
+                )
+            })
             // Photo mark filter chips (Rating / Color / Rejection)
             .when(self.mark_filters_available(), |el| {
                 el.child(

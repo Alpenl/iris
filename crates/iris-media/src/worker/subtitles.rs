@@ -1,6 +1,7 @@
 //! External captions follow the confirmed playback clock. The media worker
 //! owns both selected tracks and supplies a bounded, inert audio card.
 mod music;
+pub(crate) mod style;
 mod text;
 pub use text::{MAX_SUBTITLE_BYTES, SubtitleTrack};
 

@@ -373,6 +373,16 @@ impl Rows {
         self.refine(next, top, None)
     }
 
+    pub fn filter_query(&mut self, matching: Option<&HashSet<u64>>, top: f32) -> f32 {
+        let anchor = self.anchor(top);
+        self.project(matching);
+        self.position(anchor)
+    }
+
+    pub fn source_rows(&self) -> &[Row] {
+        &self.source
+    }
+
     pub fn filter_marked(&mut self, matching: &HashSet<u64>, top: f32) -> f32 {
         self.refine(Filter::Photos, top, Some(matching))
     }

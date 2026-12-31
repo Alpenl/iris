@@ -87,7 +87,7 @@ impl<V: CredentialVault> VaultAdapter<V> {
     }
 }
 
-pub(super) fn local_status(mode: Mode, diagnostics: &Diagnostics) -> Option<LocalStatus> {
+pub(in crate::ui) fn local_status(mode: Mode, diagnostics: &Diagnostics) -> Option<LocalStatus> {
     let scope = match mode {
         Mode::Normal => Scope::Normal,
         Mode::Safe => Scope::Safe,
@@ -110,7 +110,7 @@ fn state(status: Status, english: bool) -> &'static str {
 }
 
 /// This read-only view never requests an export ticket or enables a service.
-pub(super) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics) -> String {
+pub(in crate::ui) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics) -> String {
     let guest = match (mode, english) {
         (Mode::Normal, false) => {
             "访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。"

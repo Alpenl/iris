@@ -12,8 +12,15 @@ use crate::{
     },
 };
 use gpui::{App, Context, WeakEntity, Window};
-use iris_app::PlaybackMode;
+use iris_app::{
+    PlaybackMode,
+    audio_output::{
+        AudioEffects, Channels, Downmix, Equalizer, MixLevel, OutputPolicy, Passthrough,
+    },
+    locale::{AppLocale, detect_env_locale_tag},
+};
 use iris_data::config::{Change, Preferences, Revision};
+use iris_media::{SubtitleAssOverride, SubtitleLang, SubtitleStyle};
 use std::{collections::VecDeque, io::ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +80,7 @@ pub(in crate::ui) fn playback_mode_to_str(mode: PlaybackMode) -> &'static str {
 pub(in crate::ui) fn capture_format_from_str(value: &str) -> Format {
     match value {
         "jpeg" => Format::Jpeg,
+        "webp" => Format::Webp,
         _ => Format::Png,
     }
 }
@@ -81,6 +89,60 @@ pub(in crate::ui) fn capture_format_to_str(format: Format) -> &'static str {
     match format {
         Format::Png => "png",
         Format::Jpeg => "jpeg",
+        Format::Webp => "webp",
+    }
+}
+
+pub(in crate::ui) fn resolved_english(language: &str) -> bool {
+    let pref = AppLocale::parse(language).unwrap_or(AppLocale::ZhHans);
+    let env_tag = (pref == AppLocale::System)
+        .then(detect_env_locale_tag)
+        .flatten();
+    !pref.resolve(env_tag.as_deref()).is_zh()
+}
+
+pub(in crate::ui) fn subtitle_style_from_preferences(prefs: &Preferences) -> SubtitleStyle {
+    SubtitleStyle {
+        lang: SubtitleLang::parse(&prefs.sub_lang).unwrap_or_default(),
+        font: prefs.sub_font.clone(),
+        border_size: prefs.sub_border,
+        shadow_offset: prefs.sub_shadow,
+        background_opacity: prefs.sub_bg_opacity.min(100) as u8,
+        ass_override: SubtitleAssOverride::parse(&prefs.ass_override).unwrap_or_default(),
+    }
+}
+
+pub(in crate::ui) fn passthrough_from_str(value: &str) -> Passthrough {
+    match value {
+        "ac3_dts" => Passthrough::Ac3Dts,
+        "all" => Passthrough::All,
+        _ => Passthrough::Off,
+    }
+}
+
+pub(in crate::ui) fn output_policy_from_preferences(
+    prefs: &Preferences,
+    channels: Channels,
+) -> OutputPolicy {
+    OutputPolicy {
+        channels,
+        passthrough: passthrough_from_str(&prefs.audio_passthrough),
+        downmix: Downmix {
+            normalize: prefs.downmix_normalize,
+            center: MixLevel::new(prefs.downmix_center),
+            surround: MixLevel::new(prefs.downmix_surround),
+            lfe: prefs.downmix_lfe,
+        },
+    }
+}
+
+pub(in crate::ui) fn audio_effects_from_preferences(
+    prefs: &Preferences,
+    equalizer: Equalizer,
+) -> AudioEffects {
+    AudioEffects {
+        equalizer,
+        gain: MixLevel::new(prefs.audio_gain),
     }
 }
 
@@ -112,6 +174,29 @@ pub(in crate::ui) fn apply_change(prefs: &mut Preferences, change: &Change) {
         Change::HardwareDecoding(v) => prefs.hardware_decoding = *v,
         Change::ScreenshotFormat(v) => prefs.screenshot_format = v.clone(),
         Change::ScreenshotSubtitles(v) => prefs.screenshot_subtitles = *v,
+        Change::StartWindow(v) => prefs.start_window = v.clone(),
+        Change::MusicModeFit(v) => prefs.music_mode_fit = *v,
+        Change::FineTools(v) => prefs.fine_tools = *v,
+        Change::OsdPosition(v) => prefs.osd_position = v.clone(),
+        Change::FullscreenClock(v) => prefs.fullscreen_clock = v.clone(),
+        Change::ScreenshotDir(v) => prefs.screenshot_dir = v.clone(),
+        Change::ScreenshotClipboard(v) => prefs.screenshot_clipboard = *v,
+        Change::PhotoDefaultView(v) => prefs.photo_default_view = v.clone(),
+        Change::PhotoDblclick(v) => prefs.photo_dblclick = v.clone(),
+        Change::PhotoFilmstrip(v) => prefs.photo_filmstrip = *v,
+        Change::SubLang(v) => prefs.sub_lang = v.clone(),
+        Change::SubFont(v) => prefs.sub_font = v.clone(),
+        Change::SubBorder(v) => prefs.sub_border = *v,
+        Change::SubShadow(v) => prefs.sub_shadow = *v,
+        Change::SubBgOpacity(v) => prefs.sub_bg_opacity = *v,
+        Change::AssOverride(v) => prefs.ass_override = v.clone(),
+        Change::AudioPitch(v) => prefs.audio_pitch = *v,
+        Change::AudioPassthrough(v) => prefs.audio_passthrough = v.clone(),
+        Change::AudioGain(v) => prefs.audio_gain = *v,
+        Change::DownmixNormalize(v) => prefs.downmix_normalize = *v,
+        Change::DownmixLfe(v) => prefs.downmix_lfe = *v,
+        Change::DownmixCenter(v) => prefs.downmix_center = *v,
+        Change::DownmixSurround(v) => prefs.downmix_surround = *v,
     }
 }
 
@@ -125,9 +210,9 @@ pub(in crate::ui) fn apply_appearance(base: Appearance, prefs: &Preferences) -> 
     let themed = base.with_theme(&prefs.theme).unwrap_or(base);
     themed
         .with_size(ui_size_from_str(&prefs.ui_size))
-        .with_english(prefs.language == "en")
-        .with_system_ui(prefs.ui_font == "system")
-        .with_alternate_mono(prefs.mono_font == "system")
+        .with_english(resolved_english(&prefs.language))
+        .with_ui_font(Some(&prefs.ui_font))
+        .with_mono_font(Some(&prefs.mono_font))
         .with_timeline_curve(prefs.timeline_style == "energy")
 }
 
@@ -497,7 +582,7 @@ impl Windows {
         };
         let policy = Policy::from(&persisted);
         cx.global_mut::<super::LayoutState>().policy = policy;
-        let notice = error_notice(persisted.language == "en", kind);
+        let notice = error_notice(resolved_english(&persisted.language), kind);
         Self::broadcast_normal_preferences(&persisted, policy, Some(notice), cx);
         Self::sync_settings_for(Mode::Normal, None, Some(notice.into()), cx);
     }

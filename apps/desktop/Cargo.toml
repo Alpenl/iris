@@ -24,7 +24,7 @@ gpui.workspace = true
 # GPUI exposes the action kind, its callback payload comes from AccessKit.
 accesskit = "=0.24.1"
 futures.workspace = true
-image = { workspace = true, features = ["png", "jpeg"] }
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
 unicode-segmentation = "1.14"
 url.workspace = true
 

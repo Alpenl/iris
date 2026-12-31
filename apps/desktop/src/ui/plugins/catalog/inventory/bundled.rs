@@ -56,6 +56,18 @@ impl PluginCenter {
         };
         (state, release.map(|r| r.valid_until))
     }
+
+    pub(in crate::ui::plugins) fn has_installed_bundle(&self, package: &Package) -> bool {
+        let manifest = package.manifest();
+        self.installed
+            .records
+            .get(&manifest.id.to_ascii_lowercase())
+            .is_some_and(|row| {
+                row.selection.id() == manifest.id
+                    && row.selection.version() == manifest.version
+                    && row.selection.sha256() == package.sha256()
+            })
+    }
 }
 
 #[cfg(test)]

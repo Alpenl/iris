@@ -175,3 +175,36 @@ pub(super) fn commit(
     tx.commit()?;
     from_sql_int(next)
 }
+
+pub(super) fn delete_prefix(
+    conn: &mut Connection,
+    profile: u64,
+    collection: i64,
+    prefix: &str,
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+) -> Result<usize, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let _ = revision(&tx, profile)?;
+    if version == VERSION {
+        tx.execute(
+            "DELETE FROM changes WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
+            params![collection, prefix],
+        )?;
+    }
+    let deleted = tx.execute(
+        "DELETE FROM records WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
+        params![collection, prefix],
+    )?;
+    if deleted == 0 {
+        return Ok(0);
+    }
+    let highest: i64 =
+        tx.query_row("SELECT coalesce(max(revision),0) FROM records", [], |row| {
+            row.get(0)
+        })?;
+    tx.execute("UPDATE state SET revision=?1 WHERE slot=1", [highest])?;
+    before_commit()?;
+    tx.commit()?;
+    Ok(deleted)
+}

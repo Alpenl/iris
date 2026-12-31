@@ -83,7 +83,8 @@ pub(super) fn initial(mode: startup::Mode, cx: &App) -> WindowOptions {
     let list = displays(cx);
     let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
     let saved = if mode == startup::Mode::Normal {
-        cx.global::<LayoutState>().original
+        let state = cx.global::<LayoutState>();
+        (!state.start_default).then_some(state.original).flatten()
     } else {
         None
     };

@@ -61,7 +61,7 @@ impl Details {
     pub(super) fn clear(&mut self) {
         *self = Self {
             show_stats: self.show_stats,
-            capture: self.capture,
+            capture: self.capture.clone(),
             ..Self::default()
         };
     }

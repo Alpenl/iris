@@ -31,6 +31,14 @@ pub(crate) struct ThemeExtras {
     pub overlay: u32,
     /// RGB (24-bit) timeline buffered segment color.
     pub track_buffer: u32,
+    /// RGB (24-bit) titlebar resting surface.
+    pub titlebar_bg: u32,
+    /// RGB (24-bit) docked control bar surface.
+    pub dock_bg: u32,
+    /// RGB (24-bit) sidebar panel surface.
+    pub sidebar_bg: u32,
+    /// RGB (24-bit) inset card surface.
+    pub card_bg: u32,
 }
 
 struct Theme {
@@ -250,6 +258,46 @@ const SIZES: [Metrics; 4] = [
     },
 ];
 
+const MAX_FONT_NAME_CHARS: usize = 80;
+const MAX_FONT_NAME_BYTES: usize = u8::MAX as usize;
+
+/// Fixed-capacity validated UTF-8 font family name kept `Copy` with zero heap
+/// allocation or memory leaking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontName {
+    bytes: [u8; MAX_FONT_NAME_BYTES],
+    len: u8,
+}
+
+impl FontName {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_FONT_NAME_BYTES
+            || trimmed.chars().count() > MAX_FONT_NAME_CHARS
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || trimmed
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("irf-"))
+        {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_FONT_NAME_BYTES];
+        bytes[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
+        Some(Self {
+            bytes,
+            len: trimmed.len() as u8,
+        })
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `parse` copies only valid UTF-8 slices with exact byte length.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Appearance {
     theme: usize,
@@ -260,6 +308,8 @@ pub struct Appearance {
     timeline_curve: bool,
     alternate_mono: Option<&'static str>,
     use_alternate: bool,
+    ui_font_custom: Option<FontName>,
+    mono_font_custom: Option<FontName>,
 }
 
 impl Default for Appearance {
@@ -279,6 +329,8 @@ impl Appearance {
             timeline_curve: false,
             alternate_mono,
             use_alternate: false,
+            ui_font_custom: None,
+            mono_font_custom: None,
         }
     }
 
@@ -316,12 +368,53 @@ impl Appearance {
     }
     /// Returns a copy switched between bundled Space Grotesk (`false`) and system UI font (`true`).
     pub fn with_system_ui(self, system_ui: bool) -> Self {
-        Self { system_ui, ..self }
+        Self {
+            system_ui,
+            ui_font_custom: None,
+            ..self
+        }
+    }
+    /// Sets the UI font from a preference string (`None`/`""`/`"iris"`, `"system"`,
+    /// or a validated custom family name <= 80 chars without control chars or `irf-`).
+    pub fn with_ui_font(self, family: Option<&str>) -> Self {
+        let Some(key) = family.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.with_system_ui(false);
+        };
+        if key.eq_ignore_ascii_case("iris") {
+            return self.with_system_ui(false);
+        }
+        if key.eq_ignore_ascii_case("system") {
+            return self.with_system_ui(true);
+        }
+        Self {
+            system_ui: false,
+            ui_font_custom: FontName::parse(key),
+            ..self
+        }
     }
     /// Returns a copy toggling the detected alternate monospace font when available.
     pub fn with_alternate_mono(self, use_alternate: bool) -> Self {
         Self {
             use_alternate: use_alternate && self.alternate_mono.is_some(),
+            mono_font_custom: None,
+            ..self
+        }
+    }
+    /// Sets the monospace font from a preference string (`None`/`""`/`"iris"`, `"system"`,
+    /// or a validated custom family name <= 80 chars without control chars or `irf-`).
+    pub fn with_mono_font(self, family: Option<&str>) -> Self {
+        let Some(key) = family.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.with_alternate_mono(false);
+        };
+        if key.eq_ignore_ascii_case("iris") {
+            return self.with_alternate_mono(false);
+        }
+        if key.eq_ignore_ascii_case("system") {
+            return self.with_alternate_mono(true);
+        }
+        Self {
+            use_alternate: false,
+            mono_font_custom: FontName::parse(key),
             ..self
         }
     }
@@ -381,6 +474,24 @@ impl Appearance {
         } else {
             "IBM Plex Mono"
         }
+    }
+    /// Active UI font family including validated custom font names.
+    pub fn ui_font_name(&self) -> &str {
+        self.ui_font_custom
+            .as_ref()
+            .map_or(self.font(), FontName::as_str)
+    }
+    /// Active monospace font family including validated custom font names.
+    pub fn mono_font_name(&self) -> &str {
+        self.mono_font_custom
+            .as_ref()
+            .map_or(self.mono(), FontName::as_str)
+    }
+    pub fn custom_ui_font(&self) -> Option<&str> {
+        self.ui_font_custom.as_ref().map(FontName::as_str)
+    }
+    pub fn custom_mono_font(&self) -> Option<&str> {
+        self.mono_font_custom.as_ref().map(FontName::as_str)
     }
     pub fn system_ui(self) -> bool {
         self.system_ui

@@ -292,6 +292,17 @@ impl Desktop {
         }
         stage.interactivity().on_any_mouse_up(cx.listener(
             move |view, event: &MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Right
+                    && !event.modifiers.modified()
+                    && view.stage_active(target, window)
+                    && !(view.show_lyrics() && event.button == MouseButton::Left)
+                {
+                    view.shortcut_keys.pointer = Pointer::default();
+                    view.open_stage_menu(event.position, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.stage_active(target, window)
                     && !(view.show_lyrics() && event.button == MouseButton::Left)
                 {

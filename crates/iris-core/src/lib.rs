@@ -6,6 +6,7 @@ mod audio;
 pub mod audio_output;
 pub mod history;
 pub mod library;
+pub mod locale;
 mod navigation;
 pub mod playlist;
 mod profile;

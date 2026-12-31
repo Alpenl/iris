@@ -588,7 +588,17 @@ class Maintenance(restart.Player):
                       sidebar_side="right", sidebar_edge_reveal=False,
                       end_behavior="pause", hold_speed=200, speed_step=10,
                       single_window=False, hardware_decoding=True,
-                      screenshot_format="png", screenshot_subtitles=True)
+                      screenshot_format="png", screenshot_subtitles=True,
+                      start_window="inherit", music_mode_fit=False,
+                      fine_tools=False, osd_position="top_center",
+                      fullscreen_clock="off", screenshot_dir="",
+                      screenshot_clipboard=False, photo_default_view="fit",
+                      photo_dblclick="actual", photo_filmstrip=True,
+                      sub_lang="auto", sub_font="", sub_border=3.0,
+                      sub_shadow=0.0, sub_bg_opacity=0, ass_override="scale",
+                      audio_pitch=True, audio_passthrough="off", audio_gain=0.0,
+                      downmix_normalize=False, downmix_lfe=False,
+                      downmix_center=0.0, downmix_surround=0.0)
         payload = dict(version=2, profile=other, preferences=values)
         record = encode(dict(payload=payload, digest=list(hashlib.sha256(encode(payload)).digest())))
         fields = dict(status="ready", source_bytes=len(original), write_bytes=len(record), omitted=1)

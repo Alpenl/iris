@@ -284,3 +284,96 @@ fn readonly_targets_and_links_are_never_followed_or_replaced() {
     assert!(Config::open(&profile).is_err());
     assert_eq!(fs::read(outside).unwrap(), original);
 }
+
+#[test]
+fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    let rev = config.revision();
+    let abs_dir = scratch.path().join("shots").to_string_lossy().into_owned();
+    let long_font = "A".repeat(81);
+    for bad in [
+        Change::Language("fr".into()),
+        Change::StartWindow("maximized".into()),
+        Change::OsdPosition("center".into()),
+        Change::FullscreenClock("full".into()),
+        Change::UiFont("".into()),
+        Change::UiFont("irf-internal".into()),
+        Change::UiFont("IRF-Bold".into()),
+        Change::UiFont(" Inter".into()),
+        Change::UiFont("Bad\nFont".into()),
+        Change::UiFont(long_font.clone()),
+        Change::MonoFont("irf-mono".into()),
+        Change::SubFont("irf-sub".into()),
+        Change::SubFont("Bad\u{2028}Font".into()),
+        Change::SubFont(long_font),
+        Change::ScreenshotFormat("bmp".into()),
+        Change::ScreenshotDir("relative/shots".into()),
+        Change::ScreenshotDir(format!("{abs_dir} ")),
+        Change::ScreenshotDir(format!("{abs_dir}\n")),
+        Change::PhotoDefaultView("width".into()),
+        Change::PhotoDblclick("zoom".into()),
+        Change::SubLang("jp".into()),
+        Change::SubBorder(-0.1),
+        Change::SubBorder(10.1),
+        Change::SubBorder(f64::NAN),
+        Change::SubShadow(10.5),
+        Change::SubBgOpacity(101),
+        Change::AssOverride("always".into()),
+        Change::AudioPassthrough("hdmi".into()),
+        Change::AudioGain(-12.5),
+        Change::AudioGain(12.5),
+        Change::DownmixCenter(13.0),
+        Change::DownmixSurround(-13.0),
+    ] {
+        assert!(
+            config.commit(rev, std::slice::from_ref(&bad)).is_err(),
+            "{bad:?}"
+        );
+        assert_eq!(config.revision(), rev);
+    }
+
+    let ok = [
+        Change::Language("system".into()),
+        Change::StartWindow("default".into()),
+        Change::MusicModeFit(true),
+        Change::FineTools(true),
+        Change::OsdPosition("bottom_center".into()),
+        Change::FullscreenClock("hms".into()),
+        Change::UiFont("Noto Sans CJK SC".into()),
+        Change::MonoFont("JetBrains Mono".into()),
+        Change::ScreenshotFormat("webp".into()),
+        Change::ScreenshotDir(abs_dir.clone()),
+        Change::ScreenshotClipboard(true),
+        Change::PhotoDefaultView("actual".into()),
+        Change::PhotoDblclick("follow".into()),
+        Change::PhotoFilmstrip(false),
+        Change::SubLang("zh-Hans".into()),
+        Change::SubFont("Source Han Sans".into()),
+        Change::SubBorder(2.5),
+        Change::SubShadow(1.5),
+        Change::SubBgOpacity(60),
+        Change::AssOverride("force".into()),
+        Change::AudioPitch(false),
+        Change::AudioPassthrough("ac3_dts".into()),
+        Change::AudioGain(-3.5),
+        Change::DownmixNormalize(true),
+        Change::DownmixLfe(true),
+        Change::DownmixCenter(1.5),
+        Change::DownmixSurround(-2.0),
+    ];
+    let after = config.commit(rev, &ok).unwrap();
+    config.backup().unwrap();
+    let expected = config.preferences().clone();
+    assert_eq!(expected.screenshot_dir, abs_dir);
+    assert_eq!(expected.sub_bg_opacity, 60);
+    assert_eq!(expected.audio_gain, -3.5);
+    let preview = config.preview_restore().unwrap();
+    assert_eq!(preview.preferences(), &expected);
+    config.commit(after, &[Change::SubFont("".into())]).unwrap();
+    assert_eq!(config.preferences().sub_font, "");
+    let restored = config.preview_restore().unwrap();
+    config.restore(restored).unwrap();
+    assert_eq!(Config::open(&profile).unwrap().preferences(), &expected);
+}

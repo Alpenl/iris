@@ -1,12 +1,11 @@
-//! Appearance page top visual block: live 16:10 mini-window preview plus 3×2
-//! theme swatch grid sourced strictly from `kit::builtin_themes()` and
-//! `ThemeTokens::for_theme(...)`.
+//! Appearance page top visual block (live 16:10 mini-window preview + 3×2 theme
+//! swatch grid) and Tracks page live subtitle preview canvas.
 
 use super::catalog::timeline_caption;
 use crate::ui::kit::{ThemeTokens, builtin_themes, icons, tokens::with_alpha};
 use gpui::{
     AccessibleAction, App, Bounds, Div, FontWeight, ObjectFit, RenderImage, Role, SharedString,
-    Stateful, Window, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
+    Stateful, Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use iris_data::config::Preferences;
 use std::sync::Arc;
@@ -41,7 +40,6 @@ fn sample_energy(u: f32) -> f32 {
         let (x1, y1) = pair[1];
         if u <= x1 {
             let t = ((u - x0) / (x1 - x0).max(1e-4)).clamp(0., 1.);
-            // Smoothstep interpolation avoids sharp polygon corners.
             let s = t * t * (3. - 2. * t);
             return y0 + (y1 - y0) * s;
         }
@@ -125,7 +123,7 @@ fn piecewise_linear(x: f32, pts: &[(f32, f32)]) -> f32 {
 }
 
 /// Rasterizes the mockup's twilight landscape into a BGRA `RenderImage` so the
-/// mini preview renders true multi-color gradients (GPUI `svg()` is monochrome).
+/// mini preview and subtitle preview render true gradients (GPUI `svg()` is monochrome).
 pub(super) fn build_preview_scene() -> Arc<RenderImage> {
     let sky_top = rgb_f(0x27_385c);
     let sky_horizon = rgb_f(0xd9_8a6a);
@@ -151,7 +149,6 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
             let xf = x as f32 + 0.5;
             let mut color = sky;
 
-            // Sun glow and soft disc at (212, 98), radius 17.
             let dx = xf - 212.;
             let dy = yf - 98.;
             let dist = (dx * dx + dy * dy).sqrt();
@@ -164,7 +161,6 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
                 color = blend_rgb(color, sun_col, disc);
             }
 
-            // Three overlapping mountain silhouettes with 1px anti-aliased crests.
             let far_y = piecewise_linear(xf, far_pts);
             if yf >= far_y - 1. {
                 let cov = (yf - (far_y - 0.5)).clamp(0., 1.);
@@ -322,7 +318,7 @@ fn mini_window(
                     .flex_none()
                     .h(px(16.))
                     .px(px(6.))
-                    .bg(t.surface_raised)
+                    .bg(t.titlebar_bg)
                     .border_b_1()
                     .border_color(t.line)
                     .flex()
@@ -416,7 +412,7 @@ fn theme_card(
                         ),
                 ),
         )
-        .child(div().w_full().text_center().child(name))
+        .child(div().w_full().min_h(px(32.)).text_center().child(name))
 }
 
 /// Top visual block of the Appearance page: live preview on the left, 3×2 theme
@@ -498,8 +494,139 @@ pub(super) fn appearance_hero(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(6.))
                 .child(grid_row(0))
                 .child(grid_row(3)),
+        )
+}
+
+/// Live subtitle style preview matching `mock/index.html`'s `subs()` block.
+pub(super) fn subtitle_preview(
+    prefs: &Preferences,
+    scene: &Arc<RenderImage>,
+    t: ThemeTokens,
+    english: bool,
+) -> Div {
+    let sample = if english {
+        "Before nightfall, we can cross that ridge"
+    } else {
+        "天黑之前，我们就能翻过那座山"
+    };
+    let caption = if english {
+        "Size, position, secondary track, and audio device are adjusted in the playback track panel."
+    } else {
+        "字号、位置、第二字幕和输出设备，播放时在字幕与音轨面板里调。"
+    };
+    let font_family: SharedString = if prefs.sub_font.trim().is_empty() {
+        t.font_ui.into()
+    } else {
+        prefs.sub_font.clone().into()
+    };
+    let bg_alpha = (f32::from(prefs.sub_bg_opacity.min(100))) / 100.0;
+    let stroke = (prefs.sub_border.clamp(0., 10.) * 0.35) as f32;
+    let shadow = (prefs.sub_shadow.clamp(0., 10.) * 0.45) as f32;
+    let fg = rgb(0xffffff);
+    let black = rgb(0x000000);
+    let stroke_color = with_alpha(black, if stroke > 0.05 { 0.96 } else { 0.0 });
+    let shadow_color = with_alpha(black, if shadow > 0.05 { 0.78 } else { 0.0 });
+    let box_bg = with_alpha(black, bg_alpha);
+
+    let offsets: [(f32, f32); 8] = [
+        (-stroke, 0.),
+        (stroke, 0.),
+        (0., -stroke),
+        (0., stroke),
+        (-stroke * 0.7, -stroke * 0.7),
+        (stroke * 0.7, -stroke * 0.7),
+        (-stroke * 0.7, stroke * 0.7),
+        (stroke * 0.7, stroke * 0.7),
+    ];
+
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .id("settings-subtitle-preview")
+                .role(Role::Image)
+                .aria_label(if english {
+                    "Live subtitle style preview"
+                } else {
+                    "字幕样式实时预览"
+                })
+                .relative()
+                .w_full()
+                .h(px(150.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(t.line_strong)
+                .child(
+                    img(scene.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(16.))
+                        .flex()
+                        .justify_center()
+                        .px(px(12.))
+                        .child(
+                            div()
+                                .relative()
+                                .px(px(10.))
+                                .py(px(3.))
+                                .bg(box_bg)
+                                .font_family(font_family.clone())
+                                .text_size(px(21.))
+                                .line_height(relative(1.3))
+                                .when(shadow > 0.05, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(10. + shadow))
+                                            .top(px(3. + shadow))
+                                            .text_color(shadow_color)
+                                            .whitespace_nowrap()
+                                            .child(sample),
+                                    )
+                                })
+                                .when(stroke > 0.05, |d| {
+                                    d.children(offsets.into_iter().map(|(dx, dy)| {
+                                        div()
+                                            .absolute()
+                                            .left(px(10. + dx))
+                                            .top(px(3. + dy))
+                                            .text_color(stroke_color)
+                                            .whitespace_nowrap()
+                                            .child(sample)
+                                    }))
+                                })
+                                .child(
+                                    div()
+                                        .relative()
+                                        .text_color(fg)
+                                        .whitespace_nowrap()
+                                        .child(sample),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(caption),
         )
 }

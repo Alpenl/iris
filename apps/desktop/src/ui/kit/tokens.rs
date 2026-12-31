@@ -20,7 +20,6 @@ pub const SPACE_MD: f32 = 12.;
 pub const SPACE_LG: f32 = 16.;
 pub const FLOAT_GAP: f32 = SPACE_LG;
 
-pub const DOCK_H: f32 = 36.;
 pub const ROW_H: f32 = 28.;
 
 pub const TIMELINE_IDLE_H: f32 = 4.;
@@ -145,6 +144,10 @@ pub struct ThemeTokens {
     pub overlay: Rgba,
     pub badge_bg: Rgba,
     pub badge_border: Rgba,
+    pub titlebar_bg: Rgba,
+    pub dock_bg: Rgba,
+    pub sidebar_bg: Rgba,
+    pub card_bg: Rgba,
     pub track: Rgba,
     pub scrim: Rgba,
     pub is_light: bool,
@@ -220,35 +223,50 @@ impl ThemeTokens {
         let scrim = rgba(c.scrim);
         let is_light = relative_luminance(bg) >= 0.5;
 
-        let (surface_raised, line_strong, danger, overlay, timeline_buffer) =
-            if let Some(ext) = appearance.theme_extras() {
-                (
-                    rgb_opaque(ext.surface_raised),
-                    rgb_opaque(ext.line_strong),
-                    rgb_opaque(ext.danger),
-                    rgba(ext.overlay),
-                    rgb_opaque(ext.track_buffer),
-                )
+        let (
+            surface_raised,
+            line_strong,
+            danger,
+            overlay,
+            timeline_buffer,
+            titlebar_bg,
+            dock_bg,
+            sidebar_bg,
+            card_bg,
+        ) = if let Some(ext) = appearance.theme_extras() {
+            (
+                rgb_opaque(ext.surface_raised),
+                rgb_opaque(ext.line_strong),
+                rgb_opaque(ext.danger),
+                rgba(ext.overlay),
+                rgb_opaque(ext.track_buffer),
+                rgb_opaque(ext.titlebar_bg),
+                rgb_opaque(ext.dock_bg),
+                rgb_opaque(ext.sidebar_bg),
+                rgb_opaque(ext.card_bg),
+            )
+        } else {
+            let raised = if is_light {
+                blend(surface, rgb_opaque(0xffffff), 0.5)
             } else {
-                let raised = if is_light {
-                    blend(surface, rgb_opaque(0xffffff), 0.5)
-                } else {
-                    blend(surface, hover, 0.55)
-                };
-                let strong = if is_light {
-                    blend(line, rgb_opaque(0x000000), 0.14)
-                } else {
-                    blend(line, rgb_opaque(0xffffff), 0.12)
-                };
-                let danger = rgb_opaque(if is_light { 0xc81e1e } else { 0xf05252 });
-                let overlay = with_alpha(surface, if is_light { 0.92 } else { 0.90 });
-                let buffer = if is_light {
-                    blend(track, rgb_opaque(0x000000), 0.18)
-                } else {
-                    blend(track, rgb_opaque(0xffffff), 0.18)
-                };
-                (raised, strong, danger, overlay, buffer)
+                blend(surface, hover, 0.55)
             };
+            let strong = if is_light {
+                blend(line, rgb_opaque(0x000000), 0.14)
+            } else {
+                blend(line, rgb_opaque(0xffffff), 0.12)
+            };
+            let danger = rgb_opaque(if is_light { 0xc81e1e } else { 0xf05252 });
+            let overlay = with_alpha(surface, if is_light { 0.92 } else { 0.90 });
+            let buffer = if is_light {
+                blend(track, rgb_opaque(0x000000), 0.18)
+            } else {
+                blend(track, rgb_opaque(0xffffff), 0.18)
+            };
+            (
+                raised, strong, danger, overlay, buffer, hover, surface, surface, bg,
+            )
+        };
 
         let accent_tint = with_alpha(accent, if is_light { 0.12 } else { 0.15 });
         let accent_hover = if is_light {
@@ -285,6 +303,10 @@ impl ThemeTokens {
             overlay,
             badge_bg: bg,
             badge_border: line,
+            titlebar_bg,
+            dock_bg,
+            sidebar_bg,
+            card_bg,
             track,
             scrim,
             is_light,

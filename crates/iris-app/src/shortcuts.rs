@@ -554,6 +554,26 @@ impl Keymap {
         *self = *preview.next;
         Ok(())
     }
+
+    /// Clears all keyboard overrides, extras, per-content edits, and conflict
+    /// selections while preserving the active scheme and pointer gestures.
+    /// Returns `true` when any customization was removed.
+    pub fn reset_all(&mut self) -> bool {
+        let changed = !self.source.overrides.is_empty()
+            || !self.source.extra_bindings.is_empty()
+            || !self.edits.is_empty()
+            || !self.selected.is_empty();
+        if !changed {
+            return false;
+        }
+        self.revision = Arc::new(());
+        self.source.overrides.clear();
+        self.source.extra_bindings.clear();
+        self.edits.clear();
+        self.selected.clear();
+        self.rebuild();
+        true
+    }
 }
 
 // A narrower explicit binding shadows a wider one only where both apply.

@@ -132,6 +132,44 @@ fn jpeg_has_correct_color_and_picker_conflicts_do_not_overwrite() {
 }
 
 #[test]
+fn webp_has_exact_lossless_color_and_picker_conflicts_do_not_overwrite() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().canonicalize().unwrap();
+    let token = CancelToken::new();
+    let image = encode_frame(
+        sample(),
+        &cues(),
+        false,
+        Some(Format::Webp),
+        &token,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let bytes = bytes(image);
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::WebP
+    );
+    let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(), (16, 8));
+    assert_eq!(decoded.get_pixel(1, 1).0, [240, 0, 0, 255]);
+    let path = dir.join(Format::Webp.filename());
+    save(NewFile::selected(&path).unwrap(), &bytes, &token).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(NewFile::selected(&path).is_err());
+    let conflict = dir.join("existing.webp");
+    let chosen = NewFile::selected(&conflict).unwrap();
+    fs::write(&conflict, b"occupied").unwrap();
+    assert!(save(chosen, &bytes, &token).is_err());
+    assert_eq!(fs::read(conflict).unwrap(), b"occupied");
+    let late = dir.join("retired.webp");
+    let chosen = NewFile::selected(&late).unwrap();
+    token.cancel();
+    assert!(save(chosen, &bytes, &token).is_err());
+    assert!(!late.exists());
+}
+
+#[test]
 fn viewport_zoom_does_not_distort_non_original_aspect_screenshot_geometry() {
     use iris_app::{Action, Player, VideoAction};
     use std::{

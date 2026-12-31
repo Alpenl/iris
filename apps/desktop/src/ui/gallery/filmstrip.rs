@@ -48,6 +48,10 @@ impl Strip {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn filmstrip_open(&self) -> bool {
+        self.gallery.strip.is_some()
+    }
+
     pub(in crate::ui) fn filmstrip_available(&self) -> bool {
         let gallery = &self.gallery;
         self.directory_available()
@@ -75,6 +79,22 @@ impl Desktop {
         self.gallery.mount = Mount::default();
         self.gallery.strip = Some(strip);
         cx.notify();
+    }
+
+    pub(in crate::ui) fn set_filmstrip_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open == self.gallery.strip.is_some() {
+            return;
+        }
+        if open {
+            self.toggle_filmstrip(window, cx);
+        } else {
+            self.hide_filmstrip(Hide::Close, window, cx);
+        }
     }
 
     pub(super) fn hide_filmstrip(

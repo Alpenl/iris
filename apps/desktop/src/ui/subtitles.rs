@@ -22,6 +22,7 @@ pub(super) struct Subtitles {
     pub(super) automatic: Option<SubtitleTrack>,
     pub(super) snapshot: SubtitleSnapshot,
     pub(super) visible: bool,
+    pub(super) style: iris_media::SubtitleStyle,
     /// The embedded track that the show/hide command switched off.
     rested: Option<u32>,
     layout: layout::Layout,
@@ -38,6 +39,7 @@ impl Subtitles {
             automatic: None,
             snapshot: SubtitleSnapshot::default(),
             visible: true,
+            style: iris_media::SubtitleStyle::default(),
             rested: None,
             layout: layout::Layout::default(),
             panel: None,
@@ -45,6 +47,10 @@ impl Subtitles {
             revision: [0, 0],
             area: Rc::default(),
         }
+    }
+
+    pub(super) fn apply_style(&mut self, style: iris_media::SubtitleStyle) {
+        self.style = style;
     }
 
     pub(super) fn clear(&mut self) {
@@ -295,7 +301,23 @@ impl Desktop {
         let paired = snapshot.primary.is_some() && snapshot.secondary.is_some();
         let spacing = if paired { layout.spacing() } else { 0. };
         let limit = if paired { (1. - spacing) * 0.5 } else { 1. };
+        let style = &self.subtitles.style;
+        let bg_alpha = (u32::from(style.background_opacity.min(100)) * 255 + 50) / 100;
+        let bg_color = rgba(bg_alpha);
+        let custom_font = (!style.font.is_empty()).then(|| style.font.clone());
         let line = |id: &'static str, label: &'static str, text: &str, primary: bool| {
+            let shadow = if style.shadow_offset > 0. {
+                let offset = style.shadow_offset.min(10.) as f32;
+                vec![gpui::BoxShadow {
+                    color: rgba(0x000000cc).into(),
+                    offset: gpui::point(px(offset), px(offset)),
+                    blur_radius: px((style.border_size as f32).max(1.)),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]
+            } else {
+                Vec::new()
+            };
             div()
                 .id(id)
                 .accessibility_id(id)
@@ -308,10 +330,12 @@ impl Desktop {
                 .py(px(4.))
                 .rounded(px(2.))
                 .text_center()
+                .when_some(custom_font.clone(), |d, family| d.font_family(family))
                 .when(primary, |d| d.font_weight(FontWeight::MEDIUM))
                 .text_size(px(layout.scale() * if primary { 22. } else { 18. }))
                 .text_color(rgb(if primary { 0xffffff } else { 0xffe3b7 }))
-                .bg(rgba(0x000000b8))
+                .bg(bg_color)
+                .when(!shadow.is_empty(), |d| d.shadow(shadow))
                 .child(text.to_owned())
         };
         layer

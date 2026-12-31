@@ -335,6 +335,66 @@ impl<'p> Database<'p> {
             .filter(|new| new.object_id() == stamp.object_id());
         result
     }
+
+    /// Count records whose key begins with a literal case-sensitive prefix.
+    pub fn count_prefix(&self, collection: Collection, prefix: &str) -> Result<usize, DbError> {
+        check_key(prefix)?;
+        self.check()?;
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM records WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
+            params![collection as i64, prefix],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| DbError::Limit)
+    }
+
+    /// Remove all records matching a literal case-sensitive prefix in one
+    /// transaction and resync `state.revision` to the remaining max revision.
+    /// Does not touch unrelated namespaces or write when nothing matches.
+    pub fn delete_prefix(
+        &mut self,
+        session: u64,
+        collection: Collection,
+        prefix: &str,
+    ) -> Result<usize, DbError> {
+        if session != self.session_id() {
+            return Err(DbError::Stale);
+        }
+        check_key(prefix)?;
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        let _guard = self.profile().publish_guard()?;
+        self.check()?;
+        let lease = &self.lease;
+        let stamp = self.stamp.ok_or(DbError::Stale)?;
+        let result = schema::delete_prefix(
+            &mut self.conn,
+            lease.profile.id(),
+            collection as i64,
+            prefix,
+            || lease.check_identity(&stamp),
+        );
+        if matches!(result, Ok(n) if n > 0) || result.is_err() {
+            self.stamp = lease
+                .current_stamp()
+                .ok()
+                .filter(|new| new.object_id() == stamp.object_id());
+        }
+        result
+    }
+
+    /// Delete saved playback progress (`progress/`), preserving folder skips
+    /// and viewer reading bookmarks in `Collection::Progress`.
+    pub fn clear_progress(&mut self, session: u64) -> Result<usize, DbError> {
+        self.delete_prefix(session, Collection::Progress, "progress/")
+    }
+
+    /// Delete saved recent items (`recent/`) in `Collection::Queue`,
+    /// preserving playlists, downloads, and selection state.
+    pub fn clear_recent(&mut self, session: u64) -> Result<usize, DbError> {
+        self.delete_prefix(session, Collection::Queue, "recent/")
+    }
 }
 
 pub(crate) fn check_snapshot(path: &Path, stamp: FileStamp) -> Result<(), DbError> {

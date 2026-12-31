@@ -117,8 +117,12 @@ pub(super) struct Gallery {
     invalid: bool,
     scroll: UniformListScrollHandle,
     scroll_drag: Option<state::ScrollDrag>,
-    dock: Dock,
+    pub(super) dock: Dock,
     hover: bool,
+    search: Option<gpui::Entity<crate::ui::input::SingleLine>>,
+    search_watch: Option<gpui::Subscription>,
+    search_query: String,
+    search_clear: FocusHandle,
 }
 
 impl Gallery {
@@ -146,12 +150,25 @@ impl Gallery {
             scroll_drag: None,
             dock: Dock::default(),
             hover: false,
+            search: None,
+            search_watch: None,
+            search_query: String::new(),
+            search_clear: cx.focus_handle(),
         }
     }
 
     pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
         self.dock.right = prefs.sidebar_side == "right";
         self.hover = prefs.sidebar_edge_reveal;
+    }
+
+    pub(super) fn update_search_language(&self, english: bool, cx: &mut Context<Desktop>) {
+        if let Some(field) = &self.search {
+            field.update(cx, |input, cx| {
+                input.draft.set_search_english(english);
+                cx.notify();
+            });
+        }
     }
 
     fn top(&self) -> f32 {
@@ -332,6 +349,13 @@ impl Gallery {
             || self.panel.as_ref().is_some_and(|p| p.focused(window))
             || self.strip.as_ref().is_some_and(|s| s.focused(window))
             || self.retry_focused(window)
+            || self.search_clear.is_focused(window)
+    }
+
+    pub(super) fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|s| s.read(cx).focus.is_focused(window))
     }
 
     fn dragging(&self) -> bool {
@@ -501,9 +525,77 @@ impl Desktop {
         if matches!(show, Show::Command) {
             window.focus(&panel.list, cx);
         }
+        if self.gallery.search.is_none() {
+            let english = self.appearance.english();
+            let field = cx.new(|cx| {
+                crate::ui::input::SingleLine::new(crate::ui::input::Purpose::Search { english }, cx)
+            });
+            let watch = cx.observe_in(&field, window, Self::apply_gallery_search);
+            self.gallery.search = Some(field);
+            self.gallery.search_watch = Some(watch);
+        }
         self.gallery.mount = Mount::default();
         self.gallery.panel = Some(panel);
         cx.notify();
+    }
+
+    fn apply_gallery_search(
+        &mut self,
+        field: gpui::Entity<crate::ui::input::SingleLine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_gallery_by_text(&field, window, cx);
+    }
+
+    fn filter_gallery_by_text(
+        &mut self,
+        field: &gpui::Entity<crate::ui::input::SingleLine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = field.read(cx).draft.text.trim().to_ascii_lowercase();
+        if query == self.gallery.search_query {
+            return;
+        }
+        self.gallery.search_query = query.clone();
+        self.gallery.previews.suspend(window);
+        let top = self.gallery.top();
+        let batch = self.inputs.gallery_batch();
+        let matching = (!query.is_empty()).then(|| {
+            self.gallery
+                .rows
+                .source_rows()
+                .iter()
+                .filter(|row| {
+                    let title = if let Some(album) = &self.gallery.album {
+                        album.title(row.slot).map(str::to_owned)
+                    } else {
+                        batch
+                            .items()
+                            .get(row.slot)
+                            .and_then(|item| item.path())
+                            .map(crate::startup::file_title)
+                    };
+                    title.is_some_and(|t| t.to_ascii_lowercase().contains(&query))
+                })
+                .map(|row| row.id)
+                .collect::<std::collections::HashSet<_>>()
+        });
+        let y = self.gallery.rows.filter_query(matching.as_ref(), top);
+        self.gallery.restore(y);
+        cx.notify();
+    }
+
+    fn clear_gallery_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.gallery.search.clone() {
+            field.update(cx, |input, cx| {
+                input.draft.text.clear();
+                input.draft.set_selection(0..0);
+                cx.notify();
+            });
+            self.filter_gallery_by_text(&field, window, cx);
+        }
     }
 
     fn restore_gallery_focus(

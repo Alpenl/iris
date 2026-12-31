@@ -24,7 +24,7 @@ pub use iris_core::{
     State, VideoAction, VideoAdjustments,
 };
 use iris_core::{AudioLevels, Session};
-pub use iris_core::{SubtitleAction, SubtitleSlot, audio_output};
+pub use iris_core::{SubtitleAction, SubtitleSlot, audio_output, locale};
 use std::path::{Path, PathBuf};
 
 /// The desktop adapter grants a single local input. No path is kept in the UI snapshot.

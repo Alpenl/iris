@@ -1,10 +1,11 @@
 //! Offline instructions and the addresses shown beside their copy actions.
 use super::{Appearance, Command, Page, Storage};
 
-const SOURCE: &str = "https://github.com/Alpenl/iris";
-const RELEASES: &str = "https://github.com/Alpenl/iris/releases";
-const SECURITY: &str = "https://github.com/Alpenl/iris/security/advisories/new";
-const PLUGINS: &str = "https://github.com/iris-plugins";
+pub(super) const SOURCE: &str = "https://github.com/Alpenl/iris";
+pub(super) const RELEASES: &str = "https://github.com/Alpenl/iris/releases";
+pub(super) const SECURITY: &str = "https://github.com/Alpenl/iris/security/advisories/new";
+pub(super) const PLUGINS: &str = "https://github.com/iris-plugins";
+pub(super) const ISSUES: &str = "https://github.com/Alpenl/iris/issues";
 
 pub(super) fn local(a: Appearance) -> &'static str {
     a.label("无需登录。仅在本机处理，不发送、不自动补交。在编辑框按回车预览。","No sign-in needed. Feedback stays local. Nothing is sent or retried. Press Enter in the editor to preview.")

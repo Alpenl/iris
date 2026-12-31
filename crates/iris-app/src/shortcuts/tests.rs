@@ -493,3 +493,38 @@ fn an_extra_does_not_promote_the_current_default_to_a_permanent_primary() {
     assert_eq!(map.recorded(FrameForward, Video), ["f"]);
     assert!(!map.customized(FrameForward, Video));
 }
+
+#[test]
+fn reset_all_clears_keyboard_customizations_and_keeps_scheme_and_gestures() {
+    let mut map = Keymap::new(Host::CURRENT, Scheme::PotPlayer);
+    assert!(!map.reset_all());
+
+    let stale = map.edit(ToggleMute, Video, Edit::Replace("f8")).unwrap();
+    set(&mut map, TogglePause, Video, "f9");
+    map.confirm(map.edit(FrameForward, Video, Edit::Add("f10")).unwrap())
+        .unwrap();
+    map.confirm(
+        map.edit_gesture(Video, Gesture::Middle, Some(GestureAction::Mute))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(map.customized(TogglePause, Video));
+    assert!(map.customized(FrameForward, Video));
+
+    let pending_after_edits = map.edit(ToggleMute, Audio, Edit::Replace("f11")).unwrap();
+    assert!(map.reset_all());
+    assert!(!map.reset_all());
+    assert_eq!(map.confirm(stale), Err(Error::Stale));
+    assert_eq!(map.confirm(pending_after_edits), Err(Error::Stale));
+    assert_eq!(map.scheme(), Scheme::PotPlayer);
+    assert!(!map.customized(TogglePause, Video));
+    assert!(!map.customized(FrameForward, Video));
+    assert_eq!(route(&map, Video, "space"), Route::Command(TogglePause));
+    assert_eq!(route(&map, Video, "f"), Route::Command(FrameForward));
+    assert_eq!(route(&map, Video, "f9"), Route::Unbound);
+    assert_eq!(route(&map, Video, "f10"), Route::Unbound);
+    assert_eq!(
+        map.gesture(Video, Gesture::Middle),
+        Some(GestureAction::Mute)
+    );
+}

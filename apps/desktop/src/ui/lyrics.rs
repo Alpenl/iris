@@ -83,6 +83,38 @@ impl Desktop {
         }
     }
 
+    pub(in crate::ui) fn music_mode_active(&self) -> bool {
+        self.show_lyrics()
+    }
+
+    /// Recommended compact window size `[width, height]` when `music_mode_fit` is enabled.
+    /// Falls back to a square 1:1 cover ratio when album-art dimensions are unavailable.
+    pub(in crate::ui) fn music_mode_target_size(
+        &self,
+        cover_size: Option<[u32; 2]>,
+        t: kit::ThemeTokens,
+    ) -> [f32; 2] {
+        let ratio = cover_size
+            .filter(|[w, h]| *w > 0 && *h > 0)
+            .map_or(1., |[w, h]| (w as f32 / h as f32).clamp(0.6, 1.8));
+        let chrome_h = f32::from(t.titlebar_h) + f32::from(t.dock_h) + 28.;
+        let cover_h = (320. * t.ui_scale.max(1.)).round();
+        let cover_w = (cover_h * ratio).round().clamp(300., 560.);
+        let has_lyrics =
+            self.subtitles.snapshot.song.as_ref().is_some_and(|song| {
+                !song.rows.is_empty() || song.plain.iter().any(Option::is_some)
+            });
+        let extra_w = if has_lyrics {
+            260. * t.ui_scale.max(1.)
+        } else {
+            0.
+        };
+        [
+            (cover_w + extra_w + 48.).round(),
+            (cover_h + chrome_h + 96.).round(),
+        ]
+    }
+
     pub(super) fn show_lyrics(&self) -> bool {
         self.lyrics
             .source

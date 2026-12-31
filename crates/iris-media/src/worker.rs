@@ -623,6 +623,20 @@ pub(super) fn run<const TIMED_NULL: bool>(
     pump(id, path, levels, shared, commands, |_| notify(), client)
 }
 
+fn apply_subtitle_style(client: &Mpv, shared: &Shared, version: &mut u64) {
+    let next = shared.subtitle_style_version.load(Ordering::Acquire);
+    if next == *version {
+        return;
+    }
+    let style = shared
+        .subtitle_style
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    *version = next;
+    style.apply_async(client);
+}
+
 fn pump(
     id: LoadId,
     path: &str,
@@ -651,6 +665,8 @@ fn pump(
         .output
         .restore(&client, shared.audio)
         .map_err(|_| Error::Audio)?;
+    let mut subtitle_style_version = 0u64;
+    apply_subtitle_style(&client, shared, &mut subtitle_style_version);
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
@@ -689,6 +705,7 @@ fn pump(
             // Playback goes on with captions in their usual place on failure.
             let _ = client.set_property_f64_async("sub-pos", f64::from(100 - lift));
         }
+        apply_subtitle_style(&client, shared, &mut subtitle_style_version);
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
         receipts.settle(failure);
         current.refresh_output(receipts.output.snapshot());

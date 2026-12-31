@@ -290,3 +290,67 @@ fn the_last_page_keeps_an_owner_across_filter_changes_and_falls_back_when_hidden
         &last
     );
 }
+
+#[test]
+fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
+    use super::super::presentation::{capability_id, parse_capability_id};
+    let mut center = installed();
+    let summaries = center.summaries(ProfileMode::Normal, false);
+    assert_eq!(summaries.len(), 3);
+    let summary = summaries
+        .iter()
+        .find(|s| s.id == "example.content-reader")
+        .unwrap();
+    assert!(summary.enabled && summary.can_disable);
+    assert!(summary.diagnostics.contains("example.content-reader"));
+    assert!(summary.diagnostics.contains("已授权（用户）"));
+    assert_eq!(
+        parse_capability_id(capability_id(Capability::UiSidebar)),
+        Some(Capability::UiSidebar)
+    );
+    let sidebar_audit = |center: &PluginCenter| {
+        center
+            .permissions_audit(ProfileMode::Normal)
+            .into_iter()
+            .find(|g| g.capability == Capability::UiSidebar)
+            .unwrap()
+    };
+    let group = sidebar_audit(&center);
+    let reader_entry = group
+        .entries
+        .iter()
+        .find(|e| e.plugin_id == "example.content-reader")
+        .unwrap();
+    assert!(reader_entry.enabled && reader_entry.granted);
+    assert!(center.summaries(ProfileMode::Private, true).is_empty());
+    assert!(center.permissions_audit(ProfileMode::Safe).is_empty());
+    assert!(center.revoke_plugin_permission(
+        ProfileMode::Normal,
+        "example.content-reader",
+        Capability::UiSidebar
+    ));
+    let after_revoke = sidebar_audit(&center);
+    assert!(
+        !after_revoke
+            .entries
+            .iter()
+            .find(|e| e.plugin_id == "example.content-reader")
+            .unwrap()
+            .granted
+    );
+    assert!(center.disable_plugin(ProfileMode::Normal, "example.content-reader"));
+    assert!(
+        !center
+            .summaries(ProfileMode::Normal, true)
+            .iter()
+            .find(|s| s.id == "example.content-reader")
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        center
+            .format_plugin_diagnostics(ProfileMode::Normal, "example.content-reader", true)
+            .unwrap()
+            .contains("Disabled")
+    );
+}

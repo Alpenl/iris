@@ -47,6 +47,10 @@ impl OutputPanel {
         self.dialog.is_some()
     }
 
+    pub(super) fn snapshot(&self) -> &OutputSnapshot {
+        &self.model.snapshot
+    }
+
     pub(super) fn submitted(&mut self, command: Command) {
         #[cfg(feature = "devtools")]
         if let Some(probe) = &mut self.probe {

@@ -121,6 +121,7 @@ struct Changes {
 pub(crate) struct LayoutState {
     pub(in crate::ui) policy: Policy,
     pub(super) original: Option<Saved>,
+    pub(in crate::ui) start_default: bool,
     active: Option<WindowId>,
     changes: Arc<Mutex<Changes>>,
     frozen: bool,
@@ -185,6 +186,7 @@ impl<'profile> Layout<'profile> {
         result.session = Some(profile.session_id());
         let prefs = config.preferences();
         result.state.policy = Policy::from(prefs);
+        result.state.start_default = prefs.start_window == "default";
         if prefs.remember_window_size {
             let mut store = DeviceFile::layout(profile)?;
             let original = store.read::<Snapshot>()?.map(Saved::try_from).transpose();
