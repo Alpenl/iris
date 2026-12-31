@@ -621,7 +621,7 @@ impl Desktop {
         });
 
         native::align_lights(window, f32::from(t.titlebar_h));
-        native::show_lights(window, !self.hide_chrome(window));
+        native::show_lights(window, !self.hidden_bars(window).header);
         let light = native::next_light(window);
         let inset = match light {
             Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,
@@ -630,7 +630,7 @@ impl Desktop {
         let fs_displays = self.fullscreen_display_buttons(a, t, window, cx);
         let preset_pill = self.preset_pill(a, t, narrow, window, cx);
         let hover = window.use_keyed_state("light-hover", cx, |_, _| LightHover::default());
-        let shown = light.filter(|_| !self.hide_chrome(window) && !window.is_fullscreen());
+        let shown = light.filter(|_| !self.hidden_bars(window).header && !window.is_fullscreen());
         let symbols = hover.update(cx, |hover, _| hover.update(shown, window));
         div()
             .id("titlebar")

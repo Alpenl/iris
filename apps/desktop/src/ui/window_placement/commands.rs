@@ -1,10 +1,17 @@
 //! Commands are resolved against the window at dispatch. Delayed work never
 //! falls back to another window, file or audience display.
 use super::geometry::{Next, Pin};
+use super::idle::{Hidden, Zones};
 use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
-use gpui::{Context, DisplayId, KeyDownEvent, Window};
+use gpui::{
+    Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseExitEvent, MouseMoveEvent,
+    Styled, Window, canvas, px,
+};
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
+
+/// The controls answer a little above their upper edge.
+const DOCK_REACH: f32 = 24.;
 
 #[derive(Clone, Copy)]
 pub(super) enum Goal {
@@ -300,15 +307,15 @@ impl Desktop {
         self.placement.policy.frameless
     }
 
-    /// The title bar and controls lie on the content and hide with the
-    /// pointer. A frameless window has no bars of its own, whatever it shows.
+    /// The title bar and controls lie on the content and wait at the window
+    /// edges for the pointer. A frameless window has no bars of its own, whatever it shows.
     pub(in crate::ui) fn chrome_over_picture(&self, window: &Window) -> bool {
         self.frameless() || (window.is_fullscreen() && self.video.layout().is_some())
     }
 
     /// Height that a title bar on the picture takes from what lies below it.
     pub(in crate::ui) fn floating_header(&self, window: &Window) -> f32 {
-        if self.chrome_over_picture(window) && !self.hide_chrome(window) {
+        if self.chrome_over_picture(window) && !self.hidden_bars(window).header {
             f32::from(self.appearance.tokens().titlebar_h) + self.input_bar_height()
         } else {
             0.
@@ -317,7 +324,9 @@ impl Desktop {
 
     /// Height that the controls take from the lower edge of the picture.
     pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
-        if (self.chrome_over_picture(window) || self.dock_floating) && !self.hide_chrome(window) {
+        if (self.chrome_over_picture(window) || self.dock_floating)
+            && !self.hidden_bars(window).dock
+        {
             let t = self.appearance.tokens();
             let timeline = if self.timeline_visible(window) {
                 crate::ui::timeline_height(t)
@@ -339,8 +348,8 @@ impl Desktop {
             a.label("已恢复窗口边框", "Window frame restored")
         } else {
             a.label(
-                "已切换为无边框窗口，拖动画面可移动窗口",
-                "Frameless window on. Drag the picture to move the window",
+                "无边框窗口：移到上下边缘显示按钮，拖动画面移动窗口",
+                "Frameless: point at the top or bottom edge for controls, drag the picture to move",
             )
         });
         // Keep the picture where it is and give the bars their own room back.
@@ -373,9 +382,9 @@ impl Desktop {
         let stroke = &event.keystroke;
         let m = stroke.modifiers;
         let name = stroke.key.as_str();
-        let was_hidden = self.hide_chrome(window);
+        let hidden = self.hidden_bars(window);
         self.window_activity(window, cx);
-        if was_hidden && name == "tab" && !m.alt && !m.control && !m.platform {
+        if (hidden.header || hidden.dock) && name == "tab" && !m.alt && !m.control && !m.platform {
             let first = if m.shift {
                 self.titlebar_end(window)
             } else if matches!(
@@ -473,66 +482,123 @@ impl Desktop {
         cx.notify();
     }
 
-    fn may_hide(&self, window: &Window) -> bool {
-        if !self.chrome_over_picture(window)
+    /// Something other than the pointer needs the bars.
+    fn holds_bars(&self, window: &Window) -> bool {
+        !self.chrome_over_picture(window)
             // Keep the bars while the keyboard moves through them. A button
             // that was merely clicked also has the focus, but needs no bars.
             || (window.last_input_was_keyboard() && !self.focus.is_focused(window))
             || self.modal_open()
             || self.choosing
-            || matches!(self.player.phase(), Phase::Opening | Phase::Closed)
-        {
-            return false;
+            || self.player.phase() == Phase::Closed
+    }
+
+    pub(in crate::ui) fn hidden_bars(&self, window: &Window) -> Hidden {
+        if self.holds_bars(window) {
+            return Hidden::default();
         }
         let t = self.appearance.tokens();
-        let y = f32::from(window.mouse_position().y);
         let timeline = if self.timeline_visible(window) {
             crate::ui::timeline_height(t)
         } else {
             0.
         };
-        !window.is_window_hovered()
-            || (y > f32::from(t.titlebar_h) + self.input_bar_height()
-                && y < f32::from(window.viewport_size().height) - timeline - f32::from(t.dock_h))
+        self.placement.chrome.hidden(
+            f32::from(window.mouse_position().y),
+            Zones {
+                window: f32::from(window.viewport_size().height),
+                header: f32::from(t.titlebar_h) + self.input_bar_height(),
+                dock: timeline + f32::from(t.dock_h) + crate::ui::kit::FLOAT_GAP + DOCK_REACH,
+            },
+        )
     }
 
-    pub(in crate::ui) fn hide_chrome(&self, window: &Window) -> bool {
-        self.placement.chrome.hidden && self.may_hide(window)
+    /// Record what this frame draws, so that a pointer event repaints only
+    /// when it changes the bars.
+    pub(in crate::ui) fn draw_bars(&mut self, window: &Window) -> Hidden {
+        let hidden = self.hidden_bars(window);
+        self.placement.chrome.drawn = hidden;
+        hidden
+    }
+
+    /// The bars lie on the player and take its pointer events, so the whole
+    /// window reports the pointer here.
+    pub(in crate::ui) fn watch_pointer(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let moved = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let size = window.viewport_size();
+                        let at = event.position;
+                        let inside = at.x >= px(0.)
+                            && at.y >= px(0.)
+                            && at.x <= size.width
+                            && at.y <= size.height;
+                        let pressed = event.pressed_button.is_some();
+                        let _ = moved.update(cx, |view, cx| {
+                            view.pointer_moved(inside, pressed, window, cx);
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let pressed = event.pressed_button.is_some();
+                        let _ = view.update(cx, |view, cx| {
+                            view.pointer_moved(false, pressed, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn pointer_moved(
+        &mut self,
+        inside: bool,
+        pressed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.placement.chrome.pointer(inside, pressed);
+        self.window_activity(window, cx);
     }
 
     pub(in crate::ui) fn window_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let can_hide = self.may_hide(window);
-        if self.placement.chrome.hidden {
-            cx.notify();
-        }
         self.placement
             .chrome
-            .activity(Instant::now(), self.placement.policy.hide, can_hide);
-        if !can_hide {
+            .activity(Instant::now(), self.placement.policy.hide);
+        if self.hidden_bars(window) != self.placement.chrome.drawn {
+            cx.notify();
+        }
+        if !self.chrome_over_picture(window) {
             self.placement.idle = None;
             return;
         }
-        // Keep at most one timer during a pointer drag.
+        // Keep at most one timer while the pointer moves.
         if self.placement.idle.is_some() {
             return;
         }
-        let mut delay = self.placement.policy.hide;
+        let mut wait = self.placement.policy.hide;
         self.placement.idle = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
-                cx.background_executor().timer(delay).await;
+                cx.background_executor().timer(wait).await;
                 let next = view.update_in(cx, |view, window, cx| {
-                    let can_hide = view.may_hide(window);
-                    let next = view.placement.chrome.tick(Instant::now(), can_hide);
+                    let held = view.holds_bars(window);
+                    let delay = view.placement.policy.hide;
+                    let next = view.placement.chrome.tick(Instant::now(), delay, held);
                     if next.is_none() {
                         view.placement.idle = None;
-                    }
-                    if view.placement.chrome.hidden {
                         cx.notify();
                     }
                     next
                 });
                 let Ok(Some(remaining)) = next else { break };
-                delay = remaining;
+                wait = remaining;
             }
         }));
     }

@@ -1777,14 +1777,14 @@ impl Render for Desktop {
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
-        let hide_chrome = self.hide_chrome(window);
+        let hidden = self.draw_bars(window);
         let a = self.workspace_appearance(cx);
         input::sync_window_appearance(window, a, cx);
         let t = a.tokens();
 
         let over_picture = self.gallery.over_picture;
         let header = self.render_titlebar(a, t, window, cx);
-        let header = (!hide_chrome).then(|| {
+        let header = (!hidden.header).then(|| {
             div()
                 .flex_none()
                 .w_full()
@@ -1860,7 +1860,7 @@ impl Render for Desktop {
             });
 
         let dock = if still {
-            (!hide_chrome).then(|| {
+            (!hidden.dock).then(|| {
                 let dock = self.render_photo_dock(window, cx);
                 if over_picture {
                     div()
@@ -1875,7 +1875,7 @@ impl Render for Desktop {
                     dock.into_any_element()
                 }
             })
-        } else if active && !hide_chrome {
+        } else if active && !hidden.dock {
             Some(self.render_playback_dock(window, cx).into_any_element())
         } else {
             None
@@ -1895,7 +1895,7 @@ impl Render for Desktop {
             .font_family(a.ui_font_name().to_owned())
             .bg(t.bg)
             .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))
-            .on_mouse_move(cx.listener(|view, _, window, cx| view.window_activity(window, cx)))
+            .child(Self::watch_pointer(cx))
             .when(!self.modal_open() && !self.choosing, |v| {
                 v.on_drop(cx.listener(Self::handle_drop_files))
             })

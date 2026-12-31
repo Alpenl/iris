@@ -361,7 +361,7 @@ impl Desktop {
     }
 
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hide_chrome(window)
+        if self.hidden_bars(window).dock
             || self.modal_open()
             || self.choosing
             || self.player.phase() == Phase::Closed
@@ -529,7 +529,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hide_chrome(window)
+        if self.hidden_bars(window).dock
             || self.modal_open()
             || self.choosing
             || !self.player.is_current(owner)
