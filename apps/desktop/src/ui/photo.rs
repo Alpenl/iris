@@ -710,57 +710,67 @@ impl Desktop {
             if matches!(change, Zoom(step, _) if step < 0.) {
                 let zoom = view.layout(g).zoom_label();
                 let scale_label = zoom_status_label(a, &zoom);
-                let scale_btn = command_button(
-                    "photo-scale",
-                    scale_label,
-                    &frame.scale,
-                    cx,
-                    |view, _, cx| {
+                let weak = cx.weak_entity();
+                // Keep Role::Status so Linux AT-SPI and Windows UIA status probes
+                // continue matching `photo-scale` while allowing click to open
+                // the zoom presets popover.
+                let scale_btn = div()
+                    .id(&frame.scale)
+                    .track_focus(&frame.scale)
+                    .accessibility_id("photo-scale")
+                    .role(Role::Status)
+                    .aria_label(scale_label)
+                    .aria_expanded(self.photo.zoom_menu)
+                    .on_click(cx.listener(|view, _, _, cx| {
                         view.photo.zoom_menu = !view.photo.zoom_menu;
                         cx.notify();
-                    },
-                )
-                .aria_expanded(self.photo.zoom_menu)
-                .flex_none()
-                .min_w(px(scale_min_w))
-                .h(t.icon_hit)
-                .px(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(t.r_sm)
-                .cursor_pointer()
-                .bg(if self.photo.zoom_menu {
-                    t.selected
-                } else {
-                    gpui::rgba(0)
-                })
-                .hover(move |s| s.bg(t.hover))
-                .font_family(t.font_mono)
-                .text_size(t.text_sm)
-                .text_color(if self.photo.zoom_menu {
-                    t.accent
-                } else {
-                    t.text_muted
-                })
-                .whitespace_nowrap()
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |view, _, window, cx| {
-                        view.photo.zoom_menu = false;
-                        view.change_photo(id, Fit, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .tooltip(kit::tooltip_view(
-                    t,
-                    a.label(
-                        "缩放预设 · 右键适应窗口",
-                        "Zoom presets · right-click to fit",
-                    ),
-                    None,
-                ))
-                .child(zoom);
+                    }))
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.photo.zoom_menu = !view.photo.zoom_menu;
+                            cx.notify();
+                        });
+                    })
+                    .flex_none()
+                    .min_w(px(scale_min_w))
+                    .h(t.icon_hit)
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.r_sm)
+                    .cursor_pointer()
+                    .bg(if self.photo.zoom_menu {
+                        t.selected
+                    } else {
+                        gpui::rgba(0)
+                    })
+                    .hover(move |s| s.bg(t.hover))
+                    .font_family(t.font_mono)
+                    .text_size(t.text_sm)
+                    .text_color(if self.photo.zoom_menu {
+                        t.accent
+                    } else {
+                        t.text_muted
+                    })
+                    .whitespace_nowrap()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, _, window, cx| {
+                            view.photo.zoom_menu = false;
+                            view.change_photo(id, Fit, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .tooltip(kit::tooltip_view(
+                        t,
+                        a.label(
+                            "缩放预设 · 右键适应窗口",
+                            "Zoom presets · right-click to fit",
+                        ),
+                        None,
+                    ))
+                    .child(zoom);
                 toolbar = toolbar.child(scale_btn);
             }
         }
