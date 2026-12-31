@@ -79,6 +79,10 @@ pub(super) fn checkpoint(_db: &mut Database<'_>, _work: &Work, _text: String) ->
 pub(super) fn save(_db: &mut Database<'_>, _work: &Work, _text: String) -> Result<Saved> {
     Err(DbError::Invalid)
 }
+/// Save as a new note when the original file is damaged or gone.
+pub(super) fn save_copy(_db: &mut Database<'_>, _work: &Work, _text: String) -> Result<Saved> {
+    Err(DbError::Invalid)
+}
 /// Store a JPEG already referenced as `attachment:<digest>` in `text`.
 pub(super) fn attach(
     _db: &mut Database<'_>,

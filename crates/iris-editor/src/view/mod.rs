@@ -9,7 +9,7 @@ mod style;
 
 use crate::{
     markdown::Link,
-    model::{Kind, Model, Selection},
+    model::{Edit, Kind, Model, Selection},
 };
 use element::EditorElement;
 use find_bar::FindBar;
@@ -18,7 +18,7 @@ use gpui::{
 };
 use layout::{Frame, Top};
 use mouse::Drag;
-use std::{rc::Rc, time::Duration};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 pub use style::{Labels, Style};
 
@@ -131,6 +131,21 @@ impl Editor {
         }
     }
 
+    /// The open find bar would keep its old wording, so it closes.
+    pub fn set_labels(&mut self, labels: Labels, cx: &mut Context<Self>) {
+        if self.labels != labels {
+            self.labels = labels;
+            self.hide_find(cx);
+        }
+    }
+
+    /// Call this before the editor moves to another window: the find bar
+    /// belongs to the one it was opened in.
+    pub fn hide_find(&mut self, cx: &mut Context<Self>) {
+        self.find_bar = None;
+        cx.notify();
+    }
+
     pub fn set_find_links(&mut self, find: FindLinks, cx: &mut Context<Self>) {
         self.find_links = Some(find);
         cx.notify();
@@ -138,6 +153,32 @@ impl Editor {
 
     pub fn selections(&self) -> &[Selection] {
         self.model.selections()
+    }
+
+    /// Offset of the caret that scrolling follows.
+    pub fn caret(&self) -> usize {
+        self.model.primary().head
+    }
+
+    /// Line of that caret, counted from one.
+    pub fn line(&self) -> usize {
+        self.model.line_of(self.caret()) + 1
+    }
+
+    /// Change part of the text and leave the carets where they are.
+    pub fn replace(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.text().get(range.clone()).is_some() {
+            let text = self.model.clean(text);
+            self.edit(window, cx, |model| {
+                model.apply(vec![Edit { range, text }], Kind::Other)
+            });
+        }
     }
 
     /// Insert at every caret, for example a time from the player.
