@@ -215,6 +215,7 @@ fn render_link_row(
         .role(Role::Button)
         .aria_label(title.clone())
         .when(!desc.is_empty(), |d| d.aria_description(desc.clone()))
+        .map(|row| super::row_wash(row, t))
         .cursor_pointer()
         .w_full()
         .flex_none()
@@ -225,8 +226,6 @@ fn render_link_row(
         .flex()
         .items_center()
         .gap(px(12.))
-        .hover(move |s| s.bg(t.hover))
-        .active(move |s| s.bg(t.selected))
         .focus_visible(move |s| s.border_color(t.accent))
         .on_click(move |_, window, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -290,6 +289,7 @@ fn render_feedback_row(
         .role(Role::Button)
         .aria_label(title)
         .aria_description(desc)
+        .map(|row| super::row_wash(row, t))
         .cursor_pointer()
         .w_full()
         .flex_none()
@@ -300,8 +300,6 @@ fn render_feedback_row(
         .flex()
         .items_center()
         .gap(px(12.))
-        .hover(move |s| s.bg(t.hover))
-        .active(move |s| s.bg(t.selected))
         .focus_visible(move |s| s.border_color(t.accent))
         .on_click(move |_, window, cx| {
             let _ = entity.update(cx, |this, cx| {

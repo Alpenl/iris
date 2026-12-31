@@ -1,6 +1,6 @@
 //! Standalone Settings window hosting all 7 categories and real subpages.
 //!
-//! Strictly one-way dependencies (`windows -> settings -> {kit, input}`):
+//! Strictly one-way dependencies (`windows -> settings -> {kit, input, titlebar}`):
 //! the host supplies plain owned DTOs ([`SettingsState`]) and receives typed
 //! mutations via [`SettingsActions::on_command`].
 
@@ -29,12 +29,13 @@ use super::{
         form::{StepAvailability, segmented_bar, stepper, style_segment, toggle},
         icons, scrollbar_geometry,
     },
+    titlebar::plain_titlebar,
 };
 use catalog::{ControlKind, SearchHit, SearchTarget, SettingId, SettingSpec, SubpageLink};
 use gpui::{
     AccessibleAction, AnyElement, App, Bounds, Context, Div, Entity, FontWeight, KeyDownEvent,
-    MouseButton, RenderImage, Role, ScrollHandle, SharedString, Subscription, Task, Window, canvas,
-    div, fill, point, prelude::*, px, size,
+    MouseButton, RenderImage, Role, ScrollHandle, SharedString, Stateful, Subscription, Task,
+    Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use iris_data::config::{Change, Preferences};
 use std::{sync::Arc, time::Duration};
@@ -1262,8 +1263,7 @@ impl SettingsWindow {
             .role(Role::Button)
             .aria_label(title)
             .when_some(desc, |d, text| d.aria_description(text))
-            .group("settings-link-row")
-            .relative()
+            .map(|row| row_wash(row, t))
             .cursor_pointer()
             .w_full()
             .flex_none()
@@ -1274,7 +1274,6 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(12.))
-            .active(move |s| s.bg(t.selected))
             .focus_visible(move |s| s.border_color(t.accent))
             .on_click(move |_, _, cx| {
                 let _ = entity.update(cx, |this, cx| {
@@ -1286,15 +1285,6 @@ impl SettingsWindow {
                     this.open_subpage(cat, Some(kind.to_subpage()), cx);
                 });
             })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-10.))
-                    .right(px(-10.))
-                    .group_hover("settings-link-row", move |s| s.bg(t.hover)),
-            )
             .child(
                 div()
                     .flex_1()
@@ -1456,6 +1446,7 @@ impl SettingsWindow {
             .role(Role::Button)
             .aria_label(format!("{label} {count_text}"))
             .aria_expanded(expanded)
+            .map(|row| row_wash(row, t))
             .cursor_pointer()
             .w_full()
             .flex_none()
@@ -1467,7 +1458,6 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(8.))
-            .hover(move |s| s.bg(t.hover))
             .focus_visible(move |s| s.border_color(t.accent))
             .on_click(move |_, _, cx| {
                 let _ = entity.update(cx, |this, cx| {
@@ -1566,6 +1556,7 @@ impl SettingsWindow {
                         .accessibility_id(row_id)
                         .role(Role::Button)
                         .aria_label(format!("{} {}", hit.title, hit.breadcrumb))
+                        .map(|row| row_wash(row, t))
                         .cursor_pointer()
                         .w_full()
                         .flex_none()
@@ -1576,8 +1567,6 @@ impl SettingsWindow {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .hover(move |s| s.bg(t.hover))
-                        .active(move |s| s.bg(t.selected))
                         .focus_visible(move |s| s.border_color(t.accent))
                         .on_click(move |_, window, cx| {
                             let _ = entity.update(cx, |this, cx| {
@@ -1778,6 +1767,24 @@ impl SettingsWindow {
     }
 }
 
+/// Hover and press fill of a clickable row. It reaches past the text on both
+/// sides while the row's lines stay aligned with the page. Call it before
+/// adding the row's own children, which paint above it.
+pub(super) fn row_wash(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+    const GROUP: &str = "settings-row";
+    row.group(GROUP).relative().child(
+        div()
+            .id("row-wash")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-10.))
+            .right(px(-10.))
+            .group_hover(GROUP, move |s| s.bg(t.hover))
+            .group_active(GROUP, move |s| s.bg(t.selected)),
+    )
+}
+
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_appearance(window, self.appearance, cx);
@@ -1785,12 +1792,23 @@ impl Render for SettingsWindow {
         let english = self.appearance.english();
         let sidebar = self.render_sidebar(t, english, window, cx);
         let items = self.build_page_items(t, english, window, cx);
+        let weak = cx.weak_entity();
+        let titlebar = plain_titlebar(
+            self.appearance.label("设置", "Settings"),
+            self.appearance,
+            window,
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| view.forget_appearance(window, cx));
+                window.remove_window();
+            },
+        );
 
         div()
             .id("settings-window")
             .size_full()
             .overflow_hidden()
             .flex()
+            .flex_col()
             .bg(t.surface)
             .text_color(t.text)
             .font_family(SharedString::from(
@@ -1798,28 +1816,36 @@ impl Render for SettingsWindow {
             ))
             .text_size(t.text_md)
             .on_key_down(cx.listener(Self::handle_root_key))
-            .child(sidebar)
+            .children(titlebar)
             .child(
                 div()
-                    .relative()
                     .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .bg(t.surface)
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(sidebar)
                     .child(
                         div()
-                            .id("settings-page")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .pt(px(18.))
-                            .pb(px(40.))
-                            .px(px(24.))
-                            .flex()
-                            .flex_col()
-                            .children(items),
-                    )
-                    .child(self.render_scrollbar(t)),
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .bg(t.surface)
+                            .child(
+                                div()
+                                    .id("settings-page")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .pt(px(18.))
+                                    .pb(px(40.))
+                                    .px(px(24.))
+                                    .flex()
+                                    .flex_col()
+                                    .children(items),
+                            )
+                            .child(self.render_scrollbar(t)),
+                    ),
             )
     }
 }

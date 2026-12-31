@@ -9,8 +9,8 @@ use super::{
 use crate::{platform, profile::ProfileClient, progress::History, startup};
 use futures::future::join_all;
 use gpui::{
-    App, AppContext, Context, Entity, Global, QuitMode, SharedString, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, px, size,
+    App, AppContext, Context, Entity, Global, QuitMode, SharedString, WeakEntity, Window,
+    WindowBounds, WindowHandle, WindowId, WindowOptions, px, size,
 };
 use iris_app::{LocalBatch, Phase};
 use iris_data::config::Preferences;
@@ -816,18 +816,16 @@ impl Windows {
         let mut options = platform::options(cx);
         options.window_bounds = Some(WindowBounds::centered(None, size(px(880.), px(660.)), cx));
         options.window_min_size = Some(size(px(680.), px(480.)));
-        options.titlebar = Some(TitlebarOptions {
-            title: Some(
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.title = Some(
                 if initial.resolved_english {
                     "Settings"
                 } else {
                     "设置"
                 }
                 .into(),
-            ),
-            ..Default::default()
-        });
-        options.app_owns_titlebar_drag = false;
+            );
+        }
 
         let cmd_owner = owner.clone();
         let actions = SettingsActions {

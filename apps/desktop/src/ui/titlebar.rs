@@ -6,9 +6,9 @@ use crate::platform::{
 };
 use crate::startup;
 use gpui::{
-    AccessibleAction, Context, Div, FocusHandle, FontWeight, MouseButton, MouseMoveEvent, Pixels,
-    Point, Rgba, Role, Stateful, Window, WindowControlArea, WindowId, div, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb,
+    AccessibleAction, App, Context, Div, FocusHandle, FontWeight, MouseButton, MouseMoveEvent,
+    Pixels, Point, Rgba, Role, Stateful, Window, WindowControlArea, WindowId, div,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 use iris_app::shortcuts::Command as ShortcutCommand;
 use kit::{Glyph, ThemeTokens, icons};
@@ -467,73 +467,139 @@ impl Desktop {
             .focus_visible(move |style| style.border_color(t.accent))
     }
 
-    /// Minimize, size and close, for title bars that replace the native one.
     pub(super) fn window_caption(
         &self,
         t: ThemeTokens,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let a = self.workspace_appearance(cx);
-        let full = window.is_fullscreen();
-        let size = if full {
-            (
-                Glyph::FullscreenExit,
-                a.label("退出全屏", "Exit full screen"),
-            )
-        } else if window.is_maximized() {
-            (Glyph::Restore, a.label("还原", "Restore"))
-        } else {
-            (Glyph::Maximize, a.label("最大化", "Maximize"))
-        };
-        let cells = [
-            (
-                Caption::Minimize,
-                "window-minimize",
-                WindowControlArea::Min,
-                (Glyph::Minimize, a.label("最小化", "Minimize")),
-            ),
-            (Caption::Size, "window-size", WindowControlArea::Max, size),
-            (
-                Caption::Close,
-                "window-close",
-                WindowControlArea::Close,
-                (Glyph::Close, a.label("关闭", "Close")),
-            ),
-        ];
-        div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .children(cells.map(|(kind, id, area, (glyph, label))| {
-                let weak = cx.weak_entity();
-                let run = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    match kind {
-                        Caption::Minimize => window.minimize_window(),
-                        Caption::Size if window.is_fullscreen() => window.toggle_fullscreen(),
-                        Caption::Size => window.zoom_window(),
-                        Caption::Close => view.request_close(window, cx),
-                    }
-                };
-                let cell = div()
-                    .id(id)
-                    .role(Role::Button)
-                    .accessibility_id(id)
-                    .aria_label(label)
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| run(view, window, cx));
-                    });
-                let close = matches!(kind, Caption::Close);
-                caption_cell(cell, glyph, close, t, window)
-                    // Win32 handles the pointer, including Snap Layouts. It
-                    // sends no hit tests in fullscreen, where the cell is
-                    // ordinary client space.
-                    .when(!full, |v| v.child(caption_area(area, window)))
-                    .when(full, |v| {
-                        v.on_click(cx.listener(move |view, _, window, cx| run(view, window, cx)))
-                    })
-            }))
+        let weak = cx.weak_entity();
+        caption_buttons(
+            self.workspace_appearance(cx),
+            t,
+            window,
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| view.request_close(window, cx));
+            },
+        )
     }
+}
+
+/// Minimize, size and close, for title bars that replace the native one.
+fn caption_buttons(
+    a: kit::Appearance,
+    t: ThemeTokens,
+    window: &Window,
+    close: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let full = window.is_fullscreen();
+    let size = if full {
+        (
+            Glyph::FullscreenExit,
+            a.label("退出全屏", "Exit full screen"),
+        )
+    } else if window.is_maximized() {
+        (Glyph::Restore, a.label("还原", "Restore"))
+    } else {
+        (Glyph::Maximize, a.label("最大化", "Maximize"))
+    };
+    let cells = [
+        (
+            Caption::Minimize,
+            "window-minimize",
+            WindowControlArea::Min,
+            (Glyph::Minimize, a.label("最小化", "Minimize")),
+        ),
+        (Caption::Size, "window-size", WindowControlArea::Max, size),
+        (
+            Caption::Close,
+            "window-close",
+            WindowControlArea::Close,
+            (Glyph::Close, a.label("关闭", "Close")),
+        ),
+    ];
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .children(cells.map(|(kind, id, area, (glyph, label))| {
+            let close = close.clone();
+            let run = move |window: &mut Window, cx: &mut App| match kind {
+                Caption::Minimize => window.minimize_window(),
+                Caption::Size if window.is_fullscreen() => window.toggle_fullscreen(),
+                Caption::Size => window.zoom_window(),
+                Caption::Close => close(window, cx),
+            };
+            let press = run.clone();
+            let cell = div()
+                .id(id)
+                .role(Role::Button)
+                .accessibility_id(id)
+                .aria_label(label)
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    press(window, cx)
+                });
+            let is_close = matches!(kind, Caption::Close);
+            caption_cell(cell, glyph, is_close, t, window)
+                // Win32 handles the pointer, including Snap Layouts. It
+                // sends no hit tests in fullscreen, where the cell is
+                // ordinary client space.
+                .when(!full, |v| v.child(caption_area(area, window)))
+                .when(full, |v| v.on_click(move |_, window, cx| run(window, cx)))
+        }))
+}
+
+/// A themed bar holding only the window's name and its native controls.
+/// Linux keeps the bar of its own decorations.
+pub(super) fn plain_titlebar(
+    title: &'static str,
+    a: kit::Appearance,
+    window: &Window,
+    close: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Option<Stateful<Div>> {
+    if !platform::IS_MACOS && !platform::DRAWS_CAPTION {
+        return None;
+    }
+    let t = a.tokens();
+    native::align_lights(window, f32::from(t.titlebar_h));
+    let inset = if platform::IS_MACOS && !window.is_fullscreen() {
+        platform::TITLE_INSET
+    } else {
+        EDGE + 4.
+    };
+    Some(
+        div()
+            .id("plain-titlebar")
+            .flex_none()
+            .h(t.titlebar_h)
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(t.titlebar_bg)
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .id("plain-titlebar-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(inset))
+                    .text_size(t.text_sm)
+                    .text_color(if window.is_window_active() {
+                        t.text
+                    } else {
+                        t.text_dim
+                    })
+                    .map(|v| drag_region(v, window))
+                    .child(title),
+            )
+            .when(platform::DRAWS_CAPTION, |v| {
+                v.child(caption_buttons(a, t, window, close))
+            }),
+    )
 }
 
 fn caption_cell(
