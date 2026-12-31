@@ -69,18 +69,24 @@ pub(crate) fn choices(
     let mut controls = vec![Back];
     match page {
         Page::Edit => {
+            if attached {
+                controls.extend([Inspect, Remove]);
+            }
+            if summary {
+                controls.push(DetachErrors);
+            }
             controls.push(Help);
             match storage {
                 Storage::Retry => controls.push(Retry),
                 Storage::Written | Storage::Reviewed => controls.push(ShowDraft),
                 _ => {}
             }
-            if attached {
-                controls.extend([Inspect, Remove]);
-            } else {
+            if !attached {
                 controls.push(Pick);
             }
-            controls.push(if summary { DetachErrors } else { InspectErrors });
+            if !summary {
+                controls.push(InspectErrors);
+            }
             controls.push(Review);
         }
         Page::Draft if storage == Storage::Reviewed => controls.extend([Delete, Restore]),
@@ -97,10 +103,10 @@ pub(crate) fn choices(
         }
         Page::Picture => controls.extend([Zoom, Keep]),
         Page::Errors(Some(recording)) => {
+            controls.extend([Recording(!recording), Privacy]);
             if errors {
                 controls.extend([ClearErrors, CopyErrors, IncludeErrors]);
             }
-            controls.extend([Recording(!recording), Privacy]);
         }
         Page::Errors(None) | Page::Privacy => {}
         Page::Help => controls.extend([Source, Release, Plugins, Security]),
@@ -210,11 +216,10 @@ mod tests {
     fn stored_text_and_attachment_have_explicit_independent_lifetimes() {
         assert!(choices(Page::Edit, Storage::Retry, false, false, false, false).contains(&Retry));
         assert!(choices(Page::Review, Storage::Empty, false, false, false, false).contains(&Save));
-        let edit = choices(Page::Edit, Storage::Written, true, true, false, false);
-        assert!(
-            edit.contains(&ShowDraft) && edit.contains(&Remove) && edit.contains(&DetachErrors)
+        assert_eq!(
+            choices(Page::Edit, Storage::Written, true, true, false, false),
+            [Back, Inspect, Remove, DetachErrors, Help, ShowDraft, Review]
         );
-        assert!(!edit.contains(&Pick));
         assert_eq!(
             choices(Page::Draft, Storage::Reviewed, true, false, false, false),
             [Back, Delete, Restore]
@@ -281,11 +286,11 @@ mod tests {
             ),
             [
                 Back,
+                Recording(true),
+                Privacy,
                 ClearErrors,
                 CopyErrors,
-                IncludeErrors,
-                Recording(true),
-                Privacy
+                IncludeErrors
             ]
         );
         assert_eq!(
@@ -312,11 +317,11 @@ mod tests {
                     choices(page, storage, false, false, true, false),
                     [
                         Back,
+                        Recording(!recording),
+                        Privacy,
                         ClearErrors,
                         CopyErrors,
-                        IncludeErrors,
-                        Recording(!recording),
-                        Privacy
+                        IncludeErrors
                     ]
                 );
             }

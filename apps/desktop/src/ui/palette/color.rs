@@ -1,6 +1,6 @@
 //! Mounted by the settings palette. Reuse its live row identities, keyboard
 //! navigation, busy focus handoff and the player's horizontal track.
-use super::{Desktop, Item, Page};
+use super::{Desktop, Item, Page, render::row_height};
 use crate::ui::{
     controls::fraction,
     kit::{self, ControlState},
@@ -9,7 +9,7 @@ use crate::ui::{
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Orientation, Pixels, Role, Window, div, prelude::*, px, rgba,
+    MouseDownEvent, Orientation, Pixels, Role, Window, div, prelude::*, px,
 };
 use iris_app::Action;
 use std::{cell::Cell, rc::Rc};
@@ -134,8 +134,14 @@ impl Desktop {
                 }
             },
         )
-        .min_h(px((f32::from(t.row_h) + 6.).round()))
-        .when(selected, |v| v.bg(t.selected).border_color(t.accent))
+        .relative()
+        .min_h(row_height(t))
+        .px(px(16.))
+        .rounded_none()
+        .border_0()
+        .when(selected, |v| {
+            v.bg(t.selected).child(kit::active_accent_bar(t))
+        })
         .into_any_element()
     }
 
@@ -162,7 +168,6 @@ impl Desktop {
         });
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measured = bounds.clone();
-        let row_h = px((f32::from(t.row_h) + 6.).round());
         let mut row = div()
             .on_children_prepainted(move |children, _, _| {
                 if let Some(track) = children.get(1) {
@@ -178,15 +183,13 @@ impl Desktop {
             .aria_max_numeric_value(100.)
             .aria_numeric_value_step(1.)
             .aria_orientation(Orientation::Horizontal)
+            .relative()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .h(row_h)
-            .rounded(t.r_sm)
-            .border_1()
-            .border_color(if selected { t.accent } else { rgba(0) })
+            .gap(px(12.))
+            .px(px(16.))
+            .h(row_height(t))
             .text_size(t.text_md)
             .text_color(if enabled { t.text } else { t.text_dim })
             .when(selected, |v| v.bg(t.selected))
@@ -195,7 +198,6 @@ impl Desktop {
         if let Some(target) = target {
             let value = axis.value(target.values);
             let progress = (f32::from(value) + 100.) / 200.;
-            let adjusted = value != 0;
             row = row
                 .aria_numeric_value(f64::from(value))
                 .group(id)
@@ -206,23 +208,18 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .h_full()
-                        .child(kit::track(a, id, progress, enabled)),
+                        .child(kit::balance_track(a, id, progress)),
                 )
                 .child(
-                    div().w(px(48.)).flex().justify_end().child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(t.r_xs)
-                            .bg(if selected { t.surface } else { t.bg })
-                            .border_1()
-                            .border_color(if adjusted { t.accent } else { t.line })
-                            .font_family(a.mono())
-                            .text_size(t.text_xs)
-                            .text_color(if adjusted { t.accent } else { t.text_muted })
-                            .whitespace_nowrap()
-                            .child(value.to_string()),
-                    ),
+                    div()
+                        .w(px(48.))
+                        .flex()
+                        .justify_end()
+                        .whitespace_nowrap()
+                        .font_family(a.mono())
+                        .text_size(t.text_sm)
+                        .text_color(if value != 0 { t.text } else { t.text_dim })
+                        .child(value.to_string()),
                 );
         } else {
             row = row.child(
@@ -234,6 +231,8 @@ impl Desktop {
                     .child(description),
             );
         }
+        // The track is measured as the second child, so the bar comes last.
+        row = row.when(selected, |v| v.child(kit::active_accent_bar(t)));
         let Some(target) = target.filter(|_| enabled) else {
             return row
                 .a11y_synthetic_children(move |tree| {
@@ -256,7 +255,6 @@ impl Desktop {
             .track_focus(focus)
             .cursor_pointer()
             .when(!selected, |v| v.hover(move |s| s.bg(t.hover)))
-            .focus_visible(move |s| s.border_color(t.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {

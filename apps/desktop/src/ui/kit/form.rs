@@ -11,7 +11,7 @@ use super::button::{Button, bind_in_row, resolve_action};
 use super::icons::{self, Glyph, IconSize};
 use super::surface::{section_label, tooltip_view};
 use super::tokens::ThemeTokens;
-use super::{hbetween, hstack, vstack};
+use super::{hstack, vstack};
 
 /// Pure visual toggle pill indicator (`on` fills `t.accent`; off uses `t.bg` + `t.line_strong`).
 /// Safe to embed inside a single-focus `command_button` row without introducing nested buttons.
@@ -243,25 +243,45 @@ pub fn style_segment(
         .when(!enabled, |d| d.opacity(0.45).cursor_default())
 }
 
-/// Non-interactive visual segmented strip for embedding inside a single-focus cycle button.
-pub fn segmented_visual(options: &[(&str, bool)], t: ThemeTokens) -> Div {
+fn segment_cell(index: usize, label: &str, active: bool, t: ThemeTokens) -> Div {
+    div()
+        .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(t.text_xs)
+        .whitespace_nowrap()
+        .when(index > 0, |d| d.border_l_1().border_color(t.line))
+        .when(active, |d| {
+            d.bg(t.selected)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+        })
+        .when(!active, |d| d.text_color(t.text_faint))
+        .child(label.to_owned())
+}
+
+/// A strip of alternatives inside the one button that steps through them. The
+/// pointer may also pick a segment directly, while the keyboard and a screen
+/// reader keep the button around it.
+pub fn segmented_pick(
+    options: &[(&str, bool)],
+    t: ThemeTokens,
+    pick: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
     segmented_bar(t).children(options.iter().enumerate().map(|(i, &(label, active))| {
-        div()
-            .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(t.text_xs)
-            .whitespace_nowrap()
-            .when(i > 0, |d| d.border_l_1().border_color(t.line))
-            .when(active, |d| {
-                d.bg(t.selected)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
+        let pick = pick.clone();
+        segment_cell(i, label, active, t)
+            .id(("segment", i))
+            .px(px(6.))
+            .when(!active, |d| {
+                d.hover(move |s| s.bg(t.hover).text_color(t.text))
             })
-            .when(!active, |d| d.text_color(t.text_faint))
-            .child(label.to_owned())
+            .on_click(move |_, window, cx| {
+                pick(i, window, cx);
+                cx.stop_propagation();
+            })
     }))
 }
 
@@ -469,49 +489,6 @@ pub fn input_box(
         })
         .child(div().flex_1().min_w(px(0.)).child(content))
         .when_some(trailing, |d, el| d.child(el))
-}
-
-/// Field label + optional dim description + optional right-aligned monospace hint.
-pub fn field_label_row(
-    label: impl Into<SharedString>,
-    description: Option<SharedString>,
-    hint: Option<SharedString>,
-    t: ThemeTokens,
-) -> Div {
-    let description = description.filter(|d| !d.is_empty());
-    let hint = hint.filter(|h| !h.is_empty());
-    vstack(2.)
-        .w_full()
-        .child(
-            hbetween(8.)
-                .w_full()
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(label.into()),
-                )
-                .when_some(hint, |d, h| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .font_family(t.font_mono)
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .whitespace_nowrap()
-                            .child(h),
-                    )
-                }),
-        )
-        .when_some(description, |d, desc| {
-            d.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(desc),
-            )
-        })
 }
 
 /// Responsive wrapping setting row (`title` + dim `desc` on left, control on right).

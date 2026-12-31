@@ -203,31 +203,47 @@ impl Chord {
         label
     }
 
+    /// Mac menus write modifiers as `⌃⌥⇧⌘` with nothing in between. Everywhere
+    /// else they are words joined by a plus.
     pub fn display(&self, host: Host) -> String {
         let mac = host == Host::Mac;
         let flags = self.on(host).flags;
         let mut label = String::new();
-        for (bit, prefix) in [
-            (PLATFORM, if mac { "⌘+" } else { "Super+" }),
-            (CONTROL, "Ctrl+"),
-            (ALT, if mac { "Option+" } else { "Alt+" }),
-            (SHIFT, "Shift+"),
-        ] {
+        let modifiers = if mac {
+            [(CONTROL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (PLATFORM, "⌘")]
+        } else {
+            [
+                (PLATFORM, "Super+"),
+                (CONTROL, "Ctrl+"),
+                (ALT, "Alt+"),
+                (SHIFT, "Shift+"),
+            ]
+        };
+        for (bit, prefix) in modifiers {
             if flags & bit != 0 {
                 label.push_str(prefix);
             }
         }
-        match self.key.as_str() {
-            "left" => label.push('←'),
-            "right" => label.push('→'),
-            "up" => label.push('↑'),
-            "down" => label.push('↓'),
+        let name = match self.key.as_str() {
+            "left" => "←",
+            "right" => "→",
+            "up" => "↑",
+            "down" => "↓",
+            "enter" if mac => "↩",
+            "backspace" if mac => "⌫",
+            "delete" if mac => "⌦",
+            "delete" => "Del",
+            "escape" => "Esc",
+            "insert" => "Ins",
+            "pageup" => "PgUp",
+            "pagedown" => "PgDn",
             key if key.is_ascii() => {
                 label.push_str(&key[..1].to_ascii_uppercase());
-                label.push_str(&key[1..]);
+                &key[1..]
             }
-            key => label.push_str(key),
-        }
+            key => key,
+        };
+        label.push_str(name);
         label
     }
 

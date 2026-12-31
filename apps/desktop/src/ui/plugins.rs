@@ -92,6 +92,9 @@ enum Readout {
     Bundled(Vec<String>),
 }
 
+/// What the last action came to, or why it was not carried out.
+type Outcome = Result<&'static str, &'static str>;
+
 struct Page {
     snapshot: Snapshot,
     review: Option<activation::Review>,
@@ -100,18 +103,24 @@ struct Page {
     handles: Vec<(Action, FocusHandle)>,
     list: ScrollHandle,
     permissions: ScrollHandle,
-    message: Option<&'static str>,
+    message: Option<Outcome>,
 }
 
 impl Page {
     fn new(
         snapshot: Snapshot,
-        message: Option<&'static str>,
+        message: Option<Outcome>,
         #[cfg(feature = "devtools")] fixture: bool,
         cx: &Context<Desktop>,
     ) -> Rc<Self> {
         let mut handles = Vec::new();
         let mut add = |action| handles.push((action, cx.focus_handle()));
+        // Focus follows the layout: the way back stands before the title,
+        // reading the list again after the actions on it.
+        let nested = snapshot.directory.is_some();
+        if nested {
+            add(Action::Refresh);
+        }
         if snapshot.allows_local() {
             if !snapshot.examples {
                 add(Action::Browse);
@@ -119,7 +128,9 @@ impl Page {
             #[cfg(feature = "devtools")]
             add(Action::Examples);
         }
-        add(Action::Refresh);
+        if !nested {
+            add(Action::Refresh);
+        }
         add(Action::Close);
         #[cfg(feature = "devtools")]
         if offline::available(fixture, &snapshot) {
@@ -130,14 +141,10 @@ impl Page {
         }
         #[cfg(not(feature = "devtools"))]
         let fixture = false;
-        if offline::ordinary(fixture, &snapshot) {
+        let ordinary = offline::ordinary(fixture, &snapshot);
+        if ordinary {
             add(Action::ReviewPackage);
             add(Action::InspectBundled);
-            if snapshot.current().is_some() {
-                add(Action::ReviewPin);
-                add(Action::ReviewUninstall);
-                add(Action::ReviewRevocation);
-            }
         }
         if snapshot.can_filter() {
             add(Action::Tag);
@@ -167,6 +174,11 @@ impl Page {
                 if grant.granted() {
                     add(Action::Change(Change::Revoke(cap)));
                 }
+            }
+            if ordinary {
+                add(Action::ReviewPin);
+                add(Action::ReviewUninstall);
+                add(Action::ReviewRevocation);
             }
         }
         Rc::new(Self {
@@ -438,7 +450,7 @@ impl Desktop {
         let mut message = None;
         if !self.plugin_owner().read(cx).current(mode, old) && action != Action::Refresh {
             // An event may have queued before another window's edit.
-            message = Some("插件或权限已变化，未执行原操作。");
+            message = Some(Err("插件或权限已变化，未执行原操作。"));
             directory = None;
             filters = Filters::default();
             focus = Action::Refresh;
@@ -462,7 +474,7 @@ impl Desktop {
                 Action::ReviewInstall | Action::RevokeInstall => {
                     match self.offline_action(page, action, window, cx) {
                         Ok(()) => return,
-                        Err(problem) => message = Some(problem),
+                        Err(problem) => message = Some(Err(problem)),
                     }
                     focus = Action::Refresh;
                 }
@@ -474,32 +486,32 @@ impl Desktop {
                 | Action::ApproveInstall => {
                     match self.offline_action(page, action, window, cx) {
                         Ok(()) => return,
-                        Err(problem) => message = Some(problem),
+                        Err(problem) => message = Some(Err(problem)),
                     }
                     focus = Action::Refresh;
                 }
                 Action::Preview => match self.preview_configuration(page, window, cx) {
                     Ok(()) => return,
-                    Err(problem) => message = Some(problem),
+                    Err(problem) => message = Some(Err(problem)),
                 },
                 Action::ReviewRun | Action::NextRun | Action::Optional(_) => {
                     match self.review_action(page, action, window, cx) {
                         Ok(()) => return,
-                        Err(problem) => message = Some(problem),
+                        Err(problem) => message = Some(Err(problem)),
                     }
                     focus = Action::Refresh;
                 }
                 Action::ApproveRun => {
                     match self.confirm_run(page, window, cx) {
                         Ok(()) => return,
-                        Err(problem) => message = Some(problem),
+                        Err(problem) => message = Some(Err(problem)),
                     }
                     focus = Action::Refresh;
                 }
                 Action::Confirm(consent) => {
                     match self.confirm_configuration(page, consent, window, cx) {
                         Ok(()) => return,
-                        Err(problem) => message = Some(problem),
+                        Err(problem) => message = Some(Err(problem)),
                     }
                     focus = Action::Refresh;
                 }
@@ -509,7 +521,7 @@ impl Desktop {
                         self.check_contributions(window, cx);
                         return;
                     }
-                    Err(problem) => message = Some(problem),
+                    Err(problem) => message = Some(Err(problem)),
                 },
                 Action::Tag => filters.tag = filters.tag.next(directory.is_some()),
                 Action::Status => filters.status = filters.status.next(directory.is_some()),
@@ -539,9 +551,9 @@ impl Desktop {
                         self.check_script_panel(window, cx);
                     }
                     message = Some(match (changed, change) {
-                        (true, Change::Disable) => "此资料的所有窗口已停用该插件。",
-                        (true, Change::Revoke(_)) => "此资料已撤销该项权限。",
-                        (false, _) => "权限状态已变化，未执行原操作。",
+                        (true, Change::Disable) => Ok("此资料的所有窗口已停用该插件。"),
+                        (true, Change::Revoke(_)) => Ok("此资料已撤销该项权限。"),
+                        (false, _) => Err("权限状态已变化，未执行原操作。"),
                     });
                     focus = Action::Refresh;
                 }
@@ -610,16 +622,11 @@ impl Desktop {
         match stroke.key.as_str() {
             "escape" if !event.is_held => self.plugin_action(&page, Action::Close, window, cx),
             "tab" | "f6" => {
-                let handles = if live {
-                    &page.handles[..]
-                } else {
-                    let start = page
-                        .handles
-                        .iter()
-                        .position(|(key, _)| *key == Action::Refresh)
-                        .unwrap_or(0);
-                    &page.handles[start..start + 2]
-                };
+                let handles: Vec<_> = page
+                    .handles
+                    .iter()
+                    .filter(|(key, _)| live || matches!(key, Action::Refresh | Action::Close))
+                    .collect();
                 let count = handles.len();
                 let current = handles.iter().position(|(_, h)| h.is_focused(window));
                 let next = current.map_or(0, |i| {

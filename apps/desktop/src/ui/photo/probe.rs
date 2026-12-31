@@ -93,16 +93,15 @@ impl Trial {
         Ok(true)
     }
 
-    // Expect the independently specified 480 x 2400 fixture, fixed 36px
-    // title/footer and a 30px batch row after the first open.
+    // Expect the independently specified 480 x 2400 fixture between a 32px
+    // title and a 36px footer. Two photos add no row of their own.
     fn check_scale(&self, window: &Window) -> Result<()> {
         let screen = window.viewport_size();
         let width = f64::from(f32::from(screen.width));
         let height = f64::from(f32::from(screen.height));
         let scale = f64::from(window.scale_factor());
         let ratio = match self.step {
-            Step::Single => (height - 72.) / 2400. * scale,
-            Step::Batch | Step::Reset => (height - 102.) / 2400. * scale,
+            Step::Single | Step::Batch | Step::Reset => (height - 68.) / 2400. * scale,
             Step::Actual => 1.,
             Step::AxZoom => width / 480. * scale * 2f64.powf(0.25),
             Step::Zoom => width / 480. * scale * 2.,
@@ -199,8 +198,8 @@ impl Trial {
             }
             Batch | Actual => {
                 send_key("escape", window, cx)?;
-                // Open, smaller, larger, fit, actual, fit width.
-                for _ in 0..6 {
+                // Smaller, larger, fit, actual, fit width.
+                for _ in 0..5 {
                     send_key("tab", window, cx)?;
                 }
                 if matches!(self.step, Batch) {

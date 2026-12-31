@@ -248,6 +248,68 @@ enum Action {
     Close,
 }
 
+/// Where a control stands in the panel, in reading order. The keyboard moves
+/// in the same order.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Place {
+    Back,
+    Field,
+    Row,
+    Turn,
+    Choice,
+    Aside,
+    Answer,
+    Main,
+    Header,
+}
+
+impl Action {
+    fn place(self) -> Place {
+        use archive::Action as Book;
+        use save::PairAction as Pair;
+        match self {
+            Self::Back | Self::Up | Self::Archive(Book::Back) => Place::Back,
+            Self::CycleAuthMode => Place::Field,
+            Self::Row(_)
+            | Self::Audio(_)
+            | Self::ToggleRelated(_)
+            | Self::Archive(Book::Row(_)) => Place::Row,
+            Self::Previous | Self::Next | Self::Archive(Book::Previous | Book::Next) => Place::Turn,
+            Self::Viewers
+            | Self::ChooseRelated
+            | Self::ChooseAudio
+            | Self::SaveAs
+            | Self::Archive(Book::Browse) => Place::Choice,
+            Self::SwitchAccount | Self::Disconnect | Self::Archive(Book::Pick) => Place::Aside,
+            Self::CheckDirectUrl
+            | Self::Enqueue
+            | Self::Gallery
+            | Self::CancelPlay
+            | Self::Stop
+            | Self::PauseSave
+            | Self::KeepSave
+            | Self::ReviewDiscard
+            | Self::CancelSave
+            | Self::Archive(Book::Exit) => Place::Answer,
+            Self::Pair(Pair::Confirm | Pair::Restore) => Place::Main,
+            Self::Pair(_) => Place::Answer,
+            Self::Check
+            | Self::Approve
+            | Self::ApproveDirectUrl
+            | Self::ApproveRelated
+            | Self::ApproveSplit
+            | Self::ApprovePlaylist
+            | Self::Play
+            | Self::ConfirmSave
+            | Self::ResumeSave
+            | Self::RestoreSave
+            | Self::DiscardSave
+            | Self::Archive(Book::Approve | Book::Preview) => Place::Main,
+            Self::Refresh | Self::Close => Place::Header,
+        }
+    }
+}
+
 fn message(error: Error, english: bool) -> &'static str {
     match (error, english) {
         (Error::Address, false) => "请填写有效的 HTTPS 目录地址。内网请填写 IP 地址和端口。",
@@ -323,7 +385,7 @@ impl Panel {
     }
 
     fn rebuild(&mut self, cx: &Context<Desktop>) -> FocusHandle {
-        let mut controls = Vec::new();
+        let mut controls: Vec<(Action, FocusHandle)> = Vec::new();
         let mut add = |action| controls.push((action, cx.focus_handle()));
         if let Some(browser) = &self.archive {
             browser.controls(|command| add(Action::Archive(command)));
@@ -403,10 +465,21 @@ impl Panel {
             add(Action::Archive(archive::Action::Pick));
         }
         add(Action::Close);
+        controls.sort_by_key(|(action, _)| action.place());
         let focus = if self.editing() {
             self.field.read(cx).focus.clone()
         } else {
-            controls[0].1.clone()
+            // A list starts on its first row. Anything else starts on the way
+            // back or the first answer, never on giving up the session.
+            let at = |wanted: fn(Place) -> bool| {
+                controls
+                    .iter()
+                    .position(|(action, _)| wanted(action.place()))
+            };
+            let first = at(|place| place == Place::Row)
+                .or_else(|| at(|place| place != Place::Aside))
+                .unwrap_or(0);
+            controls[first].1.clone()
         };
         // Each page has fresh handles. A retained accessibility action may
         // never resolve an index against another listing, even after refresh.
@@ -429,6 +502,16 @@ impl Panel {
             .map_or(&fallback, |(_, handle)| handle);
         window.focus(target, cx);
         cx.notify();
+    }
+
+    /// Choosing a mode without an account wipes what was typed for one.
+    fn set_auth_mode(&mut self, mode: AuthMode, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.auth_mode = mode;
+        if !mode.requires_credentials() {
+            self.username.update(cx, |f, cx| f.clear_and_zero(cx));
+            self.password.update(cx, |f, cx| f.clear_and_zero(cx));
+        }
+        self.focus_action(Action::CycleAuthMode, window, cx);
     }
 
     fn selection_changed(
@@ -495,7 +578,10 @@ impl Desktop {
             .unwrap_or_else(|| self.focus.clone())
             .downgrade();
         let appearance = self.appearance;
-        let field = cx.new(|cx| SingleLine::new(Purpose::Source, cx));
+        let field = cx.new(|cx| {
+            let english = appearance.english();
+            SingleLine::new(Purpose::Source { english }, cx)
+        });
         let username = cx.new(|cx| AuthField::new(AuthFieldKind::Username, appearance, cx));
         let password = cx.new(|cx| AuthField::new(AuthFieldKind::Password, appearance, cx));
         let mut panel = Panel {
@@ -564,12 +650,7 @@ impl Desktop {
         match action {
             Action::Close => return,
             Action::CycleAuthMode => {
-                panel.auth_mode = panel.auth_mode.next();
-                if !panel.auth_mode.requires_credentials() {
-                    panel.username.update(cx, |f, cx| f.clear_and_zero(cx));
-                    panel.password.update(cx, |f, cx| f.clear_and_zero(cx));
-                }
-                panel.focus_action(Action::CycleAuthMode, window, cx);
+                panel.set_auth_mode(panel.auth_mode.next(), window, cx);
                 return;
             }
             Action::SwitchAccount => {
@@ -982,12 +1063,14 @@ impl Desktop {
                 let mut handles: Vec<&FocusHandle> = Vec::new();
                 if panel.editing() {
                     handles.push(&field.focus);
-                    if panel.auth_mode.requires_credentials() {
+                }
+                for (action, handle) in panel.controls.iter() {
+                    handles.push(handle);
+                    if *action == Action::CycleAuthMode && cred_fields {
                         handles.push(&username.focus);
                         handles.push(&password.focus);
                     }
                 }
-                handles.extend(panel.controls.iter().map(|(_, h)| h));
                 let n = handles.len();
                 let next = handles
                     .iter()

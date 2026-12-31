@@ -160,7 +160,7 @@ impl Desktop {
         })
         .aria_value(caption.clone());
         Some(
-            kit::style_mono_button(button, false, false, false, t)
+            kit::style_mono_button(button, false, false, t)
                 .flex_none()
                 .flex()
                 .items_center()

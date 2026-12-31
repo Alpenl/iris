@@ -75,14 +75,14 @@ notes-close ControlType.Button 关闭 focus=True""",
 document copy 1 / 2 19
 notes-next ControlType.Button 下一份 focus=True
 document original 2 / 2 12
-notes-originals ControlType.Button 找回原文… focus=True
+notes-originals ControlType.Button 找回原文 focus=True
 dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
 notes-status ControlType.StatusBar 请核对原文。确认后仅将文字另存为通用草稿，原件保留。 observed
 notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True
 notes-back ControlType.Button 返回 focus=True
 document original 2 / 2 12
 retired preview-confirm rejected
-notes-originals ControlType.Button 找回原文… focus=True
+notes-originals ControlType.Button 找回原文 focus=True
 dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
 notes-status ControlType.StatusBar 请核对原文。确认后仅将文字另存为通用草稿，原件保留。 observed
 notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True
@@ -97,7 +97,7 @@ document original 2 / 3 12
 notes-next ControlType.Button 下一份 focus=True
 document recovered 3 / 3 24
 notes-recover ControlType.Button 保存此草稿为作品 available
-notes-originals ControlType.Button 找回原文… focus=True
+notes-originals ControlType.Button 找回原文 focus=True
 dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
 notes-status ControlType.StatusBar 已有找回记录，请核对历史与草稿。 observed
 notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True

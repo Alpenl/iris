@@ -4,9 +4,6 @@ mod labels;
 mod pending;
 #[cfg(test)]
 mod tests;
-mod view;
-
-pub(in crate::ui) use view::summary_card;
 
 use crate::platform::credentials::CredentialVault;
 use iris_app::account::{

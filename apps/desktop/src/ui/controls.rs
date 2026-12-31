@@ -21,6 +21,7 @@ use kit::{Glyph, IconSize};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 const FLOATING_DOCK_MAX_W: f32 = 760.;
+const DOCK_MENU_W: f32 = 260.;
 const VOLUME_TRACK_W: f32 = 54.;
 
 #[derive(Clone, Copy)]
@@ -63,11 +64,19 @@ impl Slider {
     }
 }
 
-/// Platform-symmetric outer horizontal padding shared by Row 0 timeline and Row 1 controls
-/// so left and right edges align to the pixel across dark/light themes and window sizes.
+/// Outer padding of the button row.
 const fn dock_row_pad_x(compact: bool) -> f32 {
-    if compact { 8. } else { 10. }
+    if compact { 4. } else { 8. }
 }
+
+/// The empty margin between a dock button's edge and its icon. The times above
+/// line up with the icons, not with the invisible button frames.
+fn dock_ink(t: kit::ThemeTokens) -> f32 {
+    f32::from((t.control_h_md - t.icon_md) / 2. + t.icon_md / 8.)
+}
+
+/// Text inset of the clickable elapsed time: 2px padding and a 1px focus border.
+const CLOCK_INSET: f32 = 3.;
 
 /// Which controls fit in the dock. The playback menu lists the others, so
 /// both must read the same answer.
@@ -232,6 +241,16 @@ pub(super) fn rate_label(percent: u16) -> String {
     }
 }
 
+/// Hundredths are enough unless the offset was tuned more finely.
+pub(super) fn delay_label(ms: i32) -> String {
+    let seconds = f64::from(ms) / 1000.;
+    match ms {
+        0 => "0.00s".into(),
+        _ if ms % 10 == 0 => format!("{seconds:+.2}s"),
+        _ => format!("{seconds:+.3}s"),
+    }
+}
+
 impl Desktop {
     pub(super) fn progress_drag(&self) -> bool {
         self.timeline.pressing()
@@ -353,23 +372,32 @@ impl Desktop {
                 .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
                 .tooltip(kit::tooltip_view(t, label, None))
                 .child(kit::icons::primary(glyph, IconSize::Md, t)),
-            Button::Audio => kit::style_icon_button(
-                button_el,
-                glyph,
-                false,
-                self.audio_controls.is_open(),
-                false,
-                false,
-                t,
-            )
-            .tooltip(kit::tooltip_view(t, label, None)),
+            Button::Audio => {
+                let open = self.audio_controls.is_open();
+                let lost = self.output_lost();
+                let tip = if lost {
+                    audio::lost_label(a)
+                } else {
+                    a.label("音轨", "Audio")
+                };
+                kit::style_icon_button(
+                    button_el.when(lost, |el| el.aria_description(tip)),
+                    glyph,
+                    false,
+                    open,
+                    false,
+                    t,
+                )
+                .when(lost, |el| el.border_color(t.danger))
+                .when(!open, |el| el.tooltip(kit::tooltip_view(t, tip, None)))
+            }
             Button::Mute => {
                 let tip_text = if silent {
                     a.label("取消静音 · 右键恢复 100%", "Unmute · right-click for 100%")
                 } else {
                     a.label("静音 · 右键恢复 100%", "Mute · right-click for 100%")
                 };
-                kit::style_icon_button(button_el, glyph, false, silent, false, false, t)
+                kit::style_icon_button(button_el, glyph, false, false, false, t)
                     .tooltip(kit::tooltip_view(t, tip_text, None))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -384,11 +412,9 @@ impl Desktop {
                         }),
                     )
             }
-            Button::Screen => {
-                kit::style_icon_button(button_el, glyph, false, false, false, false, t)
-                    .tooltip(kit::tooltip_view(t, label, None))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            }
+            Button::Screen => kit::style_icon_button(button_el, glyph, false, false, false, t)
+                .tooltip(kit::tooltip_view(t, label, None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
         }
     }
 
@@ -459,7 +485,7 @@ impl Desktop {
                 .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
                 .tooltip(kit::tooltip_view(t, reason, None))
         };
-        kit::style_icon_button(base, glyph, false, false, false, !can_step, t)
+        kit::style_icon_button(base, glyph, false, false, !can_step, t)
     }
 
     fn adjust(&mut self, slider: Slider, increase: bool, cx: &mut Context<Self>) {
@@ -981,19 +1007,42 @@ impl Desktop {
         self.input_bar(cx)
     }
 
-    pub(super) fn render_more_overlay(
+    /// The playback menus open in one place, flush with the last dock button.
+    pub(super) fn dock_menu(
         &self,
+        [id, label]: [&'static str; 2],
+        scroll: &kit::MenuScroll,
+        lines: Vec<kit::MenuLine>,
+        dismiss: fn(&mut Self, &mut Window, &mut Context<Self>),
         window: &Window,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        self.more_overlay(window, cx)
-    }
-
-    pub(super) fn render_audio_overlay(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        self.audio_overlay(cx)
+    ) -> impl IntoElement + use<> {
+        let t = self.workspace_appearance(cx).tokens();
+        let compact = self.dock_visibility(window, cx).compact;
+        let (dock, view, gap) = (self.dock.get(), window.viewport_size(), px(8.));
+        let width = px((DOCK_MENU_W * t.ui_scale.max(1.)).round());
+        let right = (view.width - dock.right() + px(dock_row_pad_x(compact)))
+            .min(view.width - width - gap)
+            .max(gap);
+        let bottom = (view.height - dock.top() + gap).max(gap);
+        let height = f32::from(view.height - bottom - gap).max(120.);
+        let weak = cx.weak_entity();
+        kit::menu_backdrop(
+            gpui::SharedString::from(format!("{id}-backdrop")),
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| dismiss(view, window, cx));
+            },
+        )
+        .child(
+            kit::menu_panel(id, width.into(), height, scroll, lines, t)
+                .right(right)
+                .bottom(bottom)
+                .role(Role::Dialog)
+                .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+                .aria_label(label)
+                .font_family(t.font_ui)
+                .text_color(t.text),
+        )
     }
 
     pub(super) fn render_playback_dock(
@@ -1050,6 +1099,7 @@ impl Desktop {
                 })
         };
         let timeline_row_h = super::timeline_height(t);
+        let edge = pad_x + dock_ink(t);
         let timeline = div()
             .id(&self.timeline.focus)
             .h(px(timeline_row_h))
@@ -1058,7 +1108,8 @@ impl Desktop {
             .items_center()
             .gap(t.sp_2)
             .pt(px(2.))
-            .px(px(pad_x))
+            .pl(px(if live { edge } else { edge - CLOCK_INSET }))
+            .pr(px(edge))
             .text_size(t.text_sm)
             .child(clock)
             .when(live && state.duration.is_none(), |v| {
@@ -1175,7 +1226,7 @@ impl Desktop {
             .when(vis.subtitles, |v| v.child(self.subtitle_button(cx)))
             .children(audio)
             .when(vis.speed, |v| v.child(self.speed_button(cx)))
-            .child(self.more_button(cx))
+            .child(self.more_button(window, cx))
             .child(self.button(Button::Screen, window, cx));
 
         // A new load gets a new speed handle. Scope the entire transport subtree
@@ -1197,6 +1248,12 @@ impl Desktop {
             .child(div().flex_1().min_w(px(4.)))
             .child(options);
 
+        let place = self.dock.clone();
+        let measure = move |rows: Vec<Bounds<Pixels>>, _: &mut Window, _: &mut gpui::App| {
+            if let Some(dock) = rows.into_iter().reduce(|a, b| a.union(&b)) {
+                place.set(dock);
+            }
+        };
         if floating {
             // Keep the floating dock card free of `overflow_hidden` so the hover
             // preview card (`seek-preview`) can float cleanly above Row 0.
@@ -1214,6 +1271,7 @@ impl Desktop {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_children_prepainted(measure)
                 .child(timeline)
                 .child(footer);
             div()
@@ -1235,6 +1293,7 @@ impl Desktop {
                 .border_t_1()
                 .border_color(t.line_strong)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_children_prepainted(measure)
                 .child(timeline)
                 .child(footer)
         }
@@ -1257,6 +1316,14 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offset_has_a_sign_and_no_more_digits_than_it_needs() {
+        assert_eq!(
+            [0, 50, -100, -15].map(delay_label),
+            ["0.00s", "+0.05s", "-0.10s", "-0.015s"]
+        );
+    }
 
     #[test]
     fn accessibility_uses_absolute_seconds_and_percent_with_the_advertised_bounds() {

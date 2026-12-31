@@ -1,13 +1,10 @@
 //! Switching, recording, disabling and resetting all require an explicit
 //! confirmation. Never apply the first row of a review on Return in search.
-use super::{Bookmark, Desktop, Item, Page, bindings::review};
-use crate::ui::kit::{
-    self, Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
-    command_button,
-};
+use super::{Bookmark, Desktop, Item, Page, bindings::Review};
+use crate::ui::kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, command_button};
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle, Window, div,
-    prelude::*, px, relative,
+    prelude::*, px, relative, rgba,
 };
 use iris_app::shortcuts::{Chord, Command, Content, Edit, Error, Preview};
 use iris_base::rt::CancelToken;
@@ -26,7 +23,7 @@ pub(super) enum Intent {
         scope: Content,
         add: bool,
     },
-    Review(Preview),
+    Review(Preview, Review),
     FolderSkip(crate::ui::skip::Review),
     Resume(crate::progress::Resolution),
     Transfer(Transfer),
@@ -98,7 +95,7 @@ impl Desktop {
             source,
             apply: matches!(
                 intent,
-                Intent::Review(_)
+                Intent::Review(..)
                     | Intent::FolderSkip(_)
                     | Intent::Resume(_)
                     | Intent::MaintenanceAction(Some(_))
@@ -116,12 +113,12 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let body = review(&self.keymap, &preview, self.appearance);
+        let a = self.appearance;
+        let review = Review::new(&self.keymap, &preview, None, a);
         self.present_prompt(
-            self.appearance
-                .label("预览快捷键更改", "Review shortcut changes"),
-            body,
-            Intent::Review(preview),
+            a.label("预览快捷键更改", "Review shortcut changes"),
+            review.text(a),
+            Intent::Review(preview, review),
             window,
             cx,
         );
@@ -240,7 +237,7 @@ impl Desktop {
             self.apply_folder(review, cx);
             return;
         }
-        if commit && let Intent::Review(preview) = prompt.intent {
+        if commit && let Intent::Review(preview, _) = prompt.intent {
             let gestures = preview.gesture_changes().to_vec();
             status = Some(match self.keymap.confirm(preview) {
                 Ok(()) => {
@@ -370,7 +367,7 @@ impl Desktop {
     pub(super) fn prompt_content(&self, prompt: &Prompt, cx: &Context<Self>) -> AnyElement {
         let a = self.appearance;
         let t = a.tokens();
-        let make_button =
+        let button =
             |id: &'static str, label: &'static str, variant: ButtonVariant, focus: &FocusHandle| {
                 let origin = focus.clone();
                 kit::style_button(
@@ -382,225 +379,113 @@ impl Desktop {
                 )
                 .child(label)
             };
-        let mode_badge = match &prompt.intent {
-            Intent::Record { .. } => Some((a.label("录制中", "Recording"), BadgeTone::Accent)),
-            Intent::Review(_) => {
-                Some((a.label("快捷键预览", "Keymap preview"), BadgeTone::Neutral))
-            }
-            Intent::FolderSkip(_) => {
-                Some((a.label("片头尾规则", "Folder skips"), BadgeTone::Neutral))
-            }
-            Intent::Resume(_) => Some((a.label("续播核对", "Resume check"), BadgeTone::Neutral)),
-            Intent::Transfer(_) => Some((a.label("等待选择", "Waiting"), BadgeTone::Muted)),
-            Intent::ApplyingRepair(_) => Some((a.label("执行中", "Applying"), BadgeTone::Accent)),
-            Intent::Maintenance | Intent::MaintenanceAction(_) => None,
+        let note = match &prompt.intent {
+            Intent::Review(..) => Some(a.label(
+                "键位用于当前窗口，普通资料会保存手势。",
+                "Keys are window-local. Regular profiles save gestures.",
+            )),
+            Intent::FolderSkip(_) => Some(a.label(
+                "同一资料的普通窗口共用此规则。",
+                "Regular windows share this rule.",
+            )),
+            Intent::Resume(_) => Some(a.label(
+                "同一资料中本片的续播位置会更新。",
+                "This updates the resume position for this media in the current profile.",
+            )),
+            _ => None,
         };
-        let hint = prompt.apply.is_some().then(|| match &prompt.intent {
-            Intent::MaintenanceAction(_) => a.label(
-                "上下键滚动，Tab 移至操作按钮，Esc 取消。",
-                "Use ↑ or ↓ to scroll, Tab for actions, Esc to cancel.",
-            ),
-            Intent::Resume(_) => a.label(
-                "Tab 移至确认按钮。同一资料中本片的续播位置会更新。",
-                "Tab to Apply. This updates the resume position for this media in the current profile.",
-            ),
-            Intent::FolderSkip(_) => a.label(
-                "上下键滚动，Tab 移至确认按钮。同一资料的普通窗口共用此规则。",
-                "Use ↑ or ↓ to review. Tab to Apply. Regular windows share this rule.",
-            ),
-            _ => a.label(
-                "上下键滚动，Tab 移至确认按钮。键位用于当前窗口，普通资料会保存手势。",
-                "Use ↑ or ↓ to review. Tab to Apply. Keys are window-local. Regular profiles save gestures.",
-            ),
-        });
-        let applying = matches!(prompt.intent, Intent::ApplyingRepair(_));
-        let cancel_label = if matches!(prompt.intent, Intent::Maintenance) {
-            a.label("返回", "Back")
-        } else {
-            a.label("取消", "Cancel")
-        };
-        let review_body: AnyElement = match &prompt.intent {
-            Intent::Review(_) => {
-                crate::ui::shortcuts::review_document_view(&prompt.body, t).into_any_element()
-            }
-            Intent::Record { .. } => div()
+        let text = || {
+            div()
                 .w_full()
-                .min_h(px(120.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(t.sp_3)
-                .py(px(16.))
-                .child(
-                    div()
-                        .size(px((40. * t.ui_scale).round()))
-                        .rounded(t.r_md)
-                        .bg(t.accent_tint)
-                        .border_1()
-                        .border_color(t.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(kit::icons::render(
-                            Glyph::Command,
-                            IconSize::Lg,
-                            t.accent,
-                            t,
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .line_height(relative(1.5))
-                        .child(prompt.body.clone()),
-                )
-                .child(
-                    kit::hstack(8.)
-                        .child(kit::keycap_hint("Tab", a.label("切换焦点", "Focus"), t))
-                        .child(kit::keycap_hint("Esc", a.label("取消", "Cancel"), t)),
-                )
-                .into_any_element(),
-            _ => div()
-                .w_full()
-                .text_size(t.text_sm)
-                .text_color(t.text)
+                .text_size(t.text_md)
                 .line_height(relative(1.55))
                 .child(prompt.body.clone())
-                .into_any_element(),
         };
+        let body = match &prompt.intent {
+            Intent::Review(_, review) => review.view(a),
+            // The next key press is the answer, so its request takes the stage.
+            Intent::Record { .. } => text().px(px(40.)).py(px(28.)).text_center(),
+            _ => text(),
+        };
+        let applying = matches!(prompt.intent, Intent::ApplyingRepair(_));
+        // Reading text needs a frame only under keyboard focus. It sits outside
+        // the text, which stays aligned with the title. Recording keeps focus
+        // all the time, so there the frame itself lines up.
+        let recording = matches!(prompt.intent, Intent::Record { .. });
         div()
             .id(&prompt.focus)
-            .flex_1()
+            .flex_shrink_1()
             .min_h_0()
+            .p(px(20.))
             .flex()
             .flex_col()
+            .gap(px(14.))
             .child(
-                div()
-                    .w_full()
+                kit::vstack(6.)
                     .flex_none()
-                    .min_h(px((f32::from(t.control_h_md) + 12.).max(40.)))
-                    .px(px(14.))
-                    .py(t.sp_2)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(t.sp_2)
-                    .bg(t.bg)
-                    .border_b_1()
-                    .border_color(t.line)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(t.sp_2)
-                            .child(div().size(px(6.)).flex_none().bg(t.accent))
-                            .child(
-                                kit::ellipsis_text(prompt.title)
-                                    .flex_1()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(t.text_lg)
-                                    .text_color(t.text),
-                            ),
+                        kit::ellipsis_text(prompt.title)
+                            .w_full()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(t.text_lg),
                     )
-                    .when_some(mode_badge, |d, (label, tone)| {
-                        d.child(kit::badge(label, tone, t))
-                    }),
+                    .children(note.map(|note| {
+                        div()
+                            .w_full()
+                            .text_size(t.text_sm)
+                            .line_height(relative(1.5))
+                            .text_color(t.text_dim)
+                            .child(note)
+                    })),
             )
             .child(
                 div()
-                    .flex_1()
+                    .id("palette-review")
+                    .accessibility_id("palette-review")
+                    .role(Role::Document)
+                    .aria_label(prompt.title)
+                    .aria_value(prompt.body.clone())
+                    .track_focus(&prompt.focus)
+                    .track_scroll(&prompt.scroll)
+                    .overflow_y_scroll()
+                    .flex_shrink_1()
                     .min_h_0()
-                    .p(px(14.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .when_some(hint, |v, text| {
-                        v.child(
-                            div()
-                                .flex_none()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .line_height(relative(1.4))
-                                .child(text),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("palette-review")
-                            .accessibility_id("palette-review")
-                            .role(Role::Document)
-                            .aria_label(prompt.title)
-                            .aria_value(prompt.body.clone())
-                            .track_focus(&prompt.focus)
-                            .track_scroll(&prompt.scroll)
-                            .overflow_y_scroll()
-                            .flex_1()
-                            .min_h_0()
-                            .p(px(12.))
-                            .rounded(t.r_md)
-                            .bg(t.bg)
-                            .border_1()
-                            .border_color(t.line)
-                            .focus_visible(move |s| s.border_color(t.accent))
-                            .child(review_body),
-                    ),
+                    .when(!recording, |v| v.mx(px(-9.)))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(t.r_sm)
+                    .border_1()
+                    .border_color(rgba(0))
+                    .focus_visible(move |s| s.border_color(t.line_strong))
+                    .child(body),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(44.))
-                    .flex_none()
-                    .px(px(14.))
-                    .py(t.sp_2)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(t.sp_2)
-                    .bg(t.bg)
-                    .border_t_1()
-                    .border_color(t.line)
-                    .child(
-                        kit::hstack(8.)
-                            .when(!applying, |d| {
-                                d.child(kit::keycap_hint("Esc", cancel_label, t))
-                            })
-                            .when(prompt.apply.is_some(), |d| {
-                                d.child(kit::keycap_hint("Tab", a.label("切换", "Next"), t))
-                            }),
-                    )
-                    .child(
-                        kit::hstack(8.)
-                            .flex_none()
-                            .when(!applying, |v| {
-                                v.child(make_button(
-                                    "palette-cancel",
-                                    cancel_label,
-                                    ButtonVariant::Secondary,
-                                    &prompt.cancel,
-                                ))
-                            })
-                            .when_some(prompt.apply.as_ref(), |v, focus| {
-                                let apply_label = match &prompt.intent {
-                                    Intent::MaintenanceAction(Some(choice)) => {
-                                        choice.label(a.english())
-                                    }
-                                    _ => a.label("确认应用", "Apply"),
-                                };
-                                v.child(make_button(
-                                    "palette-apply",
-                                    apply_label,
-                                    ButtonVariant::Primary,
-                                    focus,
-                                ))
-                            }),
-                    ),
-            )
+            .when(!applying, |v| {
+                let cancel = if matches!(prompt.intent, Intent::Maintenance) {
+                    a.label("返回", "Back")
+                } else {
+                    a.label("取消", "Cancel")
+                };
+                v.child(
+                    kit::hstack(8.)
+                        .flex_none()
+                        .justify_end()
+                        .child(button(
+                            "palette-cancel",
+                            cancel,
+                            ButtonVariant::Secondary,
+                            &prompt.cancel,
+                        ))
+                        .children(prompt.apply.as_ref().map(|focus| {
+                            let apply = match &prompt.intent {
+                                Intent::MaintenanceAction(Some(choice)) => {
+                                    choice.label(a.english())
+                                }
+                                _ => a.label("确认应用", "Apply"),
+                            };
+                            button("palette-apply", apply, ButtonVariant::Primary, focus)
+                        })),
+                )
+            })
             .into_any_element()
     }
 }

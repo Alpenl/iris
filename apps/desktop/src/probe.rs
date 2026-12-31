@@ -325,19 +325,25 @@ impl Probe {
                 send_key("]", window, cx)?;
                 self.stage = Stage::DefaultStep;
             }
-            Stage::DefaultStep if state.speed_percent == 102 => {
+            Stage::DefaultStep if state.speed_percent == 120 => {
                 send_key("backspace", window, cx)?;
                 self.stage = Stage::ResetStep;
             }
             Stage::ResetStep if state.speed_percent == 100 => {
-                println!("iris-probe: default speed 102 reset 100");
+                println!("iris-probe: default speed 120 reset 100");
                 if !macos_probe::press(window, "speed-options")? {
                     return Err("speed options missing");
                 }
                 self.stage = Stage::SelectStep(0);
             }
             Stage::SelectStep(index) => {
-                let steps = ["倍速步长，0.01×", "倍速步长，0.05×", "倍速步长，0.10×"];
+                let steps = [
+                    "倍速步长，0.10×",
+                    "倍速步长，0.25×",
+                    "倍速步长，0.01×",
+                    "倍速步长，0.05×",
+                    "倍速步长，0.10×",
+                ];
                 if !macos_probe::button_updated(window, "speed-step", steps[index])? {
                     window.refresh();
                     return Ok(false);

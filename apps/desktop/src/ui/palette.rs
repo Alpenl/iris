@@ -291,13 +291,13 @@ impl Desktop {
                     } else {
                         self.study_status(cmd, cx)
                     };
-                    result.hint = catalog::extension_hint(
+                    result.advertise(catalog::extension_shortcuts(
                         self.appearance,
                         &self.keymap,
                         cmd,
                         target.content,
                         status,
-                    );
+                    ));
                 }
                 Row {
                     result,

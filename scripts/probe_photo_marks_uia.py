@@ -276,7 +276,7 @@ NOTES = r"""
     }
 
     function Test-Original($recorded) {
-        Choose-Note 'notes-originals' '找回原文…'
+        Choose-Note 'notes-originals' '找回原文'
         $dialog = Get-ProfileDialog '检查未收录的原文和旧修订'
         if ($dialog.Current.AutomationId -cne 'notes-dialog') { throw 'wrong preview' }
         if ($recorded) {
@@ -492,7 +492,7 @@ def validate_notes(pid, stage, output, previous):
         wanted.append(f"{prefix}{revision}")
 
     def preview(recorded):
-        wanted.append(button("notes-originals", "找回原文…"))
+        wanted.append(button("notes-originals", "找回原文"))
         wanted.append("dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden")
         notice("已有找回记录，请核对历史与草稿。" if recorded else "请核对原文。确认后仅将文字另存为通用草稿，原件保留。")
         wanted.append("notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True")

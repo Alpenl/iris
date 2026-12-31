@@ -260,6 +260,14 @@ impl Desktop {
         self.audio_output.model.snapshot.status == OutputStatus::Reselect
     }
 
+    /// The name of the device that has been confirmed to play this item.
+    pub(super) fn output_device(&self, a: kit::Appearance) -> Option<String> {
+        let model = &self.audio_output.model;
+        let live = model.live_device()?;
+        let device = model.snapshot.devices.iter().find(|d| d.choice == live)?;
+        Some(menu::device_label(device, a))
+    }
+
     pub(super) fn show_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(owner) = self.output_owner() else {
             return;
@@ -282,9 +290,7 @@ impl Desktop {
         }
         let mut dialog = Dialog {
             owner,
-            prior: window
-                .focused(cx)
-                .unwrap_or_else(|| self.more.button().clone()),
+            prior: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
             page: Page::Devices,
             controls: Vec::new(),
             rows: Vec::new(),
@@ -547,7 +553,7 @@ impl Desktop {
                 .py(px(5.))
                 .rounded(t.r_md)
                 .border_1()
-                .border_color(if active { t.accent } else { t.line })
+                .border_color(t.line)
                 .bg(if active { t.selected } else { t.bg })
                 .flex()
                 .items_center()
@@ -566,7 +572,7 @@ impl Desktop {
                         .child(icons::render(
                             Glyph::Audio,
                             IconSize::Sm,
-                            if active { t.accent } else { t.text_dim },
+                            if active { t.text } else { t.text_dim },
                             t,
                         ))
                         .child(kit::ellipsis_text(caption).flex_1()),
@@ -581,7 +587,7 @@ impl Desktop {
                 .px(px(8.))
                 .rounded(t.r_sm)
                 .border_1()
-                .border_color(if active { t.accent } else { t.line_strong })
+                .border_color(t.line_strong)
                 .bg(if active { t.selected } else { t.bg })
                 .flex()
                 .items_center()

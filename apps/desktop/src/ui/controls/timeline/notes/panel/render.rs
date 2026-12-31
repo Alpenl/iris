@@ -62,7 +62,7 @@ impl Panel {
                 },
             ),
             Button::Copy => ("marker-copy", a.label("复制", "Copy")),
-            Button::Save => ("marker-save", a.label("另存为…", "Save as…")),
+            Button::Save => ("marker-save", a.label("另存为", "Save as")),
             Button::Retry => ("marker-retry", a.label("追加原标记", "Add pending marker")),
             Button::Discard => (
                 "marker-discard",

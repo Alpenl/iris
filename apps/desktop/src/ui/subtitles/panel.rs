@@ -1,51 +1,113 @@
-use super::layout::Adjustment;
+//! The subtitle menu above the playback dock.
+use super::layout::{Adjustment, Layout};
 use super::{Desktop, Primary, Secondary, SubtitleAction, SubtitleSlot, command_button};
-use crate::ui::kit::{
-    self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, icons,
+use crate::ui::{
+    controls::delay_label,
+    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, MenuLine, MenuScroll},
 };
-use gpui::{
-    Context, FocusHandle, KeyDownEvent, MouseButton, Role, ScrollHandle, Window, div, prelude::*,
-    px, relative,
-};
-use iris_app::{Action, LoadId};
-use std::rc::Rc;
+use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px};
+use iris_app::{Action, LoadId, shortcuts::Command};
+use iris_media::SubtitleSnapshot;
+use std::{cell::Cell, iter, rc::Rc};
 
 pub(super) struct Panel {
     owner: LoadId,
     prior: FocusHandle,
-    handles: Vec<FocusHandle>,
-    scroll: ScrollHandle,
+    rows: Vec<(Item, FocusHandle)>,
+    fold: Cell<Option<Fold>>,
+    scroll: MenuScroll,
 }
 
-#[derive(Clone, Copy)]
+/// The part of the menu that is unfolded. One at a time keeps it short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fold {
+    Second,
+    Style,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
+    Select(SubtitleSlot, Option<u32>),
+    Remove(u32),
     Load(SubtitleSlot),
-    Apply(SubtitleAction),
-    Layout(Adjustment),
+    Fold(Fold),
+    Swap,
+    Reset,
+    Earlier,
+    Later,
     Previous,
     Next,
-    Toggle,
-    Close,
+    Layout(Adjustment),
 }
 
-/// The dialog has a single scrolling surface, so even a short window can
-/// reach the load and close buttons with Tab. Track rows have three buttons.
-fn focused_row(index: usize, tracks: usize) -> usize {
-    let after = 2 + 3 * tracks;
-    match index {
-        0 | 1 => 2,
-        _ if tracks == 0 => 3,
-        _ if index < after => 3 + (index - 2) / 3,
-        _ => {
-            tracks
-                + match index - after {
-                    0..=2 => 3,
-                    3..=5 => 5, // The delay readout occupies its own row.
-                    6 | 7 => 6,
-                    8..=10 => 8, // The layout summary occupies its own row.
-                    11..=13 => 9,
-                    _ => 10,
-                }
+impl Item {
+    /// Every control in the order in which it is drawn.
+    fn all(tracks: &[u32]) -> Vec<Self> {
+        let tracks = || tracks.iter().copied();
+        iter::once(Self::Select(Primary, None))
+            .chain(tracks().flat_map(|id| [Self::Select(Primary, Some(id)), Self::Remove(id)]))
+            .chain([
+                Self::Load(Primary),
+                Self::Fold(Fold::Second),
+                Self::Select(Secondary, None),
+            ])
+            .chain(tracks().map(|id| Self::Select(Secondary, Some(id))))
+            .chain([
+                Self::Load(Secondary),
+                Self::Swap,
+                Self::Reset,
+                Self::Earlier,
+                Self::Later,
+                Self::Previous,
+                Self::Next,
+                Self::Fold(Fold::Style),
+                Self::Layout(Adjustment::Scale(-1)),
+                Self::Layout(Adjustment::Scale(1)),
+                Self::Layout(Adjustment::Follow),
+                Self::Layout(Adjustment::Gap(-1)),
+                Self::Layout(Adjustment::Gap(1)),
+                Self::Layout(Adjustment::Reset),
+            ])
+            .collect()
+    }
+
+    fn id(self) -> SharedString {
+        let slot = |slot| if slot == Primary { "" } else { "second-" };
+        match self {
+            Self::Select(at, None) => format!("subtitle-{}off", slot(at)),
+            Self::Select(at, Some(id)) => format!("subtitle-{}track-{id}", slot(at)),
+            Self::Remove(id) => format!("subtitle-remove-{id}"),
+            Self::Load(at) => format!("subtitle-{}load", slot(at)),
+            Self::Fold(Fold::Second) => "subtitle-second".into(),
+            Self::Fold(Fold::Style) => "subtitle-style".into(),
+            Self::Swap => "subtitle-swap".into(),
+            Self::Reset => "subtitle-reset".into(),
+            Self::Earlier => "subtitle-earlier".into(),
+            Self::Later => "subtitle-later".into(),
+            Self::Previous => "subtitle-previous".into(),
+            Self::Next => "subtitle-next".into(),
+            Self::Layout(Adjustment::Scale(step)) => format!("subtitle-size-{step}"),
+            Self::Layout(Adjustment::Follow) => "subtitle-follow".into(),
+            Self::Layout(Adjustment::Gap(step)) => format!("subtitle-gap-{step}"),
+            Self::Layout(Adjustment::Reset) => "subtitle-style-reset".into(),
+        }
+        .into()
+    }
+
+    fn visible(self, fold: Option<Fold>, snapshot: &SubtitleSnapshot, layout: Layout) -> bool {
+        if snapshot.tracks.is_empty() {
+            return matches!(self, Self::Load(_));
+        }
+        let second = fold == Some(Fold::Second);
+        let style = fold == Some(Fold::Style);
+        match self {
+            Self::Select(Secondary, _) | Self::Load(Secondary) => second,
+            Self::Swap => second && snapshot.selected.iter().any(Option::is_some),
+            Self::Reset => snapshot.delay_ms != 0,
+            Self::Layout(Adjustment::Gap(_)) => style && layout.follow,
+            Self::Layout(Adjustment::Reset) => style && layout != Layout::default(),
+            Self::Layout(_) => style,
+            _ => true,
         }
     }
 }
@@ -56,27 +118,26 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let open = self.subtitles.is_open();
-        let has_active =
-            self.subtitles.visible && self.subtitles.snapshot.selected.iter().any(Option::is_some);
-        kit::style_icon_button(
-            command_button(
-                "subtitle-settings",
-                "外挂字幕与同步",
-                &self.subtitles.settings,
-                cx,
-                move |view, window, cx| view.show_subtitles(owner, window, cx),
-            )
-            .aria_expanded(open),
-            Glyph::Subtitles,
-            false,
-            open || has_active,
-            has_active,
-            false,
-            t,
+        let button = command_button(
+            "subtitle-settings",
+            a.label("外挂字幕与同步", "Subtitles and sync"),
+            &self.subtitles.settings,
+            cx,
+            move |view, window, cx| view.show_subtitles(owner, window, cx),
         )
-        .when(open || has_active, |s| {
-            s.border_color(if open { t.accent } else { t.line_strong })
+        .aria_expanded(open);
+        kit::style_icon_button(button, Glyph::Subtitles, false, open, false, t).when(!open, |v| {
+            v.tooltip(kit::tooltip_view(t, a.label("字幕", "Subtitles"), None))
         })
+    }
+
+    /// Hidden subtitles read as switched off. Choosing a track shows them.
+    fn shown_subtitles(&self) -> [Option<u32>; 2] {
+        if self.subtitles.visible {
+            self.subtitles.snapshot.selected
+        } else {
+            [None; 2]
+        }
     }
 
     pub(in crate::ui) fn show_subtitles(
@@ -93,25 +154,44 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let count = self.subtitles.snapshot.tracks.len();
-        let buttons = if count == 0 { 3 } else { 18 + count * 3 };
-        let panel = Rc::new(Panel {
+        let rows: Vec<_> = Item::all(&self.subtitles.snapshot.tracks)
+            .into_iter()
+            .map(|item| (item, cx.focus_handle()))
+            .collect();
+        let panel = Panel {
             owner,
             prior: window
                 .focused(cx)
                 .unwrap_or_else(|| self.subtitles.settings.clone()),
-            handles: (0..buttons).map(|_| cx.focus_handle()).collect(),
-            scroll: ScrollHandle::new(),
-        });
-        window.focus(&panel.handles[0], cx);
-        self.subtitles.panel = Some(panel);
+            rows,
+            fold: Cell::default(),
+            scroll: MenuScroll::default(),
+        };
+        let current = Item::Select(Primary, self.shown_subtitles()[0]);
+        let shown = || {
+            panel
+                .rows
+                .iter()
+                .filter(|(item, _)| self.offers(*item, None))
+        };
+        if let Some((_, focus)) = shown()
+            .find(|(item, _)| *item == current)
+            .or_else(|| shown().next())
+        {
+            window.focus(focus, cx);
+        }
+        self.subtitles.panel = Some(Rc::new(panel));
         self.message = None;
         cx.notify();
     }
 
+    fn offers(&self, item: Item, fold: Option<Fold>) -> bool {
+        item.visible(fold, &self.subtitles.snapshot, self.subtitles.layout)
+    }
+
     pub(super) fn dismiss_subtitles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.subtitles.panel.take() {
-            if panel.handles.iter().any(|h| h.is_focused(window)) {
+            if panel.rows.iter().any(|(_, focus)| focus.is_focused(window)) {
                 window.focus(&panel.prior, cx);
             }
             cx.notify();
@@ -127,28 +207,32 @@ impl Desktop {
         let Some(panel) = &self.subtitles.panel else {
             return;
         };
-        let key = &event.keystroke;
-        match key.key.as_str() {
-            "escape" => self.dismiss_subtitles(window, cx),
-            "tab" | "up" | "down" | "left" | "right" => {
-                let backwards = matches!(key.key.as_str(), "up" | "left")
-                    || (key.key == "tab" && key.modifiers.shift);
-                let index = panel
-                    .handles
-                    .iter()
-                    .position(|h| h.is_focused(window))
-                    .unwrap_or(0);
-                let n = panel.handles.len();
-                let next = (index + if backwards { n - 1 } else { 1 }) % n;
-                panel
-                    .scroll
-                    .scroll_to_item(focused_row(next, self.subtitles.snapshot.tracks.len()));
-                window.focus(&panel.handles[next], cx);
+        if event.keystroke.key == "escape" {
+            self.dismiss_subtitles(window, cx);
+        } else {
+            let fold = panel.fold.get();
+            let rows: Vec<_> = panel
+                .rows
+                .iter()
+                .filter(|(item, _)| self.offers(*item, fold))
+                .map(|(_, focus)| focus)
+                .collect();
+            if !kit::menu_step(&rows, &event.keystroke, window, cx) {
+                return;
             }
-            _ => return,
+            cx.notify();
         }
         window.prevent_default();
         cx.stop_propagation();
+    }
+
+    /// A button that is about to go away hands the focus to its neighbour.
+    fn focus_subtitle_item(&self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.subtitles.panel
+            && let Some((_, focus)) = panel.rows.iter().find(|(row, _)| *row == item)
+        {
+            window.focus(focus, cx);
+        }
     }
 
     fn subtitle_item(
@@ -158,12 +242,25 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match item {
-            Item::Close => self.dismiss_subtitles(window, cx),
-            Item::Toggle => self.toggle_subtitles(cx),
+        let action = match item {
+            Item::Load(slot) => {
+                self.dismiss_subtitles(window, cx);
+                return self.choose_subtitle(owner, slot, window, cx);
+            }
+            Item::Fold(fold) => {
+                if let Some(panel) = &self.subtitles.panel {
+                    let closed = panel.fold.get() != Some(fold);
+                    panel.fold.set(closed.then_some(fold));
+                }
+                return cx.notify();
+            }
             Item::Layout(adjustment) => {
+                if adjustment == Adjustment::Reset {
+                    let next = Item::Layout(Adjustment::Follow);
+                    self.focus_subtitle_item(next, window, cx);
+                }
                 self.subtitles.layout.adjust(adjustment);
-                cx.notify();
+                return cx.notify();
             }
             Item::Previous | Item::Next => {
                 let snapshot = &self.subtitles.snapshot;
@@ -171,608 +268,373 @@ impl Desktop {
                     Item::Previous => snapshot.previous,
                     _ => snapshot.next,
                 };
-                self.dismiss_subtitles(window, cx);
+                let duration = self.player.state().duration;
                 if let Some(time) = target
-                    && self
-                        .player
-                        .state()
-                        .duration
-                        .is_some_and(|duration| time < duration)
+                    && duration.is_some_and(|duration| time < duration)
                 {
                     self.perform(Action::Seek(time), cx);
                 } else {
                     self.message = Some("当前方向没有可跳转的字幕");
                     cx.notify();
                 }
+                return;
             }
-            Item::Load(slot) => {
-                self.dismiss_subtitles(window, cx);
-                self.choose_subtitle(owner, slot, window, cx);
-            }
-            Item::Apply(action) => {
-                // A selection made while a file is being read wins over
-                // the outstanding drop, even if it lands in the other slot.
-                if matches!(action, SubtitleAction::Select(..) | SubtitleAction::Swap) {
-                    self.cancel_subtitle_read();
+            // A selection made while a file is being read wins over the
+            // outstanding drop, even if it lands in the other slot.
+            Item::Select(slot, id) => {
+                self.cancel_subtitle_read();
+                if id.is_some() {
+                    self.subtitles.visible = true;
                 }
-                self.perform(Action::Subtitle(action), cx);
+                SubtitleAction::Select(slot, id)
             }
-        }
+            Item::Swap => {
+                self.cancel_subtitle_read();
+                SubtitleAction::Swap
+            }
+            Item::Remove(id) => SubtitleAction::Remove(id),
+            Item::Earlier => SubtitleAction::DelayByMs(-100),
+            Item::Later => SubtitleAction::DelayByMs(100),
+            Item::Reset => {
+                self.focus_subtitle_item(Item::Later, window, cx);
+                SubtitleAction::ResetDelay
+            }
+        };
+        self.perform(Action::Subtitle(action), cx);
     }
 
     pub(in crate::ui) fn subtitle_overlay(
         &self,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
+        const INDENT: gpui::Pixels = px(24.);
         let panel = self.subtitles.panel.as_ref()?;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let snapshot = &self.subtitles.snapshot;
         let layout = self.subtitles.layout;
-        let scale = t.ui_scale.max(1.);
-        let live_backdrop = Rc::clone(panel);
-        let button = |index: usize, item: Item, label: &'static str, selected: bool| {
+        let fold = panel.fold.get();
+        let shown = self.shown_subtitles();
+        let control = |item: Item, label: String| {
+            let (_, focus) = panel
+                .rows
+                .iter()
+                .find(|(row, _)| *row == item && self.offers(item, fold))?;
             let live = Rc::clone(panel);
-            let accessible = match item {
-                Item::Apply(SubtitleAction::Select(_, Some(id)) | SubtitleAction::Remove(id)) => {
-                    format!("字幕 {id} · {label}")
+            let button = command_button(item.id(), label, focus, cx, move |view, window, cx| {
+                if view.subtitle_owner() == Some(live.owner)
+                    && view
+                        .subtitles
+                        .panel
+                        .as_ref()
+                        .is_some_and(|now| Rc::ptr_eq(now, &live))
+                {
+                    view.subtitle_item(item, live.owner, window, cx);
                 }
-                _ => label.to_owned(),
+            });
+            Some((focus.is_focused(window), button))
+        };
+        let rule = || (false, kit::menu_divider(t).into_any_element());
+        let colon = a.label("：", ": ");
+        let off = a.label("关闭", "Off");
+        let second = a.label("副字幕", "Secondary");
+        let name = |id: u32| {
+            let song = snapshot.song.as_ref();
+            let kind = if song.is_some_and(|song| song.embedded == Some(id)) {
+                a.label("内嵌", "Embedded")
+            } else {
+                a.label("字幕", "Subtitle")
             };
-            let base = command_button(
-                format!("subtitle-option-{index}"),
-                accessible,
-                &panel.handles[index],
-                cx,
-                move |view, window, cx| {
-                    if view.subtitle_owner() == Some(live.owner)
-                        && view
-                            .subtitles
-                            .panel
-                            .as_ref()
-                            .is_some_and(|now| Rc::ptr_eq(now, &live))
-                    {
-                        view.subtitle_item(item, live.owner, window, cx);
-                    }
-                },
-            )
-            .when(
-                matches!(item, Item::Apply(SubtitleAction::Select(_, Some(_)))),
-                |v| v.aria_selected(selected),
+            format!("{kind} {id}")
+        };
+        let load = |slot: SubtitleSlot| {
+            let (label, key) = match slot {
+                Primary => (
+                    a.label("加载字幕文件", "Load subtitle file"),
+                    self.key_hint(Command::LoadSubtitle),
+                ),
+                Secondary => (a.label("加载副字幕文件", "Load secondary file"), None),
+            };
+            let (focused, button) = control(Item::Load(slot), label.to_owned())?;
+            let line = kit::menu_line(button, t)
+                .when(fold.is_some() && slot == Secondary, |v| v.pl(INDENT))
+                .child(kit::menu_label(Glyph::Plus, label, t))
+                .when_some(key, |v, key| v.child(kit::menu_value(key, t)));
+            Some((focused, line.into_any_element()))
+        };
+        let stepper = |id: &'static str,
+                       title: &'static str,
+                       value: String,
+                       reset: Option<Item>,
+                       [less, more]: [(Item, &'static str); 2]| {
+            let (at_less, less) = control(less.0, less.1.to_owned())?;
+            let (at_more, more) = control(more.0, more.1.to_owned())?;
+            let word = a.label("还原", "Reset");
+            let reset = reset.and_then(|item| control(item, format!("{word}{colon}{title}")));
+            let at_reset = reset.as_ref().is_some_and(|(focused, _)| *focused);
+            let line = kit::menu_stepper(
+                id,
+                title,
+                value,
+                reset.map(|(_, button)| kit::menu_reset(button, word, t)),
+                [less, more],
+                t,
             );
-            match item {
-                Item::Load(_) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                    t,
-                )
-                .flex_1()
-                .min_w_0()
-                .child(icons::render(Glyph::Plus, IconSize::Sm, t.accent, t))
-                .child(kit::ellipsis_text(label)),
-                Item::Apply(SubtitleAction::Select(_, Some(_))) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Xs).selected(selected),
-                    t,
-                )
-                .when(selected, |d| {
-                    d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
-                })
-                .child(label),
-                Item::Apply(SubtitleAction::Remove(_)) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Xs),
-                    t,
-                )
-                .child(label),
-                Item::Apply(SubtitleAction::DelayByMs(delta)) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                    t,
-                )
-                .flex_1()
-                .min_w_0()
-                .font_family(t.font_mono)
-                .child(icons::render(
-                    if delta < 0 { Glyph::Minus } else { Glyph::Plus },
-                    IconSize::Sm,
-                    t.text_dim,
-                    t,
-                ))
-                .child(kit::ellipsis_text(label)),
-                Item::Apply(SubtitleAction::ResetDelay) | Item::Layout(Adjustment::Reset) => {
-                    kit::style_button(
-                        base,
-                        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm),
-                        t,
-                    )
-                    .child(kit::icon_on_ghost(
-                        Glyph::Restore,
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    ))
-                    .child(label)
-                }
-                Item::Previous => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                    t,
-                )
-                .flex_1()
-                .min_w_0()
-                .child(icons::render(Glyph::Prev, IconSize::Sm, t.text_dim, t))
-                .child(kit::ellipsis_text(label)),
-                Item::Next => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                    t,
-                )
-                .flex_1()
-                .min_w_0()
-                .child(kit::ellipsis_text(label))
-                .child(icons::render(Glyph::Next, IconSize::Sm, t.text_dim, t)),
-                Item::Layout(Adjustment::Follow) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Sm).selected(layout.follow),
-                    t,
-                )
-                .flex_1()
-                .min_w_0()
-                .child(kit::ellipsis_text(label)),
-                Item::Layout(Adjustment::Gap(delta) | Adjustment::Scale(delta)) => {
-                    kit::style_button(
-                        base,
-                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                        t,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .child(icons::render(
-                        if delta < 0 { Glyph::Minus } else { Glyph::Plus },
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    ))
-                    .child(kit::ellipsis_text(label))
-                }
-                Item::Apply(SubtitleAction::Swap | SubtitleAction::Select(_, None)) => {
-                    kit::style_button(
-                        base,
-                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Xs),
-                        t,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .child(kit::ellipsis_text(label))
-                }
-                Item::Toggle => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm)
-                        .selected(!self.subtitles.visible)
-                        .accent_when_selected(true),
-                    t,
-                )
-                .child(icons::render(
-                    Glyph::Subtitles,
-                    IconSize::Sm,
-                    if self.subtitles.visible {
-                        t.accent
-                    } else {
-                        t.text_dim
-                    },
-                    t,
-                ))
-                .child(label),
-                Item::Close | Item::Apply(SubtitleAction::Attach(_)) => kit::style_button(
-                    base,
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                    t,
-                )
-                .child(label),
-            }
+            Some((at_less || at_more || at_reset, line.into_any_element()))
         };
-        let row = || {
-            div()
-                .w_full()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap(t.sp_1)
-                .px(t.sp_3)
-                .py(px(3.))
-        };
-        let after = 2 + 3 * snapshot.tracks.len();
-        let delay_secs = f64::from(snapshot.delay_ms) / 1000.;
-        let delay = format!("字幕延迟 {delay_secs:+.2} 秒");
-        let delay_badge = format!("{delay_secs:+.2}s");
-        let placement = if layout.follow {
-            format!("副轨跟随主轨，间距 {}%", layout.gap)
-        } else {
-            "副轨置顶".to_owned()
-        };
-        let style = format!("{placement}，字号 {:.1}×", layout.scale());
-        Some(
-            kit::modal_backdrop("subtitle-backdrop", px(0.), t)
-                .on_pinch(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, _, window, cx| {
-                        if view.subtitle_owner() == Some(live_backdrop.owner)
-                            && view
-                                .subtitles
-                                .panel
-                                .as_ref()
-                                .is_some_and(|now| Rc::ptr_eq(now, &live_backdrop))
-                        {
-                            view.dismiss_subtitles(window, cx);
-                        }
-                        cx.stop_propagation();
-                    }),
+        let mut lines: Vec<MenuLine> = Vec::new();
+
+        if snapshot.tracks.is_empty() {
+            let note = kit::vstack(1.)
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_color(t.text_dim)
+                        .child(a.label("还没有外挂字幕", "No external subtitles")),
                 )
                 .child(
                     div()
-                        .id("subtitle-dialog")
-                        .role(Role::Dialog)
-                        .aria_label("外挂字幕与同步")
-                        .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                        .flex()
-                        .flex_col()
-                        .w(px((388. * scale).round()))
-                        .max_w(relative(0.96))
-                        .max_h(relative(0.92))
-                        .overflow_y_scroll()
-                        .track_scroll(&panel.scroll)
-                        .rounded(t.r_lg)
-                        .bg(t.surface_raised)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .shadow(t.elevation_shadow())
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .font_family(t.font_ui)
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        // Child 0: header (kept in sync with focused_row indices)
-                        .child(kit::panel_header(
-                            "外挂字幕与同步",
-                            None,
-                            Some(kit::keycap("Esc", t).into_any_element()),
-                            t,
-                        ))
-                        // Child 1: drag-and-drop zone hint
-                        .child(
-                            div()
-                                .w_full()
-                                .flex_none()
-                                .px(t.sp_3)
-                                .pt(t.sp_2)
-                                .pb(px(2.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .child(icons::render(
-                                    Glyph::Subtitles,
-                                    IconSize::Sm,
-                                    t.text_faint,
-                                    t,
-                                ))
-                                .child("上半区拖入副字幕，下半区拖入主字幕"),
-                        )
-                        // Child 2: primary & secondary load buttons
-                        .child(
-                            row()
-                                .py(t.sp_1)
-                                .gap(t.sp_2)
-                                .child(button(0, Item::Load(Primary), "加载主字幕", false))
-                                .child(button(1, Item::Load(Secondary), "加载副字幕", false)),
-                        )
-                        .when(!snapshot.tracks.is_empty(), |v| {
-                            // Children 3..3+tracks: per-track rows
-                            v.children(snapshot.tracks.iter().enumerate().map(|(i, &id)| {
-                                let n = 2 + 3 * i;
-                                let is_primary = snapshot.selected[0] == Some(id);
-                                let is_secondary = snapshot.selected[1] == Some(id);
-                                let active_any = is_primary || is_secondary;
-                                let title = if snapshot
-                                    .song
-                                    .as_ref()
-                                    .is_some_and(|song| song.embedded == Some(id))
-                                {
-                                    format!("内嵌 {id}")
-                                } else {
-                                    format!("字幕 {id}")
-                                };
-                                div().w_full().flex_none().px(t.sp_3).py(px(2.)).child(
-                                    div()
-                                        .w_full()
-                                        .min_h(t.row_h + px(4.))
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded(t.r_sm)
-                                        .bg(if active_any { t.selected } else { t.bg })
-                                        .border_1()
-                                        .border_color(if active_any { t.accent } else { t.line })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(t.sp_1)
-                                        .child(
-                                            kit::hstack(6.)
-                                                .flex_1()
-                                                .min_w_0()
-                                                .when(active_any, |d| {
-                                                    d.child(
-                                                        div().flex_none().size(px(6.)).bg(t.accent),
-                                                    )
-                                                })
-                                                .child(
-                                                    kit::ellipsis_text(title)
-                                                        .flex_1()
-                                                        .text_size(t.text_sm)
-                                                        .text_color(if active_any {
-                                                            t.text
-                                                        } else {
-                                                            t.text_muted
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            kit::hstack(4.)
-                                                .flex_none()
-                                                .child(button(
-                                                    n,
-                                                    Item::Apply(SubtitleAction::Select(
-                                                        Primary,
-                                                        Some(id),
-                                                    )),
-                                                    "设为主轨",
-                                                    is_primary,
-                                                ))
-                                                .child(button(
-                                                    n + 1,
-                                                    Item::Apply(SubtitleAction::Select(
-                                                        Secondary,
-                                                        Some(id),
-                                                    )),
-                                                    "设为副轨",
-                                                    is_secondary,
-                                                ))
-                                                .child(button(
-                                                    n + 2,
-                                                    Item::Apply(SubtitleAction::Remove(id)),
-                                                    "卸载",
-                                                    false,
-                                                )),
-                                        ),
-                                )
-                            }))
-                            // Child 3+tracks: swap & clear actions
-                            .child(
-                                row()
-                                    .mt(t.sp_1)
-                                    .pt(t.sp_2)
-                                    .border_t_1()
-                                    .border_color(t.line)
-                                    .child(button(
-                                        after,
-                                        Item::Apply(SubtitleAction::Swap),
-                                        "主副互换",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 1,
-                                        Item::Apply(SubtitleAction::Select(Primary, None)),
-                                        "关闭主轨",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 2,
-                                        Item::Apply(SubtitleAction::Select(Secondary, None)),
-                                        "关闭副轨",
-                                        false,
-                                    )),
-                            )
-                            // Child 4+tracks: delay status readout
-                            .child(
-                                div()
-                                    .id("subtitle-delay")
-                                    .role(Role::Status)
-                                    .aria_label(delay)
-                                    .w_full()
-                                    .flex_none()
-                                    .mt(t.sp_1)
-                                    .px(t.sp_3)
-                                    .pt(t.sp_2)
-                                    .pb(px(2.))
-                                    .border_t_1()
-                                    .border_color(t.line)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(t.sp_2)
-                                    .child(
-                                        div()
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_dim)
-                                            .child("时间偏移"),
-                                    )
-                                    .child(kit::badge(
-                                        delay_badge,
-                                        if snapshot.delay_ms != 0 {
-                                            BadgeTone::Accent
-                                        } else {
-                                            BadgeTone::Neutral
-                                        },
-                                        t,
-                                    )),
-                            )
-                            // Child 5+tracks: delay stepper buttons
-                            .child(
-                                row()
-                                    .child(button(
-                                        after + 3,
-                                        Item::Apply(SubtitleAction::DelayByMs(-100)),
-                                        "提前 0.1 秒",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 4,
-                                        Item::Apply(SubtitleAction::ResetDelay),
-                                        "重置",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 5,
-                                        Item::Apply(SubtitleAction::DelayByMs(100)),
-                                        "延后 0.1 秒",
-                                        false,
-                                    )),
-                            )
-                            // Child 6+tracks: cue seek buttons
-                            .child(
-                                row()
-                                    .gap(t.sp_2)
-                                    .child(button(after + 6, Item::Previous, "上一句", false))
-                                    .child(button(after + 7, Item::Next, "下一句", false)),
-                            )
-                            // Child 7+tracks: style status readout
-                            .child(
-                                div()
-                                    .id("subtitle-style")
-                                    .role(Role::Status)
-                                    .aria_label(style.clone())
-                                    .w_full()
-                                    .flex_none()
-                                    .mt(t.sp_1)
-                                    .px(t.sp_3)
-                                    .pt(t.sp_2)
-                                    .pb(px(2.))
-                                    .border_t_1()
-                                    .border_color(t.line)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(t.sp_2)
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_dim)
-                                            .child("字幕样式"),
-                                    )
-                                    .child(
-                                        kit::ellipsis_text(style)
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_muted),
-                                    ),
-                            )
-                            // Child 8+tracks: placement & gap buttons
-                            .child(
-                                row()
-                                    .child(button(
-                                        after + 8,
-                                        Item::Layout(Adjustment::Gap(-1)),
-                                        "减小间距",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 9,
-                                        Item::Layout(Adjustment::Follow),
-                                        if layout.follow {
-                                            "副轨置顶"
-                                        } else {
-                                            "跟随主轨"
-                                        },
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 10,
-                                        Item::Layout(Adjustment::Gap(1)),
-                                        "增大间距",
-                                        false,
-                                    )),
-                            )
-                            // Child 9+tracks: scale & reset buttons
-                            .child(
-                                row()
-                                    .child(button(
-                                        after + 11,
-                                        Item::Layout(Adjustment::Scale(-1)),
-                                        "缩小字号",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 12,
-                                        Item::Layout(Adjustment::Reset),
-                                        "重置样式",
-                                        false,
-                                    ))
-                                    .child(button(
-                                        after + 13,
-                                        Item::Layout(Adjustment::Scale(1)),
-                                        "放大字号",
-                                        false,
-                                    )),
-                            )
-                        })
-                        // Final child (3 when empty, 10+tracks when populated): separated footer
-                        .child(
-                            div()
-                                .w_full()
-                                .flex_none()
-                                .mt(t.sp_2)
-                                .px(t.sp_3)
-                                .py(t.sp_2)
-                                .bg(t.bg)
-                                .border_t_1()
-                                .border_color(t.line)
-                                .flex()
-                                .items_center()
-                                .when(!snapshot.tracks.is_empty(), |d| d.justify_between())
-                                .when(snapshot.tracks.is_empty(), |d| d.justify_end())
-                                .gap(t.sp_2)
-                                .when(!snapshot.tracks.is_empty(), |row| {
-                                    row.child(button(
-                                        after + 14,
-                                        Item::Toggle,
-                                        if self.subtitles.visible {
-                                            "隐藏字幕"
-                                        } else {
-                                            "显示字幕"
-                                        },
-                                        false,
-                                    ))
-                                })
-                                .child(button(panel.handles.len() - 1, Item::Close, "关闭", false)),
-                        ),
+                        .text_size(t.text_xs)
+                        .text_color(t.text_faint)
+                        .child(a.label(
+                            "把文件拖进画面也能加载，上半边为副字幕",
+                            "You can also drop a file on the picture. The top half is for the secondary.",
+                        )),
+                );
+            let note = kit::menu_group(t).py(px(5.)).child(note);
+            lines.push((false, note.into_any_element()));
+        }
+        for id in iter::once(None).chain(snapshot.tracks.iter().copied().map(Some)) {
+            let label = id.map_or_else(|| off.to_owned(), name);
+            let full = format!("{}{colon}{label}", a.label("主字幕", "Primary"));
+            let Some((focused, button)) = control(Item::Select(Primary, id), full) else {
+                continue;
+            };
+            let choice = kit::menu_choice(button, label, shown[0] == id, t);
+            let remove = id.and_then(|id| {
+                let label = format!("{} {}", a.label("卸载", "Unload"), name(id));
+                let (focused, button) = control(Item::Remove(id), label.clone())?;
+                let tip = kit::tooltip_view(t, label, None);
+                let glyph = Glyph::Close;
+                let button = kit::style_icon_button(button, glyph, true, false, false, t);
+                Some((focused, button.tooltip(tip)))
+            });
+            lines.push(match remove {
+                Some((removing, remove)) => {
+                    let line = kit::hstack(2.)
+                        .flex_none()
+                        .w_full()
+                        .child(choice.flex_1().min_w(px(0.)))
+                        .child(remove);
+                    (focused || removing, line.into_any_element())
+                }
+                None => (focused, choice.into_any_element()),
+            });
+        }
+        lines.extend(load(Primary));
+
+        let value = shown[1].map_or_else(|| off.to_owned(), name);
+        let label = format!("{second}{colon}{value}");
+        if let Some((focused, button)) = control(Item::Fold(Fold::Second), label) {
+            lines.push(rule());
+            let value = div()
+                .flex_none()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(value);
+            let line = kit::menu_fold(button, second, fold == Some(Fold::Second), Some(value), t);
+            lines.push((focused, line.into_any_element()));
+        }
+        for id in iter::once(None).chain(snapshot.tracks.iter().copied().map(Some)) {
+            let label = id.map_or_else(|| off.to_owned(), name);
+            let full = format!("{second}{colon}{label}");
+            lines.extend(
+                control(Item::Select(Secondary, id), full).map(|(focused, button)| {
+                    let line = kit::menu_choice(button, label, shown[1] == id, t).pl(INDENT);
+                    (focused, line.into_any_element())
+                }),
+            );
+        }
+        lines.extend(load(Secondary));
+        let swap = a.label("与主字幕互换", "Swap with primary");
+        lines.extend(
+            control(Item::Swap, swap.to_owned()).map(|(focused, button)| {
+                let line = kit::menu_line(button, t)
+                    .pl(INDENT)
+                    .child(kit::ellipsis_text(swap));
+                (focused, line.into_any_element())
+            }),
+        );
+
+        lines.extend(stepper(
+            "subtitle-delay",
+            a.label("时间偏移", "Timing"),
+            delay_label(snapshot.delay_ms),
+            Some(Item::Reset),
+            [
+                (Item::Earlier, a.label("提前 0.1 秒", "0.1 seconds earlier")),
+                (Item::Later, a.label("延后 0.1 秒", "0.1 seconds later")),
+            ],
+        ));
+        let previous = a.label("上一句", "Previous line");
+        let next = a.label("下一句", "Next line");
+        if let Some(((at_previous, before), (at_next, after))) =
+            control(Item::Previous, previous.to_owned()).zip(control(Item::Next, next.to_owned()))
+        {
+            let style = ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm);
+            let line = kit::menu_group(t)
+                .py(px(3.))
+                .gap(px(6.))
+                .child(kit::style_button(before, style, t).flex_1().child(previous))
+                .child(kit::style_button(after, style, t).flex_1().child(next));
+            lines.push((at_previous || at_next, line.into_any_element()));
+        }
+
+        let style = a.label("字幕样式", "Subtitle style");
+        if let Some((focused, button)) = control(Item::Fold(Fold::Style), style.to_owned()) {
+            lines.push(rule());
+            let line = kit::menu_fold(button, style, fold == Some(Fold::Style), None, t);
+            lines.push((focused, line.into_any_element()));
+        }
+        lines.extend(stepper(
+            "subtitle-size",
+            a.label("大小", "Size"),
+            format!("{:.0}%", layout.scale() * 100.),
+            None,
+            [
+                (
+                    Item::Layout(Adjustment::Scale(-1)),
+                    a.label("缩小字幕", "Smaller subtitles"),
                 ),
-        )
+                (
+                    Item::Layout(Adjustment::Scale(1)),
+                    a.label("放大字幕", "Larger subtitles"),
+                ),
+            ],
+        ));
+        let follow = a.label("副字幕跟着主字幕", "Secondary follows primary");
+        let label = format!(
+            "{follow}{colon}{}",
+            if layout.follow {
+                a.label("开", "on")
+            } else {
+                a.label("关", "off")
+            }
+        );
+        lines.extend(
+            control(Item::Layout(Adjustment::Follow), label).map(|(focused, button)| {
+                let line = kit::menu_switch(button, follow, None, layout.follow, t);
+                (focused, line.into_any_element())
+            }),
+        );
+        lines.extend(stepper(
+            "subtitle-gap",
+            a.label("间距", "Gap"),
+            format!("{}%", layout.gap),
+            None,
+            [
+                (
+                    Item::Layout(Adjustment::Gap(-1)),
+                    a.label("减小间距", "Smaller gap"),
+                ),
+                (
+                    Item::Layout(Adjustment::Gap(1)),
+                    a.label("增大间距", "Larger gap"),
+                ),
+            ],
+        ));
+        let reset = a.label("还原样式", "Reset style");
+        lines.extend(
+            control(Item::Layout(Adjustment::Reset), reset.to_owned()).map(|(focused, button)| {
+                let line = kit::menu_line(button, t)
+                    .text_color(t.text_muted)
+                    .child(kit::ellipsis_text(reset));
+                (focused, line.into_any_element())
+            }),
+        );
+
+        Some(self.dock_menu(
+            [
+                "subtitle-panel",
+                a.label("外挂字幕与同步", "Subtitles and sync"),
+            ],
+            &panel.scroll,
+            lines,
+            Self::dismiss_subtitles,
+            window,
+            cx,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::focused_row;
+    use super::*;
+    use std::collections::HashSet;
+
+    fn visible(snapshot: &SubtitleSnapshot, fold: Option<Fold>, layout: Layout) -> Vec<Item> {
+        Item::all(&snapshot.tracks)
+            .into_iter()
+            .filter(|item| item.visible(fold, snapshot, layout))
+            .collect()
+    }
 
     #[test]
-    fn tab_reaches_every_visible_row_in_short_windows() {
-        assert_eq!([0, 1, 2].map(|index| focused_row(index, 0)), [2, 2, 3]);
-        for tracks in 1..=8 {
-            let after = 2 + 3 * tracks;
-            assert_eq!(focused_row(2, tracks), 3);
-            assert_eq!(focused_row(after - 1, tracks), 2 + tracks);
-            assert_eq!(focused_row(after, tracks), 3 + tracks);
-            assert_eq!(focused_row(after + 5, tracks), 5 + tracks);
-            assert_eq!(focused_row(after + 7, tracks), 6 + tracks);
-            assert_eq!(focused_row(after + 8, tracks), 8 + tracks);
-            assert_eq!(focused_row(after + 13, tracks), 9 + tracks);
-            assert_eq!(focused_row(after + 14, tracks), 10 + tracks);
-            assert_eq!(focused_row(after + 15, tracks), 10 + tracks);
+    fn an_empty_menu_only_loads_files() {
+        let empty = SubtitleSnapshot::default();
+        for fold in [None, Some(Fold::Second), Some(Fold::Style)] {
+            assert_eq!(
+                visible(&empty, fold, Layout::default()),
+                [Item::Load(Primary), Item::Load(Secondary)]
+            );
         }
+    }
+
+    #[test]
+    fn a_fold_only_adds_its_own_rows() {
+        let snapshot = SubtitleSnapshot {
+            tracks: vec![3, 7],
+            selected: [Some(3), None],
+            ..SubtitleSnapshot::default()
+        };
+        let layout = Layout::default();
+        let closed = visible(&snapshot, None, layout);
+        assert!(!closed.contains(&Item::Load(Secondary)));
+        assert!(!closed.contains(&Item::Reset));
+        for (fold, added) in [
+            (
+                Fold::Second,
+                vec![
+                    Item::Select(Secondary, None),
+                    Item::Select(Secondary, Some(3)),
+                    Item::Select(Secondary, Some(7)),
+                    Item::Load(Secondary),
+                    Item::Swap,
+                ],
+            ),
+            (
+                Fold::Style,
+                vec![
+                    Item::Layout(Adjustment::Scale(-1)),
+                    Item::Layout(Adjustment::Scale(1)),
+                    Item::Layout(Adjustment::Follow),
+                ],
+            ),
+        ] {
+            let open = visible(&snapshot, Some(fold), layout);
+            let start = open.iter().position(|item| *item == Item::Fold(fold));
+            let start = start.expect("the fold keeps its own row") + 1;
+            assert_eq!(open[start..start + added.len()], added);
+            assert_eq!(open.len(), closed.len() + added.len());
+        }
+    }
+
+    #[test]
+    fn every_control_has_its_own_identity() {
+        let items = Item::all(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let ids: HashSet<_> = items.iter().map(|item| item.id()).collect();
+        assert_eq!(ids.len(), items.len());
     }
 }

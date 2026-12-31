@@ -1,5 +1,5 @@
 use super::{Apply, FAILED, WindowLight};
-use gpui::{Bounds, Pixels, Window};
+use gpui::{Bounds, Pixels, Window, point, px};
 use objc::{
     msg_send,
     rc::StrongPtr,
@@ -76,6 +76,35 @@ pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isi
             return Err(FAILED);
         }
         Ok(previous.is_none().then_some(old))
+    }
+}
+
+pub(super) fn align_lights(window: &Window, height: f32) {
+    const CLOSE: usize = 0;
+    if window.is_fullscreen() {
+        return;
+    }
+    let Ok(view) = view(window) else {
+        return;
+    };
+    // SAFETY: The retained view belongs to the live window on the main
+    // thread. The button is checked before it is measured.
+    let light = unsafe {
+        let win: *mut Object = msg_send![*view, window];
+        if win.is_null() {
+            return;
+        }
+        let close: *mut Object = msg_send![win, standardWindowButton: CLOSE];
+        if close.is_null() {
+            return;
+        }
+        let frame: Rect = msg_send![close, frame];
+        frame
+    };
+    let inset = |size: f64| px(((height - size as f32) / 2.).max(0.));
+    let to = point(inset(light.width), inset(light.height));
+    if px(light.x as f32) != to.x || px(light.y as f32) != to.y {
+        window.set_traffic_light_position(to);
     }
 }
 

@@ -80,6 +80,15 @@ pub(crate) struct WindowLight {
     pub flat: bool,
 }
 
+/// Centres the native lights in a title bar `height` points tall and keeps
+/// them as far from its left edge as from its top.
+pub(crate) fn align_lights(window: &Window, height: f32) {
+    #[cfg(target_os = "macos")]
+    macos::align_lights(window, height);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, height);
+}
+
 /// `None` where the system has no window lights, or hides them in fullscreen.
 pub(crate) fn next_light(window: &Window) -> Option<WindowLight> {
     #[cfg(target_os = "macos")]

@@ -3,6 +3,9 @@ use gpui::{AnyElement, FontWeight, relative};
 use kit::{BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens};
 use std::ops::Range;
 
+/// Where every row of the sidebar starts, inside the list's own 1px border.
+pub(super) const INSET: f32 = 11.;
+
 impl Desktop {
     pub(in crate::ui) fn gallery_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let gallery = &self.gallery;
@@ -60,7 +63,7 @@ impl Desktop {
                 }
             });
         });
-        kit::style_icon_button(button, glyph, false, expanded, false, false, t)
+        kit::style_title_button(button, glyph, expanded, t)
             .tooltip(kit::tooltip_view(t, label, hint))
     }
 
@@ -87,12 +90,19 @@ impl Desktop {
         let current = rows.target() == Some(row.slot);
         let selected = rows.cursor == Some(index);
         let list_focused = focus.is_focused(window);
+        let ring = selected && list_focused && window.last_input_was_keyboard();
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let media = if row.photo {
             a.label("图片", "Photo")
         } else {
             a.label("影音", "Media")
+        };
+        let glyph = match kit::file_glyph(&title) {
+            _ if row.photo => Glyph::Photo,
+            _ if current => Glyph::Play,
+            Glyph::Music => Glyph::Music,
+            _ => Glyph::Video,
         };
         let status = if current {
             a.label("当前目标，", "Current item, ")
@@ -166,6 +176,7 @@ impl Desktop {
                     })
                     .child(self.gallery_art(
                         row,
+                        glyph,
                         previews::ArtSpec {
                             width: 52.,
                             height: 34.,
@@ -178,7 +189,7 @@ impl Desktop {
                     )),
             );
         }
-        let highlight = current || selected;
+        let covers = rows.covers();
         let played = (current && !row.photo)
             .then(|| self.played_share())
             .flatten();
@@ -191,37 +202,10 @@ impl Desktop {
                 .w(relative(share))
                 .bg(t.accent)
         };
-        let art = if rows.compact {
-            if row.photo {
-                self.gallery_art(
-                    row,
-                    previews::ArtSpec {
-                        width: 24.,
-                        height: 18.,
-                        current,
-                        selected,
-                        framed: true,
-                        cover: true,
-                    },
-                    t,
-                )
-            } else {
-                self.gallery_art(
-                    row,
-                    previews::ArtSpec {
-                        width: 16.,
-                        height: 16.,
-                        current,
-                        selected,
-                        framed: false,
-                        cover: false,
-                    },
-                    t,
-                )
-            }
-        } else {
+        let art = if covers {
             self.gallery_art(
                 row,
+                glyph,
                 previews::ArtSpec {
                     width: 56.,
                     height: 38.,
@@ -234,66 +218,67 @@ impl Desktop {
             )
             .relative()
             .children(played.map(progress))
-        };
-        let text_block = if rows.compact {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .when(current, |el| el.font_weight(FontWeight::MEDIUM))
-                .child(kit::middle_ellipsis_title(title.into(), t.text_sm))
         } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(2.))
-                .child(
-                    kit::ellipsis_text(title)
-                        .w_full()
-                        .text_size(t.text_sm)
-                        .when(current, |el| el.font_weight(FontWeight::MEDIUM)),
-                )
-                .child(
+            self.gallery_art(
+                row,
+                glyph,
+                previews::ArtSpec {
+                    width: if row.photo { 24. } else { 16. },
+                    height: if row.photo { 18. } else { 16. },
+                    current,
+                    selected,
+                    framed: row.photo,
+                    cover: row.photo,
+                },
+                t,
+            )
+        };
+        let text_block = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .when(current, |el| el.font_weight(FontWeight::MEDIUM))
+                    .child(kit::middle_ellipsis_title(title.into(), t.text_sm)),
+            )
+            .when(covers && current, |el| {
+                el.child(
                     div()
-                        .text_color(if current { t.accent } else { t.text_faint })
+                        .text_color(t.accent)
                         .text_size(t.text_xs)
                         .truncate()
-                        .child(match (current, row.photo) {
-                            (true, true) => a.label("正在查看", "Showing"),
-                            (true, false) => a.label("正在播放", "Now playing"),
-                            (false, _) => media,
+                        .child(if row.photo {
+                            a.label("正在查看", "Showing")
+                        } else {
+                            a.label("正在播放", "Now playing")
                         }),
                 )
-        };
+            });
         Some(
             option
                 .w_full()
                 .h(px(rows.height()))
-                .pl(px(if rows.compact { 10. } else { 8. }))
-                .pr(px(14.))
+                .px(px(INSET))
                 .gap(px(8.))
                 .rounded(t.r_sm)
-                .when(selected && list_focused, |el| {
-                    el.bg(if current { t.selected } else { t.hover })
-                        .text_color(t.text)
-                        .child(kit::kb_focus_ring_overlay(t))
-                })
-                .when(highlight && !(selected && list_focused), |el| {
+                .when(current || selected, |el| {
                     el.bg(if current { t.selected } else { t.hover })
                         .text_color(t.text)
                 })
-                .when(!highlight, |el| {
+                .when(ring, |el| el.child(kit::kb_focus_ring_overlay(t)))
+                .when(!current && !selected, |el| {
                     el.text_color(t.text_muted)
                         .hover(move |s| s.bg(t.hover).text_color(t.text))
                 })
                 .active(move |s| s.bg(t.selected))
                 .child(art)
                 .child(text_block)
-                .children(played.filter(|_| rows.compact).map(progress)),
+                .children(played.filter(|_| !covers).map(progress)),
         )
     }
 
@@ -344,8 +329,8 @@ impl Desktop {
         div()
             .flex_none()
             .w_full()
-            .min_h(px(30.))
-            .px(px(11.))
+            .min_h(px(28.))
+            .px(px(INSET + 1.))
             .flex()
             .items_center()
             .gap(px(6.))

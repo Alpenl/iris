@@ -197,8 +197,19 @@ impl Rows {
         self.at(self.cursor?)
     }
 
+    /// Only pictures have covers, so a list without them stays on short rows.
+    pub fn covers(&self) -> bool {
+        self.has_photos && !self.compact
+    }
+
+    /// Both kinds are present, or a filter already hides one of them.
+    pub fn filterable(&self) -> bool {
+        self.filter != Filter::All
+            || self.source_has_photos && self.source.iter().any(|row| !row.photo)
+    }
+
     pub fn height(&self) -> f32 {
-        if self.compact { 28. } else { 56. }
+        if self.covers() { 48. } else { 28. }
     }
 
     /// Frozen 56px cards, 4px gaps, 10px frame. Reserve another 30px for

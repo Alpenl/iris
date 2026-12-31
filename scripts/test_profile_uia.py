@@ -27,7 +27,7 @@ SETTINGS = """\
 dialog ControlType.Window 命令面板 background=hidden
 palette-search ControlType.Edit 搜索命令和设置 focus=True
 text open_settings
-palette-open_settings ControlType.Button 打开设置… focus=True
+palette-open_settings ControlType.Button 打开设置 focus=True
 dialog ControlType.Window 设置 background=hidden
 palette-search ControlType.Edit 搜索命令和设置 focus=True
 text appearance
@@ -42,7 +42,7 @@ palette-appearance ControlType.Button 外观 focus=True
 retired appearance rejected
 palette-back ControlType.Button 返回 focus=True
 dialog ControlType.Window 命令面板 background=hidden
-palette-open_settings ControlType.Button 打开设置… focus=True
+palette-open_settings ControlType.Button 打开设置 focus=True
 retired settings rejected
 retired query rejected
 query restored

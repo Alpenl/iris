@@ -7,7 +7,7 @@ pub(super) struct Layout {
     tenths: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Adjustment {
     Follow,
     Gap(i8),

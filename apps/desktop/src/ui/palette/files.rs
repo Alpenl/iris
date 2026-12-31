@@ -1,5 +1,6 @@
 //! The picker is the only source of filesystem grants. Never put paths in
 //! palette history, errors, settings or exported bindings.
+use super::bindings::Review;
 use super::{
     Desktop,
     prompt::{Intent, Transfer},
@@ -247,12 +248,12 @@ impl Desktop {
                 let a = view.appearance;
                 match outcome {
                     Ok(Some(preview)) => {
-                        let message = import_message(scope, a);
-                        let summary = super::bindings::review(&view.keymap, &preview, a);
+                        let note = Some(import_message(scope, a));
+                        let review = Review::new(&view.keymap, &preview, note, a);
                         view.present_prompt(
                             a.label("预览导入", "Preview import"),
-                            format!("{message}\n{summary}"),
-                            Intent::Review(preview),
+                            review.text(a),
+                            Intent::Review(preview, review),
                             window,
                             cx,
                         );

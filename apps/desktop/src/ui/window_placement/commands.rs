@@ -338,9 +338,7 @@ impl Desktop {
         {
             return false;
         }
-        let t = self
-            .appearance
-            .tokens_for_titlebar(crate::platform::TITLE_HEIGHT);
+        let t = self.appearance.tokens();
         let y = f32::from(window.mouse_position().y);
         !window.is_window_hovered()
             || (y > f32::from(t.titlebar_h) + self.input_bar_height()

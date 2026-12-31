@@ -328,7 +328,7 @@ pub(super) struct ArtSpec {
 }
 
 impl Desktop {
-    pub(super) fn gallery_art(&self, row: Row, spec: ArtSpec, t: ThemeTokens) -> Div {
+    pub(super) fn gallery_art(&self, row: Row, glyph: Glyph, spec: ArtSpec, t: ThemeTokens) -> Div {
         let previews = &self.gallery.previews;
         let frame_border = if spec.current || spec.selected {
             t.line_strong
@@ -382,13 +382,6 @@ impl Desktop {
                     t,
                 ));
         }
-        let glyph = if row.photo {
-            Glyph::Photo
-        } else if spec.current {
-            Glyph::Play
-        } else {
-            Glyph::Video
-        };
         let icon_color = if spec.current {
             t.accent
         } else if spec.selected {

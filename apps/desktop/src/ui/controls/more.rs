@@ -1,47 +1,36 @@
 //! The playback menu holds every action that does not earn a place in the
 //! dock. It also takes in the dock buttons that a narrow window cannot fit.
-use super::{Desktop, DockVisibility, chapters, command_button};
+use super::{Desktop, DockVisibility, audio, chapters, command_button};
 use crate::ui::{
-    kit::{self, Appearance, Glyph},
+    kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, MenuLine, MenuScroll},
     video,
 };
-use gpui::{
-    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString,
-    Stateful, Window, div, prelude::*, px,
-};
+use gpui::{Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px};
 use iris_app::{AbLoop, Action, LoadId, VideoAction, shortcuts::Command};
 use iris_media::VideoAspect;
-use std::{cell::Cell, rc::Rc};
-
-const WIDTH: f32 = 236.;
+use std::rc::Rc;
 
 pub(in crate::ui) struct More {
     button: FocusHandle,
-    anchor: Rc<Cell<Bounds<Pixels>>>,
     panel: Option<Rc<Panel>>,
 }
 
 struct Panel {
     owner: LoadId,
     rows: Vec<(Item, FocusHandle)>,
-    scroll: ScrollHandle,
+    scroll: MenuScroll,
 }
 
 impl More {
     pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
         Self {
             button: cx.focus_handle().tab_index(6).tab_stop(true),
-            anchor: Rc::default(),
             panel: None,
         }
     }
 
     pub(in crate::ui) fn is_open(&self) -> bool {
         self.panel.is_some()
-    }
-
-    pub(in crate::ui) fn button(&self) -> &FocusHandle {
-        &self.button
     }
 
     pub(in crate::ui) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -68,7 +57,6 @@ enum Item {
     PrevChapter,
     NextChapter,
     ClearLoop,
-    Output,
     Notes,
     Info,
     Color,
@@ -77,7 +65,7 @@ enum Item {
 
 impl Item {
     /// The keyboard visits these in the order in which they are drawn.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 20] = [
         Self::Subtitles,
         Self::Audio,
         Self::Speed,
@@ -94,7 +82,6 @@ impl Item {
         Self::PrevChapter,
         Self::NextChapter,
         Self::ClearLoop,
-        Self::Output,
         Self::Notes,
         Self::Info,
         Self::Color,
@@ -133,7 +120,6 @@ impl Item {
             Self::PrevChapter => "prev-chapter",
             Self::NextChapter => "next-chapter",
             Self::ClearLoop => "ab-loop-action",
-            Self::Output => "audio-output-settings",
             Self::Notes => "more-notes",
             Self::Info => "media-info",
             Self::Color => "video-color",
@@ -155,7 +141,6 @@ impl Item {
             Self::PrevChapter => a.label("上一章", "Previous chapter"),
             Self::NextChapter => a.label("下一章", "Next chapter"),
             Self::ClearLoop => a.label("清除 A-B 循环", "Clear A-B loop"),
-            Self::Output => a.label("音频输出与音效", "Audio output and effects"),
             Self::Notes => a.label("笔记", "Notes"),
             Self::Info => a.label("媒体信息", "Media info"),
             Self::Color => a.label("画面调节", "Picture adjustments"),
@@ -170,7 +155,6 @@ impl Item {
             Self::Speed | Self::Color => Glyph::Sliders,
             Self::Screenshot => Glyph::Camera,
             Self::Jump => Glyph::Next,
-            Self::Output => Glyph::Volume,
             Self::Notes => Glyph::PanelRight,
             Self::Info => Glyph::Info,
             _ => Glyph::Video,
@@ -211,7 +195,6 @@ impl Desktop {
             Item::Screenshot | Item::Jump | Item::Info => item.command().is_some_and(available),
             Item::PrevChapter | Item::NextChapter => state.chapter.is_some(),
             Item::ClearLoop => state.ab_loop != AbLoop::Off,
-            Item::Output => self.output_owner().is_some(),
             Item::Notes => self.mode == crate::startup::Mode::Normal && self.profile.is_some(),
             Item::Color | Item::Decode => available(Command::CycleAspect),
         }
@@ -255,7 +238,7 @@ impl Desktop {
         self.more.panel = Some(Rc::new(Panel {
             owner,
             rows,
-            scroll: ScrollHandle::new(),
+            scroll: MenuScroll::default(),
         }));
         cx.notify();
     }
@@ -292,7 +275,6 @@ impl Desktop {
             Item::Subtitles => self.show_subtitles(self.subtitle_owner(), window, cx),
             Item::Audio => self.show_audio(window, cx),
             Item::Speed => self.show_speed(owner, window, cx),
-            Item::Output => self.show_output(window, cx),
             Item::Notes => self.begin_notes(window, cx),
             Item::Color => self.begin_color(window, cx),
             Item::Decode => self.begin_decode(window, cx),
@@ -337,16 +319,19 @@ impl Desktop {
         cx.stop_propagation();
     }
 
-    pub(super) fn more_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn more_button(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let owner = self.media.as_ref().map(|media| media.id());
         let open = self.more.is_open();
-        // A lost output device needs a decision. Its row lives in this menu.
-        let lost = self.output_lost();
+        // A narrow dock has moved the audio button in here, warning and all.
+        let lost = self.output_lost() && !self.dock_visibility(window, cx).audio;
         let label = a.label("更多", "More");
-        let tip = if lost { output_label(true, a) } else { label };
-        let anchor = self.more.anchor.clone();
+        let tip = if lost { audio::lost_label(a) } else { label };
         let button = command_button(
             "more",
             label,
@@ -356,21 +341,12 @@ impl Desktop {
         )
         .aria_expanded(open)
         .when(lost, |v| v.aria_description(tip));
-        div()
-            .flex_none()
-            .on_children_prepainted(move |children, _, _| {
-                if let Some(button) = children.first() {
-                    anchor.set(*button);
-                }
-            })
-            .child(
-                kit::style_icon_button(button, Glyph::More, false, open, false, false, t)
-                    .when(lost, |v| v.border_color(t.danger))
-                    .tooltip(kit::tooltip_view(t, tip, None)),
-            )
+        kit::style_icon_button(button, Glyph::More, false, open, false, t)
+            .when(lost, |v| v.border_color(t.danger))
+            .when(!open, |v| v.tooltip(kit::tooltip_view(t, tip, None)))
     }
 
-    pub(super) fn more_overlay(
+    pub(in crate::ui) fn more_overlay(
         &self,
         window: &Window,
         cx: &Context<Self>,
@@ -380,6 +356,7 @@ impl Desktop {
         let t = a.tokens();
         let dock = self.dock_visibility(window, cx);
         let state = self.player.state();
+        let lost = self.output_lost();
         let focus = |item: Item| {
             panel
                 .rows
@@ -393,103 +370,120 @@ impl Desktop {
                 view.more_item(item, &origin, window, cx)
             })
         };
-        let row = |item: Item, value: Option<SharedString>| -> Option<Stateful<Div>> {
+        let focused = |items: &[Item]| {
+            panel
+                .rows
+                .iter()
+                .any(|(item, focus)| items.contains(item) && focus.is_focused(window))
+        };
+        let row = |item: Item, value: Option<SharedString>| -> Option<MenuLine> {
             let focus = focus(item)?;
             let label = item.label(a);
             let hint = item.command().and_then(|command| self.key_hint(command));
-            Some(
-                kit::menu_line(control(item, label, &focus), t)
-                    .when_some(hint.clone(), |v, keys| v.aria_keyshortcuts(keys))
-                    .child(kit::menu_label(item.glyph(), label, t))
-                    .when_some(value, |v, value| v.child(kit::menu_value(value, t))),
-            )
-            .map(|v| v.when_some(hint, |v, keys| v.child(kit::menu_value(keys, t))))
+            let line = kit::menu_line(control(item, label, &focus), t)
+                .when(lost && item == Item::Audio, |v| {
+                    v.text_color(t.danger)
+                        .aria_description(audio::lost_label(a))
+                })
+                .when_some(hint.clone(), |v, keys| v.aria_keyshortcuts(keys))
+                .child(kit::menu_label(item.glyph(), label, t))
+                .when_some(value, |v, value| v.child(kit::menu_value(value, t)))
+                .when_some(hint, |v, keys| v.child(kit::menu_value(keys, t)));
+            Some((focus.is_focused(window), line.into_any_element()))
         };
+        let rule = || (false, kit::menu_divider(t).into_any_element());
+        let strip = || div().flex_none().w_full().px(px(11.)).pb(px(6.));
+        let mut lines: Vec<MenuLine> = Vec::new();
 
-        let folded = [
-            row(Item::Subtitles, None),
-            row(
-                Item::Audio,
-                state
-                    .audio
-                    .filter(|track| track.count > 1)
-                    .map(|track| format!("{}/{}", track.ordinal, track.count).into()),
-            ),
-            row(
-                Item::Speed,
-                Some(super::rate_label(state.speed_percent).into()),
-            ),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+        lines.extend(row(Item::Subtitles, None));
+        lines.extend(row(
+            Item::Audio,
+            state
+                .audio
+                .filter(|track| track.count > 1)
+                .map(|track| format!("{}/{}", track.ordinal, track.count).into()),
+        ));
+        lines.extend(row(
+            Item::Speed,
+            Some(super::rate_label(state.speed_percent).into()),
+        ));
+        if !lines.is_empty() {
+            lines.push(rule());
+        }
 
-        let picture = self
+        if let Some(layout) = self
             .video
             .layout()
-            .zip(focus(Item::Rotate))
-            .map(|(layout, _)| {
-                let segment = |index: usize, item: Item, active: bool| {
-                    focus(item).map(|focus| {
-                        let label = item.label(a);
-                        kit::style_segment(
-                            control(item, label, &focus).aria_selected(active),
-                            index,
-                            active,
-                            false,
-                            t,
-                        )
-                        // Five English labels must share one row.
-                        .px(px(6.))
-                        .child(label)
-                    })
-                };
-                let aspects = Item::ALL
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        Item::Aspect(aspect) => Some((item, aspect == layout.aspect())),
-                        _ => None,
-                    })
-                    .enumerate()
-                    .filter_map(|(index, (item, active))| segment(index, item, active));
-                let (horizontal, vertical) = layout.mirrors();
-                let turns = [
-                    (Item::Rotate, layout.rotation() != 0),
-                    (Item::FlipHorizontal, horizontal),
-                    (Item::FlipVertical, vertical),
-                ]
+            .filter(|_| focus(Item::Rotate).is_some())
+        {
+            let title = kit::menu_group(t)
+                .child(kit::ellipsis_text(a.label("画面比例", "Aspect ratio")).flex_1())
+                .when_some(video::status(layout, a), |v, status| {
+                    v.child(
+                        kit::menu_value(status.clone(), t)
+                            .id("video-geometry")
+                            .accessibility_id("video-geometry")
+                            .role(Role::Status)
+                            .aria_label(status),
+                    )
+                });
+            lines.push((false, title.into_any_element()));
+
+            let aspects: Vec<_> = Item::ALL
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Aspect(aspect) => Some((item, aspect == layout.aspect())),
+                    _ => None,
+                })
+                .collect();
+            let held = focused(&aspects.iter().map(|(item, _)| *item).collect::<Vec<_>>());
+            let segments = aspects
                 .into_iter()
                 .enumerate()
-                .filter_map(|(index, (item, active))| segment(index, item, active));
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(t.text_md)
-                            .child(a.label("画面比例", "Aspect ratio"))
-                            .when_some(video::status(layout, a), |v, status| {
-                                v.child(
-                                    kit::menu_value(status.clone(), t)
-                                        .id("video-geometry")
-                                        .accessibility_id("video-geometry")
-                                        .role(Role::Status)
-                                        .aria_label(status),
-                                )
-                            }),
+                .filter_map(|(index, (item, active))| {
+                    let focus = focus(item)?;
+                    let label = item.label(a);
+                    let control = control(item, label, &focus).aria_selected(active);
+                    // Five English labels must share one row.
+                    Some(
+                        kit::style_segment(control, index, active, false, t)
+                            .px(px(6.))
+                            .child(label),
                     )
-                    .child(kit::segmented_bar(t).children(aspects))
-                    .child(kit::segmented_bar(t).children(turns))
-            });
+                });
+            let bar = strip().child(kit::segmented_bar(t).children(segments));
+            lines.push((held, bar.into_any_element()));
 
-        let chapters = state.chapter.map(|chapter| {
+            // These three combine, so they are not segments of one choice.
+            let (horizontal, vertical) = layout.mirrors();
+            let turns = [
+                (Item::Rotate, layout.rotation() != 0),
+                (Item::FlipHorizontal, horizontal),
+                (Item::FlipVertical, vertical),
+            ];
+            let held = focused(&turns.map(|(item, _)| item));
+            let buttons = turns.into_iter().filter_map(|(item, active)| {
+                let focus = focus(item)?;
+                let label = item.label(a);
+                Some(
+                    kit::style_button(
+                        control(item, label, &focus).aria_selected(active),
+                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm).selected(active),
+                        t,
+                    )
+                    .flex_auto()
+                    .px(px(6.))
+                    .child(label),
+                )
+            });
+            let bar = strip().flex().gap(px(6.)).children(buttons);
+            lines.push((held, bar.into_any_element()));
+            lines.push(rule());
+        }
+
+        lines.extend(row(Item::Screenshot, None));
+        lines.extend(row(Item::Jump, None));
+        if let Some(chapter) = state.chapter {
             let (announced, shown) = chapters::position_label(chapter, a);
             let step = |item: Item, glyph: Glyph| {
                 focus(item).map(|focus| {
@@ -501,7 +495,6 @@ impl Desktop {
                         glyph,
                         true,
                         false,
-                        false,
                         reason.is_some(),
                         t,
                     )
@@ -512,7 +505,8 @@ impl Desktop {
                     })
                 })
             };
-            kit::menu_line(div().id("more-chapters"), t)
+            let line = kit::menu_group(t)
+                .id("more-chapters")
                 .child(kit::menu_label(Glyph::Menu, a.label("章节", "Chapter"), t))
                 .child(
                     kit::menu_value(shown, t)
@@ -522,92 +516,49 @@ impl Desktop {
                         .aria_label(announced),
                 )
                 .children(step(Item::PrevChapter, Glyph::Prev))
-                .children(step(Item::NextChapter, Glyph::Next))
-        });
-
-        let interval = focus(Item::ClearLoop).map(|focus| {
+                .children(step(Item::NextChapter, Glyph::Next));
+            lines.push((
+                focused(&[Item::PrevChapter, Item::NextChapter]),
+                line.into_any_element(),
+            ));
+        }
+        if let Some(focus) = focus(Item::ClearLoop) {
             let caption = chapters::caption(state.ab_loop);
-            div()
+            let label = Item::ClearLoop.label(a);
+            let line = div()
                 .id("ab-loop")
                 .accessibility_id("ab-loop")
                 .role(Role::Status)
                 .aria_label(format!("{} {caption}", a.label("A-B 循环", "A-B loop")))
                 .flex_none()
                 .child(
-                    kit::menu_line(
-                        control(Item::ClearLoop, Item::ClearLoop.label(a), &focus),
-                        t,
-                    )
-                    .child(kit::menu_label(
-                        Glyph::Repeat,
-                        a.label("A-B 循环", "A-B loop"),
-                        t,
-                    ))
-                    .child(kit::menu_value(caption, t))
-                    .child(kit::menu_value(a.label("清除", "Clear"), t).font_family(t.font_ui)),
-                )
-        });
+                    kit::menu_line(control(Item::ClearLoop, label, &focus), t)
+                        .child(kit::menu_label(
+                            Glyph::Repeat,
+                            a.label("A-B 循环", "A-B loop"),
+                            t,
+                        ))
+                        .child(kit::menu_value(caption, t))
+                        .child(kit::menu_value(a.label("清除", "Clear"), t).font_family(t.font_ui)),
+                );
+            lines.push((focus.is_focused(window), line.into_any_element()));
+        }
+        lines.extend(row(Item::Notes, None));
+        lines.extend(row(Item::Info, None));
+        if focus(Item::Color).is_some() {
+            lines.push(rule());
+            lines.extend(row(Item::Color, None));
+            lines.extend(row(Item::Decode, None));
+        }
 
-        let lost = self.output_lost();
-        let output = focus(Item::Output).map(|focus| {
-            let label = output_label(lost, a);
-            kit::menu_line(control(Item::Output, label, &focus), t)
-                .when(lost, |v| v.text_color(t.danger))
-                .child(kit::menu_label(Item::Output.glyph(), label, t))
-        });
-
-        let anchor = self.more.anchor.get();
-        let view = window.viewport_size();
-        let width = WIDTH * t.ui_scale.max(1.);
-        let gap = px(8.);
-        let right = (view.width - anchor.right()).max(gap);
-        let right = right.min((view.width - px(width) - gap).max(gap));
-        let bottom = (view.height - anchor.top() + gap).max(gap);
-        let height = f32::from(view.height - bottom - gap).max(120.);
-        let weak = cx.weak_entity();
-        let has_folded = !folded.is_empty();
-        let menu = kit::menu_panel("more-panel", width, height, &panel.scroll, t)
-            .right(right)
-            .bottom(bottom)
-            .role(Role::Dialog)
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .aria_label(a.label("更多", "More"))
-            .font_family(t.font_ui)
-            .text_color(t.text)
-            .children(folded)
-            .when(has_folded, |v| v.child(kit::menu_divider(t)))
-            .when_some(picture, |v, picture| {
-                v.child(picture).child(kit::menu_divider(t))
-            })
-            .children(row(Item::Screenshot, None))
-            .children(row(Item::Jump, None))
-            .children(chapters)
-            .children(interval)
-            .children(output)
-            .children(row(Item::Notes, None))
-            .children(row(Item::Info, None))
-            .when(focus(Item::Color).is_some(), |v| {
-                v.child(kit::menu_divider(t))
-                    .children(row(Item::Color, None))
-                    .children(row(Item::Decode, None))
-            });
-        Some(
-            kit::menu_backdrop("more-backdrop", move |window, cx| {
-                let _ = weak.update(cx, |view, cx| view.more.dismiss(window, cx));
-            })
-            .child(menu),
-        )
-    }
-}
-
-fn output_label(lost: bool, a: Appearance) -> &'static str {
-    if lost {
-        a.label(
-            "音频输出失效，请重新选择设备",
-            "Audio output lost. Choose a device",
-        )
-    } else {
-        Item::Output.label(a)
+        Some(self.dock_menu(
+            ["more-panel", a.label("更多", "More")],
+            &panel.scroll,
+            lines,
+            |view, window, cx| view.more.dismiss(window, cx),
+            window,
+            cx,
+        ))
     }
 }
 

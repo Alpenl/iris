@@ -2,12 +2,12 @@
 use super::{
     Desktop,
     controls::{command_button, rate_label},
-    kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant},
+    kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize},
 };
 use gesture::{DELAY, Effect, Hold, Key, Ramp};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, Role, Subscription, Task, Window,
-    div, prelude::*, px, relative, rgba,
+    Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, Role, SharedString, Subscription,
+    Task, Window, div, prelude::*, px, rgba,
 };
 use iris_app::{
     Action, Phase,
@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 mod gesture;
 
 const STEPS: [i16; 4] = [1, 5, 10, 25];
-const RATES: [u16; 3] = [300, 200, 250];
+const RATES: [u16; 3] = [200, 250, 300];
+/// The speeds that are one click away.
+const COMMON: [u16; 7] = [50, 75, 100, 125, 150, 200, 300];
 
-#[derive(Default)]
 pub(super) struct Speed {
     step: usize,
     rate: usize,
@@ -35,9 +36,69 @@ pub(super) struct Speed {
     pub(super) menu: Option<Menu>,
 }
 
+impl Default for Speed {
+    fn default() -> Self {
+        Self {
+            // A tenth per press, and three times the speed while held.
+            step: 2,
+            rate: 2,
+            right: false,
+            direct: false,
+            hold: Hold::default(),
+            ramp: Ramp::default(),
+            timer: None,
+            origin: None,
+            retry: None,
+            menu: None,
+        }
+    }
+}
+
 pub(super) struct Menu {
     prior: FocusHandle,
-    rows: [FocusHandle; 6],
+    rows: Vec<(Item, FocusHandle)>,
+    scroll: kit::MenuScroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Slower,
+    Faster,
+    Rate(u16),
+    Step,
+    HoldRight,
+    HoldDirect,
+    Boost,
+    Pitch,
+}
+
+impl Item {
+    /// The keyboard visits these in the order in which they are drawn.
+    fn all() -> impl Iterator<Item = Self> {
+        [Self::Slower, Self::Faster]
+            .into_iter()
+            .chain(COMMON.map(Self::Rate))
+            .chain([
+                Self::Step,
+                Self::HoldRight,
+                Self::HoldDirect,
+                Self::Boost,
+                Self::Pitch,
+            ])
+    }
+
+    fn id(self) -> SharedString {
+        match self {
+            Self::Slower => "speed-slower".into(),
+            Self::Faster => "speed-faster".into(),
+            Self::Rate(percent) => format!("speed-to-{percent}").into(),
+            Self::Step => "speed-step".into(),
+            Self::HoldRight => "speed-hold-right".into(),
+            Self::HoldDirect => "speed-hold-direct".into(),
+            Self::Boost => "speed-rate".into(),
+            Self::Pitch => "speed-pitch".into(),
+        }
+    }
 }
 
 impl Speed {
@@ -135,6 +196,29 @@ impl Desktop {
         }
     }
 
+    /// The two keys that change the speed, and the one that restores it.
+    fn speed_step_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let direction = match event.keystroke.key.as_str() {
+            "[" => -1,
+            "]" => 1,
+            "backspace" if !event.is_held => {
+                self.speed.ramp = Ramp::default();
+                self.perform(Action::SpeedPercent(100), cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let step = self.speed.step_points();
+        let delta = self
+            .speed
+            .ramp
+            .step(direction, step, event.is_held, Instant::now());
+        if delta != 0 {
+            self.perform(self.player.adjust_speed(delta), cx);
+        }
+        true
+    }
+
     pub(super) fn speed_key(
         &mut self,
         event: &KeyDownEvent,
@@ -153,26 +237,10 @@ impl Desktop {
                     Hold::Pending(_) | Hold::Active(Key::Right) | Hold::Suppressed(Key::Right)
                 );
         }
-        let now = Instant::now();
-        match key {
-            "[" | "]" => {
-                let direction = if key == "]" { 1 } else { -1 };
-                let delta =
-                    self.speed
-                        .ramp
-                        .step(direction, STEPS[self.speed.step], event.is_held, now);
-                if delta != 0 {
-                    self.perform(self.player.adjust_speed(delta), cx);
-                }
-                return true;
-            }
-            "backspace" if !event.is_held => {
-                self.speed.ramp = Ramp::default();
-                self.perform(Action::SpeedPercent(100), cx);
-                return true;
-            }
-            _ => {}
+        if self.speed_step_key(event, cx) {
+            return true;
         }
+        let now = Instant::now();
         let Some(key) = Key::parse(key) else {
             return false;
         };
@@ -270,12 +338,21 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let menu = Menu {
-            prior: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            rows: std::array::from_fn(|_| cx.focus_handle()),
-        };
-        window.focus(&menu.rows[0], cx);
-        self.speed.menu = Some(menu);
+        let rows: Vec<_> = Item::all().map(|item| (item, cx.focus_handle())).collect();
+        let prior = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let current = Item::Rate(self.player.state().speed_percent);
+        if let Some((_, focus)) = rows
+            .iter()
+            .find(|(item, _)| *item == current)
+            .or(rows.first())
+        {
+            window.focus(focus, cx);
+        }
+        self.speed.menu = Some(Menu {
+            prior,
+            rows,
+            scroll: kit::MenuScroll::default(),
+        });
         cx.notify();
     }
 
@@ -290,17 +367,16 @@ impl Desktop {
         let id = self.media.as_ref().map(|media| media.id());
         let button = command_button(
             "speed-options",
-            "播放速度设置",
+            a.label("播放速度设置", "Playback speed"),
             &self.speed_focus,
             cx,
             move |view, window, cx| view.show_speed(id, window, cx),
         )
         .aria_expanded(open)
-        .tooltip(kit::tooltip_view(
-            t,
-            a.label("倍速 · 右键还原", "Speed · right-click to reset"),
-            None,
-        ))
+        .when(!open, |v| {
+            let tip = a.label("倍速 · 右键还原", "Speed · right-click to reset");
+            v.tooltip(kit::tooltip_view(t, tip, None))
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |view, _, _, cx| {
@@ -317,12 +393,12 @@ impl Desktop {
             .id("playback-rate")
             .accessibility_id("playback-rate")
             .role(Role::Status)
-            .aria_label(format!("播放速度 {speed}"))
+            .aria_label(format!("{} {speed}", a.label("播放速度", "Speed")))
             .flex_none()
             .flex()
             .items_center()
             .child(
-                kit::style_mono_button(button, open, false, false, t)
+                kit::style_mono_button(button, open, false, t)
                     .px(px(7.))
                     .when(non_unity, |v| v.text_color(t.text))
                     .child(shown),
@@ -336,6 +412,64 @@ impl Desktop {
         }
     }
 
+    /// The user's own key for holding a higher speed. Without one, `D` is free
+    /// to take that role.
+    fn boost_key(&self, a: Appearance) -> Option<String> {
+        let scope = self.shortcut_content();
+        let taken = self.keymap.customized(Command::HoldSpeedBoost, scope)
+            || Chord::parse("d")
+                .is_ok_and(|d| self.keymap.resolve(scope, Focus::Content, &d) != Route::Unbound);
+        taken.then(|| {
+            self.keymap
+                .keys(Command::HoldSpeedBoost, scope)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| a.label("未设置", "Not set").to_owned())
+        })
+    }
+
+    fn speed_item(
+        &mut self,
+        item: Item,
+        origin: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The handles belong to one opening of the menu.
+        if !self
+            .speed
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.rows.iter().any(|(_, focus)| focus == origin))
+        {
+            return;
+        }
+        match item {
+            Item::Slower => {
+                let step = self.speed.step_points();
+                self.perform(self.player.adjust_speed(-step), cx);
+            }
+            Item::Faster => {
+                let step = self.speed.step_points();
+                self.perform(self.player.adjust_speed(step), cx);
+            }
+            Item::Rate(percent) => self.perform(Action::SpeedPercent(percent), cx),
+            Item::Step => self.speed.step = (self.speed.step + 1) % STEPS.len(),
+            Item::HoldRight => self.speed.right = !self.speed.right,
+            Item::HoldDirect if self.boost_key(self.appearance).is_some() => {
+                self.dismiss_speed_menu(window, cx);
+                self.edit_speed_binding(window, cx);
+            }
+            Item::HoldDirect => self.speed.direct = !self.speed.direct,
+            Item::Boost => self.speed.rate = (self.speed.rate + 1) % RATES.len(),
+            Item::Pitch => self.perform(
+                Action::PitchCorrection(!self.player.state().pitch_correction),
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
     pub(super) fn speed_menu_key(
         &mut self,
         event: &KeyDownEvent,
@@ -343,251 +477,269 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let Some(menu) = &self.speed.menu else { return };
-        let name = event.keystroke.key.as_str();
-        match name {
-            "escape" => self.dismiss_speed_menu(window, cx),
-            "tab" | "down" | "up" => {
-                let n = menu.rows.len();
-                let at = menu
-                    .rows
-                    .iter()
-                    .position(|h| h.is_focused(window))
-                    .unwrap_or(0);
-                let back = name == "up" || name == "tab" && event.keystroke.modifiers.shift;
-                window.focus(&menu.rows[(at + if back { n - 1 } else { 1 }) % n], cx);
+        let key = &event.keystroke;
+        if key.key == "escape" {
+            self.dismiss_speed_menu(window, cx);
+        } else {
+            let rows: Vec<_> = menu.rows.iter().map(|(_, focus)| focus).collect();
+            let moved = kit::menu_step(&rows, key, window, cx);
+            if !moved && (key.modifiers.modified() || !self.speed_step_key(event, cx)) {
+                return;
             }
-            _ => return,
+            cx.notify();
         }
         window.prevent_default();
         cx.stop_propagation();
     }
 
-    pub(super) fn speed_menu(&self, menu: &Menu, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn speed_overlay(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let menu = self.speed.menu.as_ref()?;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let panel = menu.rows[0].clone();
-        let switch = |on| if on { "开" } else { "关" };
-        let rate_label = format!(
-            "{:.2}×",
-            f64::from(self.player.state().speed_percent) / 100.
-        );
-        let step = f64::from(STEPS[self.speed.step]) / 100.;
-        let boost = f64::from(RATES[self.speed.rate]) / 100.;
-        let pitch = self.player.state().pitch_correction;
-        let scope = self.shortcut_content();
-        let bound = self.keymap.customized(Command::HoldSpeedBoost, scope)
-            || Chord::parse("d")
-                .is_ok_and(|d| self.keymap.resolve(scope, Focus::Content, &d) != Route::Unbound);
-        let bound_key = if bound {
-            self.keymap
-                .keys(Command::HoldSpeedBoost, scope)
-                .first()
-                .map_or_else(|| "未设置".to_owned(), Clone::clone)
-        } else {
-            String::new()
+        let rate = self.player.state().speed_percent;
+        let named = |zh: &str, en: &str, value: &str| {
+            if a.english() {
+                format!("{en}, {value}")
+            } else {
+                format!("{zh}，{value}")
+            }
         };
-        let direct = if bound {
-            format!("临时倍速键，{bound_key} · 编辑")
-        } else {
-            format!("按住 D 立即加速，{}", switch(self.speed.direct))
+        let switch = |on: bool| {
+            if on {
+                a.label("开", "on")
+            } else {
+                a.label("关", "off")
+            }
         };
-        let row_button = |id: &'static str, label: String, focus: &FocusHandle| {
+        let control = |item: Item, label: String| {
+            let (_, focus) = menu.rows.iter().find(|(row, _)| *row == item)?;
             let origin = focus.clone();
-            command_button(id, label, focus, cx, move |view, window, cx| {
-                if !view
-                    .speed
-                    .menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.rows.contains(&origin))
-                {
-                    return;
-                }
-                match id {
-                    "speed-step" => view.speed.step = (view.speed.step + 1) % STEPS.len(),
-                    "speed-hold-right" => view.speed.right = !view.speed.right,
-                    "speed-hold-direct" if bound => {
-                        view.dismiss_speed_menu(window, cx);
-                        view.edit_speed_binding(window, cx);
-                    }
-                    "speed-hold-direct" => view.speed.direct = !view.speed.direct,
-                    "speed-rate" => view.speed.rate = (view.speed.rate + 1) % RATES.len(),
-                    "speed-pitch" => view.perform(
-                        Action::PitchCorrection(!view.player.state().pitch_correction),
-                        cx,
-                    ),
-                    _ => view.dismiss_speed_menu(window, cx),
-                }
-                cx.notify();
+            let button = command_button(item.id(), label, focus, cx, move |view, window, cx| {
+                view.speed_item(item, &origin, window, cx)
+            });
+            Some((focus.is_focused(window), button))
+        };
+        let rule = || (false, kit::menu_divider(t).into_any_element());
+        let mut lines: Vec<kit::MenuLine> = Vec::new();
+
+        let nudge = |item: Item, glyph: Glyph, label: &str| {
+            control(item, label.to_owned()).map(|(focused, button)| {
+                let button = kit::style_button(
+                    button.aria_value(rate_label(rate)),
+                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
+                    t,
+                )
+                .w(px((44. * t.ui_scale.max(1.)).round()))
+                .child(kit::icons::primary(glyph, IconSize::Sm, t));
+                (focused, button)
             })
         };
-        let option_row = |id: &'static str,
-                          aria: String,
-                          focus: &FocusHandle,
-                          title: &'static str,
-                          active_title: bool,
-                          control: gpui::Div| {
-            row_button(id, aria, focus)
+        if let Some(((slower_focused, slower), (faster_focused, faster))) =
+            nudge(Item::Slower, Glyph::Minus, a.label("慢一点", "Slower")).zip(nudge(
+                Item::Faster,
+                Glyph::Plus,
+                a.label("快一点", "Faster"),
+            ))
+        {
+            let line = div()
+                .flex_none()
                 .w_full()
-                .min_h(t.row_h + px(6.))
-                .px(t.sp_2)
-                .py(px(4.))
-                .rounded(t.r_sm)
-                .border_1()
-                .border_color(rgba(0))
+                .px(px(11.))
+                .py(px(8.))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(t.sp_2)
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .text_color(if active_title { t.text } else { t.text_muted })
-                .hover(move |v| v.bg(t.hover).text_color(t.text))
-                .active(move |v| v.bg(t.selected))
-                .focus_visible(move |v| v.border_color(t.accent).bg(t.hover))
-                .child(kit::ellipsis_text(title).flex_1())
-                .child(control)
+                .child(slower)
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .font_family(t.font_mono)
+                        .text_size(px((20. * t.ui_scale).round()))
+                        .whitespace_nowrap()
+                        .child(rate_label(rate)),
+                )
+                .child(faster);
+            lines.push((slower_focused || faster_focused, line.into_any_element()));
+        }
+
+        let mut held = false;
+        let common: Vec<_> = COMMON
+            .into_iter()
+            .filter_map(|percent| {
+                let label = (f64::from(percent) / 100.).to_string();
+                let (focused, button) = control(Item::Rate(percent), format!("{label}×"))?;
+                held |= focused;
+                let chosen = percent == rate;
+                Some(
+                    button
+                        .aria_selected(chosen)
+                        .flex_1()
+                        .h(t.control_h_sm)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(t.r_sm)
+                        .border_1()
+                        .border_color(rgba(0))
+                        .cursor_pointer()
+                        .font_family(t.font_mono)
+                        .text_size(t.text_xs)
+                        .text_color(if chosen { t.text } else { t.text_muted })
+                        .when(chosen, |v| v.bg(t.selected))
+                        .when(!chosen, |v| {
+                            v.hover(move |s| s.bg(t.hover).text_color(t.text))
+                        })
+                        .focus_visible(move |s| s.border_color(t.accent))
+                        .child(label),
+                )
+            })
+            .collect();
+        let common = div()
+            .flex_none()
+            .w_full()
+            .px(px(5.))
+            .pb(px(6.))
+            .flex()
+            .children(common);
+        lines.push((held, common.into_any_element()));
+        lines.push(rule());
+
+        let weak = cx.weak_entity();
+        let step = format!("{:.2}×", f64::from(self.speed.step_points()) / 100.);
+        let steps = STEPS.map(|points| (f64::from(points) / 100.).to_string());
+        lines.extend(
+            control(Item::Step, named("倍速步长", "Speed step", &step)).map(|(focused, button)| {
+                let weak = weak.clone();
+                let options: Vec<_> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| (label.as_str(), index == self.speed.step))
+                    .collect();
+                let line = kit::menu_line(button, t)
+                    .py(px(3.))
+                    .child(kit::ellipsis_text(a.label("步长", "Step")).flex_1())
+                    .child(
+                        kit::segmented_pick(&options, t, move |index, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.speed.step = index;
+                                cx.notify();
+                            });
+                        })
+                        .flex_none()
+                        .w_auto()
+                        .font_family(t.font_mono),
+                    );
+                (focused, line.into_any_element())
+            }),
+        );
+
+        let right = self.speed.right;
+        lines.extend(
+            control(
+                Item::HoldRight,
+                named("长按 → 加速", "Hold → to speed up", switch(right)),
+            )
+            .map(|(focused, button)| {
+                let title = a.label("长按 → 加速", "Hold → to speed up");
+                let line = kit::menu_switch(button, title, None, right, t);
+                (focused, line.into_any_element())
+            }),
+        );
+        let direct = self.speed.direct;
+        let bound = self.boost_key(a);
+        let label = match &bound {
+            Some(key) if a.english() => format!("Speed-up key, {key} · Edit"),
+            Some(key) => format!("临时倍速键，{key} · 编辑"),
+            None => named("按住 D 立即加速", "Hold D to speed up", switch(direct)),
         };
-        let step_row = option_row(
-            "speed-step",
-            format!("倍速步长，{step:.2}×"),
-            &menu.rows[0],
-            "倍速步长",
-            true,
-            kit::segmented_visual(
-                &[
-                    ("0.01×", self.speed.step == 0),
-                    ("0.05×", self.speed.step == 1),
-                    ("0.10×", self.speed.step == 2),
-                    ("0.25×", self.speed.step == 3),
-                ],
-                t,
+        lines.extend(control(Item::HoldDirect, label).map(|(focused, button)| {
+            let line = match bound {
+                Some(key) => kit::menu_line(button, t)
+                    .child(kit::ellipsis_text(a.label("临时倍速键", "Speed-up key")).flex_1())
+                    .child(kit::menu_value(key, t))
+                    .child(kit::menu_arrow(false, t)),
+                None => {
+                    let title = a.label("按住 D 立即加速", "Hold D to speed up");
+                    kit::menu_switch(button, title, None, direct, t)
+                }
+            };
+            (focused, line.into_any_element())
+        }));
+        let rates = RATES.map(|percent| format!("{}×", f64::from(percent) / 100.));
+        lines.extend(
+            control(
+                Item::Boost,
+                named("临时倍速", "Speed while held", &rates[self.speed.rate]),
             )
-            .flex_none()
-            .font_family(t.font_mono),
-        );
-        let hold_right_row = option_row(
-            "speed-hold-right",
-            format!("长按 → 加速，{}", switch(self.speed.right)),
-            &menu.rows[1],
-            "长按 → 加速",
-            self.speed.right,
-            kit::toggle_indicator(self.speed.right, false, t),
-        );
-        let hold_direct_row = option_row(
-            "speed-hold-direct",
-            direct,
-            &menu.rows[2],
-            if bound {
-                "临时倍速键"
-            } else {
-                "按住 D 立即加速"
-            },
-            bound || self.speed.direct,
-            if bound {
-                kit::hstack(6.)
-                    .flex_none()
-                    .child(kit::keycap(bound_key, t))
-                    .child(kit::badge("编辑", BadgeTone::Accent, t))
-            } else {
-                kit::toggle_indicator(self.speed.direct, false, t)
-            },
-        );
-        let boost_rate_row = option_row(
-            "speed-rate",
-            format!("临时倍速，{boost}×"),
-            &menu.rows[3],
-            "临时倍速",
-            true,
-            kit::segmented_visual(
-                &[
-                    ("2×", self.speed.rate == 1),
-                    ("2.5×", self.speed.rate == 2),
-                    ("3×", self.speed.rate == 0),
-                ],
-                t,
-            )
-            .flex_none()
-            .font_family(t.font_mono),
-        );
-        let pitch_row = option_row(
-            "speed-pitch",
-            format!("变速时保持音调，{}", switch(pitch)),
-            &menu.rows[4],
-            "变速时保持音调",
-            pitch,
-            kit::toggle_indicator(pitch, false, t),
-        );
-        let done_button = kit::style_button(
-            row_button("speed-done", "完成".to_owned(), &menu.rows[5]),
-            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-            t,
-        )
-        .child("完成");
-        let scale = t.ui_scale.max(1.);
-        kit::modal_backdrop("speed-backdrop", px(0.), t)
-            .on_pinch(|_, _, cx| cx.stop_propagation())
-            .child(
-                kit::popover_surface(t)
-                    .id(&menu.rows[0])
-                    .role(Role::Dialog)
-                    .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                    .aria_label("播放速度设置")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(cx.listener(move |view, _, window, cx| {
-                        if view
-                            .speed
-                            .menu
-                            .as_ref()
-                            .is_some_and(|menu| menu.rows[0] == panel)
-                        {
-                            view.dismiss_speed_menu(window, cx);
-                        }
-                    }))
-                    .w(px((356. * scale).round()))
-                    .max_w(relative(0.94))
-                    .flex()
-                    .flex_col()
-                    .font_family(t.font_ui)
-                    .text_size(t.text_md)
-                    .text_color(t.text)
-                    .child(kit::panel_header(
-                        "播放速度设置",
-                        Some(rate_label.into()),
-                        Some(kit::keycap("[ / ]", t).into_any_element()),
-                        t,
-                    ))
+            .map(|(focused, button)| {
+                let options: Vec<_> = rates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| (label.as_str(), index == self.speed.rate))
+                    .collect();
+                let line = kit::menu_line(button, t)
+                    .py(px(3.))
+                    .child(kit::ellipsis_text(a.label("临时倍速", "Speed while held")).flex_1())
                     .child(
-                        div()
-                            .w_full()
-                            .p(t.sp_2)
-                            .flex()
-                            .flex_col()
-                            .gap(t.sp_1)
-                            .child(step_row)
-                            .child(kit::divider_h(t))
-                            .child(hold_right_row)
-                            .child(hold_direct_row)
-                            .child(boost_rate_row)
-                            .child(kit::divider_h(t))
-                            .child(pitch_row),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_none()
-                            .px(t.sp_3)
-                            .py(t.sp_2)
-                            .bg(t.bg)
-                            .border_t_1()
-                            .border_color(t.line)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(t.sp_2)
-                            .child(kit::keycap_hint("Backspace", "恢复 1×", t))
-                            .child(done_button),
-                    ),
+                        kit::segmented_pick(&options, t, move |index, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.speed.rate = index;
+                                cx.notify();
+                            });
+                        })
+                        .flex_none()
+                        .w_auto()
+                        .font_family(t.font_mono),
+                    );
+                (focused, line.into_any_element())
+            }),
+        );
+        lines.push(rule());
+
+        let pitch = self.player.state().pitch_correction;
+        lines.extend(
+            control(
+                Item::Pitch,
+                named("变速时保持音调", "Keep pitch", switch(pitch)),
             )
+            .map(|(focused, button)| {
+                let title = a.label("变速时保持音调", "Keep pitch");
+                let line = kit::menu_switch(button, title, None, pitch, t);
+                (focused, line.into_any_element())
+            }),
+        );
+
+        Some(self.dock_menu(
+            ["speed-panel", a.label("播放速度设置", "Playback speed")],
+            &menu.scroll,
+            lines,
+            Self::dismiss_speed_menu,
+            window,
+            cx,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_a_tenth_per_press_and_three_times_while_held() {
+        let speed = Speed::default();
+        assert_eq!(speed.step_points(), 10);
+        assert_eq!(RATES[speed.rate], 300);
+        assert!(!speed.right && !speed.direct);
+    }
+
+    #[test]
+    fn every_row_has_its_own_identity() {
+        let ids: std::collections::HashSet<_> = Item::all().map(Item::id).collect();
+        assert_eq!(ids.len(), Item::all().count());
     }
 }

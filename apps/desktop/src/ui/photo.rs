@@ -7,10 +7,9 @@ use super::{
         hstack, icons,
     },
 };
-use crate::platform::TITLE_HEIGHT;
 use geometry::{Change, Geometry, View};
 use gpui::{
-    AccessibleAction, Context, CursorStyle, Div, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
+    AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
     ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
 };
@@ -91,7 +90,7 @@ impl Desktop {
         let (title, inputs) = if self.hide_chrome(window) {
             (0., 0.)
         } else {
-            (metrics.title_height(TITLE_HEIGHT), self.input_bar_height())
+            (metrics.title, self.input_bar_height())
         };
         Geometry::new(
             coordinates(point(full.width, full.height)),
@@ -391,7 +390,7 @@ impl Desktop {
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
                     .whitespace_nowrap()
-                    .child(icons::render(Glyph::Preview, IconSize::Sm, t.accent, t))
+                    .child(icons::render(Glyph::Preview, IconSize::Sm, t.text_dim, t))
                     .child(badge),
             );
         }
@@ -489,21 +488,16 @@ impl Desktop {
 
             let button = match (glyph, caption) {
                 (Some(glyph), None) => {
-                    kit::style_icon_button(base, glyph, false, is_selected, true, !enabled, t)
+                    kit::style_icon_button(base, glyph, false, is_selected, !enabled, t)
                         .h(t.icon_hit)
                         .min_w(t.icon_hit)
                 }
-                (None, Some(caption)) => {
-                    kit::style_mono_button(base, is_selected, true, !enabled, t)
-                        .h(t.icon_hit)
-                        .px(px(6.))
-                        .when(is_selected, |v| {
-                            v.border_color(t.accent).font_weight(FontWeight::MEDIUM)
-                        })
-                        .child(caption)
-                }
+                (None, Some(caption)) => kit::style_mono_button(base, is_selected, !enabled, t)
+                    .h(t.icon_hit)
+                    .px(px(6.))
+                    .child(caption),
                 (Some(glyph), Some(caption)) => {
-                    let fg = if is_selected { t.accent } else { t.text_dim };
+                    let fg = if is_selected { t.text } else { t.text_dim };
                     let glyph_el = if is_selected || !enabled {
                         icons::render(glyph, IconSize::Sm, fg, t)
                     } else {
@@ -513,14 +507,12 @@ impl Desktop {
                         base,
                         ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm)
                             .selected(is_selected)
-                            .accent_when_selected(true)
                             .disabled(!enabled),
                         t,
                     )
                     .h(t.icon_hit)
                     .px(px(if compact { 5. } else { 7. }))
                     .gap(px(4.))
-                    .when(is_selected, |v| v.border_color(t.accent))
                     .child(glyph_el);
                     if compact && !matches!(change, Width) {
                         styled
@@ -547,7 +539,7 @@ impl Desktop {
                         .justify_center()
                         .font_family(t.font_mono)
                         .text_size(t.text_sm)
-                        .text_color(if is_actual { t.accent } else { t.text_muted })
+                        .text_color(t.text_muted)
                         .whitespace_nowrap()
                         .child(zoom),
                 );

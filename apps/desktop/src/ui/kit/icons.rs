@@ -154,6 +154,33 @@ impl IconSize {
     }
 }
 
+/// Purely visual icon selection from a filename. Never filters, rejects, or routes entries.
+pub fn file_glyph(name: &str) -> Glyph {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return Glyph::AlignLeft;
+    };
+    if ["mp4", "mkv", "webm", "mov", "avi", "ts", "m3u8"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        Glyph::Video
+    } else if ["wav", "m4a", "mp3", "flac", "aac", "ogg", "opus"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        Glyph::Music
+    } else if ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "dng"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        Glyph::Photo
+    } else if ["zip", "cbz"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        Glyph::Layers
+    } else {
+        Glyph::AlignLeft
+    }
+}
+
 /// Renders raw embedded SVG bytes at an explicit pixel size and color.
 #[inline]
 pub fn render_bytes(bytes: &'static [u8], size: Pixels, color: Rgba) -> Svg {

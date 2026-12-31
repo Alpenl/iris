@@ -157,6 +157,7 @@ impl Review {
                         item: Item::Repair(i),
                         name,
                         hint: if en { "Review" } else { "核对后应用" }.into(),
+                        shortcuts: Default::default(),
                     })
             })
     }

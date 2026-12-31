@@ -31,10 +31,10 @@ impl Action {
             Self::CopyPixels => ("photo-copy-pixels", "复制像素"),
             Self::SavePixels => ("photo-save-png", "保存 PNG"),
             Self::SaveOriginal => ("photo-save-original", "另存原件"),
-            Self::CopyFile => ("photo-copy-file", "复制文件…"),
+            Self::CopyFile => ("photo-copy-file", "复制文件"),
             Self::ConfirmFile => ("photo-confirm-file", "确认复制文件"),
-            Self::Wallpaper => ("photo-wallpaper", "设为壁纸…"),
-            Self::Trash => ("photo-trash", "移至回收站…"),
+            Self::Wallpaper => ("photo-wallpaper", "设为壁纸"),
+            Self::Trash => ("photo-trash", "移至回收站"),
             Self::ConfirmWallpaper => ("photo-wallpaper-confirm", "确认设置壁纸"),
             Self::ConfirmTrash => ("photo-trash-confirm", "确认移至回收站"),
         }

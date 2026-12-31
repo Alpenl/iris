@@ -212,11 +212,11 @@ impl Desktop {
                 filters = Filters::default();
                 preferred = None;
             }
-            Loaded::Directory(Err(problem)) => message = Some(problem),
+            Loaded::Directory(Err(problem)) => message = Some(Err(problem)),
             Loaded::Store(result, notice) => {
-                message = notice;
+                message = notice.map(Ok);
                 let scan = result.unwrap_or_else(|problem| {
-                    message = Some(problem);
+                    message = Some(Err(problem));
                     Scan::default()
                 });
                 self.plugin_center.update(cx, |center, cx| {

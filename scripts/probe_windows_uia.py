@@ -379,10 +379,10 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $off = '关闭音量增益（上限 100%）'
         Send-IrisKey 13
         $panel = Get-IrisDialog
-        $null = Get-IrisFocus 'audio-option-0' $on $false $panel
-        $oldClose = (Find-IrisNode 'audio-option-4' $panel).GetCurrentPattern($invoke)
+        $boost = Get-IrisFocus 'audio-boost' $on $true $panel
+        $oldBoost = $boost.GetCurrentPattern($invoke)
         Send-IrisKey 13
-        $null = Get-IrisFocus 'audio-option-0' $off $false $panel
+        $null = Get-IrisFocus 'audio-boost' $off $false $panel
         Send-IrisKey 27
         $null = Get-IrisFocus 'audio-settings' '音轨与音画同步' $false
         Test-IrisRange 'volume' 42 $false
@@ -392,10 +392,10 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         Send-IrisKey 13
         $panel = Get-IrisDialog
-        $null = Get-IrisFocus 'audio-option-0' $off $false $panel
-        Test-IrisRetired 'audio-close' { $oldClose.Invoke() }
+        $null = Get-IrisFocus 'audio-boost' $off $true $panel
+        Test-IrisRetired 'audio-boost' { $oldBoost.Invoke() }
         Send-IrisKey 13
-        $null = Get-IrisFocus 'audio-option-0' $on $false $panel
+        $null = Get-IrisFocus 'audio-boost' $on $false $panel
         Send-IrisKey 27
         $null = Get-IrisFocus 'audio-settings' '音轨与音画同步' $false
         Test-IrisRange 'volume' 100 $false
@@ -1139,11 +1139,11 @@ def _import_picker(api, picker):
 IMPORT_ACTIONS = r"""
     $fixture = [IO.Path]::Combine($env:TEMP,'keys','video.json')
     function Select-Keymap($keys, $title) {
-        $row = Get-ProfileResult $keys '导入快捷键' 'palette-row-0' '导入快捷键…'
+        $row = Get-ProfileResult $keys '导入快捷键' 'palette-row-0' '导入快捷键'
         Assert-Keymap
         Assert-IrisOwner $keys
         Assert-IrisOwner $row
-        if (!$row.Current.HasKeyboardFocus -or $row.Current.Name -cne '导入快捷键…' -or
+        if (!$row.Current.HasKeyboardFocus -or $row.Current.Name -cne '导入快捷键' -or
             $title -cnotin '音频快捷键','视频快捷键' -or $keys.Current.Name -cne $title) { throw 'wrong target' }
         Invoke-IrisButton $row
         Pick-Keymap
@@ -1158,7 +1158,7 @@ IMPORT_ACTIONS = r"""
         $keys = Open-KeyPage 'audio shortcuts' 'palette-row-0' '音频快捷键'
         Select-Keymap $keys '音频快捷键'
         $keys = Get-ProfileDialog '音频快捷键'
-        $null = Get-IrisFocus 'palette-row-0' '导入快捷键…' $false $keys
+        $null = Get-IrisFocus 'palette-row-0' '导入快捷键' $false $keys
         $condition = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty,'palette-status')
         $null = Wait-Iris 'scope-rejected' {
             Assert-IrisOwner $keys
@@ -1194,7 +1194,7 @@ IMPORT_ACTIONS = r"""
     } finally { $fileLock.Dispose() }
     Commit-KeyReview $review
     $keys = Get-ProfileDialog '视频快捷键'
-    $null = Get-IrisFocus 'palette-row-0' '导入快捷键…' $false $keys
+    $null = Get-IrisFocus 'palette-row-0' '导入快捷键' $false $keys
     Close-KeyPage 'palette-row-0' '视频快捷键'
 
     $script:phase = 'neighbor'
@@ -1355,18 +1355,18 @@ def shortcut_observations(*, importing):
     position(7)
     if importing:
         start(("audio shortcuts", row0, "音频快捷键"))
-        result("导入快捷键", row0, "导入快捷键…")
+        result("导入快捷键", row0, "导入快捷键")
         rows.append("keymap picked 音频快捷键")
         dialog("音频快捷键")
-        button(row0, "导入快捷键…")
+        button(row0, "导入快捷键")
         rows.append("wrong category rejected")
         close(row0, "音频快捷键")
         start()
-        result("导入快捷键", row0, "导入快捷键…")
+        result("导入快捷键", row0, "导入快捷键")
         rows.append("keymap picked 视频快捷键")
         review("预览导入")
         dialog(video[-1])
-        button(row0, "导入快捷键…")
+        button(row0, "导入快捷键")
         close()
         start(("audio shortcuts", row0, "音频快捷键"))
         result("toggle_pause space", *pause)
@@ -1459,8 +1459,8 @@ def validate(pid, output, *, m2=False):
         subtitles = "subtitle-settings ControlType.Button 外挂字幕与同步 focus=True"
         audio = "audio-settings ControlType.Button 音轨与音画同步 focus=True"
         panel = "dialog ControlType.Window 音轨与音画同步 background=hidden"
-        boost = "audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True"
-        bound = "audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True"
+        boost = "audio-boost ControlType.Button 开启音量增益（上限 200%） focus=True"
+        bound = "audio-boost ControlType.Button 关闭音量增益（上限 100%） focus=True"
         mute = "mute ControlType.Button 静音 focus=True"
         unmute = "mute ControlType.Button 取消静音 focus=True"
         more = "more ControlType.Button 更多 focus=True"
@@ -1471,7 +1471,7 @@ def validate(pid, output, *, m2=False):
             play, first, time + "0/1.5/10", play, jump, time + "focus=True", mute,
             volume + "focus=True", level, time + "0/1.5/10",
             subtitles, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
-            volume + "focus=True", subtitles, audio, panel, bound, "retired audio-close rejected",
+            volume + "focus=True", subtitles, audio, panel, bound, "retired audio-boost rejected",
             boost, audio, volume + "0/100/100", level, volume + "focus=True", subtitles, audio, speed, more,
             "screen ControlType.Button 全屏 focus=True",
             "open-palette ControlType.Button 命令面板 focus=True",

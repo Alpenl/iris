@@ -114,7 +114,7 @@ PROFILE = r"""
     function Test-ProfileSettings($launcher) {
         Invoke-ProfileButton $launcher
         $page = Get-ProfileDialog '命令面板'
-        $settings = Get-ProfileResult $page 'open_settings' 'palette-open_settings' '打开设置…'
+        $settings = Get-ProfileResult $page 'open_settings' 'palette-open_settings' '打开设置'
         $value = [System.Windows.Automation.ValuePattern]::Pattern
         $oldQuery = (Find-IrisNode 'palette-search' $page).GetCurrentPattern($value)
         $oldSettings = $settings.GetCurrentPattern($invoke)
@@ -137,7 +137,7 @@ PROFILE = r"""
         Invoke-ProfileButton $back
 
         $page = Get-ProfileDialog '命令面板'
-        $null = Get-IrisFocus 'palette-open_settings' '打开设置…' $false $page
+        $null = Get-IrisFocus 'palette-open_settings' '打开设置' $false $page
         Test-IrisRetired 'settings' { $oldSettings.Invoke() }
         Test-IrisRetired 'query' { $oldQuery.SetValue('插件中心') }
         $current = Find-IrisNode 'palette-search' $page
@@ -276,7 +276,7 @@ def validate(pid, stage, output):
         launcher = "open-palette ControlType.Button 命令面板 focus=True"
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
-        settings = "palette-open_settings ControlType.Button 打开设置… focus=True"
+        settings = "palette-open_settings ControlType.Button 打开设置 focus=True"
         expected.extend([time, launcher, "gallery ControlType.Button 图库侧栏 focus=True",
                          "settings ControlType.Button 设置 focus=True", launcher])
         if not private:

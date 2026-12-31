@@ -1,6 +1,6 @@
 use super::{Action, Desktop, Pane, policy};
 use crate::{
-    platform::{DRAWS_CAPTION, TITLE_HEIGHT, TITLE_INSET},
+    platform::{DRAWS_CAPTION, TITLE_INSET},
     ui::{
         kit::{
             self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
@@ -36,11 +36,7 @@ fn action_button(
     let icon_color = match spec.style.variant {
         ButtonVariant::Primary => t.on_accent,
         ButtonVariant::Danger => t.danger,
-        ButtonVariant::Chip if spec.style.selected => t.text,
-        ButtonVariant::Secondary if spec.style.selected && spec.style.accent_when_selected => {
-            t.accent
-        }
-        ButtonVariant::Secondary if spec.style.selected => t.text,
+        _ if spec.style.selected => t.text,
         _ => t.text_dim,
     };
     let icon_size = match spec.style.size {
@@ -487,13 +483,12 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let doc = self.document.as_ref()?;
-        let t = self.appearance.tokens_for_titlebar(TITLE_HEIGHT);
+        let t = self.appearance.tokens();
         let action =
             |id: &str,
              label: &str,
              glyph: Glyph,
              selected: bool,
-             accent_when_selected: bool,
              focus: &FocusHandle,
              invoke: fn(&mut Desktop, &mut Window, &mut Context<Desktop>)| {
                 let owner = doc.owner.clone();
@@ -504,8 +499,7 @@ impl Desktop {
                         glyph: Some(glyph),
                         trailing_glyph: None,
                         style: ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm)
-                            .selected(selected)
-                            .accent_when_selected(accent_when_selected),
+                            .selected(selected),
                         mono: false,
                     },
                     t,
@@ -545,19 +539,13 @@ impl Desktop {
                     .items_center()
                     .gap(t.sp_2)
                     .map(|v| drag_region(v, window))
-                    .child(div().size(px(6.)).flex_none().bg(t.accent))
-                    .child(icons::render(Glyph::FilePath, IconSize::Sm, t.text_dim, t))
                     .child(
                         kit::ellipsis_text(doc.title.clone())
                             .flex_1()
                             .font_weight(FontWeight::MEDIUM)
                             .text_size(t.text_md)
                             .text_color(t.text),
-                    )
-                    .child(kit::badge("PDF", BadgeTone::Neutral, t))
-                    .when(split_open, |d| {
-                        d.child(kit::badge("双视图", BadgeTone::Accent, t))
-                    }),
+                    ),
             )
             .when(doc.input.is_some(), |v| {
                 let split = if split_open { "单视图" } else { "双视图" };
@@ -571,7 +559,6 @@ impl Desktop {
                     split,
                     Glyph::Layers,
                     split_open,
-                    true,
                     &doc.split,
                     Self::split_document,
                 ))
@@ -580,7 +567,6 @@ impl Desktop {
                     screen,
                     screen_glyph,
                     fullscreen,
-                    false,
                     &doc.screen,
                     |_, window, _| window.toggle_fullscreen(),
                 ))
@@ -589,7 +575,6 @@ impl Desktop {
                 "pdf-close",
                 "关闭",
                 Glyph::Close,
-                false,
                 false,
                 &doc.close,
                 Self::close_document,
@@ -673,11 +658,6 @@ impl Desktop {
                             .justify_center()
                             .p(t.sp_4)
                             .when_some(notice, |stage, text| {
-                                let (border, dot, fg) = if opening {
-                                    (t.line_strong, t.accent, t.text_muted)
-                                } else {
-                                    (t.danger, t.danger, t.text)
-                                };
                                 stage.child(
                                     div()
                                         .id("document-message")
@@ -689,33 +669,26 @@ impl Desktop {
                                         .rounded(t.r_lg)
                                         .bg(t.surface)
                                         .border_1()
-                                        .border_color(border)
+                                        .border_color(t.line_strong)
                                         .shadow(t.popover_shadow())
                                         .flex()
                                         .flex_col()
                                         .gap(t.sp_2)
                                         .child(
-                                            kit::hstack(8.)
-                                                .child(div().flex_none().size(px(6.)).bg(dot))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(t.text_md)
-                                                        .text_color(fg)
-                                                        .child(text),
-                                                ),
+                                            div()
+                                                .text_size(t.text_md)
+                                                .text_color(if opening {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text
+                                                })
+                                                .child(text),
                                         )
                                         .child(
-                                            kit::hstack(6.)
-                                                .pt(px(2.))
-                                                .child(kit::keycap("Esc", t))
-                                                .child(
-                                                    div()
-                                                        .text_size(t.text_xs)
-                                                        .text_color(t.text_faint)
-                                                        .child("关闭查看器"),
-                                                ),
+                                            div()
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_dim)
+                                                .child("按 Esc 关闭查看器。"),
                                         ),
                                 )
                             }),

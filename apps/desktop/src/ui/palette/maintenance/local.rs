@@ -34,8 +34,8 @@ impl Choice {
             (Self::CopyGuide(_), true) => "Copy instructions",
             (Self::CopyParent { .. }, false) => "复制父目录",
             (Self::CopyParent { .. }, true) => "Copy parent folder",
-            (Self::Backup { .. }, false) => "选择空目录…",
-            (Self::Backup { .. }, true) => "Choose empty folder…",
+            (Self::Backup { .. }, false) => "选择空目录",
+            (Self::Backup { .. }, true) => "Choose empty folder",
         }
     }
 }

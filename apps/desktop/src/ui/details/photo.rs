@@ -146,7 +146,7 @@ impl Desktop {
             dialog.close = cx.focus_handle();
             dialog.buttons = vec![(confirm, cx.focus_handle())];
             dialog.scroll = ScrollHandle::new();
-            dialog.status = "按 Esc 取消";
+            dialog.status = "";
             window.focus(&dialog.close, cx);
             return;
         }

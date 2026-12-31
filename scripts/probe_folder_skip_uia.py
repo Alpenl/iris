@@ -77,7 +77,7 @@ COMMON = r"""
         $start = Get-IrisFocus 'open-palette' '命令面板' $true
         Invoke-IrisButton $start
         $commands = Get-ProfileDialog '命令面板'
-        $settings = Get-ProfileResult $commands 'open_settings' 'palette-open_settings' '打开设置…'
+        $settings = Get-ProfileResult $commands 'open_settings' 'palette-open_settings' '打开设置'
         Invoke-IrisButton $settings
         $page = Get-ProfileDialog '设置'
         $field = Get-ProfileSearch $page
@@ -293,7 +293,7 @@ def validate(pid, stage, output):
         button("open-palette", "命令面板")
         dialog("命令面板")
         search("open_settings")
-        button("palette-open_settings", "打开设置…")
+        button("palette-open_settings", "打开设置")
         dialog("设置")
         search("本目录")
         choices(intro, credits, undo)

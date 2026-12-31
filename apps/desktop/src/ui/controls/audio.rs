@@ -1,12 +1,8 @@
 //! A load-local audio menu. Reopening allocates new button identities so a
 //! retained accessibility action cannot select a row in a replacement list.
-use super::{Desktop, command_button};
-use crate::ui::kit::{
-    self, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
-};
-use gpui::{
-    Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgba,
-};
+use super::{Desktop, command_button, delay_label};
+use crate::ui::kit::{self, Appearance, MenuLine, MenuScroll};
+use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*};
 use iris_app::{Action, AudioTrack, LoadId};
 use std::rc::Rc;
 
@@ -21,8 +17,9 @@ struct Panel {
     id: LoadId,
     tracks: Option<AudioTrack>,
     prior: FocusHandle,
-    handles: Vec<FocusHandle>,
-    scroll: ScrollHandle,
+    /// In the order in which they are drawn.
+    rows: Vec<(Item, FocusHandle)>,
+    scroll: MenuScroll,
 }
 
 impl AudioControls {
@@ -41,7 +38,7 @@ impl AudioControls {
 
     pub(in crate::ui) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         if let Some(panel) = self.panel.take() {
-            if panel.handles.iter().any(|h| h.is_focused(window)) {
+            if panel.rows.iter().any(|(_, focus)| focus.is_focused(window)) {
                 window.focus(&panel.prior, cx);
             }
             cx.notify();
@@ -49,14 +46,27 @@ impl AudioControls {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
-    Boost,
+    Track(AudioTrack),
+    Reset,
     Earlier,
     Later,
-    Reset,
-    Track(AudioTrack),
-    Close,
+    Boost,
+    Output,
+}
+
+impl Item {
+    fn id(self) -> SharedString {
+        match self {
+            Self::Track(track) => format!("audio-track-{}", track.ordinal).into(),
+            Self::Reset => "audio-reset".into(),
+            Self::Earlier => "audio-earlier".into(),
+            Self::Later => "audio-later".into(),
+            Self::Boost => "audio-boost".into(),
+            Self::Output => "audio-output-settings".into(),
+        }
+    }
 }
 
 fn shortcut(key: &str, shift: bool, held: bool) -> Option<Item> {
@@ -68,13 +78,12 @@ fn shortcut(key: &str, shift: bool, held: bool) -> Option<Item> {
     }
 }
 
-pub(super) fn delay_label(ms: i16) -> String {
-    let seconds = f64::from(ms) / 1000.;
-    if ms % 10 == 0 {
-        format!("{seconds:+.2}s")
-    } else {
-        format!("{seconds:+.3}s")
-    }
+/// A lost output device needs a decision from the user.
+pub(super) fn lost_label(a: Appearance) -> &'static str {
+    a.label(
+        "音频输出失效，请重新选择设备",
+        "Audio output lost. Choose a device",
+    )
 }
 
 impl Desktop {
@@ -87,17 +96,38 @@ impl Desktop {
             && !self.player.state().still_image
     }
 
+    fn audio_item_visible(&self, item: Item) -> bool {
+        let state = self.player.state();
+        match item {
+            Item::Track(_) | Item::Boost => true,
+            Item::Earlier | Item::Later => state.audio.is_some(),
+            Item::Reset => state.audio.is_some() && state.audio_delay_ms != 0,
+            Item::Output => self.output_owner().is_some(),
+        }
+    }
+
     fn audio_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         let action = match item {
-            Item::Boost => self.player.toggle_volume_boost(),
-            Item::Earlier => self.player.adjust_audio_delay(-50),
-            Item::Later => self.player.adjust_audio_delay(50),
-            Item::Reset => Action::AudioDelayMs(0),
             Item::Track(choice) => {
                 self.audio_controls.dismiss(window, cx);
                 Action::SelectAudio(choice)
             }
-            Item::Close => return self.audio_controls.dismiss(window, cx),
+            Item::Output => {
+                self.audio_controls.dismiss(window, cx);
+                return self.show_output(window, cx);
+            }
+            Item::Boost => self.player.toggle_volume_boost(),
+            Item::Earlier => self.player.adjust_audio_delay(-50),
+            Item::Later => self.player.adjust_audio_delay(50),
+            Item::Reset => {
+                // The button goes away with the offset it clears.
+                if let Some(panel) = &self.audio_controls.panel
+                    && let Some((_, next)) = panel.rows.iter().find(|(row, _)| *row == Item::Later)
+                {
+                    window.focus(next, cx);
+                }
+                Action::AudioDelayMs(0)
+            }
         };
         self.perform(action, cx);
     }
@@ -133,19 +163,39 @@ impl Desktop {
         self.cancel_speed(cx);
         self.cancel_preview(cx);
         let tracks = self.player.state().audio;
-        let count = tracks.map_or(0, |track| track.count);
-        let panel = Rc::new(Panel {
+        let choices = tracks.into_iter().flat_map(|track| {
+            (1..=track.count).map(move |ordinal| Item::Track(AudioTrack { ordinal, ..track }))
+        });
+        let rows: Vec<_> = choices
+            .chain([
+                Item::Reset,
+                Item::Earlier,
+                Item::Later,
+                Item::Boost,
+                Item::Output,
+            ])
+            .map(|item| (item, cx.focus_handle()))
+            .collect();
+        let current = tracks.map(Item::Track);
+        let start = rows
+            .iter()
+            .find(|(item, _)| Some(*item) == current)
+            .or_else(|| rows.iter().find(|(item, _)| self.audio_item_visible(*item)))
+            .map(|(_, focus)| focus.clone());
+        let prior = window
+            .focused(cx)
+            .unwrap_or_else(|| self.audio_controls.settings.clone());
+        if let Some(start) = start {
+            window.focus(&start, cx);
+        }
+        self.message = None;
+        self.audio_controls.panel = Some(Rc::new(Panel {
             id,
             tracks,
-            prior: window
-                .focused(cx)
-                .unwrap_or_else(|| self.audio_controls.settings.clone()),
-            handles: (0..count + 5).map(|_| cx.focus_handle()).collect(),
-            scroll: ScrollHandle::new(),
-        });
-        window.focus(&panel.handles[0], cx);
-        self.message = None;
-        self.audio_controls.panel = Some(panel);
+            prior,
+            rows,
+            scroll: MenuScroll::default(),
+        }));
         cx.notify();
     }
 
@@ -166,42 +216,50 @@ impl Desktop {
         let Some(panel) = &self.audio_controls.panel else {
             return;
         };
-        let key = &event.keystroke;
-        match key.key.as_str() {
-            "escape" => self.audio_controls.dismiss(window, cx),
-            "tab" | "up" | "down" => {
-                let len = panel.handles.len();
-                let current = panel
-                    .handles
-                    .iter()
-                    .position(|h| h.is_focused(window))
-                    .unwrap_or(0);
-                let reverse = key.key == "up" || (key.key == "tab" && key.modifiers.shift);
-                let next = (current + if reverse { len - 1 } else { 1 }) % len;
-                if next > 0 && next <= panel.tracks.map_or(0, |t| t.count) {
-                    panel.scroll.scroll_to_item(next - 1);
-                }
-                window.focus(&panel.handles[next], cx);
-            }
+        if event.keystroke.key == "escape" {
+            self.audio_controls.dismiss(window, cx);
+        } else {
+            let rows: Vec<_> = panel
+                .rows
+                .iter()
+                .filter(|(item, _)| self.audio_item_visible(*item))
+                .map(|(_, focus)| focus)
+                .collect();
             // GPUI activates the focused command button on key-up.
-            _ => return,
+            if !kit::menu_step(&rows, &event.keystroke, window, cx) {
+                return;
+            }
+            cx.notify();
         }
         window.prevent_default();
         cx.stop_propagation();
     }
 
-    pub(super) fn audio_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(in crate::ui) fn audio_overlay(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let panel = self.audio_controls.panel.as_ref()?;
         let state = self.player.state();
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let count = panel.tracks.map_or(0, |track| track.count);
-        let make_button = |index: usize, item: Item, label: String, selected: bool| {
+        let focused = |items: &[Item]| {
+            panel
+                .rows
+                .iter()
+                .any(|(item, focus)| items.contains(item) && focus.is_focused(window))
+        };
+        let control = |item: Item, label: SharedString| {
+            let (_, focus) = panel
+                .rows
+                .iter()
+                .find(|(row, _)| *row == item && self.audio_item_visible(item))?;
             let live = panel.clone();
-            command_button(
-                format!("audio-option-{index}"),
+            Some(command_button(
+                item.id(),
                 label,
-                &panel.handles[index],
+                focus,
                 cx,
                 move |view, window, cx| {
                     if view.player.is_current(live.id)
@@ -209,245 +267,117 @@ impl Desktop {
                             .audio_controls
                             .panel
                             .as_ref()
-                            .is_some_and(|p| Rc::ptr_eq(p, &live))
+                            .is_some_and(|now| Rc::ptr_eq(now, &live))
                     {
                         view.audio_item(item, window, cx);
                     }
                 },
-            )
-            .when(matches!(item, Item::Track(_) | Item::Boost), |el| {
-                el.aria_selected(selected)
-            })
-        };
-        let boost = if state.volume_boost {
-            "关闭音量增益（上限 100%）"
-        } else {
-            "开启音量增益（上限 200%）"
-        };
-        let boost_button = make_button(0, Item::Boost, boost.into(), state.volume_boost)
-            .w_full()
-            .min_h(t.row_h + px(6.))
-            .flex_none()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(t.r_sm)
-            .bg(if state.volume_boost { t.selected } else { t.bg })
-            .border_1()
-            .border_color(if state.volume_boost { t.accent } else { t.line })
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(t.sp_2)
-            .text_size(t.text_md)
-            .text_color(if state.volume_boost { t.accent } else { t.text })
-            .hover(move |s| s.bg(t.hover))
-            .focus_visible(move |s| s.border_color(t.accent))
-            .child(
-                kit::hstack(8.)
-                    .flex_1()
-                    .min_w_0()
-                    .child(kit::icons::render(
-                        Glyph::Volume,
-                        IconSize::Sm,
-                        if state.volume_boost {
-                            t.accent
-                        } else {
-                            t.text_dim
-                        },
-                        t,
-                    ))
-                    .child(kit::ellipsis_text(boost)),
-            )
-            .child(kit::toggle_indicator(state.volume_boost, false, t));
-
-        let delay_text = delay_label(state.audio_delay_ms);
-        let delay_caption = format!("音画同步 {delay_text}");
-        let sync_step_btn = |index: usize, item: Item, label: &'static str| {
-            kit::style_button(
-                make_button(index, item, label.into(), false),
-                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                t,
-            )
-            .flex_1()
-            .child(label)
-        };
-        let close_btn = kit::style_button(
-            make_button(count + 4, Item::Close, "关闭".into(), false),
-            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
-            t,
-        )
-        .child("关闭");
-
-        let body = div()
-            .w_full()
-            .p(px(14.))
-            .flex()
-            .flex_col()
-            .gap(t.sp_3)
-            .child(boost_button)
-            .child(
-                kit::vstack(6.)
-                    .w_full()
-                    .child(kit::section_header(
-                        a.label("音轨", "Audio Tracks"),
-                        Some(
-                            kit::badge(format!("{count}"), BadgeTone::Neutral, t)
-                                .into_any_element(),
-                        ),
-                        t,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .p(t.sp_1)
-                            .rounded(t.r_sm)
-                            .bg(t.bg)
-                            .border_1()
-                            .border_color(t.line)
-                            .when_some(panel.tracks, |d, track| {
-                                d.child(
-                                    div()
-                                        .id("audio-choices")
-                                        .max_h(px(116.))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&panel.scroll)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .children((1..=track.count).map(|ordinal| {
-                                            let choice = AudioTrack { ordinal, ..track };
-                                            let selected = state.audio == Some(choice);
-                                            let label = if selected {
-                                                format!("音轨 {ordinal}（已选中）")
-                                            } else {
-                                                format!("音轨 {ordinal}")
-                                            };
-                                            make_button(
-                                                ordinal,
-                                                Item::Track(choice),
-                                                label.clone(),
-                                                selected,
-                                            )
-                                            .w_full()
-                                            .h(t.row_h)
-                                            .flex_none()
-                                            .px(px(8.))
-                                            .rounded(t.r_sm)
-                                            .border_1()
-                                            .border_color(rgba(0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(t.sp_2)
-                                            .when(selected, |row| row.bg(t.selected))
-                                            .text_size(t.text_md)
-                                            .text_color(if selected { t.accent } else { t.text })
-                                            .hover(move |s| s.bg(t.hover))
-                                            .focus_visible(move |s| s.border_color(t.accent))
-                                            .child(
-                                                kit::hstack(6.)
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .when(selected, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_none()
-                                                                .w(px(2.))
-                                                                .h(px(14.))
-                                                                .bg(t.accent),
-                                                        )
-                                                    })
-                                                    .child(kit::ellipsis_text(label)),
-                                            )
-                                            .when(
-                                                selected,
-                                                |row| {
-                                                    row.child(kit::icons::render(
-                                                        Glyph::Check,
-                                                        IconSize::Sm,
-                                                        t.accent,
-                                                        t,
-                                                    ))
-                                                },
-                                            )
-                                        })),
-                                )
-                            })
-                            .when(count == 0, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_dim)
-                                        .child("当前媒体没有音轨"),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                kit::vstack(6.)
-                    .w_full()
-                    .child(kit::section_header(
-                        a.label("音画同步", "Audio Sync"),
-                        Some(kit::keycap("Alt+Z / X", t).into_any_element()),
-                        t,
-                    ))
-                    .child(
-                        kit::inset_card(8., t)
-                            .child(
-                                div()
-                                    .id("audio-delay")
-                                    .role(Role::Status)
-                                    .aria_label(delay_caption.clone())
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(a.mono())
-                                    .text_size(t.text_md)
-                                    .text_color(if state.audio_delay_ms != 0 {
-                                        t.accent
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .child(delay_caption),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(t.sp_1)
-                                    .child(sync_step_btn(count + 1, Item::Earlier, "提前 50 ms"))
-                                    .child(sync_step_btn(count + 2, Item::Reset, "归零"))
-                                    .child(sync_step_btn(count + 3, Item::Later, "延后 50 ms")),
-                            ),
-                    ),
-            )
-            .when_some(self.message, |el, message| {
-                el.child(kit::status_banner(
-                    "audio-feedback",
-                    message,
-                    BannerTone::Accent,
-                    t,
-                ))
-            });
-
-        let card = kit::modal_card(&panel.handles[0], "音轨与音画同步", 340., 480., false, t)
-            .text_color(t.text)
-            .child(kit::modal_header(
-                "音轨与音画同步",
-                Some(format!("{}%", state.volume).into()),
-                None,
-                t,
             ))
-            .child(body)
-            .child(kit::modal_footer(t).child(close_btn));
+        };
+        let rule = || (false, kit::menu_divider(t).into_any_element());
+        let mut lines: Vec<MenuLine> = Vec::new();
 
-        Some(kit::modal_backdrop("audio-modal-backdrop", px(0.), t).child(card))
+        for (item, _) in &panel.rows {
+            if let Item::Track(choice) = *item {
+                let label =
+                    SharedString::from(format!("{} {}", a.label("音轨", "Track"), choice.ordinal));
+                let chosen = state.audio == Some(choice);
+                lines.extend(control(*item, label.clone()).map(|button| {
+                    let line = kit::menu_choice(button, label, chosen, t);
+                    (focused(&[*item]), line.into_any_element())
+                }));
+            }
+        }
+        if lines.is_empty() {
+            let empty = kit::menu_group(t)
+                .text_color(t.text_dim)
+                .child(a.label("没有音轨", "No audio track"));
+            lines.push((false, empty.into_any_element()));
+        }
+        lines.push(rule());
+
+        if let Some((earlier, later)) =
+            control(Item::Earlier, a.label("提前 50 ms", "50 ms earlier").into()).zip(control(
+                Item::Later,
+                a.label("延后 50 ms", "50 ms later").into(),
+            ))
+        {
+            let reset = a.label("还原", "Reset");
+            let reset =
+                control(Item::Reset, reset.into()).map(|button| kit::menu_reset(button, reset, t));
+            let line = kit::menu_stepper(
+                "audio-delay",
+                a.label("音画同步", "Audio sync"),
+                delay_label(state.audio_delay_ms.into()),
+                reset,
+                [earlier, later],
+                t,
+            );
+            lines.push((
+                focused(&[Item::Reset, Item::Earlier, Item::Later]),
+                line.into_any_element(),
+            ));
+        }
+
+        let boost = if state.volume_boost {
+            a.label(
+                "关闭音量增益（上限 100%）",
+                "Turn off volume boost (up to 100%)",
+            )
+        } else {
+            a.label(
+                "开启音量增益（上限 200%）",
+                "Turn on volume boost (up to 200%)",
+            )
+        };
+        lines.extend(control(Item::Boost, boost.into()).map(|button| {
+            let line = kit::menu_switch(
+                button.aria_selected(state.volume_boost),
+                a.label("音量增益", "Volume boost"),
+                Some(a.label("可调到 200%，声音可能失真", "Up to 200%, may distort")),
+                state.volume_boost,
+                t,
+            );
+            (focused(&[Item::Boost]), line.into_any_element())
+        }));
+
+        let lost = self.output_lost();
+        let device = if lost {
+            Some(a.label("已失效", "Lost").to_owned())
+        } else {
+            self.output_device(a)
+        };
+        let output = a.label("输出与音效", "Output and effects");
+        if let Some(button) = control(Item::Output, output.into()) {
+            lines.push(rule());
+            let line = kit::menu_line(button, t)
+                .when(lost, |v| {
+                    v.text_color(t.danger).aria_description(lost_label(a))
+                })
+                .child(div().flex_none().child(output))
+                .child(div().flex_1())
+                .when_some(device, |v, device| {
+                    v.when(!lost, |v| v.aria_description(device.clone())).child(
+                        kit::ellipsis_text(device)
+                            .text_size(t.text_sm)
+                            .text_color(if lost { t.danger } else { t.text_dim }),
+                    )
+                })
+                .child(kit::menu_arrow(false, t));
+            lines.push((focused(&[Item::Output]), line.into_any_element()));
+        }
+
+        Some(self.dock_menu(
+            [
+                "audio-panel",
+                a.label("音轨与音画同步", "Audio tracks and sync"),
+            ],
+            &panel.scroll,
+            lines,
+            |view, window, cx| view.audio_controls.dismiss(window, cx),
+            window,
+            cx,
+        ))
     }
 }
 
@@ -487,8 +417,6 @@ mod tests {
         assert_eq!(shortcut("z", true, false), Some(Item::Reset));
         assert_eq!(shortcut("z", true, true), None);
         assert_eq!(shortcut("x", true, false), None);
-        assert_eq!(delay_label(50), "+0.05s");
-        assert_eq!(delay_label(-15), "-0.015s");
     }
 
     #[test]

@@ -64,31 +64,30 @@ impl Edit {
         }
     }
 
-    pub(in crate::ui) fn keywords(self) -> &'static str {
+    /// Its name, what else it answers to, and its English name.
+    pub(in crate::ui) fn names(self) -> (&'static str, &'static str, &'static str) {
         match self.field {
-            Field::Seek(_) => "seek step skip seconds 定位 快进 快退 秒数",
-            Field::Simultaneous(_) => "simultaneous playback windows 并行 多窗口 互斥",
+            Field::Seek(_) => (
+                "短跳步长",
+                "seek step skip seconds 定位 快进 快退 秒数",
+                "Seek step",
+            ),
+            Field::Simultaneous(_) => (
+                "多个窗口同时播放",
+                "simultaneous playback windows 并行 多窗口 互斥",
+                "Simultaneous playback",
+            ),
         }
     }
 
-    pub(in crate::ui) fn label(self, english: bool) -> String {
+    pub(in crate::ui) fn value(self, english: bool) -> String {
         match (self.field, english) {
-            (Field::Seek(current), false) => format!(
-                "短跳步长从 {} 秒改为 {} 秒",
-                current.as_secs_f64(),
-                next_step(current)
-            ),
-            (Field::Seek(current), true) => format!(
-                "Change seek step from {} s to {} s",
-                current.as_secs_f64(),
-                next_step(current)
-            ),
-            (Field::Simultaneous(true), false) => "仅允许一个普通窗口播放".into(),
-            (Field::Simultaneous(true), true) => "Play in one regular window at a time".into(),
-            (Field::Simultaneous(false), false) => "允许多个普通窗口同时播放".into(),
-            (Field::Simultaneous(false), true) => {
-                "Allow simultaneous playback in regular windows".into()
-            }
+            (Field::Seek(current), false) => format!("{} 秒", current.as_secs_f64()),
+            (Field::Seek(current), true) => format!("{} s", current.as_secs_f64()),
+            (Field::Simultaneous(true), false) => "开".into(),
+            (Field::Simultaneous(true), true) => "On".into(),
+            (Field::Simultaneous(false), false) => "关".into(),
+            (Field::Simultaneous(false), true) => "Off".into(),
         }
     }
 
@@ -334,8 +333,8 @@ mod tests {
         assert!(windows.normal(Mode::Normal).unwrap().history.is_some());
         assert!(windows.choices(Mode::Normal, None).is_none());
         assert_eq!(seek.id(), "profile-seek-step");
-        assert!(seek.label(false).contains("5 秒改为 10 秒"));
-        assert!(simultaneous.label(true).contains("one regular window"));
+        assert_eq!(seek.value(false), "5 秒");
+        assert_eq!(simultaneous.value(true), "On");
         for (mode, edit) in [
             (Mode::Private, seek),
             (Mode::Private, simultaneous),
@@ -410,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_labels_after_two_peer_edits_do_not_restore_the_old_revision() {
+    fn matching_values_after_two_peer_edits_do_not_restore_the_old_revision() {
         use crate::ui::kit::{Appearance, Change as Display};
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
@@ -425,11 +424,8 @@ mod tests {
         }
         assert_ne!(appearance.colors(), original.colors());
         assert_ne!(appearance.metrics(), original.metrics());
-        assert_eq!(stale.label(original.english()), "仅允许一个普通窗口播放");
-        assert_eq!(
-            stale.label(appearance.english()),
-            "Play in one regular window at a time"
-        );
+        assert_eq!(stale.value(original.english()), "开");
+        assert_eq!(stale.value(appearance.english()), "On");
         for expected in [false, true] {
             let [_, choice] = windows.choices(Mode::Normal, Some(&peer)).unwrap();
             let (order, reply) = windows
@@ -440,7 +436,7 @@ mod tests {
             assert_eq!(windows.playback.simultaneous, expected);
         }
         let [_, current] = windows.choices(Mode::Normal, Some(&first)).unwrap();
-        assert_eq!(current.label(false), stale.label(false));
+        assert_eq!(current.value(false), stale.value(false));
         assert_ne!(current.base, stale.base);
         let settings = parent.join("iris-next/settings.toml");
         let saved = fs::read(&settings).unwrap();

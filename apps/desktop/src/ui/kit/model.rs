@@ -151,17 +151,13 @@ pub struct Metrics {
     pub row: f32,
     pub dock: f32,
     pub ui_scale: f32,
-    title: f32,
+    /// As tall as the native title bar at the standard size.
+    pub title: f32,
 }
 
 impl Metrics {
-    /// A 36px row must fit inside an unscaled 32px system title bar.
     pub fn icon_hit(self) -> f32 {
-        self.row.min(self.title_height(32.)).min(32.)
-    }
-
-    pub fn title_height(self, native: f32) -> f32 {
-        if native >= 36. { self.dock } else { self.title }
+        self.row.min(self.title).min(32.)
     }
 }
 

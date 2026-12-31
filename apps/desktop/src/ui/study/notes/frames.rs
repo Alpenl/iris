@@ -1,13 +1,9 @@
 //! A frame belongs to one occurrence in an immutable note revision. The
 //! export may deduplicate files, but this view keeps every source position.
 use super::{Appearance, Context, Desktop, Selection, Window, source::Document};
-use crate::ui::kit::{
-    BadgeTone, Glyph, IconSize, badge, ellipsis_text, hbetween, hstack, icons, keycap, panel_card,
-};
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, FocusHandle, FontWeight, ObjectFit, RenderImage, Role, ScrollHandle, div, img,
-    prelude::*, px,
+    AnyElement, FocusHandle, ObjectFit, RenderImage, Role, ScrollHandle, div, img, prelude::*, px,
 };
 use iris_base::text::is_control_or_bidi;
 use iris_data::annotations::FrameIssue;
@@ -203,27 +199,18 @@ impl Decoded {
 }
 
 impl Picture {
-    pub fn render(
-        &self,
-        a: Appearance,
-        label: String,
-        focus: &FocusHandle,
-        scroll: &ScrollHandle,
-    ) -> AnyElement {
-        let image = img(self.image.clone()).object_fit(ObjectFit::Contain);
-        let image = if let Some((w, h)) = self.scale.dimensions(self.size) {
-            image.flex_none().w(px(w as f32)).h(px(h as f32))
-        } else {
-            image.size_full()
-        };
+    pub fn facts(&self, a: Appearance) -> [String; 2] {
+        let (width, height) = self.size;
         let zoom = match self.scale {
             Scale::Fit => a.label("适应窗口", "Fit"),
             Scale::Actual => "100%",
             Scale::Double => "200%",
         };
-        let (width, height) = self.size;
-        let info = format!("{label} · {width} × {height} · {zoom}");
-        let hint = if self.scale == Scale::Fit {
+        [format!("{width} × {height}"), zoom.to_owned()]
+    }
+
+    pub fn hint(&self, a: Appearance) -> &'static str {
+        if self.scale == Scale::Fit {
             a.label(
                 "左右键切换帧图，回车缩放。",
                 "Left and right change frames. Enter changes zoom.",
@@ -233,78 +220,41 @@ impl Picture {
                 "方向键移动图片，回车切换缩放。",
                 "Arrow keys pan. Enter changes zoom.",
             )
+        }
+    }
+
+    pub fn render(
+        &self,
+        a: Appearance,
+        label: &str,
+        focus: &FocusHandle,
+        scroll: &ScrollHandle,
+    ) -> AnyElement {
+        let image = img(self.image.clone()).object_fit(ObjectFit::Contain);
+        let image = if let Some((w, h)) = self.scale.dimensions(self.size) {
+            image.flex_none().w(px(w as f32)).h(px(h as f32))
+        } else {
+            image.size_full()
         };
         let t = a.tokens();
-        let nav_key = if self.scale == Scale::Fit {
-            "←/→"
-        } else {
-            "↑↓←→"
-        };
-        panel_card(8., t)
+        div()
+            .id(focus)
+            .role(Role::Image)
+            .track_focus(focus)
+            .accessibility_id("notes-frame-image")
+            .aria_label(format!("{label} · {}", self.facts(a).join(" · ")))
+            .aria_description(self.hint(a))
+            .track_scroll(scroll)
+            .overflow_scroll()
+            .h(px((246. * t.ui_scale).round()))
+            .w_full()
             .flex_none()
-            .child(
-                hbetween(8.)
-                    .w_full()
-                    .flex_wrap()
-                    .child(
-                        hstack(6.)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(icons::accent(Glyph::Photo, IconSize::Sm, t))
-                            .child(
-                                ellipsis_text(label)
-                                    .flex_1()
-                                    .text_size(t.text_sm)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text),
-                            ),
-                    )
-                    .child(
-                        hstack(6.)
-                            .child(badge(format!("{width} × {height}"), BadgeTone::Neutral, t))
-                            .child(badge(
-                                zoom,
-                                if self.scale == Scale::Fit {
-                                    BadgeTone::Neutral
-                                } else {
-                                    BadgeTone::Accent
-                                },
-                                t,
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id(focus)
-                    .role(Role::Image)
-                    .track_focus(focus)
-                    .accessibility_id("notes-frame-image")
-                    .aria_label(info)
-                    .aria_description(hint)
-                    .track_scroll(scroll)
-                    .overflow_scroll()
-                    .h(px(246.))
-                    .w_full()
-                    .flex_none()
-                    .rounded(t.r_sm)
-                    .border_1()
-                    .border_color(t.line)
-                    .focus_visible(move |s| s.border_color(t.accent))
-                    .bg(t.bg)
-                    .child(image),
-            )
-            .child(
-                hstack(6.)
-                    .flex_wrap()
-                    .child(keycap(nav_key, t))
-                    .child(keycap("↵", t))
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(hint),
-                    ),
-            )
+            .rounded(t.r_sm)
+            .border_1()
+            .border_color(t.line)
+            .focus_visible(move |s| s.border_color(t.accent))
+            .bg(t.bg)
+            .child(image)
             .into_any_element()
     }
 }

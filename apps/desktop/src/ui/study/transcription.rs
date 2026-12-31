@@ -96,7 +96,7 @@ impl Control {
             Self::Resume => ("study-transcribe-resume", "继续本地转写"),
             Self::Pause => ("study-transcribe-pause", "暂停本地转写"),
             Self::Cancel => ("study-transcribe-cancel", "取消本地转写"),
-            Self::ExportSrt => ("study-transcribe-export", "导出 SRT…"),
+            Self::ExportSrt => ("study-transcribe-export", "导出 SRT"),
         }
     }
 }
@@ -316,19 +316,6 @@ impl Controller {
 
     pub(super) fn phase(&self) -> Phase {
         self.phase
-    }
-
-    pub(super) fn provider(&self) -> Option<&LocalProvider> {
-        self.provider.as_ref()
-    }
-
-    pub(super) fn confirmed_progress(&self) -> Option<(usize, i64)> {
-        let pts_ms = self.confirmed_pts_ms?;
-        matches!(
-            self.phase,
-            Phase::Running | Phase::Paused | Phase::Completed
-        )
-        .then_some((self.segments, pts_ms))
     }
 
     #[cfg(test)]

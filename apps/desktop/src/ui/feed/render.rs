@@ -1,17 +1,17 @@
 use super::{BUTTONS, Button, Desktop, Panel};
 use crate::{
-    platform::{DRAWS_CAPTION, TITLE_HEIGHT, TITLE_INSET},
+    platform::{DRAWS_CAPTION, TITLE_INSET},
     ui::{
         kit::{
-            self, Appearance, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
-            ThemeTokens, command_button, icons,
+            self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, ThemeTokens,
+            command_button, icons,
         },
         titlebar::drag_region,
     },
 };
 use gpui::{
-    AccessibleAction, AnyElement, Context, Div, FontWeight, ObjectFit, Orientation, Role, Stateful,
-    Window, div, img, list, prelude::*, px, relative,
+    AccessibleAction, AnyElement, Context, Div, FontWeight, ObjectFit, Orientation, Role,
+    SharedString, Stateful, Window, div, img, list, prelude::*, px, relative,
 };
 use iris_app::feed::Row;
 
@@ -64,136 +64,25 @@ impl Panel {
         let playing_trip = button == Button::Play
             && self.trip.is_some()
             && (label.starts_with("暂停") || label.starts_with("Pause"));
-        let (variant, glyph, selected, accent_selected, mono) = match button {
-            Button::Split => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Layers),
-                self.reading.split,
-                true,
-                false,
-            ),
-            Button::Insert => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Plus),
-                false,
-                false,
-                false,
-            ),
-            Button::Sort => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Sort),
-                false,
-                false,
-                false,
-            ),
-            Button::More => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Refresh),
-                false,
-                false,
-                false,
-            ),
-            Button::Delete => (
-                ButtonVariant::Secondary,
-                Some(Glyph::DeleteImage),
-                false,
-                false,
-                false,
-            ),
-            Button::Reorder => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Shuffle),
-                false,
-                false,
-                false,
-            ),
-            Button::Expand => (
-                ButtonVariant::Chip,
-                Some(Glyph::Expand),
-                expanded,
-                false,
-                false,
-            ),
-            Button::Save => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Bookmark),
-                false,
-                false,
-                false,
-            ),
-            Button::Restore => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Restore),
-                false,
-                false,
-                false,
-            ),
-            Button::Draft => (
-                ButtonVariant::Secondary,
-                Some(Glyph::FilePath),
-                false,
-                false,
-                false,
-            ),
-            Button::Post => (
-                ButtonVariant::Chip,
-                Some(if pinned { Glyph::StarFill } else { Glyph::Star }),
-                pinned,
-                false,
-                false,
-            ),
-            Button::Audio => (
-                ButtonVariant::Chip,
-                Some(if sound { Glyph::StarFill } else { Glyph::Star }),
-                sound,
-                false,
-                false,
-            ),
-            Button::Next => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Next),
-                false,
-                false,
-                false,
-            ),
-            Button::Play => (
-                ButtonVariant::Primary,
-                Some(if playing_trip {
+        use {ButtonSize::*, ButtonVariant::*};
+        let star = |filled| {
+            let glyph = if filled { Glyph::StarFill } else { Glyph::Star };
+            Some((glyph, if filled { t.accent } else { t.text_dim }))
+        };
+        let (variant, size, icon, selected) = match button {
+            Button::Split => (Ghost, Md, None, self.reading.split),
+            Button::Post => (Ghost, Sm, star(pinned), false),
+            Button::Audio => (Ghost, Sm, star(sound), false),
+            Button::Next | Button::Back | Button::Media => (Secondary, Sm, None, false),
+            Button::Play => {
+                let glyph = if playing_trip {
                     Glyph::Pause
                 } else {
                     Glyph::Play
-                }),
-                false,
-                false,
-                self.trip.is_some(),
-            ),
-            Button::Back => (ButtonVariant::Chip, Some(Glyph::Restore), true, true, false),
-            Button::Media => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Music),
-                false,
-                false,
-                false,
-            ),
-            Button::Close => (
-                ButtonVariant::Secondary,
-                Some(Glyph::Close),
-                false,
-                false,
-                false,
-            ),
-        };
-        let icon_color = match variant {
-            ButtonVariant::Primary => t.on_accent,
-            ButtonVariant::Chip
-                if selected
-                    && (accent_selected || matches!(button, Button::Post | Button::Audio)) =>
-            {
-                t.accent
+                };
+                (Primary, Sm, Some((glyph, t.on_accent)), false)
             }
-            ButtonVariant::Chip if selected => t.text,
-            ButtonVariant::Secondary if selected && accent_selected => t.accent,
-            _ => t.text_dim,
+            _ => (Ghost, Sm, None, false),
         };
         let owner = self.owner.clone();
         let version = source.version();
@@ -215,17 +104,15 @@ impl Panel {
                         tree.parent_node().set_disabled();
                         tree.parent_node().set_busy();
                     }),
-                ButtonStyle::new(variant, ButtonSize::Sm)
+                ButtonStyle::new(variant, size)
                     .selected(selected)
-                    .accent_when_selected(accent_selected)
                     .disabled(true)
                     .busy(true),
                 t,
             );
             return styled
-                .when(mono, |d| d.font_family(t.font_mono))
-                .when_some(glyph, |d, g| {
-                    d.child(icons::render(g, IconSize::Sm, icon_color, t))
+                .when_some(icon, |d, (glyph, ink)| {
+                    d.child(icons::render(glyph, IconSize::Sm, ink, t))
                 })
                 .child(label);
         }
@@ -256,6 +143,10 @@ impl Panel {
             }
             view.feed_action(button, window, cx);
         };
+        if button == Button::Close {
+            let base = command_button("feed-close".to_owned(), label, &self.buttons[i], cx, invoke);
+            return kit::style_icon_button(base, Glyph::Close, false, false, false, t);
+        }
         let styled = kit::style_button(
             command_button(
                 format!("feed-{name}"),
@@ -276,15 +167,12 @@ impl Panel {
                         let _ = weak.update(cx, |view, cx| invoke(view, window, cx));
                     })
             }),
-            ButtonStyle::new(variant, ButtonSize::Sm)
-                .selected(selected)
-                .accent_when_selected(accent_selected),
+            ButtonStyle::new(variant, size).selected(selected),
             t,
         );
         styled
-            .when(mono, |d| d.font_family(t.font_mono))
-            .when_some(glyph, |d, g| {
-                d.child(icons::render(g, IconSize::Sm, icon_color, t))
+            .when_some(icon, |d, (glyph, ink)| {
+                d.child(icons::render(glyph, IconSize::Sm, ink, t))
             })
             .child(label)
     }
@@ -373,10 +261,10 @@ impl Panel {
             };
             let is_chosen = selected && Some(item_id) == chosen;
             let is_starred = self.favorites.contains(&item_id.object);
-            let (bg, border, fg, glyph) = if is_chosen {
-                (t.accent_tint, t.accent, t.accent, Glyph::Volume)
+            let (bg, border, fg) = if is_chosen {
+                (t.surface_raised, t.line_strong, t.text)
             } else {
-                (t.bg, t.line, t.text_muted, Glyph::Music)
+                (t.bg, t.line, t.text_muted)
             };
             div()
                 .flex_none()
@@ -391,13 +279,12 @@ impl Panel {
                 .gap(px(5.))
                 .text_size(t.text_xs)
                 .text_color(fg)
-                .child(icons::render(glyph, IconSize::Sm, fg, t))
                 .child(format!("{} {name}", appearance.label("附件", "Audio")))
                 .child(
                     div()
                         .font_family(t.font_mono)
                         .text_size(t.text_xs)
-                        .text_color(if is_chosen { t.accent } else { t.text_faint })
+                        .text_color(t.text_faint)
                         .child("12s"),
                 )
                 .when(is_starred, |chip| {
@@ -405,106 +292,40 @@ impl Panel {
                 })
         });
 
+        let mut about: Vec<(SharedString, bool)> =
+            vec![(appearance.label("声音实验室", "Sound lab").into(), false)];
+        for (shown, zh, en) in [
+            (is_repost, "转发", "Repost"),
+            (is_playing_row, "试听中", "Playing"),
+            (has_draft, "草稿", "Draft"),
+        ] {
+            if shown {
+                about.push((appearance.label(zh, en).into(), false));
+            }
+        }
         let card_group = "feed-card-row";
         let card = div()
             .relative()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(7.))
+            .gap(px(6.))
             .px(px(12.))
             .py(px(10.))
             .rounded(t.r_md)
-            .bg(if selected { t.selected } else { t.surface })
-            .border_1()
-            .border_color(if selected { t.accent } else { t.line })
             .when(!selected, |c| {
-                c.group_hover(card_group, move |s| {
-                    s.bg(t.hover).border_color(t.line_strong)
-                })
+                c.group_hover(card_group, move |s| s.bg(t.hover))
             })
-            .when(selected, |c| c.child(kit::active_accent_bar(t)))
+            .when(selected, |c| {
+                c.bg(t.selected).child(kit::active_accent_bar(t))
+            })
             .child(
                 kit::hbetween(8.)
                     .w_full()
-                    .child(
-                        kit::hstack(6.)
-                            .min_w_0()
-                            .child(icons::render(
-                                Glyph::Audio,
-                                IconSize::Sm,
-                                if is_playing_row || selected {
-                                    t.accent
-                                } else {
-                                    t.text_dim
-                                },
-                                t,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_dim)
-                                    .child(appearance.label("声音实验室", "Sound lab")),
-                            )
-                            .child(kit::badge(
-                                format!("#{}", row.occurrence),
-                                if selected {
-                                    BadgeTone::Accent
-                                } else {
-                                    BadgeTone::Neutral
-                                },
-                                t,
-                            ))
-                            .when(is_repost, |meta| {
-                                meta.child(kit::badge(
-                                    appearance.label("转发", "Repost"),
-                                    BadgeTone::Muted,
-                                    t,
-                                ))
-                            }),
-                    )
-                    .child(
-                        kit::hstack(4.)
-                            .flex_none()
-                            .when(is_playing_row, |badges| {
-                                badges.child(kit::badge(
-                                    appearance.label("试听中", "Playing"),
-                                    BadgeTone::Accent,
-                                    t,
-                                ))
-                            })
-                            .when(post_starred, |badges| {
-                                badges.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(t.r_sm)
-                                        .bg(t.accent_tint)
-                                        .border_1()
-                                        .border_color(t.accent)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.))
-                                        .text_size(t.text_xs)
-                                        .text_color(t.accent)
-                                        .child(icons::render(
-                                            Glyph::StarFill,
-                                            IconSize::Sm,
-                                            t.accent,
-                                            t,
-                                        ))
-                                        .child(appearance.label("已收藏", "Starred")),
-                                )
-                            })
-                            .when(has_draft, |badges| {
-                                badges.child(kit::badge(
-                                    appearance.label("草稿", "Draft"),
-                                    BadgeTone::Neutral,
-                                    t,
-                                ))
-                            }),
-                    ),
+                    .child(kit::facts(about, t).flex_1())
+                    .when(post_starred, |v| {
+                        v.child(icons::render(Glyph::StarFill, IconSize::Sm, t.accent, t))
+                    }),
             )
             .child(
                 kit::ellipsis_text(title)
@@ -532,33 +353,25 @@ impl Panel {
                 } else {
                     format!("附件 {audio} 波形，左右声道轮流每秒发出一次脉冲。")
                 };
+                let channels = if appearance.english() {
+                    format!("Audio {audio} · Stereo L/R pulse")
+                } else {
+                    format!("附件 {audio} · 左右声道脉冲波形")
+                };
                 r.child(
                     div()
                         .w_full()
-                        .p(px(6.))
-                        .rounded(t.r_sm)
-                        .bg(t.bg)
-                        .border_1()
-                        .border_color(t.line)
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(
-                            kit::hbetween(6.)
-                                .w_full()
-                                .child(
-                                    div()
-                                        .font_family(t.font_mono)
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim)
-                                        .child(if appearance.english() {
-                                            format!("Audio {audio} · Stereo L/R pulse")
-                                        } else {
-                                            format!("附件 {audio} · 左右声道脉冲波形")
-                                        }),
-                                )
-                                .child(kit::badge("16 kHz · 12s", BadgeTone::Muted, t)),
-                        )
+                        .child(kit::facts(
+                            vec![
+                                (channels.into(), false),
+                                ("16 kHz".into(), false),
+                                ("12s".into(), false),
+                            ],
+                            t,
+                        ))
                         .child(
                             div()
                                 .id(id.clone())
@@ -568,7 +381,15 @@ impl Panel {
                                 .w_full()
                                 .h(px(super::signal::HEIGHT as f32))
                                 .flex_none()
-                                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                                .relative()
+                                .overflow_hidden()
+                                .child(
+                                    img(image)
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .object_fit(ObjectFit::Fill),
+                                ),
                         ),
                 )
             })
@@ -689,7 +510,7 @@ impl Panel {
                 list(
                     state,
                     cx.processor(move |host, index: usize, window, cx| {
-                        let t = host.appearance.tokens_for_titlebar(TITLE_HEIGHT);
+                        let t = host.appearance.tokens();
                         host.feed
                             .as_ref()
                             .filter(|p| {
@@ -712,8 +533,7 @@ impl Panel {
             );
 
         let lane_header = self.reading.split.then(|| {
-            let selected_occ = self.reading.views[lane].selected();
-            kit::hbetween(8.)
+            div()
                 .w_full()
                 .flex_none()
                 .px(t.sp_3)
@@ -721,30 +541,10 @@ impl Panel {
                 .bg(t.surface)
                 .border_b_1()
                 .border_color(t.line)
-                .child(
-                    kit::hstack(6.)
-                        .child(div().size(px(6.)).flex_none().bg(if active_lane {
-                            t.accent
-                        } else {
-                            t.line_strong
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if active_lane { t.text } else { t.text_dim })
-                                .child(label),
-                        ),
-                )
-                .child(kit::badge(
-                    format!("#{selected_occ}"),
-                    if active_lane {
-                        BadgeTone::Accent
-                    } else {
-                        BadgeTone::Neutral
-                    },
-                    t,
-                ))
+                .text_size(t.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active_lane { t.text } else { t.text_dim })
+                .child(label)
         });
 
         div()
@@ -787,7 +587,7 @@ impl Desktop {
     ) -> Option<AnyElement> {
         let panel = self.feed.as_ref()?;
         let appearance = self.appearance;
-        let t = appearance.tokens_for_titlebar(TITLE_HEIGHT);
+        let t = appearance.tokens();
         if !self.feed_live() {
             let hint = appearance.label(
                 "资料会话已变化，请按 Esc 关闭。",
@@ -822,21 +622,7 @@ impl Desktop {
                             .flex()
                             .flex_col()
                             .gap(t.sp_2)
-                            .child(
-                                kit::hstack(8.)
-                                    .child(div().size(px(6.)).flex_none().bg(t.danger))
-                                    .child(
-                                        div().text_size(t.text_md).text_color(t.text).child(hint),
-                                    ),
-                            )
-                            .child(
-                                kit::hstack(6.).child(kit::keycap("Esc", t)).child(
-                                    div()
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_faint)
-                                        .child(appearance.label("关闭信息流", "Close feed")),
-                                ),
-                            ),
+                            .child(hint),
                     )
                     .into_any_element(),
             );
@@ -866,35 +652,27 @@ impl Desktop {
                     .items_center()
                     .gap(t.sp_2)
                     .map(|v| drag_region(v, window))
-                    .child(div().size(px(6.)).flex_none().bg(t.accent))
-                    .child(icons::render(Glyph::Layers, IconSize::Sm, t.text_dim, t))
                     .child(
                         kit::ellipsis_text(appearance.label("合成信息流", "Sample feed"))
                             .font_weight(FontWeight::MEDIUM)
                             .text_size(t.text_md)
                             .text_color(t.text),
                     )
-                    .child(kit::badge(
-                        appearance.label("离线", "OFFLINE"),
-                        BadgeTone::Neutral,
+                    .child(kit::facts(
+                        vec![
+                            (appearance.label("离线", "Offline").into(), false),
+                            (
+                                if appearance.english() {
+                                    format!("{row_count} rows")
+                                } else {
+                                    format!("{row_count} 条")
+                                }
+                                .into(),
+                                false,
+                            ),
+                        ],
                         t,
-                    ))
-                    .child(kit::badge(
-                        if appearance.english() {
-                            format!("{row_count} rows")
-                        } else {
-                            format!("{row_count} 条")
-                        },
-                        BadgeTone::Muted,
-                        t,
-                    ))
-                    .when(panel.reading.split, |d| {
-                        d.child(kit::badge(
-                            appearance.label("双视图", "SPLIT"),
-                            BadgeTone::Accent,
-                            t,
-                        ))
-                    }),
+                    )),
             )
             .child(panel.button(0, appearance, t, cx))
             .child(panel.button(BUTTONS.len() - 1, appearance, t, cx))
@@ -943,16 +721,6 @@ impl Desktop {
                     .items_center()
                     .flex_wrap()
                     .gap(px(6.))
-                    .px(px(6.))
-                    .py(px(3.))
-                    .rounded(t.r_sm)
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(if panel.trip.is_some() {
-                        t.accent
-                    } else {
-                        t.line
-                    })
                     .children(
                         (13..BUTTONS.len() - 1)
                             .filter(|&i| BUTTONS[i] != Button::Back || panel.trip.is_some())
@@ -1007,11 +775,6 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .gap(t.sp_2)
-                        .child(div().flex_none().size(px(6.)).bg(if status_active {
-                            t.accent
-                        } else {
-                            t.text_faint
-                        }))
                         .child(
                             div()
                                 .flex_1()

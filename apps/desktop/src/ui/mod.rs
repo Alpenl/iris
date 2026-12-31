@@ -3,13 +3,16 @@
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
-    Context, Div, Entity, FocusHandle, FontWeight, MouseButton, PathPromptOptions, Role,
-    SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
+    Bounds, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, PathPromptOptions, Pixels,
+    Role, SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
 use kit::{Glyph, IconSize, ThemeTokens};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
@@ -83,7 +86,6 @@ struct EmptyCta<'a> {
     id: &'static str,
     label: &'static str,
     glyph: Glyph,
-    accent_icon: bool,
     key: Option<SharedString>,
     focus: &'a FocusHandle,
 }
@@ -155,6 +157,8 @@ pub(crate) struct Desktop {
     jump: Option<jump::Jump>,
     timeline: controls::Timeline,
     volume_focus: FocusHandle,
+    /// Where the playback dock was painted last. Its menus open above it.
+    dock: Rc<Cell<Bounds<Pixels>>>,
     speed: speed::Speed,
     speed_focus: FocusHandle,
     audio_controls: controls::AudioControls,
@@ -292,6 +296,7 @@ impl Desktop {
             jump: None,
             timeline,
             volume_focus: tab(4),
+            dock: Rc::default(),
             speed: speed::Speed::default(),
             speed_focus: tab(5),
             audio_controls: controls::AudioControls::new(cx),
@@ -866,11 +871,12 @@ impl Desktop {
         }
         if self.modal_open() || self.choosing {
             match action {
-                Action::Seek(_) if link.is_some() => {}
+                Action::Seek(_) if link.is_some() || self.subtitles.is_open() => {}
                 // The queue consumes EOF once. Keep its automatic loop running
                 // while a dialog owns input. The play button sends Toggle.
                 Action::Replay if self.player.phase() == Phase::Ended => {}
-                Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
+                Action::PitchCorrection(_) | Action::SpeedPercent(_)
+                    if self.speed.menu.is_some() => {}
                 Action::Subtitle(_) if self.subtitles.is_open() => {}
                 Action::Hwdec(_) | Action::Deinterlace(_) if self.permits_decode(action) => {}
                 Action::VideoAdjust(_) => {}
@@ -1024,16 +1030,7 @@ impl Desktop {
             .active(move |s| s.bg(t.selected))
             .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(kit::icons::render(
-                spec.glyph,
-                IconSize::Sm,
-                if spec.accent_icon {
-                    t.accent
-                } else {
-                    t.text_dim
-                },
-                t,
-            ))
+            .child(kit::icons::render(spec.glyph, IconSize::Sm, t.text_dim, t))
             .child(spec.label)
             .when_some(spec.key, |d, k| d.child(Self::keycap_pill(k, a.mono(), t)))
     }
@@ -1064,7 +1061,6 @@ impl Desktop {
                     id: "open",
                     label: a.label("打开文件", "Open file"),
                     glyph: Glyph::FolderOpen,
-                    accent_icon: true,
                     key: open_file_key,
                     focus: &self.open_focus,
                 },
@@ -1078,7 +1074,6 @@ impl Desktop {
                     id: "empty-open-folder",
                     label: a.label("打开文件夹", "Open folder"),
                     glyph: Glyph::Folder,
-                    accent_icon: false,
                     key: open_folder_key,
                     focus: &self.empty_folder_focus,
                 },
@@ -1093,7 +1088,6 @@ impl Desktop {
                         id: "empty-manage-sources",
                         label: a.label("管理来源", "Manage sources"),
                         glyph: Glyph::Globe,
-                        accent_icon: true,
                         key: None,
                         focus: &self.empty_sources_focus,
                     },
@@ -1265,7 +1259,7 @@ impl Render for Desktop {
         let hide_chrome = self.hide_chrome(window);
         let a = self.workspace_appearance(cx);
         input::sync_window_appearance(window, a, cx);
-        let t = a.tokens_for_titlebar(platform::TITLE_HEIGHT);
+        let t = a.tokens();
 
         let header = self.render_titlebar(a, t, window, cx);
 
@@ -1372,18 +1366,14 @@ impl Render for Desktop {
                         v.child(panel)
                     }),
             )
-            .when_some(self.speed.menu.as_ref(), |v, menu| {
-                v.child(self.speed_menu(menu, cx))
-            })
-            .when_some(self.render_more_overlay(window, cx), |v, panel| {
-                v.child(panel)
-            })
+            .when_some(self.speed_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.more_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.gallery_menu_overlay(window, cx), |v, panel| {
                 v.child(panel)
             })
-            .when_some(self.render_audio_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.audio_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.output_overlay(cx), |v, panel| v.child(panel))
-            .when_some(self.subtitle_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.subtitle_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.culling_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.study_panel(cx), |v, panel| v.child(panel))
             .when_some(self.marker_panel_overlay(window, cx), |v, panel| {
@@ -1403,7 +1393,7 @@ impl Render for Desktop {
             })
             .when_some(self.feed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.plugins.as_ref(), |v, panel| {
-                v.child(self.plugins_overlay(panel, window, cx))
+                v.child(self.plugins_overlay(panel, cx))
             })
             .when_some(self.palette.as_ref(), |v, panel| {
                 v.child(self.palette_overlay(panel, window, cx))

@@ -261,7 +261,7 @@ fn primary_modifiers_and_shifted_punctuation_normalize_for_the_actual_host() {
         }
         assert_eq!(
             map.keys(OpenFile, Idle),
-            [if host == Host::Mac { "⌘+O" } else { "Ctrl+O" }]
+            [if host == Host::Mac { "⌘O" } else { "Ctrl+O" }]
         );
         assert_eq!(map.keys(OpenFile, Video), map.keys(OpenFile, Idle));
         assert_eq!(map.keys(PhotoAdvance, Video), Vec::<String>::new());

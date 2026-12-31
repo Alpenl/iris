@@ -73,6 +73,17 @@ impl Folder {
         &self.url
     }
 
+    /// The directories of this address by name, outermost first. Only for
+    /// display: consent always shows the address itself.
+    pub fn names(&self) -> Vec<String> {
+        self.url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .filter_map(listing::segment)
+            .collect()
+    }
+
     /// Equal URLs approved on separate occasions are separate grants.
     pub fn same_collection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.root, &other.root)

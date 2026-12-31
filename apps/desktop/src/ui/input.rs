@@ -52,7 +52,9 @@ pub(super) enum Purpose {
     Search {
         english: bool,
     },
-    Source,
+    Source {
+        english: bool,
+    },
     Feedback {
         english: bool,
     },
@@ -207,10 +209,10 @@ impl SingleLine {
         let caret = self
             .focus
             .is_focused(window)
-            .then(|| Bounds::new(point(origin.x + at, origin.y), size(px(1.), height)));
+            .then(|| Bounds::new(point(origin.x + at, origin.y), size(px(1.5), height)));
         self.layout = Some((line, origin));
         if let Some(bounds) = caret {
-            window.paint_quad(fill(bounds, t.text));
+            window.paint_quad(fill(bounds, t.accent));
             // GPUI queries the current input handler on the next frame. Wait
             // for a laid-out caret, and don't enqueue work on each video tick.
             if self.ime_caret != caret {
@@ -312,10 +314,18 @@ impl Render for SingleLine {
                 "palette-hint",
                 "palette-query",
             ),
-            Purpose::Source => (
+            Purpose::Source { english } => (
                 "source-address",
-                "WebDAV 目录地址",
-                "仅匿名浏览。请勿填写账号、密码、查询参数或分享链接。",
+                if english {
+                    "WebDAV folder or direct media URL"
+                } else {
+                    "WebDAV 目录或媒体直链"
+                },
+                if english {
+                    "Use HTTPS for public hosts, or an IP address and port on your local network. Checking does not connect. Never put an account, password or query in the address."
+                } else {
+                    "公网使用 HTTPS，内网填写 IP 地址和端口。检查地址时不会连接。请勿在地址里填写账号、密码或查询参数。"
+                },
                 "source-address-hint",
                 "source-address-text",
             ),
@@ -410,6 +420,8 @@ impl Render for SingleLine {
             ),
         };
         let message = self.draft.error.unwrap_or(hint);
+        // The palette frames its own search field and names what it searches.
+        let search = matches!(self.draft.purpose, Purpose::Search { .. });
         div()
             .flex()
             .flex_col()
@@ -452,21 +464,27 @@ impl Render for SingleLine {
                         });
                     })
                     .track_focus(&self.focus)
-                    .h(t.control_h_md + px(4.))
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(t.r_sm)
-                    .border_1()
-                    .border_color(if self.draft.error.is_some() {
-                        t.danger
-                    } else {
-                        t.line_strong
+                    .map(|v| {
+                        if search {
+                            v.h(t.control_h_md - px(2.)).py(px(3.))
+                        } else {
+                            v.h(t.control_h_md + px(4.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(t.r_sm)
+                                .border_1()
+                                .border_color(if self.draft.error.is_some() {
+                                    t.danger
+                                } else {
+                                    t.line_strong
+                                })
+                                .bg(t.bg)
+                                .focus(move |v| v.border_color(t.accent))
+                        }
                     })
-                    .bg(t.bg)
                     .font_family(appearance.font())
                     .text_size(t.text_md)
                     .text_color(t.text)
-                    .focus(move |v| v.border_color(t.accent))
                     .cursor_text()
                     .on_key_down(cx.listener(Self::key))
                     .on_mouse_down(
@@ -495,28 +513,30 @@ impl Render for SingleLine {
                         ),
                     ),
             )
-            .child(
-                div()
-                    .id(hint_id)
-                    .role(Role::Status)
-                    .aria_label(message)
-                    .when(
-                        matches!(self.draft.purpose, Purpose::Feedback { .. })
-                            && self.draft.error.is_some(),
-                        |v| {
-                            v.accessibility_id(hint_id).a11y_synthetic_children(|tree| {
-                                tree.parent_node().set_live(accesskit::Live::Polite)
-                            })
-                        },
-                    )
-                    .text_size(t.text_sm)
-                    .text_color(if self.draft.error.is_some() {
-                        t.danger
-                    } else {
-                        t.text_dim
-                    })
-                    .child(message),
-            )
+            .when(!search || self.draft.error.is_some(), |v| {
+                v.child(
+                    div()
+                        .id(hint_id)
+                        .role(Role::Status)
+                        .aria_label(message)
+                        .when(
+                            matches!(self.draft.purpose, Purpose::Feedback { .. })
+                                && self.draft.error.is_some(),
+                            |v| {
+                                v.accessibility_id(hint_id).a11y_synthetic_children(|tree| {
+                                    tree.parent_node().set_live(accesskit::Live::Polite)
+                                })
+                            },
+                        )
+                        .text_size(t.text_sm)
+                        .text_color(if self.draft.error.is_some() {
+                            t.danger
+                        } else {
+                            t.text_dim
+                        })
+                        .child(message),
+                )
+            })
     }
 }
 

@@ -17,8 +17,8 @@ fn mpv_buttons_report_the_same_live_keys_as_the_palette() {
     for (content, command, label) in [
         (Image, ToggleImageSize, "1"),
         (Image, FitImage, "Alt+0"),
-        (Audio, NextChapter, "Pagedown"),
-        (Video, PrevChapter, "Pageup"),
+        (Audio, NextChapter, "PgDn"),
+        (Video, PrevChapter, "PgUp"),
     ] {
         let hint = button(&map, content, command, Appearance::default());
         assert_eq!(hint.shortcut.as_deref(), Some(label));

@@ -206,9 +206,9 @@ CONFIGURE = r"""
     Test-Clock 'browse' 'paused'
     $null = Get-IrisTab 'workspace-open_next' '下一个媒体'
     $null = Get-IrisTab 'workspace-toggle_mute' '静音 / 取消静音'
-    $null = Get-IrisTab 'workspace-source' '选择本地文件夹…'
-    $null = Get-IrisTab 'workspace-reference' '新建参考窗…'
-    $null = Get-IrisTab 'workspace-edit' '调整预设…'
+    $null = Get-IrisTab 'workspace-source' '选择本地文件夹'
+    $null = Get-IrisTab 'workspace-reference' '新建参考窗'
+    $null = Get-IrisTab 'workspace-edit' '调整预设'
     $next = Get-IrisTab 'workspace-next' '切换预设'
     $oldNext = $next.GetCurrentPattern($invoke)
     Invoke-Workspace 'workspace-next' $true
@@ -224,9 +224,9 @@ CONFIGURE = r"""
     Test-Clock 'resumed' 'playing'
     $null = Get-IrisTab 'workspace-frame_forward' '下一帧'
     $null = Get-IrisTab 'workspace-toggle_fullscreen' '切换全屏'
-    $null = Get-IrisTab 'workspace-source' '浏览 WebDAV 来源…'
-    $null = Get-IrisTab 'workspace-reference' '新建静音预览窗…'
-    $null = Get-IrisTab 'workspace-edit' '调整预设…'
+    $null = Get-IrisTab 'workspace-source' '浏览 WebDAV 来源'
+    $null = Get-IrisTab 'workspace-reference' '新建静音预览窗'
+    $null = Get-IrisTab 'workspace-edit' '调整预设'
     Invoke-Workspace 'workspace-edit' $true
 
     Test-Workspace 'edit' '调整预设' 'left'
@@ -237,9 +237,9 @@ CONFIGURE = r"""
     $null = Get-IrisTab 'workspace-buttons' '切换按钮组 · 上一帧 · 播放 / 暂停 · 下一帧 · 切换全屏'
     $script:editPhase = $null
     Confirm-WorkspaceEdit 'workspace-buttons' '切换按钮组 · 快退 · 播放 / 暂停 · 快进 · 切换播放循环模式' $true
-    $null = Get-IrisTab 'workspace-source-choice' '来源 · 浏览 WebDAV 来源…'
+    $null = Get-IrisTab 'workspace-source-choice' '来源 · 浏览 WebDAV 来源'
     Confirm-WorkspaceEdit 'workspace-source-choice' '来源 · 隐藏' $false
-    $null = Get-IrisTab 'workspace-reference-choice' '双窗 · 新建静音预览窗…'
+    $null = Get-IrisTab 'workspace-reference-choice' '双窗 · 新建静音预览窗'
     Confirm-WorkspaceEdit 'workspace-reference-choice' '双窗 · 隐藏' $false
     $null = Get-IrisTab 'workspace-theme' '主题 · 跟随本窗'
     Confirm-WorkspaceEdit 'workspace-theme' '主题 · 石墨模块' $true
@@ -257,7 +257,7 @@ CONFIGURE = r"""
     $null = Get-IrisTab 'workspace-toggle_pause' '播放 / 暂停'
     $null = Get-IrisTab 'workspace-seek_forward' '快进'
     $null = Get-IrisTab 'workspace-cycle_playback_mode' '切换播放循环模式'
-    $null = Get-IrisTab 'workspace-edit' '调整预设…'
+    $null = Get-IrisTab 'workspace-edit' '调整预设'
     Test-Clock 'personal' 'playing'
 """
 
@@ -360,9 +360,9 @@ def validate(pid, hwnd, stage, output, previous=0):
         clock("browse", "paused")
         button("workspace-open_next", "下一个媒体")
         button("workspace-toggle_mute", "静音 / 取消静音")
-        button("workspace-source", "选择本地文件夹…")
-        button("workspace-reference", "新建参考窗…")
-        button("workspace-edit", "调整预设…")
+        button("workspace-source", "选择本地文件夹")
+        button("workspace-reference", "新建参考窗")
+        button("workspace-edit", "调整预设")
         button("workspace-next", "切换预设")
         group("逐帧对照", "left")
         expected.extend(("retired browse rejected", "retired switch rejected"))
@@ -372,9 +372,9 @@ def validate(pid, hwnd, stage, output, previous=0):
         clock("resumed", "playing")
         button("workspace-frame_forward", "下一帧")
         button("workspace-toggle_fullscreen", "切换全屏")
-        button("workspace-source", "浏览 WebDAV 来源…")
-        button("workspace-reference", "新建静音预览窗…")
-        button("workspace-edit", "调整预设…")
+        button("workspace-source", "浏览 WebDAV 来源")
+        button("workspace-reference", "新建静音预览窗")
+        button("workspace-edit", "调整预设")
         group("调整预设", "left")
         button("workspace-side", "控件位置 · 左侧")
         button("workspace-side", "控件位置 · 右侧")
@@ -383,10 +383,10 @@ def validate(pid, hwnd, stage, output, previous=0):
         button("workspace-buttons", "切换按钮组 · 上一帧 · 播放 / 暂停 · 下一帧 · 切换全屏")
         button("workspace-buttons", "切换按钮组 · 快退 · 播放 / 暂停 · 快进 · 切换播放循环模式")
         expected.append("retired buttons rejected")
-        button("workspace-source-choice", "来源 · 浏览 WebDAV 来源…")
+        button("workspace-source-choice", "来源 · 浏览 WebDAV 来源")
         button("workspace-source-choice", "来源 · 隐藏")
         expected.append("retired source-choice rejected")
-        button("workspace-reference-choice", "双窗 · 新建静音预览窗…")
+        button("workspace-reference-choice", "双窗 · 新建静音预览窗")
         button("workspace-reference-choice", "双窗 · 隐藏")
         expected.append("retired reference-choice rejected")
         button("workspace-theme", "主题 · 跟随本窗")
@@ -401,7 +401,7 @@ def validate(pid, hwnd, stage, output, previous=0):
         button("workspace-toggle_pause", "播放 / 暂停")
         button("workspace-seek_forward", "快进")
         button("workspace-cycle_playback_mode", "切换播放循环模式")
-        button("workspace-edit", "调整预设…")
+        button("workspace-edit", "调整预设")
         clock("personal", "playing")
     elif stage == "restore":
         group("我的预设", "right")

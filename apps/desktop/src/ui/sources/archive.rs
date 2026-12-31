@@ -136,7 +136,6 @@ impl Drop for Browser {
 }
 
 pub(super) struct RowDisplay {
-    pub number: usize,
     pub name: String,
     pub folder: bool,
     pub size: u64,
@@ -144,8 +143,13 @@ pub(super) struct RowDisplay {
 }
 
 impl Browser {
-    pub(super) fn is_review(&self) -> bool {
-        matches!(self.stage, Stage::Review(_)) && self.work.is_none()
+    /// The first entry shown, how many are, and how many there are.
+    pub(super) fn position(&self) -> Option<(usize, usize, usize)> {
+        let Stage::Book(book) = &self.stage else {
+            return None;
+        };
+        let page = &book.page;
+        Some((page.offset, page.visible().len(), page.len()))
     }
 
     pub(super) fn row_display(&self, index: usize) -> Option<RowDisplay> {
@@ -155,13 +159,13 @@ impl Browser {
         if !self.live() {
             return None;
         }
+        if !book.page.visible().contains(&index) {
+            return None;
+        }
         let row = book.directory.rows.get(index)?;
-        let slot = book.page.visible().iter().position(|&i| i == index)?;
-        let number = book.page.offset + slot + 1;
         let name = &row.name[book.page.prefix.len()..];
         if let Some((folder, _)) = name.split_once('/') {
             return Some(RowDisplay {
-                number,
                 name: folder.to_owned(),
                 folder: true,
                 size: 0,
@@ -169,7 +173,6 @@ impl Browser {
             });
         }
         Some(RowDisplay {
-            number,
             name: name.to_owned(),
             folder: false,
             size: row.size,

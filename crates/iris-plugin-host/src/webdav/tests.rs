@@ -148,12 +148,14 @@ fn explicit_directory_membership_stops_at_the_reviewed_root() {
         panic!()
     };
     assert_eq!(dir.url().path(), "/dav/manual%20one/");
+    assert_eq!(dir.names(), ["dav", "manual one"]);
     assert!(root.same_collection(dir));
     let parent = dir.parent().unwrap();
     assert_eq!(parent.url(), root.url());
     assert!(parent.parent().is_none());
     assert_eq!(parse(dir, &row("/dav/book.PDF", "")).unwrap().len(), 0);
     let root = Folder::review(ProfileMode::Normal, "https://fixture.invalid").unwrap();
+    assert!(root.names().is_empty());
     let entries = parse(
         &root,
         &row("/dav/", "<resourcetype><collection/></resourcetype>"),

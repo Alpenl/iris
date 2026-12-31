@@ -2,8 +2,8 @@ use super::Desktop;
 use super::input::{Purpose, SingleLine};
 use super::kit::{self, ButtonSize, ButtonStyle, ButtonVariant};
 use gpui::{
-    AccessibleAction, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Role, Window, div,
-    prelude::*, px,
+    AccessibleAction, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role,
+    Window, div, prelude::*, px,
 };
 use std::time::Duration;
 
@@ -125,9 +125,9 @@ impl Desktop {
     pub(super) fn jump_overlay(&self, jump: &Jump, cx: &Context<Self>) -> impl IntoElement + use<> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let state = self.player.state();
-        let pos_text = format_clock(state.position);
-        let dur_text = state
+        let total = self
+            .player
+            .state()
             .duration
             .map_or_else(|| "--:--".to_owned(), format_clock);
         let field_id = jump.field.entity_id();
@@ -169,46 +169,6 @@ impl Desktop {
             .child(name)
         };
         let scale = t.ui_scale.max(1.);
-        let summary = kit::hbetween(8.)
-            .w_full()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(t.r_sm)
-            .bg(t.bg)
-            .border_1()
-            .border_color(t.line)
-            .child(
-                kit::hstack(6.)
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(a.label("当前", "Current")),
-                    )
-                    .child(
-                        div()
-                            .font_family(t.font_mono)
-                            .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(pos_text),
-                    ),
-            )
-            .child(
-                kit::hstack(6.)
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(a.label("总计", "Total")),
-                    )
-                    .child(
-                        div()
-                            .font_family(t.font_mono)
-                            .text_size(t.text_sm)
-                            .text_color(t.text_muted)
-                            .child(dur_text),
-                    ),
-            );
         kit::modal_backdrop("jump-backdrop", px(0.), t)
             .on_pinch(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
@@ -238,24 +198,37 @@ impl Desktop {
                 .font_family(t.font_ui)
                 .text_size(t.text_md)
                 .text_color(t.text)
-                .child(kit::modal_header(
-                    "跳转到指定时间",
-                    None,
-                    Some(kit::keycap("Esc", t).into_any_element()),
-                    t,
-                ))
+                .p(px(20.))
+                .gap(px(14.))
                 .child(
-                    div()
+                    kit::ellipsis_text("跳转到指定时间")
                         .w_full()
-                        .p(px(14.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(summary)
-                        .child(jump.field.clone()),
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(t.text_lg),
                 )
                 .child(
-                    kit::modal_footer(t)
+                    kit::hstack(8.)
+                        .w_full()
+                        .flex_none()
+                        .items_start()
+                        .child(div().flex_1().min_w_0().child(jump.field.clone()))
+                        .child(
+                            // As tall as the field, so the two read as one line.
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(t.control_h_md + px(4.))
+                                .font_family(t.font_mono)
+                                .text_color(t.text_dim)
+                                .child(format!("/ {total}")),
+                        ),
+                )
+                .child(
+                    kit::hstack(8.)
+                        .flex_none()
+                        .justify_end()
                         .child(button(false))
                         .child(button(true)),
                 ),

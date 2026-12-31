@@ -140,7 +140,14 @@ impl Draft {
                     "请使用单行文字，最多 512 字节。"
                 },
             ),
-            Purpose::Source => (240, "请使用单行目录地址，最多 240 字节"),
+            Purpose::Source { english } => (
+                240,
+                if english {
+                    "Use one line of up to 240 bytes."
+                } else {
+                    "请使用单行地址，最多 240 字节。"
+                },
+            ),
             Purpose::Feedback { .. } | Purpose::Study | Purpose::NoteEdit { .. } => (
                 4 * FeedbackPreview::MAX_CHARS,
                 if matches!(
@@ -162,8 +169,14 @@ impl Draft {
         }
         // Reject a credential-bearing paste before it reaches the visible
         // value, clipboard selection, IME context or accessibility tree.
-        if matches!(self.purpose, Purpose::Source) && text.contains(['@', '?', '#']) {
-            self.error = Some("目录地址不能包含账号、查询参数或片段");
+        if let Purpose::Source { english } = self.purpose
+            && text.contains(['@', '?', '#'])
+        {
+            self.error = Some(if english {
+                "An address cannot contain an account, a query or a fragment."
+            } else {
+                "地址不能包含账号、查询参数或片段。"
+            });
             return;
         }
         if matches!(
@@ -277,7 +290,7 @@ mod tests {
     #[test]
     fn source_address_never_commits_embedded_credentials_or_queries() {
         let mut draft = Draft {
-            purpose: Purpose::Source,
+            purpose: Purpose::Source { english: false },
             ..Default::default()
         };
         let endpoint = "https://fixture.invalid/dav/";

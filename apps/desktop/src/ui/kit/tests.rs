@@ -48,29 +48,23 @@ fn builtin_palettes_keep_legible_text_on_all_interactive_backgrounds() {
 }
 
 #[test]
-fn scale_clamps_and_keeps_buttons_inside_native_titles() {
+fn scale_clamps_and_keeps_buttons_inside_the_title_bar() {
     let mut a = Appearance::default();
     a.scale(-1);
     a.scale(-1);
-    for (text, row, dock, icon, mac, win) in [
-        (12., 28., 36., 16., 36., 30.),
-        (13., 28., 36., 16., 36., 32.),
-        (15., 32., 40., 18., 40., 36.),
-        (17., 36., 44., 20., 44., 40.),
+    for (text, row, dock, icon, title) in [
+        (12., 28., 36., 16., 30.),
+        (13., 28., 36., 16., 32.),
+        (15., 32., 40., 18., 36.),
+        (17., 36., 44., 20., 40.),
     ] {
         let m = a.metrics();
         assert_eq!(
-            (
-                m.text,
-                m.row,
-                m.dock,
-                m.icon,
-                m.title_height(36.),
-                m.title_height(32.)
-            ),
-            (text, row, dock, icon, mac, win)
+            (m.text, m.row, m.dock, m.icon, m.title),
+            (text, row, dock, icon, title)
         );
         assert!(m.icon + 4. <= m.icon_hit() && m.icon_hit() <= 32. && m.row + 4. <= m.dock);
+        assert!(m.control_sm + 6. <= m.title);
         assert!(m.text * 1.8 <= m.row);
         a.scale(1);
     }
@@ -333,28 +327,28 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
             UiSize::Small,
             (10., 11., 12., 13.),
             (12., 16., 20.),
-            (24., 28., 28., 36., 36., 30.),
+            (24., 28., 28., 36., 30.),
             (4., 8., 12., 16.),
         ),
         (
             UiSize::Standard,
             (11., 12., 13., 15.),
             (14., 16., 20.),
-            (24., 28., 28., 36., 36., 32.),
+            (24., 28., 28., 36., 32.),
             (4., 8., 12., 16.),
         ),
         (
             UiSize::Large,
             (12., 13., 15., 17.),
             (16., 18., 22.),
-            (28., 32., 32., 40., 40., 36.),
+            (28., 32., 32., 40., 36.),
             (5., 9., 14., 18.),
         ),
         (
             UiSize::XLarge,
             (13., 15., 17., 20.),
             (18., 20., 24.),
-            (32., 36., 36., 44., 44., 40.),
+            (32., 36., 36., 44., 40.),
             (5., 10., 16., 21.),
         ),
     ];
@@ -363,7 +357,7 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
         size,
         (xs, sm, md, lg),
         (ism, imd, ilg),
-        (csm, cmd, row, dock, mac, win),
+        (csm, cmd, row, dock, title),
         (sp1, sp2, sp3, sp4),
     ) in expected
     {
@@ -384,27 +378,10 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
                 t.control_h_md,
                 t.row_h,
                 t.dock_h,
-                t.titlebar_h_macos,
-                t.titlebar_h_windows,
-                t.titlebar_height(MACOS_TITLEBAR_H),
-                t.titlebar_height(WINDOWS_TITLEBAR_H),
+                t.titlebar_h,
             ),
-            (
-                px(csm),
-                px(cmd),
-                px(row),
-                px(dock),
-                px(mac),
-                px(win),
-                px(mac),
-                px(win),
-            )
+            (px(csm), px(cmd), px(row), px(dock), px(title))
         );
-        assert_eq!(
-            a.tokens_for_titlebar(WINDOWS_TITLEBAR_H).titlebar_h,
-            px(win)
-        );
-        assert_eq!(a.tokens_for_titlebar(MACOS_TITLEBAR_H).titlebar_h, px(mac));
         assert_eq!(
             (t.sp_1, t.sp_2, t.sp_3, t.sp_4),
             (px(sp1), px(sp2), px(sp3), px(sp4))

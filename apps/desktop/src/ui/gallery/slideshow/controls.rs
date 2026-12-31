@@ -2,9 +2,9 @@ use super::{Desktop, INTERVALS, Span};
 use crate::ui::{
     controls::command_button,
     gallery::{LIBRARY_TAB, Panel},
-    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph},
+    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize},
 };
-use gpui::{Context, Div, FocusHandle, FontWeight, Role, Stateful, Window, div, prelude::*, px};
+use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px};
 use iris_app::QueueStep;
 use std::time::Instant;
 
@@ -156,20 +156,14 @@ impl Desktop {
                 },
                 true,
                 false,
-                false,
                 !enabled,
                 t,
-            )
-            .h(px(22.))
-            .min_w(px(22.)),
+            ),
             _ => {
                 let mark_active = matches!(action, Action::Mark) && !matches!(span, Span::All);
                 let variant = match action {
-                    Action::Start => ButtonVariant::Primary,
-                    Action::Stop => ButtonVariant::Danger,
-                    Action::Mark if mark_active => ButtonVariant::Chip,
-                    Action::Pause if paused => ButtonVariant::Chip,
-                    _ => ButtonVariant::Secondary,
+                    Action::Start => ButtonVariant::Secondary,
+                    _ => ButtonVariant::Ghost,
                 };
                 let style = ButtonStyle::new(variant, ButtonSize::Xs)
                     .selected(mark_active || (matches!(action, Action::Pause) && paused))
@@ -180,21 +174,12 @@ impl Desktop {
                     Action::Pause => Some(if paused { Glyph::Play } else { Glyph::Pause }),
                     _ => None,
                 };
-                let glyph_color = match variant {
-                    ButtonVariant::Primary => t.on_accent,
-                    ButtonVariant::Danger => t.danger,
-                    ButtonVariant::Chip => t.accent,
-                    _ => t.text_dim,
-                };
                 kit::style_button(base, style, t)
-                    .h(px(22.))
-                    .px(px(6.))
-                    .gap(px(4.))
                     .when(matches!(action, Action::Interval), |el| {
                         el.font_family(t.font_mono)
                     })
                     .when_some(glyph, |el, g| {
-                        el.child(kit::icons::render_px(g, px(11.), glyph_color))
+                        el.child(kit::icons::render(g, IconSize::Sm, t.text, t))
                     })
                     .child(caption)
             }
@@ -310,16 +295,8 @@ impl Desktop {
                         .role(Role::Status)
                         .accessibility_id("slides-range")
                         .aria_label(label.clone())
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(t.r_sm)
-                        .bg(t.accent_tint)
-                        .border_1()
-                        .border_color(t.accent)
-                        .font_family(t.font_mono)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(t.text_xs)
-                        .text_color(t.accent)
+                        .px(px(7.))
+                        .text_color(t.text_muted)
                         .truncate()
                         .child(label),
                 )
@@ -328,7 +305,7 @@ impl Desktop {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .flex_wrap()
                     .gap(px(4.))
                     .children(
                         options
@@ -373,16 +350,9 @@ impl Desktop {
                         .role(Role::Status)
                         .accessibility_id("slides-status")
                         .aria_label(status.clone())
-                        .max_w(px(124.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(t.r_sm)
-                        .bg(if paused { t.surface } else { t.accent_tint })
-                        .border_1()
-                        .border_color(if paused { t.line_strong } else { t.accent })
-                        .font_family(t.font_mono)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if paused { t.text_muted } else { t.accent })
+                        .max_w(px((140. * t.ui_scale).round()))
+                        .pr(px(4.))
+                        .text_color(if paused { t.text_dim } else { t.text_muted })
                         .truncate()
                         .child(status),
                 )

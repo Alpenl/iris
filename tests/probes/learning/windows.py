@@ -153,7 +153,7 @@ INSTALL = r"""
         '1 条命令 · 无依赖 · 媒体笔记可请求打开面板和读取播放状态。摘录字幕和插入视频帧需另外授权。',
         '安装不会授权或执行。退出程序后测试信任失效。')
     Press-Study 'plugins-install-confirm' '审核离线测试包，仅安装，不授权'
-    Wait-Message 'installed' '已安装测试包，未启用或授权。命令请查看“功能…”，查看器请从所选文件进入。'
+    Wait-Message 'installed' '已安装测试包，未启用或授权。命令请查看“功能”，查看器请从所选文件进入。'
     Absent-Study 'plugins-run-approve study-srt-choose'
     Press-Study 'plugins-review-run' '查看 studio.notebook 的可用功能和授权'
     $null = Get-ProfileDialog '本窗功能和权限'

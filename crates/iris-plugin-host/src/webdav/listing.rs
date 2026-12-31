@@ -24,7 +24,7 @@ fn clean(value: &str) -> bool {
         && !value.contains(['\u{2028}', '\u{2029}', '\\'])
 }
 
-fn segment(raw: &str) -> Option<String> {
+pub(super) fn segment(raw: &str) -> Option<String> {
     let name = percent_decode_str(raw).decode_utf8().ok()?;
     // A second percent decode must not turn a listed name into a different
     // path, even when the upstream service and a proxy decode separately.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
 use gpui::FontWeight;
 use std::ops::Range;
 
@@ -205,7 +205,9 @@ impl Collection {
                     el.bg(t.selected)
                         .text_color(t.text)
                         .child(kit::active_accent_bar(t))
-                        .when(list_focused, |el| el.child(kit::kb_focus_ring_overlay(t)))
+                        .when(list_focused && window.last_input_was_keyboard(), |el| {
+                            el.child(kit::kb_focus_ring_overlay(t))
+                        })
                 })
                 .when(!selected, |el| {
                     el.text_color(if row.available {
@@ -236,7 +238,10 @@ impl Collection {
                             el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
                         })
                         .when(!row.available, |el| {
-                            el.child(kit::badge(a.label("失联", "Offline"), BadgeTone::Danger, t))
+                            el.child(kit::facts(
+                                vec![(a.label("失联", "Offline").into(), true)],
+                                t,
+                            ))
                         }),
                 )
                 .child(
@@ -526,13 +531,6 @@ impl Collection {
 
     pub(in crate::ui::gallery) fn render(&self, a: Appearance, cx: &Context<Desktop>) -> Div {
         let t = a.tokens();
-        let scope_tone = if self.scope == Scope::All {
-            BadgeTone::Neutral
-        } else if self.scope == Scope::Missing {
-            BadgeTone::Danger
-        } else {
-            BadgeTone::Accent
-        };
         let mut body = div()
             .flex()
             .flex_col()
@@ -563,20 +561,23 @@ impl Collection {
                                     .text_size(t.text_sm)
                                     .text_color(t.text),
                             )
-                            .child(kit::badge(self.scope.label(a), scope_tone, t))
-                            .when(self.bookmarks_only, |el| {
-                                el.child(kit::badge(
-                                    a.label("书签", "Bookmarks"),
-                                    BadgeTone::Accent,
-                                    t,
-                                ))
-                            }),
+                            .child(kit::facts(
+                                std::iter::once((self.scope.label(a).into(), false))
+                                    .chain(
+                                        self.bookmarks_only
+                                            .then(|| (a.label("书签", "Bookmarks").into(), false)),
+                                    )
+                                    .collect(),
+                                t,
+                            )),
                     )
-                    .child(kit::badge(
-                        self.visible.len().to_string(),
-                        BadgeTone::Neutral,
-                        t,
-                    )),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(self.visible.len().to_string()),
+                    ),
             );
 
         if let Some(decision) = &self.decision {
@@ -638,67 +639,57 @@ impl Collection {
             );
         }
 
-        let mut footer = div()
+        let footer = div()
             .flex_none()
             .w_full()
-            .p(px(6.))
+            .px(px(8.))
+            .py(px(6.))
             .flex()
-            .flex_col()
+            .flex_wrap()
             .gap(px(4.))
             .bg(t.bg)
             .border_t_1()
-            .border_color(t.line);
-        for line in self.buttons.chunks(3) {
-            footer = footer.child(div().flex().w_full().flex_none().gap(px(4.)).children(
-                line.iter().map(|&(action, ref focus)| {
-                    let (id, caption, label) = self.labels(action, a);
-                    let spoken = if action == LibraryAction::Filter {
-                        format!("{label} · {caption}")
-                    } else {
-                        label.to_owned()
-                    };
-                    let origin = focus.clone();
-                    let variant = match action {
-                        LibraryAction::Confirm
-                            if matches!(self.decision, Some(Decision::Offline { .. })) =>
-                        {
-                            ButtonVariant::Danger
-                        }
-                        LibraryAction::Confirm | LibraryAction::Open => ButtonVariant::Primary,
-                        LibraryAction::Offline => ButtonVariant::Danger,
-                        LibraryAction::BookmarksFilter if self.bookmarks_only => {
-                            ButtonVariant::Chip
-                        }
-                        _ => ButtonVariant::Secondary,
-                    };
-                    let selected = action == LibraryAction::BookmarksFilter && self.bookmarks_only;
-                    kit::style_button(
-                        command_button(
-                            format!("library-{id}"),
-                            spoken,
-                            focus,
-                            cx,
-                            move |desktop, window, cx| {
-                                if desktop.gallery.collection.as_ref().is_some_and(|v| {
-                                    v.buttons
-                                        .iter()
-                                        .any(|(cmd, handle)| *cmd == action && *handle == origin)
-                                }) {
-                                    desktop.collection_action(action, window, cx);
-                                }
-                            },
-                        ),
-                        ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
-                        t,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .child(div().min_w_0().truncate().child(caption))
-                }),
-            ));
-        }
+            .border_color(t.line)
+            .children(self.buttons.iter().map(|&(action, ref focus)| {
+                let (id, caption, label) = self.labels(action, a);
+                let spoken = if action == LibraryAction::Filter {
+                    format!("{label} · {caption}")
+                } else {
+                    label.to_owned()
+                };
+                let origin = focus.clone();
+                let variant = match action {
+                    LibraryAction::Confirm
+                        if matches!(self.decision, Some(Decision::Offline { .. })) =>
+                    {
+                        ButtonVariant::Danger
+                    }
+                    LibraryAction::Confirm | LibraryAction::Open => ButtonVariant::Primary,
+                    LibraryAction::BookmarksFilter if self.bookmarks_only => ButtonVariant::Chip,
+                    _ => ButtonVariant::Secondary,
+                };
+                let selected = action == LibraryAction::BookmarksFilter && self.bookmarks_only;
+                kit::style_button(
+                    command_button(
+                        format!("library-{id}"),
+                        spoken,
+                        focus,
+                        cx,
+                        move |desktop, window, cx| {
+                            if desktop.gallery.collection.as_ref().is_some_and(|v| {
+                                v.buttons
+                                    .iter()
+                                    .any(|(cmd, handle)| *cmd == action && *handle == origin)
+                            }) {
+                                desktop.collection_action(action, window, cx);
+                            }
+                        },
+                    ),
+                    ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
+                    t,
+                )
+                .child(caption)
+            }));
         body.child(footer)
     }
 }

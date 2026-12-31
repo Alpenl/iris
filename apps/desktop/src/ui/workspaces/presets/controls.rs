@@ -13,7 +13,7 @@ use iris_app::shortcuts::Command;
 
 fn source_glyph(source: Source) -> Glyph {
     match source {
-        Source::File => Glyph::FilePath,
+        Source::File => Glyph::AlignLeft,
         Source::Folder => Glyph::FolderOpen,
         Source::Webdav => Glyph::Globe,
         Source::Hidden => Glyph::Close,
@@ -31,17 +31,17 @@ fn reference_glyph(reference: Reference) -> Glyph {
 impl Layout {
     fn source_label(&self, a: Appearance) -> &'static str {
         match self.source {
-            Source::File => a.label("选择本地文件…", "Choose local file…"),
-            Source::Folder => a.label("选择本地文件夹…", "Choose local folder…"),
-            Source::Webdav => a.label("浏览 WebDAV 来源…", "Browse WebDAV…"),
+            Source::File => a.label("选择本地文件", "Choose local file"),
+            Source::Folder => a.label("选择本地文件夹", "Choose local folder"),
+            Source::Webdav => a.label("浏览 WebDAV 来源", "Browse WebDAV"),
             Source::Hidden => a.label("隐藏", "Hidden"),
         }
     }
 
     fn reference_label(&self, a: Appearance) -> &'static str {
         match self.reference {
-            Reference::Play => a.label("新建参考窗…", "New reference window…"),
-            Reference::Preview => a.label("新建静音预览窗…", "New silent preview…"),
+            Reference::Play => a.label("新建参考窗", "New reference window"),
+            Reference::Preview => a.label("新建静音预览窗", "New silent preview"),
             Reference::Hidden => a.label("隐藏", "Hidden"),
         }
     }
@@ -60,7 +60,7 @@ impl Action {
         let (id, label) = match self {
             Self::Source => ("source", layout.source_label(a)),
             Self::Reference => ("reference", layout.reference_label(a)),
-            Self::Edit => ("edit", a.label("调整预设…", "Edit preset…")),
+            Self::Edit => ("edit", a.label("调整预设", "Edit preset")),
             Self::Next => ("next", a.label("切换预设", "Cycle presets")),
             Self::Change(Edit::Side) => (
                 "side",
@@ -116,8 +116,8 @@ impl Action {
                     ),
                 );
             }
-            Self::Import => ("import", a.label("预览导入…", "Preview import…")),
-            Self::Export => ("export", a.label("导出草稿…", "Export draft…")),
+            Self::Import => ("import", a.label("预览导入", "Preview import")),
+            Self::Export => ("export", a.label("导出草稿", "Export draft")),
             Self::Apply => (
                 "apply",
                 a.label("保存并应用到本窗", "Save and apply in this window"),
@@ -422,8 +422,7 @@ impl Mounted {
                     .text_color(t.text_muted)
                     .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
                     .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(Glyph::FilePath, IconSize::Sm, t.text_dim, t)),
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text)),
                 Action::Edit => button
                     .when(index == 0, |b| b.mt(px(4.)))
                     .justify_between()

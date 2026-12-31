@@ -265,9 +265,9 @@ impl Panel {
                     a.label("含弃片", "Include rejected")
                 }
             }
-            Action::Pick => a.label("复制筛选结果…", "Copy matches…"),
+            Action::Pick => a.label("复制筛选结果", "Copy matches"),
             Action::Commit => a.label("确认新建副本", "Confirm new copies"),
-            Action::Retry => a.label("核对剩余照片… R", "Review remaining… R"),
+            Action::Retry => a.label("核对剩余照片 R", "Review remaining R"),
             Action::Results => a.label("查看上次复制结果", "View last copy results"),
             Action::Back => a.label("返回挑片", "Back to comparison"),
             Action::Cancel => a.label("取消复制", "Cancel copy"),
@@ -1452,31 +1452,25 @@ impl Desktop {
             )
             .max_w_full();
 
-            let (variant, selected, accent_sel) = match action {
-                Action::Commit => (ButtonVariant::Primary, false, false),
-                Action::Link => (ButtonVariant::Chip, active.is_none(), true),
-                Action::SwitchPane => (ButtonVariant::Chip, true, true),
-                Action::Rate(n) => (ButtonVariant::Chip, current_rating == Some(n), true),
+            let (variant, selected) = match action {
+                Action::Commit => (ButtonVariant::Primary, false),
+                Action::Link => (ButtonVariant::Chip, active.is_none()),
+                Action::Rate(n) => (ButtonVariant::Chip, current_rating == Some(n)),
                 Action::Filter => (
                     ButtonVariant::Chip,
                     panel.filter.rating != PhotoRatingFilter::Any,
-                    true,
                 ),
                 Action::Color => (
                     ButtonVariant::Chip,
                     panel.filter.color != PhotoColorFilter::Any,
-                    true,
                 ),
-                Action::Rejects => (ButtonVariant::Chip, panel.filter.hide_rejected, true),
-                Action::Pick | Action::Retry => (ButtonVariant::Chip, true, true),
-                _ => (ButtonVariant::Secondary, false, false),
+                Action::Rejects => (ButtonVariant::Chip, panel.filter.hide_rejected),
+                _ => (ButtonVariant::Secondary, false),
             };
 
             let styled = kit::style_button(
                 base,
-                ButtonStyle::new(variant, ButtonSize::Sm)
-                    .selected(selected)
-                    .accent_when_selected(accent_sel),
+                ButtonStyle::new(variant, ButtonSize::Sm).selected(selected),
                 t,
             );
 
@@ -1500,7 +1494,7 @@ impl Desktop {
                     .child(icons::render(
                         Glyph::Link,
                         IconSize::Sm,
-                        if selected { t.accent } else { t.text_dim },
+                        if selected { t.text } else { t.text_dim },
                         t,
                     ))
                     .child(ellipsis_text(caption)),
@@ -1511,7 +1505,7 @@ impl Desktop {
                             _ => Glyph::PanelLeft,
                         },
                         IconSize::Sm,
-                        t.accent,
+                        t.text_dim,
                         t,
                     ))
                     .child(ellipsis_text(caption)),
@@ -1531,7 +1525,7 @@ impl Desktop {
                     .child(icons::render(
                         Glyph::Close,
                         IconSize::Sm,
-                        if selected { t.accent } else { t.text_dim },
+                        if selected { t.text } else { t.text_dim },
                         t,
                     ))
                     .child(ellipsis_text(caption)),
@@ -1576,10 +1570,10 @@ impl Desktop {
                     ))
                     .child(ellipsis_text(caption)),
                 Action::Pick => styled
-                    .child(icons::render(Glyph::CopyImage, IconSize::Sm, t.accent, t))
+                    .child(icons::render(Glyph::CopyImage, IconSize::Sm, t.text_dim, t))
                     .child(ellipsis_text(caption)),
                 Action::Retry => styled
-                    .child(icons::render(Glyph::Refresh, IconSize::Sm, t.accent, t))
+                    .child(icons::render(Glyph::Refresh, IconSize::Sm, t.text_dim, t))
                     .child(ellipsis_text(caption)),
                 Action::Commit => styled
                     .child(icons::render(Glyph::Check, IconSize::Sm, t.on_accent, t))

@@ -28,7 +28,7 @@ mod tests;
 
 pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
 pub(super) const INSTALLED: &str =
-    "已安装测试包，未启用或授权。命令请查看“功能…”，查看器请从所选文件进入。";
+    "已安装测试包，未启用或授权。命令请查看“功能”，查看器请从所选文件进入。";
 
 pub(super) fn problem(error: InstallError) -> &'static str {
     match error {

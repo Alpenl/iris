@@ -61,6 +61,18 @@ enum Action {
     Confirm,
 }
 
+/// Where an action sits in the dialog, in reading order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Back,
+    Turn,
+    Tool,
+    Aside,
+    Answer,
+    Main,
+    Header,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Browse,
@@ -95,6 +107,7 @@ pub(super) struct Notes {
     scroll: ScrollHandle,
     controls: Vec<(Action, FocusHandle)>,
     status: String,
+    failed: bool,
     discard: bool,
     conflict: bool,
     pending: Option<CancelToken>,
@@ -269,12 +282,30 @@ impl Notes {
         }
     }
 
+    fn place(&self, action: Action) -> Place {
+        use Action::*;
+        match action {
+            Back => Place::Back,
+            Previous | Next | PreviousLink | NextLink | PreviousFrame | NextFrame
+            | PreviousLine | NextLine => Place::Turn,
+            Append | Links | Frames | Undo | Lines | Export | FrameLine | Zoom(_) => Place::Tool,
+            Copy if self.page != Page::Interrupted => Place::Aside,
+            History | Originals => Place::Aside,
+            Stop | Keep | New | Media | Quote => Place::Answer,
+            Save if self.conflict => Place::Answer,
+            Copy | Save | SaveCopy | Discard | Find | Change | Jump | Recover | RestoreOriginal
+            | ConfirmUndo | Confirm => Place::Main,
+            Search | Close => Place::Header,
+        }
+    }
+
     fn mount(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         if self.page != Page::Frame {
             self.frame = None;
         }
-        self.controls = self
-            .actions()
+        let mut actions = self.actions();
+        actions.sort_by_key(|a| (self.place(*a), *a == Action::Close));
+        self.controls = actions
             .into_iter()
             .map(|a| (a, cx.focus_handle()))
             .collect();
@@ -294,7 +325,12 @@ impl Notes {
         {
             self.document.clone()
         } else {
-            self.controls[0].1.clone()
+            self.controls
+                .iter()
+                .find(|(a, _)| self.place(*a) != Place::Aside)
+                .unwrap_or(&self.controls[0])
+                .1
+                .clone()
         };
         window.focus(&focus, cx);
         cx.notify();
@@ -302,6 +338,7 @@ impl Notes {
 
     fn show(&mut self, status: impl Into<String>, window: &mut Window, cx: &mut Context<Desktop>) {
         self.status = status.into();
+        self.failed = false;
         self.mount(window, cx);
     }
 
@@ -339,6 +376,7 @@ impl Notes {
             self.page = Page::Browse;
         }
         self.destination = None;
+        self.failed = false;
     }
 
     pub(super) fn pause(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -599,6 +637,7 @@ impl Notes {
                 self.document = cx.focus_handle();
                 self.scroll = ScrollHandle::new();
                 self.show(message, window, cx);
+                self.failed = true;
                 return;
             }
             Err(e) => {
@@ -632,6 +671,7 @@ impl Notes {
                     _ => a.label("结果未确认，请先核对历史或目标文件。","Result unconfirmed. Check History or the destination before retrying."),
                 };
                 self.show(error, window, cx);
+                self.failed = true;
                 return;
             }
         };
@@ -772,6 +812,7 @@ impl Desktop {
             scroll: ScrollHandle::new(),
             controls: Vec::new(),
             status: String::new(),
+            failed: false,
             discard: false,
             conflict: false,
             pending: None,

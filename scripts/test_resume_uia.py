@@ -46,7 +46,7 @@ def samples():
     ]
     save = [
         "clock 1.300/60 1770", position(15.5), *MENU, "text open_settings",
-        button("palette-open_settings", "打开设置…"),
+        button("palette-open_settings", "打开设置"),
         "dialog ControlType.Window 设置 background=hidden", SEARCH, "text 本目录",
         "folder-skip-intro ControlType.Button 本目录 · 跳过片头至当前位置（现为 0 秒） observed",
         "folder-skip-outro ControlType.Button 本目录 · 从当前位置跳过片尾（现为 0 秒） observed",
@@ -210,7 +210,7 @@ class ResumeTests(unittest.TestCase):
                 self.assertNotIn("Invoke-Marker 'add_time_marker'", script)
             if stage == "private":
                 self.assertIn("Test-IrisStatus 'launch-mode' '隐私窗口（实验）'", script)
-                self.assertIn("Notice '没有匹配的命令' 'no-private-markers'", script)
+                self.assertIn("Notice '没有找到' 'no-private-markers'", script)
                 self.assertNotIn("Invoke-Marker", script)
                 self.assertNotIn("Edit-Cuts", script)
         with patch.object(probe.library, "helper", return_value="different dialog"):

@@ -5,12 +5,9 @@ mod attachment;
 mod lines;
 mod link;
 
-use super::{Capability, Contribution, Desktop, Mode, Panel, Target, foreground};
-use crate::{
-    startup::Selection,
-    ui::kit::{BadgeTone, Glyph, IconSize, badge, hbetween, hstack, icons, inset_card},
-};
-use gpui::{Context, Div, FontWeight, PathPromptOptions, Role, Window, div, prelude::*, px};
+use super::{Capability, Contribution, Desktop, Mode, Panel, Target, foreground, panel::document};
+use crate::startup::Selection;
+use gpui::{Context, Div, PathPromptOptions, Stateful, Window, prelude::*};
 use iris_app::{AudioTrack, Command, Receipt, shortcuts::Content};
 use lines::Lines;
 pub(in crate::ui) use link::Link;
@@ -160,109 +157,39 @@ impl Desktop {
             .unwrap_or(u64::MAX)
     }
 
-    pub(super) fn transcript_card(&self, panel: &Panel, entry: &Contribution) -> Option<Div> {
+    /// What the current line is, and its words.
+    pub(super) fn transcript_view(
+        &self,
+        panel: &Panel,
+        entry: &Contribution,
+    ) -> Option<(Vec<String>, Stateful<Div>)> {
         let doc = panel.transcript.as_ref()?;
         if !allowed(entry) || self.transcript_cut() != Some(doc.cut) || panel.discard {
             return None;
         }
         let t = self.appearance.tokens();
-        let pinned = doc.lines.selected().is_some();
-        let mode = if pinned { "已选中" } else { "跟随播放" };
+        let mode = if doc.lines.selected().is_some() {
+            "已选中"
+        } else {
+            "跟随播放"
+        };
+        let mut about = vec!["本地 SRT".to_owned(), mode.to_owned()];
         let displayed = doc.lines.displayed(self.transcript_ms());
-        let (title, text, span_chip, index_chip) = match displayed {
-            Some((index, line)) => (
-                format!(
-                    "本地 SRT · {mode} · {} / {} · {} – {}",
-                    index + 1,
-                    doc.lines.len(),
-                    stamp(line.span.start),
-                    stamp(line.span.end)
-                ),
-                line.text.to_string(),
-                Some(format!(
+        let text = match displayed {
+            Some((index, line)) => {
+                about.push(format!("{} / {}", index + 1, doc.lines.len()));
+                about.push(format!(
                     "{} – {}",
                     stamp(line.span.start),
                     stamp(line.span.end)
-                )),
-                Some(format!("{} / {}", index + 1, doc.lines.len())),
-            ),
-            None => (
-                "本地 SRT · 跟随播放".to_owned(),
-                "此处没有转写文字，可用上一句或下一句选择。".to_owned(),
-                None,
-                None,
-            ),
+                ));
+                line.text.to_string()
+            }
+            None => "此处没有转写文字，可用上一句或下一句选择。".to_owned(),
         };
-        let header = hbetween(8.)
-            .w_full()
-            .flex_wrap()
-            .child(
-                hstack(6.)
-                    .child(icons::render(
-                        Glyph::Subtitles,
-                        IconSize::Sm,
-                        if pinned { t.accent } else { t.text_dim },
-                        t,
-                    ))
-                    .child(
-                        div()
-                            .text_size(t.text_sm)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .child("本地 SRT"),
-                    )
-                    .child(badge(
-                        mode,
-                        if pinned {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Neutral
-                        },
-                        t,
-                    )),
-            )
-            .child(
-                hstack(6.)
-                    .when_some(index_chip, |row, chip| {
-                        row.child(badge(chip, BadgeTone::Neutral, t))
-                    })
-                    .when_some(span_chip, |row, chip| {
-                        row.child(badge(
-                            chip,
-                            if pinned {
-                                BadgeTone::Accent
-                            } else {
-                                BadgeTone::Muted
-                            },
-                            t,
-                        ))
-                    }),
-            );
-        Some(
-            inset_card(8., t)
-                .flex_none()
-                .when(pinned, |c| c.border_color(t.accent))
-                .child(header)
-                .child(
-                    div()
-                        .id("study-srt-line")
-                        .role(Role::Document)
-                        .accessibility_id("study-srt-line")
-                        .aria_label(title)
-                        .aria_value(text.clone())
-                        .max_h(px(124.))
-                        .overflow_y_scroll()
-                        .when(pinned, |d| d.border_l_2().border_color(t.accent).pl(t.sp_2))
-                        .text_size(t.text_md)
-                        .line_height(t.text_md * 1.45)
-                        .text_color(if displayed.is_some() {
-                            t.text
-                        } else {
-                            t.text_dim
-                        })
-                        .child(text),
-                ),
-        )
+        let content = document("study-srt-line", about.join(" · "), text, t)
+            .when(displayed.is_none(), |v| v.text_color(t.text_dim));
+        Some((about, content))
     }
 
     pub(super) fn transcript_action(

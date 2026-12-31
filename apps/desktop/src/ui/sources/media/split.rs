@@ -49,6 +49,12 @@ impl Split {
         })
     }
 
+    /// The first track shown, how many are, and how many there are.
+    pub(in crate::ui::sources) fn position(&self) -> (usize, usize, usize) {
+        let all = self.options.len();
+        (self.offset, all.saturating_sub(self.offset).min(PAGE), all)
+    }
+
     pub(in crate::ui::sources) fn controls(&self, mut add: impl FnMut(Action)) {
         add(Action::Back);
         if self.audio.is_some() {

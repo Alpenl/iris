@@ -4,11 +4,11 @@ use super::{CONTROLS, Command, Filter, Head, Panel};
 use crate::ui::{
     Desktop,
     controls::{command_button, playback_mode_glyph, playback_mode_label},
-    kit::{self, Appearance, Glyph, IconSize},
+    kit::{self, Appearance, Glyph, IconSize, MenuLine, MenuScroll},
 };
 use gpui::{
-    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, ScrollHandle, Stateful, Toggled,
-    Window, div, prelude::*, px,
+    Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Role, Stateful, Toggled, Window, div,
+    prelude::*, px,
 };
 use iris_app::{PlaybackMode, shortcuts::Command as Shortcut};
 use std::{cell::Cell, rc::Rc};
@@ -75,12 +75,11 @@ impl Item {
     fn glyph(self) -> Glyph {
         match self {
             Self::Mode(mode) => playback_mode_glyph(mode),
-            Self::Open(Shortcut::OpenFolder) => Glyph::FolderOpen,
+            Self::Open(Shortcut::OpenFile) => Glyph::FolderOpen,
             Self::Open(Shortcut::OpenUrl) => Glyph::Globe,
             Self::Run(Command::Add) => Glyph::Plus,
             Self::Run(Command::Collection) => Glyph::Star,
             Self::Run(Command::Filmstrip) => Glyph::Filmstrip,
-            Self::Run(Command::Hover) => Glyph::Pin,
             _ => Glyph::Folder,
         }
     }
@@ -138,7 +137,7 @@ pub(super) struct Menus {
 struct Menu {
     head: Head,
     rows: Vec<(Item, FocusHandle)>,
-    scroll: ScrollHandle,
+    scroll: MenuScroll,
 }
 
 impl Menus {
@@ -176,7 +175,8 @@ impl Desktop {
                     && (item == Item::Run(Command::Add) || gallery.collection.is_none())
             }
             Item::Run(Command::Filmstrip) => files && self.filmstrip_available(),
-            Item::Run(Command::Filter(_) | Command::Compact(_)) => files,
+            Item::Run(Command::Filter(_)) => files && gallery.rows.filterable(),
+            Item::Run(Command::Compact(_)) => files && gallery.rows.has_photos,
             Item::Run(_) => true,
         }
     }
@@ -226,7 +226,7 @@ impl Desktop {
         self.gallery.menus.open = Some(Rc::new(Menu {
             head,
             rows,
-            scroll: ScrollHandle::new(),
+            scroll: MenuScroll::default(),
         }));
         cx.notify();
     }
@@ -380,7 +380,7 @@ impl Desktop {
             let selected = open == Some(Head::Mode);
             // Name the setting only where both tabs still fit beside it.
             if width >= (if a.english() { 328. } else { 264. }) * t.ui_scale.max(1.) {
-                kit::style_mono_button(button, selected, false, false, t)
+                kit::style_mono_button(button, selected, false, t)
                     .font_family(t.font_ui)
                     .px(px(6.))
                     .gap(px(6.))
@@ -391,16 +391,10 @@ impl Desktop {
                     ))
                     .child(caption)
             } else {
-                kit::style_icon_button(
-                    button,
-                    playback_mode_glyph(mode),
-                    true,
-                    selected,
-                    false,
-                    false,
-                    t,
-                )
-                .tooltip(kit::tooltip_view(t, caption, None))
+                kit::style_icon_button(button, playback_mode_glyph(mode), true, selected, false, t)
+                    .when(!selected, |v| {
+                        v.tooltip(kit::tooltip_view(t, caption, None))
+                    })
             }
         });
         let more = a.label("更多", "More");
@@ -409,7 +403,7 @@ impl Desktop {
         div()
             .flex_none()
             .w_full()
-            .h(px(34.))
+            .h(t.titlebar_h)
             .border_b_1()
             .border_color(t.line)
             .on_children_prepainted(move |children, _, _| {
@@ -449,17 +443,17 @@ impl Desktop {
                                     true,
                                     open == Some(Head::More),
                                     false,
-                                    false,
                                     t,
                                 )
-                                .tooltip(kit::tooltip_view(t, more, None)),
+                                .when(open != Some(Head::More), |v| {
+                                    v.tooltip(kit::tooltip_view(t, more, None))
+                                }),
                             )
                             .child(
                                 kit::style_icon_button(
                                     self.gallery_control(panel, Head::Close, a, cx),
                                     Glyph::Close,
                                     true,
-                                    false,
                                     false,
                                     false,
                                     t,
@@ -495,31 +489,42 @@ impl Desktop {
             )
         };
         let toggled = |on| if on { Toggled::True } else { Toggled::False };
-        let line = |item: Item| {
+        let line = |item: Item| -> Option<MenuLine> {
             let (_, focus) = rows.iter().find(|(row, _)| *row == item)?;
             let on = self.gallery_item_on(item);
-            let choice = matches!(item, Item::Mode(_) | Item::Run(Command::Hover));
-            let hint = match item {
-                Item::Open(command) => self.key_hint(command),
-                _ => None,
-            };
-            Some(
-                kit::menu_line(control(item, focus), t)
-                    .when(choice, |el| el.aria_toggled(toggled(on)))
-                    .when_some(hint.clone(), |el, keys| el.aria_keyshortcuts(keys))
-                    .child(kit::menu_label(item.glyph(), item.label(a), t))
-                    .when_some(hint, |el, keys| el.child(kit::menu_value(keys, t)))
+            let label = item.label(a);
+            let control = control(item, focus);
+            let line = match item {
+                Item::Mode(_) => kit::menu_line(control.aria_toggled(toggled(on)), t)
+                    .when(on, |el| el.bg(t.selected))
+                    .child(kit::menu_label(item.glyph(), label, t))
                     .when(on, |el| {
                         el.child(kit::icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
                     }),
-            )
+                Item::Run(Command::Hover) => {
+                    kit::menu_switch(control.aria_toggled(toggled(on)), label, None, on, t)
+                }
+                _ => {
+                    let hint = match item {
+                        Item::Open(command) => self.key_hint(command),
+                        _ => None,
+                    };
+                    kit::menu_line(control, t)
+                        .when_some(hint.clone(), |el, keys| el.aria_keyshortcuts(keys))
+                        .child(kit::menu_label(item.glyph(), label, t))
+                        .when_some(hint, |el, keys| el.child(kit::menu_value(keys, t)))
+                }
+            };
+            Some((focus.is_focused(window), line.into_any_element()))
         };
-        let choice = |caption: &'static str, pick: fn(Command) -> bool| {
+        let choice = |caption: &'static str, pick: fn(Command) -> bool| -> Option<MenuLine> {
+            let mut focused = false;
             let segments: Vec<_> = rows
                 .iter()
                 .filter(|(item, _)| matches!(item, Item::Run(command) if pick(*command)))
                 .enumerate()
                 .map(|(index, (item, focus))| {
+                    focused |= focus.is_focused(window);
                     let on = self.gallery_item_on(*item);
                     kit::style_segment(
                         control(*item, focus).aria_toggled(toggled(on)),
@@ -532,22 +537,16 @@ impl Desktop {
                 })
                 .collect();
             (!segments.is_empty()).then(|| {
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_size(t.text_md)
-                    .child(caption)
+                let line = kit::menu_group(t)
+                    .py(px(3.))
+                    .child(kit::ellipsis_text(caption).flex_1())
                     .child(
                         kit::segmented_bar(t)
                             .flex_none()
                             .w_auto()
                             .children(segments),
-                    )
+                    );
+                (focused, line.into_any_element())
             })
         };
         let anchor = self.gallery.menus.anchor.get();
@@ -565,7 +564,36 @@ impl Desktop {
             Head::Mode => a.label("播完后", "When it ends"),
             _ => a.label("更多", "More"),
         };
-        let panel = kit::menu_panel("gallery-menu", width, height, &menu.scroll, t)
+        let lines: Vec<_> = if menu.head == Head::Mode {
+            let caption = div()
+                .flex_none()
+                .px(px(11.))
+                .py(px(4.))
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(title);
+            [(false, caption.into_any_element())]
+                .into_iter()
+                .chain(MODES.into_iter().filter_map(|mode| line(Item::Mode(mode))))
+                .collect()
+        } else {
+            MORE[..6]
+                .iter()
+                .filter_map(|item| line(*item))
+                .chain([(false, kit::menu_divider(t).into_any_element())])
+                .chain(choice(a.label("只看", "Show"), |command| {
+                    matches!(command, Command::Filter(_))
+                }))
+                .chain(choice(a.label("显示", "View"), |command| {
+                    matches!(command, Command::Compact(_))
+                }))
+                .chain(choice(a.label("停靠", "Dock"), |command| {
+                    matches!(command, Command::Right(_))
+                }))
+                .chain(MORE[13..].iter().filter_map(|item| line(*item)))
+                .collect()
+        };
+        let panel = kit::menu_panel("gallery-menu", width, height, &menu.scroll, lines, t)
             .right(right)
             .top(top)
             .role(Role::Dialog)
@@ -573,32 +601,6 @@ impl Desktop {
             .aria_label(title)
             .font_family(t.font_ui)
             .text_color(t.text);
-        let panel = if menu.head == Head::Mode {
-            panel
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(title),
-                )
-                .children(MODES.into_iter().filter_map(|mode| line(Item::Mode(mode))))
-        } else {
-            panel
-                .children(MORE[..6].iter().filter_map(|item| line(*item)))
-                .child(kit::menu_divider(t))
-                .children(choice(a.label("只看", "Show"), |command| {
-                    matches!(command, Command::Filter(_))
-                }))
-                .children(choice(a.label("显示", "View"), |command| {
-                    matches!(command, Command::Compact(_))
-                }))
-                .children(choice(a.label("停靠", "Dock"), |command| {
-                    matches!(command, Command::Right(_))
-                }))
-                .children(MORE[13..].iter().filter_map(|item| line(*item)))
-        };
         let weak = cx.weak_entity();
         Some(
             kit::menu_backdrop("gallery-menu-backdrop", move |window, cx| {

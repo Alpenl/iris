@@ -5,9 +5,6 @@
 //! (`bg` -> `surface` -> `surface_raised` -> `hover` -> `selected`), four calibrated
 //! WCAG AA text tiers (`text`, `text_muted`, `text_dim`, `text_faint`), and
 //! `Space Grotesk` + `IBM Plex Mono` typography scaled across all four `UiSize` tiers.
-//!
-//! Platform-specific titlebar height stays platform-neutral here (`titlebar_height(native)`
-//! takes `platform::TITLE_HEIGHT`) so the UI layer contains zero `target_os` cfg scatter.
 #![allow(dead_code)]
 
 use gpui::{BoxShadow, Pixels, Rgba, point, px, rgb, rgba};
@@ -23,8 +20,6 @@ pub const SPACE_MD: f32 = 12.;
 pub const SPACE_LG: f32 = 16.;
 pub const FLOAT_GAP: f32 = SPACE_LG;
 
-pub const MACOS_TITLEBAR_H: f32 = 36.;
-pub const WINDOWS_TITLEBAR_H: f32 = 32.;
 pub const DOCK_H: f32 = 36.;
 pub const ROW_H: f32 = 28.;
 
@@ -176,8 +171,6 @@ pub struct ThemeTokens {
 
     // Layout & timeline geometry
     pub titlebar_h: Pixels,
-    pub titlebar_h_macos: Pixels,
-    pub titlebar_h_windows: Pixels,
     pub dock_h: Pixels,
     pub row_h: Pixels,
     pub control_h_sm: Pixels,
@@ -207,18 +200,8 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Derives the complete token table from `appearance`, using the standard
-    /// `36px` titlebar baseline. Shell/titlebar code on platforms with `32px`
-    /// chrome should call [`Self::from_appearance_with_titlebar`] or
-    /// [`Self::titlebar_height`] with `platform::TITLE_HEIGHT`.
+    /// Derives the complete token table from `appearance`.
     pub fn from_appearance(appearance: Appearance) -> Self {
-        Self::from_appearance_with_titlebar(appearance, MACOS_TITLEBAR_H)
-    }
-
-    /// Derives the complete token table from `appearance` with `titlebar_h`
-    /// resolved for the host platform's native titlebar baseline (`36.0` on
-    /// macOS/Linux, `32.0` on Windows).
-    pub fn from_appearance_with_titlebar(appearance: Appearance, native_titlebar: f32) -> Self {
         let c = appearance.colors();
         let m = appearance.metrics();
 
@@ -280,10 +263,6 @@ impl ThemeTokens {
         let space_scale = (m.text / 13.).max(1.);
         let sp = |base: f32| px((base * space_scale).round());
 
-        let titlebar_h_macos = px(m.title_height(MACOS_TITLEBAR_H));
-        let titlebar_h_windows = px(m.title_height(WINDOWS_TITLEBAR_H));
-        let titlebar_h = px(m.title_height(native_titlebar));
-
         Self {
             bg,
             surface,
@@ -323,9 +302,7 @@ impl ThemeTokens {
             sp_2: sp(SPACE_SM),
             sp_3: sp(SPACE_MD),
             sp_4: sp(SPACE_LG),
-            titlebar_h,
-            titlebar_h_macos,
-            titlebar_h_windows,
+            titlebar_h: px(m.title),
             dock_h: px(m.dock),
             row_h: px(m.row),
             control_h_sm: px(m.control_sm),
@@ -357,16 +334,6 @@ impl ThemeTokens {
     #[inline]
     pub const fn is_dark(self) -> bool {
         !self.is_light
-    }
-
-    /// Returns the scaled titlebar height for a given native baseline (`36.0` macOS/Linux, `32.0` Windows).
-    #[inline]
-    pub fn titlebar_height(self, native_titlebar: f32) -> Pixels {
-        if native_titlebar >= MACOS_TITLEBAR_H {
-            self.titlebar_h_macos
-        } else {
-            self.titlebar_h_windows
-        }
     }
 
     /// Derives rounded corner tokens for custom themes that request non-zero corner radii.
@@ -455,11 +422,5 @@ impl Appearance {
     #[inline]
     pub fn tokens(self) -> ThemeTokens {
         ThemeTokens::from_appearance(self)
-    }
-
-    /// Derives [`ThemeTokens`] with `titlebar_h` matched to the host platform's native baseline.
-    #[inline]
-    pub fn tokens_for_titlebar(self, native_titlebar: f32) -> ThemeTokens {
-        ThemeTokens::from_appearance_with_titlebar(self, native_titlebar)
     }
 }

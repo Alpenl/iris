@@ -29,10 +29,10 @@ pub(in crate::ui::sources) enum PairAction {
 impl PairAction {
     pub(in crate::ui::sources) fn label(self, en: bool) -> String {
         match (self, en) {
-            (Self::Add, false) => "再选一个保存目录…".into(),
-            (Self::Add, true) => "Add a second folder…".into(),
-            (Self::AddRestore, false) => "再选一个已有断点…".into(),
-            (Self::AddRestore, true) => "Add a second checkpoint…".into(),
+            (Self::Add, false) => "再选一个保存目录".into(),
+            (Self::Add, true) => "Add a second folder".into(),
+            (Self::AddRestore, false) => "再选一个已有断点".into(),
+            (Self::AddRestore, true) => "Add a second checkpoint".into(),
             (Self::Restore, false) => "确认恢复两个目标".into(),
             (Self::Restore, true) => "Confirm resume both targets".into(),
             (Self::Keep, false) => "保留暂停项的断点并断开".into(),

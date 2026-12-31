@@ -46,7 +46,7 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
     elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
         raise RuntimeError("wrong video backend")
     expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
-                "default speed 102 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay", "native composition committed and AX text verified", "blue", "orientation",
+                "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay", "native composition committed and AX text verified", "blue", "orientation",
                 "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once"]
     if mode == "loss":

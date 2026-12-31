@@ -133,7 +133,7 @@ ACTIONS = {
     $page = Open-Markers
     $field = Get-ProfileSearch $page
     Test-IrisText $field 'time_marker'
-    Notice '没有匹配的命令' 'no-private-markers'
+    Notice '没有找到' 'no-private-markers'
     Assert-IrisOwner $page
     $buttons = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
     if ($page.FindAll($scope, $buttons).Count -ne 1 -or !(Find-IrisNode 'palette-back' $page)) {
@@ -258,7 +258,7 @@ def validate(pid, stage, output):
     if stage == "save":
         seek(15.5)
         menu("open_settings")
-        button("palette-open_settings", "打开设置…")
+        button("palette-open_settings", "打开设置")
         expect("dialog ControlType.Window 设置 background=hidden")
         search("本目录")
         expect("folder-skip-intro ControlType.Button 本目录 · 跳过片头至当前位置（现为 0 秒） observed")

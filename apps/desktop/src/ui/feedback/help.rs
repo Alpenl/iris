@@ -71,7 +71,7 @@ impl Command {
                 "feedback-export",
                 a.label("选择文件夹并导出", "Choose folder and export"),
             ),
-            Pick => ("feedback-pick", a.label("选择截图…", "Choose screenshot…")),
+            Pick => ("feedback-pick", a.label("选择截图", "Choose screenshot")),
             Inspect => ("feedback-inspect", a.label("查看截图", "View screenshot")),
             Remove => ("feedback-remove", a.label("移除截图", "Remove screenshot")),
             Zoom if enlarged => ("feedback-fit", a.label("适应窗口", "Fit to window")),
@@ -158,7 +158,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
              {local}\n\
              Tab and Shift+Tab move focus. F6 switches regions. Esc goes back.\n\
              Enter one line of up to 4,000 characters. Omit paths, accounts and credentials.\n\
-             Use Choose screenshot… for one static PNG up to 2 MiB. Select Actual size and use the arrow keys to pan. Choose Attach screenshot to include it or press Esc to discard it. In the editor, use View screenshot or Remove screenshot.\n\
+             Use Choose screenshot for one static PNG up to 2 MiB. Select Actual size and use the arrow keys to pan. Choose Attach screenshot to include it or press Esc to discard it. In the editor, use View screenshot or Remove screenshot.\n\
              Select Preview feedback, then Choose folder and export. Text alone goes to iris-feedback.txt. With a screenshot, both go to iris-feedback.zip. Existing files are never overwritten. Choose another folder if needed.\n\
              {drafts}\n\
              Usage statistics and automatic error reports are off by default. Manual feedback leaves both settings unchanged.\n\
@@ -175,7 +175,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
          {local}\n\
          Tab 和 Shift+Tab 移动焦点，F6 切换区域，Esc 返回。\n\
          输入单行文字，最多 4,000 字。请勿填写路径、账号或凭据。\n\
-         用“选择截图…”选一张不超过 2 MiB 的静态 PNG。选“原始尺寸”后可用方向键平移。选“添加这张截图”确认，或按 Esc 放弃。返回编辑页可用“查看截图”复核，也可移除截图。\n\
+         用“选择截图”选一张不超过 2 MiB 的静态 PNG。选“原始尺寸”后可用方向键平移。选“添加这张截图”确认，或按 Esc 放弃。返回编辑页可用“查看截图”复核，也可移除截图。\n\
          选“预览反馈”，再选“选择文件夹并导出”。纯文字保存为 iris-feedback.txt，附截图时保存为 iris-feedback.zip。同名文件不会被覆盖，可另选文件夹重试。\n\
          {drafts}\n\
          使用统计和自动错误摘要各自默认关闭。手动反馈不会打开它们。\n\

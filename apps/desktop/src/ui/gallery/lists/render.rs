@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
 use gpui::FontWeight;
 use std::ops::Range;
 
@@ -163,18 +163,20 @@ impl View {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(kit::icons::render_px(
-                        Glyph::Layers,
-                        px(12.),
-                        if selected { t.accent } else { t.text_dim },
-                    ))
+                    .child(kit::icons::render_px(Glyph::Layers, px(12.), t.text_dim))
                     .child(
                         kit::ellipsis_text(item.name.clone())
                             .flex_1()
                             .text_size(t.text_sm)
                             .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
                     )
-                    .child(kit::badge(item.rows.to_string(), BadgeTone::Neutral, t))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(item.rows.to_string()),
+                    )
             }
             Page::List(store) => {
                 let row = store.list().rows().get(index)?;
@@ -197,7 +199,7 @@ impl View {
                             .flex_none()
                             .font_family(t.font_mono)
                             .text_size(t.text_xs)
-                            .text_color(if selected { t.accent } else { t.text_faint })
+                            .text_color(t.text_faint)
                             .child(format!("{}.", index + 1)),
                     )
                     .child(
@@ -206,12 +208,17 @@ impl View {
                             .text_size(t.text_sm)
                             .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
                     )
-                    .when(saved, |el| {
-                        el.child(kit::badge(a.label("已记", "Saved"), BadgeTone::Accent, t))
-                    })
-                    .when(missing, |el| {
-                        el.child(kit::badge(a.label("失联", "Missing"), BadgeTone::Danger, t))
-                    })
+                    .child(kit::facts(
+                        [
+                            (saved, "已记", "Saved", false),
+                            (missing, "失联", "Missing", true),
+                        ]
+                        .into_iter()
+                        .filter(|(shown, ..)| *shown)
+                        .map(|(_, zh, en, problem)| (a.label(zh, en).into(), problem))
+                        .collect(),
+                        t,
+                    ))
             }
         };
         Some(
@@ -237,7 +244,9 @@ impl View {
                     el.bg(t.selected)
                         .text_color(t.text)
                         .child(kit::active_accent_bar(t))
-                        .when(list_focused, |el| el.child(kit::kb_focus_ring_overlay(t)))
+                        .when(list_focused && window.last_input_was_keyboard(), |el| {
+                            el.child(kit::kb_focus_ring_overlay(t))
+                        })
                 })
                 .when(!selected, |el| {
                     el.text_color(t.text_muted)
@@ -372,54 +381,33 @@ impl View {
             .gap(px(8.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(kit::icons::render(Glyph::FilePath, IconSize::Sm, t.accent, t))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(review.heading(a)),
-                    ),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .child(review.heading(a)),
             )
             .child(
                 div()
                     .w_full()
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(t.r_sm)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.line)
                     .font_family(t.font_mono)
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
                     .child(review.path_display()),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(kit::badge(
-                        format!("{} {total_count}", a.label("总项数", "Items")),
-                        BadgeTone::Neutral,
-                        t,
-                    ))
-                    .child(kit::badge(
-                        format!("{} {missing_count}", a.label("失联项", "Missing")),
-                        if missing_count > 0 {
-                            BadgeTone::Danger
-                        } else {
-                            BadgeTone::Neutral
-                        },
-                        t,
-                    )),
+                kit::facts(
+                    vec![
+                        (
+                            format!("{} {total_count}", a.label("总项数", "Items")).into(),
+                            false,
+                        ),
+                        (
+                            format!("{} {missing_count}", a.label("失联项", "Missing")).into(),
+                            missing_count > 0,
+                        ),
+                    ],
+                    t,
+                ),
             )
             .when(!missing_items.is_empty(), |el| {
                 el.child(
@@ -532,7 +520,6 @@ impl View {
                     .border_color(t.line)
                     .text_size(t.text_xs)
                     .text_color(t.text_dim)
-                    .child(kit::icons::render_px(Glyph::Layers, px(11.), t.accent))
                     .child(kit::ellipsis_text(text).flex_1()),
             );
         }
@@ -609,62 +596,53 @@ impl View {
                 .child(help),
         );
 
-        let mut footer = div()
+        let footer = div()
             .flex_none()
             .w_full()
-            .p(px(6.))
+            .px(px(8.))
+            .py(px(6.))
             .flex()
-            .flex_col()
+            .flex_wrap()
             .gap(px(4.))
             .bg(t.bg)
             .border_t_1()
-            .border_color(t.line);
-        for row in self.buttons.chunks(3) {
-            footer = footer.child(div().flex_none().flex().w_full().gap(px(4.)).children(
-                row.iter().map(|&(action, ref focus)| {
-                    let (id, text, label) = if self.review.is_some() && action == Button::Back {
-                        (
-                            "cancel-file",
-                            a.label("取消", "Cancel"),
-                            a.label("取消本次列表操作", "Cancel this playlist action"),
-                        )
-                    } else {
-                        action.labels(a)
-                    };
-                    let origin = focus.clone();
-                    let variant = match action {
-                        Button::Approve | Button::Create | Button::Play => ButtonVariant::Primary,
-                        Button::Resume => ButtonVariant::Chip,
-                        _ => ButtonVariant::Secondary,
-                    };
-                    let selected = action == Button::Resume;
-                    kit::style_button(
-                        command_button(
-                            format!("playlist-{id}"),
-                            label,
-                            focus,
-                            cx,
-                            move |desktop, window, cx| {
-                                if desktop.gallery.lists.view.as_ref().is_some_and(|view| {
-                                    view.buttons.iter().any(|(button, handle)| {
-                                        *button == action && *handle == origin
-                                    })
-                                }) {
-                                    desktop.list_action(action, window, cx);
-                                }
-                            },
-                        ),
-                        ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
-                        t,
+            .border_color(t.line)
+            .children(self.buttons.iter().map(|&(action, ref focus)| {
+                let (id, text, label) = if self.review.is_some() && action == Button::Back {
+                    (
+                        "cancel-file",
+                        a.label("取消", "Cancel"),
+                        a.label("取消本次列表操作", "Cancel this playlist action"),
                     )
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .child(div().min_w_0().truncate().child(text))
-                }),
-            ));
-        }
+                } else {
+                    action.labels(a)
+                };
+                let origin = focus.clone();
+                let variant = match action {
+                    Button::Approve | Button::Create | Button::Play => ButtonVariant::Primary,
+                    _ => ButtonVariant::Secondary,
+                };
+                kit::style_button(
+                    command_button(
+                        format!("playlist-{id}"),
+                        label,
+                        focus,
+                        cx,
+                        move |desktop, window, cx| {
+                            if desktop.gallery.lists.view.as_ref().is_some_and(|view| {
+                                view.buttons
+                                    .iter()
+                                    .any(|(button, handle)| *button == action && *handle == origin)
+                            }) {
+                                desktop.list_action(action, window, cx);
+                            }
+                        },
+                    ),
+                    ButtonStyle::new(variant, ButtonSize::Xs),
+                    t,
+                )
+                .child(text)
+            }));
         body.child(footer)
     }
 }

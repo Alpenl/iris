@@ -100,7 +100,7 @@ pub(crate) fn probe_key(
     Ok(())
 }
 
-use gpui::{Application, TitlebarOptions, WindowOptions, point, px, size};
+use gpui::{Application, TitlebarOptions, WindowOptions, px, size};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::rc::Rc;
 
@@ -140,11 +140,6 @@ pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") {
     86.0
 } else {
     12.0
-};
-pub const TITLE_HEIGHT: f32 = if cfg!(target_os = "windows") {
-    32.0
-} else {
-    36.0
 };
 
 #[cfg(feature = "devtools")]
@@ -194,7 +189,7 @@ pub fn options(cx: &gpui::App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Iris Next".into()),
             appears_transparent: IS_MACOS || DRAWS_CAPTION,
-            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(11.))),
+            traffic_light_position: None,
         }),
         // The title bar moves the window itself. AppKit would otherwise drag
         // from the pin light and hold back clicks on the buttons.

@@ -2,8 +2,8 @@
 //! permission or dialog releases that exact atlas entry.
 use super::{Action, Browser, Desktop, Stage, worker};
 use crate::ui::kit::{
-    self, Appearance, BadgeTone, BannerTone, Glyph, IconSize, ThemeTokens, badge, breadcrumb_bar,
-    breadcrumb_sep, ellipsis_text, hbetween, hstack, icons, inset_card, vstack,
+    self, Appearance, BannerTone, Glyph, IconSize, ThemeTokens, breadcrumb_bar, breadcrumb_sep,
+    ellipsis_text, hstack, icons, vstack,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -50,10 +50,10 @@ impl Preview {
 impl Action {
     pub(in crate::ui::sources) fn label(self, browser: Option<&Browser>, en: bool) -> String {
         match (self, en) {
-            (Self::Pick, false) => "选择本地 ZIP / CBZ…",
-            (Self::Pick, true) => "Choose local ZIP / CBZ…",
-            (Self::Browse, false) => "查看 ZIP / CBZ 权限…",
-            (Self::Browse, true) => "Review ZIP / CBZ access…",
+            (Self::Pick, false) => "选择本地 ZIP / CBZ",
+            (Self::Pick, true) => "Choose local ZIP / CBZ",
+            (Self::Browse, false) => "查看 ZIP / CBZ 权限",
+            (Self::Browse, true) => "Review ZIP / CBZ access",
             (Self::Approve, false) => "允许只读目录",
             (Self::Approve, true) => "Allow read-only index",
             (Self::Preview, false) => "允许预览此项",
@@ -111,27 +111,18 @@ impl Action {
     }
 }
 
+fn lead(text: impl Into<gpui::SharedString>, t: ThemeTokens) -> Div {
+    div()
+        .text_size(t.text_md)
+        .text_color(t.text)
+        .child(text.into())
+}
+
 fn note(text: impl Into<gpui::SharedString>, t: ThemeTokens) -> Div {
     div()
         .text_size(t.text_sm)
         .text_color(t.text_dim)
         .child(text.into())
-}
-
-fn format_size_short(bytes: u64) -> String {
-    const KIB: f64 = 1024.;
-    const MIB: f64 = 1024. * 1024.;
-    const GIB: f64 = 1024. * 1024. * 1024.;
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MIB {
-        format!("{:.1} KiB", b / KIB)
-    } else if b < GIB {
-        format!("{:.1} MiB", b / MIB)
-    } else {
-        format!("{:.2} GiB", b / GIB)
-    }
 }
 
 fn archive_breadcrumbs(prefix: &str, en: bool, t: ThemeTokens) -> Div {
@@ -141,9 +132,9 @@ fn archive_breadcrumbs(prefix: &str, en: bool, t: ThemeTokens) -> Div {
         .filter(|s| !s.is_empty())
         .collect();
     let mut bar = breadcrumb_bar(t).child(
-        hstack(4.)
+        hstack(6.)
             .flex_none()
-            .child(icons::accent(Glyph::Layers, IconSize::Sm, t))
+            .child(icons::muted(Glyph::Layers, IconSize::Sm, t))
             .child(
                 div()
                     .text_size(t.text_sm)
@@ -179,15 +170,7 @@ fn archive_breadcrumbs(prefix: &str, en: bool, t: ThemeTokens) -> Div {
                 .text_color(if current { t.text } else { t.text_muted }),
         );
     }
-    div()
-        .w_full()
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(t.r_sm)
-        .bg(t.bg)
-        .border_1()
-        .border_color(t.line)
-        .child(bar)
+    bar
 }
 
 impl Browser {
@@ -216,7 +199,7 @@ impl Browser {
         let en = a.english();
         let t = a.tokens();
         let label = |zh: &'static str, english: &'static str| if en { english } else { zh };
-        let body = vstack(8.).flex_none();
+        let body = vstack(12.).flex_none();
         if !self.live() {
             return body.child(kit::status_banner(
                 "archive-expired",
@@ -254,88 +237,54 @@ impl Browser {
             Stage::Review(file) => {
                 return body
                     .child(address(&file.title))
-                    .child(
-                        inset_card(6., t)
-                            .child(
-                                hbetween(8.)
-                                    .child(
-                                        div()
-                                            .text_size(t.text_md)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text)
-                                            .child(if en {
-                                                format!(
-                                                    "Archive is {} bytes. Inspect index first; each entry preview requires separate approval.",
-                                                    file.size
-                                                )
-                                            } else {
-                                                format!(
-                                                    "文件共 {} 字节。先检查目录，预览每项前单独确认。",
-                                                    file.size
-                                                )
-                                            }),
-                                    )
-                                    .child(badge(
-                                        format_size_short(file.size),
-                                        BadgeTone::Neutral,
-                                        t,
-                                    )),
+                    .child(lead(
+                        if en {
+                            format!(
+                                "Archive is {} bytes. Inspect index first; each entry preview requires separate approval.",
+                                file.size
                             )
-                            .child(note(
-                                label(
-                                    "目录最多 4 MiB、4096 项。远端仅请求末尾 22 字节及目录范围，拒绝整包响应。本地文件有备注时还会检查末尾最多 65,557 字节。",
-                                    "Index capped at 4 MiB and 4,096 entries. Remote requests read only the trailing 22 bytes and index range, rejecting full-archive responses.",
-                                ),
-                                t,
-                            ))
-                            .child(note(
-                                label(
-                                    "仅支持无加密的 ZIP32（存储或 DEFLATE）。单项压缩前后各限 32 MiB，累计展开限 1 GiB。",
-                                    "Supports unencrypted ZIP32 (Store or DEFLATE) up to 32 MiB per entry and 1 GiB total uncompressed.",
-                                ),
-                                t,
-                            ))
-                            .child(note(
-                                label(
-                                    "仅此窗口有效，最长 30 分钟。退出或断开会撤销授权。不保存、不调用外部应用。",
-                                    "Scoped to this window for up to 30 minutes. Exiting or disconnecting revokes access. Never saves or launches external apps.",
-                                ),
-                                t,
-                            )),
-                    );
+                        } else {
+                            format!(
+                                "文件共 {} 字节。先检查目录，预览每项前单独确认。",
+                                file.size
+                            )
+                        },
+                        t,
+                    ))
+                    .child(note(
+                        label(
+                            "目录最多 4 MiB、4096 项。远端仅请求末尾 22 字节及目录范围，拒绝整包响应。本地文件有备注时还会检查末尾最多 65,557 字节。",
+                            "Index capped at 4 MiB and 4,096 entries. Remote requests read only the trailing 22 bytes and index range, rejecting full-archive responses.",
+                        ),
+                        t,
+                    ))
+                    .child(note(
+                        label(
+                            "仅支持无加密的 ZIP32（存储或 DEFLATE）。单项压缩前后各限 32 MiB，累计展开限 1 GiB。",
+                            "Supports unencrypted ZIP32 (Store or DEFLATE) up to 32 MiB per entry and 1 GiB total uncompressed.",
+                        ),
+                        t,
+                    ))
+                    .child(note(
+                        label(
+                            "仅此窗口有效，最长 30 分钟。退出或断开会撤销授权。不保存、不调用外部应用。",
+                            "Scoped to this window for up to 30 minutes. Exiting or disconnecting revokes access. Never saves or launches external apps.",
+                        ),
+                        t,
+                    ));
             }
             Stage::Book(book) => book,
             _ => return body,
         };
         let Some(row) = book.row() else {
-            let count = book.page.len();
-            let header = archive_breadcrumbs(&book.page.prefix, en, t);
-            if count == 0 {
-                return body.child(header).child(inset_card(4., t).child(note(
-                    label("没有可列出的普通文件。", "No regular files to list."),
-                    t,
-                )));
-            }
-            return body.child(header).child(
-                hbetween(8.)
-                    .child(note(
-                        if en {
-                            format!(
-                                "Items {}–{} of {count} · Select a folder to enter or a file to review access",
-                                book.page.offset + 1,
-                                book.page.offset + book.page.visible().len()
-                            )
-                        } else {
-                            format!(
-                                "第 {}–{} 项，共 {count} 项 · 选择目录进入，选择文件查看读取范围",
-                                book.page.offset + 1,
-                                book.page.offset + book.page.visible().len()
-                            )
-                        },
+            return body
+                .child(archive_breadcrumbs(&book.page.prefix, en, t))
+                .when(book.page.len() == 0, |body| {
+                    body.child(note(
+                        label("没有可列出的普通文件。", "No regular files to list."),
                         t,
                     ))
-                    .child(badge(format!("{count}"), BadgeTone::Neutral, t)),
-            );
+                });
         };
         let body = body.child(address(&row.name));
         if let Some(preview) = &book.preview {
@@ -387,54 +336,39 @@ impl Browser {
                 ),
             };
         }
-        let meta = inset_card(6., t)
-            .child(
-                hbetween(8.)
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .text_color(t.text)
-                            .child(if en {
-                                format!(
-                                    "Compressed {} bytes, uncompressed {} bytes.",
-                                    row.packed, row.size
-                                )
-                            } else {
-                                format!("压缩数据 {} 字节，展开后 {} 字节。", row.packed, row.size)
-                            }),
-                    )
-                    .child(
-                        hstack(4.)
-                            .flex_none()
-                            .child(badge(format_size_short(row.packed), BadgeTone::Muted, t))
-                            .child(badge(format_size_short(row.size), BadgeTone::Neutral, t)),
-                    ),
-            )
-            .when(row.eligible(), |card| {
-                card.child(note(
-                    label(
-                        "确认后读取此项和最多 5,166 字节的文件头等校验数据，仅在内存预览。",
-                        "After approval, reads this entry plus up to 5,166 header bytes for in-memory preview only.",
-                    ),
-                    t,
-                ))
-                .child(note(
-                    label(
-                        "仅限静态 PNG / JPEG（最多 800 万像素，单边 8192）和 UTF-8 纯文本（最多 16 KiB、512 行，每行不超过 512 个字符）。",
-                        "Limited to static PNG/JPEG (up to 8 MP, max edge 8192) and UTF-8 plain text (up to 16 KiB, 512 lines).",
-                    ),
-                    t,
-                ))
-            })
-            .when(!row.eligible(), |card| {
-                card.child(note(
-                    label(
-                        "空文件或压缩前后任一大小超过 8 MiB，仅可查看目录。",
-                        "Empty entry or size exceeds 8 MiB; index-only.",
-                    ),
-                    t,
-                ))
-            });
-        body.child(meta)
+        let body = body.child(lead(
+            if en {
+                format!(
+                    "Compressed {} bytes, uncompressed {} bytes.",
+                    row.packed, row.size
+                )
+            } else {
+                format!("压缩数据 {} 字节，展开后 {} 字节。", row.packed, row.size)
+            },
+            t,
+        ));
+        if !row.eligible() {
+            return body.child(note(
+                label(
+                    "空文件或压缩前后任一大小超过 8 MiB，仅可查看目录。",
+                    "Empty entry or size exceeds 8 MiB; index-only.",
+                ),
+                t,
+            ));
+        }
+        body.child(note(
+            label(
+                "确认后读取此项和最多 5,166 字节的文件头等校验数据，仅在内存预览。",
+                "After approval, reads this entry plus up to 5,166 header bytes for in-memory preview only.",
+            ),
+            t,
+        ))
+        .child(note(
+            label(
+                "仅限静态 PNG / JPEG（最多 800 万像素，单边 8192）和 UTF-8 纯文本（最多 16 KiB、512 行，每行不超过 512 个字符）。",
+                "Limited to static PNG/JPEG (up to 8 MP, max edge 8192) and UTF-8 plain text (up to 16 KiB, 512 lines).",
+            ),
+            t,
+        ))
     }
 }

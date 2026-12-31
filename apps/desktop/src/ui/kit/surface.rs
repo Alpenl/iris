@@ -9,41 +9,7 @@ use gpui::{
 
 use super::icons::{self, Glyph, IconSize};
 use super::tokens::{ThemeTokens, rgb_opaque};
-use super::{ellipsis_text, hbetween, hstack, vstack};
-
-/// Standard Direction C bordered panel card (`t.surface` + `1px` `t.line`).
-pub fn panel_card(gap: f32, t: ThemeTokens) -> Div {
-    vstack(gap)
-        .w_full()
-        .p(t.sp_3)
-        .rounded(t.r_md)
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line)
-}
-
-/// Recessed inner card placed inside a panel or modal (`t.bg` + `1px` `t.line`).
-pub fn inset_card(gap: f32, t: ThemeTokens) -> Div {
-    vstack(gap)
-        .w_full()
-        .p(px(10.))
-        .rounded(t.r_md)
-        .bg(t.bg)
-        .border_1()
-        .border_color(t.line)
-}
-
-/// Elevated card surface (`t.surface_raised` + `1px` `t.line_strong` + compact shadow).
-pub fn raised_card(gap: f32, t: ThemeTokens) -> Div {
-    vstack(gap)
-        .w_full()
-        .p(t.sp_3)
-        .rounded(t.r_md)
-        .bg(t.surface_raised)
-        .border_1()
-        .border_color(t.line_strong)
-        .shadow(t.popover_shadow())
-}
+use super::{ellipsis_text, hstack};
 
 /// Floating translucent overlay container (`t.overlay` + `1px` `t.line_strong` + elevation shadow).
 pub fn floating_surface(t: ThemeTokens) -> Div {
@@ -68,18 +34,6 @@ pub fn floating_dock(t: ThemeTokens) -> Div {
         .gap(t.sp_2)
 }
 
-/// Anchored popover surface (`t.surface_raised` + `1px` `t.line_strong` + popover shadow).
-pub fn popover_surface(t: ThemeTokens) -> Div {
-    div()
-        .rounded(t.r_lg)
-        .bg(t.surface_raised)
-        .border_1()
-        .border_color(t.line_strong)
-        .shadow(t.popover_shadow())
-        .overflow_hidden()
-        .occlude()
-}
-
 /// Click-through translucent monospace HUD surface (e.g. pinned playback stats HUD).
 pub fn stats_hud_surface(t: ThemeTokens) -> Div {
     div()
@@ -94,8 +48,8 @@ pub fn stats_hud_surface(t: ThemeTokens) -> Div {
         .text_color(rgba(0xf5f7_faff))
 }
 
-/// Signature Direction C panel/modal header with `6px` accent square, truncated medium title,
-/// optional monospace hint, and optional trailing action element.
+/// Panel header with a truncated medium title, an optional monospace hint and
+/// an optional trailing action.
 pub fn panel_header(
     title: impl Into<SharedString>,
     hint: Option<SharedString>,
@@ -128,7 +82,6 @@ pub fn panel_header(
                 .flex()
                 .items_center()
                 .gap(t.sp_2)
-                .child(div().size(px(6.)).flex_none().bg(t.accent))
                 .child(title_el)
                 .when_some(hint, |d, hint| {
                     d.child(
@@ -154,16 +107,20 @@ pub fn section_label(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
         .child(text.into())
 }
 
-/// Section header row pairing a dim heading label with an optional trailing pill or action.
-pub fn section_header(
-    title: impl Into<SharedString>,
-    trailing: Option<AnyElement>,
-    t: ThemeTokens,
-) -> Div {
-    hbetween(8.)
-        .w_full()
-        .child(section_label(title, t))
-        .when_some(trailing, |d, el| d.child(el))
+/// Short facts in one line, told apart by dots. Only a problem is red.
+pub fn facts(parts: Vec<(SharedString, bool)>, t: ThemeTokens) -> Div {
+    let last = parts.len().saturating_sub(1);
+    hstack(5.)
+        .min_w_0()
+        .flex_wrap()
+        .text_size(t.text_xs)
+        .text_color(t.text_dim)
+        .children(parts.into_iter().enumerate().map(|(i, (text, problem))| {
+            hstack(5.)
+                .flex_none()
+                .child(div().when(problem, |v| v.text_color(t.danger)).child(text))
+                .when(i < last, |v| v.child("·"))
+        }))
 }
 
 /// Crisp 1px horizontal hairline divider.
@@ -241,21 +198,6 @@ pub fn keycap(keys: impl Into<SharedString>, t: ThemeTokens) -> Div {
         .child(keys.into())
 }
 
-/// Compact keycap + muted caption pair for palette/modal footer hint strips.
-pub fn keycap_hint(
-    keys: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    t: ThemeTokens,
-) -> Div {
-    hstack(4.).flex_none().child(keycap(keys, t)).child(
-        div()
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .whitespace_nowrap()
-            .child(label.into()),
-    )
-}
-
 /// Compact `18×12` built-in theme preview swatch with a corner accent chip.
 pub fn theme_swatch(window_rgb: u32, accent_rgb: u32, selected: bool, t: ThemeTokens) -> Div {
     div()
@@ -292,7 +234,8 @@ pub enum BannerTone {
     Danger,
 }
 
-/// Accessible inline status banner (`Role::Status`, `accessibility_id`, `aria_label`).
+/// One line of status inside a panel (`Role::Status`). Only a failure carries
+/// a marker, so that it stands out from progress and results.
 pub fn status_banner(
     id: impl Into<SharedString>,
     message: impl Into<SharedString>,
@@ -301,11 +244,6 @@ pub fn status_banner(
 ) -> Stateful<Div> {
     let id = id.into();
     let message = message.into();
-    let (bg, border, dot, fg) = match tone {
-        BannerTone::Info => (t.bg, t.line, t.text_dim, t.text_muted),
-        BannerTone::Accent => (t.accent_tint, t.accent, t.accent, t.text),
-        BannerTone::Danger => (t.danger_tint, t.danger, t.danger, t.danger),
-    };
     div()
         .id(id.clone())
         .accessibility_id(id)
@@ -313,24 +251,19 @@ pub fn status_banner(
         .aria_label(message.clone())
         .w_full()
         .flex_none()
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(t.r_sm)
-        .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex()
         .items_center()
         .gap(t.sp_2)
-        .child(div().flex_none().size(px(6.)).bg(dot))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(t.text_sm)
-                .text_color(fg)
-                .child(message),
-        )
+        .text_size(t.text_sm)
+        .text_color(match tone {
+            BannerTone::Info => t.text_dim,
+            BannerTone::Accent => t.text,
+            BannerTone::Danger => t.danger,
+        })
+        .when(tone == BannerTone::Danger, |v| {
+            v.child(div().flex_none().size(px(6.)).bg(t.danger))
+        })
+        .child(div().flex_1().min_w(px(0.)).child(message))
 }
 
 /// Floating compact toast notification surface (`t.overlay` + tone border + shadow).
@@ -527,27 +460,19 @@ mod tests {
 
     use super::super::tokens::ThemeTokens;
     use super::{
-        BadgeTone, BannerTone, badge, floating_dock, floating_surface, keycap, panel_card,
-        popover_surface, status_banner,
+        BadgeTone, BannerTone, badge, floating_dock, floating_surface, keycap, status_banner,
     };
 
     #[test]
     fn surfaces_badges_and_banners_use_theme_tokens_without_hardcoding() {
         for id in ["graphite", "oled", "studio", "glacier", "daylight", "paper"] {
             let t = ThemeTokens::for_theme(id);
-            let mut card = panel_card(8., t);
-            assert_eq!(card.style().background, Some(t.surface.into()));
-            assert_eq!(card.style().border_color, Some(t.line.into()));
-
             let mut floating = floating_surface(t);
             assert_eq!(floating.style().background, Some(t.overlay.into()));
             assert_eq!(floating.style().border_color, Some(t.line_strong.into()));
 
             let mut dock = floating_dock(t);
             assert_eq!(dock.style().background, Some(t.overlay.into()));
-
-            let mut pop = popover_surface(t);
-            assert_eq!(pop.style().background, Some(t.surface_raised.into()));
 
             let mut cap = keycap("⌘P", t);
             assert_eq!(cap.style().background, Some(t.bg.into()));
@@ -556,9 +481,14 @@ mod tests {
             let mut acc_badge = badge("LIVE", BadgeTone::Accent, t);
             assert_eq!(acc_badge.style().border_color, Some(t.accent.into()));
 
-            let mut err = status_banner("err", "Failed", BannerTone::Danger, t);
-            assert_eq!(err.style().border_color, Some(t.danger.into()));
-            assert_eq!(err.style().background, Some(t.danger_tint.into()));
+            for (tone, ink) in [
+                (BannerTone::Info, t.text_dim),
+                (BannerTone::Accent, t.text),
+                (BannerTone::Danger, t.danger),
+            ] {
+                let mut line = status_banner("line", "Status", tone, t);
+                assert_eq!(line.style().text.color, Some(ink.into()));
+            }
         }
     }
 }

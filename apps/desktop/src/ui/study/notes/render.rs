@@ -1,21 +1,31 @@
 use super::super::NoteTarget;
-use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, frames, lines, source};
+use super::{
+    Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, Place, frames, lines, source,
+};
 use crate::ui::{
     controls::command_button,
     kit::{
-        BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, badge, ellipsis_text,
-        hbetween, hstack, icons, inset_card, keycap, modal_backdrop, modal_footer, modal_header,
-        panel_card, section_label, style_button, vstack,
+        BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, ThemeTokens, ellipsis_text,
+        facts, hbetween, hstack, modal_backdrop, modal_card, modal_footer, modal_header,
+        status_banner, style_back_button, style_button, style_icon_button,
     },
 };
-use gpui::{AnyElement, FontWeight, MouseButton, Role, div, prelude::*, px, relative};
+use gpui::{AnyElement, Div, Role, SharedString, div, prelude::*, px, relative};
 
-#[derive(Clone, Copy)]
-enum BodyTone {
-    Standard,
-    Quote,
-    Recovery,
-    Danger,
+/// The text or picture a page is about, with what is known about it.
+struct Reading {
+    facts: Vec<(SharedString, bool)>,
+    content: AnyElement,
+    hint: Option<SharedString>,
+}
+
+fn quiet(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .text_size(t.text_sm)
+        .line_height(relative(1.5))
+        .text_color(t.text_dim)
+        .child(text.into())
 }
 
 impl Action {
@@ -30,7 +40,7 @@ impl Action {
             Discard => ("notes-discard", "放弃本次输入", "Discard input"),
             Previous => ("notes-previous", "上一份", "Previous"),
             Next => ("notes-next", "下一份", "Next"),
-            Originals => ("notes-originals", "找回原文…", "Recover original…"),
+            Originals => ("notes-originals", "找回原文", "Recover original"),
             RestoreOriginal => (
                 "notes-restore-original",
                 "确认另存为新草稿",
@@ -54,7 +64,7 @@ impl Action {
             Zoom(frames::Scale::Double) => ("notes-frame-double", "缩放至 200%", "Zoom to 200%"),
             Jump => ("notes-link-jump", "关闭笔记并跳转", "Close notes and seek"),
             Quote => ("notes-link-quote", "引用此时间写批注", "Annotate this time"),
-            Undo => ("notes-undo", "撤销刚才的追加…", "Undo last append…"),
+            Undo => ("notes-undo", "撤销刚才的追加", "Undo last append"),
             ConfirmUndo => ("notes-undo-confirm", "确认撤销追加", "Confirm undo"),
             Lines => ("notes-lines", "选择要编辑的行", "Select a line to edit"),
             PreviousLine => ("notes-previous-line", "上一行", "Previous line"),
@@ -63,48 +73,10 @@ impl Action {
             Save => ("notes-save", "保存作品", "Save note"),
             SaveCopy => ("notes-save-copy", "另存冲突副本", "Save conflict copy"),
             Recover => ("notes-recover", "保存此草稿为作品", "Save this draft"),
-            Export => ("notes-export", "导出 ZIP…", "Export ZIP…"),
+            Export => ("notes-export", "导出 ZIP", "Export ZIP"),
             Confirm => ("notes-confirm", "确认导出本次修订", "Export this revision"),
         };
         (id, a.label(zh, en))
-    }
-
-    fn presentation(self, conflict: bool) -> (ButtonVariant, Option<Glyph>) {
-        use Action::*;
-        match self {
-            Save if !conflict => (ButtonVariant::Primary, Some(Glyph::Check)),
-            Save => (ButtonVariant::Secondary, Some(Glyph::Check)),
-            SaveCopy | Find | Confirm | RestoreOriginal | Recover | Change => (
-                ButtonVariant::Primary,
-                Some(match self {
-                    Find => Glyph::Search,
-                    _ => Glyph::Check,
-                }),
-            ),
-            Jump => (ButtonVariant::Primary, Some(Glyph::Play)),
-            Discard | ConfirmUndo | Stop => (ButtonVariant::Danger, Some(Glyph::Close)),
-            Close => (ButtonVariant::Secondary, Some(Glyph::Close)),
-            Back => (ButtonVariant::Secondary, Some(Glyph::Prev)),
-            Keep => (ButtonVariant::Secondary, None),
-            Copy => (ButtonVariant::Secondary, Some(Glyph::CopyImage)),
-            Previous | PreviousLink | PreviousFrame | PreviousLine => {
-                (ButtonVariant::Secondary, Some(Glyph::Prev))
-            }
-            Next | NextLink | NextFrame | NextLine => (ButtonVariant::Secondary, Some(Glyph::Next)),
-            History => (ButtonVariant::Chip, Some(Glyph::Layers)),
-            Search => (ButtonVariant::Chip, Some(Glyph::Search)),
-            New | Append => (ButtonVariant::Chip, Some(Glyph::Plus)),
-            Media => (ButtonVariant::Chip, Some(Glyph::Video)),
-            Links => (ButtonVariant::Chip, Some(Glyph::Link)),
-            Frames => (ButtonVariant::Chip, Some(Glyph::Photo)),
-            FrameLine => (ButtonVariant::Chip, Some(Glyph::FilePath)),
-            Zoom(frames::Scale::Fit) => (ButtonVariant::Chip, Some(Glyph::Fit)),
-            Zoom(_) => (ButtonVariant::Chip, Some(Glyph::Expand)),
-            Quote => (ButtonVariant::Chip, Some(Glyph::Bookmark)),
-            Undo | Originals => (ButtonVariant::Chip, Some(Glyph::Restore)),
-            Lines => (ButtonVariant::Chip, Some(Glyph::Sliders)),
-            Export => (ButtonVariant::Chip, Some(Glyph::FilePath)),
-        }
     }
 }
 
@@ -144,33 +116,10 @@ impl Notes {
         }
     }
 
-    fn header_badge(&self) -> (&'static str, BadgeTone) {
-        let a = self.appearance;
-        if self.discard {
-            return (a.label("未保存", "Unsaved"), BadgeTone::Danger);
-        }
-        if self.conflict {
-            return (a.label("修订冲突", "Conflict"), BadgeTone::Danger);
-        }
-        match self.page {
-            Page::Browse => (a.label("本机笔记", "Local"), BadgeTone::Neutral),
-            Page::Originals => (a.label("找回原文", "Recovery"), BadgeTone::Accent),
-            Page::Interrupted => (a.label("已留存", "Retained"), BadgeTone::Accent),
-            Page::Search => (a.label("搜索", "Search"), BadgeTone::Neutral),
-            Page::Picking(_) | Page::Confirm(_) => (a.label("导出 ZIP", "ZIP"), BadgeTone::Accent),
-            Page::Issues => (a.label("附件异常", "Omissions"), BadgeTone::Danger),
-            Page::Lines(_) => (a.label("按行编辑", "Lines"), BadgeTone::Neutral),
-            Page::Links(_) => (a.label("时间链接", "Links"), BadgeTone::Accent),
-            Page::Frame => (a.label("已存帧图", "Frames"), BadgeTone::Neutral),
-            Page::Undo => (a.label("撤销", "Undo"), BadgeTone::Danger),
-            Page::Edit(_) => (a.label("编辑", "Edit"), BadgeTone::Accent),
-        }
-    }
-
-    fn body(&self, id: &'static str, label: String, body: String, tone: BodyTone) -> AnyElement {
+    fn body(&self, id: &'static str, label: String, text: String, code: bool) -> AnyElement {
         let t = self.appearance.tokens();
-        let text = gpui::SharedString::from(body);
-        let base = div()
+        let text = SharedString::from(text);
+        div()
             .id(&self.document)
             .track_focus(&self.document)
             .role(Role::Document)
@@ -179,686 +128,426 @@ impl Notes {
             .aria_value(text.clone())
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
-            .h(px(164.))
+            .min_h(px((72. * t.ui_scale).round()))
+            .max_h(px((220. * t.ui_scale).round()))
             .w_full()
             .flex_none()
             .p(px(12.))
             .rounded(t.r_sm)
             .border_1()
-            .text_size(t.text_md)
-            .line_height(t.text_md * 1.5)
-            .focus_visible(move |s| s.border_color(t.accent));
-        match tone {
-            BodyTone::Standard => base
-                .border_color(t.line)
-                .bg(t.bg)
-                .text_color(t.text)
-                .child(text)
-                .into_any_element(),
-            BodyTone::Quote => base
-                .border_color(t.line)
-                .bg(t.bg)
-                .text_color(t.text)
-                .child(
-                    div()
-                        .w_full()
-                        .border_l_2()
-                        .border_color(t.accent)
-                        .pl(t.sp_2)
-                        .child(text),
-                )
-                .into_any_element(),
-            BodyTone::Recovery => base
-                .border_color(t.line_strong)
-                .bg(t.bg)
-                .text_color(t.text)
-                .child(text)
-                .into_any_element(),
-            BodyTone::Danger => base
-                .border_color(t.danger)
-                .bg(t.danger_tint)
-                .font_family(t.font_mono)
-                .text_size(t.text_sm)
-                .text_color(t.text)
-                .child(text)
-                .into_any_element(),
+            .border_color(t.line)
+            .bg(t.bg)
+            .text_color(t.text)
+            .line_height(relative(1.5))
+            .when(code, |v| v.font_family(t.font_mono).text_size(t.text_sm))
+            .focus_visible(move |s| s.border_color(t.accent))
+            .child(text)
+            .into_any_element()
+    }
+
+    fn category(&self, doc: &source::Document) -> &'static str {
+        let a = self.appearance;
+        if matches!(doc.selection.key, Key::Draft(_)) {
+            return a.label("草稿", "Draft");
         }
+        if doc.copy {
+            return a.label("冲突副本", "Conflict copy");
+        }
+        match &doc.target {
+            NoteTarget::General => a.label("通用笔记", "General note"),
+            NoteTarget::Media(key) if self.media.is_some_and(|t| t.media == *key) => {
+                a.label("当前媒体笔记", "Current media note")
+            }
+            NoteTarget::Media(_) => a.label("媒体笔记", "Media note"),
+            NoteTarget::Unmatched(_) => a.label("未关联媒体的旧笔记", "Unmatched imported note"),
+        }
+    }
+
+    fn reading(&self, cx: &Context<Desktop>) -> Option<Reading> {
+        let a = self.appearance;
+        if self.page == Page::Issues {
+            return Some(Reading {
+                facts: vec![(
+                    a.label("未包含在 ZIP 中的附件清单", "Omitted attachments")
+                        .into(),
+                    false,
+                )],
+                content: self.body(
+                    "notes-export-issues",
+                    self.title().into(),
+                    self.issues.clone(),
+                    true,
+                ),
+                hint: None,
+            });
+        }
+        if self.page == Page::Originals {
+            let view = self.originals.as_ref().filter(|_| self.preview())?;
+            let name = a.label("原文", "Original");
+            let place = format!("{} / {}", view.at + 1, view.count);
+            let text = match &view.selected {
+                None => a.label("（无法读取）", "(Unreadable)"),
+                Some(entry) if entry.markdown().is_empty() => a.label("（空白）", "(Empty)"),
+                Some(entry) => entry.markdown(),
+            };
+            return Some(Reading {
+                facts: vec![(name.into(), false), (place.clone().into(), false)],
+                content: self.body(
+                    "notes-original",
+                    format!("{name}  {place}"),
+                    text.to_owned(),
+                    false,
+                ),
+                hint: None,
+            });
+        }
+        if self.page == Page::Frame
+            && let (Some(doc), Some(at), Some(frame)) =
+                (&self.history.document, self.frame_at, &self.frame)
+            && let Some(reference) = at.current(doc)
+        {
+            let label = reference.description(a, at.index, doc.frames.len());
+            let mut facts = vec![(label.clone().into(), false)];
+            let reason = match frame {
+                frames::Preview::Image(image) => {
+                    facts.extend(image.facts(a).map(|fact| (fact.into(), false)));
+                    return Some(Reading {
+                        facts,
+                        content: image.render(a, &label, &self.document, &self.scroll),
+                        hint: Some(image.hint(a).into()),
+                    });
+                }
+                frames::Preview::Missing => a.label("找不到这张帧图。", "This frame is missing."),
+                frames::Preview::Damaged => a.label("这张帧图已损坏。", "This frame is damaged."),
+            };
+            let next = a.label("回车查看原文行。", "Press Enter to review the source line.");
+            return Some(Reading {
+                facts,
+                content: self.body(
+                    "notes-frame-issue",
+                    format!("{label} · {reason}"),
+                    format!("{reason} {next}\nattachment:{}", reference.digest),
+                    true,
+                ),
+                hint: None,
+            });
+        }
+        if !self.preview() {
+            return None;
+        }
+        if let Some(excerpt) = &self.excerpt {
+            let label = a.label("所选原文", "Selected excerpt");
+            return Some(Reading {
+                facts: vec![(label.into(), false)],
+                content: self.body("notes-viewer-excerpt", label.into(), excerpt.clone(), false),
+                hint: None,
+            });
+        }
+        if self.page == Page::Interrupted {
+            return Some(Reading {
+                facts: Vec::new(),
+                content: self.body(
+                    "notes-retained",
+                    self.title().into(),
+                    self.field.read(cx).draft.text.clone(),
+                    false,
+                ),
+                hint: None,
+            });
+        }
+        let doc = self.history.document.as_ref()?;
+        let category = self.category(doc);
+        let place = format!("{} / {}", self.history.at + 1, self.history.rows.len());
+        let revision = format!("{} {}", a.label("修订", "Revision"), doc.selection.revision);
+        let mut label = format!("{category}  {place} · {revision}");
+        let mut facts: Vec<(SharedString, bool)> = vec![
+            (category.into(), false),
+            (place.into(), false),
+            (revision.into(), false),
+        ];
+        let mut detail = |fact: String| {
+            label.push_str(" · ");
+            label.push_str(&fact);
+            facts.push((fact.into(), false));
+        };
+        let mut hint = None;
+        let raw = match self.page {
+            Page::Undo => self
+                .history
+                .undo
+                .as_ref()
+                .and_then(|u| u.added(doc))
+                .unwrap_or_default(),
+            Page::Links(i) | Page::Edit(Edit::Quote(super::Citation { index: i, .. })) => {
+                if let Some((row, link)) = doc.links.get(i) {
+                    detail(format!(
+                        "{} {} / {}",
+                        a.label("时间链接", "Time link"),
+                        i + 1,
+                        doc.links.len()
+                    ));
+                    detail(source::stamp(link.position_ms));
+                    detail(format!("{} {}", a.label("行", "Line"), row + 1));
+                    lines::get(doc.body(), *row).unwrap_or_default()
+                } else {
+                    doc.body()
+                }
+            }
+            Page::Lines(i) | Page::Edit(Edit::Line(_, i)) => {
+                detail(format!(
+                    "{} {} / {}",
+                    a.label("行", "Line"),
+                    i + 1,
+                    lines::count(doc.body())
+                ));
+                lines::get(doc.body(), i).unwrap_or_default()
+            }
+            _ => {
+                for (count, name) in [
+                    (doc.links.len(), a.label("时间链接", "links")),
+                    (doc.frames.len(), a.label("帧图", "frames")),
+                ] {
+                    if count != 0 {
+                        facts.push((format!("{count} {name}").into(), false));
+                    }
+                }
+                doc.body()
+            }
+        };
+        if let Page::Links(index) = self.page {
+            hint = Some(SharedString::from(if !self.link_available(index) {
+                a.label(
+                    "当前影音与链接未关联，无法跳转。请先核对原件。",
+                    "No matching local media. Check the original before seeking.",
+                )
+            } else if matches!(doc.selection.key, Key::Draft(_)) {
+                a.label(
+                    "草稿可回看。请先保存为作品，再追加时间批注。",
+                    "You can revisit a draft. Save it before adding an annotation.",
+                )
+            } else {
+                a.label(
+                    "跳转前会核对媒体和时长。再次打开笔记可回到此链接。",
+                    "Media and duration are checked before seeking. Reopen notes to return here.",
+                )
+            }));
+        }
+        let text = if raw.is_empty() {
+            a.label("（空白）", "(Empty)")
+        } else {
+            raw
+        };
+        Some(Reading {
+            facts,
+            content: self.body("notes-document", label, text.to_owned(), false),
+            hint,
+        })
     }
 
     pub(in crate::ui::study) fn render(&self, cx: &Context<Desktop>) -> AnyElement {
         let a = self.appearance;
         let t = a.tokens();
         let title = self.title();
-        let (mode_text, mode_tone) = self.header_badge();
-        let header = modal_header(
-            title,
-            None,
-            Some(badge(mode_text, mode_tone, t).into_any_element()),
-            t,
-        );
-
-        let mut body = div()
-            .id("notes-body")
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p(px(14.))
-            .flex()
-            .flex_col()
-            .gap(t.sp_3);
-
-        if self.page == Page::Originals {
-            if self.preview()
-                && let Some(view) = &self.originals
-            {
-                let label = format!(
-                    "{}  {} / {}",
-                    a.label("原文", "Original"),
-                    view.at + 1,
-                    view.count
-                );
-                let (state_badge, state_tone) = match &view.selected {
-                    None => (a.label("无法读取", "Unreadable"), BadgeTone::Danger),
-                    Some(entry) if !entry.available() => (
-                        a.label("已有找回记录", "Already recovered"),
-                        BadgeTone::Muted,
-                    ),
-                    Some(_) => (
-                        a.label("原件保留 · 可找回", "Recoverable · intact"),
-                        BadgeTone::Accent,
-                    ),
-                };
-                let text = match &view.selected {
-                    None => a.label("（无法读取）", "(Unreadable)"),
-                    Some(entry) if entry.markdown().is_empty() => a.label("（空白）", "(Empty)"),
-                    Some(entry) => entry.markdown(),
-                };
-                let mut hints = hstack(8.).flex_wrap();
-                if view.count > 1 {
-                    hints = hints.child(keycap("←/→", t)).child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(a.label("切换原文", "Switch original")),
-                    );
-                }
-                hints = hints.child(keycap("Esc", t)).child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(a.label("返回", "Back")),
-                );
-                body = body.child(
-                    panel_card(8., t)
-                        .flex_none()
-                        .child(
-                            hbetween(8.)
-                                .w_full()
-                                .flex_wrap()
-                                .child(
-                                    hstack(6.)
-                                        .child(icons::accent(Glyph::Restore, IconSize::Sm, t))
-                                        .child(section_label(
-                                            a.label("未收录原文与旧修订", "Detached original"),
-                                            t,
-                                        ))
-                                        .child(badge(
-                                            format!("{} / {}", view.at + 1, view.count),
-                                            BadgeTone::Neutral,
-                                            t,
-                                        )),
-                                )
-                                .child(badge(state_badge, state_tone, t)),
-                        )
-                        .child(self.body(
-                            "notes-original",
-                            label,
-                            text.to_owned(),
-                            BodyTone::Recovery,
-                        ))
-                        .child(hints),
-                );
-            }
-        } else if self.page == Page::Issues {
-            body = body.child(
-                panel_card(8., t)
-                    .flex_none()
-                    .border_color(t.danger)
-                    .child(
-                        hbetween(8.)
-                            .w_full()
-                            .flex_wrap()
-                            .child(
-                                hstack(6.)
-                                    .child(icons::render(Glyph::Info, IconSize::Sm, t.danger, t))
-                                    .child(section_label(
-                                        a.label("未包含在 ZIP 中的附件清单", "Omitted attachments"),
-                                        t,
-                                    )),
-                            )
-                            .child(badge(
-                                a.label("原件未修改", "Originals intact"),
-                                BadgeTone::Danger,
-                                t,
-                            )),
-                    )
-                    .child(self.body(
-                        "notes-export-issues",
-                        title.into(),
-                        self.issues.clone(),
-                        BodyTone::Danger,
-                    )),
-            );
-        } else if self.page == Page::Frame
-            && let (Some(doc), Some(at), Some(frame)) =
-                (&self.history.document, self.frame_at, &self.frame)
-            && let Some(reference) = at.current(doc)
-        {
-            let label = reference.description(a, at.index, doc.frames.len());
-            body = match frame {
-                frames::Preview::Image(image) => {
-                    body.child(image.render(a, label, &self.document, &self.scroll))
-                }
-                frames::Preview::Missing | frames::Preview::Damaged => {
-                    let (tag, reason) = if matches!(frame, frames::Preview::Missing) {
-                        (
-                            a.label("缺失", "Missing"),
-                            a.label("找不到这张帧图。", "This frame is missing."),
-                        )
-                    } else {
-                        (
-                            a.label("损坏", "Damaged"),
-                            a.label("这张帧图已损坏。", "This frame is damaged."),
-                        )
-                    };
-                    let hint =
-                        a.label("回车查看原文行。", "Press Enter to review the source line.");
-                    let text = format!("{reason} {hint}\nattachment:{}", reference.digest);
-                    let accessible = format!("{label} · {reason}");
-                    body.child(
-                        panel_card(8., t)
-                            .flex_none()
-                            .border_color(t.danger)
-                            .child(
-                                hbetween(8.)
-                                    .w_full()
-                                    .flex_wrap()
-                                    .child(
-                                        hstack(6.)
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .child(icons::render(
-                                                Glyph::Photo,
-                                                IconSize::Sm,
-                                                t.danger,
-                                                t,
-                                            ))
-                                            .child(
-                                                ellipsis_text(label)
-                                                    .flex_1()
-                                                    .text_size(t.text_sm)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.text),
-                                            ),
-                                    )
-                                    .child(badge(tag, BadgeTone::Danger, t)),
-                            )
-                            .child(self.body(
-                                "notes-frame-issue",
-                                accessible,
-                                text,
-                                BodyTone::Danger,
-                            )),
-                    )
-                }
-            };
-        } else if self.preview()
-            && let Some(excerpt) = &self.excerpt
-        {
-            body = body.child(
-                panel_card(8., t)
-                    .flex_none()
-                    .child(
-                        hbetween(8.)
-                            .w_full()
-                            .flex_wrap()
-                            .child(
-                                hstack(6.)
-                                    .child(icons::accent(Glyph::Bookmark, IconSize::Sm, t))
-                                    .child(section_label(
-                                        a.label("所选原文", "Selected excerpt"),
-                                        t,
-                                    )),
-                            )
-                            .child(badge(
-                                a.label("字面摘录", "Literal quote"),
-                                BadgeTone::Muted,
-                                t,
-                            )),
-                    )
-                    .child(self.body(
-                        "notes-viewer-excerpt",
-                        a.label("所选原文", "Selected excerpt").into(),
-                        excerpt.clone(),
-                        BodyTone::Quote,
-                    )),
-            );
-        } else if self.preview() && self.page == Page::Interrupted {
-            let text = self.field.read(cx).draft.text.clone();
-            body = body.child(
-                panel_card(8., t)
-                    .flex_none()
-                    .border_color(t.accent)
-                    .child(
-                        hbetween(8.)
-                            .w_full()
-                            .child(
-                                hstack(6.)
-                                    .child(icons::accent(Glyph::Info, IconSize::Sm, t))
-                                    .child(section_label(
-                                        a.label("本窗口保留的输入", "Retained local input"),
-                                        t,
-                                    )),
-                            )
-                            .child(badge(
-                                a.label("未自动重发", "Not retried"),
-                                BadgeTone::Accent,
-                                t,
-                            )),
-                    )
-                    .child(self.body("notes-retained", title.into(), text, BodyTone::Standard)),
-            );
-        } else if self.preview()
-            && let Some(doc) = &self.history.document
-        {
-            let (category, cat_tone) = if matches!(doc.selection.key, Key::Draft(_)) {
-                (a.label("草稿", "Draft"), BadgeTone::Accent)
-            } else if doc.copy {
-                (a.label("冲突副本", "Conflict copy"), BadgeTone::Danger)
-            } else {
-                match &doc.target {
-                    NoteTarget::General => {
-                        (a.label("通用笔记", "General note"), BadgeTone::Neutral)
-                    }
-                    NoteTarget::Media(key) if self.media.is_some_and(|t| t.media == *key) => (
-                        a.label("当前媒体笔记", "Current media note"),
-                        BadgeTone::Accent,
-                    ),
-                    NoteTarget::Media(_) => (a.label("媒体笔记", "Media note"), BadgeTone::Neutral),
-                    NoteTarget::Unmatched(_) => (
-                        a.label("未关联媒体的旧笔记", "Unmatched imported note"),
-                        BadgeTone::Muted,
-                    ),
-                }
-            };
-            let mut label = format!(
-                "{category}  {} / {} · {} {}",
-                self.history.at + 1,
-                self.history.rows.len(),
-                a.label("修订", "Revision"),
-                doc.selection.revision
-            );
-            let mut trailing_chips = hstack(6.).flex_wrap();
-            let raw = match self.page {
-                Page::Undo => {
-                    trailing_chips = trailing_chips.child(badge(
-                        a.label("将撤销此段", "To be undone"),
-                        BadgeTone::Danger,
-                        t,
-                    ));
-                    self.history
-                        .undo
-                        .as_ref()
-                        .and_then(|u| u.added(doc))
-                        .unwrap_or_default()
-                }
-                Page::Links(i) | Page::Edit(Edit::Quote(super::Citation { index: i, .. })) => {
-                    if let Some((row, link)) = doc.links.get(i) {
-                        let stamp = source::stamp(link.position_ms);
-                        let ok = self.link_available(i);
-                        label.push_str(&format!(
-                            " · {} {} / {} · {} · {} {}",
-                            a.label("时间链接", "Time link"),
-                            i + 1,
-                            doc.links.len(),
-                            stamp,
-                            a.label("行", "Line"),
-                            row + 1,
-                        ));
-                        trailing_chips = trailing_chips
-                            .child(badge(
-                                stamp,
-                                if ok {
-                                    BadgeTone::Accent
-                                } else {
-                                    BadgeTone::Muted
-                                },
-                                t,
-                            ))
-                            .child(badge(
-                                format!("{} / {}", i + 1, doc.links.len()),
-                                BadgeTone::Neutral,
-                                t,
-                            ))
-                            .child(badge(
-                                format!("{} {}", a.label("行", "L"), row + 1),
-                                BadgeTone::Muted,
-                                t,
-                            ));
-                        lines::get(doc.body(), *row).unwrap_or_default()
-                    } else {
-                        doc.body()
-                    }
-                }
-                Page::Lines(i) | Page::Edit(Edit::Line(_, i)) => {
-                    let count = lines::count(doc.body());
-                    label.push_str(&format!(
-                        " · {} {} / {}",
-                        a.label("行", "Line"),
-                        i + 1,
-                        count
-                    ));
-                    trailing_chips = trailing_chips.child(badge(
-                        format!("{} {} / {}", a.label("行", "Line"), i + 1, count),
-                        BadgeTone::Accent,
-                        t,
-                    ));
-                    lines::get(doc.body(), i).unwrap_or_default()
-                }
-                _ => {
-                    if !doc.links.is_empty() {
-                        trailing_chips = trailing_chips.child(badge(
-                            format!("{} {}", doc.links.len(), a.label("时间链接", "links")),
-                            BadgeTone::Neutral,
-                            t,
-                        ));
-                    }
-                    if !doc.frames.is_empty() {
-                        trailing_chips = trailing_chips.child(badge(
-                            format!("{} {}", doc.frames.len(), a.label("帧图", "frames")),
-                            BadgeTone::Neutral,
-                            t,
-                        ));
-                    }
-                    doc.body()
-                }
-            };
-            let text = if raw.is_empty() {
-                a.label("（空白）", "(Empty)")
-            } else {
-                raw
-            };
-            let doc_tone = match self.page {
-                Page::Undo => BodyTone::Danger,
-                Page::Links(_) | Page::Edit(Edit::Quote(_)) => BodyTone::Quote,
-                _ => BodyTone::Standard,
-            };
-            let mut card_wrap = panel_card(8., t)
-                .flex_none()
-                .child(
-                    hbetween(8.)
-                        .w_full()
-                        .flex_wrap()
-                        .child(
-                            hstack(6.)
-                                .flex_wrap()
-                                .child(badge(category, cat_tone, t))
-                                .child(badge(
-                                    format!(
-                                        "{} / {}",
-                                        self.history.at + 1,
-                                        self.history.rows.len()
-                                    ),
-                                    BadgeTone::Neutral,
-                                    t,
-                                ))
-                                .child(badge(
-                                    format!(
-                                        "{} {}",
-                                        a.label("修订", "Rev"),
-                                        doc.selection.revision
-                                    ),
-                                    BadgeTone::Muted,
-                                    t,
-                                )),
-                        )
-                        .child(trailing_chips),
-                )
-                .child(self.body("notes-document", label, text.to_owned(), doc_tone));
-
-            if let Page::Links(index) = self.page {
-                let available = self.link_available(index);
-                let note = if !available {
-                    a.label(
-                        "当前影音与链接未关联，无法跳转。请先核对原件。",
-                        "No matching local media. Check the original before seeking.",
-                    )
-                } else if matches!(doc.selection.key, Key::Draft(_)) {
-                    a.label(
-                        "草稿可回看。请先保存为作品，再追加时间批注。",
-                        "You can revisit a draft. Save it before adding an annotation.",
-                    )
-                } else {
-                    a.label(
-                        "跳转前会核对媒体和时长。再次打开笔记可回到此链接。",
-                        "Media and duration are checked before seeking. Reopen notes to return here.",
-                    )
-                };
-                card_wrap = card_wrap.child(
-                    hstack(8.)
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(t.r_sm)
-                        .bg(if available { t.accent_tint } else { t.bg })
-                        .border_1()
-                        .border_color(if available { t.accent } else { t.line })
-                        .child(icons::render(
-                            Glyph::Link,
-                            IconSize::Sm,
-                            if available { t.accent } else { t.text_dim },
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(t.text_xs)
-                                .text_color(if available { t.text } else { t.text_muted })
-                                .child(note),
-                        ),
-                );
-            }
-            body = body.child(card_wrap);
-        }
-
-        if self.history.unavailable != 0 && self.page == Page::Browse {
-            let n = self.history.unavailable;
-            body = body.child(
-                inset_card(4., t).flex_none().child(
-                    hstack(8.)
-                        .child(icons::muted(Glyph::Info, IconSize::Sm, t))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(t.text_xs)
-                                .text_color(t.text_muted)
-                                .child(if a.english() {
-                                    format!(
-                                        "{n} unreadable or unlinked entries. Originals are untouched."
-                                    )
-                                } else {
-                                    format!("{n} 份记录暂时无法读取或关联，已保留原件。")
-                                }),
-                        ),
-                ),
-            );
-        }
-        if self.field() {
-            body = body.child(self.field.clone());
-        } else if self.discard {
-            body = body.child(
-                vstack(6.)
-                    .w_full()
-                    .p(px(10.))
-                    .rounded(t.r_md)
-                    .bg(t.danger_tint)
-                    .border_1()
-                    .border_color(t.danger)
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.danger)
-                            .child(a.label("未保存的文字", "Unsaved text")),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .text_color(t.text)
-                            .child(self.field.read(cx).draft.text.clone()),
-                    ),
-            );
-        }
-        if let Some(output) = &self.destination {
-            let path_text = output.path.display().to_string();
-            body = body.child(
-                inset_card(6., t)
-                    .flex_none()
-                    .border_color(t.accent)
-                    .child(
-                        hbetween(8.)
-                            .w_full()
-                            .child(
-                                hstack(6.)
-                                    .child(icons::accent(Glyph::FilePath, IconSize::Sm, t))
-                                    .child(section_label(
-                                        a.label("导出目标", "Export destination"),
-                                        t,
-                                    )),
-                            )
-                            .child(badge("ZIP", BadgeTone::Accent, t)),
-                    )
-                    .child(
-                        div()
-                            .id("notes-destination")
-                            .role(Role::Document)
-                            .accessibility_id("notes-destination")
-                            .aria_label(a.label("导出目标", "Export destination"))
-                            .aria_value(path_text.clone())
-                            .font_family(t.font_mono)
-                            .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(path_text),
-                    ),
-            );
-        }
-
-        let status_strip = (!self.status.is_empty()).then(|| {
-            let dot_color = if self.conflict || self.discard || self.page == Page::Issues {
-                t.danger
-            } else if matches!(self.page, Page::Confirm(_) | Page::Originals) {
-                t.accent
-            } else {
-                t.text_dim
-            };
-            div()
-                .id("notes-status")
-                .role(Role::Status)
-                .accessibility_id("notes-status")
-                .aria_label(self.status.clone())
-                .w_full()
-                .flex_none()
-                .px(px(14.))
-                .py(px(7.))
-                .bg(t.bg)
-                .border_t_1()
-                .border_color(t.line)
-                .flex()
-                .items_center()
-                .gap(t.sp_2)
-                .child(div().flex_none().size(px(6.)).bg(dot_color))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(t.text_xs)
-                        .text_color(t.text_muted)
-                        .child(self.status.clone()),
-                )
-        });
-
-        let mut footer = modal_footer(t).justify_start();
+        let (mut back, mut turns, mut tools, mut aside, mut answers, mut header) =
+            (None, vec![], vec![], vec![], vec![], vec![]);
+        // With nothing to read yet, writing the first note is the main thing to do.
+        let first =
+            self.page == Page::Browse && self.history.document.is_none() && self.pending.is_none();
         for (action, focus) in &self.controls {
             let origin = focus.clone();
             let (id, mut label) = action.label(a);
             if *action == Action::Frames && self.page == Page::Issues {
                 label = a.label("定位首个未导出项", "Locate first omission");
             }
-            let (variant, glyph) = action.presentation(self.conflict);
-            let icon_color = match variant {
-                ButtonVariant::Primary => t.on_accent,
-                ButtonVariant::Danger => t.danger,
-                _ => t.text_dim,
+            let base = command_button(id, label, focus, cx, move |view, window, cx| {
+                view.notes_action(&origin, window, cx)
+            });
+            let place = self.place(*action);
+            if place == Place::Back {
+                back = Some(style_back_button(base, t).into_any_element());
+                continue;
+            }
+            if *action == Action::Close {
+                header.push(style_icon_button(
+                    base,
+                    Glyph::Close,
+                    false,
+                    false,
+                    false,
+                    t,
+                ));
+                continue;
+            }
+            use {ButtonSize::*, ButtonVariant::*};
+            let (group, variant, size) = match place {
+                Place::Turn => (&mut turns, Ghost, Xs),
+                Place::Tool => (&mut tools, Secondary, Sm),
+                Place::Aside => (&mut aside, Ghost, Md),
+                Place::Header | Place::Back => (&mut header, Ghost, Md),
+                Place::Answer if first && *action == Action::New && self.media.is_none() => {
+                    (&mut answers, Primary, Md)
+                }
+                Place::Answer if first && *action == Action::Media => (&mut answers, Primary, Md),
+                Place::Answer => (&mut answers, Secondary, Md),
+                Place::Main if matches!(action, Action::Discard | Action::ConfirmUndo) => {
+                    (&mut answers, Danger, Md)
+                }
+                Place::Main => (&mut answers, Primary, Md),
             };
-            let danger = variant == ButtonVariant::Danger;
-            let btn = style_button(
-                command_button(id, label, focus, cx, move |view, window, cx| {
-                    view.notes_action(&origin, window, cx)
-                }),
-                ButtonStyle::new(variant, ButtonSize::Sm),
-                t,
-            )
-            .when(danger, |b| b.group("notes-danger"))
-            .when_some(glyph, |b, g| {
-                b.child(
-                    icons::render(g, IconSize::Sm, icon_color, t).when(danger, |s| {
-                        s.group_hover("notes-danger", move |st| st.text_color(t.bg))
-                    }),
-                )
-            })
-            .child(label);
-            footer = footer.child(btn);
+            group.push(
+                style_button(base, ButtonStyle::new(variant, size), t)
+                    .max_w_full()
+                    .child(ellipsis_text(label)),
+            );
         }
 
-        let card = div()
-            .id(&self.dialog)
-            .role(Role::Dialog)
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .accessibility_id("notes-dialog")
-            .aria_label(title)
-            .w(px((640. * t.ui_scale).min(780.)))
-            .max_w(relative(0.94))
-            .max_h(relative(0.92))
-            .flex()
-            .flex_col()
-            .rounded(t.r_lg)
-            .bg(t.surface)
-            .border_1()
-            .border_color(
-                if self.conflict || self.discard || self.page == Page::Issues {
-                    t.danger
-                } else if matches!(self.page, Page::Confirm(_) | Page::Undo) {
-                    t.accent
-                } else {
-                    t.line_strong
-                },
-            )
-            .shadow(t.elevation_shadow())
-            .overflow_hidden()
-            .font_family(t.font_ui)
-            .text_color(t.text)
-            .text_size(t.text_md)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(header)
-            .child(body)
-            .children(status_strip)
-            .child(footer);
+        let mut parts: Vec<AnyElement> = Vec::new();
+        let (about, content, hint) = match self.reading(cx) {
+            Some(view) => (view.facts, Some(view.content), view.hint),
+            None => (Vec::new(), None, None),
+        };
+        if !about.is_empty() || !turns.is_empty() {
+            parts.push(
+                hbetween(8.)
+                    .w_full()
+                    .flex_none()
+                    .child(facts(about, t).flex_1().min_w_0())
+                    .when(!turns.is_empty(), |v| {
+                        v.child(hstack(4.).flex_none().mr(px(-7.)).children(turns))
+                    })
+                    .into_any_element(),
+            );
+        }
+        parts.extend(content);
+        parts.extend(hint.map(|text| quiet(text, t).into_any_element()));
+        if !tools.is_empty() {
+            parts.push(
+                hstack(8.)
+                    .w_full()
+                    .flex_none()
+                    .flex_wrap()
+                    .children(tools)
+                    .into_any_element(),
+            );
+        }
+        if self.history.unavailable != 0 && self.page == Page::Browse {
+            let n = self.history.unavailable;
+            parts.push(
+                quiet(
+                    if a.english() {
+                        format!("{n} unreadable or unlinked entries. Originals are untouched.")
+                    } else {
+                        format!("{n} 份记录暂时无法读取或关联，已保留原件。")
+                    },
+                    t,
+                )
+                .into_any_element(),
+            );
+        }
+        if self.field() {
+            parts.push(self.field.clone().into_any_element());
+        } else if self.discard {
+            parts.push(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .p(px(12.))
+                    .rounded(t.r_sm)
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.bg)
+                    .line_height(relative(1.5))
+                    .child(self.field.read(cx).draft.text.clone())
+                    .into_any_element(),
+            );
+        }
+        if let Some(output) = &self.destination {
+            let path = output.path.display().to_string();
+            let label = a.label("导出目标", "Export destination");
+            parts.push(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(t.sp_1)
+                    .child(quiet(label, t))
+                    .child(
+                        div()
+                            .id("notes-destination")
+                            .role(Role::Document)
+                            .accessibility_id("notes-destination")
+                            .aria_label(label)
+                            .aria_value(path.clone())
+                            .font_family(t.font_mono)
+                            .text_size(t.text_sm)
+                            .child(path),
+                    )
+                    .into_any_element(),
+            );
+        }
 
+        let empty = parts.is_empty();
+        let status = (!self.status.is_empty()).then(|| {
+            let tone = if self.failed {
+                BannerTone::Danger
+            } else if empty
+                || matches!(
+                    self.page,
+                    Page::Confirm(_) | Page::Originals | Page::Interrupted
+                )
+            {
+                BannerTone::Accent
+            } else {
+                BannerTone::Info
+            };
+            div()
+                .w_full()
+                .flex_none()
+                .px(px(16.))
+                .pb(px(12.))
+                .when(empty, |v| v.pt(px(16.)))
+                .child(status_banner("notes-status", self.status.clone(), tone, t))
+        });
+        let body = (!empty).then(|| {
+            div()
+                .id("notes-body")
+                .w_full()
+                .flex_shrink_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(t.sp_3)
+                .children(parts)
+        });
+        let footer = (!aside.is_empty() || !answers.is_empty()).then(|| {
+            modal_footer(t)
+                .child(hstack(4.).ml(px(-7.)).mr_auto().flex_wrap().children(aside))
+                .children(answers)
+        });
+        let actions = (!header.is_empty())
+            .then(|| hstack(4.).flex_none().children(header).into_any_element());
+        let scale = t.ui_scale.max(1.);
+        let card = modal_card(
+            &self.dialog,
+            title,
+            (640. * scale).round(),
+            (600. * scale).round(),
+            false,
+            t,
+        )
+        .accessibility_id("notes-dialog")
+        .font_family(a.font())
+        .text_size(t.text_md)
+        .text_color(t.text)
+        .child(modal_header(back, title, None, actions, t))
+        .children(body)
+        .children(status)
+        .children(footer);
         modal_backdrop("notes-backdrop", px(0.), t)
+            .on_pinch(|_, _, cx| cx.stop_propagation())
             .child(card)
             .into_any_element()
     }

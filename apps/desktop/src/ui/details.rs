@@ -13,7 +13,7 @@ mod stats;
 use super::{
     Desktop,
     controls::command_button,
-    kit::{self, BadgeTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize},
+    kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph},
 };
 use crate::{
     platform::photo_actions::{CAN_TRASH, HAS_SYSTEM_ACTIONS, Photo},
@@ -22,8 +22,8 @@ use crate::{
 use access::Access;
 use actions::Action;
 use gpui::{
-    ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollHandle,
-    WeakFocusHandle, Window, div, prelude::*, px, relative,
+    ClipboardItem, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
+    WeakFocusHandle, Window, div, prelude::*, px, relative, rgba,
 };
 use iris_app::{
     LoadId, Phase,
@@ -129,6 +129,21 @@ struct Dialog {
     busy: bool,
 }
 
+type Control = (Action, FocusHandle);
+
+impl Dialog {
+    /// Copying and exporting act on the whole text and sit beside its title.
+    /// The other actions follow below.
+    fn split(&self) -> (&[Control], &[Control]) {
+        let header = self
+            .buttons
+            .iter()
+            .take_while(|(action, _)| matches!(action, Action::Copy | Action::Export))
+            .count();
+        self.buttons.split_at(header)
+    }
+}
+
 impl Desktop {
     pub(super) fn details_available(&self) -> bool {
         self.details.owner.is_some()
@@ -184,8 +199,8 @@ impl Desktop {
             choices.extend([
                 Action::CaptureFormat,
                 Action::CaptureCaptions,
-                Action::SaveFrame,
                 Action::CopyFrame,
+                Action::SaveFrame,
             ]);
         }
         let buttons = choices
@@ -313,9 +328,14 @@ impl Desktop {
             });
         match key.key.as_str() {
             "tab" => {
-                let mut all = vec![&dialog.document, &dialog.close];
+                let mut all = vec![&dialog.document];
                 if dialog.access.normal && !dialog.busy && self.mode == Mode::Normal {
-                    all.extend(dialog.buttons.iter().map(|(_, handle)| handle));
+                    let (header, footer) = dialog.split();
+                    all.extend(header.iter().map(|(_, handle)| handle));
+                    all.push(&dialog.close);
+                    all.extend(footer.iter().map(|(_, handle)| handle));
+                } else {
+                    all.push(&dialog.close);
                 }
                 let count = all.len();
                 let current = all
@@ -365,19 +385,12 @@ impl Desktop {
             self.workspace_appearance(cx)
         };
         let t = a.tokens();
-        let is_danger_confirm = dialog.confirming
-            && dialog
-                .buttons
-                .iter()
-                .any(|(action, _)| *action == Action::ConfirmTrash);
-        let is_hdr = !dialog.confirming
-            && (dialog.body.contains("传递函数\tPQ\n") || dialog.body.contains("传递函数\tHLG\n"));
-
         let button = |action: Action, focus: &FocusHandle| {
-            let (name, label) = if dialog.confirming
+            // Once an operation runs or has failed there is nothing to cancel.
+            let (name, label) = if action == Action::Close
+                && dialog.confirming
                 && !dialog.busy
                 && !dialog.buttons.is_empty()
-                && action == Action::Close
             {
                 ("details-cancel", "取消")
             } else {
@@ -389,73 +402,151 @@ impl Desktop {
                 .filter(|notice| notice.next(action).is_some());
             let busy = dialog.busy && action != Action::Close;
             let token = dialog.access.token.clone();
-            let (variant, selected, glyph) = match action {
-                Action::Export => (ButtonVariant::Primary, false, Some(Glyph::FilePath)),
-                Action::SaveFrame => (ButtonVariant::Primary, false, Some(Glyph::Camera)),
-                Action::ConfirmFile | Action::ConfirmWallpaper => {
-                    (ButtonVariant::Primary, false, None)
+            let variant = match action {
+                Action::SaveFrame | Action::ConfirmFile | Action::ConfirmWallpaper => {
+                    ButtonVariant::Primary
                 }
-                Action::Trash | Action::ConfirmTrash => {
-                    (ButtonVariant::Danger, false, Some(Glyph::DeleteImage))
-                }
-                Action::CaptureFormat => (ButtonVariant::Chip, false, None),
-                Action::CaptureCaptions => (
-                    ButtonVariant::Chip,
-                    self.details.capture.captions,
-                    Some(Glyph::Subtitles),
-                ),
-                Action::Copy | Action::CopyFrame | Action::CopyPixels => {
-                    (ButtonVariant::Secondary, false, Some(Glyph::CopyImage))
-                }
-                Action::SavePixels
-                | Action::SaveOriginal
-                | Action::CopyFile
-                | Action::Wallpaper
-                | Action::Close => (ButtonVariant::Secondary, false, None),
+                Action::ConfirmTrash => ButtonVariant::Danger,
+                Action::Copy | Action::Export => ButtonVariant::Ghost,
+                Action::CaptureFormat | Action::CaptureCaptions => ButtonVariant::Chip,
+                _ => ButtonVariant::Secondary,
             };
-            let icon_color = match variant {
-                ButtonVariant::Primary => t.on_accent,
-                ButtonVariant::Danger => t.danger,
-                ButtonVariant::Chip if selected => t.text,
-                _ => t.text_dim,
+            let selected = action == Action::CaptureCaptions && self.details.capture.captions;
+            let size = if dialog.confirming {
+                ButtonSize::Md
+            } else {
+                ButtonSize::Sm
             };
-            let is_danger = variant == ButtonVariant::Danger;
             kit::style_button(
                 command_button(name, label, focus, cx, move |view, window, cx| {
                     view.detail_action(action, &token, window, cx);
                 }),
-                ButtonStyle::new(variant, ButtonSize::Sm)
+                ButtonStyle::new(variant, size)
                     .selected(selected)
                     .busy(busy),
                 t,
             )
-            .when(is_danger && !busy, |b| b.group("details-danger"))
             .when_some(retry, |button, notice| {
                 button.aria_description(notice.text.clone())
             })
             .when(busy, |b| {
                 b.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
-            .when_some(glyph, |b, g| {
-                b.child(
-                    kit::icons::render(g, IconSize::Sm, icon_color, t)
-                        .when(is_danger && !busy, |s| {
-                            s.group_hover("details-danger", move |st| st.text_color(t.bg))
-                        }),
-                )
-            })
             .child(label)
         };
 
-        let text = dialog.body.to_string();
         let title = if dialog.confirming {
             "确认照片操作"
         } else {
             "媒体信息"
         };
-        let header_close = (!dialog.confirming).then(|| {
+        // The frame shows only under keyboard focus.
+        let document = div()
+            .id(&dialog.document)
+            .track_focus(&dialog.document)
+            .role(Role::Document)
+            .accessibility_id("details-body")
+            .aria_label(title)
+            .aria_value(dialog.body.to_string())
+            .track_scroll(&dialog.scroll)
+            .overflow_y_scroll()
+            .flex_shrink_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgba(0))
+            .focus_visible(move |v| v.border_color(t.line_strong));
+
+        let status = match (normal, dialog.saved_size) {
+            (false, _) => READ_ONLY.to_owned(),
+            (true, Some((w, h))) => format!("{} · {w} × {h} px", dialog.status),
+            _ => dialog
+                .photo_save
+                .as_ref()
+                .map_or_else(|| dialog.status.to_owned(), |notice| notice.text.clone()),
+        };
+        let status = (!status.is_empty()).then(|| {
+            div()
+                .id("details-status")
+                .role(Role::Status)
+                .aria_label(status.clone())
+                .w_full()
+                .flex_none()
+                .text_size(t.text_xs)
+                .line_height(relative(1.5))
+                .text_color(if dialog.saved_size.is_some() {
+                    t.text
+                } else {
+                    t.text_dim
+                })
+                .child(status)
+        });
+
+        let card = kit::modal_card(
+            &dialog.close,
+            title,
+            (420. * t.ui_scale).min(520.),
+            (520. * t.ui_scale).round(),
+            false,
+            t,
+        )
+        .accessibility_id("details-dialog")
+        .font_family(a.font())
+        .text_color(t.text);
+        let card = if dialog.confirming {
+            // The question itself is the title.
+            let mut lines = dialog.body.lines();
+            let question = lines.next().unwrap_or_default().to_owned();
+            card.p(px(20.))
+                .gap(px(14.))
+                .child(
+                    document
+                        .mx(px(-9.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .gap(px(6.))
+                        .rounded(t.r_sm)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(t.text_lg)
+                                .child(question),
+                        )
+                        .children(lines.map(|line| {
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .text_size(t.text_sm)
+                                .line_height(relative(1.5))
+                                .text_color(t.text_dim)
+                                .child(line.to_owned())
+                        })),
+                )
+                .children(status)
+                .child(
+                    kit::hstack(8.)
+                        .flex_none()
+                        .justify_end()
+                        .child(button(Action::Close, &dialog.close))
+                        .children(
+                            dialog
+                                .buttons
+                                .iter()
+                                .filter(|_| normal)
+                                .map(|(action, focus)| button(*action, focus)),
+                        ),
+                )
+        } else {
+            let (header, footer) = if normal {
+                dialog.split()
+            } else {
+                (&[][..], &[][..])
+            };
             let token = dialog.access.token.clone();
-            kit::style_icon_button(
+            let close = kit::style_icon_button(
                 command_button(
                     "details-close",
                     "关闭",
@@ -466,288 +557,115 @@ impl Desktop {
                     },
                 ),
                 Glyph::Close,
-                true,
                 false,
                 false,
                 false,
                 t,
-            )
-            .tooltip(kit::tooltip_view(t, "关闭", None))
-        });
-        let header = div()
-            .w_full()
-            .min_h(px((f32::from(t.control_h_md) + 10.).max(36.)))
-            .flex_none()
-            .px(px(14.))
-            .py(t.sp_2)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(t.sp_2)
-            .bg(t.bg)
-            .border_b_1()
-            .border_color(t.line)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(t.sp_2)
-                    .child(div().size(px(6.)).flex_none().bg(if is_danger_confirm {
-                        t.danger
-                    } else {
-                        t.accent
-                    }))
-                    .child(
-                        kit::ellipsis_text(title)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(t.text_lg)
-                            .text_color(t.text),
-                    )
-                    .when(is_hdr, |d| d.child(kit::badge("HDR", BadgeTone::Accent, t)))
-                    .when(!normal && !dialog.confirming, |d| {
-                        d.child(kit::badge(
-                            a.label("只读", "Read-only"),
-                            BadgeTone::Muted,
-                            t,
-                        ))
-                    }),
-            )
-            .when_some(header_close, |d, close_btn| d.child(close_btn));
-
-        let lines = parse_detail_lines(&text, dialog.confirming);
-        let content = div()
-            .id(&dialog.document)
-            .track_focus(&dialog.document)
-            .role(Role::Document)
-            .accessibility_id("details-body")
-            .aria_label(title)
-            .aria_value(text.clone())
-            .track_scroll(&dialog.scroll)
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h(px(48.))
-            .max_h(px((if dialog.confirming { 180. } else { 320. }
-                * t.ui_scale)
-                .round()))
-            .p(px(12.))
-            .bg(t.bg)
-            .border_1()
-            .border_color(t.line)
-            .rounded(t.r_sm)
-            .flex()
-            .flex_col()
-            .gap(px(if dialog.confirming { 8. } else { 6. }))
-            .focus_visible(move |v| v.border_color(t.accent))
-            .children(lines.into_iter().enumerate().map(|(idx, item)| {
-                match item {
-                    DetailLine::Pair(key, value) => div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .gap(t.sp_3)
-                        .text_size(t.text_sm)
-                        .child(
-                            div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_color(t.text_dim)
-                                .child(key.to_owned()),
-                        )
-                        .child(
-                            kit::ellipsis_text(value.to_owned())
-                                .flex_1()
-                                .text_right()
-                                .font_family(a.mono())
-                                .text_color(t.text),
-                        )
-                        .into_any_element(),
-                    DetailLine::Heading(heading) => div()
-                        .w_full()
-                        .flex_none()
-                        .when(idx > 0, |d| {
-                            d.mt(px(4.)).pt(px(8.)).border_t_1().border_color(t.line)
-                        })
-                        .text_size(t.text_xs)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_dim)
-                        .child(heading.to_owned())
-                        .into_any_element(),
-                    DetailLine::Text(paragraph) => div()
-                        .w_full()
-                        .flex_none()
-                        .text_size(if idx == 0 { t.text_md } else { t.text_sm })
-                        .line_height(relative(1.5))
-                        .when(idx == 0, |d| d.font_weight(FontWeight::MEDIUM))
-                        .text_color(if idx == 0 { t.text } else { t.text_muted })
-                        .child(paragraph.to_owned())
-                        .into_any_element(),
-                }
-            }));
-
-        let status = match (normal, dialog.saved_size) {
-            (false, _) => READ_ONLY.to_owned(),
-            (true, Some((w, h))) => format!("{} · {w} × {h} px", dialog.status),
-            _ => dialog
-                .photo_save
-                .as_ref()
-                .map_or_else(|| dialog.status.to_owned(), |notice| notice.text.clone()),
-        };
-        let status_dot = if !normal {
-            t.text_faint
-        } else if dialog.saved_size.is_some() {
-            t.accent
-        } else if is_danger_confirm {
-            t.danger
-        } else {
-            t.text_dim
-        };
-        let status_strip = div()
-            .id("details-status")
-            .role(Role::Status)
-            .aria_label(status.clone())
-            .w_full()
-            .flex_none()
-            .px(px(14.))
-            .py(px(7.))
-            .bg(t.bg)
-            .border_t_1()
-            .border_color(t.line)
-            .flex()
-            .items_center()
-            .gap(t.sp_2)
-            .child(div().size(px(6.)).flex_none().bg(status_dot))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(t.text_xs)
-                    .text_color(if normal { t.text_muted } else { t.text_dim })
-                    .child(status),
             );
-
-        let row = || div().flex().flex_wrap().justify_end().gap(t.sp_2);
-        let mut actions = Vec::new();
-        if dialog.confirming {
-            let mut confirm_row = row().child(button(Action::Close, &dialog.close));
-            if normal {
-                for (action, handle) in &dialog.buttons {
-                    confirm_row = confirm_row.child(button(*action, handle));
-                }
-            }
-            actions.push(confirm_row);
-        } else if normal && !dialog.buttons.is_empty() {
-            let mut primary_row = row();
-            for (action, handle) in dialog.buttons.iter().take(2) {
-                primary_row = primary_row.child(button(*action, handle));
-            }
-            actions.push(primary_row);
-            if let Some(more) = dialog.buttons.get(2..) {
-                for buttons in more.chunks(3) {
-                    let mut next = row();
-                    for (action, handle) in buttons {
-                        next = next.child(button(*action, handle));
-                    }
-                    actions.push(next);
-                }
-            }
-        }
-
-        let card = div()
-            .id(&dialog.close)
-            .role(Role::Dialog)
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .accessibility_id("details-dialog")
-            .aria_label(title)
-            .w(px((420. * t.ui_scale).min(520.)))
-            .max_w(relative(0.94))
-            .max_h(relative(0.88))
-            .flex()
-            .flex_col()
-            .rounded(t.r_lg)
-            .overflow_hidden()
-            .bg(if dialog.confirming {
-                t.surface
-            } else {
-                t.overlay
-            })
-            .border_1()
-            .border_color(if is_danger_confirm {
-                t.danger
-            } else {
-                t.line_strong
-            })
-            .shadow(t.elevation_shadow())
-            .font_family(a.font())
-            .text_color(t.text)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(header)
-            .child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .child(content),
-            )
-            .child(status_strip)
-            .when(!actions.is_empty(), |card| {
-                card.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .bg(t.bg)
-                        .border_t_1()
-                        .border_color(t.line)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .children(actions),
-                )
+            let actions = kit::hstack(2.)
+                .flex_none()
+                .children(header.iter().map(|(action, focus)| button(*action, focus)))
+                .child(close);
+            // Settings of a screenshot stay apart from the buttons taking one.
+            let (options, others): (Vec<_>, Vec<_>) = footer.iter().partition(|(action, _)| {
+                matches!(action, Action::CaptureFormat | Action::CaptureCaptions)
             });
-
-        Some(
-            div()
-                .id("details-backdrop")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(t.sp_3)
-                .occlude()
-                .bg(t.scrim)
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(card),
-        )
+            let row = if options.is_empty() {
+                // Photo actions are equals, so they share an even grid.
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .children(others.iter().map(|(action, focus)| button(*action, focus)))
+            } else {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(
+                        kit::hstack(6.)
+                            .mr_auto()
+                            .children(options.iter().map(|(action, focus)| button(*action, focus))),
+                    )
+                    .children(others.iter().map(|(action, focus)| button(*action, focus)))
+            };
+            card.child(kit::modal_header(
+                None,
+                title,
+                None,
+                Some(actions.into_any_element()),
+                t,
+            ))
+            .child(
+                document
+                    .px(px(15.))
+                    .py(px(12.))
+                    .gap(px(7.))
+                    .children(details_rows(&dialog.body, a)),
+            )
+            .child(
+                kit::modal_footer(t)
+                    .children(status)
+                    .when(!footer.is_empty(), |v| v.child(row.w_full().gap(t.sp_2))),
+            )
+        };
+        Some(kit::modal_backdrop("details-backdrop", px(0.), t).child(card))
     }
+}
+
+fn details_rows(body: &str, a: Appearance) -> impl Iterator<Item = Div> + use<> {
+    let t = a.tokens();
+    parse_detail_lines(body)
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| match line {
+            DetailLine::Pair(key, value) => div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(t.sp_3)
+                .text_size(t.text_sm)
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(t.text_dim)
+                        .child(key.to_owned()),
+                )
+                .child(
+                    kit::ellipsis_text(value.to_owned())
+                        .flex_1()
+                        .text_right()
+                        .font_family(a.mono())
+                        .text_color(t.text),
+                ),
+            DetailLine::Heading(heading) => div()
+                .w_full()
+                .flex_none()
+                .when(index > 0, |d| {
+                    d.mt(px(4.)).pt(px(10.)).border_t_1().border_color(t.line)
+                })
+                .text_size(t.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_dim)
+                .child(heading.to_owned()),
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum DetailLine<'a> {
     Heading(&'a str),
     Pair(&'a str, &'a str),
-    Text(&'a str),
 }
 
-fn parse_detail_lines(body: &str, confirming: bool) -> Vec<DetailLine<'_>> {
+fn parse_detail_lines(body: &str) -> Vec<DetailLine<'_>> {
     let mut out = Vec::new();
     for (index, raw) in body.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
-            continue;
-        }
-        if confirming {
-            out.push(DetailLine::Text(line));
             continue;
         }
         if index == 0 && line == "Iris" {
@@ -794,24 +712,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_detail_lines_splits_pairs_headings_and_confirmation_text() {
+    fn parse_detail_lines_splits_pairs_and_headings() {
         let body =
             "Iris\n类型\t视频\n画面尺寸\t1920 × 1080 px\n视频源参数（解码器报告）\n原色\tBT.709\n";
         assert_eq!(
-            parse_detail_lines(body, false),
+            parse_detail_lines(body),
             vec![
                 DetailLine::Pair("类型", "视频"),
                 DetailLine::Pair("画面尺寸", "1920 × 1080 px"),
                 DetailLine::Heading("视频源参数（解码器报告）"),
                 DetailLine::Pair("原色", "BT.709"),
-            ]
-        );
-        let confirm = "将当前照片原件移至系统回收站？\n若系统不支持回收，将取消操作。";
-        assert_eq!(
-            parse_detail_lines(confirm, true),
-            vec![
-                DetailLine::Text("将当前照片原件移至系统回收站？"),
-                DetailLine::Text("若系统不支持回收，将取消操作。"),
             ]
         );
     }

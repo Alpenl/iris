@@ -19,19 +19,18 @@ pub(crate) mod tokens;
 
 #[allow(unused_imports)]
 pub(crate) use button::{
-    Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, style_button,
-    style_chip_button, style_icon_button, style_mono_button, style_pill_button,
+    Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, style_back_button,
+    style_button, style_chip_button, style_icon_button, style_mono_button, style_title_button,
 };
 pub(crate) use command_button::command_button;
 #[allow(unused_imports)]
 pub(crate) use form::{
-    StepAvailability, check_indicator, checkbox, field_label_row, input_box, input_frame,
-    segmented, segmented_bar, segmented_visual, setting_card, setting_row, stepper, stepper_frame,
-    stepper_value, stepper_with_reset, style_segment, toggle, toggle_indicator,
-    with_check_indicator,
+    StepAvailability, check_indicator, checkbox, input_box, input_frame, segmented, segmented_bar,
+    segmented_pick, setting_card, setting_row, stepper, stepper_frame, stepper_value,
+    stepper_with_reset, style_segment, toggle, toggle_indicator, with_check_indicator,
 };
 #[allow(unused_imports)]
-pub(crate) use icons::{Glyph, IconSize};
+pub(crate) use icons::{Glyph, IconSize, file_glyph};
 #[allow(unused_imports)]
 pub(crate) use list::{
     LIST_ROW_GROUP, ListRowStyle, RowDensity, active_accent_bar, breadcrumb_bar, breadcrumb_chip,
@@ -41,9 +40,9 @@ pub(crate) use list::{
 };
 #[allow(unused_imports)]
 pub(crate) use modal::{
-    ModalShell, menu_backdrop, menu_divider, menu_label, menu_line, menu_panel, menu_step,
-    menu_value, modal_backdrop, modal_body, modal_card, modal_error_banner, modal_footer,
-    modal_header, modal_status_banner,
+    MenuLine, MenuScroll, menu_arrow, menu_backdrop, menu_choice, menu_divider, menu_fold,
+    menu_group, menu_label, menu_line, menu_panel, menu_reset, menu_step, menu_stepper,
+    menu_switch, menu_value, modal_backdrop, modal_body, modal_card, modal_footer, modal_header,
 };
 #[allow(unused_imports)]
 pub(crate) use model::{
@@ -53,14 +52,13 @@ pub(crate) use model::{
 #[allow(unused_imports)]
 pub(crate) use surface::{
     BadgeTone, BannerTone, badge, badge_pill, color_dot, divider_h, dock_sep, empty_state_card,
-    floating_dock, floating_surface, inset_card, keycap, keycap_hint, panel_card, panel_header,
-    popover_surface, raised_card, section_header, section_label, stats_hud_surface, status_banner,
-    style_tab_item, tab_strip, theme_swatch, toast_pill, tooltip_view,
+    facts, floating_dock, floating_surface, keycap, panel_header, section_label, stats_hud_surface,
+    status_banner, style_tab_item, tab_strip, theme_swatch, toast_pill, tooltip_view,
 };
 #[allow(unused_imports)]
 pub(crate) use tokens::{
-    DOCK_H, FLOAT_GAP, FONT_MONO, FONT_UI, MACOS_TITLEBAR_H, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, TIMELINE_ACTIVE_H, TIMELINE_HIT_H, TIMELINE_IDLE_H, ThemeTokens, WINDOWS_TITLEBAR_H,
+    DOCK_H, FLOAT_GAP, FONT_MONO, FONT_UI, ROW_H, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    TIMELINE_ACTIVE_H, TIMELINE_HIT_H, TIMELINE_IDLE_H, ThemeTokens,
 };
 
 use gpui::{
@@ -263,6 +261,42 @@ pub(crate) fn track(a: Appearance, group: &'static str, progress: f32, timeline:
         )
 }
 
+/// The track of a value with zero in the middle, such as contrast. It fills
+/// from there, so an untouched value shows nothing but its mark.
+pub(crate) fn balance_track(a: Appearance, group: &'static str, progress: f32) -> Div {
+    let t = a.tokens();
+    let progress = model::fraction(progress);
+    let offset = progress - 0.5;
+    let ink = if offset == 0. { t.text_dim } else { t.accent };
+    let mark = px(10.);
+    div()
+        .relative()
+        .w_full()
+        .h(t.timeline_idle)
+        .rounded(t.timeline_end_radius())
+        .bg(t.timeline_track)
+        .group_hover(group, move |s| s.h(t.timeline_active))
+        .child(
+            div()
+                .absolute()
+                .h_full()
+                .left(relative(progress.min(0.5)))
+                .w(relative(offset.abs()))
+                .bg(ink),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(relative(progress))
+                .ml(px(-1.))
+                .top(relative(0.5))
+                .mt(-mark / 2.)
+                .w(px(2.))
+                .h(mark)
+                .bg(ink),
+        )
+}
+
 pub(crate) struct Row {
     pub id: SharedString,
     pub name: SharedString,
@@ -315,9 +349,7 @@ pub(crate) fn row<T: 'static>(
         .when_some(state.selected, |v, on| {
             v.aria_toggled(on.into()).when(on, |v| v.bg(t.selected))
         })
-        .when(show_hint && hint != "›", |v| {
-            v.aria_description(hint.clone())
-        })
+        .when(show_hint, |v| v.aria_description(hint.clone()))
         .flex()
         .flex_none()
         .min_w_0()

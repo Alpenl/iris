@@ -19,16 +19,16 @@ class PhotoProbeTests(unittest.TestCase):
         # Fixed window samples, independent of the driver's expected palette.
         frames = [
             "single 255 0 0 255 0 255 0 0 255",
-            "batch 0 255 255 255 0 255 0 0 255",
+            "batch 255 0 0 255 0 255 0 0 255",
             "width 255 0 0 0 255 0 0 0 255",
-            "drag 0 255 0 255 255 0 0 255 255",
+            "drag 0 0 255 255 255 0 0 255 255",
             "zoom 0 0 255 255 255 0 255 255 0",
             "actual 255 0 255 255 0 255 255 0 255",
             "bottom 0 255 0 0 255 255 255 255 0",
             "second 255 0 255 255 0 0 0 0 255",
             "stale 255 0 255 255 0 0 0 0 255",
             "back 0 255 0 0 255 255 255 255 0",
-            "reset 255 0 0 0 255 0 255 255 0",
+            "reset 0 255 255 0 255 0 255 255 0",
         ]
         rows = ["photo " + row for row in frames] + ["shutdown finished"]
         good = sample(*rows)
@@ -62,7 +62,7 @@ class VideoProbeTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = "orientation 2 253 0 253 244 0"
         rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
-                "default speed 102 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
+                "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
                 marker, "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
                 "output iosurface", "delayed release", "shutdown finished"]
@@ -95,7 +95,7 @@ class VideoProbeTests(unittest.TestCase):
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 1/2 speed 120 volume 37 seek +5"),
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 2/2 speed 110 volume 37 seek +5"),
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 2/2 speed 120 volume 42 seek +5"),
-                              ("default speed 102 reset 100", "default speed 120 reset 100"),
+                              ("default speed 120 reset 100", "default speed 102 reset 100"),
                               ("hold right 300 restored 100", "hold right 300 restored 300"),
                               ("ended progress 100", "ended progress 79"), ("AX replayed once", "AX replayed twice"),
                               ("reopened 253 46 0", "reopened 2 0 255"), ("AX volume 37", "volume 37"),

@@ -16,19 +16,19 @@ else:
 
 
 # The sampler reads the vertical quarter points of the *window*. This oracle
-# is fixed independently of the Rust viewport, including the optional input bar.
+# is fixed independently of the Rust viewport: a 32px title and a 36px footer.
 SAMPLES = (
     ("single", "RMB"),
-    ("batch", "CMB"),
+    ("batch", "RMB"),
     ("width", "RGB"),
-    ("drag", "GYC"),
+    ("drag", "BYC"),
     ("zoom", "BYY"),
     ("actual", "MMM"),
     ("bottom", "GCY"),
     ("second", "MRB"),
     ("stale", "MRB"),
     ("back", "GCY"),
-    ("reset", "RGY"),
+    ("reset", "CGY"),
 )
 RGB = {"R": (255, 0, 0), "G": (0, 255, 0), "B": (0, 0, 255),
        "Y": (255, 255, 0), "M": (255, 0, 255), "C": (0, 255, 255)}
@@ -42,7 +42,7 @@ def _chunk(tag, contents):
 def make_strip(path: Path, inverse: bool) -> None:
     # Horizontal bands stay flat across each 8x8 sample. Swapping every
     # channel makes stale frames obvious even when the photos have equal size.
-    bands = ((86, "R"), (183, "G"), (232, "B"), (311, "Y"), (470, "C"),
+    bands = ((86, "R"), (183, "G"), (236, "B"), (320, "Y"), (470, "C"),
              (745, "R"), (1560, "M"), (2140, "B"), (2235, "G"),
              (2310, "C"), (2400, "Y"))
     encoder = zlib.compressobj()

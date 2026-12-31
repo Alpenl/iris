@@ -486,7 +486,7 @@ impl Desktop {
             panel.install = None;
             panel.page = Page::new(
                 snapshot,
-                Some(message),
+                Some(Ok(message)),
                 #[cfg(feature = "devtools")]
                 fixture,
                 cx,

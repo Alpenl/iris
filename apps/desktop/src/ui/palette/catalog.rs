@@ -2,7 +2,7 @@
 use crate::ui::kit::{Appearance, Change};
 use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
 use crate::ui::windows::{PlaybackEdit, ReferenceMode};
-use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Keymap, Scheme};
+use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Group, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Page {
@@ -107,10 +107,56 @@ impl Menu {
     }
 }
 
+/// Commands worth a place at the top of the palette.
+const PRIMARY: [Command; 7] = [
+    Command::TogglePause,
+    Command::JumpToTime,
+    Command::OpenFile,
+    Command::OpenFolder,
+    Command::OpenSettings,
+    Command::ToggleDirectory,
+    Command::ToggleInfo,
+];
+
+/// Why a recorded key does not run its command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Held {
+    Navigation,
+    Consent,
+    Conflict,
+}
+
+/// What a row says about the shortcuts of its command.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Shortcuts {
+    pub keys: Vec<String>,
+    pub held: Option<(Held, String)>,
+}
+
+impl Shortcuts {
+    fn text(&self) -> String {
+        let held = self.held.iter().map(|(_, text)| text.as_str());
+        self.keys
+            .iter()
+            .map(String::as_str)
+            .chain(held)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 pub(super) struct Candidate {
     pub item: Item,
     pub name: String,
     pub hint: String,
+    pub shortcuts: Shortcuts,
+}
+
+impl Candidate {
+    pub fn advertise(&mut self, shortcuts: Shortcuts) {
+        self.hint = shortcuts.text();
+        self.shortcuts = shortcuts;
+    }
 }
 
 pub(super) fn content_name(content: Content) -> &'static str {
@@ -248,16 +294,16 @@ impl Item {
             Self::Speed => ("播放速度设置".into(), "playback speed pitch 倍速 音调"),
             Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
             Self::Color(choice) => (choice.names().0.into(), choice.names().1),
-            Self::Playback(edit) => (edit.label(false), edit.keywords()),
+            Self::Playback(edit) => (edit.names().0.into(), edit.names().1),
             Self::FolderSkip(edit) => (
                 edit.label(false),
                 "skip intro outro credits folder 片头 片尾 跳过 文件夹",
             ),
             Self::Reference(ReferenceMode::Play) => {
-                ("新建参考窗…".into(), "new reference window compare 对比")
+                ("新建参考窗".into(), "new reference window compare 对比")
             }
             Self::Reference(ReferenceMode::Preview) => (
-                "新建静音预览窗…".into(),
+                "新建静音预览窗".into(),
                 "new silent preview window muted reference 参考窗",
             ),
             Self::LocalRecording(false) => (
@@ -303,8 +349,8 @@ impl Item {
             Self::Record { add: true } => ("添加备用快捷键".into(), "record add"),
             Self::Reset => ("恢复此项默认键位".into(), "reset default"),
             Self::Disable => ("清除此项自定义与默认绑定".into(), "disable clear"),
-            Self::Import(_) => ("导入快捷键…".into(), "import json"),
-            Self::Export(_) => ("导出快捷键…".into(), "export json"),
+            Self::Import(_) => ("导入快捷键".into(), "import json"),
+            Self::Export(_) => ("导出快捷键".into(), "export json"),
         }
     }
 }
@@ -319,10 +365,10 @@ impl Item {
             Self::Speed => "Playback speed".into(),
             Self::Decode(choice) => choice.name(a).into(),
             Self::Color(choice) => choice.name(a).into(),
-            Self::Playback(edit) => edit.label(true),
+            Self::Playback(edit) => a.label(edit.names().0, edit.names().2).into(),
             Self::FolderSkip(edit) => edit.label(true),
-            Self::Reference(ReferenceMode::Play) => "New reference window…".into(),
-            Self::Reference(ReferenceMode::Preview) => "New silent preview window…".into(),
+            Self::Reference(ReferenceMode::Play) => "New reference window".into(),
+            Self::Reference(ReferenceMode::Preview) => "New silent preview window".into(),
             Self::LocalRecording(false) => "Pause error counts in this window".into(),
             Self::LocalRecording(true) => "Resume error counts in this window".into(),
             #[cfg(feature = "devtools")]
@@ -345,8 +391,8 @@ impl Item {
             Self::Record { add: true } => "Add alternate shortcut".into(),
             Self::Reset => "Restore default shortcut".into(),
             Self::Disable => "Clear all shortcuts for this command".into(),
-            Self::Import(_) => "Import shortcuts…".into(),
-            Self::Export(_) => "Export shortcuts…".into(),
+            Self::Import(_) => "Import shortcuts".into(),
+            Self::Export(_) => "Export shortcuts".into(),
         }
     }
 }
@@ -371,24 +417,30 @@ pub(super) fn candidate(
         _ => None,
     };
     let mut recorded = String::new();
+    let mut shortcuts = Shortcuts::default();
     let hint = match (key, item) {
         (Some((cmd, scope)), _) => {
-            let mut labels = map.keys(cmd, scope);
             let originals = map.recorded(cmd, scope);
             recorded = originals.join(" ");
             // These migrated keys are now navigation. Never advertise them
             // as an effective shortcut for the command they used to invoke.
-            for original in originals {
-                if matches!(original.to_ascii_lowercase().as_str(), "tab" | "f6") {
-                    let key = original.to_ascii_uppercase();
-                    labels.push(if a.english() {
+            let held: Vec<_> = originals
+                .iter()
+                .filter(|key| matches!(key.to_ascii_lowercase().as_str(), "tab" | "f6"))
+                .map(|key| {
+                    let key = key.to_ascii_uppercase();
+                    if a.english() {
                         format!("{key} now navigates")
                     } else {
                         format!("原 {key} 用于导航")
-                    });
-                }
-            }
-            labels.join(" · ")
+                    }
+                })
+                .collect();
+            shortcuts = Shortcuts {
+                keys: map.keys(cmd, scope),
+                held: (!held.is_empty()).then(|| (Held::Navigation, held.join(" · "))),
+            };
+            shortcuts.text()
         }
         (_, Item::Page(Page::Gesture(scope, gesture))) => map
             .gesture(scope, gesture)
@@ -415,10 +467,8 @@ pub(super) fn candidate(
             }
         }
         (_, Item::Maintenance(topic)) => topic.hint(a.english()).into(),
-        (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
-        (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),
-        (_, Item::FolderSkip(_) | Item::Resume(_)) => a.label("核对后应用", "Review first").into(),
+        (_, Item::Playback(edit)) => edit.value(a.english()),
         (_, Item::Reference(ReferenceMode::Play)) => a
             .label(
                 "队列独立，随主窗关闭",
@@ -437,38 +487,104 @@ pub(super) fn candidate(
             text.contains(&term.to_ascii_lowercase())
                 || key.is_some_and(|(cmd, _)| cmd.matches(term))
         })
-        .then_some(Candidate { item, name, hint })
+        .then_some(Candidate {
+            item,
+            name,
+            hint,
+            shortcuts,
+        })
 }
 
 /// Stored extension bindings are not active shortcuts until this exact
 /// installation, content scope and map have passed confirmation.
-pub(super) fn extension_hint(
+pub(super) fn extension_shortcuts(
     a: Appearance,
     map: &Keymap,
     cmd: Command,
     content: Content,
     status: iris_app::shortcuts::extension::Status,
-) -> String {
+) -> Shortcuts {
     use iris_app::shortcuts::{Chord, Focus, Route, extension::Status};
+    let held = |reason, text: &str| Shortcuts {
+        held: Some((reason, text.to_owned())),
+        ..Shortcuts::default()
+    };
     match status {
         Status::Restored if cmd.awaits_extension() && cmd.applies(content) => {
-            let mut labels = Vec::new();
+            let mut keys = Vec::new();
             for raw in map.recorded(cmd, content) {
                 if let Ok(key) = Chord::parse(&raw)
                     && map.resolve(content, Focus::Content, &key) == Route::Blocked
                 {
                     let text = key.display(map.host());
-                    if !labels.contains(&text) {
-                        labels.push(text);
+                    if !keys.contains(&text) {
+                        keys.push(text);
                     }
                 }
             }
-            labels.join(" · ")
+            Shortcuts { keys, held: None }
         }
-        Status::AwaitingConfirmation => a.label("快捷键待确认", "Shortcut pending").into(),
-        Status::Conflict => a.label("快捷键冲突", "Shortcut conflict").into(),
-        _ => String::new(),
+        Status::AwaitingConfirmation => {
+            held(Held::Consent, a.label("快捷键待确认", "Shortcut pending"))
+        }
+        Status::Conflict => held(Held::Conflict, a.label("快捷键冲突", "Shortcut conflict")),
+        _ => Shortcuts::default(),
     }
+}
+
+/// Commands in the order of their groups, so that each heading appears once.
+fn grouped(keep: impl Fn(Command) -> bool) -> Vec<Command> {
+    let mut commands: Vec<_> = Command::ALL
+        .iter()
+        .copied()
+        .filter(|cmd| keep(*cmd))
+        .collect();
+    commands.sort_by_key(|cmd| cmd.group() as u8);
+    commands
+}
+
+/// The heading a row belongs under while nothing is being searched for.
+pub(super) fn section(page: Page, item: Item, a: Appearance) -> Option<&'static str> {
+    let group = |cmd: Command| match cmd.group() {
+        Group::Playback => a.label("播放", "Playback"),
+        Group::AudioSub => a.label("音频与字幕", "Audio and subtitles"),
+        Group::View => a.label("画面", "View"),
+        Group::Photo => a.label("照片", "Photo"),
+        Group::Files => a.label("文件", "Files"),
+        Group::Window => a.label("窗口", "Window"),
+    };
+    let common = a.label("常用", "Common");
+    Some(match (page, item) {
+        (Page::Commands, Item::Page(Page::Repairs) | Item::TimeMarkers | Item::PhotoMarks) => {
+            common
+        }
+        (Page::Commands, Item::Run(cmd)) if PRIMARY.contains(&cmd) => common,
+        (Page::Commands, Item::Run(cmd)) => group(cmd),
+        (Page::Commands, Item::Reference(_) | Item::Notes | Item::Sources | Item::Feed) => {
+            a.label("工具", "Tools")
+        }
+        (Page::Commands, Item::Resume(_)) => a.label("续播", "Resume"),
+        (Page::Commands, _) => a.label("设置", "Settings"),
+        (Page::Settings, Item::Page(Page::Repairs)) => return None,
+        (
+            Page::Settings,
+            Item::Speed
+            | Item::Audio
+            | Item::FolderSkip(_)
+            | Item::Playback(_)
+            | Item::Page(Page::Decode | Page::Color),
+        ) => a.label("播放", "Playback"),
+        (Page::Settings, Item::Page(Page::Schemes | Page::Keys(_))) => {
+            a.label("快捷键", "Shortcuts")
+        }
+        (Page::Settings, Item::Page(Page::Guide | Page::Maintenance) | Item::Feedback) => {
+            a.label("帮助", "Help")
+        }
+        (Page::Settings, _) => a.label("通用", "General"),
+        (Page::Keys(_), Item::Page(Page::Gesture(..))) => a.label("鼠标手势", "Mouse gestures"),
+        (Page::Keys(_), Item::Page(Page::Editor(_, cmd))) => group(cmd),
+        _ => return None,
+    })
 }
 
 pub(super) fn results(
@@ -497,39 +613,29 @@ pub(super) fn results(
         if let Some(playback) = menu.playback {
             items.extend(playback.map(Item::Playback));
         }
+        items.extend([
+            Item::Page(Page::Appearance),
+            Item::Page(Page::Account),
+            Item::Plugins,
+        ]);
         if page == Page::Settings && available(Command::TogglePrivacyMode) {
             items.push(Item::Run(Command::TogglePrivacyMode));
         }
-        items.extend([Item::Page(Page::Appearance), Item::Page(Page::Schemes)]);
-        for scope in Content::ALL {
-            items.push(Item::Page(Page::Keys(scope)));
-        }
-        items.extend([
-            Item::Page(Page::Account),
-            Item::Plugins,
-            Item::Page(Page::Guide),
-            Item::Feedback,
-        ]);
+        items.push(Item::Page(Page::Schemes));
+        items.extend(Content::ALL.map(|scope| Item::Page(Page::Keys(scope))));
+        items.extend([Item::Page(Page::Guide), Item::Feedback]);
         if !query.trim().is_empty() {
             items.push(Item::Page(Page::Maintenance));
         }
     };
     match page {
         Page::Commands => {
-            let primary = [
-                Command::TogglePause,
-                Command::JumpToTime,
-                OpenFile,
-                OpenFolder,
-                OpenSettings,
-                Command::ToggleDirectory,
-                Command::ToggleInfo,
-            ];
-            for cmd in primary {
-                if available(cmd) {
-                    items.push(Item::Run(cmd));
-                }
-            }
+            items.extend(
+                PRIMARY
+                    .into_iter()
+                    .filter(|cmd| available(*cmd))
+                    .map(Item::Run),
+            );
             if matches!(content, Content::Video | Content::Audio) {
                 items.push(Item::TimeMarkers);
             }
@@ -543,14 +649,10 @@ pub(super) fn results(
                 Item::Sources,
                 Item::Feed,
             ]);
+            let rest =
+                grouped(|cmd| !PRIMARY.contains(&cmd) && cmd != OpenPalette && available(cmd));
+            items.extend(rest.into_iter().map(Item::Run));
             settings(&mut items);
-            items.extend(
-                Command::ALL
-                    .iter()
-                    .copied()
-                    .filter(|cmd| !primary.contains(cmd) && *cmd != OpenPalette && available(*cmd))
-                    .map(Item::Run),
-            );
         }
         Page::Settings => settings(&mut items),
         Page::Appearance => items.extend(Change::ALL.map(Item::Adjust)),
@@ -607,11 +709,10 @@ pub(super) fn results(
                     .filter(|gesture| !gesture.choices(scope).is_empty())
                     .map(|gesture| Item::Page(Page::Gesture(scope, gesture))),
             );
+            let commands = grouped(|cmd| cmd.applies(scope) && !cmd.awaits_extension());
             items.extend(
-                Command::ALL
-                    .iter()
-                    .copied()
-                    .filter(|cmd| cmd.applies(scope) && !cmd.awaits_extension())
+                commands
+                    .into_iter()
                     .map(|cmd| Item::Page(Page::Editor(scope, cmd))),
             );
         }
@@ -1143,6 +1244,31 @@ mod tests {
         assert_eq!(directory[0].name, Command::ToggleDirectory.zh());
         assert!(directory[0].hint.contains("用于导航"));
     }
+
+    #[test]
+    fn each_heading_covers_one_unbroken_run_of_rows() {
+        let map = Keymap::default();
+        let menu = Menu {
+            normal: true,
+            profile: true,
+            ..Menu::default()
+        };
+        let pages = [Page::Commands, Page::Settings]
+            .into_iter()
+            .chain(Content::ALL.map(Page::Keys));
+        for page in pages {
+            for content in Content::ALL {
+                let mut runs: Vec<_> = results(menu, page, content, &map, "", |_| true)
+                    .iter()
+                    .map(|row| section(page, row.item, menu.appearance))
+                    .collect();
+                runs.dedup();
+                let distinct: std::collections::HashSet<_> = runs.iter().collect();
+                assert_eq!(distinct.len(), runs.len(), "{page:?} {content:?} {runs:?}");
+            }
+        }
+    }
+
     #[test]
     fn reserving_an_extension_key_never_displays_it_as_an_active_shortcut() {
         use iris_app::shortcuts::extension::{Availability, ExtensionBindings, Status};
@@ -1150,8 +1276,9 @@ mod tests {
         let cmd = Command::PhotoCompare;
         let owner = 42u8;
         let mut extensions = ExtensionBindings::default();
-        let label =
-            |status| extension_hint(Appearance::default(), &map, cmd, Content::Image, status);
+        let label = |status| {
+            extension_shortcuts(Appearance::default(), &map, cmd, Content::Image, status).text()
+        };
         let status = |bindings: &ExtensionBindings<u8>| {
             bindings.status(&map, cmd, Content::Image, Availability::Ready(&owner))
         };

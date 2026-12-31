@@ -1,93 +1,16 @@
-use super::{Desktop, Item, Page, Palette, Row, catalog::scheme_name};
+use super::{
+    Desktop, Item, Page, Palette, Row,
+    catalog::{Candidate, Held, section},
+};
 use crate::ui::{
     controls::command_button,
-    kit::{
-        self, Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant,
-        ControlState, Glyph, IconSize,
-    },
+    kit::{self, Appearance, BannerTone, ControlState, Glyph, IconSize},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, Role, SharedString, Stateful, Window, div,
-    prelude::*, px, relative, rgba,
+    AnyElement, Context, Div, FontWeight, MouseButton, Pixels, Role, SharedString, Stateful,
+    Window, div, prelude::*, px, relative,
 };
-use iris_app::shortcuts::{Command, Group};
-
-fn split_shortcut_hint(hint: &str) -> (Vec<String>, Option<String>) {
-    let mut keys = Vec::new();
-    let mut notes = Vec::new();
-    for part in hint.split(" · ").map(str::trim).filter(|s| !s.is_empty()) {
-        if is_shortcut_note(part) {
-            notes.push(part);
-        } else {
-            keys.push(part.to_owned());
-        }
-    }
-    let note = (!notes.is_empty()).then(|| notes.join(" · "));
-    (keys, note)
-}
-
-fn is_shortcut_note(part: &str) -> bool {
-    part.contains("用于导航")
-        || part.contains("now navigates")
-        || part.contains("待确认")
-        || part.contains("pending")
-        || part.contains("冲突")
-        || part.contains("conflict")
-}
-
-fn category_badge(item: Item, a: Appearance) -> &'static str {
-    match item {
-        Item::Run(cmd) => match cmd.group() {
-            Group::Playback => a.label("播放", "Playback"),
-            Group::AudioSub => a.label("音字幕", "Audio & Subs"),
-            Group::View => a.label("画面", "View"),
-            Group::Photo => a.label("照片", "Photo"),
-            Group::Files => a.label("文件", "Files"),
-            Group::Window => a.label("窗口", "Window"),
-        },
-        Item::Speed => a.label("播放", "Playback"),
-        Item::Audio => a.label("音频", "Audio"),
-        Item::Page(Page::Decode | Page::Color) | Item::Decode(_) | Item::Color(_) => {
-            a.label("视频", "Video")
-        }
-        Item::Page(Page::Appearance) | Item::Adjust(_) => a.label("外观", "Appearance"),
-        Item::Page(Page::Schemes | Page::Keys(_) | Page::Gesture(..) | Page::Editor(..))
-        | Item::Scheme(_)
-        | Item::AssignGesture(_)
-        | Item::Record { .. }
-        | Item::Reset
-        | Item::Disable
-        | Item::Import(_)
-        | Item::Export(_) => a.label("快捷键", "Shortcuts"),
-        Item::Page(Page::Settings | Page::Commands) | Item::Playback(_) => {
-            a.label("设置", "Settings")
-        }
-        Item::Page(Page::Account) => a.label("账号", "Account"),
-        #[cfg(feature = "devtools")]
-        Item::Page(Page::AccountTrial) | Item::Trial(_) => a.label("演练", "Exercise"),
-        Item::Page(Page::Guide) | Item::Feedback => a.label("帮助", "Help"),
-        Item::Page(Page::Maintenance) | Item::Maintenance(_) => a.label("资料", "Profile"),
-        Item::Page(Page::Repairs) | Item::Repair(_) => a.label("安全", "Safety"),
-        // Keep short ("诊断", never "本机诊断") so Account page UIA notice regex matches once.
-        Item::LocalRecording(_) => a.label("诊断", "Diagnostics"),
-        Item::FolderSkip(_) => a.label("片头尾", "Skip"),
-        Item::Reference(_) => a.label("参考窗", "Reference"),
-        Item::Notes => a.label("笔记", "Notes"),
-        Item::TimeMarkers => a.label("标记", "Marker"),
-        Item::Resume(_) => a.label("续播", "Resume"),
-        Item::PhotoMarks => a.label("照片", "Photo"),
-        Item::Plugins => a.label("插件", "Plugins"),
-        Item::Sources => a.label("网络", "Network"),
-        Item::Feed => a.label("信息流", "Feed"),
-    }
-}
-
-fn show_category_badges(page: Page) -> bool {
-    matches!(
-        page,
-        Page::Commands | Page::Settings | Page::Guide | Page::Account
-    )
-}
+use iris_app::shortcuts::Command;
 
 fn palette_row_id(item: Item, index: usize) -> SharedString {
     match item {
@@ -128,13 +51,57 @@ fn palette_row_id(item: Item, index: usize) -> SharedString {
     }
 }
 
-fn chevron(selected: bool, a: Appearance, t: kit::ThemeTokens) -> impl IntoElement {
-    div()
-        .flex_none()
-        .font_family(a.mono())
-        .text_size(t.text_md)
-        .text_color(if selected { t.accent } else { t.text_dim })
-        .child("›")
+/// Rows of the palette are taller than a list row, since each stands alone.
+pub(super) fn row_height(t: kit::ThemeTokens) -> Pixels {
+    px((f32::from(t.row_h) + 8.).round())
+}
+
+/// What a row shows at its end: the shortcut of a command, or a value.
+fn row_value(page: Page, row: &Candidate, hint: &SharedString, a: Appearance) -> Option<Div> {
+    let t = a.tokens();
+    if matches!(row.item, Item::Run(_) | Item::Page(Page::Editor(..))) {
+        // A command names one key. Its editor lists them all, along with
+        // those that no longer reach it.
+        let editing = matches!(page, Page::Keys(_));
+        let shown = if editing { usize::MAX } else { 1 };
+        let keys = &row.shortcuts.keys;
+        let keys = keys[..keys.len().min(shown)].join("  ");
+        let held = row
+            .shortcuts
+            .held
+            .as_ref()
+            .filter(|(held, _)| editing || *held != Held::Navigation);
+        return (!keys.is_empty() || held.is_some()).then(|| {
+            kit::hstack(10.)
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .when(!keys.is_empty(), |v| {
+                    v.child(div().font_family(a.mono()).child(keys))
+                })
+                .children(held.map(|(held, text)| {
+                    div()
+                        .when(*held == Held::Conflict, |v| v.text_color(t.danger))
+                        .child(text.clone())
+                }))
+        });
+    }
+    let swatch = (row.item == Item::Adjust(kit::Change::Theme)).then(|| {
+        let info = a.theme_info();
+        kit::theme_swatch(info.window, info.accent, false, t)
+    });
+    (!hint.is_empty()).then(|| {
+        kit::hstack(8.)
+            .flex_shrink_1()
+            .min_w_0()
+            .children(swatch)
+            .child(
+                kit::ellipsis_text(hint.clone())
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim),
+            )
+    })
 }
 
 impl Desktop {
@@ -155,9 +122,11 @@ impl Desktop {
             |view, window, cx| view.begin_palette(false, window, cx),
         )
         .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")));
-        kit::style_icon_button(button, Glyph::Menu, false, open, false, false, t).tooltip(
-            kit::tooltip_view(t, label, keys.into_iter().next().map(Into::into)),
-        )
+        kit::style_title_button(button, Glyph::Menu, open, t).tooltip(kit::tooltip_view(
+            t,
+            label,
+            keys.into_iter().next().map(Into::into),
+        ))
     }
 
     pub(in crate::ui) fn palette_shows_settings(&self) -> bool {
@@ -204,7 +173,6 @@ impl Desktop {
             .cursor_pointer()
             .when(!selected, |v| v.hover(move |s| s.bg(t.hover)))
             .active(move |s| s.bg(t.selected))
-            .focus_visible(move |s| s.border_color(t.accent))
         } else {
             let busy = state.busy.is_some();
             div()
@@ -220,192 +188,62 @@ impl Desktop {
                 })
         };
 
-        let show_aria_hint = !hint.is_empty() && hint.as_ref() != "›";
-        let toggled_on = state.selected == Some(true);
-        let subtitle: Option<SharedString> = if !enabled && !hint.is_empty() {
-            Some(hint.clone())
+        // The choice in effect. The row under the keyboard is marked apart.
+        let chosen = state.selected == Some(true)
+            || match (page, result.item) {
+                (_, Item::Scheme(scheme)) => scheme == self.keymap.scheme(),
+                (Page::Gesture(scope, gesture), Item::AssignGesture(action)) => {
+                    self.keymap.gesture(scope, gesture) == action
+                }
+                _ => false,
+            };
+        let value = if enabled && !chosen {
+            row_value(page, result, &hint, a)
         } else {
-            match result.item {
-                Item::Reference(_) | Item::Page(Page::Account) if !hint.is_empty() => {
-                    Some(hint.clone())
-                }
-                Item::Maintenance(_) if hint.chars().count() > 14 => Some(hint.clone()),
-                _ => None,
-            }
+            None
         };
-
-        let mut trailing = div().flex_none().flex().items_center().gap(px(6.));
-        if show_category_badges(page) {
-            trailing = trailing.child(
-                kit::badge_pill(category_badge(result.item, a), selected, t)
-                    .when(selected, |d| d.bg(t.surface)),
-            );
-        }
-        match result.item {
-            Item::Run(_) => {
-                let (keys, note) = split_shortcut_hint(&hint);
-                if !keys.is_empty() || note.is_some() {
-                    trailing = trailing.child(crate::ui::shortcuts::keycap_pills(
-                        &keys,
-                        note.as_deref(),
-                        t,
-                    ));
-                }
-            }
-            Item::Page(Page::Editor(..)) => {
-                let (keys, note) = split_shortcut_hint(&hint);
-                if !keys.is_empty() || note.is_some() {
-                    trailing = trailing.child(crate::ui::shortcuts::keycap_pills(
-                        &keys,
-                        note.as_deref(),
-                        t,
-                    ));
-                }
-                trailing = trailing.child(chevron(selected, a, t));
-            }
-            Item::Page(Page::Gesture(scope, gesture)) => {
-                let assigned = self.keymap.gesture(scope, gesture).is_some();
-                trailing = trailing
-                    .child(crate::ui::shortcuts::gesture_badge(
-                        &hint, assigned, false, t,
-                    ))
-                    .child(chevron(selected, a, t));
-            }
-            Item::AssignGesture(action) => {
-                let current = matches!(
-                    page,
-                    Page::Gesture(scope, gesture) if self.keymap.gesture(scope, gesture) == action
-                );
-                if current && !hint.is_empty() {
-                    trailing =
-                        trailing.child(crate::ui::shortcuts::gesture_badge(&hint, true, true, t));
-                }
-            }
-            Item::Scheme(scheme) => {
-                if scheme == self.keymap.scheme() && !hint.is_empty() {
-                    trailing = trailing
-                        .child(
-                            kit::badge_pill(hint.clone(), true, t)
-                                .when(selected, |d| d.bg(t.surface)),
-                        )
-                        .child(kit::icons::render(Glyph::Check, IconSize::Sm, t.accent, t));
-                }
-            }
-            Item::Decode(_) => {
-                if toggled_on && !hint.is_empty() {
-                    trailing = trailing
-                        .child(
-                            kit::badge_pill(hint.clone(), true, t)
-                                .when(selected, |d| d.bg(t.surface)),
-                        )
-                        .child(kit::icons::render(Glyph::Check, IconSize::Sm, t.accent, t));
-                }
-            }
-            Item::Adjust(_) => {
-                if !hint.is_empty() {
-                    trailing = trailing.child(
-                        kit::badge(
-                            hint.clone(),
-                            if selected {
-                                BadgeTone::Accent
-                            } else {
-                                BadgeTone::Neutral
-                            },
-                            t,
-                        )
-                        .when(selected, |d| d.bg(t.surface)),
-                    );
-                }
-            }
-            Item::Page(Page::Schemes) => {
-                if !hint.is_empty() {
-                    trailing = trailing.child(
-                        kit::badge(hint.clone(), BadgeTone::Neutral, t)
-                            .when(selected, |d| d.bg(t.surface)),
-                    );
-                }
-                trailing = trailing.child(chevron(selected, a, t));
-            }
-            Item::Page(_) => {
-                trailing = trailing.child(chevron(selected, a, t));
-            }
-            _ => {
-                if subtitle.is_none() && !hint.is_empty() && hint.as_ref() != "›" {
-                    trailing = trailing.child(
-                        div()
-                            .max_w(px(180.))
-                            .truncate()
-                            .text_size(t.text_xs)
-                            .text_color(if selected { t.text_muted } else { t.text_dim })
-                            .child(hint.clone()),
-                    );
-                }
-            }
-        }
-
-        let leading_swatch = (result.item == Item::Adjust(kit::Change::Theme)).then(|| {
-            let info = a.theme_info();
-            kit::theme_swatch(info.window, info.accent, selected, t)
-        });
-        let row_min_h = px((f32::from(t.row_h) + 6.).round());
 
         // Only real switches publish a toggle value. A highlighted command
         // remains an invocable button on Windows, independent of its focus.
         button
-            .when_some(state.selected, |v, on| {
-                v.aria_toggled(on.into())
-                    .when(on && !selected, |v| v.bg(t.selected))
-            })
-            .when(show_aria_hint, |v| v.aria_description(hint.clone()))
+            .when_some(state.selected, |v, on| v.aria_toggled(on.into()))
+            .when(!hint.is_empty(), |v| v.aria_description(hint.clone()))
             .relative()
             .w_full()
             .flex_none()
             .min_w_0()
-            .min_h(row_min_h)
-            .px(px(10.))
-            .py(px(6.))
+            .min_h(row_height(t))
+            .px(px(16.))
+            .py(px(5.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .rounded(t.r_sm)
-            .border_1()
-            .border_color(if selected { t.accent } else { rgba(0) })
+            .gap(px(12.))
+            .text_size(t.text_md)
+            .text_color(if enabled { t.text } else { t.text_dim })
             .when(selected, |v| v.bg(t.selected))
             .when(!enabled, |v| v.opacity(0.55).cursor_default())
-            .text_color(if enabled { t.text } else { t.text_dim })
             .child(
-                div()
+                kit::vstack(2.)
                     .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(t.sp_2)
-                    .when_some(leading_swatch, |d, swatch| d.child(swatch))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                kit::ellipsis_text(name)
-                                    .w_full()
-                                    .text_size(t.text_md)
-                                    .text_color(if enabled { t.text } else { t.text_dim }),
-                            )
-                            .when_some(subtitle, |d, sub| {
-                                d.child(
-                                    kit::ellipsis_text(sub)
-                                        .w_full()
-                                        .text_size(t.text_xs)
-                                        .text_color(t.text_dim),
-                                )
-                            }),
-                    ),
+                    .min_w(relative(0.45))
+                    .child(kit::ellipsis_text(name).w_full())
+                    .when(!enabled && !hint.is_empty(), |v| {
+                        v.child(
+                            kit::ellipsis_text(hint)
+                                .w_full()
+                                .text_size(t.text_xs)
+                                .text_color(t.text_dim),
+                        )
+                    }),
             )
-            .child(trailing)
+            .children(value)
+            .when(chosen, |v| {
+                v.child(kit::icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+            })
+            .when(matches!(result.item, Item::Page(_)), |v| {
+                v.child(kit::menu_arrow(false, t))
+            })
+            .when(selected, |v| v.child(kit::active_accent_bar(t)))
             .into_any_element()
     }
 
@@ -429,9 +267,23 @@ impl Desktop {
                 "更改只影响本窗口。播放时可查看速度、音频、视频解码与色彩设置。",
                 "This window only. Playback adds speed, audio, video decoding and color settings.",
             ),
-            Page::Account => return None,
+            Page::Account => {
+                return Some(crate::ui::account::notice(
+                    self.mode,
+                    a.english(),
+                    &self.diagnostics,
+                ));
+            }
             #[cfg(feature = "devtools")]
-            Page::AccountTrial => return None,
+            Page::AccountTrial => {
+                let trial = panel.nav.trial.as_ref()?;
+                let profile = self.profile.as_ref()?;
+                return (self
+                    .palette_menu(cx)
+                    .permits(Item::Page(Page::AccountTrial))
+                    && trial.owns(profile.profile_id(), profile.session_id()))
+                .then(|| trial.summary(a.english(), std::time::Instant::now()));
+            }
             Page::Decode => return Some(self.decode_tip()),
             Page::Color => a.label(
                 "仅对当前视频轨道生效。点按滑轨或用左右键微调，按住 Shift 每次调整 10。",
@@ -475,264 +327,171 @@ impl Desktop {
         Some(text.to_owned())
     }
 
-    fn page_tip_section(
-        &self,
-        panel: &Palette,
-        short: bool,
-        a: Appearance,
-        t: kit::ThemeTokens,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        match panel.page {
-            Page::Account => Some(
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(2.))
-                    .child(crate::ui::account::notice_card(
-                        self.mode,
-                        a,
-                        &self.diagnostics,
-                        short,
-                    ))
-                    .into_any_element(),
-            ),
-            #[cfg(feature = "devtools")]
-            Page::AccountTrial => {
-                let trial = panel.nav.trial.as_ref()?;
-                let profile = self.profile.as_ref()?;
-                (self
-                    .palette_menu(cx)
-                    .permits(Item::Page(Page::AccountTrial))
-                    && trial.owns(profile.profile_id(), profile.session_id()))
-                .then(|| {
-                    div()
-                        .flex_none()
-                        .px(px(10.))
-                        .pt(px(8.))
-                        .pb(px(2.))
-                        .child(crate::ui::account::trial::summary_card(
-                            trial,
-                            a,
-                            std::time::Instant::now(),
-                            short,
-                        ))
-                        .into_any_element()
-                })
-            }
-            _ => self.page_tip(panel, cx).map(|tip| {
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(2.))
-                    .child(
+    /// One row holds the search, the title and the way out.
+    fn palette_header(&self, panel: &Palette, cx: &Context<Self>) -> Div {
+        let a = self.appearance;
+        let t = a.tokens();
+        // Nested pages lead back from the title. The first page closes.
+        let closing = panel.nav.history.is_empty();
+        let origin = panel.back.clone();
+        let back = command_button(
+            "palette-back",
+            if closing {
+                a.label("关闭", "Close")
+            } else {
+                a.label("返回", "Back")
+            },
+            &panel.back,
+            cx,
+            move |view, window, cx| view.back_palette(&origin, window, cx),
+        );
+        let (before, after) = if closing {
+            let close = kit::style_icon_button(back, Glyph::Close, false, false, false, t);
+            (None, Some(close))
+        } else {
+            (Some(kit::style_back_button(back, t)), None)
+        };
+        let field = |placeholder| {
+            let field = panel.field.read(cx);
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .when(field.draft.text.is_empty(), |v| {
+                    v.child(
                         div()
-                            .w_full()
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(t.r_sm)
-                            .bg(t.bg)
-                            .border_1()
-                            .border_color(t.line)
-                            .child(
-                                div()
-                                    .id("palette-tip")
-                                    .role(Role::Label)
-                                    .aria_value(tip.clone())
-                                    .text_size(t.text_xs)
-                                    .line_height(relative(1.45))
-                                    .text_color(t.text_muted)
-                                    .when(short, |v| v.truncate())
-                                    .child(tip),
-                            ),
+                            .absolute()
+                            .left(px(3.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_color(t.text_dim)
+                            .child(placeholder),
                     )
-                    .into_any_element()
-            }),
+                })
+                .child(panel.field.clone())
+        };
+        let header = div()
+            .w_full()
+            .flex_none()
+            .py(px(10.))
+            .pl(px(if closing { 16. } else { 8. }))
+            .pr(px(if closing { 8. } else { 16. }))
+            .flex()
+            .items_center()
+            .gap(t.sp_2)
+            .border_b_1()
+            .border_color(t.line)
+            .children(before);
+        if panel.page == Page::Commands {
+            header
+                .child(kit::icons::muted(Glyph::Search, IconSize::Md, t))
+                .child(field(
+                    a.label("搜索命令和设置", "Search commands and settings"),
+                ))
+        } else {
+            header
+                .child(
+                    kit::ellipsis_text(panel.page.title(a))
+                        .flex_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(t.text_lg),
+                )
+                .child(
+                    kit::hstack(6.)
+                        .flex_none()
+                        .w(px((200. * t.ui_scale).round()))
+                        .max_w(relative(0.45))
+                        .h(t.control_h_md)
+                        .px(px(8.))
+                        .rounded(t.r_sm)
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line_strong)
+                        .child(kit::icons::muted(Glyph::Search, IconSize::Sm, t))
+                        .child(field(a.label("搜索", "Search"))),
+                )
         }
+        .children(after)
     }
 
     fn palette_content(&self, panel: &Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
         let a = self.appearance;
         let t = a.tokens();
-        let closing = panel.nav.history.is_empty();
-        let back_label = if closing {
-            a.label("关闭", "Close")
-        } else {
-            a.label("返回", "Back")
-        };
-        let origin = panel.back.clone();
-        let back = kit::style_button(
-            command_button(
-                "palette-back",
-                back_label,
-                &panel.back,
-                cx,
-                move |view, window, cx| view.back_palette(&origin, window, cx),
-            ),
-            ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Xs),
-            t,
-        )
-        .border_color(t.line)
-        .when(closing, |b| {
-            b.child(kit::icon_on_ghost(
-                Glyph::Close,
-                IconSize::Sm,
-                t.text_dim,
-                t,
-            ))
-        })
-        .child(back_label);
-
         let search = panel.field.read(cx).focus.is_focused(window);
         let short = f32::from(window.viewport_size().height) < 360.;
         let first = self.first_row(panel);
         let status = panel
             .status
             .or((!panel.invalid && panel.rows.is_empty())
-                .then_some(a.label("没有匹配的命令", "No matching commands")))
+                .then_some(a.label("没有找到", "No results")))
             .or_else(|| self.video_status(panel));
         let status_tone = if panel.status.is_some() {
             BannerTone::Accent
         } else {
             BannerTone::Info
         };
-        let count_badge = (!panel.invalid).then(|| {
-            if a.english() {
-                format!("{}", panel.rows.len())
-            } else {
-                format!("{} 项", panel.rows.len())
-            }
-        });
-        let parent_crumb = panel.nav.history.last().map(|entry| entry.page.title(a));
-        let search_glyph = if panel.page == Page::Commands {
-            Glyph::Command
-        } else {
-            Glyph::Search
-        };
-        let search_glyph_size = if panel.page == Page::Commands {
-            IconSize::Md
-        } else {
-            IconSize::Sm
-        };
-        let footer_context = match panel.page {
-            Page::Commands
-            | Page::Schemes
-            | Page::Keys(_)
-            | Page::Gesture(..)
-            | Page::Editor(..) => Some(scheme_name(self.keymap.scheme()).to_owned()),
-            Page::Appearance => Some(a.theme_info().display_name(a.english()).to_owned()),
-            _ => None,
-        };
+        // Headings only guide browsing. A search has its own order.
+        let browsing = panel.query.trim().is_empty();
+        let mut above = None;
+        let rows: Vec<_> = panel
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let heading = browsing
+                    .then(|| section(panel.page, row.result.item, a))
+                    .flatten()
+                    .filter(|heading| above.replace(*heading) != Some(*heading));
+                let selected = (search && Some(i) == first) || row.focus.is_focused(window);
+                // The scroll handle counts these wrappers, one for each row.
+                div()
+                    .w_full()
+                    .flex_none()
+                    .when_some(heading, |v, heading| {
+                        v.child(
+                            kit::section_label(heading, t)
+                                .px(px(16.))
+                                .pt(px(if i == 0 { 6. } else { 14. }))
+                                .pb(px(4.)),
+                        )
+                    })
+                    .child(self.palette_row(panel.page, row, i, selected, cx))
+            })
+            .collect();
 
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_shrink_1()
             .min_h_0()
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .bg(t.bg)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .px(px(12.))
-                    .pt(px(9.))
-                    .pb(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(t.sp_2)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().size(px(6.)).flex_none().bg(t.accent))
-                                    .when_some(parent_crumb, |d, parent| {
-                                        d.child(
-                                            kit::ellipsis_text(parent)
-                                                .flex_shrink_1()
-                                                .max_w(px(130.))
-                                                .text_size(t.text_sm)
-                                                .text_color(t.text_dim),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(t.text_xs)
-                                                .text_color(t.text_faint)
-                                                .child("/"),
-                                        )
-                                    })
-                                    .child(
-                                        kit::ellipsis_text(panel.page.title(a))
-                                            .flex_1()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_size(t.text_md)
-                                            .text_color(t.text),
-                                    ),
-                            )
-                            .child(
-                                kit::hstack(6.)
-                                    .flex_none()
-                                    .when_some(count_badge, |d, label| {
-                                        d.child(kit::badge(label, BadgeTone::Muted, t))
-                                    })
-                                    .child(back),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_start()
-                            .gap(t.sp_2)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .h(t.control_h_md + px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(kit::icons::render(
-                                        search_glyph,
-                                        search_glyph_size,
-                                        if search { t.accent } else { t.text_dim },
-                                        t,
-                                    )),
-                            )
-                            .child(div().flex_1().min_w_0().child(panel.field.clone())),
-                    ),
-            )
-            .when(panel.page == Page::Schemes && !short, |v| {
+            .child(self.palette_header(panel, cx))
+            .when_some(self.page_tip(panel, cx), |v, tip| {
                 v.child(
                     div()
+                        .id("palette-tip")
+                        .role(Role::Label)
+                        .aria_value(tip.clone())
                         .flex_none()
-                        .px(px(10.))
-                        .pt(px(8.))
-                        .child(crate::ui::shortcuts::scheme_strip(self.keymap.scheme(), t)),
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .pb(px(2.))
+                        .text_size(t.text_sm)
+                        .line_height(relative(1.5))
+                        .text_color(t.text_dim)
+                        .when(short, |v| v.truncate())
+                        .child(tip),
                 )
-            })
-            .when_some(self.page_tip_section(panel, short, a, t, cx), |v, tip| {
-                v.child(tip)
             })
             .when_some(status, |v, text| {
                 v.child(
                     div()
                         .flex_none()
-                        .px(px(10.))
-                        .pt(px(6.))
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .pb(px(2.))
                         .child(kit::status_banner("palette-status", text, status_tone, t)),
                 )
             })
@@ -740,58 +499,15 @@ impl Desktop {
                 div()
                     .id("palette-results")
                     .w_full()
-                    .flex_1()
+                    .flex_shrink_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&panel.scroll)
-                    .p(px(6.))
-                    .pb(px(8.))
+                    .py(px(6.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .children(panel.rows.iter().enumerate().map(|(i, row)| {
-                        let selected = (search && Some(i) == first) || row.focus.is_focused(window);
-                        self.palette_row(panel.page, row, i, selected, cx)
-                    })),
+                    .children(rows),
             )
-            .when(!short, |v| {
-                v.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(t.bg)
-                        .border_t_1()
-                        .border_color(t.line)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(t.sp_2)
-                        .child(
-                            kit::hstack(10.)
-                                .child(kit::keycap_hint("↑↓", a.label("选择", "Select"), t))
-                                .child(if panel.page == Page::Color {
-                                    kit::keycap_hint("←→", a.label("微调", "Adjust"), t)
-                                } else {
-                                    kit::keycap_hint("↵", a.label("执行", "Run"), t)
-                                })
-                                .child(kit::keycap_hint("Tab", a.label("切换", "Next"), t))
-                                .child(kit::keycap_hint("Esc", back_label, t)),
-                        )
-                        .when_some(footer_context, |d, ctx| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(a.mono())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
-                                    .whitespace_nowrap()
-                                    .child(ctx),
-                            )
-                        }),
-                )
-            })
             .into_any_element()
     }
 
@@ -821,8 +537,9 @@ impl Desktop {
         };
         let margin = 12.;
         let top = (avail_h * 0.08).clamp(margin, 56.);
-        let width = (avail_w - 2. * margin).clamp(1., (560. * scale).round());
-        let height = (avail_h - top - margin).clamp(1., (440. * scale).round());
+        let wide = if panel.prompt.is_some() { 480. } else { 560. };
+        let width = (avail_w - 2. * margin).clamp(1., (wide * scale).round());
+        let height = (avail_h - top - margin).clamp(1., (520. * scale).round());
         let origin = panel.back.clone();
         let (title, content) = match &panel.prompt {
             Some(prompt) => (prompt.title.to_owned(), self.prompt_content(prompt, cx)),
@@ -834,6 +551,7 @@ impl Desktop {
             .inset_0()
             .flex()
             .justify_center()
+            .items_start()
             .pt(px(top))
             .pb(px(margin))
             .px(px(margin))
@@ -870,46 +588,5 @@ impl Desktop {
                     .text_color(t.text)
                     .child(content),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shortcut_hint_splits_keycaps_from_navigation_and_extension_notes() {
-        assert_eq!(split_shortcut_hint("⌘O"), (vec!["⌘O".to_owned()], None));
-        assert_eq!(
-            split_shortcut_hint("Space · K"),
-            (vec!["Space".to_owned(), "K".to_owned()], None)
-        );
-        assert_eq!(
-            split_shortcut_hint("原 TAB 用于导航"),
-            (Vec::<String>::new(), Some("原 TAB 用于导航".to_owned()))
-        );
-        assert_eq!(
-            split_shortcut_hint("⌘B · TAB now navigates"),
-            (vec!["⌘B".to_owned()], Some("TAB now navigates".to_owned()))
-        );
-        assert_eq!(
-            split_shortcut_hint("快捷键待确认"),
-            (Vec::<String>::new(), Some("快捷键待确认".to_owned()))
-        );
-        assert_eq!(split_shortcut_hint(""), (Vec::<String>::new(), None));
-    }
-
-    #[test]
-    fn local_recording_badge_never_collides_with_account_notice_regex() {
-        for english in [false, true] {
-            let mut a = Appearance::default();
-            if english {
-                a.apply(kit::Change::Language);
-            }
-            let badge = category_badge(Item::LocalRecording(true), a);
-            assert!(!badge.contains("本机诊断"));
-            assert!(!badge.contains("使用统计"));
-            assert!(!badge.contains("自动错误摘要"));
-        }
     }
 }

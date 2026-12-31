@@ -28,7 +28,6 @@ pub enum ButtonVariant {
     Ghost,
     Danger,
     Chip,
-    Pill,
 }
 
 /// Height and padding scale aligned with [`ThemeTokens`] control metrics.
@@ -45,7 +44,6 @@ pub struct ButtonStyle {
     pub variant: ButtonVariant,
     pub size: ButtonSize,
     pub selected: bool,
-    pub accent_when_selected: bool,
     pub disabled: bool,
     pub busy: bool,
 }
@@ -56,7 +54,6 @@ impl ButtonStyle {
             variant,
             size,
             selected: false,
-            accent_when_selected: false,
             disabled: false,
             busy: false,
         }
@@ -64,11 +61,6 @@ impl ButtonStyle {
 
     pub const fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
-        self
-    }
-
-    pub const fn accent_when_selected(mut self, accent: bool) -> Self {
-        self.accent_when_selected = accent;
         self
     }
 
@@ -144,17 +136,15 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
         ButtonSize::Md => (t.control_h_md, t.sp_3, t.text_md, t.r_md),
     };
     let radius = match style.variant {
-        ButtonVariant::Pill => t.r_pill,
         ButtonVariant::Ghost | ButtonVariant::Chip => t.r_sm,
         ButtonVariant::Primary | ButtonVariant::Secondary | ButtonVariant::Danger => default_radius,
     };
     let pad_x = match style.variant {
-        ButtonVariant::Pill => px(10.),
         ButtonVariant::Ghost => px(6.),
         _ => pad_x,
     };
     let gap = match style.variant {
-        ButtonVariant::Chip | ButtonVariant::Pill => px(5.),
+        ButtonVariant::Chip => px(5.),
         _ => px(6.),
     };
 
@@ -183,13 +173,9 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
                     .active(|s| s.opacity(0.85))
                     .focus_visible(move |s| s.border_color(t.text))
             }),
-        ButtonVariant::Secondary => base
+        ButtonVariant::Secondary | ButtonVariant::Chip => base
             .bg(if selected { t.selected } else { t.surface })
-            .border_color(if selected && style.accent_when_selected {
-                t.accent
-            } else {
-                t.line_strong
-            })
+            .border_color(t.line_strong)
             .text_color(if selected { t.text } else { t.text_muted })
             .when(enabled, |d| {
                 d.cursor_pointer()
@@ -199,27 +185,19 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
                     .active(move |s| s.bg(t.selected))
                     .focus_visible(move |s| s.border_color(t.accent))
             }),
-        ButtonVariant::Ghost => {
-            let fg = if selected && style.accent_when_selected {
-                t.accent
-            } else if selected {
-                t.text
-            } else {
-                t.text_dim
-            };
-            base.border_color(rgba(0))
-                .when(selected, |d| d.bg(t.selected))
-                .text_color(fg)
-                .when(enabled, |d| {
-                    d.group(GHOST_GROUP)
-                        .cursor_pointer()
-                        .when(!selected, |d| {
-                            d.hover(move |s| s.bg(t.hover).text_color(t.text))
-                        })
-                        .active(move |s| s.bg(t.selected))
-                        .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
-                })
-        }
+        ButtonVariant::Ghost => base
+            .border_color(rgba(0))
+            .when(selected, |d| d.bg(t.selected))
+            .text_color(if selected { t.text } else { t.text_dim })
+            .when(enabled, |d| {
+                d.group(GHOST_GROUP)
+                    .cursor_pointer()
+                    .when(!selected, |d| {
+                        d.hover(move |s| s.bg(t.hover).text_color(t.text))
+                    })
+                    .active(move |s| s.bg(t.selected))
+                    .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
+            }),
         ButtonVariant::Danger => base
             .bg(if selected { t.danger_tint } else { t.bg })
             .border_color(t.danger)
@@ -230,26 +208,6 @@ pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> St
                     .hover(move |s| s.bg(t.danger).text_color(t.bg))
                     .active(|s| s.opacity(0.85))
                     .focus_visible(move |s| s.border_color(t.text))
-            }),
-        ButtonVariant::Chip => base
-            .bg(if selected { t.selected } else { t.surface })
-            .border_color(if selected { t.accent } else { t.line_strong })
-            .text_color(if selected { t.text } else { t.text_muted })
-            .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(t.hover).text_color(t.text))
-                    .active(move |s| s.bg(t.selected))
-                    .focus_visible(move |s| s.border_color(t.accent))
-            }),
-        ButtonVariant::Pill => base
-            .bg(if selected { t.accent_tint } else { t.surface })
-            .border_color(if selected { t.accent } else { t.line_strong })
-            .text_color(if selected { t.accent } else { t.text_muted })
-            .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(t.hover).text_color(t.text))
-                    .active(move |s| s.bg(t.selected))
-                    .focus_visible(move |s| s.border_color(t.accent))
             }),
     };
 
@@ -268,7 +226,6 @@ pub fn style_icon_button(
     glyph: Glyph,
     compact: bool,
     selected: bool,
-    accent_when_selected: bool,
     disabled: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
@@ -278,13 +235,7 @@ pub fn style_icon_button(
     } else {
         (t.control_h_md, IconSize::Md)
     };
-    let fg = if selected && accent_when_selected {
-        t.accent
-    } else if selected {
-        t.text
-    } else {
-        t.text_dim
-    };
+    let fg = if selected { t.text } else { t.text_dim };
     el.flex_none()
         .h(h)
         .min_w(h)
@@ -313,11 +264,53 @@ pub fn style_icon_button(
         )
 }
 
+/// Decorates an existing `Stateful<Div>` as the button before a title that
+/// leads back to the page above.
+pub fn style_back_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+    style_button(
+        el,
+        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Md),
+        t,
+    )
+    .w(t.control_h_md)
+    .px_0()
+    .justify_center()
+    .text_size(px((f32::from(t.text_lg) * 1.35).round()))
+    .child("‹")
+}
+
+/// Decorates an existing `Stateful<Div>` as a title bar icon button. An open
+/// panel is already on screen, so the button marks it by ink alone.
+pub fn style_title_button(
+    el: Stateful<Div>,
+    glyph: Glyph,
+    open: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let ink = if open { t.text } else { t.text_dim };
+    el.flex_none()
+        .size(t.control_h_sm)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.r_sm)
+        .border_1()
+        .border_color(rgba(0))
+        .group(GHOST_GROUP)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.hover))
+        .active(move |s| s.bg(t.selected))
+        .focus_visible(move |s| s.border_color(t.accent))
+        .child(
+            icons::render(glyph, IconSize::Md, ink, t)
+                .group_hover(GHOST_GROUP, move |s| s.text_color(t.text)),
+        )
+}
+
 /// Decorates an existing `Stateful<Div>` as a monospace ghost text button (e.g. `1.00×`, `1:1`).
 pub fn style_mono_button(
     el: Stateful<Div>,
     selected: bool,
-    accent_when_selected: bool,
     disabled: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
@@ -325,7 +318,6 @@ pub fn style_mono_button(
         el,
         ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm)
             .selected(selected)
-            .accent_when_selected(accent_when_selected)
             .disabled(disabled),
         t,
     )
@@ -342,22 +334,6 @@ pub fn style_chip_button(
     style_button(
         el,
         ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Sm)
-            .selected(active)
-            .disabled(disabled),
-        t,
-    )
-}
-
-/// Decorates an existing `Stateful<Div>` as a rounded pill button.
-pub fn style_pill_button(
-    el: Stateful<Div>,
-    active: bool,
-    disabled: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    style_button(
-        el,
-        ButtonStyle::new(ButtonVariant::Pill, ButtonSize::Sm)
             .selected(active)
             .disabled(disabled),
         t,
@@ -394,7 +370,6 @@ pub struct Button {
     trailing: Option<Glyph>,
     mono: bool,
     selected: bool,
-    accent_when_selected: bool,
     disabled: bool,
     busy: bool,
     style: StyleRefinement,
@@ -438,7 +413,6 @@ impl Button {
             trailing: None,
             mono: false,
             selected: false,
-            accent_when_selected: false,
             disabled: false,
             busy: false,
             style: StyleRefinement::default(),
@@ -496,15 +470,6 @@ impl Button {
         t: ThemeTokens,
     ) -> Self {
         Self::text(id, label, ButtonVariant::Chip, ButtonSize::Sm, t).selected(active)
-    }
-
-    pub fn pill(
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        active: bool,
-        t: ThemeTokens,
-    ) -> Self {
-        Self::text(id, label, ButtonVariant::Pill, ButtonSize::Sm, t).selected(active)
     }
 
     /// Monospace ghost text button (`1.00×`, `1:1`).
@@ -625,11 +590,6 @@ impl Button {
         self
     }
 
-    pub fn accent_when_selected(mut self, accent: bool) -> Self {
-        self.accent_when_selected = accent;
-        self
-    }
-
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -739,19 +699,10 @@ impl Button {
             ButtonVariant::Primary => t.on_accent,
             ButtonVariant::Danger => t.danger,
             ButtonVariant::Ghost => {
-                if self.selected && self.accent_when_selected {
-                    t.accent
-                } else if self.selected {
+                if self.selected {
                     t.text
                 } else {
                     t.text_dim
-                }
-            }
-            ButtonVariant::Pill => {
-                if self.selected {
-                    t.accent
-                } else {
-                    t.text_muted
                 }
             }
             ButtonVariant::Secondary | ButtonVariant::Chip => {
@@ -776,7 +727,6 @@ impl Button {
                         variant,
                         size,
                         selected: self.selected,
-                        accent_when_selected: self.accent_when_selected,
                         disabled: self.disabled,
                         busy: self.busy,
                     },
@@ -799,15 +749,9 @@ impl Button {
                         d.child(icons::render(g, icon_sz, fg, t))
                     })
             }
-            Face::Icon { glyph, compact } => style_icon_button(
-                base,
-                glyph,
-                compact,
-                self.selected,
-                self.accent_when_selected,
-                !enabled,
-                t,
-            ),
+            Face::Icon { glyph, compact } => {
+                style_icon_button(base, glyph, compact, self.selected, !enabled, t)
+            }
             Face::Surface { hover, active } => base
                 .when(self.selected, |d| d.bg(t.selected))
                 .when(enabled, |d| {
@@ -975,7 +919,6 @@ mod tests {
                 ButtonVariant::Ghost,
                 ButtonVariant::Danger,
                 ButtonVariant::Chip,
-                ButtonVariant::Pill,
             ] {
                 for size in [ButtonSize::Xs, ButtonSize::Sm, ButtonSize::Md] {
                     let mut el = style_button(div().id("v"), ButtonStyle::new(variant, size), t);
@@ -990,10 +933,9 @@ mod tests {
             assert_eq!(primary.style().background, Some(t.accent.into()));
             assert_eq!(primary.style().text.color, Some(t.on_accent.into()));
 
-            let mut icon =
-                style_icon_button(div().id("ico"), Glyph::Play, false, true, true, false, t);
+            let mut icon = style_icon_button(div().id("ico"), Glyph::Play, false, true, false, t);
             assert_eq!(icon.style().background, Some(t.selected.into()));
-            assert_eq!(icon.style().text.color, Some(t.accent.into()));
+            assert_eq!(icon.style().text.color, Some(t.text.into()));
         }
     }
 }

@@ -14,8 +14,9 @@ use kit::{Glyph, ThemeTokens, icons};
 
 /// AppKit's own spacing between the last light and the first control.
 const LIGHTS_GAP: f32 = 12.;
-/// macOS moves the window lights out of the content in fullscreen.
-const FULLSCREEN_INSET: f32 = 8.;
+/// The end of a bar without window lights: other systems, and macOS in
+/// fullscreen.
+const EDGE: f32 = 8.;
 /// Windows 11 compact caption cells.
 const CAPTION_WIDTH: f32 = 40.;
 const CAPTION_ICON: f32 = 11.;
@@ -91,9 +92,11 @@ impl Desktop {
             cx,
             |view, window, cx| view.begin_palette(true, window, cx),
         );
-        kit::style_icon_button(button, Glyph::Settings, false, open, false, false, t).tooltip(
-            kit::tooltip_view(t, label, self.key_hint(ShortcutCommand::OpenSettings)),
-        )
+        kit::style_title_button(button, Glyph::Settings, open, t).tooltip(kit::tooltip_view(
+            t,
+            label,
+            self.key_hint(ShortcutCommand::OpenSettings),
+        ))
     }
 
     pub(super) fn render_titlebar(
@@ -192,11 +195,11 @@ impl Desktop {
                 .child(if narrow { short } else { full })
         });
 
+        native::align_lights(window, f32::from(t.titlebar_h));
         let light = native::next_light(window);
         let inset = match light {
             Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,
-            None if platform::IS_MACOS => FULLSCREEN_INSET,
-            None => platform::TITLE_INSET,
+            None => EDGE,
         };
         div()
             .id("titlebar")
@@ -208,11 +211,19 @@ impl Desktop {
             .items_center()
             .gap(px(4.))
             .pl(px(inset))
-            .when(!platform::DRAWS_CAPTION, |v| v.pr(px(8.)))
+            .when(!platform::DRAWS_CAPTION, |v| v.pr(px(EDGE)))
             .bg(bar_bg)
-            .border_b_1()
-            .border_color(t.line)
             .overflow_hidden()
+            // Laid over the bar: a border would push every control off centre.
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(t.line),
+            )
             // macOS reaches commands from the keyboard, so its corner holds
             // only the window lights.
             .when(!platform::IS_MACOS, |v| v.child(self.menu_button(cx)))

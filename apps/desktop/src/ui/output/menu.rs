@@ -13,14 +13,24 @@ pub(super) enum Row {
     Buttons(Vec<Item>),
 }
 
-pub(super) fn device_name(device: &OutputDevice, a: Appearance) -> String {
+pub(super) fn device_label(device: &OutputDevice, a: Appearance) -> String {
     let index = device.choice.index;
     if index == 0 {
         a.label("自动选择", "Automatic").into()
     } else if device.label.is_empty() {
         format!("{} {index}", a.label("音频设备", "Audio device"))
     } else {
-        format!("{index} · {}", device.label)
+        device.label.clone()
+    }
+}
+
+/// Two devices may share a label, so the list numbers them.
+pub(super) fn device_name(device: &OutputDevice, a: Appearance) -> String {
+    let label = device_label(device, a);
+    if device.choice.index == 0 || device.label.is_empty() {
+        label
+    } else {
+        format!("{} · {label}", device.choice.index)
     }
 }
 

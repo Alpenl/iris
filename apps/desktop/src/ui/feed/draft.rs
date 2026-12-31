@@ -3,10 +3,7 @@
 use super::Desktop;
 use crate::ui::{
     input::{Purpose, SingleLine},
-    kit::{
-        self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button,
-        icons,
-    },
+    kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, command_button},
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Window, div, prelude::*,
@@ -36,14 +33,8 @@ impl Editor {
         let button = |handle: &FocusHandle,
                       id: &'static str,
                       label: &'static str,
-                      variant: ButtonVariant,
-                      glyph: Glyph| {
+                      variant: ButtonVariant| {
             let origin = handle.clone();
-            let icon_color = if variant == ButtonVariant::Primary {
-                t.on_accent
-            } else {
-                t.text_dim
-            };
             kit::style_button(
                 command_button(id, label, handle, cx, move |host, window, cx| {
                     host.finish_feed_draft(&origin, window, cx);
@@ -51,7 +42,6 @@ impl Editor {
                 ButtonStyle::new(variant, ButtonSize::Md),
                 t,
             )
-            .child(icons::render(glyph, IconSize::Sm, icon_color, t))
             .child(label)
         };
         kit::modal_backdrop("feed-draft-backdrop", px(0.), t)
@@ -70,34 +60,14 @@ impl Editor {
                 .font_family(t.font_ui)
                 .text_size(t.text_md)
                 .text_color(t.text)
-                .child(kit::modal_header(
-                    title,
-                    None,
-                    Some(kit::keycap("Esc", t).into_any_element()),
-                    t,
-                ))
+                .child(kit::modal_header(None, title, None, None, t))
                 .child(
-                    div()
-                        .id("feed-draft-body")
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(14.))
-                        .flex()
-                        .flex_col()
-                        .gap(t.sp_3)
+                    kit::modal_body("feed-draft-body", None, t)
                         .child(
                             div()
                                 .w_full()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(t.r_sm)
-                                .bg(t.bg)
-                                .border_1()
-                                .border_color(t.line)
                                 .text_size(t.text_sm)
-                                .line_height(relative(1.4))
+                                .line_height(relative(1.5))
                                 .text_color(t.text_dim)
                                 .child(a.label(
                                     "草稿只在本窗口的当前视图中保留。移除此行或关闭窗口会清除草稿。清空文字后保留可删除草稿。",
@@ -109,18 +79,16 @@ impl Editor {
                 .child(
                     kit::modal_footer(t)
                         .child(button(
-                            &self.keep,
-                            "feed-draft-keep",
-                            a.label("保留草稿", "Keep draft"),
-                            ButtonVariant::Primary,
-                            Glyph::Check,
-                        ))
-                        .child(button(
                             &self.discard,
                             "feed-draft-discard",
                             a.label("放弃本次修改", "Discard changes"),
                             ButtonVariant::Secondary,
-                            Glyph::Close,
+                        ))
+                        .child(button(
+                            &self.keep,
+                            "feed-draft-keep",
+                            a.label("保留草稿", "Keep draft"),
+                            ButtonVariant::Primary,
                         )),
                 ),
             )
@@ -235,7 +203,7 @@ impl Desktop {
         }
         match key.key.as_str() {
             "tab" | "f6" => {
-                let chain = [&editor.focus, &editor.keep, &editor.discard];
+                let chain = [&editor.focus, &editor.discard, &editor.keep];
                 let index = chain
                     .iter()
                     .position(|handle| handle.is_focused(window))

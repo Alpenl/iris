@@ -157,8 +157,8 @@ mod tests {
         let after = batch(&["a.jpg", "b.mp4", "a.jpg"]);
         let next = source(&after, &browser).unwrap();
         assert_eq!(
-            rows.replace(next.rows, None, true, 56. + 9.),
-            Some(112. + 9.)
+            rows.replace(next.rows, None, true, 48. + 9.),
+            Some(96. + 9.)
         );
         let row = rows.selected().unwrap();
         assert_eq!(row.slot, 3);
@@ -233,9 +233,9 @@ mod tests {
         let mut rows = Rows::default();
         rows.replace(input.rows, batch.start_row(), false, 0.)
             .unwrap();
-        assert_eq!(rows.navigate("pagedown", 431.), Some(6));
-        assert_eq!(rows.navigate("pageup", 431.), Some(0));
-        assert_eq!(rows.navigate("down", 431.), Some(1));
+        assert_eq!(rows.navigate("pagedown", 375.), Some(6));
+        assert_eq!(rows.navigate("pageup", 375.), Some(0));
+        assert_eq!(rows.navigate("down", 375.), Some(1));
         let first = rows.selected().unwrap();
         assert_eq!((first.slot, first.id), (1, 2));
         assert_eq!(rows.toggle_density(0.), 0.);
@@ -244,15 +244,15 @@ mod tests {
         assert_eq!(rows.filter_to(Filter::Photos, 0.), 0.);
         assert_eq!(rows.len(), 397);
         assert_eq!(rows.selected(), Some(first));
-        assert_eq!(rows.navigate("end", 431.), Some(396));
+        assert_eq!(rows.navigate("end", 375.), Some(396));
         assert_eq!(rows.selected().unwrap().slot, 397);
-        assert_eq!(rows.navigate("up", 431.), Some(395));
+        assert_eq!(rows.navigate("up", 375.), Some(395));
         assert_eq!(rows.selected().unwrap().id, 397);
         assert_eq!(batch.start_row(), Some(0));
         batch.select_media(rows.selected().unwrap().slot).unwrap();
         rows.follow(batch.start_row());
         assert_eq!(rows.target(), Some(396));
-        assert_eq!(rows.navigate("home", 431.), Some(0));
+        assert_eq!(rows.navigate("home", 375.), Some(0));
         assert_eq!(rows.selected(), Some(first));
         assert!(rows.select(2));
         let duplicate = rows.selected().unwrap();

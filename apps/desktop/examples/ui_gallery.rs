@@ -20,9 +20,9 @@ use kit::{
     Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Change, Glyph,
     IconSize, ListRowStyle, RowDensity, ThemeTokens, UiSize, badge, badge_pill, builtin_themes,
     check_indicator, command_button, divider_h, dock_sep, ellipsis_text, floating_dock, hbetween,
-    hstack, icons, input_box, keycap, keycap_hint, panel_header, section_label, segmented_visual,
-    status_banner, stepper_frame, stepper_value, style_button, style_icon_button, style_list_row,
-    theme_swatch, toggle_indicator, vstack,
+    hstack, icons, input_box, keycap, panel_header, section_label, segmented_pick, status_banner,
+    stepper_frame, stepper_value, style_button, style_icon_button, style_list_row, theme_swatch,
+    toggle_indicator, vstack,
 };
 use model::{Control, Key, LENGTH, STEP, Sample};
 use std::{cell::Cell, rc::Rc};
@@ -371,19 +371,9 @@ impl Gallery {
                 )
                 .child(a.label("筛选", "Chip")),
             )
-            .child(
-                style_button(
-                    div().id("spec-btn-pill"),
-                    ButtonStyle::new(ButtonVariant::Pill, ButtonSize::Sm)
-                        .selected(self.sample.floating),
-                    t,
-                )
-                .child(a.label("胶囊", "Pill")),
-            )
             .child(style_icon_button(
                 div().id("spec-btn-icon"),
                 Glyph::Play,
-                true,
                 true,
                 true,
                 false,
@@ -421,7 +411,7 @@ impl Gallery {
                                     .child(a.label("授权", "Grant")),
                             ),
                     )
-                    .child(segmented_visual(&size_options, t))
+                    .child(segmented_pick(&size_options, t, |_, _, _| {}))
                     .child(
                         stepper_frame(t)
                             .child(
@@ -453,8 +443,8 @@ impl Gallery {
                 false,
                 Some(Glyph::Command),
                 ellipsis_text(a.label(
-                    "输入命令、主题或媒体名称…",
-                    "Type a command, theme, or media…",
+                    "输入命令、主题或媒体名称",
+                    "Type a command, theme, or media",
                 ))
                 .text_size(t.text_sm)
                 .text_color(t.text_dim),
@@ -634,7 +624,6 @@ impl Render for Gallery {
             mute_glyph,
             false,
             self.sample.muted,
-            true,
             false,
             t,
         );
@@ -712,13 +701,6 @@ impl Render for Gallery {
                     .map(|(control, handle)| self.option(*control, handle, width, cx)),
             );
 
-        let hint_strip = hstack(10.)
-            .w_full()
-            .overflow_hidden()
-            .child(keycap_hint("Tab", a.label("遍历控件", "Focus"), t))
-            .child(keycap_hint("F6", a.label("切换区域", "Regions"), t))
-            .child(keycap_hint("Esc", a.label("关闭", "Close"), t));
-
         let status_el = status_banner("gallery-status", status, status_tone, t);
 
         let body = if show_specimen {
@@ -744,7 +726,6 @@ impl Render for Gallery {
                         .flex()
                         .flex_col()
                         .gap(t.sp_2)
-                        .child(hint_strip)
                         .child(rows_list)
                         .child(status_el),
                 )
@@ -768,7 +749,6 @@ impl Render for Gallery {
                 .pt(px(bounds.top.min(12.)))
                 .pb(px(8.))
                 .gap(t.sp_2)
-                .child(div().w(px(bounds.width)).child(hint_strip))
                 .child(
                     div()
                         .w(px(bounds.width))

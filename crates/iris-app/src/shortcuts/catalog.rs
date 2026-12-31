@@ -114,7 +114,7 @@ commands! {
     NextHighlight, "next_highlight", Playback, Playback, ["ctrl-alt-j"; 4], "下一个高能点", "Next Highlight";
     PlayHighlights, "play_highlights", Playback, Playback, ["ctrl-alt-h"; 4], "开启或退出精彩片段连播", "Toggle Highlight Playback";
     NoteHighlight, "note_highlight", Playback, Playback, ["ctrl-alt-n"; 4], "高能点记笔记", "Add Highlight to Notes";
-    JumpToTime, "jump_to_time", Playback, Playback, ["secondary-g", "secondary-g", "g", "secondary-g"], "跳转到指定时间…", "Jump to Time…";
+    JumpToTime, "jump_to_time", Playback, Playback, ["secondary-g", "secondary-g", "g", "secondary-g"], "跳转到指定时间", "Jump to Time";
     AddTimeMarker, "add_time_marker", Playback, Playback, ["shift-m"; 4], "在当前时间添加标记", "Add Time Marker";
     PrevTimeMarker, "prev_time_marker", Playback, Playback, ["alt-["; 4], "上一个时间标记", "Previous Time Marker";
     NextTimeMarker, "next_time_marker", Playback, Playback, ["alt-]"; 4], "下一个时间标记", "Next Time Marker";
@@ -133,7 +133,7 @@ commands! {
     AudioDelayBack, "audio_delay_back", AudioSub, Playback, ["alt-z", "ctrl--", "alt-,", "alt-z"], "音频提前 (-0.05s)", "Audio Earlier (-0.05s)";
     AudioDelayForward, "audio_delay_forward", AudioSub, Playback, ["alt-x", "ctrl-=", "alt-.", "alt-x"], "音频延后 (+0.05s)", "Audio Later (+0.05s)";
     AudioDelayReset, "audio_delay_reset", AudioSub, Playback, ["alt-shift-z", "ctrl-shift-0", "alt-/", "alt-shift-z"], "重置音画同步", "Reset Audio Delay";
-    LoadSubtitle, "load_subtitle", AudioSub, Video, ["secondary-alt-o"; 4], "加载外挂字幕…", "Load External Subtitle…";
+    LoadSubtitle, "load_subtitle", AudioSub, Video, ["secondary-alt-o"; 4], "加载外挂字幕", "Load External Subtitle";
 
     CycleAspect, "cycle_aspect", View, Video, ["c", "shift-a", "f6", "c"], "切换画面比例", "Cycle Aspect Ratio";
     RotateCw, "rotate_cw", View, Visual, ["r", "alt-right", "alt-k", "r"], "顺时针旋转 90°", "Rotate 90° CW";
@@ -174,8 +174,8 @@ commands! {
 
     OpenPrev, "open_prev", Files, Viewport, ["pageup", "shift-,", "pageup", "secondary-left"], "上一个媒体", "Previous Media";
     OpenNext, "open_next", Files, Viewport, ["pagedown", "shift-.", "pagedown", "secondary-right"], "下一个媒体", "Next Media";
-    OpenFile, "open_file", Files, Workspace, ["secondary-o", "secondary-o", "f3", "secondary-o"], "打开文件…", "Open File…";
-    OpenFolder, "open_folder", Files, Workspace, ["secondary-shift-o"; 4], "打开文件夹…", "Open Folder…";
+    OpenFile, "open_file", Files, Workspace, ["secondary-o", "secondary-o", "f3", "secondary-o"], "打开文件", "Open File";
+    OpenFolder, "open_folder", Files, Workspace, ["secondary-shift-o"; 4], "打开文件夹", "Open Folder";
     OpenUrl, "open_url", Files, Workspace, ["secondary-u"; 4], "打开网址", "Open URL";
     RefreshDirectory, "refresh_directory", Files, Workspace, ["secondary-r"; 4], "刷新目录", "Refresh Folder";
     ToggleSearch, "toggle_search", Files, Workspace, ["secondary-f"; 4], "搜索目录", "Search Folder";
@@ -195,8 +195,8 @@ commands! {
     ToggleWindowFrame, "toggle_window_frame", Window, Workspace, ["secondary-shift-b"; 4], "切换无边框窗口", "Toggle Frameless Window";
     ToggleInfo, "toggle_info", Window, Viewport, ["i", "i", "tab", "i"], "媒体信息", "Media Info";
     ToggleStatsHud, "toggle_stats_hud", Window, Viewport, ["shift-i"; 4], "统计信息浮层", "Toggle Stats HUD";
-    OpenPalette, "open_palette", Window, Workspace, ["secondary-p"; 4], "打开命令面板…", "Command Palette…";
-    OpenSettings, "open_settings", Window, Global, ["secondary-,", "secondary-,", "f5", "secondary-,"], "打开设置…", "Settings…";
+    OpenPalette, "open_palette", Window, Workspace, ["secondary-p"; 4], "打开命令面板", "Command Palette";
+    OpenSettings, "open_settings", Window, Global, ["secondary-,", "secondary-,", "f5", "secondary-,"], "打开设置", "Settings";
     CyclePreset, "cycle_preset", Window, Workspace, ["alt-w"; 4], "循环切换工作区预设", "Cycle Workspace Preset";
     TogglePrivacyMode, "toggle_privacy_mode", Window, Workspace, ["secondary-shift-n"; 4], "切换隐私模式", "Toggle Privacy Mode";
     Quit, "quit", Window, Global, ["secondary-q", "q", "secondary-q", "secondary-q"], "退出 Iris", "Quit Iris";

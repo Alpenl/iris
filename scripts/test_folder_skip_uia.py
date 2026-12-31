@@ -22,7 +22,7 @@ SEARCH = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
 COMMANDS = "dialog ControlType.Window 命令面板 background=hidden"
 SETTINGS = "dialog ControlType.Window 设置 background=hidden"
 OPEN = [LAUNCH, COMMANDS, SEARCH, "text open_settings",
-        button("palette-open_settings", "打开设置…"), SETTINGS, SEARCH, "text 本目录"]
+        button("palette-open_settings", "打开设置"), SETTINGS, SEARCH, "text 本目录"]
 CLOSE = [button("palette-back", "返回"), COMMANDS, button("palette-back", "关闭"), LAUNCH]
 EMPTY = "choices intro outro"
 INTRO = "choices intro outro clear-intro undo"

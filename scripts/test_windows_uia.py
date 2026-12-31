@@ -55,8 +55,8 @@ M2_ROWS = """\
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
-42 audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True
-42 audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True
+42 audio-boost ControlType.Button 开启音量增益（上限 200%） focus=True
+42 audio-boost ControlType.Button 关闭音量增益（上限 100%） focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 volume ControlType.Slider 音量 0/42/200
 42 volume ControlType.Slider 音量 0/137/200
@@ -64,9 +64,9 @@ M2_ROWS = """\
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
-42 audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True
-42 retired audio-close rejected
-42 audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True
+42 audio-boost ControlType.Button 关闭音量增益（上限 100%） focus=True
+42 retired audio-boost rejected
+42 audio-boost ControlType.Button 开启音量增益（上限 200%） focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 volume ControlType.Slider 音量 0/100/100
 42 volume ControlType.Slider 音量 0/42/100
@@ -194,7 +194,7 @@ class WindowsUIATests(unittest.TestCase):
                          "Get-ProfileResult", "Stop-Clip", "Click-Stage 1", "Click-Stage 2"]:
             self.assertIn(expected, code)
         self.assertNotIn("ClickStage", probe.UIA)
-        self.assertNotIn("导入快捷键…", code)
+        self.assertNotIn("导入快捷键", code)
         self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code])), 32000)
 
     def test_shortcut_import_rejects_an_outdated_or_unpinned_system_picker(self):
