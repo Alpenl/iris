@@ -76,6 +76,8 @@ pub(crate) fn workspace(window: &Window, work: Bounds<Pixels>) -> Bounds<Pixels>
 pub(crate) struct WindowLight {
     pub center: [f32; 2],
     pub diameter: f32,
+    /// From one light's centre to the next.
+    pub spacing: f32,
     /// The plain style AppKit uses for apps linked against older SDKs.
     pub flat: bool,
 }
@@ -96,6 +98,14 @@ pub(crate) fn show_lights(window: &Window, visible: bool) {
     macos::show_lights(window, visible || window.is_fullscreen());
     #[cfg(not(target_os = "macos"))]
     let _ = (window, visible);
+}
+
+/// Lights the native buttons while the pointer is over Iris' own one.
+pub(crate) fn hover_lights(window: &Window, inside: bool) {
+    #[cfg(target_os = "macos")]
+    macos::hover_lights(window, inside);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, inside);
 }
 
 /// Continue a pressed pointer as a window move. Call it from a mouse event.

@@ -1,9 +1,11 @@
 use super::{Apply, FAILED, WindowLight};
 use gpui::{Bounds, Pixels, Window, point, px};
 use objc::{
+    class,
+    declare::ClassDecl,
     msg_send,
     rc::StrongPtr,
-    runtime::{NO, Object, YES},
+    runtime::{Class, NO, Object, Sel, YES},
     sel, sel_impl,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -164,17 +166,137 @@ pub(super) fn next_light(window: &Window) -> Option<WindowLight> {
         ]
         .map(|v| v as f32),
         diameter: diameter(zoom.width, zoom.height) as f32,
+        spacing: spacing as f32,
         flat: zoom.height > zoom.width,
     };
     let [x, y] = light.center;
-    [x, y, light.diameter]
+    [x, y, light.diameter, light.spacing]
         .iter()
         .all(|v| v.is_finite())
         .then_some(light)
 }
 
+/// AppKit keys the rollover by the identity of its own tracking area, so a
+/// second area would not light the buttons. This event names that area and is
+/// only ever handed to the view that owns it.
+fn rollover_event() -> Option<&'static Class> {
+    extern "C" fn area(event: &Object, _: Sel) -> *mut Object {
+        // SAFETY: The class below declares this ivar with this type.
+        unsafe { *event.get_ivar("irisArea") }
+    }
+    extern "C" fn kind(event: &Object, _: Sel) -> usize {
+        // SAFETY: The class below declares this ivar with this type.
+        unsafe { *event.get_ivar("irisKind") }
+    }
+    static CLASS: std::sync::OnceLock<Option<&Class>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| {
+        let mut decl = ClassDecl::new("IrisLightRolloverEvent", class!(NSEvent))?;
+        decl.add_ivar::<*mut Object>("irisArea");
+        decl.add_ivar::<usize>("irisKind");
+        // SAFETY: Both functions match the NSEvent getters they override.
+        unsafe {
+            decl.add_method(
+                sel!(trackingArea),
+                area as extern "C" fn(&Object, Sel) -> *mut Object,
+            );
+            decl.add_method(sel!(type), kind as extern "C" fn(&Object, Sel) -> usize);
+        }
+        Some(decl.register())
+    })
+}
+
+/// Matches the group of three, never the zoom button's own menu area.
+fn covers_lights(area: Rect, close: Rect, zoom: Rect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.5;
+    near(area.x, close.x)
+        && near(area.y, close.y)
+        && near(area.height, close.height)
+        && near(area.width, zoom.x + zoom.width - close.x)
+}
+
+/// Extends the native rollover over the fourth light.
+pub(super) fn hover_lights(window: &Window, inside: bool) {
+    const CLOSE: usize = 0;
+    const ZOOM: usize = 2;
+    const ENTERED: usize = 8;
+    const EXITED: usize = 9;
+    const TRACKS_ENTER_EXIT: usize = 1;
+    let Ok(view) = view(window) else {
+        return;
+    };
+    // SAFETY: Main thread. Every returned object is checked, and the event
+    // and its area stay retained across the synchronous call.
+    unsafe {
+        let win: *mut Object = msg_send![*view, window];
+        if win.is_null() {
+            return;
+        }
+        let close: *mut Object = msg_send![win, standardWindowButton: CLOSE];
+        let zoom: *mut Object = msg_send![win, standardWindowButton: ZOOM];
+        if close.is_null() || zoom.is_null() {
+            return;
+        }
+        let bar: *mut Object = msg_send![close, superview];
+        let zoom_bar: *mut Object = msg_send![zoom, superview];
+        if bar.is_null() || bar != zoom_bar {
+            return;
+        }
+        let first: Rect = msg_send![close, frame];
+        let last: Rect = msg_send![zoom, frame];
+        // AppKit can keep the old area after GPUI moves the buttons.
+        if inside {
+            let _: () = msg_send![bar, updateTrackingAreas];
+        }
+        let areas: *mut Object = msg_send![bar, trackingAreas];
+        let count: usize = msg_send![areas, count];
+        for index in 0..count {
+            let area: *mut Object = msg_send![areas, objectAtIndex: index];
+            let owner: *mut Object = msg_send![area, owner];
+            let options: usize = msg_send![area, options];
+            let rect: Rect = msg_send![area, rect];
+            if owner != bar || options & TRACKS_ENTER_EXIT == 0 || !covers_lights(rect, first, last)
+            {
+                continue;
+            }
+            let Some(class) = rollover_event() else {
+                return;
+            };
+            let event: *mut Object = msg_send![class, new];
+            if event.is_null() {
+                return;
+            }
+            let _event = StrongPtr::new(event);
+            let _area = StrongPtr::retain(area);
+            (*event).set_ivar("irisArea", area);
+            (*event).set_ivar("irisKind", if inside { ENTERED } else { EXITED });
+            if inside {
+                let _: () = msg_send![bar, mouseEntered: event];
+            } else {
+                let _: () = msg_send![bar, mouseExited: event];
+            }
+            (*event).set_ivar("irisArea", std::ptr::null_mut::<Object>());
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::Rect;
+
+    #[test]
+    fn rollover_skips_the_zoom_menu_area() {
+        let rect = |x, width| Rect {
+            x,
+            y: 9.,
+            width,
+            height: 14.,
+        };
+        let (close, zoom) = (rect(9., 14.), rect(55., 14.));
+        assert!(super::covers_lights(rect(9., 60.), close, zoom));
+        assert!(!super::covers_lights(zoom, close, zoom));
+    }
+
     #[test]
     fn light_diameter_matches_square_and_tall_button_frames() {
         assert_eq!(super::diameter(14., 14.), 14.);

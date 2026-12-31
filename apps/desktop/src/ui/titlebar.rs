@@ -28,28 +28,42 @@ const RESIZE_EDGE: f32 = 4.;
 const DRAG_THRESHOLD: f32 = 4.;
 const LIGHT_GROUP: &str = "pin-light";
 const CAPTION_GROUP: &str = "caption";
-const MACOS_LIGHT_SPACING: f32 = 23.;
 
 thread_local! {
     static PENDING_DRAG: Cell<Option<(WindowId, Point<Pixels>)>> = const { Cell::new(None) };
 }
 
+/// One rollover shared by the native lights and the pin.
 #[derive(Default)]
 struct LightHover {
+    /// The pointer is over the pin's end of the row.
+    pin: bool,
     hovered: bool,
     transition: Option<(Instant, f32)>,
 }
 
 impl LightHover {
-    fn update(&mut self, light: WindowLight, window: &mut Window, enabled: bool) -> f32 {
-        let pos = window.mouse_position();
-        let (x, y) = (f32::from(pos.x), f32::from(pos.y));
-        let half = light.diameter * 0.5;
-        let right = light.center[0] + half;
-        let left = right - 3. * MACOS_LIGHT_SPACING - light.diameter;
-        let top = light.center[1] - half;
-        let hovered =
-            enabled && (left..=right).contains(&x) && (top..=top + light.diameter).contains(&y);
+    /// Whether the point is over the row, and over the pin's end of it. The
+    /// gap after the last native light belongs to the pin, so crossing it
+    /// never drops the rollover.
+    fn hit(light: WindowLight, x: f32, y: f32) -> (bool, bool) {
+        let right = light.center[0] + light.diameter / 2.;
+        let top = light.center[1] - light.diameter / 2.;
+        let left = right - 3. * light.spacing - light.diameter;
+        let row = (left..right).contains(&x) && (top..top + light.diameter).contains(&y);
+        (row, row && x >= right - light.spacing)
+    }
+
+    /// Returns how visible the symbols are.
+    fn update(&mut self, light: Option<WindowLight>, window: &mut Window) -> f32 {
+        let at = window.mouse_position();
+        let (hovered, pin) = light
+            .map(|light| Self::hit(light, at.x.into(), at.y.into()))
+            .unwrap_or_default();
+        // Moving on to a native light hands the rollover back to AppKit.
+        if std::mem::replace(&mut self.pin, pin) != pin && (pin || !hovered) {
+            native::hover_lights(window, pin);
+        }
         let now = Instant::now();
         let opacity = self.opacity(now);
         if hovered != self.hovered {
@@ -62,13 +76,14 @@ impl LightHover {
         opacity
     }
 
+    /// AppKit's short delay and quick fade, measured on macOS 27.
     fn opacity(&mut self, now: Instant) -> f32 {
         let target = f32::from(self.hovered);
         let Some((start, from)) = self.transition else {
             return target;
         };
         let ms = now.duration_since(start).as_secs_f32() * 1000.;
-        if ms >= 170. || (from - target).abs() < 0.005 {
+        if ms >= 170. || from == target {
             self.transition = None;
             return target;
         }
@@ -620,12 +635,9 @@ impl Desktop {
         };
         let fs_displays = self.fullscreen_display_buttons(a, t, window, cx);
         let preset_pill = self.preset_pill(a, t, narrow, window, cx);
-        let pin_opacity = light.map(|slot| {
-            let hover =
-                window.use_keyed_state("titlebar-light-hover", cx, |_, _| LightHover::default());
-            let enabled = !self.hide_chrome(window) && !window.is_fullscreen();
-            hover.update(cx, |state, _| state.update(slot, window, enabled))
-        });
+        let hover = window.use_keyed_state("light-hover", cx, |_, _| LightHover::default());
+        let shown = light.filter(|_| !self.hide_chrome(window) && !window.is_fullscreen());
+        let symbols = hover.update(cx, |hover, _| hover.update(shown, window));
         div()
             .id("titlebar")
             .relative()
@@ -660,8 +672,8 @@ impl Desktop {
             .child(self.frameless_button(a, t, window, cx))
             .child(self.settings_button(cx))
             .when(sidebar_right, |v| v.child(self.gallery_button(cx)))
-            .when_some(light.zip(pin_opacity), |v, (light, opacity)| {
-                v.child(self.pin_light(light, opacity, a, t, window, cx))
+            .when_some(light, |v, light| {
+                v.child(self.pin_light(light, symbols, a, t, window, cx))
             })
             .when(platform::DRAWS_CAPTION, |v| {
                 v.child(
@@ -710,12 +722,12 @@ impl Desktop {
         ))
     }
 
-    /// The fourth light. Like the unsaved mark in the native close light, the
-    /// disc never changes and a pinned window keeps its symbol visible.
+    /// The fourth light. It shares the rollover of the native three, and like
+    /// the unsaved mark in the close light a pinned window keeps its symbol.
     fn pin_light(
         &self,
         light: WindowLight,
-        hover_opacity: f32,
+        symbols: f32,
         a: kit::Appearance,
         t: ThemeTokens,
         window: &Window,
@@ -723,7 +735,8 @@ impl Desktop {
     ) -> Stateful<Div> {
         let d = light.diameter;
         let [x, y] = light.center;
-        let active = window.is_window_active();
+        // Native lights regain their colour under the pointer.
+        let active = window.is_window_active() || symbols > 0.;
         let [top, bottom, rim] = light_colors(light.flat, t.is_dark(), active);
         let glyph = rgb(match (active, t.is_dark()) {
             (true, _) => 0x092f67,
@@ -754,41 +767,68 @@ impl Desktop {
             linear_color_stop(bottom, 1.),
         );
         let pinned = self.pinned();
-        self.pin_button(a, cx)
-            .group(LIGHT_GROUP)
+        let button =
+            self.pin_button(a, cx)
+                .group(LIGHT_GROUP)
+                .absolute()
+                .right_0()
+                .top_0()
+                .size(px(d))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .map(|v| {
+                    if light.flat {
+                        v.child(disc(0.).bg(rim))
+                    } else {
+                        v.child(disc(0.).bg(fill))
+                            .child(edge(rim, clear, 0.))
+                            .child(edge(clear, rim, 0.5))
+                    }
+                })
+                .child(disc(0.5).bg(fill))
+                .child(
+                    icons::render_px(Glyph::PinFill, px((d * 0.7).round()), glyph)
+                        .opacity(if pinned { 1. } else { symbols }),
+                )
+                // Native lights darken while pressed.
+                .child(
+                    disc(0.)
+                        .id("pin-light-press")
+                        .group_active(LIGHT_GROUP, |style| style.bg(gpui::rgba(0x00000033))),
+                )
+                .focus_visible(move |style| {
+                    style.shadow(vec![gpui::BoxShadow {
+                        color: t.text.into(),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(1.5),
+                        inset: false,
+                    }])
+                });
+        // Repaint when the pointer enters or leaves the row, and when it
+        // crosses between the native lights and the pin.
+        let span = 3. * light.spacing;
+        div()
+            .id("window-lights")
             .absolute()
-            .left(px(x - d / 2.))
+            .left(px(x - span - d / 2.))
             .top(px(y - d / 2.))
-            .size(px(d))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .map(|v| {
-                if light.flat {
-                    v.child(disc(0.).bg(rim))
-                } else {
-                    v.child(disc(0.).bg(fill))
-                        .child(edge(rim, clear, 0.))
-                        .child(edge(clear, rim, 0.5))
-                }
-            })
-            .child(disc(0.5).bg(fill))
+            .w(px(span + d))
+            .h(px(d))
+            .hover(|style| style)
             .child(
-                icons::render_px(Glyph::PinFill, px((d * 0.7).round()), glyph).when(!pinned, |v| {
-                    v.opacity(hover_opacity.clamp(0., 1.))
-                        .group_hover(LIGHT_GROUP, |style| style.opacity(1.))
-                }),
+                div()
+                    .id("pin-light-end")
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .w(px(light.spacing))
+                    .h_full()
+                    .hover(|style| style)
+                    .child(button),
             )
-            .focus_visible(move |style| {
-                style.shadow(vec![gpui::BoxShadow {
-                    color: t.text.into(),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.5),
-                    inset: false,
-                }])
-            })
     }
 
     fn pin_caption(
@@ -975,4 +1015,41 @@ fn caption_cell(
             icons::render_px(glyph, px(CAPTION_ICON), ink)
                 .group_hover(CAPTION_GROUP, move |style| style.text_color(hover_ink)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LightHover, WindowLight};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn four_lights_share_one_rollover() {
+        let light = WindowLight {
+            center: [85., 16.],
+            diameter: 14.,
+            spacing: 23.,
+            flat: false,
+        };
+        // Close, the gap before the pin, the pin, then outside the row.
+        assert_eq!(LightHover::hit(light, 16., 16.), (true, false));
+        assert_eq!(LightHover::hit(light, 72., 16.), (true, true));
+        assert_eq!(LightHover::hit(light, 85., 16.), (true, true));
+        assert_eq!(LightHover::hit(light, 95., 16.), (false, false));
+        assert_eq!(LightHover::hit(light, 85., 25.), (false, false));
+    }
+
+    #[test]
+    fn rollover_fades_in_and_settles() {
+        let start = Instant::now();
+        let mut hover = LightHover {
+            hovered: true,
+            transition: Some((start, 0.)),
+            ..Default::default()
+        };
+        assert_eq!(hover.opacity(start + Duration::from_millis(20)), 0.);
+        let middle = hover.opacity(start + Duration::from_millis(44));
+        assert!((0.4..0.6).contains(&middle));
+        assert_eq!(hover.opacity(start + Duration::from_millis(200)), 1.);
+        assert!(hover.transition.is_none());
+    }
 }

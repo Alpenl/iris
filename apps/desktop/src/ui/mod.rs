@@ -3,12 +3,12 @@
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
-    Bounds, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, PathPromptOptions, Pixels,
-    Role, SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
+    Bounds, Context, Div, Entity, FocusHandle, MouseButton, PathPromptOptions, Pixels, Role,
+    SharedString, Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
-use kit::{Glyph, IconSize, ThemeTokens};
+use kit::ThemeTokens;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -88,7 +88,6 @@ type Shutdown = Shared<Task<Result<(), Error>>>;
 struct EmptyCta<'a> {
     id: &'static str,
     label: &'static str,
-    glyph: Glyph,
     key: Option<SharedString>,
     focus: &'a FocusHandle,
 }
@@ -192,6 +191,7 @@ pub(crate) struct Desktop {
     pub(crate) open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
     empty_sources_focus: FocusHandle,
+    empty_palette_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
     jump: Option<jump::Jump>,
     timeline: controls::Timeline,
@@ -371,6 +371,7 @@ impl Desktop {
             open_focus: tab(0),
             empty_folder_focus: tab(1),
             empty_sources_focus: tab(2),
+            empty_palette_focus: tab(2),
             toggle_focus: tab(1),
             jump: None,
             timeline,
@@ -1318,21 +1319,31 @@ impl Desktop {
         }
     }
 
-    fn keycap_pill(key: SharedString, mono: &'static str, t: ThemeTokens) -> Div {
+    fn start_heading(label: &'static str, t: ThemeTokens) -> Div {
         div()
-            .flex_none()
-            .px(px(6.))
-            .py(px(3.))
-            .rounded(t.r_xs)
-            .bg(t.badge_bg)
-            .border_1()
-            .border_color(t.badge_border)
-            .font_family(mono)
-            .text_size(t.text_xs)
-            .line_height(t.text_xs)
-            .text_color(t.text_dim)
-            .whitespace_nowrap()
-            .child(key)
+            .px(t.sp_2)
+            .pb(t.sp_1)
+            .text_size(t.text_lg)
+            .text_color(t.text_muted)
+            .child(label)
+    }
+
+    /// A plain text entry; only hover and keyboard focus draw a background.
+    fn start_row(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+        row.w_full()
+            .h(t.control_h_md)
+            .px(t.sp_2)
+            .flex()
+            .items_center()
+            .gap(t.sp_3)
+            .rounded(t.r_sm)
+            .text_size(t.text_md)
+            .text_color(t.text)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.hover))
+            .active(move |s| s.bg(t.selected))
+            .focus_visible(move |s| s.bg(t.hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
     fn render_empty_cta<F>(
@@ -1345,28 +1356,21 @@ impl Desktop {
     where
         F: Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
     {
-        kit::command_button(spec.id, spec.label, spec.focus, cx, invoke)
-            .flex_none()
-            .whitespace_nowrap()
-            .h(t.control_h_md + px(4.))
-            .px(t.sp_3)
-            .flex()
-            .items_center()
-            .gap(t.sp_2)
-            .rounded(t.r_md)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line_strong)
-            .text_size(t.text_md)
-            .text_color(t.text)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.hover).border_color(t.accent))
-            .active(move |s| s.bg(t.selected))
-            .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(kit::icons::render(spec.glyph, IconSize::Sm, t.text_dim, t))
-            .child(spec.label)
-            .when_some(spec.key, |d, k| d.child(Self::keycap_pill(k, a.mono(), t)))
+        Self::start_row(
+            kit::command_button(spec.id, spec.label, spec.focus, cx, invoke),
+            t,
+        )
+        .child(kit::ellipsis_text(spec.label).flex_1())
+        .when_some(spec.key, |row, key| {
+            row.child(
+                div()
+                    .flex_none()
+                    .font_family(a.mono())
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(key),
+            )
+        })
     }
 
     fn render_empty_state(
@@ -1378,23 +1382,20 @@ impl Desktop {
         let open_file_key = self.key_hint(ShortcutCommand::OpenFile);
         let open_folder_key = self.key_hint(ShortcutCommand::OpenFolder);
         let palette_key = self.key_hint(ShortcutCommand::OpenPalette);
-        let emblem_side = px((44. * t.ui_scale).round());
-        let emblem_icon = px((20. * t.ui_scale).round());
+        let column = px((300. * t.ui_scale).round());
         let normal_mode = self.mode == startup::Mode::Normal;
         let is_safe = self.mode == startup::Mode::Safe;
         let is_private = self.mode == startup::Mode::Private;
 
-        let cta_row = div()
+        let start = div()
+            .w_full()
             .flex()
-            .flex_wrap()
-            .justify_center()
-            .items_center()
-            .gap(t.sp_2)
+            .flex_col()
+            .child(Self::start_heading(a.label("开始", "Start"), t))
             .child(Self::render_empty_cta(
                 EmptyCta {
                     id: "open",
                     label: a.label("打开文件", "Open file"),
-                    glyph: Glyph::FolderOpen,
                     key: open_file_key,
                     focus: &self.open_focus,
                 },
@@ -1407,7 +1408,6 @@ impl Desktop {
                 EmptyCta {
                     id: "empty-open-folder",
                     label: a.label("打开文件夹", "Open folder"),
-                    glyph: Glyph::Folder,
                     key: open_folder_key,
                     focus: &self.empty_folder_focus,
                 },
@@ -1416,12 +1416,11 @@ impl Desktop {
                 cx,
                 |view, window, cx| view.activate_open(true, window, cx),
             ))
-            .when(normal_mode, |row| {
-                row.child(Self::render_empty_cta(
+            .when(normal_mode, |rows| {
+                rows.child(Self::render_empty_cta(
                     EmptyCta {
                         id: "empty-manage-sources",
                         label: a.label("管理来源", "Manage sources"),
-                        glyph: Glyph::Globe,
                         key: None,
                         focus: &self.empty_sources_focus,
                     },
@@ -1430,26 +1429,19 @@ impl Desktop {
                     cx,
                     Self::begin_sources,
                 ))
-            });
-
-        let hint_row = div()
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .items_center()
-            .gap(px(6.))
-            .text_size(t.text_sm)
-            .text_color(t.text_dim)
-            .child(kit::icons::render(
-                Glyph::Command,
-                IconSize::Sm,
-                t.text_faint,
+            })
+            .child(Self::render_empty_cta(
+                EmptyCta {
+                    id: "empty-palette",
+                    label: a.label("命令面板", "Command palette"),
+                    key: palette_key,
+                    focus: &self.empty_palette_focus,
+                },
+                a,
                 t,
-            ))
-            .child(a.label("命令面板", "Command palette"))
-            .when_some(palette_key, |d, k| {
-                d.child(Self::keycap_pill(k, a.mono(), t))
-            });
+                cx,
+                Self::begin_palette,
+            ));
 
         div()
             .id("empty-state-scroll")
@@ -1467,55 +1459,8 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .relative()
-                            .size(emblem_side)
-                            .rounded(t.r_md)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.line_strong)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(kit::icons::render_px(Glyph::Play, emblem_icon, t.accent))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(2.))
-                                    .bg(t.accent),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(t.sp_1)
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(t.text_lg)
-                                    .text_color(t.text)
-                                    .child("IRIS"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.text_md)
-                                    .text_color(t.text_dim)
-                                    .text_center()
-                                    .child(a.label(
-                                        "拖入本地媒体或文件夹，或从下方选择入口",
-                                        "Drop local media or folders, or choose an entry below",
-                                    )),
-                            ),
-                    )
-                    .child(cta_row)
-                    .child(hint_row)
+                    .gap(px(20.))
+                    .child(start.max_w(column))
                     .when(is_private || is_safe, |d| {
                         let dot = if is_safe { t.danger } else { t.accent };
                         let note = if is_safe {
@@ -1555,34 +1500,21 @@ impl Desktop {
                             d.child(
                                 div()
                                     .id("welcome-recent-files")
-                                    .mt(px(8.))
                                     .w_full()
-                                    .max_w(px(420.))
-                                    .rounded(t.r_md)
-                                    .bg(t.surface)
-                                    .border_1()
-                                    .border_color(t.line)
+                                    .max_w(column)
                                     .flex()
                                     .flex_col()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .px(px(12.))
-                                            .py(px(6.))
-                                            .border_b_1()
-                                            .border_color(t.line)
-                                            .text_size(t.text_xs)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_dim)
-                                            .child(a.label("继续观看", "Continue watching")),
-                                    )
+                                    .child(Self::start_heading(
+                                        a.label("继续观看", "Continue watching"),
+                                        t,
+                                    ))
                                     .children(self.recent_items.iter().enumerate().map(
                                         |(idx, item)| {
                                             let path = item.path.clone();
                                             let id = SharedString::from(format!(
                                                 "welcome-recent-{idx}"
                                             ));
-                                            kit::command_button(
+                                            let row = kit::command_button(
                                                 id,
                                                 item.title.clone(),
                                                 &item.focus,
@@ -1596,24 +1528,10 @@ impl Desktop {
                                                         cx,
                                                     );
                                                 },
+                                            );
+                                            Self::start_row(row, t).child(
+                                                kit::ellipsis_text(item.title.clone()).flex_1(),
                                             )
-                                            .w_full()
-                                            .h(px(30.))
-                                            .px(px(12.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .text_size(t.text_sm)
-                                            .text_color(t.text)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(t.hover))
-                                            .child(kit::icons::render(
-                                                kit::file_glyph(&item.title),
-                                                IconSize::Sm,
-                                                t.text_dim,
-                                                t,
-                                            ))
-                                            .child(kit::ellipsis_text(item.title.clone()).flex_1())
                                         },
                                     )),
                             )
