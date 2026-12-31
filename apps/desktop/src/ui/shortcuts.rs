@@ -85,9 +85,7 @@ impl Desktop {
             Decision::Command(command) => {
                 // The palette and shortcuts share command availability and
                 // recheck the original load immediately before execution.
-                if !self.note_command(command, window, cx)
-                    && !self.execute_command(command, owner, window, cx)
-                {
+                if !self.execute_command(command, owner, window, cx) {
                     return None;
                 }
             }
@@ -113,7 +111,7 @@ impl Desktop {
     }
 
     /// Notes take something from the player while they follow this window.
-    fn note_command(
+    pub(super) fn note_command(
         &mut self,
         command: Command,
         window: &mut Window,

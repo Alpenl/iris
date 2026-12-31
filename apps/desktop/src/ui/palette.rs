@@ -262,6 +262,9 @@ impl Desktop {
                 Command::NextHighlight | Command::PlayHighlights | Command::NoteHighlight => {
                     cmd.applies(target.content) && self.study_allowed(cmd, cx)
                 }
+                Command::NoteTime | Command::NoteFrame | Command::NoteCaption => {
+                    cmd.applies(target.content) && self.notes.followed()
+                }
                 _ => self.command_available(cmd, target.owner),
             },
         )

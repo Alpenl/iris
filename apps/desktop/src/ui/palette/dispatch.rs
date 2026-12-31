@@ -85,6 +85,12 @@ impl Desktop {
                 && command.applies(self.shortcut_content())
                 && self.study_command(command, window, cx);
         }
+        if matches!(
+            command,
+            Command::NoteTime | Command::NoteFrame | Command::NoteCaption
+        ) {
+            return self.note_command(command, window, cx);
+        }
         let Some(operation) = self.plan_command(command, owner) else {
             return false;
         };
