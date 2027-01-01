@@ -13,7 +13,7 @@ use zip::write::SimpleFileOptions;
 
 use super::apply::{
     InstallTargetKind, cleanup_stale_updates, download_and_stage_update, extract_zip_pure_rust,
-    inspect_exe_install_target, is_safe_single_filename, preflight_zip_entries,
+    inspect_exe_install_target, preflight_zip_entries,
 };
 use super::manifest::{
     LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
@@ -21,7 +21,8 @@ use super::manifest::{
 };
 use super::{
     MANIFEST_SIGNATURE_CONTEXT, SemVer, TargetAssetKind, UpdaterConfig, UpdaterEvent,
-    UpdaterHandle, UpdaterState, parse_public_keys, parse_semver, verify_manifest_signature,
+    UpdaterHandle, UpdaterState, is_safe_single_filename, parse_public_keys, parse_semver,
+    verify_manifest_signature,
 };
 
 #[cfg(any(target_os = "macos", windows))]

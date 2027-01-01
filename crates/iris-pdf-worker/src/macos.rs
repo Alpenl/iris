@@ -2,12 +2,10 @@
 //! and pre-READY sandbox self-verification. Never touches user files or network.
 use crate::protocol::{
     FAILED, Frame, MAX_CHUNK, MAX_INPUT_BYTES, MAX_PAGES, PAGE_NUMBER, PASSWORD, SIZE,
-    scaled_dimensions,
+    scaled_dimensions, verify_sandbox_denials,
 };
 use std::{
     ffi::{c_char, c_void},
-    fs::File,
-    io,
     ptr::null_mut,
 };
 
@@ -113,10 +111,9 @@ impl Drop for Owned {
 }
 
 fn owned(object: Object, release: unsafe extern "C" fn(Object)) -> Result<Owned, u8> {
-    if object.is_null() {
-        return Err(FAILED);
-    }
-    Ok(Owned(object, release))
+    (!object.is_null())
+        .then_some(Owned(object, release))
+        .ok_or(FAILED)
 }
 
 pub struct Backend;
@@ -146,27 +143,14 @@ impl Backend {
                 return Err(20 + resource as u8);
             }
         }
-        // Verify the host sandbox-exec deny-default policy BEFORE emitting READY
-        // or reading any untrusted PDF bytes.
-        fn denied<T>(result: io::Result<T>) -> bool {
-            result.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-        }
-        if !denied(File::open("/etc/hosts")) {
-            return Err(10);
-        }
-        if !denied(File::create_new("denied")) {
-            return Err(11);
-        }
-        if !denied(std::net::TcpListener::bind(("127.0.0.1", 0))) {
-            return Err(12);
-        }
+        verify_sandbox_denials()?;
         Ok(Self)
     }
 
     pub fn render(&self, pdf: &[u8], number: u32) -> Result<Frame, u8> {
         if number == 0
-            || u64::try_from(pdf.len()).is_err_and(|_| true)
             || (pdf.len() as u64) > MAX_INPUT_BYTES
+            || isize::try_from(pdf.len()).is_err()
         {
             return Err(SIZE);
         }
@@ -201,12 +185,8 @@ impl Backend {
             if number as usize > count {
                 return Err(PAGE_NUMBER);
             }
-            let page = message!(
-                document.0,
-                c"pageAtIndex:",
-                Object,
-                usize => (number - 1) as usize
-            );
+            let page =
+                message!(document.0, c"pageAtIndex:", Object, usize => (number - 1) as usize);
             if page.is_null() {
                 return Err(FAILED);
             }
@@ -286,48 +266,43 @@ unsafe fn raster(page: Object) -> Result<(u32, u32, Vec<u8>), u8> {
             _ => return Err(FAILED),
         };
         let (width, height) = scaled_dimensions(w, h).ok_or(FAILED)?;
+        let scale = (f64::from(width) / w).min(f64::from(height) / h);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(FAILED);
+        }
         let target = Rect {
             x: 0.,
             y: 0.,
             width: w,
             height: h,
         };
-        let scale = (f64::from(width) / w).min(f64::from(height) / h);
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(FAILED);
-        }
-        let transform = CGPDFPageGetDrawingTransform(page, CROP, target, 0, true);
-        if ![
-            transform.a,
-            transform.b,
-            transform.c,
-            transform.d,
-            transform.tx,
-            transform.ty,
-        ]
-        .iter()
-        .all(|v| v.is_finite())
+        let tf = CGPDFPageGetDrawingTransform(page, CROP, target, 0, true);
+        if ![tf.a, tf.b, tf.c, tf.d, tf.tx, tf.ty]
+            .iter()
+            .all(|v| v.is_finite())
         {
             return Err(FAILED);
         }
-        let mut bgra = vec![255; width as usize * height as usize * 4];
+        let stride = (width as usize).checked_mul(4).ok_or(FAILED)?;
+        let len = stride.checked_mul(height as usize).ok_or(FAILED)?;
+        let mut bgra = vec![255; len];
         let space = owned(CGColorSpaceCreateDeviceRGB(), CGColorSpaceRelease)?;
-        let context = owned(
+        let ctx = owned(
             CGBitmapContextCreate(
                 bgra.as_mut_ptr(),
                 width as usize,
                 height as usize,
                 8,
-                width as usize * 4,
+                stride,
                 space.0,
                 BGRA,
             ),
             CGContextRelease,
         )?;
-        CGContextScaleCTM(context.0, scale, scale);
-        CGContextConcatCTM(context.0, transform);
-        CGContextDrawPDFPage(context.0, page);
-        drop(context);
+        CGContextScaleCTM(ctx.0, scale, scale);
+        CGContextConcatCTM(ctx.0, tf);
+        CGContextDrawPDFPage(ctx.0, page);
+        drop(ctx);
         Ok((width, height, bgra))
     }
 }
