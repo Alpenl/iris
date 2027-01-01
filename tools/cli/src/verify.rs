@@ -198,7 +198,7 @@ pub(crate) fn script(
     let panel = matches!(kind, Template::Jsx | Template::Tsx);
     let controls = lint(tool.lint()?, file, panel)?;
     let is_js = matches!(kind, Template::Js | Template::Viewer | Template::Counter);
-    if !full || is_js {
+    if (!full && panel) || is_js {
         if is_js {
             samples::compile_static(file, utf8)?;
         }
@@ -208,7 +208,7 @@ pub(crate) fn script(
             compiled_js: is_js.then(|| utf8.to_owned()),
         });
     }
-    if matches!(kind, Template::Ts | Template::Tsx) {
+    if full && matches!(kind, Template::Ts | Template::Tsx) {
         let report = tool.check()?;
         if !report.success {
             return Err(type_error(file, &report.stderr));
@@ -230,8 +230,8 @@ pub(crate) fn script(
             "Ensure the source file uses valid UTF-8 characters.",
         )
     })?;
-    let module = samples::compile_static(file, compiled)?;
     let same_hdr = if panel {
+        let module = samples::compile_static(file, compiled)?;
         let compiled_controls = lint(tool.lint_compiled()?, file, true)?;
         ensure_prob(
             controls.get("layout").is_none() || compiled_controls == controls,
@@ -262,7 +262,9 @@ pub(crate) fn script(
         "Use a single unchanged first-line header.",
     )?;
     Ok(VerifiedScript {
-        scope: if kind == Template::Jsx {
+        scope: if !full {
+            "starter_syntax_and_lint"
+        } else if kind == Template::Jsx {
             "jsx_controls_and_transpile"
         } else {
             "typescript_and_transpile"

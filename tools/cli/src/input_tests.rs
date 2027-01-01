@@ -240,9 +240,13 @@ fn a_single_script_carries_one_static_header_and_a_real_entry() {
     let (json, body) =
         script("// @iris {\"id\":\"x\"}\r\nexport async function open(view) {}").unwrap();
     assert_eq!(json, "{\"id\":\"x\"}");
-    assert!(exports(body, "open"));
-    assert!(!exports(body, "activate"));
-    assert!(exports("export function activate (ctx) { }", "activate"));
+    let has_entry = |body: &str, entry| {
+        crate::samples::compile_static("test.js", body).is_ok_and(|module| module.has_entry(entry))
+    };
+    use iris_script::EntryExport::{Activate, Open};
+    assert!(has_entry(body, Open));
+    assert!(!has_entry(body, Activate));
+    assert!(has_entry("export function activate (ctx) { }", Activate));
     for bad in [
         "",
         "// @iris {}",
@@ -256,7 +260,7 @@ fn a_single_script_carries_one_static_header_and_a_real_entry() {
         "export function activated() {}",
         "const s = 'export function activate() {}'",
     ] {
-        assert!(!exports(bad, "activate"), "{bad:?}");
+        assert!(!has_entry(bad, Activate), "{bad:?}");
     }
 }
 

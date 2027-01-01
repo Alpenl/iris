@@ -376,10 +376,10 @@ pub(crate) fn optional_header(file: &str, text: &str) -> Result<Option<ScriptHea
 fn parse_required_header<'a>(
     file: &str,
     bytes: &'a [u8],
-) -> Result<(&'a str, &'a str, ScriptHeader), Diagnostic> {
+) -> Result<(&'a str, ScriptHeader), Diagnostic> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| script_error(file, "$", "invalid UTF-8", "Save the script as UTF-8."))?;
-    let (raw, body) = input::script(text).map_err(|reason| {
+    let (raw, _) = input::script(text).map_err(|reason| {
         script_error(
             file,
             "@iris",
@@ -387,40 +387,13 @@ fn parse_required_header<'a>(
             "Use one // @iris JSON header on the first line.",
         )
     })?;
-    Ok((text, body, parse_and_validate_header(file, raw)?))
+    Ok((text, parse_and_validate_header(file, raw)?))
 }
 
-fn check_required_entry(
-    file: &str,
-    header: &ScriptHeader,
-    has: impl Fn(EntryExport) -> bool,
-    hint: &'static str,
-) -> Result<(), Diagnostic> {
-    let ok = match &header.contributes {
-        Some(Contribution::Commands(_)) => has(EntryExport::Activate) || has(EntryExport::Run),
-        Some(Contribution::Viewers(_)) => has(EntryExport::Open),
-        None => has(EntryExport::Run) || has(EntryExport::Activate) || has(EntryExport::Panel),
-    };
-    if !ok {
-        return Err(script_error(
-            file,
-            "entry",
-            "missing leading named export",
-            hint,
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a TypeScript single-file header before Deno strips types.
+/// Check the declaration before Deno strips types. Entry validation uses the
+/// actual compiled module, including for TypeScript lint.
 pub(crate) fn typescript_header(bytes: &[u8]) -> Result<ScriptHeader, Diagnostic> {
-    let (_, body, header) = parse_required_header(SCRIPT, bytes)?;
-    check_required_entry(
-        SCRIPT,
-        &header,
-        |entry| input::exports(body, entry.as_str()),
-        "Start the script body with an exported activate/run function for commands or open for viewers.",
-    )?;
+    let (_, header) = parse_required_header(SCRIPT, bytes)?;
     Ok(header)
 }
 
@@ -430,14 +403,22 @@ pub(crate) fn javascript_checked(
     file: &str,
     bytes: &[u8],
 ) -> Result<(ScriptHeader, CompiledModule), Diagnostic> {
-    let (text, _, header) = parse_required_header(file, bytes)?;
+    let (text, header) = parse_required_header(file, bytes)?;
     let module = compile_static(file, text)?;
-    check_required_entry(
-        file,
-        &header,
-        |entry| module.has_entry(entry),
-        "Export activate/run for commands, panel for UI panels, or open for viewers.",
-    )?;
+    let has = |entry| module.has_entry(entry);
+    let ok = match &header.contributes {
+        Some(Contribution::Commands(_)) => has(EntryExport::Activate) || has(EntryExport::Run),
+        Some(Contribution::Viewers(_)) => has(EntryExport::Open),
+        None => has(EntryExport::Run) || has(EntryExport::Activate) || has(EntryExport::Panel),
+    };
+    if !ok {
+        return Err(script_error(
+            file,
+            "entry",
+            "missing required named export",
+            "Export activate/run for commands, panel for UI panels, or open for viewers.",
+        ));
+    }
     Ok((header, module))
 }
 

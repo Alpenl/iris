@@ -19,6 +19,7 @@ API = Path("crates/iris-api")
 SDK = Path("crates/iris-plugin-sdk")
 EXAMPLE = Path("examples/plugins/notebook")
 VIEWER = SDK / "examples/viewer"
+SCRIPT_VIEWER = Path("tools/cli/templates/viewer.js")
 LEARNING = Path("tests/fixtures/learning")
 CURRENT = "0.0.10"
 PLAYBACK = "0.0.9"
@@ -35,7 +36,7 @@ SOURCES = (
     "examples/plugins/shared/playback.rs", "docs/PLUGINS.md", "docs/PLUGIN_PLAYBACK.md",
     "docs/PLUGIN_API_0_0_1_MIGRATION.md",
     API / "src/version.rs", API / "src/integer.rs", API / "src/v2/manifest.rs", API / "src/v2/viewer.rs",
-    SDK / "src/viewer.rs", VIEWER / "Cargo.toml", VIEWER / "Cargo.lock", VIEWER / "plugin.json",
+    SDK / "src/viewer.rs", VIEWER / "Cargo.toml", VIEWER / "Cargo.lock", VIEWER / "plugin.json", SCRIPT_VIEWER,
 )
 
 
@@ -250,7 +251,7 @@ def page(version, english, plugin, functions):
     return ("\n".join(lines) + "\n").encode()
 
 
-def viewer_page(english):
+def viewer_page(english, script):
     lang = "en" if english else "zh-Hans"
     title = "Selected resource viewer" if english else "查看用户选中的资源"
     lines = [
@@ -306,15 +307,73 @@ def viewer_page(english):
             "每次打开含首块最多 8 块、总计 4 MiB，单块最多 1 MiB，单条控制消息最多 64 KiB。"
             "离线回放不验证真实授权。",
         ]
+    lines += [
+        "",
+        "## Run the JavaScript viewer" if english else "## 运行 JavaScript 查看器",
+        "",
+        "Use a new folder and synthetic UTF-8 text. Successful previews and tests print the page."
+        if english else "请在空目录里使用合成的 UTF-8 样本。预览和测试成功后会输出页面正文。",
+        "",
+        "```sh",
+        "iris-cli create --template viewer pages.js",
+        "printf '1\\nFirst line\\n\\n2\\nSecond line\\n' > sample.srt",
+        "iris-cli check pages.js",
+        "iris-cli dev --sample-file sample.srt pages.js",
+        "iris-cli test --sample-file sample.srt pages.js",
+        "iris-cli pack --out candidate pages.js",
+        "```",
+        "",
+        "The generated `pages.js` contains this complete example."
+        if english else "生成的 `pages.js` 包含以下完整示例。",
+        "",
+        "```js", script.rstrip("\n"), "```",
+        "",
+    ]
+    if english:
+        lines += [
+            'Keep exactly one viewer. To match `BOOK#` without a suffix, replace `"extensions":["srt"]` '
+            'with `"magic_hex":"424f4f4b23"`. Run `printf "BOOK#First" > sample` and '
+            '`iris-cli preview --sample-file sample pages.js`. The prefix takes precedence over the suffix. '
+            'Without `--sample-file` the CLI offers a two-block SRT sample. A watch session keeps its initial bytes.',
+            "",
+            "Each `open(view)` gets a new read-only cursor. `view.resource.readText({maxBytes: 16384})` reads "
+            "the next UTF-8 segment within a positive byte limit. Include the entire prefix on the first read. "
+            "Read at least once and return plain text, `{title, body}` or a list of text elements. "
+            "The host inserts a blank line between blocks. Keep the page within 32 KiB and the encoded "
+            "reply within 64 KiB. The guest receives no path, network or account access.",
+            "",
+            "The CLI emits `entry: \"plugin.js\"`, `viewer.experiment = 1` and the required "
+            "`read_selected_resource` declaration. Use `iris-cli check` for that package. "
+            "The Rust SDK manifest example expects `plugin.wasm` for viewers. To test a Wasm viewer use "
+            "`cargo test --offline --locked --lib --tests` with `MockHost` in the Rust starter. "
+            "CLI preview and test execute only script entries.",
+        ]
+    else:
+        lines += [
+            '只声明一个查看器。要识别以 `BOOK#` 开头且无扩展名的文本，把 `"extensions":["srt"]` 换成 '
+            '`"magic_hex":"424f4f4b23"`。运行 `printf "BOOK#First" > sample` 和 '
+            '`iris-cli preview --sample-file sample pages.js`。文件头优先于扩展名。省略 `--sample-file` '
+            '时使用内置的双段 SRT。热重载会话始终使用初次选择的内容。',
+            "",
+            "每次 `open(view)` 从头只读。`view.resource.readText({maxBytes: 16384})` 按指定的正字节数上限"
+            "顺序读取 UTF-8 文本，首次读取应包含完整文件头。至少读一次，返回纯文本、`{title, body}` 或文本列表。"
+            "宿主在块之间插入空行。正文最多 32 KiB，编码后的整条回复最多 64 KiB。"
+            "脚本拿不到路径、网络权限或账号。",
+            "",
+            "CLI 生成 `entry: \"plugin.js\"`、`viewer.experiment = 1` 和必需的 `read_selected_resource` 声明。"
+            "脚本包用 `iris-cli check` 校验。Rust SDK 清单示例要求查看器入口为 `plugin.wasm`。"
+            "测试 Wasm 查看器时，在 Rust 起步工程内用 `cargo test --offline --locked --lib --tests` "
+            "和 `MockHost` 回放。CLI 预览与测试只运行脚本入口。",
+        ]
     return ("\n".join(lines) + "\n").encode()
 
 
-def viewer_artifacts(manifest, envelope):
+def viewer_artifacts(manifest, envelope, script):
     folder = CURRENT + "/"
     return {
         folder + "plugin.json": manifest,
-        folder + "en.md": viewer_page(True),
-        folder + "zh-Hans.md": viewer_page(False),
+        folder + "en.md": viewer_page(True, script),
+        folder + "zh-Hans.md": viewer_page(False, script),
         folder + "viewer_input.json": pretty({
             **envelope, "body": {"event": "viewer_input", "input": {
                 "request_id": "11", "size": "12", "offset": "0", "blob": "21", "len": 12, "locator": "line-2"}}}),
@@ -337,6 +396,18 @@ def viewer_artifacts(manifest, envelope):
             '  | { kind: "display"; title: string; text: string; locator: string; '
             'previous?: string | null; next?: string | null };\n'
             'export type ViewerCommand = { command: "viewer_result"; request_id: string; result: ViewerResult };\n'
+            "\n// Experimental script viewer. A fresh read-only context is granted for one open(view).\n"
+            "export type ScriptViewerNode = { readonly viewerNode: unique symbol };\n"
+            "export type ScriptViewerContext = {\n"
+            "  readonly resource: { readText(options?: { maxBytes?: number }): string };\n"
+            "  readonly ui: {\n"
+            "    text(value: string): ScriptViewerNode;\n"
+            "    list<T>(items: T[], render: (item: T, index: number) => ScriptViewerNode): ScriptViewerNode;\n"
+            "  };\n"
+            "};\n"
+            "export type ScriptViewerPage = string | ScriptViewerNode\n"
+            "  | { title?: string; body: string }\n"
+            "  | { title?: string; blocks: { kind?: string; text: string }[] };\n"
         ).encode(),
     }
 
@@ -411,7 +482,7 @@ def generate(root: Path) -> dict[str, bytes]:
         *[f'  | {{ command: "{name}"; {field}: number }}' for name, field in functions],
     ]
     artifacts[f"{PLAYBACK}/bindings.d.ts"] = ("\n".join(declarations) + ";\n").encode()
-    artifacts.update(viewer_artifacts(viewer, envelope))
+    artifacts.update(viewer_artifacts(viewer, envelope, source[SCRIPT_VIEWER]))
     return artifacts
 
 

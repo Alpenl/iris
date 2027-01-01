@@ -67,7 +67,7 @@ iris-cli pack --out dist --deno /opt/bin/deno controls
 ```
 
 - `config`、`js`、`viewer`、`counter` 与已构建的 `plugin.js` 工程全程无需 `--deno`。`check` 与 `lint` 直接通过内建 `iris-script` 静态校验语法、导出入口与禁用全局（`Deno`、`fetch`、`__proto__` 等），`runtime_executed` 始终为 `false`。
-- 提供 `--deno` 后，`ts`、`jsx`、`tsx` 的 `lint` 使用 Deno 解析器和工具内置规则；`check`、`build`、`pack` 额外对 TS、TSX 做离线类型检查，并利用 Deno 内建发射器在隔离临时目录转为干净 ES JS（`createElement` / `Fragment`，零自研 TS 编译器、宿主运行时零 Deno 依赖），随后交给 `iris-script::CompiledModule::compile` 静态复核。
+- 提供 `--deno` 后，`ts`、`jsx`、`tsx` 的 `lint` 使用 Deno 解析器和工具内置规则。单文件 TS 的 `lint` 还会转译后核对真实入口。`check`、`build`、`pack` 额外对 TS、TSX 做离线类型检查，并利用 Deno 内建发射器在隔离临时目录转为干净 ES JS（`createElement` / `Fragment`，零自研 TS 编译器、宿主运行时零 Deno 依赖），随后交给 `iris-script::CompiledModule::compile` 静态复核。
 - 这些模板不含第三方依赖。TS、JSX 和 TSX 工程必须保留生成的 `.deno-version`、`deno.json` 和 `deno.lock`。缺少锁、修改了工具配置或版本不符时，请先在新目标生成同版模板，再人工比较。检查器不会补锁、联网、读取用户缓存或加载项目插件。
 - `fmt` 默认为只读检查，只处理选中的源文件或主清单。显式 `--write` 才会在校验新旧内容后替换原件。锁定文件和其它资源保持原样。
 

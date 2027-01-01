@@ -169,6 +169,27 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
             source.write_bytes(original + b'\nexport const broken: number = "private-source";\n')
             problem = run("check", *tool, target, status=1)["diagnostics"][0]
             assert problem["field"] == "types" and problem["line"] > 0
+            # Type-check the exported script bindings in the same pinned
+            # project as the author. No imports or project tool hooks.
+            view_types = (sdk.parent / "0.0.10/bindings.d.ts").read_bytes()
+            script = (home / "pages.js").read_bytes().replace(
+                b"open(view)", b"open(view: ScriptViewerContext): ScriptViewerPage"
+            )
+            typed = script + view_types
+            source.write_bytes(typed)
+            run("lint", *tool, target)
+            run("check", *tool, target)
+            (home / "example.srt").write_bytes("1\nProof\n\n2\n第二段".encode())
+            checked = run("test", *tool, "--sample-file", "example.srt", target)
+            blocks = checked["checks"]["semantic_controls_and_execution"]["viewer_blocks"]
+            assert [b["text"] for b in blocks] == ["1\nProof", "2\n第二段"]
+            source.write_bytes(typed.replace(b"maxBytes: 16384", b'maxBytes: "16384"'))
+            assert run("check", *tool, target, status=1)["diagnostics"][0]["field"] == "types"
+            missing = typed.replace(b"export function open", b"// export function open(view) {}\n"
+                                    b"export function close")
+            source.write_bytes(missing)
+            for command in ("lint", "check"):
+                assert run(command, *tool, target, status=1)["diagnostics"][0]["field"] == "entry"
             source.write_bytes(original)
             for pin in (".deno-version", "deno.lock", "deno.json"):
                 path = source.parent / pin

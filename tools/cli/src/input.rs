@@ -313,26 +313,6 @@ pub(crate) fn script(text: &str) -> Result<(&str, &str), &'static str> {
     Ok((json, body))
 }
 
-pub(crate) fn exports(body: &str, expected: &str) -> bool {
-    let Some((head, rest)) = body.split_once('(') else {
-        return false;
-    };
-    let mut words = head.split_whitespace();
-    if words.next() != Some("export") {
-        return false;
-    }
-    let keyword = match words.next() {
-        Some("async") => words.next(),
-        word => word,
-    };
-    keyword == Some("function")
-        && words.next() == Some(expected)
-        && words.next().is_none()
-        && rest
-            .split_once(')')
-            .is_some_and(|(_, tail)| tail.trim_start().starts_with('{') && tail.contains('}'))
-}
-
 #[cfg(test)]
 fn reference(root: &Path, name: &str) -> Result<PathBuf, InputError> {
     reference_meta(root, name).map(|(file, _)| file)

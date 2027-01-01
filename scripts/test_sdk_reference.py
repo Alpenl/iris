@@ -120,6 +120,9 @@ class ReferenceTests(unittest.TestCase):
             ("plugin.json", "read_selected_resource", "read_state"),
             ("bindings.rs", "dispatch", "internal_debug"),
             ("bindings.d.ts", "offset: string", "offset: number"),
+            ("bindings.d.ts", "readText(options?", "readText(options"),
+            ("en.md", "--sample-file", "--filename"),
+            ("zh-Hans.md", "plugin.js", "plugin.ts"),
             ("viewer_input.json", '"window": "2"', '"window": "1"'),
             ("viewer_input.json", '"blob": "21"', '"blob": 21'),
             ("viewer_read.json", '"offset": "6"', '"offset": "7"'),
@@ -134,6 +137,17 @@ class ReferenceTests(unittest.TestCase):
         with self.assertRaises(sdk.Drift) as caught:
             sdk.verify(self.root, self.snapshot)
         self.assertEqual(caught.exception.issue["field"], "public")
+
+    def test_both_viewer_guides_ship_the_real_script_starter(self):
+        source = Path("tools/cli/templates/viewer.js")
+        starter = (sdk.ROOT / source).read_text(encoding="utf-8")
+        for lang in ("en", "zh-Hans"):
+            page = (self.snapshot / sdk.CURRENT / f"{lang}.md").read_text(encoding="utf-8")
+            self.assertIn(starter, page)
+            self.assertIn('iris-cli test --sample-file sample.srt pages.js', page)
+            self.assertIn("MockHost", page)
+            self.assertIn("424f4f4b23", page)
+        self.reject(self.root / source, "16384", "16385", field="generated")
 
     def test_viewer_source_drift_blocks_generation_even_with_unchanged_artifacts(self):
         for relative, old, new, field in (
