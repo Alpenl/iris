@@ -3,15 +3,25 @@
 use super::{
     Desktop,
     controls::command_button,
-    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, tokens::with_alpha},
+    kit::{self, Glyph, tokens::with_alpha},
+    titlebar::top_row_height,
 };
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, MouseButton, Role, ScrollHandle, Window, div,
+    Context, Div, FocusHandle, MouseButton, Rgba, Role, ScrollHandle, Window, div,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgba,
 };
 use iris_app::{Action, LoadId, SubtitleSlot};
 use iris_media::Update;
 use std::time::Duration;
+
+/// The ground of the music page, a little warmer than black.
+pub(super) const GROUND: Rgba = Rgba {
+    r: 0x1d as f32 / 255.,
+    g: 0x15 as f32 / 255.,
+    b: 0x12 as f32 / 255.,
+    a: 1.,
+};
+const COVER_ROUND: f32 = 16.;
 
 /// Commands retained by accessibility clients can run after a track change.
 /// Delayed lyrics have different seek targets even with the same selection.
@@ -93,11 +103,12 @@ impl Desktop {
         &self,
         cover_size: Option<[u32; 2]>,
         t: kit::ThemeTokens,
+        window: &Window,
     ) -> [f32; 2] {
         let ratio = cover_size
             .filter(|[w, h]| *w > 0 && *h > 0)
             .map_or(1., |[w, h]| (w as f32 / h as f32).clamp(0.6, 1.8));
-        let chrome_h = f32::from(t.titlebar_h) + f32::from(t.dock_h) + 28.;
+        let chrome_h = top_row_height(t) + self.dock_height(true, window) + 28.;
         let cover_h = (320. * t.ui_scale.max(1.)).round();
         let cover_w = (cover_h * ratio).round().clamp(300., 560.);
         let has_lyrics =
@@ -147,12 +158,15 @@ impl Desktop {
         let Some(source) = self.lyrics.source else {
             return stage;
         };
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let size = window.viewport_size();
-        let layout = CardLayout::new(f32::from(size.width), f32::from(size.height), t.ui_scale);
-        let s = layout.scale;
-        let title = song.title.as_deref().unwrap_or(&self.title);
+        let [width, height] = self.tools.room(window);
+        let layout = CardLayout::new(width, height, t.ui_scale);
+        let s = t.ui_scale;
+        let title = match &song.title {
+            Some(title) => title.to_string(),
+            None => self.shown_title(),
+        };
         let artist = song.artist.as_deref().filter(|v| !v.trim().is_empty());
         let album = song.album.as_deref().filter(|v| !v.trim().is_empty());
         let square = div()
@@ -163,12 +177,9 @@ impl Desktop {
             .justify_center()
             .w(px(layout.cover))
             .h(px(layout.cover))
-            .rounded(t.r_lg)
+            .rounded(px(COVER_ROUND))
             .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line)
-            .shadow(t.popover_shadow());
+            .bg(rgba(0xffffff0d));
         let cover = if song.cover {
             div()
                 .id("music-cover")
@@ -176,7 +187,7 @@ impl Desktop {
                 .role(Role::Image)
                 .aria_label(a.label("内嵌专辑封面", "Embedded album cover"))
                 .flex_none()
-                .child(self.video.compose_cover(square, t.r_lg))
+                .child(self.video.compose_cover(square, px(COVER_ROUND)))
         } else {
             div()
                 .id("music-no-cover")
@@ -200,9 +211,9 @@ impl Desktop {
             .when(layout.compact, |v| v.flex_1())
             .when(!layout.compact, |v| v.w(px(layout.cover)))
             .child(
-                kit::ellipsis_text(title.to_owned())
+                kit::ellipsis_text(title)
                     .w_full()
-                    .font_weight(FontWeight::MEDIUM)
+                    .map(|el| kit::strong(el, a))
                     .text_size(title_size)
                     .line_height(relative(1.38))
                     .text_color(t.text),
@@ -233,13 +244,14 @@ impl Desktop {
             .when(layout.compact, |v| v.w_full())
             .when(!layout.compact, |v| v.flex_col())
             .child(cover)
-            .child(metadata);
-        let lyric_scale = (s * self.subtitles.lyric_scale()).clamp(0.75, 2.2);
+            // The column names the song when it is open.
+            .when(self.tools.seat(window).is_none(), |v| v.child(metadata));
+        let lyric_scale = (layout.lyrics * self.subtitles.lyric_scale()).clamp(0.5, 2.2);
         let gap = (2. + self.subtitles.lyric_gap() * 28.).round();
         let has_lyrics = self.subtitles.visible
             && (!song.rows.is_empty() || song.plain.iter().any(Option::is_some));
         let fade_h = px((24. * t.ui_scale).round());
-        let load = kit::style_button(
+        let load = kit::style_pill_button(
             command_button(
                 "music-load",
                 a.label("选择本地歌词文件", "Choose local lyrics file"),
@@ -251,42 +263,33 @@ impl Desktop {
                     }
                 },
             ),
-            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
             t,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(kit::icons::render(
-            Glyph::Subtitles,
-            IconSize::Sm,
-            t.text_dim,
-            t,
-        ))
         .child(a.label("加载歌词", "Load lyrics"));
-        let empty_hint = |caption: &'static str, action| {
+        let empty = (!has_lyrics).then(|| {
+            let caption = if self.subtitles.visible {
+                empty_lyrics_label(
+                    a,
+                    self.subtitles.snapshot.tracks.is_empty(),
+                    source.delay_ms < 0 && source.selected.iter().any(Option::is_some),
+                )
+            } else {
+                a.label("歌词已隐藏", "Lyrics hidden")
+            };
             div()
-                .flex_1()
-                .min_h(px(64.))
                 .flex()
                 .flex_col()
+                .flex_none()
+                .max_w_full()
                 .items_center()
-                .justify_center()
-                .gap(t.sp_2)
-                .px(t.sp_3)
-                .child(kit::icons::render(
-                    Glyph::Subtitles,
-                    IconSize::Lg,
-                    t.text_faint,
-                    t,
-                ))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text_dim)
-                        .text_center()
-                        .child(caption),
-                )
-                .child(div().pt(t.sp_1).child(action))
-        };
+                .gap(px(12.))
+                .text_size(t.text_md)
+                .text_color(t.text_dim)
+                .text_center()
+                .child(caption)
+                .child(load)
+        });
         let words = div()
             .id("music-lyrics")
             .accessibility_id("music-lyrics")
@@ -296,134 +299,96 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px((4. * lyric_scale).round()))
-            .when(has_lyrics, |v| v.py(fade_h))
+            .py(fade_h)
             .overflow_y_scroll()
             .track_scroll(&self.lyrics.scroll);
-        let (words, footer_load) = if !self.subtitles.visible {
-            (
-                words.child(empty_hint(a.label("歌词已隐藏", "Lyrics hidden"), load)),
-                None,
-            )
-        } else if !has_lyrics {
-            let label = empty_lyrics_label(
-                a,
-                self.subtitles.snapshot.tracks.is_empty(),
-                source.delay_ms < 0 && source.selected.iter().any(Option::is_some),
-            );
-            (words.child(empty_hint(label, load)), None)
-        } else {
-            (
-                words
-                    .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
-                        |(i, (row, focus))| {
-                            let at = row.seek;
-                            let active = row.active;
-                            let id = format!("music-line-{i}");
-                            let label = [row.primary.as_deref(), row.secondary.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            let line =
-                                if self.player.state().duration.is_some_and(|total| at < total) {
-                                    command_button(
-                                        id,
-                                        seek_lyric_label(a, at, &label),
-                                        focus,
-                                        cx,
-                                        move |view, _, cx| view.play_lyric(source, at, cx),
-                                    )
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .hover(move |d| {
-                                        d.bg(t.hover).text_color(if active {
-                                            t.text
-                                        } else {
-                                            t.text_muted
-                                        })
-                                    })
-                                    .active(move |d| d.bg(t.selected))
-                                    .focus_visible(move |d| d.border_color(t.accent).bg(t.hover))
-                                } else {
-                                    div()
-                                        .id(("music-static-line", i))
-                                        .accessibility_id(id)
-                                        .role(Role::Group)
-                                        .aria_label(label)
-                                };
-                            line.relative()
-                                .flex()
-                                .flex_none()
-                                .flex_col()
-                                .w_full()
-                                .gap(px(gap))
-                                .rounded(t.r_sm)
-                                .border_1()
-                                .border_color(if active { t.line } else { rgba(0) })
-                                .pl(px(14.))
-                                .pr(px(10.))
-                                .py(px(((if active { 8. } else { 6. }) * lyric_scale).round()))
-                                .text_color(if active { t.text } else { t.text_dim })
-                                .when(active, |v| {
-                                    v.bg(t.surface).child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .top(px(4.))
-                                            .bottom(px(4.))
-                                            .w(px(2.))
-                                            .bg(t.accent),
-                                    )
-                                })
-                                .when_some(row.primary.as_deref(), |v, text| {
-                                    v.child(
-                                        div()
-                                            .text_size(px(((if active { 19. } else { 15. })
-                                                * lyric_scale)
-                                                .round()))
-                                            .line_height(relative(1.48))
-                                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                                            .child(text.to_owned()),
-                                    )
-                                })
-                                .when_some(row.secondary.as_deref(), |v, text| {
-                                    v.child(
-                                        div()
-                                            .text_size(px(((if active { 14. } else { 13. })
-                                                * lyric_scale)
-                                                .round()))
-                                            .line_height(relative(1.45))
-                                            .text_color(if active {
-                                                t.text_muted
-                                            } else {
-                                                t.text_faint
-                                            })
-                                            .child(text.to_owned()),
-                                    )
-                                })
-                        },
-                    ))
-                    .children(song.plain.iter().enumerate().filter_map(|(i, item)| {
-                        let text = item.as_deref()?;
-                        Some(
-                            div()
-                                .w_full()
-                                .flex_none()
-                                .px(px(12.))
-                                .py(px((4. * lyric_scale).round()))
-                                .text_size(px(
-                                    ((if i == 0 { 16. } else { 14. }) * lyric_scale).round()
-                                ))
-                                .line_height(relative(1.5))
-                                .text_color(if i == 0 { t.text } else { t.text_muted })
-                                .child(text.to_owned()),
+        let words = words
+            .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
+                |(i, (row, focus))| {
+                    let at = row.seek;
+                    let active = row.active;
+                    let id = format!("music-line-{i}");
+                    let label = [row.primary.as_deref(), row.secondary.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let line = if self.player.state().duration.is_some_and(|total| at < total) {
+                        command_button(
+                            id,
+                            seek_lyric_label(a, at, &label),
+                            focus,
+                            cx,
+                            move |view, _, cx| view.play_lyric(source, at, cx),
                         )
-                    })),
-                Some(load),
-            )
-        };
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .hover(move |d| {
+                            d.bg(with_alpha(t.text, 0.06)).text_color(if active {
+                                t.text
+                            } else {
+                                t.text_muted
+                            })
+                        })
+                        .active(move |d| d.bg(t.selected))
+                        .focus_visible(move |d| d.border_color(t.accent).bg(t.hover))
+                    } else {
+                        div()
+                            .id(("music-static-line", i))
+                            .accessibility_id(id)
+                            .role(Role::Group)
+                            .aria_label(label)
+                    };
+                    line.relative()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(gap))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(0))
+                        .px(px(10.))
+                        .text_color(if active { t.text } else { t.text_dim })
+                        .when_some(row.primary.as_deref(), |v, text| {
+                            v.child(
+                                div()
+                                    .text_size(px(
+                                        ((if active { 34. } else { 24. }) * lyric_scale).round()
+                                    ))
+                                    .line_height(px(((if active { 50. } else { 42. })
+                                        * lyric_scale)
+                                        .round()))
+                                    .when(active, |d| kit::strong(d, a))
+                                    .child(text.to_owned()),
+                            )
+                        })
+                        .when_some(row.secondary.as_deref(), |v, text| {
+                            v.child(
+                                div()
+                                    .text_size(px(
+                                        ((if active { 20. } else { 17. }) * lyric_scale).round()
+                                    ))
+                                    .line_height(relative(1.45))
+                                    .text_color(if active { t.text_muted } else { t.text_faint })
+                                    .child(text.to_owned()),
+                            )
+                        })
+                },
+            ))
+            .children(song.plain.iter().filter_map(|item| {
+                let text = item.as_deref()?;
+                Some(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.))
+                        .text_size(px((24. * lyric_scale).round()))
+                        .line_height(px((42. * lyric_scale).round()))
+                        .text_color(t.text_muted)
+                        .child(text.to_owned()),
+                )
+            }));
         let fade = |angle: f32| {
             div()
                 .absolute()
@@ -432,8 +397,8 @@ impl Desktop {
                 .h(fade_h)
                 .bg(linear_gradient(
                     angle,
-                    linear_color_stop(t.bg, 0.),
-                    linear_color_stop(with_alpha(t.bg, 0.), 1.),
+                    linear_color_stop(GROUND, 0.),
+                    linear_color_stop(with_alpha(GROUND, 0.), 1.),
                 ))
         };
         let lyrics_panel = div()
@@ -446,9 +411,8 @@ impl Desktop {
             .overflow_hidden()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(words)
-            .when(has_lyrics, |d| {
-                d.child(fade(180.).top_0()).child(fade(0.).bottom_0())
-            });
+            .child(fade(180.).top_0())
+            .child(fade(0.).bottom_0());
         let body = div()
             .flex()
             .flex_col()
@@ -458,18 +422,8 @@ impl Desktop {
             .gap(t.sp_2)
             .when(layout.compact, |v| v.w_full())
             .when(!layout.compact, |v| v.h_full())
-            .child(lyrics_panel)
-            .when_some(footer_load, |v, load| {
-                v.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .pt(t.sp_1)
-                        .child(load),
-                )
-            });
-        let pad_x = px((if layout.compact { 16. } else { 32. * s }).round());
+            .child(lyrics_panel);
+        let pad_x = px((if layout.compact { 16. } else { 64. * s }).round());
         let top_pad = px(if self.message.is_some() {
             52.
         } else if layout.compact {
@@ -487,26 +441,30 @@ impl Desktop {
                 .items_center()
                 .min_h_0()
                 .w_full()
-                .max_w(px((920. * s).round()))
+                .max_w(px(layout.cover * 3.6))
                 .h_full()
                 .px(pad_x)
                 .pt(top_pad)
                 .pb(px((if layout.compact { 14. } else { 24. * s }).round()))
-                .gap(px((if layout.compact { 14. } else { 36. * s }).round()))
-                .bg(t.bg)
+                .gap(px((if layout.compact { 14. } else { 48. * s }).round()))
                 .text_color(t.text)
-                .when(layout.compact, |v| v.flex_col())
+                .when(layout.compact || !has_lyrics, |v| v.flex_col())
+                .when(!has_lyrics, |v| v.justify_center())
                 .child(heading)
-                .child(body),
+                .map(|v| match empty {
+                    Some(empty) => v.child(empty),
+                    None => v.child(body),
+                }),
         )
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardLayout {
-    scale: f32,
     compact: bool,
     cover: f32,
+    /// How large the words are. One beside a cover of full size.
+    lyrics: f32,
 }
 
 impl CardLayout {
@@ -517,28 +475,24 @@ impl CardLayout {
             1.
         };
         let (w, h) = (width / ui_scale, height / ui_scale);
-        let step = if w >= 1500. && h >= 820. {
-            1.45
-        } else if w >= 1040. && h >= 560. {
-            1.2
-        } else {
-            1.
-        };
-        let scale = step * ui_scale;
-        let room = (height - (72. + 86.) * scale).max(0.);
-        let compact = w < 640. || h < 480. || room < 112. * scale;
+        let compact = w < 640. || h < 480.;
         let cover = if compact {
             (68. * ui_scale)
                 .min((height * 0.22).max(48.))
                 .min((width * 0.28).max(48.))
-                .round()
         } else {
-            room.min(220. * scale).max(112. * ui_scale).round()
+            (w * 0.31).min(h * 0.45).min(460.) * ui_scale
+        }
+        .round();
+        let lyrics = if compact {
+            0.62 * ui_scale
+        } else {
+            (cover / 320.).max(0.7 * ui_scale)
         };
         Self {
-            scale,
             compact,
             cover,
+            lyrics,
         }
     }
 }
@@ -648,8 +602,8 @@ mod tests {
     fn card_layout_scales_with_viewport_and_fits_small_windows() {
         let wide = CardLayout::new(1120., 680., 1.);
         assert!(!wide.compact);
-        assert_eq!(wide.scale, 1.2);
-        assert!(wide.cover >= 112. && wide.cover <= 264.);
+        assert_eq!(wide.cover, 306.);
+        assert!(wide.lyrics < 1. && wide.lyrics > 0.9);
 
         let narrow = CardLayout::new(480., 600., 1.);
         assert!(narrow.compact);

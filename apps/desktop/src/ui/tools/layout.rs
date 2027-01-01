@@ -1,26 +1,23 @@
-//! Which panels stand in the tool area, and in which half. Rules only.
+//! Which contents the column has, and which one it shows. Rules only.
 use gpui::SharedString;
 use std::collections::HashSet;
 
-/// One panel, for as long as the window lives.
+/// One content of the column, for as long as the window lives.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::ui) enum Tab {
+    /// The opened files, or what was played before when none are open.
+    Files,
     Notes,
     /// A plugin's panel, named by the plugin and its own identifier.
     Script(SharedString),
 }
-
-pub(super) const UPPER: usize = 0;
-pub(super) const LOWER: usize = 1;
 
 /// A tab that is listed but not mounted has nothing to draw yet. Choosing it
 /// mounts it first.
 #[derive(Default)]
 pub(super) struct Layout {
     tabs: Vec<(Tab, bool)>,
-    /// Kept while a panel is away, so that it comes back to the same half.
-    low: HashSet<Tab>,
-    shown: [Option<Tab>; 2],
+    shown: Option<Tab>,
     news: HashSet<Tab>,
 }
 
@@ -29,88 +26,37 @@ impl Layout {
         self.tabs = tabs;
         self.news
             .retain(|tab| self.tabs.iter().any(|(t, _)| t == tab));
-        for half in [UPPER, LOWER] {
-            let kept = self.shown[half]
-                .take()
-                .filter(|tab| self.mounted(tab) && self.half(tab) == half);
-            self.shown[half] = kept.or_else(|| {
-                let mut live = self.tabs.iter().filter(|(_, mounted)| *mounted);
-                live.find(|(tab, _)| self.half(tab) == half)
-                    .map(|(tab, _)| tab.clone())
-            });
-        }
+        let kept = self.shown.take().filter(|tab| self.mounted(tab));
+        self.shown = kept.or_else(|| self.first().cloned());
     }
 
-    pub fn mounted(&self, tab: &Tab) -> bool {
+    fn first(&self) -> Option<&Tab> {
+        let mut live = self.tabs.iter().filter(|(_, mounted)| *mounted);
+        live.next().map(|(tab, _)| tab)
+    }
+
+    fn mounted(&self, tab: &Tab) -> bool {
         self.tabs.iter().any(|(t, mounted)| *mounted && t == tab)
     }
 
-    pub fn any_mounted(&self) -> bool {
-        self.tabs.iter().any(|(_, mounted)| *mounted)
+    pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().map(|(tab, _)| tab)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.tabs.is_empty()
+    /// Something to draw other than this tab.
+    pub fn other(&self, tab: &Tab) -> Option<&Tab> {
+        let mut live = self.tabs.iter().filter(|(_, mounted)| *mounted);
+        live.find(|(t, _)| t != tab).map(|(tab, _)| tab)
     }
 
-    /// Both halves have something to draw. One of them alone takes it all.
-    pub fn split(&self) -> bool {
-        let live = |low: bool| {
-            let mut tabs = self.tabs.iter().filter(|(_, mounted)| *mounted);
-            tabs.any(|(tab, _)| self.low.contains(tab) == low)
-        };
-        live(false) && live(true)
-    }
-
-    pub fn half(&self, tab: &Tab) -> usize {
-        usize::from(self.split() && self.low.contains(tab))
-    }
-
-    pub fn group(&self, half: usize) -> Vec<Tab> {
-        let tabs = self.tabs.iter().map(|(tab, _)| tab);
-        tabs.filter(|tab| self.half(tab) == half).cloned().collect()
-    }
-
-    pub fn shown(&self, half: usize) -> Option<&Tab> {
-        self.shown[half].as_ref()
-    }
-
-    pub fn shows(&self, tab: &Tab) -> bool {
-        self.shown.iter().flatten().any(|shown| shown == tab)
+    pub fn shown(&self) -> Option<&Tab> {
+        self.shown.as_ref()
     }
 
     pub fn select(&mut self, tab: &Tab) {
         if self.mounted(tab) {
-            self.shown[self.half(tab)] = Some(tab.clone());
+            self.shown = Some(tab.clone());
         }
-    }
-
-    /// Whether a tab dropped on this half would change anything.
-    pub fn takes(&self, tab: &Tab, half: usize) -> bool {
-        if !self.mounted(tab) {
-            false
-        } else if self.split() {
-            self.half(tab) != half
-        } else {
-            half == LOWER && self.tabs.iter().filter(|(_, mounted)| *mounted).count() > 1
-        }
-    }
-
-    pub fn place(&mut self, tab: &Tab, half: usize) {
-        if !self.takes(tab, half) {
-            return;
-        }
-        if !self.split() {
-            self.low.clear();
-        }
-        if half == LOWER {
-            self.low.insert(tab.clone());
-        } else {
-            self.low.remove(tab);
-        }
-        let tabs = std::mem::take(&mut self.tabs);
-        self.sync(tabs);
-        self.select(tab);
     }
 
     pub fn tell(&mut self, tab: &Tab) {
@@ -121,7 +67,7 @@ impl Layout {
 
     /// What is on screen is no longer new.
     pub fn read(&mut self) {
-        for tab in self.shown.iter().flatten() {
+        if let Some(tab) = &self.shown {
             self.news.remove(tab);
         }
     }
@@ -168,52 +114,22 @@ mod tests {
     fn a_tab_that_is_gone_gives_way_to_one_with_something_to_draw() {
         let (a, b) = (script("a"), script("b"));
         let mut layout = layout(&[(Tab::Notes, false), (a.clone(), true), (b.clone(), true)]);
-        assert_eq!(layout.shown(UPPER), Some(&a));
+        assert_eq!(layout.shown(), Some(&a));
         layout.select(&b);
         layout.select(&Tab::Notes);
-        assert_eq!(layout.shown(UPPER), Some(&b));
+        assert_eq!(layout.shown(), Some(&b));
+        assert_eq!(layout.other(&b), Some(&a));
         layout.sync(vec![(Tab::Notes, false), (a.clone(), true)]);
-        assert_eq!(layout.shown(UPPER), Some(&a));
+        assert_eq!(layout.shown(), Some(&a));
+        assert!(layout.other(&a).is_none());
         layout.sync(vec![(Tab::Notes, false)]);
-        assert!(layout.shown(UPPER).is_none() && !layout.any_mounted());
-    }
-
-    #[test]
-    fn a_half_left_empty_gives_its_room_back() {
-        let (a, b) = (script("a"), script("b"));
-        let all = vec![(Tab::Notes, true), (a.clone(), true), (b.clone(), true)];
-        let mut layout = layout(&all);
-        assert!(layout.takes(&a, LOWER) && !layout.takes(&a, UPPER));
-        layout.place(&a, LOWER);
-        assert!(layout.split());
-        assert_eq!(layout.group(LOWER), vec![a.clone()]);
-        assert_eq!(layout.shown(UPPER), Some(&Tab::Notes));
-        assert!(layout.shows(&a));
-        // The upper half empties, so the lower one stands alone.
-        layout.sync(vec![(a.clone(), true)]);
-        assert!(!layout.split());
-        assert_eq!(layout.shown(UPPER), Some(&a));
-        assert!(layout.shown(LOWER).is_none());
-        // Everything comes back to where it was.
-        layout.sync(all);
-        assert_eq!(layout.shown(LOWER), Some(&a));
-        layout.place(&a, UPPER);
-        assert!(!layout.split());
-        assert_eq!(layout.shown(UPPER), Some(&a));
-    }
-
-    #[test]
-    fn a_single_panel_has_nothing_to_share_the_area_with() {
-        let mut layout = layout(&[(Tab::Notes, true), (script("a"), false)]);
-        assert!(!layout.takes(&Tab::Notes, LOWER));
-        layout.place(&Tab::Notes, LOWER);
-        assert!(!layout.split());
+        assert!(layout.shown().is_none());
     }
 
     #[test]
     fn news_lasts_until_the_panel_is_seen() {
         let a = script("a");
-        let mut layout = layout(&[(Tab::Notes, true), (a.clone(), true)]);
+        let mut layout = layout(&[(Tab::Files, true), (a.clone(), true)]);
         layout.tell(&a);
         layout.tell(&script("gone"));
         layout.read();

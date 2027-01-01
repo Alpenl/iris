@@ -1,5 +1,5 @@
-//! The sidebar header, and the two menus that open from it. Every view of the
-//! sidebar shares them, so a setting has one place wherever the user is.
+//! The two buttons at the end of the row of tabs while the files are in view,
+//! and the menus that open from them.
 use super::{CONTROLS, Command, Filter, Head, Panel};
 use crate::ui::{
     Desktop,
@@ -30,21 +30,19 @@ enum Item {
 }
 
 /// The keyboard visits these in the order in which they are drawn.
-const MORE: [Item; 14] = [
+const MORE: [Item; 12] = [
     Item::Open(Shortcut::OpenFile),
     Item::Open(Shortcut::OpenFolder),
     Item::Open(Shortcut::OpenUrl),
     Item::Run(Command::Add),
     Item::Run(Command::Collection),
+    Item::Run(Command::Lists),
     Item::Run(Command::Filmstrip),
     Item::Run(Command::Filter(Filter::All)),
     Item::Run(Command::Filter(Filter::Photos)),
     Item::Run(Command::Filter(Filter::Media)),
     Item::Run(Command::Compact(true)),
     Item::Run(Command::Compact(false)),
-    Item::Run(Command::Right(false)),
-    Item::Run(Command::Right(true)),
-    Item::Run(Command::Hover),
 ];
 
 impl Item {
@@ -79,6 +77,7 @@ impl Item {
             Self::Open(Shortcut::OpenUrl) => Glyph::Globe,
             Self::Run(Command::Add) => Glyph::Plus,
             Self::Run(Command::Collection) => Glyph::Star,
+            Self::Run(Command::Lists) => Glyph::Layers,
             Self::Run(Command::Filmstrip) => Glyph::Filmstrip,
             _ => Glyph::Folder,
         }
@@ -99,16 +98,13 @@ impl Command {
             Self::Filter(Filter::Media) => "gallery-media",
             Self::Compact(true) => "gallery-rows",
             Self::Compact(false) => "gallery-covers",
-            Self::Right(false) => "gallery-left",
-            Self::Right(true) => "gallery-right",
-            Self::Hover => "gallery-hover",
         }
     }
 
     pub(super) fn label(self, a: Appearance) -> &'static str {
         match self {
-            Self::Lists => a.label("播放列表", "Playlists"),
-            Self::Files => a.label("文件", "Files"),
+            Self::Lists => a.label("保存的列表", "Saved lists"),
+            Self::Files => a.label("返回文件", "Back to files"),
             Self::Cancel => a.label("取消扫描", "Cancel scan"),
             Self::Add => a.label("添加目录到资料库", "Add folder to library"),
             Self::Collection => a.label("资料库", "Library"),
@@ -118,16 +114,13 @@ impl Command {
             Self::Filter(Filter::Media) => a.label("影音", "A/V"),
             Self::Compact(true) => a.label("列表", "List"),
             Self::Compact(false) => a.label("封面", "Covers"),
-            Self::Right(false) => a.label("左", "Left"),
-            Self::Right(true) => a.label("右", "Right"),
-            Self::Hover => a.label("移到窗口边缘时展开", "Open at window edge"),
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Menus {
-    /// The header strip. Both menus hang from it.
+    /// The two buttons. Both menus hang from them.
     anchor: Rc<Cell<Bounds<Pixels>>>,
     open: Option<Rc<Menu>>,
 }
@@ -155,8 +148,6 @@ impl Desktop {
             Item::Mode(mode) => self.player.playback_mode() == mode,
             Item::Run(Command::Filter(filter)) => gallery.rows.filter == filter,
             Item::Run(Command::Compact(compact)) => gallery.rows.compact == compact,
-            Item::Run(Command::Right(right)) => gallery.right == right,
-            Item::Run(Command::Hover) => gallery.hover,
             _ => false,
         }
     }
@@ -167,10 +158,8 @@ impl Desktop {
         match item {
             Item::Mode(_) => self.playback_mode_available(),
             Item::Open(command) => self.command_available(command, self.command_owner()),
-            Item::Run(Command::Add | Command::Collection) => {
-                self.library_available()
-                    && !self.library_scanning()
-                    && (item == Item::Run(Command::Add) || gallery.collection.is_none())
+            Item::Run(Command::Add | Command::Collection | Command::Lists) => {
+                self.library_available() && !self.library_scanning()
             }
             Item::Run(Command::Filmstrip) => files && self.filmstrip_available(),
             Item::Run(Command::Filter(_)) => files && gallery.rows.filterable(),
@@ -195,13 +184,12 @@ impl Desktop {
         if !self.gallery_enabled() || self.gallery.confirming() {
             return;
         }
-        let Some(panel) = &mut self.gallery.panel else {
+        let Some(panel) = &self.gallery.panel else {
             return;
         };
         if &panel.head[head as usize] != origin {
             return;
         }
-        panel.preview = false;
         self.gallery.cancel_drag(cx);
         let items: Vec<_> = match head {
             Head::Mode => MODES.into_iter().map(Item::Mode).collect(),
@@ -323,135 +311,57 @@ impl Desktop {
         )
     }
 
-    /// Two views on the left. What happens at the end of an item and the menu
-    /// on the right. The button in the title bar closes the sidebar.
-    pub(super) fn gallery_header(
-        &self,
-        panel: &Panel,
-        width: f32,
-        a: Appearance,
-        cx: &Context<Self>,
-    ) -> Div {
+    /// What happens at the end of an item, and everything else for the list.
+    pub(in crate::ui) fn files_actions(&self, a: Appearance, cx: &Context<Self>) -> Option<Div> {
+        let panel = self.gallery.panel.as_ref()?;
+        if !self.gallery.files() || self.home_listed() {
+            return None;
+        }
         let t = a.tokens();
-        let gallery = &self.gallery;
-        let open = gallery.menus.open.as_ref().map(|menu| menu.head);
-        let tab = |head: Head, active: bool| {
-            let label = CONTROLS[head as usize].label(a);
-            self.gallery_control(panel, head, a, cx)
-                .aria_selected(active)
-                .flex_none()
-                .h_full()
-                .px(px(3.))
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(gpui::rgba(0))
-                .relative()
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_size(t.text_md)
-                .text_color(if active { t.text } else { t.text_dim })
-                .when(!active, |el| el.hover(move |s| s.text_color(t.text)))
-                .focus_visible(move |s| s.border_color(t.accent))
-                .child(label)
-                .when(active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(2.))
-                            .bg(t.accent),
-                    )
-                })
-        };
-        let menu = |head: Head, id: &'static str, label: &'static str| {
+        let open = self.gallery.menus.open.as_ref().map(|menu| menu.head);
+        let menu = |head: Head, id: &'static str, label, glyph, tip: &'static str| {
             let focus = &panel.head[head as usize];
             let origin = focus.clone();
-            command_button(id, label, focus, cx, move |view, window, cx| {
+            let button = command_button(id, label, focus, cx, move |view, window, cx| {
                 view.show_gallery_menu(head, &origin, window, cx)
             })
-            .aria_expanded(open == Some(head))
+            .aria_expanded(open == Some(head));
+            let selected = open == Some(head);
+            kit::style_icon_button(button, glyph, true, selected, false, t)
+                .when(!selected, |v| v.tooltip(kit::tooltip_view(t, tip, None)))
         };
         let mode = self.playback_mode_available().then(|| {
             let mode = self.player.playback_mode();
             let caption = playback_mode_label(mode, a);
-            let button = menu(Head::Mode, "queue-end", a.label("播完后", "When it ends"))
-                .aria_description(caption);
-            let selected = open == Some(Head::Mode);
-            // Name the setting only where both tabs still fit beside it.
-            if width >= (if a.english() { 328. } else { 264. }) * t.ui_scale.max(1.) {
-                kit::style_mono_button(button, selected, false, t)
-                    .font_family(t.font_ui)
-                    .px(px(6.))
-                    .gap(px(6.))
-                    .child(kit::icons::muted(
-                        playback_mode_glyph(mode),
-                        IconSize::Sm,
-                        t,
-                    ))
-                    .child(caption)
-            } else {
-                kit::style_icon_button(button, playback_mode_glyph(mode), true, selected, false, t)
-                    .when(!selected, |v| {
-                        v.tooltip(kit::tooltip_view(t, caption, None))
-                    })
-            }
-        });
-        let more = a.label("更多", "More");
-        let anchor = gallery.menus.anchor.clone();
-        div()
-            .flex_none()
-            .w_full()
-            .h(t.titlebar_h)
-            .border_b_1()
-            .border_color(t.line)
-            .on_children_prepainted(move |children, _, _| {
-                if let Some(row) = children.first() {
-                    anchor.set(*row);
-                }
-            })
-            .child(
-                div()
-                    .size_full()
-                    .pl(px(8.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .when(self.library_available() && !self.library_scanning(), |el| {
-                                el.child(tab(Head::Lists, gallery.lists.view.is_some()))
-                            })
-                            .child(tab(Head::Files, gallery.files())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .children(mode)
-                            .child(
-                                kit::style_icon_button(
-                                    menu(Head::More, "gallery-more", more),
-                                    Glyph::More,
-                                    true,
-                                    open == Some(Head::More),
-                                    false,
-                                    t,
-                                )
-                                .when(open != Some(Head::More), |v| {
-                                    v.tooltip(kit::tooltip_view(t, more, None))
-                                }),
-                            ),
-                    ),
+            let label = a.label("播完后", "When it ends");
+            menu(
+                Head::Mode,
+                "queue-end",
+                label,
+                playback_mode_glyph(mode),
+                caption,
             )
+            .aria_description(caption)
+        });
+        let more = a.label("列表选项", "List options");
+        let anchor = self.gallery.menus.anchor.clone();
+        Some(
+            div()
+                .flex_none()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(row) = children.first() {
+                        anchor.set(*row);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .children(mode)
+                        .child(menu(Head::More, "gallery-more", more, Glyph::Sliders, more)),
+                ),
+        )
     }
 
     pub(in crate::ui) fn gallery_menu_overlay(
@@ -491,9 +401,6 @@ impl Desktop {
                     .when(on, |el| {
                         el.child(kit::icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
                     }),
-                Item::Run(Command::Hover) => {
-                    kit::menu_switch(control.aria_toggled(toggled(on)), label, None, on, t)
-                }
                 _ => {
                     let hint = match item {
                         Item::Open(command) => self.key_hint(command),
@@ -550,7 +457,7 @@ impl Desktop {
         let height = f32::from(view.height - top - gap).max(120.);
         let title = match menu.head {
             Head::Mode => a.label("播完后", "When it ends"),
-            _ => a.label("更多", "More"),
+            _ => a.label("列表选项", "List options"),
         };
         let lines: Vec<_> = if menu.head == Head::Mode {
             let caption = div()
@@ -565,7 +472,7 @@ impl Desktop {
                 .chain(MODES.into_iter().filter_map(|mode| line(Item::Mode(mode))))
                 .collect()
         } else {
-            MORE[..6]
+            MORE[..7]
                 .iter()
                 .filter_map(|item| line(*item))
                 .chain([(false, kit::menu_divider(t).into_any_element())])
@@ -575,10 +482,6 @@ impl Desktop {
                 .chain(choice(a.label("显示", "View"), |command| {
                     matches!(command, Command::Compact(_))
                 }))
-                .chain(choice(a.label("停靠", "Dock"), |command| {
-                    matches!(command, Command::Right(_))
-                }))
-                .chain(MORE[13..].iter().filter_map(|item| line(*item)))
                 .collect()
         };
         let panel = kit::menu_panel("gallery-menu", width, height, &menu.scroll, lines, t)

@@ -464,11 +464,14 @@ pub(super) fn render_history(
 
     let recent_desc = if english {
         format!(
-            "{} recent records shown on welcome page and sidebar",
+            "{} recent records shown when nothing is open",
             g.recent_count
         )
     } else {
-        format!("欢迎页与侧栏中的最近打开记录（当前 {} 条）", g.recent_count)
+        format!(
+            "没有打开文件时显示的最近打开记录（当前 {} 条）",
+            g.recent_count
+        )
     };
     let progress_desc = if english {
         format!("{} saved playback positions", g.progress_count)

@@ -1,19 +1,20 @@
-//! The area across from the files. Notes and plugin panels share it as tabs,
-//! in one half or two, and each can leave for a window of its own.
+//! The column of content beside the picture. Files, notes and plugin panels
+//! share it as tabs, and each but the files can leave for a window of its own.
 use super::{
     Desktop, kit,
-    sides::{FILES, Side, TOOLS, Width},
+    side::{Form, Seat, Width},
 };
 use gpui::{Bounds, Context, FocusHandle, Pixels, SharedString, Window, WindowHandle};
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 mod area;
+pub(super) use area::COLUMN_PAD;
 mod layout;
 mod menu;
 mod window;
 use layout::Layout;
 pub(super) use layout::Tab;
-pub(super) use window::{PanelWindow, dock_words, follows};
+pub(super) use window::{DOCK_GLYPH, DOCK_WORDS, PanelWindow, follows};
 
 /// A panel in its own window. The window opens a moment after the panel left.
 struct Apart {
@@ -24,27 +25,23 @@ struct Apart {
 }
 
 pub(super) struct Tools {
-    /// Never set without a mounted panel, see `sync_tools`.
     open: bool,
-    /// The notes were in view when the area was closed, and return with it.
+    /// Nothing is played. The column then always offers something to play.
+    home: bool,
+    /// Drawn until the window has the width that goes with the column.
+    held: Option<(Option<Seat>, Pixels)>,
+    /// The notes were in view when the column was closed, and return with it.
     notes_return: bool,
     layout: Layout,
     width: Width,
-    /// Height of the upper half, as a part of the area.
-    share: f32,
-    sharing: bool,
-    /// The half under the tab that is being dragged.
-    drop: Option<usize>,
     apart: Vec<Apart>,
     menu: Option<Rc<menu::Menu>>,
-    anchors: [Rc<Cell<Bounds<Pixels>>>; 2],
-    frame: Rc<Cell<Bounds<Pixels>>>,
+    anchor: Rc<Cell<Bounds<Pixels>>>,
     pub(super) trigger: FocusHandle,
     focus: FocusHandle,
     grip: FocusHandle,
-    divider: FocusHandle,
-    away: [FocusHandle; 2],
-    more: [FocusHandle; 2],
+    away: FocusHandle,
+    more: FocusHandle,
     handles: HashMap<Tab, FocusHandle>,
 }
 
@@ -53,33 +50,94 @@ impl Tools {
         let stop = || cx.focus_handle().tab_index(0).tab_stop(true);
         Self {
             open: false,
+            home: false,
+            held: None,
             notes_return: false,
             layout: Layout::default(),
-            width: Width::tools(),
-            share: 0.5,
-            sharing: false,
-            drop: None,
+            width: Width::new(),
             apart: Vec::new(),
             menu: None,
-            anchors: Default::default(),
-            frame: Default::default(),
+            anchor: Rc::default(),
             trigger: cx.focus_handle().tab_index(trigger).tab_stop(true),
             focus: cx.focus_handle(),
             grip: stop(),
-            divider: stop(),
-            away: [stop(), stop()],
-            more: [stop(), stop()],
+            away: stop(),
+            more: stop(),
             handles: HashMap::new(),
         }
     }
 
-    pub(super) fn side(&self) -> Option<Side> {
-        self.open.then(|| self.width.side(false))
+    /// The content in view, unless the column is closed.
+    fn front(&self) -> Option<&Tab> {
+        if self.open {
+            self.layout.shown()
+        } else {
+            self.home.then_some(&Tab::Files)
+        }
+    }
+
+    pub(super) fn open(&self) -> bool {
+        self.open
     }
 
     /// The panel is open here and not behind another tab.
     pub(super) fn shows(&self, tab: &Tab) -> bool {
-        self.open && self.layout.shows(tab)
+        self.front() == Some(tab)
+    }
+
+    /// Where the column stands, or `None` while it is closed.
+    pub(super) fn seat(&self, window: &Window) -> Option<Seat> {
+        let view = window.viewport_size();
+        match self.held {
+            Some((seat, width)) if width == view.width => seat,
+            _ => {
+                let size = [view.width.into(), view.height.into()];
+                self.front().map(|_| self.width.seat(size))
+            }
+        }
+    }
+
+    /// Width the column takes at the right of the picture.
+    /// Shared by rendering and the photo viewport's pointer conversion.
+    pub(super) fn beside(&self, window: &Window) -> f32 {
+        let seat = self.seat(window);
+        seat.filter(|seat| seat.form == Form::Beside)
+            .map_or(0., |seat| seat.size)
+    }
+
+    /// Height the column takes below the picture.
+    pub(super) fn below(&self, window: &Window) -> f32 {
+        let seat = self.seat(window);
+        seat.filter(|seat| seat.form == Form::Below)
+            .map_or(0., |seat| seat.size)
+    }
+
+    /// Width and height left to the picture with its controls.
+    pub(super) fn room(&self, window: &Window) -> [f32; 2] {
+        let view = window.viewport_size();
+        [
+            f32::from(view.width) - self.beside(window),
+            f32::from(view.height) - self.below(window),
+        ]
+    }
+
+    /// Width of the window in which the column stands beside a picture as wide
+    /// as it is now.
+    pub(super) fn window_for(&self, width: f32) -> f32 {
+        self.width.window_for(width)
+    }
+
+    /// Keep drawing this seat until the window has another width.
+    pub(super) fn hold(&mut self, seat: Option<Seat>, window: &Window) {
+        self.held = Some((seat, window.viewport_size().width));
+    }
+
+    pub(super) fn release(&mut self) -> bool {
+        self.held.take().is_some()
+    }
+
+    pub(super) fn cancel_resize(&mut self) -> bool {
+        self.width.cancel()
     }
 
     pub(super) fn is_apart(&self, tab: &Tab) -> bool {
@@ -93,8 +151,11 @@ impl Tools {
         }
     }
 
-    /// The area goes as soon as the notes in it have left.
-    pub(super) fn fold(&mut self) {
+    /// The column goes as soon as the notes in it have left. It is drawn until
+    /// the window had a chance to give its width back.
+    pub(super) fn fold(&mut self, window: &Window) {
+        let seat = self.seat(window);
+        self.hold(seat, window);
         self.notes_return = self.shows(&Tab::Notes);
         self.open = false;
     }
@@ -114,18 +175,17 @@ impl Tools {
 }
 
 impl Desktop {
-    /// The tabs that this window has something for.
-    pub(super) fn sync_tools(&mut self, cx: &mut Context<Self>) {
-        let order = self.gallery.switch_order(FILES);
-        self.gallery.trigger = self.gallery.trigger.clone().tab_index(order);
-        let order = self.gallery.switch_order(TOOLS);
-        self.tools.trigger = self.tools.trigger.clone().tab_index(order);
+    /// What the column shows, taken once for a frame and after every change.
+    pub(super) fn sync_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let docked = self.notes.docked();
         let notes = docked || (self.notes_eligible() && !Self::notes_apart(cx));
         let scripts = self.script_tabs();
+        let home = self.at_home();
         let tools = &mut self.tools;
+        tools.home = home;
         tools.apart.retain(|apart| scripts.contains(&apart.tab));
-        let mut tabs: Vec<_> = notes.then_some((Tab::Notes, docked)).into_iter().collect();
+        let mut tabs = vec![(Tab::Files, true)];
+        tabs.extend(notes.then_some((Tab::Notes, docked)));
         tabs.extend(
             scripts
                 .into_iter()
@@ -142,54 +202,53 @@ impl Desktop {
             }
         }
         tools.layout.sync(tabs);
-        tools.open &= tools.layout.any_mounted();
         if tools.open {
             tools.layout.read();
         } else {
             tools.width.cancel();
-            tools.sharing = false;
             tools.menu = None;
         }
+        self.sync_files(window, cx);
     }
 
     pub(super) fn tools_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.tools.focus.contains_focused(window, cx)
     }
 
-    /// The title bar has a switch for the area while there is anything for it.
-    pub(super) fn has_tools(&self) -> bool {
-        self.notes_eligible() || !self.tools.layout.is_empty() || !self.tools.apart.is_empty()
-    }
-
     fn tab_name(&self, tab: &Tab, a: kit::Appearance) -> SharedString {
         match tab {
+            Tab::Files if self.home_listed() => a.label("最近", "Recent").into(),
+            Tab::Files if self.player.state().still_image => a.label("文件", "Files").into(),
+            Tab::Files => a.label("播放列表", "Playlist").into(),
             Tab::Notes => a.label("笔记", "Notes").into(),
             Tab::Script(key) => self.script_title(key),
         }
     }
 
     pub(super) fn open_tab(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let was = self.gallery.seats(window);
+        let was = self.tools.seat(window);
         let opened = !self.tools.open;
         self.tools.open = true;
-        self.sync_tools(cx);
+        if *tab == Tab::Files {
+            self.hide_filmstrip(window, cx);
+        }
+        self.sync_tools(window, cx);
         self.tools.layout.select(tab);
-        self.gallery.bring_forward(TOOLS);
-        self.sync_sides(window, cx);
+        self.sync_tools(window, cx);
         if opened {
-            self.fit_sides(TOOLS, was, window, cx);
+            self.fit_column(was, window, cx);
         }
         cx.notify();
     }
 
-    /// Redraw the area after one of its panels has left.
+    /// Redraw the column after one of its panels has left.
     pub(super) fn settle_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.gallery.release();
-        let was = self.gallery.seats(window);
+        let was = self.tools.seat(window);
+        self.tools.release();
         let focused = self.tools_focused(window, cx);
-        self.sync_sides(window, cx);
-        if self.tools.side().is_none() {
-            self.fit_sides(TOOLS, was, window, cx);
+        self.sync_tools(window, cx);
+        if !self.tools.open {
+            self.fit_column(was, window, cx);
         }
         // A closed plugin panel takes its focused control along.
         if (focused || window.focused(cx).is_none()) && !self.modal_open() {
@@ -199,52 +258,51 @@ impl Desktop {
     }
 
     pub(super) fn toggle_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notes_covered() {
-            // Nothing stands beside a document. The notes get their own window.
-            return self.open_notes(window, cx);
-        }
-        if self.gallery.seats(window)[TOOLS].is_some() {
+        if self.tools.open {
             return self.close_tools(window, cx);
         }
-        if self.tools.open {
-            self.gallery.bring_forward(TOOLS);
-            cx.notify();
-            return;
+        if self.tools.notes_return && !Self::notes_apart(cx) && !self.notes_covered() {
+            return self.bring_notes(window, cx);
         }
-        self.sync_tools(cx);
-        let first = self.tools.layout.shown(layout::UPPER).cloned();
-        let notes = self.tools.notes_return && !Self::notes_apart(cx);
-        match first.filter(|_| !notes) {
-            Some(tab) => self.open_tab(&tab, window, cx),
-            None => self.bring_notes(window, cx),
+        self.sync_tools(window, cx);
+        if let Some(tab) = self.tools.layout.shown().cloned() {
+            self.choose_tab(&tab, window, cx);
         }
     }
 
-    /// The notes stay until their text is stored, and the area with them.
+    /// The notes stay until their text is stored, and the column with them.
     pub(super) fn close_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.put_tools_away(cx) {
-            self.hide_waiting_gallery(window, cx);
-            self.settle_tools(window, cx);
-        }
-    }
-
-    /// `true` when the area is only gone once the notes in it are stored.
-    pub(super) fn put_tools_away(&mut self, cx: &mut Context<Self>) -> bool {
         if self.notes.docked() {
-            self.close_notes(cx);
-            return true;
+            return self.close_notes(cx);
         }
-        self.tools.fold();
-        false
+        let was = self.tools.seat(window);
+        self.tools.fold(window);
+        self.sync_tools(window, cx);
+        self.fit_column(was, window, cx);
+        cx.notify();
     }
 
-    fn choose_tab(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_tab(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.menu = None;
         if *tab == Tab::Notes {
             // Notes take the keyboard, wherever they have been until now.
             return self.bring_notes(window, cx);
         }
         self.open_tab(tab, window, cx);
+        if *tab == Tab::Files {
+            self.focus_gallery_list(window, cx);
+        }
+    }
+
+    /// Another tab takes the place of the files, or the column closes.
+    pub(super) fn leave_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tools.open || !self.tools.shows(&Tab::Files) {
+            return;
+        }
+        match self.tools.layout.other(&Tab::Files).cloned() {
+            Some(tab) => self.open_tab(&tab, window, cx),
+            None => self.close_tools(window, cx),
+        }
     }
 
     fn pop_out(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -283,7 +341,7 @@ impl Desktop {
         opened.is_some()
     }
 
-    /// A panel leaves its own window. Its tab is back at once, and the area
+    /// A panel leaves its own window. Its tab is back at once, and the column
     /// opens for it only when asked to.
     fn panel_back(&mut self, tab: &Tab, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.apart.retain(|apart| apart.tab != *tab);
@@ -291,7 +349,7 @@ impl Desktop {
             window.activate_window();
             self.open_tab(tab, window, cx);
         } else {
-            self.sync_sides(window, cx);
+            self.sync_tools(window, cx);
             cx.notify();
         }
     }

@@ -217,14 +217,14 @@ fn every_control_can_return_to_the_default_value() {
             ControlKind::FolderPicker => assert!(defaults.screenshot_dir.is_empty()),
         }
     }
-    assert_eq!(SETTINGS.len() + 1, 50);
+    assert_eq!(SETTINGS.len() + 1, 47);
 }
 
 #[test]
 fn jump_expands_advanced_and_epoch_guards_stale_clear() {
     let mut nav = JumpState::default();
     assert_eq!(nav.category, Category::Appearance);
-    assert_eq!(advanced_count(Category::Appearance), 9);
+    assert_eq!(advanced_count(Category::Appearance), 8);
     assert_eq!(advanced_count(Category::Playback), 8);
     assert_eq!(advanced_count(Category::Tracks), 7);
 
@@ -317,9 +317,6 @@ fn apply_change(prefs: &mut Preferences, change: Change) {
         Change::MonoFont(v) => prefs.mono_font = v,
         Change::TimelineStyle(v) => prefs.timeline_style = v,
         Change::TimelineVisibility(v) => prefs.timeline_visibility = v,
-        Change::DockStyle(v) => prefs.dock_style = v,
-        Change::SidebarSide(v) => prefs.sidebar_side = v,
-        Change::SidebarEdgeReveal(v) => prefs.sidebar_edge_reveal = v,
         Change::EndBehavior(v) => prefs.end_behavior = v,
         Change::HoldSpeed(v) => prefs.hold_speed = v,
         Change::SpeedStep(v) => prefs.speed_step = v,

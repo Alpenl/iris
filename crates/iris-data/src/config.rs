@@ -280,9 +280,6 @@ preferences! {
     /// An energy curve needs data. Without it the bar looks standard.
     timeline_style, TimelineStyle: String = "energy";
     timeline_visibility, TimelineVisibility: String = "always";
-    dock_style, DockStyle: String = "docked";
-    sidebar_side, SidebarSide: String = "left";
-    sidebar_edge_reveal, SidebarEdgeReveal: bool = false;
     end_behavior, EndBehavior: String = "pause";
     /// Percent while the right arrow is held. Zero leaves the key alone.
     hold_speed, HoldSpeed: u16 = 200u16;
@@ -348,7 +345,7 @@ fn valid_screenshot_dir(dir: &str) -> bool {
 
 impl Preferences {
     pub(crate) fn validate(&self) -> io::Result<()> {
-        let choices: [(&str, &[&str]); 19] = [
+        let choices: [(&str, &[&str]); 17] = [
             (
                 &self.always_on_top_mode,
                 &["never", "always", "while_playing"],
@@ -365,8 +362,6 @@ impl Preferences {
             (&self.language, &["system", "zh", "en"]),
             (&self.timeline_style, &["standard", "energy"]),
             (&self.timeline_visibility, &["hover", "always", "hidden"]),
-            (&self.dock_style, &["docked", "floating"]),
-            (&self.sidebar_side, &["left", "right"]),
             (
                 &self.end_behavior,
                 &["pause", "next", "repeat_all", "loop", "shuffle"],

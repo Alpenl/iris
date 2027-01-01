@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-const PICTURE: Size<Pixels> = size(px(320.), px(240.));
+const PICTURE: Size<Pixels> = size(px(720.), px(480.));
 const PICTURE_GAP: Pixels = px(4.);
 pub(super) const CACHE_GEN: usize = 256;
 
@@ -41,8 +41,8 @@ pub(super) struct LineLayout {
     marks: Vec<Range<usize>>,
     pub rows: Vec<usize>,
     pub links: Vec<Link>,
-    pub tags: Vec<Range<usize>>,
     hidden: Vec<Range<usize>>,
+    scale: f32,
     pub picture: Option<(Arc<RenderImage>, Size<Pixels>)>,
     pub shaped: WrappedLine,
 }
@@ -130,7 +130,9 @@ impl Line {
     pub fn row_height(&self, lh: Pixels) -> Pixels {
         self.picture
             .as_ref()
-            .map_or(lh, |(_, s)| lh.max(s.height + PICTURE_GAP * 2.))
+            .map_or((lh * self.scale).round(), |(_, s)| {
+                lh.max(s.height + PICTURE_GAP * 2.)
+            })
     }
 
     pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
@@ -182,6 +184,15 @@ fn visible(range: Range<usize>, hidden: &[Range<usize>]) -> usize {
     range.len() - skip
 }
 
+fn heading_scale(kind: LineKind, first: f32) -> f32 {
+    match kind {
+        LineKind::Heading(1) => first,
+        LineKind::Heading(2) => 1. + (first - 1.) * 0.5,
+        LineKind::Heading(3) => 1. + (first - 1.) * 0.25,
+        _ => 1.,
+    }
+}
+
 fn fit(image: &RenderImage, wrap: Pixels) -> Size<Pixels> {
     let whole = image.size(0);
     let (w, h) = (whole.width.0.max(1) as f32, whole.height.0.max(1) as f32);
@@ -231,11 +242,16 @@ impl Editor {
         let atoms = self.model.atoms(index);
         let (mut hidden, mut tags) = (Vec::with_capacity(atoms.len()), Vec::new());
         for a in &atoms {
+            // The opening bracket would indent the label.
+            if !a.is_picture {
+                hidden.push(a.range.start - range.start..a.range.start - range.start + 1);
+            }
             hidden.push(a.hidden.start - range.start..a.hidden.end - range.start);
             if !a.is_picture {
                 tags.push(a.range.start - range.start..a.hidden.start - range.start);
             }
         }
+        let scale = heading_scale(kind, self.style.heading);
         let mut picture = None;
         if let [atom] = &atoms[..]
             && atom.is_picture
@@ -281,7 +297,7 @@ impl Editor {
             let wrap = self.model.multiline.then_some(self.wrap);
             let ts = window.text_system();
             let shaped = ts
-                .shape_text(drawn.into(), self.style.size, &runs, wrap, None)
+                .shape_text(drawn.into(), self.style.size * scale, &runs, wrap, None)
                 .ok()
                 .and_then(|v| v.into_iter().next())
                 .unwrap_or_default();
@@ -299,8 +315,8 @@ impl Editor {
             marks,
             rows,
             links,
-            tags,
             hidden,
+            scale,
             picture,
             shaped,
         });
@@ -317,7 +333,10 @@ impl Editor {
             Tone::Link => s.link,
             Tone::Clear => gpui::transparent_black(),
         };
-        let mut font = s.font.clone();
+        let mut font = match class.tone {
+            Tone::Code => s.code_font.clone(),
+            _ => s.font.clone(),
+        };
         if class.bold {
             font.weight = FontWeight::SEMIBOLD;
         }

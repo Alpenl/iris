@@ -13,10 +13,13 @@ use gpui::{
 };
 
 use super::icons::{self, Glyph, IconSize};
-use super::tokens::ThemeTokens;
+use super::tokens::{ThemeTokens, with_alpha};
 
 /// Group name registered on ghost/icon buttons so child glyphs brighten on hover.
 pub const GHOST_GROUP: &str = "kit-ghost";
+
+/// Diameter of a round icon button at the standard size.
+const ROUND: f32 = 36.;
 
 /// Visual appearance variants matching main's Direction C modular button hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,32 +272,56 @@ pub fn style_back_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
     .child("‹")
 }
 
-/// Decorates an existing `Stateful<Div>` as a title bar icon button. An open
-/// panel is already on screen, so the button marks it by ink alone.
-pub fn style_title_button(
-    el: Stateful<Div>,
-    glyph: Glyph,
-    open: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let ink = if open { t.text } else { t.text_dim };
+/// Decorates an existing `Stateful<Div>` as a round icon button. It has no
+/// ground until the pointer is on it, so it works on a picture as well.
+pub fn style_round_button(el: Stateful<Div>, glyph: Glyph, t: ThemeTokens) -> Stateful<Div> {
+    let scale = t.ui_scale.max(1.);
     el.flex_none()
-        .size(t.control_h_sm)
+        .size(px((ROUND * scale).round()))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(t.r_sm)
+        .rounded_full()
         .border_1()
         .border_color(rgba(0))
-        .group(GHOST_GROUP)
         .cursor_pointer()
-        .hover(move |s| s.bg(t.hover))
-        .active(move |s| s.bg(t.selected))
+        .hover(move |s| s.bg(with_alpha(t.text, 0.1)))
+        .active(move |s| s.bg(with_alpha(t.text, 0.16)))
         .focus_visible(move |s| s.border_color(t.accent))
-        .child(
-            icons::render(glyph, IconSize::Md, ink, t)
-                .group_hover(GHOST_GROUP, move |s| s.text_color(t.text)),
-        )
+        .child(icons::render_px(glyph, px((18. * scale).round()), t.text))
+}
+
+/// Decorates an existing `Stateful<Div>` as a pill with a soft ground.
+pub fn style_pill_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+    let height = px((32. * t.ui_scale.max(1.)).round());
+    el.flex_none()
+        .h(height)
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(height / 2.)
+        .border_1()
+        .border_color(rgba(0))
+        .bg(t.hover)
+        .whitespace_nowrap()
+        .text_size(t.text_md)
+        .text_color(t.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.selected))
+        .focus_visible(move |s| s.border_color(t.accent))
+}
+
+/// The row of pills that ends the column.
+pub fn pill_row() -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .px(px(20.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
 }
 
 /// Decorates an existing `Stateful<Div>` as a monospace ghost text button (e.g. `1.00×`, `1:1`).

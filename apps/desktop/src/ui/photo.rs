@@ -2,16 +2,18 @@
 //! the logical rectangle changes while panning, zooming or changing DPI.
 use super::{
     Desktop,
+    controls::dock_row_height,
     kit::{
         self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button, dock_sep,
         hstack, icons,
     },
+    titlebar::top_row_height,
 };
 use geometry::{Change, Geometry, View};
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
-    ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
+    ScrollEvent, TouchPhase, Window, div, prelude::*, px,
 };
 use iris_app::{Action, LoadId, QueueStep, VideoAction, shortcuts::Command};
 use iris_media::Frame;
@@ -126,20 +128,22 @@ impl Desktop {
     // The input bar, chrome visibility and a docked gallery may change without a
     // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
-        let full = window.viewport_size();
-        let metrics = self.appearance.metrics();
+        let room = self.tools.room(window);
         // Bars that lie on the picture take no room from it.
-        let (title, inputs, dock) = if self.chrome_over_picture(window) {
+        let (title, inputs, dock) = if self.chrome_over_picture() {
             (0., 0., 0.)
         } else {
-            (metrics.title, self.input_bar_height(), metrics.dock)
+            (
+                top_row_height(self.appearance.tokens()),
+                self.input_bar_height(),
+                self.dock_height(false, window),
+            )
         };
         Geometry::new(
-            coordinates(point(full.width, full.height)),
+            room.map(f64::from),
             self.photo.frame.as_ref()?.source,
             f64::from(window.scale_factor()),
             [title, inputs, dock].map(f64::from),
-            self.gallery.insets(window).map(f64::from),
         )
     }
 
@@ -252,7 +256,7 @@ impl Desktop {
                 }
             };
         let [w, h] = frame.source;
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let label = photo_aria_label(a, [w, h], self.details.embedded_sensor);
         let help =
@@ -481,16 +485,15 @@ impl Desktop {
 
     pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         use Change::*;
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let [left, right] = self.gallery.insets(window);
-        let width = f32::from(window.viewport_size().width) - left - right;
+        let width = self.tools.room(window)[0];
         let logical_w = width / t.ui_scale.max(1.);
         let compact = kit::compact(width, a);
         let tight = compact || logical_w < 840.;
         let ultra_tight = logical_w < 580.;
         let mut toolbar = div()
-            .h(t.dock_h)
+            .h(px(dock_row_height(t)))
             .w_full()
             .flex_none()
             .flex()
@@ -509,9 +512,6 @@ impl Desktop {
             } else {
                 4.
             }))
-            .bg(t.bg)
-            .border_t_1()
-            .border_color(t.line_strong)
             .text_size(t.text_sm)
             .text_color(t.text);
         let Some(frame) = &self.photo.frame else {
@@ -528,7 +528,11 @@ impl Desktop {
         // matching main's photo dock layout (`photos-zh.webp`).
         let queue_total = self.player.queue_order().len();
         let mut has_left_counter = false;
-        if queue_total > 1
+        // The strip shows the place among the files and goes to any of them.
+        let strip = self.filmstrip_open();
+        let inline = strip && self.strip_inline(window);
+        if !strip
+            && queue_total > 1
             && let Some(row) = self.player.queue_row()
             && let Some(pos) = self.player.queue_order().position(|entry| entry == row)
         {
@@ -573,9 +577,7 @@ impl Desktop {
                     .items_center()
                     .gap(px(5.))
                     .rounded(t.r_sm)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.line_strong)
+                    .bg(t.hover)
                     .font_family(t.font_mono)
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
@@ -587,7 +589,9 @@ impl Desktop {
                     }),
             );
         }
-        toolbar = toolbar.child(div().flex_1().min_w_0());
+        if !inline {
+            toolbar = toolbar.child(div().flex_1().min_w_0());
+        }
 
         // Right cluster (exact Tab order `buttons[0..6]` preserved):
         // [ − | scale% | + ] | [ Fit | 1:1 | Width | Keep view ] | (animation + fullscreen in controls.rs)
@@ -652,6 +656,9 @@ impl Desktop {
             if matches!(change, Fit) {
                 toolbar = toolbar.child(dock_sep(t));
             }
+            if inline && matches!(change, Keep) {
+                toolbar = toolbar.child(div().flex_1().min_w_0());
+            }
             let selected = match change {
                 Fit => Some(view.fits()),
                 Actual(_) => Some(is_actual),
@@ -685,7 +692,8 @@ impl Desktop {
                         .h(t.icon_hit)
                         .min_w(t.icon_hit)
                 }
-                (None, Some(caption)) => kit::style_mono_button(base, is_selected, !enabled, t)
+                (None, Some(caption)) => kit::style_mono_button(base, false, !enabled, t)
+                    .when(is_selected, |el| el.text_color(t.text))
                     .h(t.icon_hit)
                     .px(px(6.))
                     .child(caption),
@@ -698,16 +706,14 @@ impl Desktop {
                     };
                     let styled = kit::style_button(
                         base,
-                        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm)
-                            .selected(is_selected)
-                            .disabled(!enabled),
+                        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm).disabled(!enabled),
                         t,
                     )
                     .h(t.icon_hit)
                     .px(px(if tight { 5. } else { 7. }))
                     .gap(px(4.))
                     .child(glyph_el);
-                    if tight {
+                    if tight || strip {
                         styled.min_w(t.icon_hit)
                     } else {
                         styled.child(caption)
@@ -903,7 +909,7 @@ impl Desktop {
                 self.key_hint(Command::ToggleFilmstrip),
             ));
             toolbar = toolbar.child(
-                kit::style_icon_button(btn, Glyph::Filmstrip, false, strip_on, false, t)
+                kit::style_icon_button(btn, Glyph::Filmstrip, false, false, false, t)
                     .h(t.icon_hit)
                     .min_w(t.icon_hit),
             );

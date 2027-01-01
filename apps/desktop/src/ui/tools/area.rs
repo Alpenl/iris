@@ -1,80 +1,68 @@
-//! The area on screen: its halves, the row of tabs and what resizes it.
-use super::{
-    Desktop, Tab,
-    layout::{LOWER, UPPER, fitting},
-};
-use crate::ui::{
-    controls::command_button,
-    kit::{self, Button, Glyph, ThemeTokens},
-    sides::{CARD_EDGE, Form, Seat, TOOLS},
-    window_drag,
+//! The column on screen: its name, the row of tabs and the grip for its width.
+use super::{Desktop, Tab, layout::fitting};
+use crate::{
+    platform,
+    ui::{
+        controls::{command_button, time_label},
+        kit::{self, Button, Glyph, ThemeTokens},
+        side::{self, Form, Seat},
+        titlebar::drag_region,
+        window_drag,
+    },
 };
 use accesskit::ActionData;
 use gpui::{
-    AccessibleAction, AnyElement, Context, CursorStyle, Div, DragMoveEvent, EntityId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Render, Role, SharedString,
-    Stateful, TextRun, Window, div, prelude::*, px, relative,
+    AccessibleAction, AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Role, SharedString, Stateful, TextRun,
+    Window, div, prelude::*, px,
 };
 
 const STEP: f32 = 16.;
-const ROW: f32 = 34.;
-const GAP: f32 = 12.;
+const ROW: f32 = 36.;
+/// The same row when it leads the column.
+const HOME_ROW: f32 = 48.;
+const GAP: f32 = 22.;
 const DOT: f32 = 6.;
-/// Neither half gets smaller than this while the other has room to give.
-const HALF: f32 = 140.;
-
-/// The tab under the pointer.
-#[derive(Clone)]
-struct Carried {
-    owner: EntityId,
-    tab: Tab,
-    name: SharedString,
-    t: ThemeTokens,
-}
-
-impl Render for Carried {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = self.t;
-        div()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(t.r_md)
-            .border_1()
-            .border_color(t.line_strong)
-            .bg(t.overlay)
-            .shadow(t.elevation_shadow())
-            .font_family(t.font_ui)
-            .text_size(t.text_md)
-            .text_color(t.text)
-            .child(self.name.clone())
-    }
-}
+/// Room for the two buttons of a panel and the space before them.
+const ACTIONS: f32 = 84.;
+/// Where every line of the column starts.
+pub(in crate::ui) const COLUMN_PAD: f32 = 20.;
 
 pub(super) fn dot(t: ThemeTokens) -> Div {
     div().flex_none().size(px(DOT)).rounded_full().bg(t.accent)
 }
 
-fn share(upper: f32, height: f32) -> f32 {
-    let least = (HALF / height.max(1.)).min(0.5);
-    (upper / height.max(1.)).clamp(least, 1. - least)
+/// The size of the line that leads the column.
+fn title_size(t: ThemeTokens) -> Pixels {
+    px((f32::from(t.text_lg) * 1.27).round())
 }
 
 impl Desktop {
-    pub(in crate::ui) fn tools_button(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        let a = self.workspace_appearance(cx);
+    /// Opens and closes the column. The arrows point where it goes.
+    pub(in crate::ui) fn tools_button(
+        &self,
+        a: kit::Appearance,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = a.tokens();
-        let open = self.gallery.seats(window)[TOOLS].is_some();
-        let label = self.gallery.side_name(TOOLS, a);
+        let seat = self.tools.seat(window);
+        let open = seat.is_some();
+        let label = if open {
+            a.label("收起右栏", "Hide the column")
+        } else {
+            a.label("展开右栏", "Show the column")
+        };
+        let glyph = match seat.map(|seat| seat.form) {
+            Some(Form::Below) => Glyph::ChevronsDown,
+            Some(Form::Beside) => Glyph::ChevronsRight,
+            None => Glyph::ChevronsLeft,
+        };
         let news = self.tools.layout.any_news();
         let action = if open {
             AccessibleAction::Collapse
         } else {
             AccessibleAction::Expand
-        };
-        let glyph = if self.gallery.on_right(TOOLS) {
-            Glyph::PanelRight
-        } else {
-            Glyph::PanelLeft
         };
         let weak = cx.weak_entity();
         let button = command_button(
@@ -91,200 +79,72 @@ impl Desktop {
         .on_a11y_action(action, move |_, window, cx| {
             _ = weak.update(cx, |view, cx| view.toggle_tools(window, cx));
         });
-        kit::style_title_button(button, glyph, open, t)
+        kit::style_round_button(button, glyph, t)
             .relative()
             .when(news, |el| {
-                el.child(dot(t).absolute().top(px(4.)).right(px(4.)))
+                el.child(dot(t).absolute().top(px(5.)).right(px(5.)))
             })
             .tooltip(kit::tooltip_view(t, label, None))
     }
 
-    /// On a picture without a frame the area is a card that leaves its edges
-    /// free. Elsewhere it runs along the side of the window.
+    /// The column stands next to the picture and never on it.
     pub(in crate::ui) fn tools_panel(
         &self,
         seat: Seat,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let right = self.gallery.on_right(TOOLS);
-        let over = seat.form == Form::Over;
-        let card = over && self.gallery.unframed(window);
-        let edge = if card { CARD_EDGE } else { 0. };
-        let split = self.tools.layout.split();
-        let owner = cx.entity_id();
-        let frame = self.tools.frame.clone();
-        let upper = self.tools_half(UPPER, seat.width, a, window, cx);
-        let halves = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .on_children_prepainted(move |bounds, _, _| {
-                if let Some(first) = bounds.first() {
-                    frame.set(bounds.iter().fold(*first, |all, part| all.union(part)));
-                }
-            })
-            .map(|el| {
-                if split {
-                    el.child(upper.flex_none().h(relative(self.tools.share)))
-                        .child(
-                            self.tools_half(LOWER, seat.width, a, window, cx)
-                                .flex_1()
-                                .border_t_1()
-                                .border_color(t.line),
-                        )
-                } else {
-                    el.child(upper.flex_1())
-                }
-            });
+        let beside = seat.form == Form::Beside;
+        let body = match self.tools.front() {
+            Some(Tab::Notes) => self.notes_body(),
+            Some(Tab::Script(key)) => self.script_panel_body(key, cx),
+            Some(Tab::Files) | None => self.files_body(cx),
+        };
         div()
             .id("tools-panel")
             .accessibility_id("tools-panel")
             .role(Role::Group)
-            .aria_label(self.gallery.side_name(TOOLS, a))
+            .aria_label(a.label("内容栏", "Content column"))
             .track_focus(&self.tools.focus)
-            .absolute()
-            .top(px(if card && self.gallery.header_side(window) == 0. {
-                edge + self.floating_header(window)
-            } else {
-                edge
-            }))
-            .bottom(px(edge + self.panel_clearance(TOOLS, window)))
+            .relative()
+            .flex_none()
             .map(|el| {
-                if right {
-                    el.right(px(edge))
+                if beside {
+                    el.h_full().w(px(seat.size))
                 } else {
-                    el.left(px(edge))
+                    el.w_full().h(px(seat.size))
                 }
             })
-            .w(px(seat.width))
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .bg(t.bg)
-            .border_color(if over { t.line_strong } else { t.line })
-            .map(|el| match (card, right) {
-                (true, _) => el.border_1().rounded(px(10.)),
-                (false, true) => el.border_l_1(),
-                (false, false) => el.border_r_1(),
-            })
-            .when(over, |el| el.shadow(t.elevation_shadow()))
+            .text_color(t.text)
+            .font_family(t.font_ui)
             .occlude()
             .on_any_mouse_down(|_, _, cx| {
                 window_drag::keep_press();
                 cx.stop_propagation();
             })
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_drag_move(cx.listener(move |view, e: &DragMoveEvent<Carried>, _, cx| {
-                let carried = e.drag(cx);
-                let half = (carried.owner == owner && e.bounds.contains(&e.event.position))
-                    .then(|| {
-                        let share = if view.tools.layout.split() {
-                            view.tools.share
-                        } else {
-                            0.5
-                        };
-                        let middle = e.bounds.top() + e.bounds.size.height * share;
-                        if e.event.position.y < middle {
-                            UPPER
-                        } else {
-                            LOWER
-                        }
-                    })
-                    .filter(|half| view.tools.layout.takes(&carried.tab, *half));
-                if view.tools.drop != half {
-                    view.tools.drop = half;
-                    cx.notify();
-                }
-            }))
-            .child(halves)
-            .when(split, |el| el.child(self.tools_divider(a, cx)))
-            .child(self.tools_grip(seat, a, cx))
-            .when_some(
-                self.tools.drop.filter(|_| cx.has_active_drag()),
-                |el, half| el.child(self.tools_target(half, a, cx)),
-            )
-    }
-
-    /// Where the dragged tab would go.
-    fn tools_target(&self, half: usize, a: kit::Appearance, cx: &Context<Self>) -> Div {
-        let t = a.tokens();
-        let edge = if self.tools.layout.split() {
-            self.tools.share
-        } else {
-            0.5
-        };
-        let (top, height, label) = if half == UPPER {
-            (0., edge, a.label("放在上半部分", "Move to the top"))
-        } else {
-            (
-                edge,
-                1. - edge,
-                a.label("放在下半部分", "Move to the bottom"),
-            )
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .on_drop(cx.listener(move |view, carried: &Carried, _, cx| {
-                view.tools.drop = None;
-                if carried.owner == cx.entity_id() {
-                    view.tools.layout.place(&carried.tab, half);
-                }
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(relative(top))
-                    .h(relative(height))
-                    .p(px(6.))
-                    .child(
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(t.r_lg)
-                            .border_1()
-                            .border_color(t.accent)
-                            .bg(t.accent_tint)
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(5.))
-                                    .rounded(t.r_md)
-                                    .bg(t.overlay)
-                                    .text_size(t.text_md)
-                                    .text_color(t.text)
-                                    .child(label),
-                            ),
-                    ),
-            )
-    }
-
-    fn tools_half(
-        &self,
-        half: usize,
-        width: f32,
-        a: kit::Appearance,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
-        let shown = self.tools.layout.shown(half);
-        let body = shown.and_then(|tab| match tab {
-            Tab::Notes => self.notes_body(),
-            Tab::Script(key) => self.script_panel_body(key, cx),
-        });
-        div()
-            .w_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(self.tools_tabs(half, width, a, window, cx))
+            .when(beside && platform::DRAWS_CAPTION, |el| {
+                el.child(self.caption_row(a, window, cx))
+            })
+            .when(!self.tools.home, |el| {
+                el.child(self.column_head(a, window, cx))
+            })
+            .children(self.tools_tabs(
+                f32::from(window.viewport_size().width).min(if beside {
+                    seat.size
+                } else {
+                    f32::MAX
+                }),
+                a,
+                window,
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -294,26 +154,116 @@ impl Desktop {
                     .overflow_hidden()
                     .children(body),
             )
+            .when(beside, |el| el.child(self.tools_grip(seat, a, cx)))
+    }
+
+    /// The way out of the column for the panel in view.
+    fn apart_button(&self, a: kit::Appearance, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let t = a.tokens();
+        self.tools
+            .front()
+            .filter(|tab| **tab != Tab::Files)
+            .cloned()
+            .map(|tab| {
+                let label = a.label("单独打开", "Open in its own window");
+                let button = command_button(
+                    "tools-apart",
+                    label,
+                    &self.tools.away,
+                    cx,
+                    move |view, window, cx| view.pop_out(&tab, window, cx),
+                );
+                kit::style_round_button(button, Glyph::Expand, t)
+                    .tooltip(kit::tooltip_view(t, label, None))
+            })
+    }
+
+    /// What is open now, and the way out for the panel in view.
+    fn column_head(&self, a: kit::Appearance, window: &Window, cx: &Context<Self>) -> Div {
+        let t = a.tokens();
+        let scale = t.ui_scale.max(1.);
+        let title = self.shown_title();
+        let folder = if self.source_playback.is_some() {
+            Some(a.label("远程媒体", "Remote").to_owned())
+        } else {
+            self.parent_title.clone()
+        };
+        let state = self.player.state();
+        let extent = if state.still_image {
+            self.gallery_position()
+        } else {
+            state.duration.map(time_label)
+        };
+        let meta: Vec<String> = folder.into_iter().chain(extent).collect();
+        let text = div()
+            .id("tools-head")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .map(|el| drag_region(el, window))
+            .child(
+                kit::ellipsis_text(title)
+                    .text_size(title_size(t))
+                    .line_height(px(26. * scale))
+                    .map(|el| kit::strong(el, a)),
+            )
+            .when(!meta.is_empty(), |el| {
+                el.child(
+                    kit::ellipsis_text(meta.join(" · "))
+                        .text_size(t.text_md)
+                        .line_height(px(20. * scale))
+                        .text_color(t.text_dim),
+                )
+            });
+        div()
+            .flex_none()
+            .w_full()
+            .pt(px(if platform::DRAWS_CAPTION { 4. } else { 18. }))
+            .pb(px(10.))
+            .pl(px(COLUMN_PAD))
+            .pr(px(12.))
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .child(text)
+            .children(self.apart_button(a, cx))
     }
 
     fn tools_tabs(
         &self,
-        half: usize,
         width: f32,
         a: kit::Appearance,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let t = a.tokens();
         let scale = t.ui_scale.max(1.);
-        let shown = self.tools.layout.shown(half);
+        let front = self.tools.front();
         let mut tabs: Vec<_> = self
             .tools
             .layout
-            .group(half)
-            .into_iter()
-            .map(|tab| (self.tab_name(&tab, a), tab))
+            .tabs()
+            .map(|tab| (self.tab_name(tab, a), tab.clone()))
             .collect();
+        // With nothing playing there is no title above, so the names are it.
+        let home = self.tools.home;
+        let size = if home { title_size(t) } else { t.text_lg };
+        let actions = match front {
+            Some(Tab::Files) if home => Some(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(self.home_search(a, cx))
+                    .child(self.more_button(a, window, cx)),
+            ),
+            Some(Tab::Files) => self.files_actions(a, cx),
+            Some(Tab::Notes) => self.notes_actions(window, cx),
+            _ => None,
+        };
+        let apart = home.then(|| self.apart_button(a, cx)).flatten();
+        let spare =
+            scale * (actions.as_ref().map_or(0., |_| ACTIONS) + apart.as_ref().map_or(0., |_| 40.));
         let widths: Vec<f32> = tabs
             .iter()
             .map(|(name, tab)| {
@@ -322,100 +272,85 @@ impl Desktop {
                 } else {
                     0.
                 };
-                f32::from(text_width(name, t.text_md, window)) + 8. + dot
+                f32::from(text_width(name, size, window)) + 2. + dot
             })
             .collect();
-        // Padding at both ends and the button that opens a window.
-        let room = width - 18. - 30. * scale;
-        let fit = fitting(&widths, GAP, room, 28. * scale);
+        let fit = fitting(&widths, GAP, width - 2. * COLUMN_PAD - spare, 28. * scale);
         // The tab in view always has its place in the row.
-        if let Some(at) = tabs.iter().position(|(_, tab)| Some(tab) == shown)
+        if let Some(at) = tabs.iter().position(|(_, tab)| Some(tab) == front)
             && at >= fit
         {
             let chosen = tabs.remove(at);
             tabs.insert(fit - 1, chosen);
         }
         let hidden: Vec<Tab> = tabs.drain(fit..).map(|(_, tab)| tab).collect();
-        let anchor = self.tools.anchors[half].clone();
+        let anchor = self.tools.anchor.clone();
         let more = (!hidden.is_empty()).then(|| {
             let label = a.label("更多面板", "More panels");
             let news = hidden.iter().any(|tab| self.tools.layout.news(tab));
-            let open = self.tools.menu.as_ref().is_some_and(|m| m.half == half);
-            let button = command_button(
-                ["tools-more", "tools-more-lower"][half],
-                label,
-                &self.tools.more[half],
-                cx,
-                move |view, window, cx| {
-                    view.show_tools_menu(half, hidden.clone(), window, cx);
-                },
-            )
-            .aria_expanded(open);
-            let button = kit::style_icon_button(button, Glyph::More, true, open, false, t)
-                .relative()
-                .when(news, |el| {
-                    el.child(dot(t).absolute().top(px(2.)).right(px(2.)))
-                })
-                .tooltip(kit::tooltip_view(t, label, None));
+            let open = self.tools.menu.is_some();
+            let button = Button::compact_icon("tools-more", Glyph::More, label, t)
+                .accessibility_id("tools-more")
+                .focus_handle(&self.tools.more)
+                .tooltip(kit::tooltip_view(t, label, None))
+                .selected(open)
+                .on_activate(cx, move |view: &mut Self, window, cx| {
+                    view.show_tools_menu(hidden.clone(), window, cx);
+                });
             div()
                 .flex_none()
+                .relative()
                 .on_children_prepainted(move |bounds, _, _| {
                     if let Some(bounds) = bounds.first() {
                         anchor.set(*bounds);
                     }
                 })
                 .child(button)
+                .when(news, |el| {
+                    el.child(dot(t).absolute().top(px(2.)).right(px(2.)))
+                })
         });
-        let apart = shown.cloned().map(|tab| {
-            let label = a.label("单独打开", "Open in its own window");
-            let id = ["tools-apart", "tools-apart-lower"][half];
-            Button::compact_icon(id, Glyph::Expand, label, t)
-                .accessibility_id(id)
-                .focus_handle(&self.tools.away[half])
-                .tooltip(kit::tooltip_view(t, label, None))
-                .on_activate(cx, move |view, window, cx| view.pop_out(&tab, window, cx))
-        });
-        div()
-            .flex_none()
-            .w_full()
-            .h(px(ROW * scale))
-            .pl(px(10.))
-            .pr(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(GAP))
-            .border_b_1()
-            .border_color(t.line)
-            .children(
-                tabs.into_iter()
-                    .filter_map(|(name, tab)| self.tools_tab(name, tab, half, a, cx)),
-            )
-            .children(more)
-            .child(div().flex_1())
-            .children(apart)
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(if home { HOME_ROW } else { ROW } * scale))
+                .when(home && !platform::DRAWS_CAPTION, |el| el.mt(px(8.)))
+                .pl(px(COLUMN_PAD))
+                .pr(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(GAP))
+                .children(
+                    tabs.into_iter()
+                        .filter_map(|(name, tab)| self.tools_tab(name, tab, size, a, cx)),
+                )
+                .children(more)
+                .child(drag_region(
+                    div().id("tools-tabs-drag").flex_1().h_full(),
+                    window,
+                ))
+                .children(actions)
+                .children(apart),
+        )
     }
 
     fn tools_tab(
         &self,
         name: SharedString,
         tab: Tab,
-        half: usize,
+        size: Pixels,
         a: kit::Appearance,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let t = a.tokens();
         let focus = self.tools.handles.get(&tab)?;
-        let active = self.tools.layout.shown(half) == Some(&tab);
+        let active = self.tools.front() == Some(&tab);
         let news = self.tools.layout.news(&tab);
         let id = match &tab {
+            Tab::Files => "tool-files".to_owned(),
             Tab::Notes => "tool-notes".to_owned(),
             Tab::Script(key) => format!("tool-{key}"),
-        };
-        let carried = Carried {
-            owner: cx.entity_id(),
-            tab: tab.clone(),
-            name: name.clone(),
-            t,
         };
         let button = command_button(id, name.clone(), focus, cx, move |view, window, cx| {
             view.choose_tab(&tab, window, cx)
@@ -425,74 +360,75 @@ impl Desktop {
         .when(news, |el| {
             el.aria_description(a.label("有新内容", "Something new"))
         })
-        .on_drag(carried, |carried, _, _, cx| cx.new(|_| carried.clone()))
         .flex_none()
         .max_w_full()
         .h_full()
-        .px(px(3.))
         .flex()
         .items_center()
         .gap(px(5.))
         .border_1()
         .border_color(gpui::rgba(0))
-        .relative()
+        .rounded(t.r_sm)
         .cursor_pointer()
         .whitespace_nowrap()
-        .text_size(t.text_md)
+        .text_size(size)
         .text_color(if active { t.text } else { t.text_dim })
-        .when(!active, |el| el.hover(move |s| s.text_color(t.text)))
+        .map(|el| {
+            if active {
+                kit::strong(el, a)
+            } else {
+                el.hover(move |s| s.text_color(t.text))
+            }
+        })
         .focus_visible(move |s| s.border_color(t.accent))
         .child(kit::ellipsis_text(name))
-        .when(news, |el| el.child(dot(t)))
-        .when(active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(2.))
-                    .bg(t.accent),
-            )
-        });
+        .when(news, |el| el.child(dot(t)));
         Some(button.into_any_element())
     }
 
-    fn tools_divider(&self, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
-        let (t, dragging) = (a.tokens(), self.tools.sharing);
-        let mut divider = div()
-            .id("tools-share")
-            .track_focus(&self.tools.divider)
-            .accessibility_id("tools-share")
+    fn tools_grip(&self, seat: Seat, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
+        let (t, dragging) = (a.tokens(), self.tools.width.resizing());
+        let mut grip = div()
+            .id("tools-width")
+            .track_focus(&self.tools.grip)
+            .accessibility_id("tools-width")
             .role(Role::Slider)
-            .aria_label(a.label("上半部分高度", "Height of the top"))
+            .aria_label(a.label("内容栏宽度", "Width of the content column"))
             .aria_description(a.label(
-                "用方向键调整，按 Home 或双击平分。",
-                "Use arrow keys to resize. Press Home or double-click for equal halves.",
+                "用方向键调整，按 Home 或双击恢复默认宽度。",
+                "Use arrow keys to resize. Press Home or double-click to reset.",
             ))
-            .aria_orientation(Orientation::Vertical)
-            .aria_numeric_value(f64::from((self.tools.share * 100.).round()))
-            .aria_min_numeric_value(0.)
-            .aria_max_numeric_value(100.)
+            .aria_orientation(Orientation::Horizontal)
+            .aria_numeric_value(f64::from(seat.size))
+            .aria_min_numeric_value(f64::from(side::MINIMUM))
+            .aria_max_numeric_value(f64::from(seat.maximum))
+            .aria_numeric_value_step(f64::from(STEP))
             .absolute()
+            .top_0()
+            .bottom_0()
             .left_0()
-            .right_0()
-            .top(relative(self.tools.share))
-            .mt(px(-2.))
-            .h(px(5.))
+            .w(px(5.))
             .occlude()
-            .cursor(CursorStyle::ResizeUpDown)
+            .cursor(CursorStyle::ResizeLeftRight)
             .when(dragging, |el| el.bg(t.accent_tint))
             .when(!dragging, |el| el.hover(move |el| el.bg(t.line_strong)))
             .focus_visible(move |el| el.bg(t.accent))
-            .on_key_down(cx.listener(|view, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|view, e: &gpui::KeyDownEvent, window, cx| {
                 if e.keystroke.modifiers.modified() {
                     return;
                 }
+                let Some(seat) = view.tools.seat(window) else {
+                    return;
+                };
+                let width = &mut view.tools.width;
                 match e.keystroke.key.as_str() {
-                    "home" => view.tools.share = 0.5,
-                    "up" | "left" => view.nudge_share(-STEP),
-                    "down" | "right" => view.nudge_share(STEP),
+                    "home" => width.auto(),
+                    "up" | "left" => {
+                        width.set(seat.size + STEP, seat);
+                    }
+                    "down" | "right" => {
+                        width.set(seat.size - STEP, seat);
+                    }
                     _ => return,
                 }
                 cx.stop_propagation();
@@ -502,96 +438,10 @@ impl Desktop {
                 MouseButton::Left,
                 cx.listener(|view, e: &MouseDownEvent, window, cx| {
                     window_drag::keep_press();
-                    window.focus(&view.tools.divider, cx);
-                    if e.click_count == 2 {
-                        view.tools.share = 0.5;
-                    } else {
-                        view.tools.sharing = true;
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        for (action, by) in [
-            (AccessibleAction::Increment, STEP),
-            (AccessibleAction::Decrement, -STEP),
-        ] {
-            let weak = cx.weak_entity();
-            divider = divider.on_a11y_action(action, move |_, _, cx| {
-                _ = weak.update(cx, |view, cx| {
-                    view.nudge_share(by);
-                    cx.notify();
-                });
-            });
-        }
-        divider
-    }
-
-    fn nudge_share(&mut self, by: f32) {
-        let height = f32::from(self.tools.frame.get().size.height);
-        self.tools.share = share(self.tools.share * height + by, height);
-    }
-
-    fn tools_grip(&self, seat: Seat, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
-        let (t, dragging) = (a.tokens(), self.tools.width.resizing());
-        let right = self.gallery.on_right(TOOLS);
-        let mut grip = div()
-            .id("tools-width")
-            .track_focus(&self.tools.grip)
-            .accessibility_id("tools-width")
-            .role(Role::Slider)
-            .aria_label(a.label("面板宽度", "Panel width"))
-            .aria_description(a.label(
-                "用方向键调整，按 Home 或双击恢复默认宽度。",
-                "Use arrow keys to resize. Press Home or double-click to reset.",
-            ))
-            .aria_orientation(Orientation::Horizontal)
-            .aria_numeric_value(f64::from(seat.width))
-            .aria_min_numeric_value(f64::from(self.tools.width.minimum))
-            .aria_max_numeric_value(f64::from(seat.maximum))
-            .aria_numeric_value_step(f64::from(STEP))
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .when(right, |el| el.left_0())
-            .when(!right, |el| el.right_0())
-            .w(px(5.))
-            .occlude()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .when(dragging, |el| el.bg(t.accent_tint))
-            .when(!dragging, |el| el.hover(move |el| el.bg(t.line_strong)))
-            .focus_visible(move |el| el.bg(t.accent))
-            .on_key_down(
-                cx.listener(move |view, e: &gpui::KeyDownEvent, window, cx| {
-                    if e.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    let Some(seat) = view.gallery.seats(window)[TOOLS] else {
-                        return;
-                    };
-                    let width = &mut view.tools.width;
-                    match (e.keystroke.key.as_str(), right) {
-                        ("home", _) => width.auto(),
-                        ("up", _) | ("left", true) | ("right", false) => {
-                            width.set(seat.width + STEP, seat);
-                        }
-                        ("down", _) | ("right", true) | ("left", false) => {
-                            width.set(seat.width - STEP, seat);
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, e: &MouseDownEvent, window, cx| {
-                    window_drag::keep_press();
                     window.focus(&view.tools.grip, cx);
                     if e.click_count == 2 {
                         view.tools.width.auto();
-                    } else if let Some(seat) = view.gallery.seats(window)[TOOLS] {
+                    } else if let Some(seat) = view.tools.seat(window) {
                         view.tools.width.begin(e.position.x.into(), seat);
                     }
                     cx.stop_propagation();
@@ -606,12 +456,12 @@ impl Desktop {
             let weak = cx.weak_entity();
             grip = grip.on_a11y_action(action, move |value, window, cx| {
                 _ = weak.update(cx, |view, cx| {
-                    let Some(seat) = view.gallery.seats(window)[TOOLS] else {
+                    let Some(seat) = view.tools.seat(window) else {
                         return;
                     };
                     let wanted = match (action, value) {
-                        (AccessibleAction::Increment, _) => seat.width + STEP,
-                        (AccessibleAction::Decrement, _) => seat.width - STEP,
+                        (AccessibleAction::Increment, _) => seat.size + STEP,
+                        (AccessibleAction::Decrement, _) => seat.size - STEP,
                         (AccessibleAction::SetValue, Some(ActionData::NumericValue(n))) => {
                             *n as f32
                         }
@@ -625,15 +475,13 @@ impl Desktop {
         grip
     }
 
-    /// Keeps the pointer while the width or the halves follow it.
+    /// Keeps the pointer while the width follows it.
     pub(in crate::ui) fn tools_drag_layer(&self, cx: &Context<Self>) -> Option<Div> {
-        let sharing = self.tools.sharing;
-        if !sharing && !self.tools.width.resizing() {
+        if !self.tools.width.resizing() {
             return None;
         }
         let finish = |view: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
             view.tools.width.finish();
-            view.tools.sharing = false;
             cx.notify();
         };
         Some(
@@ -641,24 +489,12 @@ impl Desktop {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .cursor(if sharing {
-                    CursorStyle::ResizeUpDown
-                } else {
-                    CursorStyle::ResizeLeftRight
-                })
-                .on_mouse_move(cx.listener(move |view, e: &MouseMoveEvent, _, cx| {
-                    if !e.dragging() {
-                        view.tools.width.finish();
-                        view.tools.sharing = false;
-                    } else if sharing {
-                        let frame = view.tools.frame.get();
-                        view.tools.share = share(
-                            (e.position.y - frame.top()).into(),
-                            frame.size.height.into(),
-                        );
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, _, cx| {
+                    if e.dragging() {
+                        view.tools.width.drag(e.position.x.into());
                     } else {
-                        let right = view.gallery.on_right(TOOLS);
-                        view.tools.width.drag(e.position.x.into(), right);
+                        view.tools.width.finish();
                     }
                     cx.notify();
                 }))
@@ -671,7 +507,7 @@ impl Desktop {
 fn text_width(text: &SharedString, size: Pixels, window: &Window) -> Pixels {
     let run = TextRun {
         len: text.len(),
-        font: window.text_style().font(),
+        font: window.text_style().font().bold(),
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -679,18 +515,4 @@ fn text_width(text: &SharedString, size: Pixels, window: &Window) -> Pixels {
     };
     let system = window.text_system();
     system.shape_line(text.clone(), size, &[run], None).width
-}
-
-#[cfg(test)]
-mod tests {
-    use super::share;
-
-    #[test]
-    fn both_halves_keep_enough_height() {
-        assert!((share(300., 600.) - 0.5).abs() < 0.001);
-        assert!((share(0., 700.) - 0.2).abs() < 0.001);
-        assert!((share(700., 700.) - 0.8).abs() < 0.001);
-        assert!((share(10., 200.) - 0.5).abs() < 0.001);
-        assert!((share(10., 0.) - 0.5).abs() < 0.001);
-    }
 }

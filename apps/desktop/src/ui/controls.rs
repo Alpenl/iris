@@ -15,14 +15,19 @@ use super::{Desktop, kit};
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Orientation, Pixels, Role, ScrollDelta, ScrollEvent, TouchPhase, Window, div, prelude::*, px,
-    rgba,
+    Orientation, Pixels, Role, ScrollDelta, ScrollEvent, TouchPhase, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, rgba,
 };
 use iris_app::{Action, LoadId, Phase, PlaybackMode, QueueStep, shortcuts::Focus};
-use kit::{Glyph, IconSize};
+use kit::{Glyph, IconSize, tokens::with_alpha};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-const FLOATING_DOCK_MAX_W: f32 = 760.;
+/// Space between the last row of controls and the end of the picture.
+pub(in crate::ui) const DOCK_END: f32 = 12.;
+/// The fade that keeps the controls readable on a bright picture.
+const DOCK_FADE: f32 = 56.;
+/// Margin of the timeline.
+const TIMELINE_PAD: f32 = 20.;
 const DOCK_MENU_W: f32 = 260.;
 const VOLUME_BARS: usize = 10;
 const VOLUME_BAR_SLOT: f32 = 6.;
@@ -67,19 +72,14 @@ impl Slider {
     }
 }
 
-/// Outer padding of the button row.
+/// Outer padding of the button row. The icons then line up with the timeline.
 const fn dock_row_pad_x(compact: bool) -> f32 {
-    if compact { 4. } else { 8. }
+    if compact { 6. } else { 11. }
 }
 
-/// The empty margin between a dock button's edge and its icon. The times above
-/// line up with the icons, not with the invisible button frames.
-fn dock_ink(t: kit::ThemeTokens) -> f32 {
-    f32::from((t.control_h_md - t.icon_md) / 2. + t.icon_md / 8.)
+pub(in crate::ui) fn dock_row_height(t: kit::ThemeTokens) -> f32 {
+    (40. * t.ui_scale).round().max(40.)
 }
-
-/// Text inset of the clickable elapsed time: 2px padding and a 1px focus border.
-const CLOCK_INSET: f32 = 3.;
 
 const TOOLBAR_BASELINE_BUTTONS: usize = 4;
 const MAX_VISIBLE_STATUS_BADGES: usize = 2;
@@ -125,8 +125,6 @@ struct DockVisibility {
     audio: bool,
     audio_lang: bool,
     subtitles: bool,
-    favorite: bool,
-    info: bool,
     toolbar_inline: usize,
     status_inline: usize,
 }
@@ -174,8 +172,6 @@ impl DockVisibility {
             audio: base >= 540. || effective >= 620.,
             audio_lang: base >= 660.,
             subtitles: base >= 460. || effective >= 540.,
-            favorite: base >= 520.,
-            info: base >= 560.,
             toolbar_inline,
             status_inline,
         }
@@ -361,11 +357,7 @@ impl Desktop {
     }
 
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hidden_bars(window).dock
-            || self.modal_open()
-            || self.choosing
-            || self.player.phase() == Phase::Closed
-        {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         self.gallery.cancel_drag(cx);
@@ -383,7 +375,7 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let state = self.player.state();
         let silent = state.silent();
@@ -547,19 +539,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hidden_bars(window).dock
-            || self.modal_open()
-            || self.choosing
-            || !self.player.is_current(owner)
-        {
+        if self.modal_open() || self.choosing || !self.player.is_current(owner) {
             return;
         }
         self.step_queue_action(step, window, cx);
-    }
-
-    /// The dock lies on the picture. Only the floating style is a narrow card.
-    pub(super) fn dock_floats(&self, window: &Window) -> bool {
-        window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
     fn dock_visibility_for(
@@ -568,17 +551,9 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> DockVisibility {
-        let [left, right] = self.gallery.insets(window);
-        let [over_left, over_right] = self.gallery.dock_sides(window);
-        let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
-        let width = if self.dock_floating {
-            width.min(FLOATING_DOCK_MAX_W)
-        } else {
-            width
-        };
         DockVisibility::for_width_with_occupancy(
-            width,
-            self.workspace_appearance(cx).tokens().ui_scale,
+            self.tools.room(window)[0],
+            self.stage_appearance(cx).tokens().ui_scale,
             self.player.state().still_image,
             occupancy,
         )
@@ -601,7 +576,7 @@ impl Desktop {
         focus: &gpui::FocusHandle,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let owner = self.media.as_ref().map(|media| media.id());
         let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
@@ -639,7 +614,7 @@ impl Desktop {
     }
 
     fn slider(&self, slider: Slider, shown: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let state = self.player.state();
         let duration = state.duration.unwrap_or_default();
@@ -1038,6 +1013,11 @@ impl Desktop {
                 }
                 return;
             }
+            if key.keystroke.key == "escape" && self.tools.cancel_resize() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if self.gallery_key(key, window, cx) {
                 return;
             }
@@ -1210,9 +1190,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let state = self.player.state();
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let floating = self.dock_floats(window);
         let plugin_mode = self.plugins_profile_mode();
         let (all_toolbar_items, all_status_items) = {
             let center = self.plugin_center.read(cx);
@@ -1241,77 +1220,67 @@ impl Desktop {
         let weak = cx.weak_entity();
         let live = self.live_playback();
         let font_px = f32::from(t.text_sm);
-        let left_min_w = timestamp_min_w(state.duration, state.position, 2., font_px);
-        let right_min_w = timestamp_min_w(state.duration, state.position, 0., font_px);
+        let total = state.duration.map(time_label);
+        let clock_min_w = timestamp_min_w(state.duration, state.position, 2., font_px)
+            + total.as_ref().map_or(0., |_| {
+                timestamp_min_w(state.duration, state.position, 0., font_px) + font_px * 1.9
+            });
         let clock = if live {
             live_clock(a, &elapsed)
         } else {
             div()
                 .id("jump-time")
                 .flex_none()
-                .min_w(px(left_min_w))
+                .min_w(px(clock_min_w))
                 .px(px(2.))
                 .rounded(t.r_sm)
                 .font_family(a.mono())
+                .text_size(t.text_sm)
                 .text_color(t.text)
                 .whitespace_nowrap()
+                .flex()
                 .child(elapsed.clone())
-                .when_some(state.duration, |v, _| {
-                    v.role(Role::Button)
-                        .accessibility_id("jump-time")
-                        .aria_label(a.label("跳转到指定时间", "Jump to time"))
-                        .aria_value(elapsed)
-                        .track_focus(&self.timeline.jump)
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(rgba(0))
-                        .hover(move |s| s.bg(t.hover).text_color(t.accent))
-                        .focus_visible(move |s| s.border_color(t.accent))
-                        .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
-                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                .when_some(total, |v, total| {
+                    v.child(
+                        div()
+                            .text_color(with_alpha(t.text, 0.7))
+                            .child(format!(" / {total}"))
+                            .when(state.ended && !vis.compact, |v| {
+                                v.child(a.label(" · 已结束", " · Ended"))
+                            }),
+                    )
+                    .role(Role::Button)
+                    .accessibility_id("jump-time")
+                    .aria_label(a.label("跳转到指定时间", "Jump to time"))
+                    .aria_value(elapsed)
+                    .track_focus(&self.timeline.jump)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgba(0))
+                    .hover(move |s| s.bg(t.hover))
+                    .focus_visible(move |s| s.border_color(t.accent))
+                    .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
+                    .on_a11y_action(
+                        AccessibleAction::Click,
+                        move |_, window, cx| {
                             let _ = weak.update(cx, |view, cx| jump(view, window, cx));
-                        })
+                        },
+                    )
                 })
         };
-        let timeline_shown = self.timeline_visible(window);
-        let timeline_row_h = if timeline_shown {
-            super::timeline_height(t)
-        } else {
-            0.
-        };
-        let edge = pad_x + dock_ink(t);
-        let timeline = timeline_shown.then(|| {
+        let timeline = self.timeline_visible(window).then(|| {
             div()
                 .id(&self.timeline.focus)
-                .h(px(timeline_row_h))
+                .h(px(super::timeline_height(t)))
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(t.sp_2)
-                .pl(px(if live { edge } else { edge - CLOCK_INSET }))
-                .pr(px(edge))
-                .text_size(t.text_sm)
-                .child(clock)
+                .px(px(TIMELINE_PAD))
                 .when(live && state.duration.is_none(), |v| {
                     v.child(self.live_timeline_track(cx))
                 })
-                .when_some(state.duration, |v, total| {
-                    v.child(self.slider(Slider::Time, true, cx)).child(
-                        div()
-                            .flex_none()
-                            .min_w(px(right_min_w))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .font_family(a.mono())
-                            .text_color(t.text_dim)
-                            .whitespace_nowrap()
-                            .child(if state.ended {
-                                format!("{} · {}", a.label("已结束", "Ended"), time_label(total))
-                            } else {
-                                time_label(total)
-                            }),
-                    )
+                .when(state.duration.is_some(), |v| {
+                    v.child(self.slider(Slider::Time, true, cx))
                 })
         });
 
@@ -1329,10 +1298,6 @@ impl Desktop {
             [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
         });
         let [frame_back_h, frame_fwd_h, ab_h] = fine_handles.read(cx).clone();
-        let extra_handles = window.use_keyed_state("dock-extra-btns", cx, |_, cx| {
-            [cx.focus_handle(), cx.focus_handle()]
-        });
-        let [fav_h, info_h] = extra_handles.read(cx).clone();
         let dock_handles = dock_handles.read(cx);
         let owner = self.media.as_ref().map(|media| media.id());
         let gap = px(if vis.compact { 2. } else { 4. });
@@ -1361,44 +1326,47 @@ impl Desktop {
             }))
             .child(self.button(Button::Mute, window, cx))
             .child(self.slider(Slider::Volume, track, cx))
-            .when(boosted || (track && !vis.compact), |v| {
-                v.child(
-                    div()
-                        .id("vol-readout")
-                        .flex_none()
-                        .min_w(px((f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.)))
-                        .text_right()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .font_family(a.mono())
-                        .text_size(t.text_sm)
-                        .text_color(if state.muted {
-                            t.text_faint
-                        } else if boosted {
-                            t.accent
-                        } else {
-                            t.text_dim
-                        })
-                        .tooltip(kit::tooltip_view(
-                            t,
-                            a.label("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
-                            None,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |view, _, _, cx| {
-                                if !view.modal_open()
-                                    && !view.choosing
-                                    && owner.is_some_and(|id| view.player.is_current(id))
-                                {
-                                    view.perform(Action::Volume(100), cx);
-                                }
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(if state.muted { 0 } else { state.volume }.to_string()),
-                )
-            });
+            .when(
+                boosted || (self.audio_controls.volume_hover && !vis.compact),
+                |v| {
+                    v.child(
+                        div()
+                            .id("vol-readout")
+                            .flex_none()
+                            .min_w(px((f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.)))
+                            .text_right()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .font_family(a.mono())
+                            .text_size(t.text_sm)
+                            .text_color(if state.muted {
+                                t.text_faint
+                            } else if boosted {
+                                t.accent
+                            } else {
+                                t.text_dim
+                            })
+                            .tooltip(kit::tooltip_view(
+                                t,
+                                a.label("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
+                                None,
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, _, _, cx| {
+                                    if !view.modal_open()
+                                        && !view.choosing
+                                        && owner.is_some_and(|id| view.player.is_current(id))
+                                    {
+                                        view.perform(Action::Volume(100), cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if state.muted { 0 } else { state.volume }.to_string()),
+                    )
+                },
+            );
 
         let audio_lang_tag = (vis.audio && vis.audio_lang)
             .then(|| {
@@ -1453,9 +1421,7 @@ impl Desktop {
                             .px(px(3.))
                             .h(px(16.))
                             .rounded(t.r_xs)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.line)
+                            .bg(t.hover)
                             .flex()
                             .items_center()
                             .font_family(a.mono())
@@ -1537,54 +1503,6 @@ impl Desktop {
                         ab_active,
                     ))
             });
-        let fav_uri = self.current_favorite_uri();
-        let is_fav = fav_uri
-            .as_deref()
-            .is_some_and(|uri| self.is_favorite_uri(uri, cx));
-        let favorite_btn = vis.favorite.then(|| {
-            let can_fav = fav_uri.is_some();
-            let label = if is_fav {
-                a.label("取消收藏", "Remove favorite")
-            } else {
-                a.label("收藏", "Favorite")
-            };
-            kit::style_icon_button(
-                command_button("dock-favorite", label, &fav_h, cx, move |view, _, cx| {
-                    if can_fav {
-                        view.toggle_current_favorite(cx);
-                    }
-                })
-                .when(!can_fav, |el| {
-                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                })
-                .tooltip(kit::tooltip_view(t, label, None)),
-                if is_fav { Glyph::StarFill } else { Glyph::Star },
-                is_fav,
-                false,
-                !can_fav,
-                t,
-            )
-        });
-        let info_btn = vis.info.then(|| {
-            let can_info = self.details_available();
-            let label = a.label("媒体信息", "Media info");
-            kit::style_icon_button(
-                command_button("dock-info", label, &info_h, cx, move |view, window, cx| {
-                    if can_info {
-                        view.begin_details(window, cx);
-                    }
-                })
-                .when(!can_info, |el| {
-                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                })
-                .tooltip(kit::tooltip_view(t, label, None)),
-                Glyph::Info,
-                self.details.is_open(),
-                false,
-                !can_info,
-                t,
-            )
-        });
         let plugin_toolbar_items: Vec<_> = all_toolbar_items
             .into_iter()
             .take(vis.toolbar_inline)
@@ -1606,9 +1524,7 @@ impl Desktop {
                                 .px(px(5.))
                                 .h(px(18.))
                                 .rounded(t.r_xs)
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.line)
+                                .bg(t.hover)
                                 .flex()
                                 .items_center()
                                 .text_size(t.text_xs)
@@ -1657,19 +1573,16 @@ impl Desktop {
                         }),
                 )
             })
-            .children(favorite_btn)
-            .children(info_btn)
             .when(vis.subtitles, |v| v.child(self.subtitle_button(cx)))
             .children(audio)
             .when(vis.speed, |v| v.child(self.speed_button(cx)))
-            .child(self.more_button(window, cx))
             .child(self.button(Button::Screen, window, cx));
 
         // A new load gets a new speed handle. Scope the entire transport subtree
         // to it so retained system actions cannot affect a replacement item.
         let footer = div()
             .id(&self.speed_focus)
-            .h(t.dock_h)
+            .h(px(dock_row_height(t)))
             .flex_none()
             .flex()
             .items_center()
@@ -1677,6 +1590,7 @@ impl Desktop {
             .gap(px(if vis.compact { 6. } else { 12. }))
             .overflow_hidden()
             .child(transport)
+            .child(clock)
             .child(volume)
             .children(fine_tools)
             .when(vis.loop_tag, |v| {
@@ -1691,63 +1605,46 @@ impl Desktop {
                 place.set(dock);
             }
         };
-        let hover_listener = cx.listener(|view, hovered: &bool, _, cx| {
-            if view.dock_hover != *hovered {
-                view.dock_hover = *hovered;
-                cx.notify();
-            }
-        });
-        let dock_body = div()
+        let controls = div()
             .on_children_prepainted(measure)
-            .id(if floating {
-                "playback-dock-card"
-            } else {
-                "playback-dock"
-            })
+            .id("playback-dock")
             .w_full()
             .flex()
             .flex_col()
-            .bg(if floating && self.chrome_over_picture(window) {
-                t.overlay
-            } else {
-                t.dock_bg
-            })
-            .border_color(t.line_strong)
-            .on_hover(hover_listener)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .pb(px(DOCK_END))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if view.dock_hover != *hovered {
+                    view.dock_hover = *hovered;
+                    cx.notify();
+                }
+            }))
             .children(timeline)
             .child(footer);
-        if floating {
-            // Keep the floating dock card free of `overflow_hidden` so the hover
-            // preview card (`seek-preview`) can float cleanly above Row 0.
-            let card = dock_body
-                .map(|v| {
-                    if self.dock_floating {
-                        v.max_w(px(FLOATING_DOCK_MAX_W))
-                            .rounded(px(7.))
-                            .border_1()
-                            .shadow(t.elevation_shadow())
-                    } else {
-                        v.border_t_1()
-                    }
-                })
-                .occlude()
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation());
-            let [left, right] = self.gallery.dock_sides(window);
-            div()
-                .absolute()
-                .left(px(left))
-                .right(px(right))
-                .when(!self.dock_floating, |v| v.bottom_0())
-                .when(self.dock_floating, |v| v.bottom(px(8.)).px(px(12.)))
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element()
-        } else {
-            dock_body.flex_none().border_t_1().into_any_element()
-        }
+        self.dock_seat(controls)
+    }
+
+    /// The controls have no ground of their own. Over the picture they fade it
+    /// out, and the picture below the fade still takes the pointer.
+    fn dock_seat(&self, controls: gpui::Stateful<gpui::Div>) -> gpui::Div {
+        let over = self.chrome_over_picture();
+        let controls = controls
+            .when(over, |v| v.occlude())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        div()
+            .flex_none()
+            .w_full()
+            .when(over, |v| {
+                v.absolute().left_0().bottom_0().pt(px(DOCK_FADE)).child(
+                    div().absolute().inset_0().bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0), 0.),
+                        linear_color_stop(rgba(0x000000b3), 1.),
+                    )),
+                )
+            })
+            .child(controls)
     }
 
     pub(super) fn render_photo_dock(
@@ -1756,11 +1653,30 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let state = self.player.state();
-        self.photo_toolbar(window, cx)
+        let toolbar = self
+            .photo_toolbar(window, cx)
             .when(state.can_toggle_animation(), |toolbar| {
                 toolbar.child(self.button(Button::Toggle, window, cx))
             })
             .child(self.button(Button::Screen, window, cx))
+            .when(
+                self.filmstrip_open() && !self.strip_inline(window),
+                |toolbar| toolbar.child(gpui::div().flex_1().min_w_0()),
+            );
+        self.dock_seat(
+            div()
+                .id("photo-dock")
+                .w_full()
+                .h(px(self.dock_height(false, window)))
+                .map(|dock| {
+                    if self.filmstrip_open() && self.strip_inline(window) {
+                        dock.flex().items_center()
+                    } else {
+                        dock.flex().items_end().pb(px(DOCK_END))
+                    }
+                })
+                .child(toolbar),
+        )
     }
 }
 

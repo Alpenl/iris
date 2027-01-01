@@ -119,13 +119,8 @@ pub(in crate::ui) fn follows(title: &str, a: kit::Appearance) -> SharedString {
 }
 
 /// The button that brings a panel back from its own window.
-pub(in crate::ui) fn dock_words(cx: &App) -> (Glyph, (&'static str, &'static str)) {
-    if Desktop::tools_on_right(cx) {
-        (Glyph::PanelRight, ("贴回右侧", "Dock on the right"))
-    } else {
-        (Glyph::PanelLeft, ("贴回左侧", "Dock on the left"))
-    }
-}
+pub(in crate::ui) const DOCK_GLYPH: Glyph = Glyph::PanelRight;
+pub(in crate::ui) const DOCK_WORDS: (&str, &str) = ("放回右栏", "Put back in the column");
 
 impl Render for PanelWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -137,14 +132,13 @@ impl Render for PanelWindow {
             let following = (!view.title.is_empty()).then(|| follows(&view.title, a));
             let body = match &self.tab {
                 Tab::Script(key) => view.script_panel_body(key, cx),
-                Tab::Notes => None,
+                Tab::Files | Tab::Notes => None,
             };
             (a, view.tab_name(&self.tab, a), following, body)
         });
         let t = a.tokens();
-        let (glyph, (zh, en)) = dock_words(cx);
-        let label = a.label(zh, en);
-        let dock = Button::compact_icon("panel-dock", glyph, label, t)
+        let label = a.label(DOCK_WORDS.0, DOCK_WORDS.1);
+        let dock = Button::compact_icon("panel-dock", DOCK_GLYPH, label, t)
             .accessibility_id("panel-dock")
             .focus_handle(&self.dock)
             .tooltip(kit::tooltip_view(t, label, None))
@@ -176,9 +170,6 @@ impl Render for PanelWindow {
                     .flex_none()
                     .h(t.titlebar_h)
                     .pl(t.sp_3)
-                    .bg(t.titlebar_bg)
-                    .border_b_1()
-                    .border_color(t.line)
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
                     .child(kit::ellipsis_text(follows.unwrap_or_default()).flex_1())

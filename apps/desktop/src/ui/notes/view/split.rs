@@ -1,9 +1,9 @@
 //! The text, and the formatted note beside it.
 use super::{
     NotesView,
-    strip::{focus, hrow, strip_h, vcol},
+    parts::{PAD, focus, vcol},
 };
-use crate::ui::{kit, kit::Glyph, window_drag};
+use crate::ui::window_drag;
 use gpui::{
     AnyElement, Context, CursorStyle, DragMoveEvent, EmptyView, KeyDownEvent, MouseButton,
     Orientation, Role, Window, div, prelude::*, px, relative,
@@ -61,18 +61,17 @@ impl NotesView {
             .flex_none()
             .map(|v| {
                 if stacked {
-                    v.w_full().h(px(5.)).border_t_1()
+                    v.w_full().h(px(5.))
                 } else {
-                    v.h_full().w(px(5.)).border_l_1()
+                    v.h_full().w(px(5.))
                 }
             })
-            .border_color(t.line)
             .cursor(if stacked {
                 CursorStyle::ResizeUpDown
             } else {
                 CursorStyle::ResizeLeftRight
             })
-            .hover(|v| v.bg(t.line_strong))
+            .hover(move |v| v.bg(t.line_strong))
             .focus_visible(|v| v.bg(t.accent))
             .on_mouse_down(MouseButton::Left, |_, _, _| window_drag::keep_press())
             .on_drag(Divider, |_, _, _, cx| cx.new(|_| EmptyView))
@@ -91,55 +90,21 @@ impl NotesView {
                 cx.notify();
             }));
         let weak = cx.weak_entity();
-        let preview = vcol()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                hrow()
-                    .flex_none()
-                    .h(strip_h(t))
-                    .pl(t.sp_3)
-                    .pr(t.sp_1)
-                    .gap(t.sp_1)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(
-                        kit::ellipsis_text(format!(
-                            "{}{}",
-                            a.label("预览：", "Preview: "),
-                            self.title(tab)
-                        ))
-                        .flex_1(),
-                    )
-                    .child(self.icon(
-                        "notes-preview-close",
-                        Glyph::Close,
-                        ("关闭预览", "Close the preview"),
-                        window,
-                        cx,
-                        |v, _, cx| v.set_split(false, cx),
-                    )),
-            )
-            .child(
-                div()
-                    .id(("notes-preview", tab.id))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(t.sp_4)
-                    .py(t.sp_3)
-                    .child(self.pictures.page.render(
-                        &self.pictures.ready,
-                        t,
-                        a.english(),
-                        Rc::new(move |target, _, cx| {
-                            _ = weak.update(cx, |v, cx| v.follow(target, cx))
-                        }),
-                    )),
-            );
+        let preview = vcol().flex_1().min_w_0().min_h_0().child(
+            div()
+                .id(("notes-preview", tab.id))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(PAD))
+                .pb(t.sp_4)
+                .child(self.pictures.page.render(
+                    &self.pictures.ready,
+                    t,
+                    a.english(),
+                    Rc::new(move |target, _, cx| _ = weak.update(cx, |v, cx| v.follow(target, cx))),
+                )),
+        );
         body.on_drag_move::<Divider>(cx.listener(|view, e: &DragMoveEvent<Divider>, _, cx| {
             let (at, b) = (e.event.position, e.bounds);
             view.ratio = ratio(if view.docked {

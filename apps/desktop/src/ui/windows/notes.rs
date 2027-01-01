@@ -7,7 +7,6 @@ use crate::{
     ui::{
         Desktop, kit,
         notes::{NotesEvent, NotesView, NotesWindow, Piece, Place, Spot},
-        sides::TOOLS,
         tools::Tab,
     },
 };
@@ -670,7 +669,6 @@ impl Windows {
             if !stored {
                 if let Some(player) = beside {
                     _ = player.update(cx, |v, w, cx| {
-                        v.show_kept_sides(cx);
                         v.open_tab(&Tab::Notes, w, cx);
                     });
                 }
@@ -680,12 +678,8 @@ impl Windows {
                     cx,
                 );
             } else if Self::notes_seat(cx) == seat {
-                // What waited for room goes too, or it would take the place.
                 if let Some(player) = beside {
-                    _ = player.update(cx, |v, w, cx| {
-                        v.hide_waiting_gallery(w, cx);
-                        v.tools.fold();
-                    });
+                    _ = player.update(cx, |v, w, _| v.tools.fold(w));
                 }
                 Self::vacate_notes(cx);
             }
@@ -817,7 +811,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let in_view = self.gallery.seats(window)[TOOLS].is_some() && self.tools.shows(&Tab::Notes);
+        let in_view = self.tools.shows(&Tab::Notes);
         if self.notes.docked() && !in_view && !self.notes_covered() && excerpt.is_none() {
             return self.bring_notes(window, cx);
         }
@@ -844,11 +838,6 @@ impl Desktop {
             Windows::vacate_notes(cx);
             Windows::open_notes_window(cx);
         });
-    }
-
-    pub(in crate::ui) fn tools_on_right(cx: &App) -> bool {
-        cx.try_global::<Windows>()
-            .is_none_or(|windows| windows.preferences.sidebar_side != "right")
     }
 
     fn focus_notes(&self, cx: &mut Context<Self>) {

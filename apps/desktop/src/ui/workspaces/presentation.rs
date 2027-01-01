@@ -150,10 +150,9 @@ impl Desktop {
         .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
         .active(move |s| s.bg(t.selected).text_color(t.text))
         .focus_visible(move |s| s.border_color(t.accent).text_color(t.text));
-        let [left, right] = self.gallery.insets(window);
-        let size = window.viewport_size();
-        let width = (f32::from(size.width) - left - right - 24.).clamp(156., 264.);
-        let mut available = f32::from(size.height) - 166.;
+        let [width, height] = self.tools.room(window);
+        let width = (width - 24.).clamp(156., 264.);
+        let mut available = height - 166.;
         let align_left = surface.is_some_and(|s| s.left);
         let header = hbetween(6.)
             .w_full()
@@ -196,8 +195,8 @@ impl Desktop {
             .absolute()
             .occlude()
             .top(px(54.))
-            .when(align_left, |bar| bar.left(px(left + 10.)))
-            .when(!align_left, |bar| bar.right(px(right + 10.)))
+            .when(align_left, |bar| bar.left(px(10.)))
+            .when(!align_left, |bar| bar.right(px(10.)))
             .w(px(width))
             .flex()
             .flex_col()

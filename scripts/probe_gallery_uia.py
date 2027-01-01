@@ -87,7 +87,7 @@ GALLERY = r"""
         Assert-IrisOwner $script:focused
         $info = $script:focused.Current
         if (!$info.HasKeyboardFocus -or
-            ($info.ControlType -ne $types::ListItem -and !($key -eq 117 -and $info.AutomationId -ceq 'gallery')) -or
+            ($info.ControlType -ne $types::ListItem -and !($key -eq 117 -and $info.AutomationId -ceq 'tools')) -or
             ![IrisProbe.Window]::ListKey($handle, $player.Id, $key)) { throw 'list lost focus' }
     }
 
@@ -170,7 +170,7 @@ GALLERY = r"""
     # Every sidebar setting lives in one menu. It closes on a choice, so read
     # the new state back from a fresh menu.
     function Open-GalleryMenu() {
-        $button = Get-IrisFocus 'gallery-more' '更多' $true
+        $button = Get-IrisFocus 'gallery-more' '列表选项' $true
         Invoke-IrisButton $button
         $null = Get-IrisDialog
     }
@@ -185,23 +185,22 @@ GALLERY = r"""
 
     function Test-GalleryChoices($on) {
         Open-GalleryMenu
-        foreach ($id in 'gallery-all', 'gallery-photos', 'gallery-media', 'gallery-rows', 'gallery-covers',
-                 'gallery-left', 'gallery-right') {
+        foreach ($id in 'gallery-all', 'gallery-photos', 'gallery-media', 'gallery-rows', 'gallery-covers') {
             $state = (Find-IrisNode $id).GetCurrentPattern($toggle).Current.ToggleState.ToString()
             if ($state -cne $(if ($id -cin $on) { 'On' } else { 'Off' })) { throw 'wrong sidebar choice' }
         }
         Send-IrisKey 27
-        $null = Get-IrisFocus 'gallery-more' '更多' $false
+        $null = Get-IrisFocus 'gallery-more' '列表选项' $false
         [Console]::WriteLine(('{0} choices {1}' -f $player.Id, ($on -join ' ')))
     }
 
     function Test-GalleryWidth($width, $set = $false) {
-        $grip = Find-IrisNode 'gallery-width'
-        if ($grip.Current.Name -cne '图库宽度' -or $grip.Current.ControlType -ne $types::Slider -or
+        $grip = Find-IrisNode 'tools-width'
+        if ($grip.Current.Name -cne '内容栏宽度' -or $grip.Current.ControlType -ne $types::Slider -or
             !$grip.Current.IsKeyboardFocusable) { throw 'missing splitter' }
         $slider = $grip.GetCurrentPattern($range)
-        if ($slider.Current.IsReadOnly -or $slider.Current.Minimum -ne 216 -or
-            $slider.Current.Maximum -lt 248) { throw 'unexpected splitter bounds' }
+        if ($slider.Current.IsReadOnly -or $slider.Current.Minimum -ne 320 -or
+            $slider.Current.Maximum -lt 352) { throw 'unexpected splitter bounds' }
         if ($set) {
             Assert-IrisOwner $grip
             $grip.SetFocus()
@@ -210,7 +209,7 @@ GALLERY = r"""
             Assert-IrisOwner $grip
             $slider.SetValue($width)
         }
-        $null = Wait-Iris 'gallery-width' { $slider.Current.Value -eq $width }
+        $null = Wait-Iris 'tools-width' { $slider.Current.Value -eq $width }
         Write-IrisNode $grip ('width=' + $slider.Current.Value)
     }
 
@@ -231,7 +230,7 @@ GALLERY = r"""
     # sources aside before thumbnails can be requested by the first reveal.
     Move-GalleryFixture 398 $false
     Move-GalleryFixture 397 $false
-    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
+    $trigger = Get-IrisFocus 'tools' '展开右栏' $true
     $disclosure = $trigger.GetCurrentPattern($expand)
     if ($disclosure.Current.ExpandCollapseState.ToString() -cne 'Collapsed') { throw 'open at startup' }
     Assert-IrisOwner $trigger
@@ -243,7 +242,7 @@ GALLERY = r"""
     $null = Get-GalleryItem 1 $video
     if ($disclosure.Current.ExpandCollapseState.ToString() -cne 'Expanded') { throw 'not expanded' }
     Send-ListKey 117
-    $null = Get-IrisFocus 'gallery' '左侧面板' $false
+    $null = Get-IrisFocus 'tools' '收起右栏' $false
     Send-ListKey 117
     $null = Get-GalleryItem 1 $video
     Test-GalleryPage
@@ -253,21 +252,18 @@ GALLERY = r"""
     Test-IrisStatus 'input-status' $first
 
     Set-GalleryChoice 'gallery-rows' '列表'
-    Test-GalleryChoices @('gallery-all', 'gallery-rows', 'gallery-left')
+    Test-GalleryChoices @('gallery-all', 'gallery-rows')
     $compact = (Find-IrisNode 'gallery-option-2').Current.BoundingRectangle.Height
     if ($compact -le 0 -or [Math]::Abs($roomy - 2 * $compact) -gt 2) { throw 'density unchanged' }
-    Test-GalleryWidth 232 $true
+    # The column stands at the right, so Left makes it wider.
+    Test-GalleryWidth 336 $true
+    Send-IrisKey 39
+    Test-GalleryWidth 320
     Send-IrisKey 37
-    Test-GalleryWidth 216
-    Send-IrisKey 39
-    Test-GalleryWidth 232
-    Send-IrisKey 39
-    Test-GalleryWidth 248
-    $left = (Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left
-    Set-GalleryChoice 'gallery-right' '右'
-    Test-GalleryWidth 248
-    if ((Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left -le $left) { throw 'side unchanged' }
-    $oldWidth = (Find-IrisNode 'gallery-width').GetCurrentPattern($range)
+    Test-GalleryWidth 336
+    Send-IrisKey 37
+    Test-GalleryWidth 352
+    $oldWidth = (Find-IrisNode 'tools-width').GetCurrentPattern($range)
     $oldFilter = (Find-IrisNode 'gallery-option-3').GetCurrentPattern($choice)
     Set-GalleryChoice 'gallery-media' '影音'
     $null = Get-GalleryItem 1 $video $true
@@ -369,7 +365,7 @@ GALLERY = r"""
     $null = Get-GalleryItem 2 ($current + $a)
     if (Find-IrisNode 'gallery-list') { throw 'two gallery lists' }
     Test-IrisRetired 'sidebar' { $oldList.Select() }
-    Test-IrisRetired 'width' { $oldWidth.SetValue(216) }
+    Test-IrisRetired 'width' { $oldWidth.SetValue(320) }
     Send-IrisKey 39
     $null = Get-GalleryItem 3 $b
     Test-IrisStatus 'input-status' $second
@@ -404,7 +400,7 @@ GALLERY = r"""
     Test-GalleryToggle 'photo-keep' '翻页保持缩放和位置' 'Off'
     $oldStrip = $row.GetCurrentPattern($choice)
     Send-ListKey 117
-    $null = Get-IrisFocus 'gallery' '左侧面板' $false
+    $null = Get-IrisFocus 'tools' '展开右栏' $false
     Send-ListKey 117
     $null = Get-GalleryItem 2 ($current + $a)
 
@@ -421,9 +417,8 @@ GALLERY = r"""
     Test-IrisRetired 'strip-retry' { $oldStripRetry.Invoke() }
     Test-IrisStatus 'input-status' $second
     $stripEnd = $row.GetCurrentPattern($choice)
-    $null = Get-IrisTab 'filmstrip-close' '收起胶片条'
     Send-IrisKey 27
-    $trigger = Get-IrisFocus 'gallery' '左侧面板' $false
+    $trigger = Get-IrisFocus 'tools' '展开右栏' $false
     if (Find-IrisNode 'photo-filmstrip') { throw 'strip still exposed' }
     $disclosure = $trigger.GetCurrentPattern($expand)
     Assert-IrisOwner $trigger
@@ -434,11 +429,11 @@ GALLERY = r"""
     Send-ListKey 36
     $null = Get-GalleryItem 2 ($current + $a)
     Test-IrisRetired 'strip' { $oldStrip.Select() }
-    Test-GalleryWidth 248
-    Test-GalleryChoices @('gallery-photos', 'gallery-rows', 'gallery-right')
+    Test-GalleryWidth 352
+    Test-GalleryChoices @('gallery-photos', 'gallery-rows')
     Assert-IrisOwner $trigger
     $disclosure.Collapse()
-    $pause = Get-IrisFocus 'gallery' '左侧面板' $false
+    $pause = Get-IrisFocus 'tools' '展开右栏' $false
     if ((Find-IrisNode 'gallery-list') -or $disclosure.Current.ExpandCollapseState.ToString() -cne 'Collapsed') {
         throw 'sidebar still visible'
     }
@@ -466,13 +461,14 @@ def expected():
         return f"gallery-option-{index} ControlType.ListItem {label} {view} selected=True focus=True"
 
     def width(n):
-        return f"gallery-width ControlType.Slider 图库宽度 width={n}"
+        return f"tools-width ControlType.Slider 内容栏宽度 width={n}"
 
     first = status("1/398  已选媒体  clip.y4m")
     second = status("2/398  已选媒体  a.png")
     third = status("3/398  已选媒体  b.png")
     failure = status("397/398  打开失败  p397.png")
-    trigger = button("gallery", "左侧面板")
+    trigger = button("tools", "展开右栏")
+    shown = button("tools", "收起右栏")
     video = item(1, "当前目标，影音，clip.y4m")
     a, b = "图片，a.png，缩略图已就绪", "图片，b.png，缩略图已就绪"
     current = "当前目标，"
@@ -482,7 +478,7 @@ def expected():
     restored = item(397, "当前目标，图片，p397.png，缩略图已就绪")
     tall = "photo-image ControlType.Image 图片，480 × 2400 像素 loaded"
     actual = status("缩放比例 100%", "photo-scale")
-    menu = [button("gallery-more", "更多"), "dialog ControlType.Window 更多 background=hidden"]
+    menu = [button("gallery-more", "列表选项"), "dialog ControlType.Window 列表选项 background=hidden"]
 
     def choose(identity, label):
         return [*menu, button(identity, label)]
@@ -495,10 +491,9 @@ def expected():
     fit = button("photo-fit", "适应窗口", "toggle=On")
     read = button("photo-width", "适应宽度，从顶部阅读", "toggle=On")
     return [
-        button("transport", "暂停"), button("transport", "播放"), first, trigger, video, trigger, video,
+        button("transport", "暂停"), button("transport", "播放"), first, trigger, video, shown, video,
         first, video, item(2, a), first, *choose("gallery-rows", "列表"),
-        *choices("all", "rows", "left"), width(232), width(216), width(232), width(248),
-        *choose("gallery-right", "右"), width(248),
+        *choices("all", "rows"), width(336), width(320), width(336), width(352),
         *choose("gallery-media", "影音"), video, *choose("gallery-photos", "图片"), item(2, a),
         "retired projection rejected", item(398, missing_end), "retired option rejected",
         button("gallery-preview-retry", "重试缩略图"), item(398, ready_end), first,
@@ -521,9 +516,9 @@ def expected():
         item(3, b, True), item(2, a, True), second, tall, item(2, current + a, True),
         "retired occurrence rejected", fit, reset, trigger, item(2, current + a, True),
         item(398, missing_end, True), button("gallery-preview-retry", "重试缩略图"), item(398, ready_end, True),
-        "retired strip-retry rejected", second, button("filmstrip-close", "收起胶片条"), trigger,
+        "retired strip-retry rejected", second, trigger,
         item(398, ready_end), "retired strip-end rejected",
-        item(2, current + a), "retired strip rejected", width(248), *choices("photos", "rows", "right"), trigger, second,
+        item(2, current + a), "retired strip rejected", width(352), *choices("photos", "rows"), trigger, second,
         "nodes removed",
     ]
 

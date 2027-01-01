@@ -1156,12 +1156,8 @@ fn schedule_dev_snapshot(
         _ => None,
     });
     let english = env_lower("IRIS_DEV_SNAPSHOT_LANG").as_deref() == Some("en");
-    let dock_style =
-        env_lower("IRIS_DEV_SNAPSHOT_DOCK").filter(|v| matches!(v.as_str(), "docked" | "floating"));
     let timeline_vis = env_lower("IRIS_DEV_SNAPSHOT_TIMELINE")
         .filter(|v| matches!(v.as_str(), "always" | "hover" | "hidden"));
-    let sidebar_side =
-        env_lower("IRIS_DEV_SNAPSHOT_SIDEBAR").filter(|v| matches!(v.as_str(), "left" | "right"));
     let settings_tab = env_lower("IRIS_DEV_SNAPSHOT_SETTINGS_TAB")
         .and_then(|v| match v.as_str() {
             "general" => Some(super::settings::Category::General),
@@ -1216,11 +1212,15 @@ fn schedule_dev_snapshot(
     let Some(handle) = window.window_handle().downcast::<Desktop>() else {
         return;
     };
+    let size = std::env::var("IRIS_DEV_SNAPSHOT_SIZE").ok();
+    let fullscreen = size.as_deref() == Some("full");
+    let size = size.and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    });
     if theme_id.is_some()
         || english
-        || dock_style.is_some()
         || timeline_vis.is_some()
-        || sidebar_side.is_some()
         || fine_tools
         || osd_pos.is_some()
         || clock_mode.is_some()
@@ -1232,14 +1232,8 @@ fn schedule_dev_snapshot(
         if english {
             prefs.language = "en".to_owned();
         }
-        if let Some(dock) = dock_style {
-            prefs.dock_style = dock;
-        }
         if let Some(vis) = timeline_vis {
             prefs.timeline_visibility = vis;
-        }
-        if let Some(side) = sidebar_side {
-            prefs.sidebar_side = side;
         }
         if fine_tools {
             prefs.fine_tools = true;
@@ -1274,7 +1268,7 @@ fn schedule_dev_snapshot(
                 .timer(std::time::Duration::from_millis(pause))
                 .await;
         }
-        let mut settings_capture = None;
+        let mut panel_capture = None;
         if let Some(panel_kind) = panel.as_deref() {
             if panel_kind == "settings" {
                 cx.update(|cx| {
@@ -1314,18 +1308,28 @@ fn schedule_dev_snapshot(
                             );
                         });
                     });
-                    settings_capture = Some(settings_handle);
+                    panel_capture = Some(gpui::AnyWindowHandle::from(settings_handle));
                 }
+            } else if panel_kind == "note-window" {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |view, window, cx| {
+                        view.open_notes(window, cx);
+                        Desktop::pop_out_notes(cx);
+                    });
+                });
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let any = gpui::AnyWindowHandle::from(handle);
+                panel_capture =
+                    cx.update(|cx| cx.windows().into_iter().find(|window| *window != any));
             } else {
                 cx.update(|cx| {
                     let _ = handle.update(cx, |view, window, cx| match panel_kind {
                         "palette" => view.begin_palette(window, cx),
                         "help" => view.begin_help(window, cx),
                         "gallery" => view.toggle_directory(window, cx),
-                        "more" => {
-                            let owner = view.media.as_ref().map(|media| media.id());
-                            view.show_more(owner, window, cx);
-                        }
+                        "more" => view.show_more(window, cx),
                         "feedback" => view.begin_feedback(window, cx),
                         "plugins" => view.begin_plugins(window, cx),
                         "sources" => view.begin_sources(window, cx),
@@ -1394,9 +1398,29 @@ fn schedule_dev_snapshot(
                 .timer(std::time::Duration::from_millis(140))
                 .await;
         }
+        // `620x900` resizes every window once it shows what was asked for, and
+        // `full` fills the screen with the player.
+        if fullscreen {
+            let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.toggle_fullscreen()));
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+        }
+        if let Some((w, h)) = size {
+            cx.update(|cx| {
+                for window in cx.windows() {
+                    let _ = window.update(cx, |_, window, _| {
+                        window.resize(gpui::size(px(w), px(h)));
+                    });
+                }
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+        }
         let started = cx.update(|cx| {
-            if let Some(settings_handle) = settings_capture {
-                settings_handle.update(cx, |_, window, _| {
+            if let Some(panel) = panel_capture {
+                panel.update(cx, |_, window, _| {
                     window.refresh();
                     platform::capture_window_png(window, &path)
                 })

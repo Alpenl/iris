@@ -1,36 +1,36 @@
-//! The view before anything plays: the film the user left, with the frame it
-//! stopped on, next to plain ways to open something else.
+//! The view before anything plays: the film the user left fills the picture
+//! area with the frame it stopped on, and the column lists the ones before it.
 use super::{Desktop, ShortcutCommand, jump::format_clock, kit, startup};
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, MouseButton, ObjectFit, RenderImage, SharedString,
-    Stateful, Window, div, img, prelude::*, px, relative,
+    Context, Div, FocusHandle, MouseButton, ObjectFit, RenderImage, SharedString, Stateful,
+    TextAlign, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
+    rgba,
 };
 use iris_app::resume::Progress;
 use iris_base::rt::CancelToken;
-use kit::ThemeTokens;
+use kit::{Glyph, ThemeTokens};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-const FEATURE: &str = "home-feature";
-/// Twice the largest layout size, for high-density displays.
-const FRAME: (u32, u32) = (880, 495);
-const FEATURE_WIDTH: f32 = 440.;
-const SIDE_WIDTH: f32 = 248.;
-const GAP: f32 = 48.;
-const MARGIN: f32 = 32.;
-const OTHERS: usize = 3;
+/// The frame covers the picture area. The largest windows enlarge it a little.
+const FRAME: (u32, u32) = (1920, 1080);
+/// Twice the layout size, for high-density displays.
+const SMALL: (u32, u32) = (232, 132);
+const RECENT: usize = 12;
+const MARGIN: f32 = 40.;
 
 struct Item {
     title: String,
     path: PathBuf,
     progress: Progress,
+    still: Still,
     focus: FocusHandle,
 }
 
-/// The feature keeps its place while the frame decodes, and gives it up when
-/// the file has no picture.
+/// The frame a file stopped on. A file without a picture has none.
 #[derive(Default)]
 enum Still {
     #[default]
@@ -42,19 +42,13 @@ enum Still {
 #[derive(Default)]
 pub(super) struct Home {
     items: Vec<Item>,
-    still: Still,
+    /// The button that goes on with the first item.
+    resume: Option<FocusHandle>,
     decode: Option<CancelToken>,
 }
 
-struct Entry<'a> {
-    id: &'static str,
-    label: &'static str,
-    key: Option<SharedString>,
-    focus: &'a FocusHandle,
-}
-
 /// The extension tells nothing about the film.
-fn title(path: &Path) -> String {
+pub(super) fn title(path: &Path) -> String {
     path.file_stem()
         .unwrap_or_default()
         .to_string_lossy()
@@ -62,13 +56,22 @@ fn title(path: &Path) -> String {
 }
 
 impl Desktop {
+    pub(super) fn shown_title(&self) -> String {
+        if self.source_playback.is_some() {
+            self.title.clone()
+        } else {
+            title(Path::new(&self.title))
+        }
+    }
+
     pub(super) fn clear_recent_items(&mut self, cx: &mut Context<Self>) {
         if let Some(decode) = self.home.decode.take() {
             decode.cancel();
         }
-        self.home.items.clear();
-        if let Still::Ready(image) = std::mem::take(&mut self.home.still) {
-            cx.drop_image(image, None);
+        for item in std::mem::take(&mut self.home.items) {
+            if let Still::Ready(image) = item.still {
+                cx.drop_image(image, None);
+            }
         }
     }
 
@@ -102,7 +105,7 @@ impl Desktop {
                             (path.is_absolute() && path.exists())
                                 .then(|| (title(&path), path, progress))
                         })
-                        .take(OTHERS + 1)
+                        .take(RECENT)
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -117,147 +120,64 @@ impl Desktop {
                         title,
                         path,
                         progress,
-                        focus: cx.focus_handle(),
+                        still: Still::Loading,
+                        focus: cx.focus_handle().tab_index(0).tab_stop(true),
                     })
                     .collect();
-                view.load_still(cx);
+                if view.home.resume.is_none() {
+                    view.home.resume = Some(cx.focus_handle().tab_index(0).tab_stop(true));
+                }
+                view.load_stills(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn load_still(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.home.items.first() else {
+    /// One file after another, so that a slow disk reads for one at a time.
+    fn load_stills(&mut self, cx: &mut Context<Self>) {
+        let frames: Vec<_> = (self.home.items.iter().enumerate())
+            .map(|(index, item)| {
+                // The last frame of a finished file is usually black.
+                let at = if item.progress.effective() {
+                    item.progress.position
+                } else {
+                    item.progress.duration / 10
+                };
+                let size = if index == 0 { FRAME } else { SMALL };
+                (index, item.path.clone(), at, size)
+            })
+            .collect();
+        if frames.is_empty() {
             return;
-        };
-        // The last frame of a finished file is usually black.
-        let at = if item.progress.effective() {
-            item.progress.position
-        } else {
-            item.progress.duration / 10
-        };
-        let path = item.path.clone();
+        }
         let stop = CancelToken::new();
         self.home.decode = Some(stop.clone());
-        let worker = stop.clone();
-        let decode = cx.background_executor().spawn(async move {
-            let still = iris_media::resume_frame(&path, at, FRAME, &worker).ok()?;
-            let pixels = image::RgbaImage::from_raw(still.width, still.height, still.bgra)?;
-            Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
-        });
         cx.spawn(async move |weak, cx| {
-            let still = decode.await;
-            let _ = weak.update(cx, |view, cx| {
-                if stop.is_cancelled() {
+            for (index, path, at, size) in frames {
+                let worker = stop.clone();
+                let decode = cx.background_executor().spawn(async move {
+                    let still = iris_media::resume_frame(&path, at, size, &worker).ok()?;
+                    let pixels = image::RgbaImage::from_raw(still.width, still.height, still.bgra)?;
+                    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+                });
+                let still = decode.await.map_or(Still::Missing, Still::Ready);
+                let live = weak.update(cx, |view, cx| {
+                    if stop.is_cancelled() {
+                        return false;
+                    }
+                    if let Some(item) = view.home.items.get_mut(index) {
+                        item.still = still;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !live.unwrap_or(false) {
                     return;
                 }
-                view.home.still = still.map_or(Still::Missing, Still::Ready);
-                cx.notify();
-            });
+            }
         })
         .detach();
-    }
-
-    /// Hover and focus fill past the column, so the text itself stays aligned
-    /// with the headings and the frame.
-    fn home_row(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
-        row.h(t.control_h_md)
-            .mx(px(-8.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .rounded(t.r_sm)
-            .text_size(t.text_md)
-            .text_color(t.text)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.hover))
-            .active(move |s| s.bg(t.selected))
-            .focus_visible(move |s| s.bg(t.hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    }
-
-    fn home_note(text: impl Into<SharedString>, a: kit::Appearance, t: ThemeTokens) -> Div {
-        div()
-            .flex_none()
-            .font_family(a.mono())
-            .text_size(t.text_sm)
-            .text_color(t.text_dim)
-            .child(text.into())
-    }
-
-    fn home_entry<F>(
-        entry: Entry<'_>,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        cx: &Context<Self>,
-        invoke: F,
-    ) -> Stateful<Div>
-    where
-        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
-    {
-        let button = kit::command_button(entry.id, entry.label, entry.focus, cx, invoke);
-        Self::home_row(button, t)
-            .child(kit::ellipsis_text(entry.label).flex_1())
-            .when_some(entry.key, |row, key| row.child(Self::home_note(key, a, t)))
-    }
-
-    fn home_entries(&self, a: kit::Appearance, t: ThemeTokens, cx: &Context<Self>) -> Div {
-        let normal = self.mode == startup::Mode::Normal;
-        div()
-            .flex()
-            .flex_col()
-            .child(Self::home_entry(
-                Entry {
-                    id: "open",
-                    label: a.label("打开文件", "Open file"),
-                    key: self.key_hint(ShortcutCommand::OpenFile),
-                    focus: &self.open_focus,
-                },
-                a,
-                t,
-                cx,
-                |view, window, cx| view.activate_open(false, window, cx),
-            ))
-            .child(Self::home_entry(
-                Entry {
-                    id: "empty-open-folder",
-                    label: a.label("打开文件夹", "Open folder"),
-                    key: self.key_hint(ShortcutCommand::OpenFolder),
-                    focus: &self.empty_folder_focus,
-                },
-                a,
-                t,
-                cx,
-                |view, window, cx| view.activate_open(true, window, cx),
-            ))
-            .when(normal, |rows| {
-                rows.child(Self::home_entry(
-                    Entry {
-                        id: "empty-manage-sources",
-                        label: a.label("管理来源", "Manage sources"),
-                        key: None,
-                        focus: &self.empty_sources_focus,
-                    },
-                    a,
-                    t,
-                    cx,
-                    Self::begin_sources,
-                ))
-            })
-            .child(Self::home_entry(
-                Entry {
-                    id: "empty-palette",
-                    label: a.label("命令面板", "Command palette"),
-                    key: self.key_hint(ShortcutCommand::OpenPalette),
-                    focus: &self.empty_palette_focus,
-                },
-                a,
-                t,
-                cx,
-                Self::begin_palette,
-            ))
     }
 
     fn open_recent(
@@ -268,99 +188,103 @@ impl Desktop {
         }
     }
 
+    /// Opens the search over everything the app can do.
+    pub(super) fn home_search(&self, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
+        let t = a.tokens();
+        let label = a.label("搜索", "Search");
+        let key = self.key_hint(ShortcutCommand::OpenPalette);
+        let button = kit::command_button(
+            "home-search",
+            label,
+            &self.home_search_focus,
+            cx,
+            Self::begin_palette,
+        );
+        kit::style_round_button(button, Glyph::Search, t).tooltip(kit::tooltip_view(t, label, key))
+    }
+
     fn home_feature(
         &self,
         item: &Item,
+        focus: &FocusHandle,
         a: kit::Appearance,
-        t: ThemeTokens,
+        narrow: bool,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
+        let t = a.tokens();
         let Progress {
             position, duration, ..
         } = item.progress;
-        let resumes = item.progress.effective();
-        let done = if resumes {
-            (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
+        let (action, line) = if item.progress.effective() {
+            let left = time_left(duration.saturating_sub(position), a);
+            let at = format_clock(position);
+            (
+                a.label("继续播放", "Resume"),
+                if a.english() {
+                    format!("Stopped at {at}, {left}")
+                } else {
+                    format!("上次看到 {at}，{left}")
+                },
+            )
         } else {
-            0.
+            (
+                a.label("重新播放", "Play again"),
+                format!(
+                    "{} · {}",
+                    a.label("已看完", "Finished"),
+                    format_clock(duration)
+                ),
+            )
         };
-        let action = if resumes {
-            a.label("继续播放", "Resume")
-        } else {
-            a.label("重新播放", "Play again")
-        };
-        let time = if resumes {
-            format!("{} / {}", format_clock(position), format_clock(duration))
-        } else {
-            format_clock(duration)
-        };
-        let picture = match &self.home.still {
-            Still::Missing => None,
-            Still::Loading => Some(None),
-            Still::Ready(image) => Some(Some(image.clone())),
-        };
-        kit::command_button(
+        let size = if narrow { 26. } else { 40. };
+        let height = px((40. * t.ui_scale.max(1.)).round());
+        let button = kit::command_button(
             "home-feature",
             format!("{action} {}", item.title),
-            &item.focus,
+            focus,
             cx,
             Self::open_recent(item.path.clone()),
         )
-        .group(FEATURE)
+        .flex_none()
+        .h(height)
+        .pl(px(16.))
+        .pr(px(20.))
         .flex()
-        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .rounded(height / 2.)
+        .border_2()
+        .border_color(rgba(0))
+        .bg(rgb(0xffffff))
+        .text_size(t.text_lg)
+        .map(|el| kit::strong(el, a))
+        .text_color(rgb(0x0f1419))
         .cursor_pointer()
+        .hover(|s| s.bg(rgb(0xe6e8ea)))
+        .focus_visible(move |s| s.border_color(t.accent))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(picture, |card, image| {
-            card.child(
-                div()
-                    .w_full()
-                    .aspect_ratio(16. / 9.)
-                    .mb(px(16.))
-                    .rounded(t.r_lg)
-                    .overflow_hidden()
-                    .bg(t.surface)
-                    .when_some(image, |frame, image| {
-                        frame.child(
-                            img(image)
-                                .size_full()
-                                .rounded(t.r_lg)
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    }),
+        .child(kit::icons::render_px(Glyph::Play, px(16.), rgb(0x0f1419)))
+        .child(action);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(
+                kit::ellipsis_text_lines(item.title.clone(), 2)
+                    .max_w_full()
+                    .text_size(px((size * t.ui_scale).round()))
+                    .line_height(relative(1.25))
+                    .map(|el| kit::strong(el, a)),
             )
-        })
-        .child(
-            kit::ellipsis_text_lines(item.title.clone(), 2)
-                .text_size(px((22. * t.ui_scale).round()))
-                .line_height(relative(1.3))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text),
-        )
-        .child(
-            div()
-                .mt(px(12.))
-                .w_full()
-                .h(px(2.))
-                .bg(t.track)
-                .child(div().h_full().w(relative(done)).bg(t.accent)),
-        )
-        .child(
-            div()
-                .mt(px(8.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.accent)
-                        .group_hover(FEATURE, |s| s.underline())
-                        .child(action),
-                )
-                .child(Self::home_note(time, a, t).text_color(t.text_muted)),
-        )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_size(t.text_lg)
+                    .text_color(rgba(0xffffffc7))
+                    .child(line),
+            )
+            .child(button.mt(px(20.)))
     }
 
     /// The first visit has no film to show, so the same place says what to do.
@@ -368,12 +292,14 @@ impl Desktop {
         div()
             .flex()
             .flex_col()
+            .items_center()
+            .text_align(TextAlign::Center)
             .gap(px(12.))
             .child(
                 div()
                     .text_size(px((32. * t.ui_scale).round()))
                     .line_height(relative(1.25))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .map(|el| kit::strong(el, a))
                     .text_color(t.text)
                     .child(a.label("把影片拖到这里", "Drop a film here")),
             )
@@ -418,86 +344,218 @@ impl Desktop {
         )
     }
 
+    /// The picture area while nothing is played.
     pub(super) fn render_home(
         &self,
         a: kit::Appearance,
-        t: ThemeTokens,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let feature = self.home.items.first();
-        let others = self.home.items.get(1..).unwrap_or_default();
-        let scaled = |width: f32| px((width * t.ui_scale).round());
-        // Side by side, the feature takes the slack. Stacked, both columns share one width.
-        let mut main = div()
-            .flex_1()
-            .min_w(scaled(300.))
-            .max_w(scaled(FEATURE_WIDTH))
-            .map(|main| match feature {
-                Some(item) => main.child(self.home_feature(item, a, t, cx)),
-                None => main.child(Self::home_welcome(a, t)),
-            })
-            .children(self.home_mode_note(a, t).map(|note| note.mt(px(24.))));
-        main.style().flex_grow = Some(1000.);
-        let side = div()
-            .flex_1()
-            .min_w(scaled(SIDE_WIDTH))
-            .max_w(scaled(FEATURE_WIDTH))
-            .flex()
-            .flex_col()
-            .gap(px(24.))
-            .child(self.home_entries(a, t, cx))
-            .when(!others.is_empty(), |side| {
-                side.child(
-                    div()
-                        .id("home-recent")
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .pb(px(4.))
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(a.label("最近播放", "Recent")),
-                        )
-                        .children(others.iter().enumerate().map(|(index, item)| {
-                            let button = kit::command_button(
-                                SharedString::from(format!("home-recent-{index}")),
-                                item.title.clone(),
-                                &item.focus,
-                                cx,
-                                Self::open_recent(item.path.clone()),
-                            );
-                            let time = if item.progress.effective() {
-                                item.progress.position
-                            } else {
-                                item.progress.duration
-                            };
-                            Self::home_row(button, t)
-                                .child(kit::ellipsis_text(item.title.clone()).flex_1())
-                                .child(Self::home_note(format_clock(time), a, t))
-                        })),
+    ) -> Div {
+        let t = a.tokens();
+        let note = self.home_mode_note(a, t);
+        let whole = div().absolute().inset_0().flex().flex_col();
+        let feature = self.home.items.first().zip(self.home.resume.as_ref());
+        let Some((item, focus)) = feature else {
+            return whole
+                .items_center()
+                .justify_center()
+                .p(px(MARGIN))
+                .gap(px(24.))
+                .child(Self::home_welcome(a, t))
+                .children(note);
+        };
+        let frame = match &item.still {
+            Still::Ready(image) => Some(image.clone()),
+            _ => None,
+        };
+        let shade = |from: u32, at: f32, to: u32, until: f32| {
+            linear_gradient(
+                180.,
+                linear_color_stop(rgba(from), at),
+                linear_color_stop(rgba(to), until),
+            )
+        };
+        whole
+            .when_some(frame, |v, image| {
+                v.child(
+                    img(image)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
                 )
-            });
-        div()
-            .id("empty-state-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(shade(0x00000000, 0.3, 0x000000b8, 1.)),
+                )
+            })
+            .justify_end()
+            .p(px(MARGIN))
             .child(
                 div()
+                    .relative()
                     .w_full()
-                    .max_w(scaled(FEATURE_WIDTH + SIDE_WIDTH) + px(GAP + 2. * MARGIN))
-                    .flex_none()
-                    .m_auto()
-                    .p(px(MARGIN))
                     .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_x(px(GAP))
-                    .gap_y(px(32.))
-                    .child(main)
-                    .child(side),
+                    .flex_col()
+                    .gap(px(20.))
+                    .children(note)
+                    .child(self.home_feature(
+                        item,
+                        focus,
+                        a,
+                        self.tools.room(window)[0] < 640.,
+                        cx,
+                    )),
             )
+    }
+
+    /// The same files as a list in the column.
+    pub(super) fn home_recent(&self, a: kit::Appearance, cx: &Context<Self>) -> Stateful<Div> {
+        let t = a.tokens();
+        let scale = t.ui_scale.max(1.);
+        let list = div()
+            .id("home-recent")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(12.))
+            .overflow_y_scroll();
+        if self.home.items.is_empty() {
+            let kept = self.mode == startup::Mode::Normal && self.local_preferences.resume_playback;
+            return list.when(kept, |list| {
+                list.px(px(20.)).pt(px(4.)).child(
+                    div()
+                        .text_size(t.text_lg)
+                        .line_height(px(24. * scale))
+                        .text_color(t.text_dim)
+                        .child(a.label(
+                            "看过的影片会列在这里。",
+                            "Films you have watched are listed here.",
+                        )),
+                )
+            });
+        }
+        list.children(self.home.items.iter().enumerate().map(|(index, item)| {
+            let Progress {
+                position, duration, ..
+            } = item.progress;
+            let resumes = item.progress.effective();
+            let share = (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+            let time = if resumes {
+                format!("{} / {}", format_clock(position), format_clock(duration))
+            } else {
+                format_clock(duration)
+            };
+            let art = div()
+                .relative()
+                .flex_none()
+                .w(px(116.))
+                .h(px(66.))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(t.hover)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|art| match &item.still {
+                    Still::Ready(image) => art.child(
+                        img(image.clone())
+                            .size_full()
+                            .rounded(px(10.))
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                    Still::Missing => {
+                        art.child(kit::icons::render_px(Glyph::Music, px(20.), t.text_dim))
+                    }
+                    Still::Loading => art,
+                })
+                .when(resumes, |art| {
+                    art.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .bottom_0()
+                            .h(px(3.))
+                            .w(relative(share))
+                            .bg(t.accent),
+                    )
+                });
+            kit::command_button(
+                SharedString::from(format!("home-recent-{index}")),
+                item.title.clone(),
+                &item.focus,
+                cx,
+                Self::open_recent(item.path.clone()),
+            )
+            .w_full()
+            .h(px(80.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.hover))
+            .active(move |s| s.bg(t.selected))
+            .focus_visible(move |s| s.bg(t.hover))
+            .child(art)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        kit::ellipsis_text_lines(item.title.clone(), 2)
+                            .text_size(t.text_lg)
+                            .line_height(px(22. * scale))
+                            .text_color(t.text)
+                            .when(index == 0, |el| kit::strong(el, a)),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_md)
+                            .line_height(px(20. * scale))
+                            .text_color(if index == 0 { t.accent } else { t.text_dim })
+                            .child(time),
+                    ),
+            )
+        }))
+    }
+}
+
+/// What is left of a film, in the words one would use.
+fn time_left(left: Duration, a: kit::Appearance) -> String {
+    let minutes = left.as_secs() / 60;
+    let (hours, rest) = (minutes / 60, minutes % 60);
+    if a.english() {
+        match (hours, rest) {
+            (0, 0) => "less than a minute left".to_owned(),
+            (0, rest) => format!("{rest} min left"),
+            (hours, 0) => format!("{hours} h left"),
+            (hours, rest) => format!("{hours} h {rest} min left"),
+        }
+    } else {
+        match (hours, rest) {
+            (0, 0) => "还剩不到 1 分钟".to_owned(),
+            (0, rest) => format!("还剩 {rest} 分钟"),
+            (hours, 0) => format!("还剩 {hours} 小时"),
+            (hours, rest) => format!("还剩 {hours} 小时 {rest} 分"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rest_of_a_film_reads_like_speech() {
+        let zh = kit::Appearance::default();
+        let left = |minutes: u64| time_left(Duration::from_secs(minutes * 60 + 20), zh);
+        assert_eq!(left(0), "还剩不到 1 分钟");
+        assert_eq!(left(5), "还剩 5 分钟");
+        assert_eq!(left(60), "还剩 1 小时");
+        assert_eq!(left(65), "还剩 1 小时 5 分");
     }
 }

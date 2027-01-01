@@ -18,15 +18,15 @@ def report(rows, pid=77):
 INDEX = """transport ControlType.Button 暂停 focus=True
 transport ControlType.Button 播放 focus=True
 position ControlType.Slider 播放进度 0/1.5/10
-gallery ControlType.Button 左侧面板 focus=True
+tools ControlType.Button 展开右栏 focus=True
 rows gallery-list 图库项目 focus=0 ids=gallery-option-1 names=当前目标，影音，anchor.y4m
 same paused clip
-gallery-more ControlType.Button 更多 focus=True
+gallery-more ControlType.Button 列表选项 focus=True
 gallery-add ControlType.Button 添加目录到资料库 focus=True
 folder owned verified
 rows gallery-list 图库项目 focus=0 ids=source-a|source-b names=图片，A.png，缩略图已就绪|图片，B.png，缩略图已就绪
 retired add rejected
-gallery-more ControlType.Button 更多 focus=True
+gallery-more ControlType.Button 列表选项 focus=True
 gallery-library ControlType.Button 资料库 focus=True
 rows library-records 本地资料库 · 全部 focus=0 ids=library-item-15|library-item-42 names=A.png|B.png
 retired source rejected

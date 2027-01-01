@@ -749,7 +749,7 @@ impl Desktop {
                 }
             }
         } else if !view.focused(window) {
-            return self.gallery.trigger.is_focused(window) && matches!(key, "space" | "enter");
+            return false;
         } else if key == "escape" {
             if !event.is_held {
                 self.collection_action(LibraryAction::Back, window, cx);

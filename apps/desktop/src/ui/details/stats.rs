@@ -22,10 +22,6 @@ impl Received {
         self.observe(Instant::now());
     }
 
-    pub(super) fn rate(&self) -> Option<f64> {
-        self.rate
-    }
-
     fn observe(&mut self, now: Instant) {
         self.total = self.total.saturating_add(1);
         if self

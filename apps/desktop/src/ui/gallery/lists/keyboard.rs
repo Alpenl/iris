@@ -107,7 +107,7 @@ impl Desktop {
                 }
             }
         } else if !focused {
-            return self.gallery.trigger.is_focused(window) && matches!(key, "enter" | "space");
+            return false;
         } else if key == "escape" {
             if !event.is_held {
                 self.list_action(Button::Back, window, cx);

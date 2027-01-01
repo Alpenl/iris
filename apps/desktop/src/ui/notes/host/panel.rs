@@ -25,8 +25,13 @@ impl Desktop {
             .is_some_and(|p| p.focus.contains_focused(window, cx))
     }
 
-    pub(in crate::ui) fn draw_notes_focus(&mut self, window: &Window, cx: &gpui::App) {
-        self.notes.typing = self.notes_focused(window, cx);
+    pub(in crate::ui) fn notes_actions(
+        &self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<gpui::Div> {
+        let view = self.notes.panel.as_ref()?.view.clone();
+        Some(view.update(cx, |view, cx| view.column_actions(window, cx)))
     }
 
     pub(in crate::ui) fn notes_body(&self) -> Option<AnyElement> {

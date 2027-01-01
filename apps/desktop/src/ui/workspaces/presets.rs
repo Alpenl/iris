@@ -211,7 +211,10 @@ impl Desktop {
                 id: "browse".into(),
                 label: a.label("浏览", "Browse").into(),
                 desc: a
-                    .label("显示目录侧栏与常用工具", "Show sidebar and browsing tools")
+                    .label(
+                        "显示文件列表与常用工具",
+                        "Show the file list and browsing tools",
+                    )
                     .into(),
                 active: active_slot == Some(Slot::Browse),
                 deletable: false,

@@ -1,14 +1,9 @@
 //! Window-local view of the input batch. Browsing never alters playback.
 //! Only an explicit activation goes through the existing input opener.
-use super::{
-    Desktop,
-    controls::command_button,
-    kit,
-    sides::{self, FILES, Form, Seat, Seats, Side, TOOLS, Width},
-};
+use super::{Desktop, controls::command_button, kit, tools::Tab};
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Orientation, Role, ScrollStrategy, Stateful,
+    MouseMoveEvent, MouseUpEvent, Orientation, Role, ScrollStrategy, Stateful,
     UniformListScrollHandle, WeakFocusHandle, Window, div, point, prelude::*, px, rgba,
     uniform_list,
 };
@@ -24,16 +19,9 @@ mod marks;
 mod menu;
 mod panel;
 mod previews;
-mod resize;
 mod scrollbar;
 mod slideshow;
 mod state;
-
-enum Show {
-    Preview,
-    Command,
-    Preset,
-}
 
 enum Hide {
     Close,
@@ -50,16 +38,15 @@ enum Command {
     Filmstrip,
     Filter(Filter),
     Compact(bool),
-    Right(bool),
-    Hover,
 }
 
-/// Header buttons. The first three index [`CONTROLS`].
+/// Buttons of the column. The first four index [`CONTROLS`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Head {
     Lists,
     Files,
     Cancel,
+    Library,
     Mode,
     More,
 }
@@ -71,23 +58,25 @@ const HEAD_TAB: isize = 16;
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
-/// The header buttons that run a command. Mode and More open a menu.
-const CONTROLS: [Command; 3] = [Command::Lists, Command::Files, Command::Cancel];
+/// The buttons that run a command. Mode and More open a menu.
+const CONTROLS: [Command; 4] = [
+    Command::Lists,
+    Command::Files,
+    Command::Cancel,
+    Command::Collection,
+];
 
 struct Panel {
-    head: [FocusHandle; 5],
+    head: [FocusHandle; 6],
     mark_buttons: [FocusHandle; 3],
     slide_buttons: [FocusHandle; 4],
     list: FocusHandle,
-    grip: FocusHandle,
     previous: Option<WeakFocusHandle>,
-    preview: bool,
 }
 
 impl Panel {
     fn focused(&self, window: &Window) -> bool {
         self.list.is_focused(window)
-            || self.grip.is_focused(window)
             || self.head.iter().any(|h| h.is_focused(window))
             || self.mark_buttons.iter().any(|h| h.is_focused(window))
             || self.slide_buttons.iter().any(|h| h.is_focused(window))
@@ -95,21 +84,9 @@ impl Panel {
 }
 
 pub(super) struct Gallery {
-    /// The bars lie on the picture, so this panel does as well.
-    pub(super) over_picture: bool,
-    /// The controls lie on the picture, alone or together with the title bar.
-    floating_dock: bool,
-    /// What the area for notes and plugin panels asks for.
-    tools: Option<Side>,
-    /// Drawn until the window has the size that goes with its panels.
-    held: Option<(Seats, gpui::Pixels)>,
-    /// The panel opened last.
-    newest: usize,
-    /// Files stand on the right, and the other panels on the left instead.
-    pub(super) right: bool,
-    pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
     strip: Option<filmstrip::Strip>,
+    strip_wanted: bool,
     lists: lists::Lists,
     collection: Option<collection::Collection>,
     previews: previews::Previews,
@@ -126,8 +103,6 @@ pub(super) struct Gallery {
     invalid: bool,
     scroll: UniformListScrollHandle,
     scroll_drag: Option<state::ScrollDrag>,
-    width: Width,
-    hover: bool,
     search: Option<gpui::Entity<crate::ui::input::SingleLine>>,
     search_watch: Option<gpui::Subscription>,
     search_query: String,
@@ -135,17 +110,17 @@ pub(super) struct Gallery {
 }
 
 impl Gallery {
+    /// Keeps the keyboard of a list that is not drawn in this frame.
+    pub(super) fn rest(&self) -> Option<Div> {
+        let panel = self.panel.as_ref()?;
+        Some(div().track_focus(&panel.list))
+    }
+
     pub(super) fn new(cx: &Context<Desktop>) -> Self {
         Self {
-            over_picture: false,
-            floating_dock: false,
-            tools: None,
-            held: None,
-            newest: FILES,
-            right: false,
-            trigger: cx.focus_handle().tab_index(13).tab_stop(true),
             panel: None,
             strip: None,
+            strip_wanted: true,
             lists: lists::Lists::default(),
             collection: None,
             previews: previews::Previews::default(),
@@ -162,18 +137,11 @@ impl Gallery {
             invalid: false,
             scroll: UniformListScrollHandle::new(),
             scroll_drag: None,
-            width: Width::files(),
-            hover: false,
             search: None,
             search_watch: None,
             search_query: String::new(),
             search_clear: cx.focus_handle(),
         }
-    }
-
-    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
-        self.right = prefs.sidebar_side == "right";
-        self.hover = prefs.sidebar_edge_reveal;
     }
 
     pub(super) fn update_search_language(&self, english: bool, cx: &mut Context<Desktop>) {
@@ -259,7 +227,6 @@ impl Gallery {
         if let Some(strip) = self.strip.as_mut() {
             strip.wheel = state::Wheel::default();
         }
-        self.width.cancel();
         let old = self
             .scroll_drag
             .take()
@@ -325,7 +292,7 @@ impl Gallery {
         self.lists.view.is_none() && self.collection.is_none()
     }
 
-    /// A review of a change to stored data owns the whole sidebar.
+    /// A review of a change to stored data owns the whole column.
     fn confirming(&self) -> bool {
         self.collection
             .as_ref()
@@ -338,8 +305,7 @@ impl Gallery {
     }
 
     fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
-        if let Some(panel) = &mut self.panel {
-            panel.preview = false;
+        if let Some(panel) = &self.panel {
             window.focus(&panel.list, cx);
         } else if let Some(strip) = &self.strip {
             window.focus(&strip.focus, cx);
@@ -412,249 +378,33 @@ impl Gallery {
         }
     }
 
-    fn dragging(&self) -> bool {
-        self.width.resizing() || self.scroll_drag.is_some()
+    pub(super) fn dragging(&self) -> bool {
+        self.scroll_drag.is_some()
     }
 
     pub(super) fn cancel_drag(&mut self, cx: &mut Context<Desktop>) {
         if let Some(drag) = self.scroll_drag.take() {
             self.seek(drag.original);
             cx.notify();
-        } else if self.width.cancel() {
-            cx.notify();
         }
-    }
-
-    pub(super) fn seats(&self, window: &Window) -> Seats {
-        self.held(window).unwrap_or_else(|| {
-            let width = window.viewport_size().width.into();
-            self.seats_at(width, self.unframed(window))
-        })
-    }
-
-    fn held(&self, window: &Window) -> Option<Seats> {
-        self.held
-            .filter(|(_, width)| *width == window.viewport_size().width)
-            .map(|(seats, _)| seats)
-    }
-
-    fn seats_at(&self, width: f32, over: bool) -> Seats {
-        let files = self
-            .panel
-            .as_ref()
-            .map(|panel| self.width.side(over || panel.preview));
-        let tools = self.tools.map(|side| Side { over, ..side });
-        sides::seats(width, [files, tools], self.newest)
-    }
-
-    fn seat(&self, window: &Window) -> Option<Seat> {
-        self.seats(window)[FILES]
-    }
-
-    /// The whole window is the picture, and panels only lie on it.
-    pub(super) fn unframed(&self, window: &Window) -> bool {
-        window.is_fullscreen() || self.over_picture
-    }
-
-    pub(super) fn on_right(&self, panel: usize) -> bool {
-        (panel == TOOLS) != self.right
-    }
-
-    /// The name of a side, shared by its switch and its panel.
-    pub(super) fn side_name(&self, panel: usize, a: kit::Appearance) -> &'static str {
-        if self.on_right(panel) {
-            a.label("右侧面板", "Right panel")
-        } else {
-            a.label("左侧面板", "Left panel")
-        }
-    }
-
-    /// Tab passes the left switch before settings and the right one after them.
-    pub(super) fn switch_order(&self, panel: usize) -> isize {
-        if self.on_right(panel) { 24 } else { 13 }
-    }
-
-    /// Whether files are drawn at a side of the window, up to its top.
-    pub(super) fn beside(&self, window: &Window) -> bool {
-        self.seat(window).is_some()
-    }
-
-    fn reach(&self, panel: usize, seat: Seat, window: &Window) -> f32 {
-        if panel == TOOLS && self.unframed(window) {
-            seat.width + 2. * sides::CARD_EDGE
-        } else {
-            seat.width
-        }
-    }
-
-    /// Width that panels on the picture take from floating controls, as long
-    /// as enough is left for those.
-    pub(super) fn dock_sides(&self, window: &Window) -> [f32; 2] {
-        let mut sides = [0.; 2];
-        if !self.floating_dock {
-            return sides;
-        }
-        let mut free = self.room(window);
-        for (panel, seat) in self.seats(window).into_iter().enumerate() {
-            if let Some(seat) = seat.filter(|seat| seat.form == Form::Over) {
-                let reach = self.reach(panel, seat, window);
-                if free - reach >= sides::PICTURE_MIN {
-                    free -= reach;
-                    sides[usize::from(self.on_right(panel))] = reach;
-                }
-            }
-        }
-        sides
-    }
-
-    /// Room at the right that a title bar on the picture leaves to notes. On
-    /// the left the bar lies above them, like the window lights it belongs to.
-    pub(super) fn header_side(&self, window: &Window) -> f32 {
-        if self.on_right(TOOLS) {
-            self.dock_sides(window)[1]
-        } else {
-            0.
-        }
-    }
-
-    /// A panel stands below the title bar, which must not come and go above it.
-    pub(super) fn under_header(&self, window: &Window) -> bool {
-        self.beside(window)
-            || (self.seats(window)[TOOLS].is_some() && self.header_side(window) == 0.)
-    }
-
-    /// This panel lies on the picture where the controls float.
-    pub(super) fn over_dock(&self, panel: usize, window: &Window) -> bool {
-        self.seats(window)[panel].is_some_and(|seat| seat.form == Form::Over)
-            && self.dock_sides(window)[usize::from(self.on_right(panel))] == 0.
-    }
-
-    /// A panel or the filmstrip reaches the lower edge where the controls float.
-    pub(super) fn above_dock(&self, window: &Window) -> bool {
-        self.strip.is_some() || self.over_dock(FILES, window) || self.over_dock(TOOLS, window)
-    }
-
-    /// Room beside the picture that panels have to themselves.
-    /// Shared by rendering and the photo viewport's pointer conversion.
-    pub(super) fn insets(&self, window: &Window) -> [f32; 2] {
-        let mut sides = [0.; 2];
-        for (panel, seat) in self.seats(window).into_iter().enumerate() {
-            if let Some(seat) = seat.filter(|seat| seat.form == Form::Docked) {
-                sides[usize::from(self.on_right(panel))] = seat.width;
-            }
-        }
-        sides
-    }
-
-    /// Width of the picture between them.
-    pub(super) fn room(&self, window: &Window) -> f32 {
-        let [left, right] = self.insets(window);
-        f32::from(window.viewport_size().width) - left - right
-    }
-
-    /// Room this panel takes beside the picture now.
-    pub(super) fn docked(&self, panel: usize, window: &Window) -> f32 {
-        self.seats(window)[panel]
-            .filter(|seat| seat.form == Form::Docked)
-            .map_or(0., |seat| seat.width)
-    }
-
-    /// Widths of the panels that stay open, whether or not they are drawn.
-    pub(super) fn wanted(&self) -> [Option<f32>; 2] {
-        let files = self.panel.as_ref().filter(|panel| !panel.preview);
-        [
-            files.map(|_| self.width.side(false).wanted),
-            self.tools.map(|side| side.wanted),
-        ]
-    }
-
-    /// Width of the window in which this panel stands beside the picture, and
-    /// the picture is as wide as it was with those `seats`. The screen may have
-    /// less than that, but the panel does stand beside the picture there.
-    pub(super) fn window_for(
-        &self,
-        panel: usize,
-        was: &Seats,
-        width: f32,
-        most: f32,
-    ) -> Option<f32> {
-        let docked: f32 = was
-            .iter()
-            .flatten()
-            .filter(|seat| seat.form == Form::Docked)
-            .map(|seat| seat.width)
-            .sum();
-        let wanted: f32 = self.wanted().into_iter().flatten().sum();
-        let room = (width - docked).max(sides::PICTURE_MIN) + wanted;
-        let docks = self.seats_at(room.min(most), false)[panel]
-            .is_some_and(|seat| seat.form == Form::Docked);
-        (docks && room > width + 1.).then_some(room)
-    }
-
-    /// Keep drawing these seats until the window has another width.
-    pub(super) fn hold(&mut self, seats: Seats, window: &Window) {
-        self.held = Some((seats, window.viewport_size().width));
-    }
-
-    pub(super) fn release(&mut self) -> bool {
-        self.held.take().is_some()
-    }
-
-    /// This panel is open and only waits for a wider window.
-    pub(super) fn waits(&self, panel: usize, window: &Window) -> bool {
-        self.held(window).is_none()
-            && self.wanted()[panel].is_some()
-            && self.seats(window)[panel].is_none()
-    }
-
-    pub(super) fn bring_forward(&mut self, panel: usize) {
-        self.newest = panel;
     }
 }
 
 impl Desktop {
-    /// What the panels at both sides depend on, taken once for a frame.
-    pub(super) fn sync_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let over_picture = self.chrome_over_picture(window);
-        self.gallery.over_picture = over_picture;
-        self.gallery.floating_dock = self.dock_floats(window);
-        self.sync_tools(cx);
-        self.gallery.tools = self.tools.side();
-        // A panel that waits for room cannot keep the keyboard.
-        if (self.gallery.waits(FILES, window) && self.gallery.any_focused(window, cx))
-            || (self.gallery.waits(TOOLS, window) && self.tools_focused(window, cx))
-        {
-            window.focus(&self.focus, cx);
+    /// The list of files is there exactly while the column shows it.
+    pub(super) fn sync_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.tools.shows(&Tab::Files);
+        if shown && self.gallery.panel.is_none() {
+            self.mount_gallery(window, cx);
+        } else if !shown {
+            let reason = if self.tools.open() || self.gallery.strip.is_some() {
+                Hide::Switch
+            } else {
+                Hide::Close
+            };
+            self.unmount_gallery(reason, window, cx);
         }
-    }
-
-    /// A press on the picture puts panels away that lie on it.
-    fn leave_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let seats = self.gallery.seats(window);
-        let over = |panel: usize| seats[panel].is_some_and(|seat| seat.form == Form::Over);
-        if over(FILES) {
-            self.hide_gallery(Hide::Close, window, cx);
-        }
-        if over(TOOLS) {
-            self.close_tools(window, cx);
-        }
-    }
-
-    /// The notes could not be put away after all.
-    pub(in crate::ui) fn show_kept_sides(&mut self, cx: &mut Context<Self>) {
-        if self.gallery.release() {
-            cx.notify();
-        }
-    }
-
-    pub(in crate::ui) fn hide_waiting_gallery(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.gallery.waits(FILES, window) {
-            self.hide_gallery(Hide::Close, window, cx);
-        }
+        self.sync_filmstrip(window, cx);
     }
 
     pub(in crate::ui) fn disconnect_album(
@@ -686,7 +436,7 @@ impl Desktop {
         {
             return;
         }
-        self.hide_filmstrip(Hide::Switch, window, cx);
+        self.hide_filmstrip(window, cx);
         self.inputs.stop();
         // Discard the previous browsing grant only. In particular, no
         // remote slot is a path, a local row or an automatic playback queue.
@@ -734,13 +484,7 @@ impl Desktop {
             cx,
         );
         gallery.album = Some(album);
-        if let Some(panel) = &mut gallery.panel {
-            panel.preview = false;
-            window.focus(&panel.list, cx);
-        } else {
-            self.show_gallery(Show::Command, window, cx);
-        }
-        cx.notify();
+        self.choose_tab(&Tab::Files, window, cx);
     }
 
     pub(super) fn directory_available(&self) -> bool {
@@ -778,24 +522,15 @@ impl Desktop {
             && self.gallery.mount.same(mount)
     }
 
-    fn show_gallery(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.gallery_enabled() || self.gallery.panel.is_some() || self.gallery.strip.is_some() {
-            return;
-        }
-        let was = self.gallery.seats(window);
+    fn mount_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         let panel = Panel {
             mark_buttons: std::array::from_fn(|_| tab(17)),
             head: std::array::from_fn(|_| tab(HEAD_TAB)),
             slide_buttons: slideshow::setup_buttons(cx),
             list: tab(LIST_TAB),
-            grip: tab(LIBRARY_TAB + 2),
             previous: window.focused(cx).map(|handle| handle.downgrade()),
-            preview: matches!(show, Show::Preview),
         };
-        if matches!(show, Show::Command) {
-            window.focus(&panel.list, cx);
-        }
         if self.gallery.search.is_none() {
             let english = self.appearance.english();
             let field = cx.new(|cx| {
@@ -807,10 +542,6 @@ impl Desktop {
         }
         self.gallery.mount = Mount::default();
         self.gallery.panel = Some(panel);
-        self.gallery.bring_forward(FILES);
-        if matches!(show, Show::Command) {
-            self.fit_sides(FILES, was, window, cx);
-        }
         cx.notify();
     }
 
@@ -834,11 +565,6 @@ impl Desktop {
             return;
         }
         self.gallery.search_query = query.clone();
-        if !query.is_empty()
-            && let Some(panel) = &mut self.gallery.panel
-        {
-            panel.preview = false;
-        }
         self.gallery.previews.suspend(window);
         let top = self.gallery.top();
         let batch = self.inputs.gallery_batch();
@@ -891,21 +617,11 @@ impl Desktop {
         window.focus(previous.as_ref().unwrap_or(&self.focus), cx);
     }
 
-    fn hide_gallery(&mut self, reason: Hide, window: &mut Window, cx: &mut Context<Self>) {
+    fn unmount_gallery(&mut self, reason: Hide, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.gallery.any_focused(window, cx);
-        let was = self.gallery.seats(window);
-        // The other panel must not take the place of the one just closed.
-        let alone = was[FILES].is_some() && self.gallery.waits(TOOLS, window);
         let Some(panel) = self.gallery.panel.take() else {
             return;
         };
-        if alone && matches!(reason, Hide::Close) && !panel.preview {
-            // Storing takes a moment. They must not show up in the meantime.
-            self.gallery.hold(was, window);
-            if !self.put_tools_away(cx) {
-                self.settle_tools(window, cx);
-            }
-        }
         if self.gallery.unmount(reason, window) {
             self.inputs.stop();
         }
@@ -914,7 +630,6 @@ impl Desktop {
         if focused {
             self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
         }
-        self.fit_sides(FILES, was, window, cx);
         // Keep the bound scroll handle. No seek on reopen: a wheel gesture
         // may have moved the viewport away from the selected row.
         cx.notify();
@@ -924,39 +639,22 @@ impl Desktop {
         if !self.gallery_enabled() {
             return;
         }
-        self.hide_filmstrip(Hide::Switch, window, cx);
-        let was = self.gallery.seats(window);
-        if self.gallery.waits(FILES, window) {
-            self.gallery.bring_forward(FILES);
-            self.gallery.focus_list(window, cx);
-            cx.notify();
-        } else if self.directory_open() {
-            self.hide_gallery(Hide::Close, window, cx);
-        } else if self.gallery.panel.is_some() {
-            self.gallery.focus_list(window, cx);
-            self.fit_sides(FILES, was, window, cx);
-            cx.notify();
+        if self.directory_open() {
+            self.close_tools(window, cx);
         } else {
-            self.show_gallery(Show::Command, window, cx);
+            self.choose_tab(&Tab::Files, window, cx);
         }
     }
 
     pub(super) fn directory_open(&self) -> bool {
-        self.gallery
-            .panel
-            .as_ref()
-            .is_some_and(|panel| !panel.preview)
+        self.tools.open() && self.tools.shows(&Tab::Files)
     }
 
     pub(super) fn directory_can_set(&self) -> bool {
-        self.gallery_enabled()
-            && self.gallery.strip.is_none()
-            && !self.gallery.dragging()
-            && (self.gallery.panel.is_none() || self.directory_open())
+        self.gallery_enabled() && self.gallery.strip.is_none() && !self.gallery.dragging()
     }
 
-    /// Workspace presets may change only a persistent dock. They should
-    /// leave keyboard focus in place when opening a previously hidden panel.
+    /// Workspace presets leave the keyboard focus in place.
     pub(super) fn set_directory_open(
         &mut self,
         open: bool,
@@ -968,9 +666,9 @@ impl Desktop {
         }
         if self.directory_open() != open {
             if open {
-                self.show_gallery(Show::Preset, window, cx);
+                self.open_tab(&Tab::Files, window, cx);
             } else {
-                self.hide_gallery(Hide::Close, window, cx);
+                self.close_tools(window, cx);
             }
         }
         self.directory_open() == open
@@ -1010,9 +708,6 @@ impl Desktop {
         }
         let gallery = &mut self.gallery;
         gallery.cancel_drag(cx);
-        if let Some(panel) = &mut gallery.panel {
-            panel.preview = false;
-        }
         if matches!(
             command,
             Command::Lists | Command::Files | Command::Collection | Command::Add | Command::Cancel
@@ -1037,16 +732,6 @@ impl Desktop {
                         cx.focus_handle().tab_index(HEAD_TAB).tab_stop(true);
                 }
                 self.choose_library_directory(window, cx);
-            }
-            Command::Right(right) => {
-                gallery.right = right;
-                let value = if right { "right" } else { "left" };
-                self.save_preference(iris_data::config::Change::SidebarSide(value.to_owned()), cx);
-            }
-            Command::Hover => {
-                gallery.hover = !gallery.hover;
-                let next = gallery.hover;
-                self.save_preference(iris_data::config::Change::SidebarEdgeReveal(next), cx);
             }
             Command::Compact(compact) => {
                 if compact != gallery.rows.compact {
@@ -1116,12 +801,7 @@ impl Desktop {
             _ => return,
         };
         if self.gallery.panel.is_none()
-            && (self.gallery.strip.is_none()
-                || !self
-                    .gallery
-                    .rows
-                    .strip_range(self.gallery.room(window))
-                    .contains(&index))
+            && (self.gallery.strip.is_none() || !self.strip_shown(window).contains(&index))
         {
             return;
         }
@@ -1146,9 +826,9 @@ impl Desktop {
         if self.gallery_stale() {
             return;
         }
+        let page = self.strip_shown(window).len();
         let gallery = &mut self.gallery;
         let viewport = if gallery.strip.is_some() {
-            let page = gallery.rows.strip_range(gallery.room(window)).len();
             page as f32 * gallery.rows.height()
         } else if gallery.panel.is_some() {
             gallery
@@ -1186,12 +866,12 @@ impl Desktop {
                 .is_some_and(|panel| panel.head.iter().any(|head| head.is_focused(window)))
         {
             // The header stays above a playlist and the library. Its buttons
-            // own their activation, and Escape closes the whole sidebar.
+            // own their activation, and Escape closes the whole column.
             match event.keystroke.key.as_str() {
                 "enter" | "space" | "left" | "right" | "up" | "down" => return true,
                 "escape" => {
                     if !event.is_held {
-                        self.hide_gallery(Hide::Close, window, cx);
+                        self.close_tools(window, cx);
                     }
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1231,20 +911,19 @@ impl Desktop {
             if !event.is_held {
                 if self.gallery.focused(window) {
                     self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
-                } else if let Some(panel) = &mut self.gallery.panel {
-                    panel.preview = false;
+                } else {
                     window.focus(&panel.list, cx);
                     cx.notify();
                 }
             }
         } else if !self.gallery.focused(window) {
-            return self.gallery.trigger.is_focused(window) && matches!(key, "enter" | "space");
+            return false;
         } else if key == "escape" {
             if !event.is_held {
                 if strip.is_some() {
-                    self.hide_filmstrip(Hide::Close, window, cx);
+                    self.set_filmstrip(false, window, cx);
                 } else {
-                    self.hide_gallery(Hide::Close, window, cx);
+                    self.close_tools(window, cx);
                 }
             }
         } else if self
@@ -1285,7 +964,7 @@ impl Desktop {
                 "space" | "left" | "right" => {}
                 _ => return false,
             }
-        } else if !self.gallery_resize_key(key, window, cx) {
+        } else {
             return matches!(key, "enter" | "space" | "left" | "right" | "up" | "down");
         }
         window.prevent_default();

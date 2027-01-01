@@ -74,12 +74,10 @@ M2_ROWS = """\
 42 subtitle-settings ControlType.Button 字幕与同步 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 speed-options ControlType.Button 播放速度设置 focus=True
-42 more ControlType.Button 更多 focus=True
 42 screen ControlType.Button 全屏 focus=True
 42 open-palette ControlType.Button 命令面板 focus=True
-42 gallery ControlType.Button 左侧面板 focus=True
-42 settings ControlType.Button 设置 focus=True
-42 tools ControlType.Button 右侧面板 focus=True
+42 more ControlType.Button 更多 focus=True
+42 tools ControlType.Button 展开右栏 focus=True
 42 pin-window ControlType.Button 窗口置顶 focus=True
 42 transport ControlType.Button 播放 focus=True
 42 mute ControlType.Button 静音 focus=True
@@ -565,9 +563,8 @@ class WindowsUIATests(unittest.TestCase):
             with self.subTest(before=before), self.assertRaises(RuntimeError):
                 probe.validate(42, M2_OBSERVATIONS.replace(before, after, 1), m2=True)
         for left, right in (("mute", "volume"), ("subtitle-settings", "audio-settings"),
-                            ("speed-options", "more"), ("next-chapter", "prev-chapter"),
-                            ("open-palette", "gallery"),
-                            ("gallery", "settings"), ("settings", "tools"), ("tools", "pin-window")):
+                            ("speed-options", "screen"), ("next-chapter", "prev-chapter"),
+                            ("open-palette", "more"), ("more", "tools"), ("tools", "pin-window")):
             first = next(i for i, row in enumerate(rows) if f" {left} " in row and "focus=True" in row)
             second = next(i for i, row in enumerate(rows) if f" {right} " in row and "focus=True" in row)
             shuffled = rows.copy()

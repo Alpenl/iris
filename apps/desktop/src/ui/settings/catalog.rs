@@ -29,17 +29,14 @@ define_setting_ids! {
     StartWindow => "start_window",
     // Appearance hero (1)
     Theme => "theme",
-    // Appearance main (6)
+    // Appearance main (4)
     UiSize => "ui_size",
     FramelessWindow => "frameless_window",
-    DockStyle => "dock_style",
     TimelineVisibility => "timeline_visibility",
     TimelineStyle => "timeline_style",
-    SidebarSide => "sidebar_side",
-    // Appearance advanced (9)
+    // Appearance advanced (8)
     AlwaysOnTopMode => "always_on_top_mode",
     MusicModeFit => "music_mode_fit",
-    SidebarEdgeReveal => "sidebar_edge_reveal",
     FineTools => "fine_tools",
     FullscreenHideMs => "fullscreen_hide_ms",
     OsdPosition => "osd_position",
@@ -211,14 +208,12 @@ const OPT_UI_SIZE: &[LocalizedText] = &[
     opt("特大", "Extra large"),
 ];
 const OPT_FRAME: &[LocalizedText] = &[opt("标准", "Standard"), opt("无边框", "Frameless")];
-const OPT_DOCK: &[LocalizedText] = &[opt("贴底", "Docked"), opt("悬浮胶囊", "Floating")];
 const OPT_TIMELINE_VIS: &[LocalizedText] = &[
     opt("悬停", "Hover"),
     opt("始终", "Always"),
     opt("隐藏", "Hidden"),
 ];
 const OPT_TIMELINE_STYLE: &[LocalizedText] = &[opt("传统", "Standard"), opt("高能", "Energy")];
-const OPT_SIDEBAR_SIDE: &[LocalizedText] = &[opt("左侧", "Left"), opt("右侧", "Right")];
 const OPT_ON_TOP: &[LocalizedText] = &[
     opt("从不", "Never"),
     opt("始终", "Always"),
@@ -360,21 +355,16 @@ define_settings! {
     // General (2)
     Language in General : ("语言 / Language", "Language") | "locale 中文 英文 system" => Segmented(OPT_LANG);
     StartWindow in General : ("启动窗口", "Startup window") | "launch startup restore centered" => Segmented(OPT_START_WINDOW);
-    // Appearance main (6)
+    // Appearance main (4)
     UiSize in Appearance : ("界面大小", "Interface size") | "scale zoom density 缩放 字体大小" => Segmented(OPT_UI_SIZE);
     FramelessWindow in Appearance : ("窗口", "Window") | "frame chrome borderless 无边框" => Segmented(OPT_FRAME);
-    DockStyle in Appearance : ("控制栏", "Controls bar") | "dock floating pill 悬浮 贴底" => Segmented(OPT_DOCK);
     TimelineVisibility in Appearance : ("进度条显示", "Timeline display") | "timeline scrub seekbar 进度条 悬停 隐藏" => Segmented(OPT_TIMELINE_VIS);
     TimelineStyle in Appearance : ("进度条样式", "Timeline style")
         desc ("高能用曲线显示热度或响度", "Energy shows a heat or loudness curve")
         | "curve heatmap loudness 高能 曲线 传统" => Segmented(OPT_TIMELINE_STYLE);
-    SidebarSide in Appearance : ("侧栏位置", "Sidebar side")
-        desc ("笔记在另一侧", "Notes open on the other side")
-        | "sidebar left right 侧边栏 左侧 右侧" => Segmented(OPT_SIDEBAR_SIDE);
-    // Appearance advanced (9)
+    // Appearance advanced (8)
     AlwaysOnTopMode in Appearance @adv [SECTION_WINDOW] : ("窗口置顶", "Always on top") | "pin topmost float 置顶" => Segmented(OPT_ON_TOP);
     MusicModeFit in Appearance @adv [SECTION_WINDOW] : ("音乐模式贴合封面", "Fit window to album cover") | "music audio cover fit 音乐 封面" => Toggle;
-    SidebarEdgeReveal in Appearance @adv [SECTION_WINDOW] : ("窗口边缘悬停展开侧栏", "Reveal sidebar on window edge hover") | "edge hover reveal sidebar 悬停 侧栏" => Toggle;
     FineTools in Appearance @adv [SECTION_CONTROLS] : ("控制栏精修工具", "Dock precision tools")
         desc ("显示逐帧和 A-B 循环按钮", "Show frame-step and A-B loop buttons in dock")
         | "frame step ab loop precision 逐帧 循环" => Toggle;
@@ -567,10 +557,8 @@ define_string_segments! {
     Language => (language, 1, ["system", "zh", "en"]),
     StartWindow => (start_window, 0, ["inherit", "default"]),
     UiSize => (ui_size, 1, ["small", "standard", "large", "xlarge"]),
-    DockStyle => (dock_style, 0, ["docked", "floating"]),
     TimelineVisibility => (timeline_visibility, 1, ["hover", "always", "hidden"]),
     TimelineStyle => (timeline_style, 0, ["standard", "energy"]),
-    SidebarSide => (sidebar_side, 0, ["left", "right"]),
     AlwaysOnTopMode => (always_on_top_mode, 0, ["never", "always", "while_playing"]),
     OsdPosition => (osd_position, 0, ["top_center", "top_left", "top_right", "bottom_center"]),
     FullscreenClock => (fullscreen_clock, 0, ["off", "hm", "hms"]),
@@ -606,7 +594,6 @@ macro_rules! define_toggles {
 
 define_toggles! {
     MusicModeFit => music_mode_fit,
-    SidebarEdgeReveal => sidebar_edge_reveal,
     FineTools => fine_tools,
     ResumePlayback => resume_playback,
     SingleWindow => single_window,

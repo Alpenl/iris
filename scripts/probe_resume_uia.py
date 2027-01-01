@@ -226,10 +226,10 @@ def validate(pid, stage, output):
     button("transport", "播放")
     if stage == "register":
         seek(1.5, 10)
-        button("gallery", "左侧面板")
+        button("tools", "展开右栏")
         expect("rows gallery-list 图库项目 focus=0 ids=gallery-option-1 names=当前目标，影音，anchor.y4m")
         expect("same paused clip")
-        button("gallery-more", "更多")
+        button("gallery-more", "列表选项")
         button("gallery-add", "添加目录到资料库")
         expect("folder owned verified")
         expect("rows gallery-list 图库项目 focus=0 ids=source-a|source-b names=影音，A.y4m|影音，B.y4m")

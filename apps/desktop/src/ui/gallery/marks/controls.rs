@@ -188,10 +188,9 @@ impl Desktop {
                     if view.gallery_live(&mount)
                         && view.gallery.marks.criteria == current
                         && view.mark_filters_available()
-                        && let Some(panel) = view.gallery.panel.as_mut()
+                        && let Some(panel) = view.gallery.panel.as_ref()
                         && panel.mark_buttons.contains(&identity)
                     {
-                        panel.preview = false;
                         window.focus(&identity, cx);
                         view.filter_marks(next, window, cx);
                     }

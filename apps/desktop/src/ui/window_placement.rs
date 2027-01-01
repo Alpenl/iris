@@ -7,7 +7,7 @@ mod storage;
 pub(in crate::ui) use storage::Policy;
 pub(crate) use storage::{Layout, LayoutState};
 
-use super::{Desktop, sides::PICTURE_MIN};
+use super::Desktop;
 use crate::{
     platform::{self, window_placement as native},
     startup,
@@ -337,7 +337,7 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
-        if self.placement.pending.is_none() && self.gallery.release() {
+        if self.placement.pending.is_none() && self.tools.release() {
             cx.notify();
         }
         if self.pin_focus.is_focused(window) && self.titlebar_end(window) != &self.pin_focus {
@@ -416,37 +416,31 @@ impl Desktop {
         }
     }
 
-    fn chrome_height(&self) -> f32 {
-        let t = self.appearance.tokens();
-        f32::from(t.titlebar_h)
-            + self.effective_timeline_height(t)
-            + f32::from(t.dock_h)
-            + self.input_bar_height()
+    /// Width and height that the window needs besides the picture.
+    fn surroundings(&self, window: &Window) -> (f32, f32) {
+        // A timeline that comes and goes takes no room of its own.
+        let timeline = !self.player.state().still_image && self.timeline_stays();
+        let chrome = if self.chrome_over_picture() {
+            0.
+        } else {
+            crate::ui::titlebar::top_row_height(self.appearance.tokens())
+                + self.input_bar_height()
+                + self.dock_height(timeline, window)
+        };
+        (self.tools.beside(window), self.tools.below(window) + chrome)
     }
 
     fn scaled(&self, scale: Scale, current: Rect, output: Output, window: &Window) -> Option<Rect> {
         let (_, picture) = self.placement.source?;
-        let chrome = if self.placement.policy.frameless {
-            0.
-        } else {
-            self.chrome_height()
-        };
-        let beside = self.gallery.insets(window).into_iter().sum::<f32>();
-        let fit = |beside| {
-            target(
-                scale,
-                picture,
-                output.dpi,
-                output.work,
-                current,
-                self.placement.min,
-                (beside, chrome),
-            )
-        };
-        // Beside a picture this narrow the panels lie on it instead.
-        fit(beside)
-            .filter(|frame| beside == 0. || frame.w - beside >= PICTURE_MIN)
-            .or_else(|| fit(0.))
+        target(
+            scale,
+            picture,
+            output.dpi,
+            output.work,
+            current,
+            self.placement.min,
+            self.surroundings(window),
+        )
     }
 
     /// Observe only accepted backend state. Pictures and album art never

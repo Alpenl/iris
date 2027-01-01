@@ -192,12 +192,12 @@ SLIDESHOW = r"""
         $item = Find-IrisNode 'input-status'
         $item -and $item.Current.ControlType -eq $types::StatusBar -and $item.Current.Name -ceq $red
     }
-    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
+    $trigger = Get-IrisFocus 'tools' '展开右栏' $true
     Test-NoSlideshow
     $null = Get-Slide $red 'R'
     # The gallery trigger exposes ExpandCollapse, not Invoke.
     $expand = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
-    $disclosure = Get-SlidePattern 'gallery' $trigger $expand
+    $disclosure = Get-SlidePattern 'tools' $trigger $expand
     $script:stage = 'gallery-initial'
     $state = $disclosure.Current.ExpandCollapseState.ToString()
     if ($state -cne 'Collapsed') { throw 'gallery already open' }
@@ -205,7 +205,7 @@ SLIDESHOW = r"""
     $script:stage = 'gallery-expand'
     Assert-IrisOwner $trigger
     $disclosure.Expand()
-    $menu = Get-IrisFocus 'gallery-more' '更多' $true
+    $menu = Get-IrisFocus 'gallery-more' '列表选项' $true
     $script:stage = 'gallery-expanded'
     $state = $disclosure.Current.ExpandCollapseState.ToString()
     if ($state -cne 'Expanded') { throw 'gallery did not expand' }
@@ -213,7 +213,7 @@ SLIDESHOW = r"""
     Invoke-SlideButton 'gallery-more' $menu
     $rows = Get-IrisFocus 'gallery-rows' '列表' $true
     Invoke-SlideButton 'gallery-rows' $rows
-    $null = Get-IrisFocus 'gallery-more' '更多' $false
+    $null = Get-IrisFocus 'gallery-more' '列表选项' $false
     $null = Get-IrisFocus 'slides-interval' ($seconds + '5') $true
     $script:segment = 'mark-first'
     $mark = Get-IrisFocus 'slides-mark' '将选中照片设为轮播起点' $true
@@ -257,8 +257,8 @@ SLIDESHOW = r"""
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Send-IrisKey 13
     Test-IrisStatus 'slides-status' $one
-    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
-    $disclosure = Get-SlidePattern 'gallery' $trigger $expand
+    $trigger = Get-IrisFocus 'tools' '收起右栏' $true
+    $disclosure = Get-SlidePattern 'tools' $trigger $expand
     $disclosure.Collapse()
     $null = Wait-Iris 'gallery-hidden' { !(Find-IrisNode 'gallery-list') }
     $script:stage = 'gallery-collapsed'
@@ -359,7 +359,7 @@ def helper():
     if (not animation.ANIMATION or not animation.PIXEL
             or any(source.count(part) != 1 for part in (first, animation.PIXEL, animation.ANIMATION))):
         raise RuntimeError("unrecognized animation UIA host")
-    source = source.replace(first, "if (!$script:foreground -and $id -ne 'gallery')")
+    source = source.replace(first, "if (!$script:foreground -and $id -ne 'tools')")
     catch = "\n} catch {\n    [Console]::Error.WriteLine(('UIA {0} line {1} {2}'"
     if source.count(catch) != 1:
         raise RuntimeError("unrecognized UIA error boundary")
@@ -418,13 +418,13 @@ def validate(pid, nonce, output):
     def interval(seconds):
         button("slides-interval", f"更改每张照片的停留秒数 · {seconds}")
 
-    button("gallery", "左侧面板")
+    button("tools", "展开右栏")
     picture(1, "R")
-    expect("gallery ControlType.Button 左侧面板 state=Collapsed")
-    button("gallery-more", "更多")
-    expect("gallery ControlType.Button 左侧面板 state=Expanded")
+    expect("tools ControlType.Button 展开右栏 state=Collapsed")
+    button("gallery-more", "列表选项")
+    expect("tools ControlType.Button 收起右栏 state=Expanded")
     button("gallery-rows", "列表")
-    button("gallery-more", "更多")
+    button("gallery-more", "列表选项")
     interval(5)
     button("slides-mark", "将选中照片设为轮播起点")
     expect("slides-range ControlType.StatusBar 轮播起点 1 … observed")
@@ -435,8 +435,8 @@ def validate(pid, nonce, output):
     expect("slides-range ControlType.StatusBar 轮播选区 1–4 observed")
     button("slides-start", "按队列顺序轮播照片")
     expect("slides-status ControlType.StatusBar 1/3 · 轮播 observed")
-    button("gallery", "左侧面板")
-    expect("gallery ControlType.Button 左侧面板 state=Collapsed")
+    button("tools", "收起右栏")
+    expect("tools ControlType.Button 展开右栏 state=Collapsed")
     expect("retired setup rejected")
     picture(1, "R")
     button("slides-pause", "暂停轮播")

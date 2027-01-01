@@ -40,9 +40,15 @@ pub(in crate::ui) struct PhotoGridEntry {
     pub current: bool,
 }
 
+/// Room for the buttons at each end of the strip.
+const STRIP_SIDE: f32 = 250.;
+/// The cards with the space above and below them.
+const STRIP_BAND: f32 = 88.;
+/// The cards on a line of their own, above the buttons.
+const STRIP_ROW: f32 = 64.;
+
 pub(super) struct Strip {
     pub focus: FocusHandle,
-    close: FocusHandle,
     pub previous: Option<WeakFocusHandle>,
     pub wheel: state::Wheel,
     initial: Option<Row>,
@@ -50,7 +56,13 @@ pub(super) struct Strip {
 
 impl Strip {
     pub fn focused(&self, window: &Window) -> bool {
-        self.focus.is_focused(window) || self.close.is_focused(window)
+        self.focus.is_focused(window)
+    }
+}
+
+impl Gallery {
+    pub(in crate::ui) fn want_filmstrip(&mut self, wanted: bool) {
+        self.strip_wanted = wanted;
     }
 }
 
@@ -120,8 +132,7 @@ impl Desktop {
                 height,
                 current,
                 selected,
-                framed: true,
-                cover: true,
+                radius: 8.,
             },
             t,
         ))
@@ -180,65 +191,108 @@ impl Desktop {
         true
     }
 
+    /// The strip lies under a picture, so a film has none.
     pub(in crate::ui) fn filmstrip_available(&self) -> bool {
         let gallery = &self.gallery;
         self.directory_available()
             && (gallery.strip.is_some()
-                || (!self.gallery_stale() && gallery.rows.has_photos && gallery.rows.len() > 1))
+                || (self.player.state().still_image
+                    && !self.gallery_stale()
+                    && gallery.rows.has_photos
+                    && gallery.rows.len() > 1))
     }
 
     pub(in crate::ui) fn toggle_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.gallery_enabled() || !self.filmstrip_available() {
             return;
         }
-        if self.gallery.strip.is_some() {
-            self.hide_filmstrip(Hide::Close, window, cx);
-            return;
+        self.set_filmstrip(self.gallery.strip.is_none(), window, cx);
+        if let Some(strip) = &self.gallery.strip {
+            window.focus(&strip.focus, cx);
         }
-        self.hide_gallery(Hide::Switch, window, cx);
-        let strip = Strip {
-            focus: cx.focus_handle().tab_index(LIST_TAB).tab_stop(true),
-            close: cx.focus_handle().tab_index(LIST_TAB + 2).tab_stop(true),
-            previous: window.focused(cx).map(|h| h.downgrade()),
-            wheel: state::Wheel::default(),
-            initial: self.gallery.rows.selected(),
-        };
-        window.focus(&strip.focus, cx);
-        self.gallery.mount = Mount::default();
-        self.gallery.strip = Some(strip);
+    }
+
+    pub(in crate::ui) fn set_filmstrip(
+        &mut self,
+        wanted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.gallery.strip_wanted = wanted;
+        if wanted {
+            // The list and the strip show the same selection.
+            self.leave_files(window, cx);
+        }
+        self.sync_filmstrip(window, cx);
         cx.notify();
     }
 
-    pub(in crate::ui) fn set_filmstrip_open(
-        &mut self,
-        open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if open == self.gallery.strip.is_some() {
-            return;
-        }
-        if open {
-            self.toggle_filmstrip(window, cx);
-        } else {
-            self.hide_filmstrip(Hide::Close, window, cx);
+    /// The strip stands under every picture that has neighbours, except
+    /// beside the list of the same files.
+    pub(super) fn sync_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = self.player.phase() == Phase::Opening;
+        let shown = self.gallery.strip_wanted
+            && self.gallery.panel.is_none()
+            && self.gallery_enabled()
+            && self.filmstrip_available()
+            && (self.player.state().still_image || opening);
+        if !shown {
+            self.hide_filmstrip(window, cx);
+        } else if self.gallery.strip.is_none() {
+            self.gallery.mount = Mount::default();
+            self.gallery.strip = Some(Strip {
+                focus: cx.focus_handle().tab_index(LIST_TAB).tab_stop(true),
+                previous: window.focused(cx).map(|h| h.downgrade()),
+                wheel: state::Wheel::default(),
+                initial: self.gallery.rows.selected(),
+            });
         }
     }
 
-    pub(super) fn hide_filmstrip(
-        &mut self,
-        reason: Hide,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Whether the buttons leave room for the strip between them.
+    pub(in crate::ui) fn strip_inline(&self, window: &Window) -> bool {
+        let scale = self.appearance.tokens().ui_scale.max(1.);
+        self.tools.room(window)[0] >= (2. * STRIP_SIDE + 3. * state::CARD) * scale
+    }
+
+    /// Height that the strip adds to the row of buttons.
+    pub(in crate::ui) fn strip_height(&self, window: &Window) -> f32 {
+        if self.gallery.strip.is_none() {
+            0.
+        } else if self.strip_inline(window) {
+            let row = crate::ui::controls::dock_row_height(self.appearance.tokens());
+            (STRIP_BAND - row - crate::ui::controls::DOCK_END).max(0.)
+        } else {
+            STRIP_ROW
+        }
+    }
+
+    /// The files that the strip has room for.
+    pub(super) fn strip_shown(&self, window: &Window) -> std::ops::Range<usize> {
+        let room = self.tools.room(window)[0];
+        let sides = if self.strip_inline(window) {
+            2. * STRIP_SIDE * self.appearance.tokens().ui_scale.max(1.)
+        } else {
+            0.
+        };
+        self.gallery.rows.strip_range(room - sides)
+    }
+
+    pub(in crate::ui) fn hide_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.gallery.focused(window);
         let Some(strip) = self.gallery.strip.take() else {
             return;
         };
+        // The column may go on with the same files.
+        let reason = if self.tools.open() {
+            Hide::Switch
+        } else {
+            Hide::Close
+        };
         if self.gallery.unmount(reason, window) {
             self.inputs.stop();
         }
-        // Returning without a change preserves a manually scrolled sidebar.
+        // Returning without a change preserves a manually scrolled list.
         // A new selection needs a visible keyboard target on first paint.
         if self.gallery.rows.selected() != strip.initial
             && let Some(index) = self.gallery.rows.cursor
@@ -286,16 +340,17 @@ impl Desktop {
         }
     }
 
-    pub(super) fn filmstrip(&self, strip: &Strip, window: &Window, cx: &Context<Self>) -> Div {
+    pub(in crate::ui) fn filmstrip(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
         let gallery = &self.gallery;
+        let strip = gallery.strip.as_ref()?;
         let rows = &gallery.rows;
         let stale = self.gallery_stale();
         let range = if stale {
             0..0
         } else {
-            rows.strip_range(self.gallery.room(window))
+            self.strip_shown(window)
         };
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let view = cx.weak_entity();
         let owner = gallery.mount.clone();
@@ -316,7 +371,7 @@ impl Desktop {
             .flex()
             .items_center()
             .min_w_0()
-            .gap(px(4.))
+            .gap(px(state::CARD_GAP))
             .overflow_hidden()
             .when(range.is_empty(), |el| {
                 el.child(
@@ -364,69 +419,39 @@ impl Desktop {
             });
         }
 
-        let close_mount = gallery.mount.clone();
+        let bottom = if self.strip_inline(window) {
+            20.
+        } else {
+            self.dock_height(false, window) - STRIP_ROW + 8.
+        };
         let wheel_mount = gallery.mount.clone();
-        let close = kit::style_icon_button(
-            command_button(
-                "filmstrip-close",
-                a.label("收起胶片条", "Close filmstrip"),
-                &strip.close,
-                cx,
-                move |view, window, cx| {
-                    if view.strip_live(&close_mount) {
-                        view.hide_filmstrip(Hide::Close, window, cx);
-                    }
-                },
-            ),
-            Glyph::Close,
-            true,
-            false,
-            false,
-            t,
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(bottom))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("filmstrip-overlay")
+                        .relative()
+                        .occlude()
+                        .min_w_0()
+                        .font_family(t.font_ui)
+                        .text_color(t.text)
+                        .on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
+                            if view.strip_live(&wheel_mount) {
+                                view.strip_wheel(event, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(list)
+                        .when_some(self.gallery_retry_button(cx), |el, retry| {
+                            el.child(retry.absolute().bottom(px(56.)).right_0().occlude())
+                        }),
+                ),
         )
-        .w(px(26.))
-        .h(px(26.));
-
-        let [left, right] = self.gallery.insets(window);
-        div()
-            .absolute()
-            .left(px(left))
-            .right(px(right))
-            .bottom(px(12. + self.dock_clearance(window)))
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .id("filmstrip-overlay")
-                    .relative()
-                    .occlude()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .p(px(4.))
-                    .rounded(t.r_lg)
-                    .bg(t.overlay)
-                    .font_family(t.font_ui)
-                    .text_color(t.text)
-                    .border_1()
-                    .border_color(if strip.focus.is_focused(window) {
-                        t.accent
-                    } else {
-                        t.line_strong
-                    })
-                    .shadow(t.elevation_shadow())
-                    .on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
-                        if view.strip_live(&wheel_mount) {
-                            view.strip_wheel(event, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child(list)
-                    .child(close)
-                    .when_some(self.gallery_retry_button(cx), |el, retry| {
-                        el.child(retry.absolute().bottom(px(49.)).right_0().occlude())
-                    }),
-            )
     }
 }

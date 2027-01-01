@@ -201,7 +201,7 @@ pub(crate) fn probe_display(
     #[cfg(target_os = "macos")]
     {
         // AccessKit may need another paint after the first native query.
-        if !macos_probe::inspect(window, "settings", Some("设置"))? {
+        if !macos_probe::inspect(window, "more", Some("更多"))? {
             window.refresh();
             return Ok(false);
         }

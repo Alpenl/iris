@@ -68,7 +68,7 @@ PROFILE = r"""
         $page = Get-IrisDialog
         Assert-IrisOwner $page
         if ($page.Current.Name -cne $title) { throw 'wrong dialog' }
-        foreach ($id in 'open-palette', 'gallery', 'launch-mode') {
+        foreach ($id in 'open-palette', 'tools', 'launch-mode') {
             if (Find-IrisNode $id) { throw 'background still visible' }
         }
         return $page
@@ -222,9 +222,8 @@ PROFILE = r"""
         $target = if ($privateMode) { 25 } else { 15 }
         Test-IrisRange 'position' $target $true
         $null = Get-IrisFocus 'open-palette' '命令面板' $true
-        $null = Get-IrisTab 'gallery' '左侧面板'
-        $null = Get-IrisTab 'settings' '设置'
-        if (!$privateMode) { $null = Get-IrisTab 'tools' '右侧面板' }
+        $null = Get-IrisTab 'more' '更多'
+        $null = Get-IrisTab 'tools' '展开右栏'
         $launcher = Get-IrisFocus 'open-palette' '命令面板' $true
         if (!$privateMode) { $launcher = Test-ProfileSettings $launcher }
         Test-ProfilePlugins $launcher
@@ -265,11 +264,8 @@ def validate(pid, stage, output):
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
         guide = "palette-guide ControlType.Button 帮助与入门 focus=True"
-        expected.extend([time, launcher, "gallery ControlType.Button 左侧面板 focus=True"])
-        expected.append("settings ControlType.Button 设置 focus=True")
-        if not private:
-            expected.append("tools ControlType.Button 右侧面板 focus=True")
-        expected.append(launcher)
+        expected.extend([time, launcher, "more ControlType.Button 更多 focus=True",
+                         "tools ControlType.Button 展开右栏 focus=True", launcher])
         if not private:
             expected.extend([
                 panel, search, "text getting started", guide,

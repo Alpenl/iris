@@ -476,7 +476,7 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
         );
         assert_eq!(
             (t.timeline_idle, t.timeline_active, t.timeline_hit),
-            (px(4.), px(6.), px(18.))
+            (px(3.), px(5.), px(18.))
         );
         assert_eq!(t.font_ui, FONT_UI);
         assert_eq!(t.font_mono, FONT_MONO);
@@ -493,14 +493,11 @@ fn custom_palette_derives_safe_contrast_tokens_and_rounded_override() {
     assert!(contrast_ratio(t.on_accent, t.accent) >= 4.5);
     assert!(contrast_ratio(t.on_accent, t.accent_hover) >= 4.5);
     assert!(t.overlay.a > 0.85 && t.overlay.a < 1.0);
-
-    assert_eq!(t.timeline_thumb_geometry(false), (4., 10., px(1.)));
-    assert_eq!(t.timeline_thumb_geometry(true), (6., 12., px(1.)));
 }
 
 #[test]
-fn bundled_svg_glyphs_cover_all_64_icons_and_round_trip_names() {
-    assert_eq!(Glyph::ALL.len(), 64);
+fn bundled_svg_glyphs_cover_every_icon_and_round_trip_names() {
+    assert_eq!(Glyph::ALL.len(), 67);
     for &g in Glyph::ALL {
         let name = g.name();
         assert_eq!(Glyph::from_name(name), Some(g), "lookup failed for {name}");

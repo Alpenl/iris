@@ -4,7 +4,7 @@ use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, PathPromptOptions, Pixels, Role, SharedString,
-    Stateful, Task, Window, div, prelude::*, px, rgb,
+    Stateful, Task, Window, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
@@ -46,7 +46,7 @@ mod seek_probe;
 mod semantic_control;
 mod settings;
 mod shortcuts;
-mod sides;
+mod side;
 mod skip;
 mod sources;
 mod speed;
@@ -69,6 +69,8 @@ fn timeline_height(t: ThemeTokens) -> f32 {
     let row = f32::from(t.timeline_hit);
     (row * t.ui_scale).round().max(row)
 }
+/// Height of the shade behind the row on top of the picture.
+const TOP_FADE: f32 = 96.;
 pub(super) const PPTX_DISABLED: &str =
     "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
 
@@ -108,7 +110,8 @@ pub(crate) struct Desktop {
     mode: startup::Mode,
     appearance: kit::Appearance,
     local_preferences: iris_data::config::Preferences,
-    dock_floating: bool,
+    /// The keyboard is in the column, which needs no controls.
+    column_keyboard: bool,
     dock_hover: bool,
     fine_tools: bool,
     music_mode_fit: bool,
@@ -177,7 +180,6 @@ pub(crate) struct Desktop {
     viewer_bookmark: Option<plugins::viewers::Bookmark>,
     palette: Option<palette::Palette>,
     menu_focus: FocusHandle,
-    settings_focus: FocusHandle,
     tools: tools::Tools,
     pin_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
@@ -185,8 +187,7 @@ pub(crate) struct Desktop {
     pub(crate) focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
-    empty_sources_focus: FocusHandle,
-    empty_palette_focus: FocusHandle,
+    home_search_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
     jump: Option<jump::Jump>,
     timeline: controls::Timeline,
@@ -222,14 +223,12 @@ impl Desktop {
         player.set_playback_mode(windows::playback_mode_from_str(&preferences.end_behavior));
         let mut speed = speed::Speed::default();
         speed.apply_preferences(&preferences);
-        let mut gallery = gallery::Gallery::new(cx);
-        gallery.apply_preferences(&preferences);
+        let gallery = gallery::Gallery::new(cx);
         let mut details = details::Details::default();
         details.apply_preferences(&preferences);
         let mut subtitles = subtitles::Subtitles::new(cx);
         subtitles.apply_style(windows::subtitle_style_from_preferences(&preferences));
         subtitles.apply_secondary_sub_pos(preferences.secondary_sub_pos);
-        let dock_floating = preferences.dock_style == "floating";
         let fine_tools = preferences.fine_tools;
         let music_mode_fit = preferences.music_mode_fit;
         let osd_position = preferences.osd_position.clone();
@@ -295,7 +294,7 @@ impl Desktop {
             mode,
             appearance,
             local_preferences: preferences.clone(),
-            dock_floating,
+            column_keyboard: false,
             dock_hover: false,
             fine_tools,
             music_mode_fit,
@@ -364,7 +363,6 @@ impl Desktop {
             viewer_bookmark: None,
             palette: None,
             menu_focus: tab(12),
-            settings_focus: tab(23),
             tools: tools::Tools::new(24, cx),
             pin_focus: tab(25),
             keymap,
@@ -372,8 +370,7 @@ impl Desktop {
             focus,
             open_focus: tab(0),
             empty_folder_focus: tab(1),
-            empty_sources_focus: tab(2),
-            empty_palette_focus: tab(2),
+            home_search_focus: tab(2),
             toggle_focus: tab(1),
             jump: None,
             timeline,
@@ -397,6 +394,7 @@ impl Desktop {
             preferences.photo_default_view == "actual",
             preferences.photo_dblclick == "follow",
         );
+        view.gallery.want_filmstrip(preferences.photo_filmstrip);
         view.refresh_recent_items(cx);
         view
     }
@@ -406,13 +404,6 @@ impl Desktop {
             windows::TimelineVisibility::Always => true,
             windows::TimelineVisibility::Hidden => false,
             windows::TimelineVisibility::Hover => self.dock_hover || self.timeline.active(window),
-        }
-    }
-
-    pub(super) fn effective_timeline_height(&self, t: ThemeTokens) -> f32 {
-        match self.timeline_visibility {
-            windows::TimelineVisibility::Always => timeline_height(t),
-            windows::TimelineVisibility::Hover | windows::TimelineVisibility::Hidden => 0.,
         }
     }
 
@@ -432,7 +423,6 @@ impl Desktop {
             self.gallery
                 .update_search_language(self.appearance.english(), cx);
         }
-        self.dock_floating = prefs.dock_style == "floating";
         self.fine_tools = prefs.fine_tools;
         self.music_mode_fit = prefs.music_mode_fit;
         self.osd_position = prefs.osd_position.clone();
@@ -445,17 +435,15 @@ impl Desktop {
         self.player
             .set_playback_mode(windows::playback_mode_from_str(&prefs.end_behavior));
         self.speed.apply_preferences(prefs);
-        self.gallery.apply_preferences(prefs);
         self.details.apply_preferences(prefs);
         self.set_photo_prefs(
             prefs.photo_default_view == "actual",
             prefs.photo_dblclick == "follow",
         );
         if prefs.photo_filmstrip != self.local_preferences.photo_filmstrip
-            && self.player.state().still_image
             && let Some(window) = window.as_deref_mut()
         {
-            self.set_filmstrip_open(prefs.photo_filmstrip, window, cx);
+            self.set_filmstrip(prefs.photo_filmstrip, window, cx);
         }
         let next_sub_style = windows::subtitle_style_from_preferences(prefs);
         if next_sub_style != self.subtitles.style {
@@ -1022,7 +1010,7 @@ impl Desktop {
             && window.is_visible()
         {
             self.music_fitted = Some(id);
-            let size = self.music_mode_target_size(None, self.appearance.tokens());
+            let size = self.music_mode_target_size(None, self.appearance.tokens(), window);
             self.place_music_fit(size, window, cx);
         }
         if self.hwdec_applied != Some(id)
@@ -1274,11 +1262,20 @@ impl Desktop {
     /// The first control that is mounted in the current view. Losing a control
     /// must always leave the keyboard on something visible.
     pub(crate) fn entry_focus(&self) -> &FocusHandle {
-        if matches!(self.player.phase(), Phase::Empty | Phase::Failed) {
+        if self.home_listed() {
             &self.open_focus
         } else {
-            &self.settings_focus
+            self.more_focus()
         }
+    }
+
+    /// Nothing is played, so the window offers what was played lately.
+    pub(in crate::ui) fn timeline_stays(&self) -> bool {
+        self.timeline_visibility == windows::TimelineVisibility::Always
+    }
+
+    pub(in crate::ui) fn at_home(&self) -> bool {
+        matches!(self.player.phase(), Phase::Empty | Phase::Failed)
     }
 
     pub(in crate::ui) fn current_favorite_uri(&self) -> Option<String> {
@@ -1793,46 +1790,53 @@ impl Render for Desktop {
         let state = self.player.state();
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
-        self.sync_sides(window, cx);
-        let empty = matches!(phase, Phase::Empty | Phase::Failed);
+        self.sync_tools(window, cx);
+        let empty = self.at_home();
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
-        self.draw_notes_focus(window, cx);
-        let hidden = self.draw_bars(window);
+        let shown = self.draw_chrome(window, cx);
         let a = self.workspace_appearance(cx);
         input::sync_window_appearance(window, a, cx);
         self.dress_notes(a, cx);
         let t = a.tokens();
+        // What lies on the picture is dark in every theme.
+        let stage_a = self.stage_appearance(cx);
+        let s = stage_a.tokens();
+        let over = self.chrome_over_picture();
 
-        let over_picture = self.gallery.over_picture;
-        let header = self.render_titlebar(a, t, window, cx);
-        let header = (!hidden.header).then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .child(header)
-                .children(self.render_input_bar(cx))
-                .map(|v| {
-                    if over_picture {
-                        let right = px(self.gallery.header_side(window));
-                        v.absolute().top_0().left_0().right(right).occlude()
-                    } else {
-                        v.w_full()
-                    }
-                })
-        });
-        let (header, floating_header) = if over_picture {
-            (None, header)
-        } else {
-            (header, None)
-        };
+        let top = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(over, |v| {
+                v.absolute().top_0().left_0().occlude().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(TOP_FADE))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0x0000008c), 0.),
+                            linear_color_stop(rgba(0), 1.),
+                        )),
+                )
+            })
+            .child(self.top_row(stage_a, shown, window, cx))
+            .children(self.render_input_bar(cx));
 
         let video_canvas = active && !still && !self.show_lyrics();
         self.lift_embedded_captions(window);
         if still {
             self.draw_photo_point(window);
         }
+        let ground = if self.show_lyrics() {
+            lyrics::GROUND
+        } else {
+            rgb(0x000000)
+        };
         let stage = div()
             .relative()
             .flex_1()
@@ -1844,12 +1848,8 @@ impl Render for Desktop {
             .justify_center()
             .gap(t.sp_3)
             .overflow_hidden()
-            .bg(if video_canvas { rgb(0x000000) } else { t.bg })
-            .text_color(if video_canvas {
-                kit::tokens::rgb_opaque(0xf5f7fa)
-            } else {
-                t.text
-            });
+            .bg(ground)
+            .text_color(kit::tokens::rgb_opaque(0xf5f7fa));
         let stage = if still {
             self.photo_stage(stage, window, cx)
         } else if self.show_lyrics() {
@@ -1858,24 +1858,18 @@ impl Render for Desktop {
             self.video
                 .compose_capture(stage, self.capture_cues(window, a.font()))
         };
-        let clock_pill = self.render_fullscreen_clock(window, a, t, cx);
+        let clock_pill = self.render_fullscreen_clock(window, stage_a, s, cx);
         let stage = self
             .stage_gestures(stage, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .children(clock_pill)
             .when(video_canvas, |v| v.child(self.subtitle_lines(window)))
-            .when(empty, |v| v.child(self.render_home(a, t, cx)))
+            .when(empty, |v| v.child(self.render_home(stage_a, window, cx)))
             .when(phase == Phase::Opening, |v| {
                 v.child(
                     div()
-                        .px(t.sp_3)
-                        .py(px(6.))
-                        .rounded(t.r_md)
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(t.line)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
+                        .text_size(s.text_lg)
+                        .text_color(s.text_muted)
                         .child(a.label("正在打开…", "Opening…")),
                 )
             })
@@ -1886,32 +1880,53 @@ impl Render for Desktop {
                     &self.osd_position,
                     self.floating_header(window),
                     self.floating_dock(window),
-                    t,
+                    s,
                 ))
             });
 
-        let dock = if still {
-            (!hidden.dock).then(|| {
-                let dock = self.render_photo_dock(window, cx);
-                if over_picture {
-                    let [left, right] = self.gallery.dock_sides(window);
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .right(px(right))
-                        .bottom_0()
-                        .occlude()
-                        .child(dock)
-                        .into_any_element()
+        let dock = active.then(|| {
+            if still {
+                self.render_photo_dock(window, cx).into_any_element()
+            } else {
+                self.render_playback_dock(window, cx).into_any_element()
+            }
+        });
+        let strip = (active && still)
+            .then(|| self.filmstrip(window, cx))
+            .flatten();
+        let seat = self.tools.seat(window);
+        // The list keeps the keyboard while the column is on its way out.
+        let list = self.gallery.rest().filter(|_| seat.is_none());
+        let picture = div()
+            .id("playback-stage")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(ground)
+            .map(|v| {
+                if !shown {
+                    // Hidden controls lie behind the picture, out of reach of
+                    // the pointer. Screen readers still find and press them.
+                    v.child(top)
+                        .children(dock)
+                        .children(strip)
+                        .child(stage.occlude())
+                } else if over {
+                    v.child(stage).children(dock).children(strip).child(top)
                 } else {
-                    dock.into_any_element()
+                    v.child(top).child(stage).children(dock).children(strip)
                 }
             })
-        } else if active && !hidden.dock {
-            Some(self.render_playback_dock(window, cx).into_any_element())
-        } else {
-            None
-        };
+            .children(list)
+            .when_some(
+                self.workspace_bar(window, cx, controls::time_label),
+                |v, bar| v.child(bar),
+            );
+        let column = seat.map(|seat| (seat.form, self.tools_panel(seat, window, cx)));
+        let below = matches!(column, Some((side::Form::Below, _)));
 
         div()
             .id("player")
@@ -1939,33 +1954,19 @@ impl Render for Desktop {
                     .text_color(t.text)
                     .size_full()
                     .flex()
-                    .flex_col()
+                    .when(below, |body| body.flex_col())
                     .when(self.modal_open(), |body| {
                         // The scrim occludes pointer input. Exclude the same
                         // subtree from assistive navigation until focus returns.
                         body.role(Role::Group)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
-                    .children(header)
-                    .child(
-                        div().flex().flex_1().min_h_0().w_full().child(
-                            div()
-                                .id("playback-stage")
-                                .relative()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .flex_col()
-                                .map(|v| self.gallery_stage(v, stage, dock, window, cx))
-                                .children(floating_header)
-                                .when_some(
-                                    self.workspace_bar(window, cx, controls::time_label),
-                                    |v, bar| v.child(bar),
-                                ),
-                        ),
-                    )
-                    .children(self.tools_drag_layer(cx)),
+                    .child(picture)
+                    .children(column.map(|(_, column)| column))
+                    .children(self.tools_drag_layer(cx))
+                    .when(self.gallery.dragging(), |body| {
+                        body.children(self.gallery_drag_layer(cx))
+                    }),
             )
             .when_some(self.speed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.more_overlay(window, cx), |v, panel| v.child(panel))
@@ -1976,9 +1977,6 @@ impl Render for Desktop {
                 v.child(panel)
             })
             .when_some(self.stage_menu_overlay(window, cx), |v, panel| {
-                v.child(panel)
-            })
-            .when_some(self.titlebar_preset_overlay(t, window, cx), |v, panel| {
                 v.child(panel)
             })
             .when_some(self.audio_overlay(window, cx), |v, panel| v.child(panel))

@@ -4,7 +4,7 @@ use super::{
     follow::destination,
     keep::{Waiting, pieces},
     progress::{Job, Progress},
-    tabs::{Frame, Leave, carry, finish_frame, leave, neighbor, open_latest, step},
+    tabs::{Frame, Leave, finish_frame, leave, neighbor, open_latest, step},
 };
 use crate::{
     profile::ProfileWorker,
@@ -48,29 +48,6 @@ fn tabs_wrap_around_and_closing_moves_to_a_neighbour() {
     assert_eq!(neighbor(1, 2), Some(1));
     assert_eq!(neighbor(2, 2), Some(1));
     assert_eq!(neighbor(0, 0), None);
-}
-
-#[test]
-fn a_dragged_tab_takes_the_place_it_is_dropped_on() {
-    let moved = |from, to| {
-        let mut tabs = vec!['a', 'b', 'c'];
-        carry(&mut tabs, from, to);
-        String::from_iter(tabs)
-    };
-    assert_eq!(moved(0, 1), "bac");
-    assert_eq!(moved(0, 2), "bca");
-    assert_eq!(moved(2, 0), "cab");
-    assert_eq!(moved(1, 1), "abc");
-    // Single-tab, empty, and out-of-bounds drops stay safe and unchanged.
-    let mut single = vec!['a'];
-    carry(&mut single, 0, 0);
-    assert_eq!(single, ['a']);
-    carry(&mut single, 0, 5);
-    carry(&mut single, 5, 0);
-    assert_eq!(single, ['a']);
-    let mut empty = Vec::<char>::new();
-    carry(&mut empty, 0, 0);
-    assert!(empty.is_empty());
 }
 
 #[test]

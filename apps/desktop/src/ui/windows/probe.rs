@@ -216,13 +216,12 @@ async fn run(
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
         // Reverse traversal starts with the pin where the title bar has one,
-        // then settings and the gallery. A probe window has no profile, so its
-        // title bar has no switch for the other side.
+        // then the switch of the column and the menu.
         press(second, "shift-tab", cx)?;
         let (reached, pin) = second
             .update(cx, |view, window, _| {
                 let end = view.titlebar_end(window);
-                (end.is_focused(window), end != &view.settings_focus)
+                (end.is_focused(window), end != &view.tools.trigger)
             })
             .map_err(|_| CLOSED)?;
         if !reached {
@@ -231,17 +230,10 @@ async fn run(
         if pin {
             press(second, "shift-tab", cx)?;
         }
-        if !second
-            .update(cx, |view, window, _| view.settings_focus.is_focused(window))
-            .map_err(|_| CLOSED)?
-        {
-            return Err("settings not reachable by keyboard");
-        }
-        press(second, "shift-tab", cx)?;
         second
             .update(cx, |view, window, _| {
-                if !view.gallery.trigger.is_focused(window) {
-                    return Err("gallery not reachable by keyboard");
+                if !view.tools.trigger.is_focused(window) {
+                    return Err("column not reachable by keyboard");
                 }
                 window.on_next_frame(move |_, _| {
                     let _ = painted.send(());

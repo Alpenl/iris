@@ -212,6 +212,16 @@ impl Workspace {
 }
 
 impl Desktop {
+    /// The picture is always on black, so a light theme hands it dark controls.
+    pub(super) fn stage_appearance(&self, cx: &Context<Self>) -> Appearance {
+        let a = self.workspace_appearance(cx);
+        if a.tokens().is_dark() {
+            a
+        } else {
+            a.with_theme("graphite").unwrap_or(a)
+        }
+    }
+
     pub(super) fn workspace_appearance(&self, cx: &Context<Self>) -> Appearance {
         if let Some(theme) = self
             .workspace

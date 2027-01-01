@@ -9,7 +9,7 @@ use super::{
     text::{self, Reading},
 };
 use futures::channel::oneshot;
-use gpui::{Context, Entity, Focusable as _, SharedString, Subscription, Task, prelude::*};
+use gpui::{Context, Entity, Focusable as _, Subscription, Task, prelude::*};
 use iris_data::{
     annotations::NoteId,
     db::{Database, DbError},
@@ -82,13 +82,6 @@ pub(super) fn neighbor(at: usize, left: usize) -> Option<usize> {
     (left > 0).then(|| at.min(left - 1))
 }
 
-pub(super) fn carry<T>(items: &mut Vec<T>, from: usize, to: usize) {
-    if from != to && from < items.len() && to < items.len() {
-        let item = items.remove(from);
-        items.insert(to, item);
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Leave {
     Remove,
@@ -117,10 +110,6 @@ impl NotesView {
 
     pub(super) fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
-    }
-
-    pub(super) fn title(&self, tab: &Tab) -> SharedString {
-        self.named(&tab.reading.title)
     }
 
     pub(super) fn tab_pos(&self, id: u64) -> Option<usize> {
@@ -210,9 +199,9 @@ impl NotesView {
         if let Some(id) = self.with_note(opened.id) {
             return id;
         }
-        let a = self.appearance;
+        let (a, docked) = (self.appearance, self.docked);
         let editor = cx.new(|cx| {
-            let mut e = Editor::new(note_style(a), labels(a), cx);
+            let mut e = Editor::new(note_style(a, docked), labels(a), cx);
             e.set_limit(LIMIT);
             e.conceal(Rc::new(is_own), cx);
             e.set_text(&opened.text, cx);
@@ -317,23 +306,13 @@ impl NotesView {
             self.refresh_related(cx);
             self.sync_page(cx);
         }
-        if let Some(at) = self.tab_pos(id) {
-            self.strip.scroll_to_item(at);
-        }
+        self.browsing = false;
         cx.notify();
     }
 
     pub(super) fn step_tab(&mut self, back: bool, cx: &mut Context<Self>) {
         if let Some(at) = self.active.and_then(|id| self.tab_pos(id)) {
             self.activate(self.tabs[step(at, self.tabs.len(), back)].id, cx);
-        }
-    }
-
-    pub(super) fn move_tab(&mut self, id: u64, place: Option<u64>, cx: &mut Context<Self>) {
-        let to = place.map_or(self.tabs.len().checked_sub(1), |p| self.tab_pos(p));
-        if let Some((from, to)) = self.tab_pos(id).zip(to) {
-            carry(&mut self.tabs, from, to);
-            self.activate(id, cx);
         }
     }
 
@@ -365,7 +344,7 @@ impl NotesView {
             }
         }
         self.refresh_list(Duration::ZERO, cx);
-        self.refresh_mentions(cx);
+        self.refresh_mentions(false, cx);
         cx.notify();
     }
 
@@ -461,7 +440,7 @@ impl NotesView {
             if tab.listed.as_ref() != Some(&listed) {
                 tab.listed = Some(listed);
                 self.refresh_list(Duration::ZERO, cx);
-                self.refresh_mentions(cx);
+                self.refresh_mentions(false, cx);
             }
         }
         self.drive(id, cx);

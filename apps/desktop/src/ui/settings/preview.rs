@@ -8,7 +8,8 @@ use crate::ui::kit::{
 };
 use gpui::{
     App, Bounds, Div, FontWeight, ObjectFit, RenderImage, Rgba, Role, SharedString, Stateful,
-    Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
+    Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use iris_data::config::Preferences;
 use std::sync::Arc;
@@ -156,27 +157,24 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
+/// The controls lie on the lower edge of the picture, light in every theme.
 fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
-    let floating = prefs.dock_style == "floating";
     let base = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
         .flex()
         .flex_col()
         .gap(px(5.))
         .px(px(9.))
-        .py(px(6.))
-        .bg(if floating { t.overlay } else { t.surface })
-        .when(floating, |d| {
-            d.absolute()
-                .left(relative(0.10))
-                .right(relative(0.10))
-                .bottom(px(9.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(t.line_strong)
-        })
-        .when(!floating, |d| {
-            d.flex_none().border_t_1().border_color(t.line)
-        });
+        .pt(px(16.))
+        .pb(px(8.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba(0), 0.),
+            linear_color_stop(rgba(0x000000b3), 1.),
+        ));
 
     base.when(prefs.timeline_visibility != "hidden", |d| {
         d.child(
@@ -194,7 +192,7 @@ fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
                     div()
                         .w_full()
                         .h(px(3.))
-                        .bg(t.line_strong)
+                        .bg(rgba(0xffffff4d))
                         .child(div().h_full().w(relative(0.42)).bg(t.accent)),
                 ),
         )
@@ -206,8 +204,12 @@ fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
             .justify_center()
             .gap(px(7.))
             .children(
-                [(6., t.text_dim), (8., t.text_muted), (6., t.text_dim)]
-                    .map(|(sz, col)| icons::render_bytes(PLAY_TRI_SVG, px(sz), col)),
+                [
+                    (6., rgba(0xffffffb3)),
+                    (8., rgb(0xffffff)),
+                    (6., rgba(0xffffffb3)),
+                ]
+                .map(|(sz, col)| icons::render_bytes(PLAY_TRI_SVG, px(sz), col)),
             ),
     )
 }
@@ -218,31 +220,45 @@ fn mini_window(
     t: ThemeTokens,
     english: bool,
 ) -> Stateful<Div> {
-    let floating = prefs.dock_style == "floating";
-    let sidebar_left = prefs.sidebar_side == "left";
-    let sidebar = div()
-        .w(relative(0.27))
+    let line = |width: f32, color: Rgba| div().h(px(4.)).w(relative(width)).bg(color);
+    let column = div()
+        .w(relative(0.3))
         .h_full()
         .flex_none()
-        .bg(t.surface)
-        .when(sidebar_left, |d| d.border_r_1().border_color(t.line))
-        .when(!sidebar_left, |d| d.border_l_1().border_color(t.line))
-        .p(px(7.))
+        .p(px(9.))
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .children([false, true, false, false].map(|active| {
+        .gap(px(9.))
+        .child(line(0.7, t.text))
+        .children([true, false, false, false].map(|current| {
             div()
-                .h(px(13.))
-                .when(active, |d| d.rounded(px(2.)))
-                .bg(if active { t.selected } else { t.hover })
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(30.))
+                        .h(px(18.))
+                        .rounded(px(3.))
+                        .bg(t.selected),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(line(0.9, t.text_dim))
+                        .child(line(0.5, if current { t.accent } else { t.line_strong })),
+                )
         }));
     let picture = div()
         .relative()
         .flex_1()
         .h_full()
         .overflow_hidden()
-        .bg(t.bg)
+        .bg(rgb(0x000000))
         .child(
             img(scene.clone())
                 .absolute()
@@ -250,7 +266,20 @@ fn mini_window(
                 .size_full()
                 .object_fit(ObjectFit::Cover),
         )
-        .when(floating, |d| d.child(mini_dock(prefs, t)));
+        .when(!prefs.frameless_window, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(9.))
+                    .flex()
+                    .gap(px(4.))
+                    .children(
+                        (0..3).map(|_| div().size(px(5.)).rounded(t.r_pill).bg(rgba(0xffffff99))),
+                    ),
+            )
+        })
+        .child(mini_dock(prefs, t));
 
     div()
         .id("settings-mini-preview")
@@ -268,33 +297,8 @@ fn mini_window(
         .border_1()
         .border_color(t.line)
         .flex()
-        .flex_col()
-        .when(!prefs.frameless_window, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .h(px(16.))
-                    .rounded_t(t.r_lg)
-                    .px(px(6.))
-                    .bg(t.titlebar_bg)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .children(
-                        (0..3).map(|_| div().size(px(5.)).rounded(t.r_pill).bg(t.text_faint)),
-                    ),
-            )
-        })
-        .child(div().flex_1().min_h(px(0.)).w_full().flex().map(|d| {
-            if sidebar_left {
-                d.child(sidebar).child(picture)
-            } else {
-                d.child(picture).child(sidebar)
-            }
-        }))
-        .when(!floating, |d| d.child(mini_dock(prefs, t)))
+        .child(picture)
+        .child(column)
 }
 
 struct SwatchPalette {

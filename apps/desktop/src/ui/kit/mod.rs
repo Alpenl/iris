@@ -19,8 +19,9 @@ pub(crate) mod tokens;
 
 #[allow(unused_imports)]
 pub(crate) use button::{
-    Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, style_back_button,
-    style_button, style_chip_button, style_icon_button, style_mono_button, style_title_button,
+    Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, pill_row,
+    style_back_button, style_button, style_chip_button, style_icon_button, style_mono_button,
+    style_pill_button, style_round_button,
 };
 pub(crate) use command_button::command_button;
 #[allow(unused_imports)]
@@ -66,6 +67,12 @@ use gpui::{
     prelude::*, px, relative, rgba, svg,
 };
 use std::borrow::Cow;
+
+/// Text that leads what follows it.
+pub(crate) fn strong<E: gpui::Styled>(el: E, a: Appearance) -> E {
+    el.font_family(a.strong_font_name().to_owned())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+}
 
 struct Installed(Option<&'static str>);
 impl Global for Installed {}

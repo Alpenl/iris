@@ -1,61 +1,32 @@
-//! Search, the list of notes, the outline, and files the note points at.
-use super::super::{Kind, Place, Spot, store::Row};
+//! The list of notes: beside the text in a wide window, in its place elsewhere.
+use super::super::{Kind, NotesEvent, store::Row};
 use super::{
     NotesView,
-    popup::indent,
-    strip::{badge, bar, hrow, strip_h, vcol},
+    parts::{PAD, badge, focus, hrow, section_head, vcol},
     tabs::note_of,
 };
-use crate::ui::kit::{self, Glyph, IconSize, icons};
+use crate::{
+    platform,
+    ui::{
+        kit::{self, Button, Glyph, IconSize, icons},
+        titlebar::{drag_region, top_row_height},
+    },
+};
 use gpui::{
-    AnyElement, Context, Div, Focusable as _, MouseButton, Role, SharedString, Stateful, Window,
-    div, prelude::*, px, uniform_list,
+    AnyElement, Context, Div, Focusable as _, MouseButton, Role, SharedString, Stateful,
+    StyleRefinement, Window, div, prelude::*, px, uniform_list,
 };
 use std::ops::Range;
 
-const WIDTH: f32 = 233.;
-const ROWS: usize = 8;
-
-const SECTIONS: [(&str, &str, &str, &str); 3] = [
-    ("notes-section-notes", "notes-list", "笔记", "Notes"),
-    (
-        "notes-section-outline",
-        "notes-outline-list",
-        "大纲",
-        "Outline",
-    ),
-    (
-        "notes-section-related",
-        "notes-related-list",
-        "关联内容",
-        "Linked files",
-    ),
-];
-
-pub(super) fn kind_glyph(kind: Kind) -> Glyph {
-    match kind {
-        Kind::Video => Glyph::Video,
-        Kind::Audio => Glyph::Audio,
-        Kind::Photo => Glyph::Photo,
-    }
-}
+const WIDTH: f32 = 264.;
+const ROW: f32 = 56.;
+/// How far the ground of a row reaches past its words.
+const BLEED: f32 = 10.;
+/// A list this long shows its search field without being asked.
+const SEARCHED: usize = 12;
+const MENTIONS: usize = 4;
 
 impl NotesView {
-    fn header(&self, section: usize, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (a, open) = (self.appearance, !self.folded[section]);
-        let (t, (id, _, zh, en)) = (a.tokens(), SECTIONS[section]);
-        let label = a.label(zh, en);
-        self.list_row((id, None), label, false, window, cx, move |v, _, cx| {
-            v.folded[section] ^= true;
-            cx.notify();
-        })
-        .aria_expanded(open)
-        .text_size(t.text_sm)
-        .text_color(t.text_dim)
-        .child(kit::ellipsis_text(label).flex_1())
-        .child(kit::menu_arrow(open, t))
-    }
-
     pub(super) fn note_row(
         &self,
         place: &'static str,
@@ -66,212 +37,178 @@ impl NotesView {
     ) -> AnyElement {
         let (a, key) = (self.appearance, row.key);
         let t = a.tokens();
+        let scale = t.ui_scale.max(1.);
         let title = self.named(&row.title);
         let open = self.active().is_some_and(|tab| tab.note == note_of(key));
         let mark = match key {
             super::store::Key::Draft(..) => Some(a.label("未保存", "Unsaved")),
             _ => row.conflict.then(|| a.label("副本", "Copy")),
         };
-        let excerpt = Some(&row.excerpt).filter(|text| row.twin && !text.is_empty());
-        let name: SharedString = match excerpt {
+        let excerpt = Some(&row.excerpt).filter(|text| !text.is_empty());
+        let name: SharedString = match excerpt.filter(|_| row.twin) {
             Some(text) => format!("{title} {text}").into(),
             None => title.clone(),
         };
-        self.list_row(
-            (place, Some(at)),
+        let button = Button::surface(
+            (place, at),
             name,
-            open,
-            window,
-            cx,
-            move |v, _, cx| v.open(key, cx),
-        )
-        .aria_description(mark.unwrap_or_default())
-        .child(kit::ellipsis_text(title).when(excerpt.is_none(), |v| v.flex_1()))
-        .children(excerpt.map(|text| {
-            kit::ellipsis_text(text.clone())
-                .flex_1()
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-        }))
-        .children(mark.map(|m| badge(m, t.text_dim, t)))
-        .into_any_element()
-    }
-
-    fn outline_row(&self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(h) = self.active().and_then(|tab| tab.reading.outline.get(at)) else {
-            return div().into_any_element();
-        };
-        let (offset, label) = (h.offset, SharedString::from(h.text.clone()));
-        self.list_row(
-            ("note-heading", Some(at)),
-            label.clone(),
-            self.section(cx) == Some(at),
-            window,
-            cx,
-            move |v, _, cx| v.go_to(offset, cx),
-        )
-        .pl(indent(h.level))
-        .child(kit::ellipsis_text(label).flex_1())
-        .into_any_element()
-    }
-
-    fn place_row(
-        &self,
-        at: usize,
-        place: &Place,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = self.appearance.tokens();
-        let (title, target) = (SharedString::from(place.title.clone()), place.clone());
-        self.list_row(
-            ("note-file", Some(at)),
-            title.clone(),
-            false,
-            window,
-            cx,
-            move |view, _, cx| view.jump(target.clone(), Spot::Start, cx),
-        )
-        .when(place.path.is_none(), |v| v.text_color(t.text_faint))
-        .child(icons::render(
-            kind_glyph(place.kind),
-            IconSize::Sm,
-            t.text_dim,
+            (!open).then(|| StyleRefinement::default().bg(t.hover)),
+            None,
             t,
-        ))
-        .child(kit::ellipsis_text(title).flex_1())
+        )
+        .accessibility_id(format!("{place}-{at}"))
+        .focus_handle(&focus(window, (place, at), cx))
+        .on_activate(cx, move |v, _, cx| v.open(key, cx))
+        .aria_selected(open)
+        .aria_description(mark.unwrap_or_default());
+        div()
+            .w_full()
+            .h(px(ROW * scale))
+            .px(px(PAD - BLEED))
+            .child(
+                button
+                    .size_full()
+                    .px(px(BLEED))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(t.sp_2)
+                    .when(open, |v| v.bg(t.hover))
+                    .child(
+                        vcol()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                kit::ellipsis_text(title)
+                                    .text_size(t.text_lg)
+                                    .line_height(px(22. * scale))
+                                    .when(open, |el| kit::strong(el, a)),
+                            )
+                            .children(excerpt.map(|text| {
+                                kit::ellipsis_text(text.clone())
+                                    .text_size(t.text_sm)
+                                    .line_height(px(18. * scale))
+                                    .text_color(t.text_dim)
+                            })),
+                    )
+                    .children(mark.map(|m| badge(m, t.text_dim, t))),
+            )
+            .into_any_element()
+    }
+
+    fn search_field(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        let search = self.search.clone();
+        let blank = search.read(cx).text().is_empty();
+        if blank && !self.finding && self.listing.rows.len() < SEARCHED {
+            return None;
+        }
+        let height = px((32. * t.ui_scale.max(1.)).round());
+        Some(
+            div().flex_none().px(px(PAD - BLEED)).pb(px(8.)).child(
+                hrow()
+                    .id("notes-search")
+                    .w_full()
+                    .h(height)
+                    .px(px(12.))
+                    .gap(px(8.))
+                    .rounded(height / 2.)
+                    .bg(t.hover)
+                    .on_mouse_down(MouseButton::Left, {
+                        let search = search.clone();
+                        move |_, w, cx| w.focus(&search.focus_handle(cx), cx)
+                    })
+                    .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .when(blank, |v| {
+                                v.child(
+                                    hrow()
+                                        .absolute()
+                                        .inset_0()
+                                        .text_size(t.text_md)
+                                        .text_color(t.text_dim)
+                                        .child(a.label("搜索笔记", "Search notes")),
+                                )
+                            })
+                            .child(search),
+                    ),
+            ),
+        )
+    }
+
+    fn rows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        if self.listing.rows.is_empty() {
+            let (zh, en) = if self.searching(cx) {
+                ("没有找到", "Nothing found")
+            } else {
+                ("还没有笔记", "No notes yet")
+            };
+            return div()
+                .flex_1()
+                .px(px(PAD))
+                .py(t.sp_2)
+                .text_size(t.text_lg)
+                .text_color(t.text_dim)
+                .child(a.label(zh, en))
+                .into_any_element();
+        }
+        uniform_list(
+            "notes-list",
+            self.listing.rows.len(),
+            cx.processor(|v, range: Range<usize>, w, cx| {
+                range
+                    .filter_map(|at| {
+                        v.listing
+                            .rows
+                            .get(at)
+                            .map(|r| v.note_row("note-row", at, r, w, cx))
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
         .into_any_element()
     }
 
-    fn collapsible_section(
-        &self,
-        section: usize,
-        count: usize,
-        render: fn(&mut Self, Range<usize>, &mut Window, &mut Context<Self>) -> Vec<AnyElement>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let t = self.appearance.tokens();
-        (count > 0).then(|| {
-            bar(t)
-                .p(t.sp_1)
-                .child(self.header(section, window, cx))
-                .when(!self.folded[section], |v| {
-                    v.child(
-                        uniform_list(SECTIONS[section].1, count, cx.processor(render))
-                            .h(t.row_h * count.min(ROWS) as f32),
-                    )
-                })
+    fn unreadable(&self) -> Option<Div> {
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        (self.listing.unavailable > 0).then(|| {
+            let msg = format!(
+                "{}{}",
+                self.listing.unavailable,
+                a.label(" 篇读不出来", " could not be read")
+            );
+            badge(msg, t.text_dim, t).px(px(PAD)).py(t.sp_2)
         })
     }
 
-    pub(super) fn render_side(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn render_side(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let (a, t) = (self.appearance, self.appearance.tokens());
-        let (search, searching) = (self.search.clone(), self.searching(cx));
-        let headings = self.active().map_or(0, |tab| tab.reading.outline.len());
-        let search_empty = search.read(cx).text().is_empty();
-        let field = hrow().flex_none().h(strip_h(t)).px(t.sp_2).child(
-            hrow()
-                .id("notes-search")
-                .w_full()
-                .h(t.control_h_sm)
-                .px(t.sp_2)
-                .gap(t.sp_1)
-                .rounded(t.r_sm)
-                .border_1()
-                .border_color(t.line)
-                .bg(t.bg)
-                .on_mouse_down(MouseButton::Left, {
-                    let search = search.clone();
-                    move |_, w, cx| w.focus(&search.focus_handle(cx), cx)
-                })
-                .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .when(search_empty, |v| {
-                            v.child(
-                                hrow()
-                                    .absolute()
-                                    .inset_0()
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text_dim)
-                                    .child(a.label("搜索笔记", "Search notes")),
-                            )
-                        })
-                        .child(search),
-                ),
-        );
-
-        let mut notes = vcol().p(t.sp_1).child(self.header(0, window, cx));
-        if !self.folded[0] {
-            notes = notes
-                .flex_1()
-                .min_h_0()
-                .child(if self.listing.rows.is_empty() {
-                    let (zh, en) = if searching {
-                        ("没有找到", "Nothing found")
-                    } else {
-                        ("还没有笔记", "No notes yet")
-                    };
-                    div()
-                        .px(px(10.))
-                        .py(t.sp_1)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(a.label(zh, en))
-                        .into_any_element()
-                } else {
-                    uniform_list(
-                        "notes-list",
-                        self.listing.rows.len(),
-                        cx.processor(|v, range: Range<usize>, w, cx| {
-                            range
-                                .filter_map(|at| {
-                                    v.listing
-                                        .rows
-                                        .get(at)
-                                        .map(|r| v.note_row("note-row", at, r, w, cx))
-                                })
-                                .collect()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .into_any_element()
-                });
-            if self.listing.unavailable > 0 {
-                let msg = format!(
-                    "{}{}",
-                    self.listing.unavailable,
-                    a.label(" 篇读不出来", " could not be read")
-                );
-                notes = notes.child(badge(msg, t.text_dim, t).px(px(10.)).py(t.sp_1));
-            }
-        }
-
-        let outline = self.collapsible_section(
-            1,
-            headings,
-            |v, r, w, cx| r.map(|at| v.outline_row(at, w, cx)).collect(),
+        let find = self.icon(
+            "notes-find",
+            Glyph::Search,
+            ("搜索笔记", "Search notes"),
             window,
             cx,
-        );
-        let related = self.collapsible_section(
-            2,
-            self.related.len(),
-            |v, r, w, cx| {
-                r.filter_map(|at| v.related.get(at).map(|p| v.place_row(at, p, w, cx)))
-                    .collect()
+            |v, window, cx| {
+                v.finding = true;
+                window.focus(&v.search.focus_handle(cx), cx);
+                cx.notify();
             },
+        );
+        let new = self.icon(
+            "notes-new",
+            Glyph::Plus,
+            ("新建笔记", "New note"),
             window,
             cx,
+            |v, _, cx| v.new_note(cx),
         );
         vcol()
             .id("notes-side-list")
@@ -281,18 +218,88 @@ impl NotesView {
             .w(px(WIDTH * t.ui_scale.max(1.)))
             .h_full()
             .overflow_hidden()
-            .bg(t.sidebar_bg)
-            .border_r_1()
-            .border_color(t.line)
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|view, e: &gpui::MouseDownEvent, _, cx| {
-                    view.open_menu(e.position, view.active, cx)
+                cx.listener(|view, e: &gpui::MouseDownEvent, _, cx| view.open_menu(e.position, cx)),
+            )
+            .child(
+                hrow()
+                    .flex_none()
+                    .h(px(top_row_height(t)))
+                    .pr(px(PAD - BLEED))
+                    .gap(px(4.))
+                    .child(drag_region(
+                        div().id("notes-side-drag").flex_1().h_full(),
+                        window,
+                    ))
+                    .child(find)
+                    .child(new),
+            )
+            .children(self.search_field(cx))
+            .child(self.rows(cx))
+            .children(self.unreadable())
+    }
+
+    /// The list in the place of the text.
+    pub(super) fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        let searching = self.searching(cx);
+        let mentions: Vec<_> = self
+            .mentions
+            .iter()
+            .take(if searching { 0 } else { MENTIONS })
+            .enumerate()
+            .map(|(at, r)| self.note_row("note-mention", at, r, window, cx))
+            .collect();
+        let about = match self.media.as_ref().map(|media| media.kind) {
+            Some(Kind::Photo) => a.label("关于这张图片", "About this picture"),
+            Some(Kind::Audio) => a.label("关于这段音频", "About this audio"),
+            _ => a.label("关于这部影片", "About this video"),
+        };
+        vcol()
+            .flex_1()
+            .min_h_0()
+            .children(self.search_field(cx))
+            .when(!mentions.is_empty(), |v| {
+                v.child(section_head(about, t))
+                    .children(mentions)
+                    .child(section_head(a.label("全部笔记", "All notes"), t))
+            })
+            .child(self.rows(cx))
+            .children(self.unreadable())
+    }
+
+    /// Ways to start a note, below the list and on a page without one.
+    pub(super) fn render_ways(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        let about = self.media.as_ref().map(|media| {
+            let label = match media.kind {
+                Kind::Video => a.label("记这部影片", "Write about this video"),
+                Kind::Audio => a.label("记这段音频", "Write about this audio"),
+                Kind::Photo => a.label("记这张图片", "Write about this picture"),
+            };
+            self.pill("notes-write-media", label, None, window, cx, |_, _, cx| {
+                cx.emit(NotesEvent::Begin)
+            })
+        });
+        let hint = super::keys::main_hint("N");
+        let new = a.label("新建笔记", "New note");
+        kit::pill_row()
+            .children(about)
+            .child(
+                self.pill("notes-write", new, Some(hint), window, cx, |v, _, cx| {
+                    v.new_note(cx)
                 }),
             )
-            .child(field)
-            .child(notes)
-            .children(outline)
-            .children(related)
+            .text_color(t.text)
+    }
+
+    /// Where the lights of the window stand, for a row that starts beside them.
+    pub(super) fn lights(window: &Window) -> f32 {
+        if platform::IS_MACOS && !window.is_fullscreen() {
+            platform::TITLE_INSET
+        } else {
+            PAD
+        }
     }
 }

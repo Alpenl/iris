@@ -73,89 +73,58 @@ impl Rect {
     }
 }
 
-/// What panels beside the picture added to the window, so that closing them
+/// What the column beside the picture added to the window, so that closing it
 /// gives exactly that back.
 #[derive(Debug, Default)]
-pub struct Growth {
-    parts: [Option<Part>; 2],
-    /// Window width that goes with the parts.
+pub struct Growth(Option<Part>);
+
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    /// How far the window had to move to have room.
+    moved: f32,
+    added: f32,
+    /// Window width that goes with both.
     width: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Part {
-    /// How far the panel moved the left edge.
-    moved: f32,
-    added: f32,
-    /// Width the screen had no room for, which the picture gave up instead.
-    short: f32,
-}
-
 impl Growth {
-    /// Another width was chosen since, and it is kept.
-    fn stale(&self, frame: Rect) -> bool {
-        (frame.w - self.width).abs() > 1.
+    /// What was added, unless another width was chosen since. That one is kept.
+    fn part(&self, frame: Rect) -> Option<Part> {
+        self.0.filter(|part| (frame.w - part.width).abs() <= 1.)
     }
 
-    /// The frame with `width`, or as much of it as the screen has, grown on the
-    /// side where the panel stands. The picture moves only as far as it must.
-    pub fn add(&mut self, panel: usize, right: bool, frame: Rect, width: f32, work: Rect) -> Rect {
-        if self.stale(frame) {
-            self.parts = [None; 2];
-        }
-        let ideal = width;
-        let width = ideal.min(work.w).max(frame.w);
-        let added = width - frame.w;
-        let x = if right { frame.x } else { frame.x - added };
-        let x = x.min(work.x + work.w - width).max(work.x);
-        let before = self.parts[panel].unwrap_or_default();
-        self.parts[panel] = Some(Part {
-            moved: before.moved + x - frame.x,
-            added: before.added + added,
-            short: (ideal - width).max(0.),
+    /// The frame with `width`, or as much of it as the screen has. It grows to
+    /// the right, and the picture moves only as far as it must.
+    pub fn add(&mut self, frame: Rect, width: f32, work: Rect) -> Rect {
+        let width = width.min(work.w).max(frame.w);
+        let x = frame.x.min(work.x + work.w - width).max(work.x);
+        self.0 = Some(Part {
+            moved: x - frame.x,
+            added: width - frame.w,
+            width,
         });
-        self.width = width;
         Rect::new(x, frame.y, width, frame.h)
     }
 
-    pub fn take(&mut self, panel: usize, frame: Rect) -> Option<Rect> {
-        let part = self.parts[panel].take();
-        if self.stale(frame) {
-            self.parts = [None; 2];
-        }
-        let part = part.filter(|_| !self.stale(frame))?;
-        self.width = frame.w - part.added;
-        Some(Rect::new(
-            frame.x - part.moved,
-            frame.y,
-            self.width,
-            frame.h,
-        ))
+    pub fn take(&mut self, frame: Rect) -> Option<Rect> {
+        let back = self.part(frame).map(|_| self.without(frame));
+        self.0 = None;
+        back
     }
 
-    /// Width the picture still misses because of this panel.
-    pub fn short(&self, panel: usize) -> Option<f32> {
-        self.parts[panel]
-            .map(|part| part.short)
-            .filter(|short| *short > 1.)
-    }
-
-    /// Iris resized the window and left the panels their room.
+    /// Iris resized the window and left the column its room.
     pub fn follow(&mut self, from: Rect, to: Rect) {
-        if !self.stale(from) {
-            self.width = to.w;
-            for part in self.parts.iter_mut().flatten() {
-                part.short = 0.;
-            }
+        if let Some(part) = self.part(from) {
+            self.0 = Some(Part {
+                width: to.w,
+                ..part
+            });
         }
     }
 
-    /// The frame to come back to when no panel is open.
+    /// The frame to come back to when the column is closed.
     pub fn without(&self, frame: Rect) -> Rect {
-        if self.stale(frame) {
-            return frame;
-        }
-        self.parts.iter().flatten().fold(frame, |frame, part| {
+        self.part(frame).map_or(frame, |part| {
             Rect::new(frame.x - part.moved, frame.y, frame.w - part.added, frame.h)
         })
     }

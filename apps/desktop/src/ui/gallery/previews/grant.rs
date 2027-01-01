@@ -185,9 +185,9 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 398);
         let mount = Mount::default();
-        assert!(mount.stage(rows.strip_range(96.)));
-        assert_eq!(rows.navigate("end", 96.), Some(397));
-        assert!(!mount.stage(rows.strip_range(96.)));
+        assert!(mount.stage(rows.strip_range(120.)));
+        assert_eq!(rows.navigate("end", 120.), Some(397));
+        assert!(!mount.stage(rows.strip_range(120.)));
         let range = mount.layout();
         assert_eq!(range, 397..398);
         let mut queue = Queue::<Error>::default();

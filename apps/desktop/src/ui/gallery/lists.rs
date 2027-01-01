@@ -192,7 +192,7 @@ pub(super) struct View {
     cursor: usize,
     offered: Option<Offered>,
     pending: Option<Pending>,
-    // The language can change while the sidebar and its editor stay open.
+    // The language can change while the column and its editor stay open.
     status: Option<(&'static str, &'static str)>,
     name: Option<Entity<SingleLine>>,
     review: Option<Box<playlist::Review>>,
