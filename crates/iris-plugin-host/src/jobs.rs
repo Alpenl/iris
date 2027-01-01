@@ -99,8 +99,9 @@ impl<T: ReleaseVerifier> Host<'_, T> {
 
     fn trusted(&self, selection: &Selection) -> bool {
         let release = &selection.release;
-        self.index.get(&selection.owner).is_some()
-            && release.verify(self.trust).is_ok()
+        self.index
+            .get(&selection.owner)
+            .is_some_and(|manifest| release.verify_manifest(manifest, self.trust).is_ok())
             && self
                 .store
                 .selected(release.id())

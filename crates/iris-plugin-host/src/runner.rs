@@ -189,7 +189,9 @@ impl Runner {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        trusted(selected, trust)?;
+        selected
+            .verify_manifest(manifest, trust)
+            .map_err(|_| ErrorCode::Denied)?;
         self.reap_lanes();
         for lane in &self.lanes {
             if let Some(slot) = lane.reserve(session, selected)? {

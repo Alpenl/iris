@@ -238,9 +238,10 @@ impl Offer {
         if !self.current(index, selected, input) {
             return Err(ErrorCode::StaleHandle);
         }
-        if !trusted(trust, selected) {
-            return Err(ErrorCode::Denied);
-        }
+        let manifest = index.get(&self.owner).ok_or(ErrorCode::StaleHandle)?;
+        selected
+            .verify_manifest(manifest, trust)
+            .map_err(|_| ErrorCode::Denied)?;
         index
             .resolve(&self.owner, session, host)
             .and_then(|contributions| contributions.viewer(surface))

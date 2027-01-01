@@ -76,6 +76,36 @@ fn delivery_rechecks_the_approved_embedded_bytes_before_publication_and_reinstal
 }
 
 #[test]
+fn declaration_rechecks_signed_dependencies_before_registration_in_another_trust_context() {
+    let issuer = Issuer::new();
+    let inventory = Bundled::embedded(ProfileMode::Normal).unwrap();
+    let package = &inventory.packages()[0];
+    let temp = Temp::new();
+    let store = temp.store();
+    let accepted = LocalTrust::default();
+    let mut claim = issuer.claim(package);
+    issuer.approve(&accepted, &claim).unwrap();
+    let review = package.review_embedded(&store, &accepted).unwrap();
+    let installed = store.install(review, &accepted).unwrap();
+
+    let different = LocalTrust::default();
+    claim["dependencies"] = json!([{"id":"iris.other","min_version":"0.0.1","feature":"Other"}]);
+    issuer.approve(&different, &claim).unwrap();
+    assert_eq!(installed.verify(&different), Err(InstallError::Untrusted));
+    let declaration = installed.into_declaration();
+    declaration.verify(&accepted).unwrap();
+    assert_eq!(declaration.verify(&different), Err(InstallError::Untrusted));
+    let mut index = ManifestIndex::default();
+    assert_eq!(
+        declaration.register(&mut index, &different).err(),
+        Some(InstallError::Untrusted)
+    );
+    assert_eq!(index.declarations().len(), 0);
+    declaration.register(&mut index, &accepted).unwrap();
+    assert_eq!(index.declarations().len(), 1);
+}
+
+#[test]
 fn delivery_rejects_signed_mismatches_and_never_takes_keys_from_the_distribution() {
     let issuer = Issuer::new();
     let other = Issuer::new();

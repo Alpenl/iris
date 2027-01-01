@@ -145,14 +145,13 @@ fn match_release(
     Ok(release)
 }
 
-fn verify_source_release(
+fn verify_manifest_source(
     trust: &impl ReleaseVerifier,
-    id: &str,
-    version: &str,
+    manifest: &Manifest,
     sha256: [u8; 32],
     expected_source: &VerifiedSource,
 ) -> Result<(), InstallError> {
-    (&verified_release(trust, id, version, sha256)?.source == expected_source)
+    (&verified_manifest(trust, manifest, sha256)?.source == expected_source)
         .then_some(())
         .ok_or(InstallError::SourceChanged)
 }
@@ -201,9 +200,7 @@ impl Package {
     }
 
     fn recheck(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        (verified_manifest(trust, &self.manifest, self.sha256)?.source == self.source)
-            .then_some(())
-            .ok_or(InstallError::SourceChanged)
+        verify_manifest_source(trust, &self.manifest, self.sha256, &self.source)
     }
 }
 
@@ -281,7 +278,20 @@ impl SelectedRelease {
     }
 
     pub(crate) fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        verify_source_release(trust, &self.id, &self.version, self.sha256, &self.source)
+        (verified_release(trust, &self.id, &self.version, self.sha256)?.source == self.source)
+            .then_some(())
+            .ok_or(InstallError::SourceChanged)
+    }
+
+    pub(crate) fn verify_manifest(
+        &self,
+        manifest: &Manifest,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<(), InstallError> {
+        if manifest.id != self.id || manifest.version != self.version {
+            return Err(InstallError::Stale);
+        }
+        verify_manifest_source(trust, manifest, self.sha256, &self.source)
     }
 
     pub(crate) fn matches_parts(
@@ -427,7 +437,7 @@ impl InstalledDeclaration {
         self.selected.same_selection(selection)
     }
     pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        self.selected.verify(trust)
+        self.selected.verify_manifest(&self.manifest, trust)
     }
     pub fn register(
         &self,
