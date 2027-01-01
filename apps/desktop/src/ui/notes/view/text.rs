@@ -22,7 +22,6 @@ pub(super) struct Reading {
     media_points: Vec<(String, Vec<(f32, f32)>)>,
     media_links: Arc<[Option<String>]>,
     section_cursor: Cell<usize>,
-    moment_cursor: Cell<usize>,
 }
 
 pub(in crate::ui) fn cursor_index<T>(
@@ -113,7 +112,6 @@ impl Reading {
             media_points,
             media_links,
             section_cursor: Cell::new(0),
-            moment_cursor: Cell::new(0),
         }
     }
 
@@ -135,21 +133,6 @@ impl Reading {
         merged.sort_unstable();
         merged.dedup();
         merged
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn active_moment(&self, digest: Option<&str>, own: bool, at: Duration) -> Option<Duration> {
-        let slice = self.media_slice(digest);
-        let by_digest = cursor_index(slice, &self.moment_cursor, |&d| d <= at).map(|i| slice[i]);
-        if !own || self.own_moments.is_empty() {
-            return by_digest;
-        }
-        let own_hit = self
-            .own_moments
-            .partition_point(|&d| d <= at)
-            .checked_sub(1)
-            .map(|i| self.own_moments[i]);
-        by_digest.max(own_hit)
     }
 
     pub fn points(&self, digest: &str) -> Vec<(f32, f32)> {

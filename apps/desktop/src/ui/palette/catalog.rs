@@ -1397,6 +1397,7 @@ mod tests {
         assert!(contains_ascii_ci("打开 File", "file"));
         assert!(contains_ascii_ci("打开 File", "打开"));
         assert!(contains_ascii_ci("İSTANBUL", "İ"));
+        assert!(contains_ascii_ci("İstanbul", "i") && contains_ascii_ci("Wİ", "wi"));
         assert!(contains_ascii_ci("KELVIN", "kelvin"));
         assert!(!contains_ascii_ci("打开", "file"));
         assert!(contains_ascii_ci("abc", ""));

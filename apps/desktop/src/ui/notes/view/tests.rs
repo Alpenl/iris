@@ -335,20 +335,14 @@ fn tab_step_handles_empty_or_stale_indices_and_reading_sync_index_matches_linear
         "# 一\n[0:01](#t=1000&media={a}) [0:05](#t=5000&media={a})\n## 二\n[0:03](#t=3000) [0:02](#t=2000&media={b})\n### 三\n正文"
     );
     let reading = Reading::of(&md);
-    for (ms, own, expected_ms) in [
-        (500, true, None),
-        (1000, true, Some(1000)),
-        (2999, true, Some(1000)),
-        (3500, true, Some(3000)),
-        (3500, false, Some(1000)),
-        (6000, true, Some(5000)),
-        (1500, true, Some(1000)),
-    ] {
-        assert_eq!(
-            reading.active_moment(Some(&a), own, Duration::from_millis(ms)),
-            expected_ms.map(Duration::from_millis)
-        );
-    }
+    assert_eq!(
+        reading.moments(Some(&a), true),
+        [1000, 3000, 5000].map(Duration::from_millis)
+    );
+    assert_eq!(
+        reading.moments(Some(&a), false),
+        [1000, 5000].map(Duration::from_millis)
+    );
     for caret in [0, 3, md.find("## 二").unwrap(), md.len(), 2] {
         let linear = reading.outline.iter().rposition(|h| h.offset <= caret);
         assert_eq!(reading.section(caret), linear);
@@ -361,7 +355,6 @@ fn bench_notes_deliverable_hotspots() {
     use super::text::{Piece, Reading};
     use crate::ui::notes::preview::{self, Page};
     use iris_app::resume::{ContentId, ContentRevision, MediaKey, ProfileId};
-    use std::time::Duration;
 
     fn hot<R>(name: &str, iters: u32, f: impl FnMut() -> R) {
         bench_run("BENCH_HOTSPOT", name, iters, f);
@@ -416,12 +409,11 @@ fn bench_notes_deliverable_hotspots() {
                 .len(),
         )
     });
-    hot("2b_10k_anchors_2k_time_sync_lookups", 20, || {
+    hot("2b_4k_headings_2k_section_sync_lookups", 20, || {
         let _ = Destination::parse("#t=1000");
-        (0..2_000u64).fold(0u64, |sum, tick| {
-            let at = Duration::from_millis(tick * 2_500 + 250);
-            let hit = r10k.active_moment(Some(&da), true, at);
-            sum.wrapping_add(hit.map_or(0, |d| d.as_millis() as u64))
+        (0..2_000usize).fold(0usize, |sum, tick| {
+            let caret = (tick * 450) % note_20k.len().max(1);
+            sum.wrapping_add(cached.section(caret).unwrap_or(0))
         })
     });
     hot("3_5k_same_name_disambiguations", 10, || {

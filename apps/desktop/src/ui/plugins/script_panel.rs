@@ -83,37 +83,19 @@ fn raw_matches_descriptor(
         }
 }
 
-type ReconcileOld<'a> = (
-    &'a HashMap<SharedString, usize>,
-    &'a mut [Option<ProjectedControl>],
-);
-
 impl ScriptPanelProjection {
-    fn build(
+    pub(in crate::ui::plugins) fn mount(
         window_id: u64,
         mount_generation: u64,
         primary_capability: Capability,
         output: &PanelOutput,
-        mut old: Option<ReconcileOld<'_>>,
         mut make_focus: impl FnMut(usize) -> Option<FocusHandle>,
     ) -> Result<Self, ControlError> {
         let mut raw_descriptors = Vec::with_capacity(output.controls.len());
         let mut actions = Vec::with_capacity(output.controls.len());
         for raw in &output.controls {
             let cap = required_capability_for(&raw.action, primary_capability)?;
-            let desc = if let Some((map, slots)) = old.as_ref()
-                && let Some(&idx) = map.get(raw.id.as_str())
-                && let Some(prev) = slots[idx].as_ref()
-                && raw_matches_descriptor(raw, cap, &prev.normal_desc)
-            {
-                let mut cloned = prev.normal_desc.clone();
-                cloned.window_id = 0;
-                cloned.mount_generation = 0;
-                cloned
-            } else {
-                SemanticControlDescriptor::from_script_control(raw, cap)?
-            };
-            raw_descriptors.push(desc);
+            raw_descriptors.push(SemanticControlDescriptor::from_script_control(raw, cap)?);
             actions.push(raw.action.clone());
         }
         let control_set = SemanticControlSet::mount(window_id, mount_generation, raw_descriptors)?;
@@ -121,23 +103,12 @@ impl ScriptPanelProjection {
         let mut by_id = HashMap::with_capacity(actions.len());
         let mut interactive_idx = 0usize;
         for (idx, (desc, action)) in control_set.controls().iter().zip(actions).enumerate() {
-            let reused = old
-                .as_mut()
-                .and_then(|(map, slots)| map.get(desc.id.as_str()).and_then(|&i| slots[i].take()));
-            let (id, a11y_id, prior_focus) = match reused {
-                Some(p) => (p.id, p.a11y_id, p.focus),
-                None => (
-                    desc.id.clone().into(),
-                    format!("script-control-{}", desc.id).into(),
-                    None,
-                ),
-            };
+            let id: SharedString = desc.id.clone().into();
+            let a11y_id: SharedString = format!("script-control-{}", desc.id).into();
             let focus = desc
                 .is_interactive()
                 .then(|| {
-                    let handle = prior_focus
-                        .map(|h| h.tab_index(70 + interactive_idx as isize).tab_stop(true))
-                        .or_else(|| make_focus(interactive_idx));
+                    let handle = make_focus(interactive_idx);
                     interactive_idx += 1;
                     handle
                 })
@@ -161,23 +132,6 @@ impl ScriptPanelProjection {
             controls,
             by_id,
         })
-    }
-
-    pub(in crate::ui::plugins) fn mount(
-        window_id: u64,
-        mount_generation: u64,
-        primary_capability: Capability,
-        output: &PanelOutput,
-        make_focus: impl FnMut(usize) -> Option<FocusHandle>,
-    ) -> Result<Self, ControlError> {
-        Self::build(
-            window_id,
-            mount_generation,
-            primary_capability,
-            output,
-            None,
-            make_focus,
-        )
     }
 
     pub(in crate::ui::plugins) fn reconcile(
@@ -217,6 +171,7 @@ impl ScriptPanelProjection {
                 }
             }
             if can_patch {
+                let has_text_updates = !text_updates.is_empty();
                 for (i, updated) in text_updates {
                     let mut busy_desc = updated.clone();
                     busy_desc.disabled = true;
@@ -225,23 +180,27 @@ impl ScriptPanelProjection {
                     slot.normal_desc = updated;
                     slot.busy_desc = busy_desc;
                 }
+                if has_text_updates {
+                    self.control_set = SemanticControlSet::mount(
+                        window_id,
+                        current_gen,
+                        self.controls
+                            .iter()
+                            .map(|c| c.normal_desc.clone())
+                            .collect(),
+                    )?;
+                }
                 for (proj, action) in self.controls.iter_mut().zip(next_actions) {
                     proj.action = action;
                 }
                 return Ok(false);
             }
         }
-        let mut old_slots: Vec<Option<ProjectedControl>> = std::mem::take(&mut self.controls)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let old_by_id = std::mem::take(&mut self.by_id);
-        let next = Self::build(
+        let next = Self::mount(
             window_id,
             next_generation,
             primary_capability,
             output,
-            Some((&old_by_id, &mut old_slots)),
             make_focus,
         )?;
         self.control_set.close_window();

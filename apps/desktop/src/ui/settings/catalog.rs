@@ -554,6 +554,7 @@ pub(in crate::ui) struct QueryTerm {
     lower_ascii: bool,
     caseless: bool,
     has_k: bool,
+    ends_with_i: bool,
     a1: Option<(u8, u8)>,
     a2: Option<(u8, u8)>,
 }
@@ -575,9 +576,10 @@ impl QueryTerm {
                     .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
         // Across all 1,112,064 Unicode scalars, only U+212A ('K' -> "k") and
         // U+0130 ('İ' -> "i\u{307}") introduce ASCII bytes under to_lowercase().
-        let safe_ascii = |b: u8| b < 0x80 && b != b'k' && (lower_ascii || b != b'i');
-        let has_k = lower_ascii && lower.bytes().any(|b| b == b'k');
         let nb = lower.as_bytes();
+        let has_k = lower_ascii && nb.contains(&b'k');
+        let ends_with_i = lower_ascii && nb.last() == Some(&b'i');
+        let safe_ascii = |b: u8| b < 0x80 && b != b'k' && b != b'i';
         let mut pick = [None; 2];
         let mut n = 0usize;
         if caseless && !lower_ascii {
@@ -621,6 +623,7 @@ impl QueryTerm {
             lower_ascii,
             caseless,
             has_k,
+            ends_with_i,
             a1: pick[0],
             a2: pick[1],
         }
@@ -662,7 +665,10 @@ impl QueryTerm {
             if bytes_contain_ascii_ci(hb, nb) {
                 return true;
             }
-            if !self.has_k || haystack.is_ascii() || !haystack.contains('K') {
+            if haystack.is_ascii()
+                || !((self.has_k && haystack.contains('K'))
+                    || (self.ends_with_i && haystack.contains('İ')))
+            {
                 return false;
             }
             return self.needle.matches(haystack);

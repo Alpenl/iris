@@ -1281,9 +1281,15 @@ fn script_panel_projection_reconciles_in_place_and_bumps_generation_on_schema_ch
             None,
         )
     };
+    let minted = std::cell::Cell::new(0usize);
+    let mk_focus = |_: usize| {
+        minted.set(minted.get() + 1);
+        None
+    };
     let out1 = out(vec![status("Count: 1"), btn("act-1", "Run", 10)]);
     let mut proj =
-        ScriptPanelProjection::mount(7, 1, Capability::UiSidebar, &out1, |_| None).unwrap();
+        ScriptPanelProjection::mount(7, 1, Capability::UiSidebar, &out1, mk_focus).unwrap();
+    assert_eq!(minted.get(), 1);
     assert_eq!(
         (proj.controls_len(), proj.control_set.mount_generation()),
         (2, 1)
@@ -1301,9 +1307,11 @@ fn script_panel_projection_reconciles_in_place_and_bumps_generation_on_schema_ch
     let out2 = out(vec![status("Count: 2"), btn("act-1", "Run", 11)]);
     assert!(
         !proj
-            .reconcile(2, Capability::UiSidebar, &out2, |_| None)
+            .reconcile(2, Capability::UiSidebar, &out2, mk_focus)
             .unwrap()
     );
+    assert_eq!(minted.get(), 1);
+    assert_eq!(proj.control_set.get("status").unwrap().label, "Count: 2");
     assert_eq!(
         (
             proj.control_set.mount_generation(),
@@ -1322,9 +1330,12 @@ fn script_panel_projection_reconciles_in_place_and_bumps_generation_on_schema_ch
         btn("act-2", "Extra", 13),
     ]);
     assert!(
-        proj.reconcile(2, Capability::UiSidebar, &out3, |_| None)
+        proj.reconcile(2, Capability::UiSidebar, &out3, mk_focus)
             .unwrap()
     );
+    assert_eq!(minted.get(), 3);
+    assert_eq!(proj.control_set.get("status").unwrap().label, "Count: 3");
+    assert_eq!(proj.control_set.get("act-1").unwrap().label, "Run Again");
     assert_eq!(
         (proj.control_set.mount_generation(), proj.controls_len()),
         (2, 3)

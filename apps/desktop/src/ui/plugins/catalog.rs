@@ -48,7 +48,8 @@ struct CenterCache {
     revision: u64,
     owners_by_id: HashMap<String, Registration>,
     session_ids: Vec<SessionId>,
-    sessions_by_owner: HashMap<usize, (Registration, Vec<usize>)>,
+    sessions_by_owner: HashMap<usize, usize>,
+    ordered_sessions: Vec<(Registration, Vec<usize>)>,
     live_sig: u64,
     trust_sig: u64,
     all_items: Option<Rc<[Item]>>,
@@ -733,6 +734,7 @@ impl PluginCenter {
             cache.revision = rev;
             cache.session_ids = self.sessions.iter().map(Session::identity).collect();
             cache.sessions_by_owner.clear();
+            cache.ordered_sessions.clear();
             let mut unmatched: Vec<usize> = (0..self.sessions.len()).collect();
             for (owner, _) in self.index.declarations() {
                 if unmatched.is_empty() {
@@ -747,15 +749,15 @@ impl PluginCenter {
                     !hit
                 });
                 if !owned.is_empty() {
-                    cache
-                        .sessions_by_owner
-                        .insert(owner_ptr(owner), (owner.clone(), owned));
+                    let slot = cache.ordered_sessions.len();
+                    cache.sessions_by_owner.insert(owner_ptr(owner), slot);
+                    cache.ordered_sessions.push((owner.clone(), owned));
                 }
             }
         }
 
         let mut live_sig = 0xcbf2_9ce4_8422_2325_u64 ^ (self.sessions.len() as u64);
-        for (&ptr, (owner, indices)) in &cache.sessions_by_owner {
+        for (slot, (owner, indices)) in cache.ordered_sessions.iter().enumerate() {
             let perms = self
                 .index
                 .get(owner)
@@ -776,7 +778,7 @@ impl PluginCenter {
                 }
                 live_sig = (live_sig ^ ((idx as u64) << 4)).wrapping_mul(0x0100_0000_01b3);
             }
-            live_sig = (live_sig ^ (ptr as u64) ^ flags).wrapping_mul(0x0100_0000_01b3);
+            live_sig = (live_sig ^ (slot as u64) ^ flags).wrapping_mul(0x0100_0000_01b3);
         }
 
         if !sessions_same || cache.live_sig != live_sig || cache.trust_sig != trust_sig {
@@ -797,10 +799,10 @@ impl PluginCenter {
             status: Status::Disabled,
             ..Default::default()
         };
-        let Some((_, indices)) = cache.sessions_by_owner.get(&owner_ptr(owner)) else {
+        let Some(&slot) = cache.sessions_by_owner.get(&owner_ptr(owner)) else {
             return out;
         };
-        for &idx in indices {
+        for &idx in &cache.ordered_sessions[slot].1 {
             let session = &self.sessions[idx];
             if !session.is_enabled(owner) {
                 continue;
@@ -1511,8 +1513,8 @@ impl PluginCenter {
         self.sync_cache();
         let cache = self.cache.borrow();
         cache
-            .sessions_by_owner
-            .values()
+            .ordered_sessions
+            .iter()
             .filter_map(|(owner, _)| {
                 let manifest = self
                     .index
@@ -1526,8 +1528,7 @@ impl PluginCenter {
     }
 
     pub(in crate::ui) fn toolbar_items(&self, window: ProfileMode) -> Vec<PluginToolbarItem> {
-        let mut items: Vec<_> = self
-            .granted_manifests_with(window, Capability::UiToolbar)
+        self.granted_manifests_with(window, Capability::UiToolbar)
             .into_iter()
             .flat_map(|(owner, m)| {
                 let pid = owner.id().to_owned();
@@ -1539,22 +1540,17 @@ impl PluginCenter {
                     })
                 })
             })
-            .collect();
-        items.sort_by(|a, b| (&a.plugin_id, &a.command_id).cmp(&(&b.plugin_id, &b.command_id)));
-        items
+            .collect()
     }
 
     pub(in crate::ui) fn status_badges(&self, window: ProfileMode) -> Vec<PluginStatusBadge> {
-        let mut badges: Vec<_> = self
-            .granted_manifests_with(window, Capability::UiStatus)
+        self.granted_manifests_with(window, Capability::UiStatus)
             .into_iter()
             .map(|(owner, m)| PluginStatusBadge {
                 plugin_id: owner.id().to_owned(),
                 label: sanitize_label(Some(&m.name), 24).unwrap_or_else(|| owner.id().to_owned()),
             })
-            .collect();
-        badges.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
-        badges
+            .collect()
     }
 }
 

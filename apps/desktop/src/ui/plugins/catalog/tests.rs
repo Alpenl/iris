@@ -339,6 +339,62 @@ fn plugin_themes_toolbar_and_status_badges_respect_mode_and_grants() {
     );
     assert!(center.toolbar_items(ProfileMode::Normal).is_empty());
     assert!(center.status_badges(ProfileMode::Normal).is_empty());
+
+    let mk = |id: &str, name: &str, cmds: &[(&str, &str)]| {
+        let list: Vec<_> = cmds
+            .iter()
+            .map(|(cid, title)| format!(r#"{{"id":"{cid}","title":"{title}"}}"#))
+            .collect();
+        format!(
+            r#"{{"id":"{id}","name":"{name}","version":"0.0.1","api_version":"0.0.9","protocol":2,"abi":2,"entry":"plugin.wasm","permissions":["ui_toolbar","ui_status"],"commands":[{}]}}"#,
+            list.join(",")
+        )
+    };
+    let mut ordered = PluginCenter::for_profile(ProfileMode::Normal);
+    ordered
+        .edit(|index, sessions| {
+            let exp = Instant::now() + Duration::from_secs(60);
+            for (win, manifest) in [
+                (
+                    1u64,
+                    mk("example.zeta", "Zeta", &[("z_cmd", "Z"), ("a_cmd", "A")]),
+                ),
+                (2u64, mk("example.alpha", "Alpha", &[("m_cmd", "M")])),
+            ] {
+                let owner = index.register(manifest.as_bytes()).unwrap();
+                let mut s = Session::enabled(owner.clone(), Scope::normal(1, win, 1, 1));
+                for cap in [Capability::UiToolbar, Capability::UiStatus] {
+                    s.grant(
+                        index,
+                        Requester::User,
+                        Access::local(cap, Requester::User, 1, 1),
+                        exp,
+                    )
+                    .unwrap();
+                }
+                sessions.push(s);
+            }
+        })
+        .unwrap();
+    let toolbar: Vec<_> = ordered
+        .toolbar_items(ProfileMode::Normal)
+        .into_iter()
+        .map(|it| (it.plugin_id, it.command_id))
+        .collect();
+    assert_eq!(
+        toolbar,
+        vec![
+            ("example.alpha".into(), "m_cmd".into()),
+            ("example.zeta".into(), "z_cmd".into()),
+            ("example.zeta".into(), "a_cmd".into()),
+        ]
+    );
+    let badges: Vec<_> = ordered
+        .status_badges(ProfileMode::Normal)
+        .into_iter()
+        .map(|b| b.plugin_id)
+        .collect();
+    assert_eq!(badges, vec!["example.alpha", "example.zeta"]);
 }
 
 #[test]
