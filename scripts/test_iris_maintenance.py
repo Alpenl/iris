@@ -613,6 +613,26 @@ class Replay(Repository):
         self.assertEqual(retried["escalations"], [])
         self.assertEqual(retried["roots"][0]["origin"], self.base)
 
+    def test_invalid_review_batch_does_not_commit_the_range_or_drop_valid_incidents(self):
+        head = self.commit({"README.md": "Updated tutorial.\n"})
+        self.policy["budget"] = budget("retro")
+        event = dict(root="bad-import", origin=self.base, revision=head, category="data",
+                     date="2026-12-30", owner="maintainer", receipt_sha256=sha("first"))
+        self.record = dict(runs=[], base=self.base, head=head, covered=[head], findings=[event])
+        # A missing batch, JSON null and empty maps/strings cannot stand in
+        # for a reviewed empty list. Replays must not duplicate the incident.
+        for i, record in enumerate((self.record, *(dict(self.record, proposals=v) for v in (None, {}, "")))):
+            with self.subTest(proposals=record.get("proposals", "missing")):
+                report = self.replay("retro", expected=1, record=record)
+                self.assertEqual(report["cursor"], self.base)
+                self.assertIn("rule-review", report["problems"])
+                self.assertEqual(report["escalations"], ["bad-import"] if i == 0 else [])
+                self.assertEqual(report["roots"][0]["count"], 1)
+        self.record.update(proposals=[], findings=[])
+        clean = self.replay("retro", expected=1)
+        self.assertEqual(clean["problems"], ["manual-resume"])
+        self.assertEqual(clean["roots"][0]["root"], "bad-import")
+
     def test_retrospective_picks_up_from_last_complete_range_even_after_an_interruption(self):
         bad = self.commit({"docs/GOVERNANCE.md": "This is a sensitive policy.\n"})
         good = self.commit({"crates/iris-core/src/player.rs": "fn value() -> bool { true }\n"})

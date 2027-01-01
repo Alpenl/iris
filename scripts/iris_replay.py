@@ -264,7 +264,11 @@ def retrospective(tree, data, previous, findings, allowed, problems):
 
     # A rejected proposal stops the cursor, but must not erase a valid incident.
     proposals = []
-    for proposal in data["proposals"]:
+    batch = data.get("proposals")
+    if not isinstance(batch, list):
+        problems.add("rule-review")
+        batch = []
+    for proposal in batch:
         try:
             proposals.append(review(proposal))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
