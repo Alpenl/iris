@@ -7,6 +7,7 @@ use iris_api::v2::{
 
 pub(super) const SLOTS: usize = 256;
 const MAX_MS: u64 = 7 * 86_400_000;
+const MIN_SPACING_MS: u64 = 2_000;
 
 pub(super) struct Curve {
     pub samples: [f32; SLOTS],
@@ -64,13 +65,20 @@ impl Curve {
                     sample.count as f32 + (sample.likes as f32).ln_1p();
             }
         }
-        if native.iter().any(|v| *v > 0.) {
-            return Ok(Some(Self::smooth(native, duration, false)));
-        }
-        Ok(comments
-            .iter()
-            .any(|v| *v > 0.)
-            .then(|| Self::smooth(comments, duration, true)))
+        let samples = if native.iter().any(|v| *v > 0.) {
+            Self::smooth(native, false)
+        } else if comments.iter().any(|v| *v > 0.) {
+            Self::smooth(comments, true)
+        } else {
+            return Ok(None);
+        };
+        let slots = std::array::from_fn::<_, SLOTS, _>(|i| {
+            let center = ((u128::from(duration) * (2 * i + 1) as u128 + SLOTS as u128)
+                / (2 * SLOTS) as u128) as u64;
+            (center.min(duration - 1), samples[i])
+        });
+        let peaks = peaks(&slots, duration, u64::MAX);
+        Ok(Some(Self { samples, peaks }))
     }
 
     /// RMS observations are host-owned, from the selected audio track and
@@ -83,21 +91,30 @@ impl Curve {
             return Err(ErrorCode::QuotaExceeded);
         }
         let mut levels = [0_f32; SLOTS];
+        let mut observed = Vec::with_capacity(samples.len());
         for &(position, db) in samples {
             if !db.is_finite() || position >= duration {
                 return Err(ErrorCode::RangeInvalid);
             }
             let value = ((db + 72.) / 72.).clamp(0., 1.);
+            observed.push((position, value));
             let level = &mut levels[slot(position, duration)];
             *level = level.max(value);
         }
-        Ok(levels
-            .iter()
-            .any(|v| *v > 0.)
-            .then(|| Self::smooth(levels, duration, false)))
+        if !levels.iter().any(|v| *v > 0.) {
+            return Ok(None);
+        }
+        // A whole excerpt may fit inside one display slot. Its center can be
+        // minutes outside the recording interval the user actually scanned.
+        observed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        observed.dedup_by_key(|p| p.0);
+        Ok(Some(Self {
+            samples: Self::smooth(levels, false),
+            peaks: peaks(&observed, duration, MIN_SPACING_MS),
+        }))
     }
 
-    fn smooth(levels: [f32; SLOTS], duration: u64, normalize: bool) -> Self {
+    fn smooth(levels: [f32; SLOTS], normalize: bool) -> [f32; SLOTS] {
         let mut samples = std::array::from_fn::<_, SLOTS, _>(|center| {
             let (mut sum, mut total) = (0., 0.);
             for (i, w) in [1., 2., 3., 2., 1.].into_iter().enumerate() {
@@ -119,31 +136,35 @@ impl Curve {
                 }
             }
         }
-        let peaks = peaks(&samples, duration);
-        Self { samples, peaks }
+        samples
     }
 }
 
-fn peaks(samples: &[f32; SLOTS], duration: u64) -> Vec<u64> {
-    let low = samples.iter().copied().fold(f32::INFINITY, f32::min);
-    let high = samples.iter().copied().fold(0., f32::max);
+fn peaks(points: &[(u64, f32)], duration: u64, max_gap: u64) -> Vec<u64> {
+    // Widely spaced RMS probes are independent observations. Within a
+    // continuous excerpt use its own floor, excluding unscanned regions.
+    let gap = |i: usize| points[i].0 - points[i - 1].0 > max_gap;
+    let low = if points.len() == 1 || (1..points.len()).any(gap) {
+        0.
+    } else {
+        points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min)
+    };
+    let high = points.iter().map(|p| p.1).fold(0., f32::max);
     if high - low < 0.02 {
         return Vec::new();
     }
-    let mut candidates: Vec<_> = (0..SLOTS)
+    let mut candidates: Vec<_> = (0..points.len())
         .filter(|&i| {
-            samples[i] >= low + 0.45 * (high - low)
-                && (i == 0 || samples[i] > samples[i - 1])
-                && (i + 1 == SLOTS || samples[i] >= samples[i + 1])
+            points[i].1 >= low + 0.45 * (high - low)
+                && (i == 0 || gap(i) || points[i].1 > points[i - 1].1)
+                && (i + 1 == points.len() || gap(i + 1) || points[i].1 >= points[i + 1].1)
         })
         .collect();
-    candidates.sort_by(|&a, &b| samples[b].total_cmp(&samples[a]));
+    candidates.sort_by(|&a, &b| points[b].1.total_cmp(&points[a].1));
     let mut times = Vec::<u64>::new();
-    let distance = (duration / 8).clamp(2000, 24000);
+    let distance = (duration / 8).clamp(MIN_SPACING_MS, 24_000);
     for i in candidates {
-        let center = ((u128::from(duration) * (2 * i + 1) as u128 + SLOTS as u128)
-            / (2 * SLOTS) as u128) as u64;
-        let center = center.min(duration.saturating_sub(1));
+        let center = points[i].0;
         if times.iter().all(|t| t.abs_diff(center) >= distance) {
             times.push(center);
             if times.len() == 10 {
@@ -208,6 +229,21 @@ mod tests {
                 .peaks
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn one_short_excerpt_in_a_long_recording_uses_measured_times_not_display_bins() {
+        let excerpt = [(5_500, -18.), (4_037, -6.), (4_037, -42.), (3_000, -70.)];
+        let curve = Curve::audio(86_400_000, &excerpt).unwrap().unwrap();
+        assert_eq!(curve.peaks, [4_037]);
+        assert!(curve.samples[0] > 0.);
+    }
+
+    #[test]
+    fn a_continuous_flat_excerpt_has_no_peak_at_the_boundary_of_unobserved_audio() {
+        let excerpt: Vec<_> = (0..256).map(|i| (70_000 + i * 58, -12.)).collect();
+        let curve = Curve::audio(7_200_000, &excerpt).unwrap().unwrap();
+        assert!(curve.peaks.is_empty());
     }
 
     #[test]

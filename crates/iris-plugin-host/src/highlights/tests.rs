@@ -303,6 +303,49 @@ fn read_only_seek_surface_never_starts_or_rebinds_a_plugin() {
 }
 
 #[test]
+fn audio_navigation_and_note_links_use_the_same_observed_peak_in_a_long_recording() {
+    let mut index = ManifestIndex::default();
+    let reg = index.register(PLUGIN).unwrap();
+    let mut session = Session::enabled(reg.clone(), SCOPE);
+    let mut host = setup(&index, &reg, &mut session, 1);
+    let mut h = Highlights::default();
+    let scene = Scene {
+        duration_ms: 86_400_000,
+        ..scene()
+    };
+    let event = invoke(&mut host, Capability::ReadMediaAudio);
+    h.levels(
+        &mut host,
+        event,
+        scene,
+        &[(4000, -54.), (4037, -6.), (4075, -70.)],
+    )
+    .unwrap();
+    let event = invoke(&mut host, Capability::ControlPlayback);
+    let mut actions = Vec::new();
+    assert_eq!(
+        h.command(
+            &mut host,
+            event,
+            scene,
+            "next_highlight",
+            Clock::default(),
+            |action| {
+                actions.push(action);
+                true
+            }
+        ),
+        Ok(Playback::Jumped)
+    );
+    let (_, link) = h.nearest(&host, scene, 4500, &"a".repeat(64)).unwrap();
+    assert_eq!(link.position_ms, 4037);
+    assert_eq!(
+        actions,
+        [Action::Seek(Duration::from_millis(link.position_ms))]
+    );
+}
+
+#[test]
 fn rms_does_not_override_audience_data_or_restart_a_sequence_on_each_observation() {
     let mut index = ManifestIndex::default();
     let reg = index.register(PLUGIN).unwrap();
