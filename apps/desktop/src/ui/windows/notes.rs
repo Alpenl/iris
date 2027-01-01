@@ -722,7 +722,19 @@ impl Windows {
         };
         let (seat, original, generation) =
             (host.seat, host.view.entity_id(), host.open_gate.generation);
+        let selection = match seat {
+            Seat::Beside(player) => {
+                let Ok(view) = player.read(cx) else { return };
+                Some(view.tools.selection())
+            }
+            _ => None,
+        };
         Self::after_store(cx, move |stored, cx| {
+            // The same notes can still be docked behind a newly opened tab.
+            // Neither a success nor a refusal belongs to that new selection.
+            if selection.is_some_and(|tab| tab.upgrade().is_none()) {
+                return;
+            }
             if cx.global::<Self>().notes.as_ref().is_none_or(|host| {
                 host.view.entity_id() != original
                     || host.seat != seat
@@ -924,8 +936,9 @@ impl Desktop {
     pub(in crate::ui) fn close_notes(&self, cx: &mut Context<Self>) {
         if self.notes.docked() {
             let owner = cx.entity_id();
+            let selection = self.tools.selection();
             cx.defer(move |cx| {
-                if Windows::docked_for(owner, cx).is_some() {
+                if selection.upgrade().is_some() && Windows::docked_for(owner, cx).is_some() {
                     Windows::close_notes(cx);
                 }
             });

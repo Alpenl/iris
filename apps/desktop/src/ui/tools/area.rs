@@ -20,8 +20,8 @@ const ROW: f32 = 36.;
 const HOME_ROW: f32 = 48.;
 const GAP: f32 = 22.;
 const DOT: f32 = 6.;
-/// Room for the two buttons of a panel and the space before them.
-const ACTIONS: f32 = 84.;
+/// Space for a round action and a little clearance beside it.
+const ROUND_ACTION: f32 = 40.;
 /// Where every line of the column starts.
 pub(in crate::ui) const COLUMN_PAD: f32 = 20.;
 
@@ -116,10 +116,7 @@ impl Desktop {
             .text_color(t.text)
             .font_family(t.font_ui)
             .occlude()
-            .on_any_mouse_down(|_, _, cx| {
-                window_drag::keep_press();
-                cx.stop_propagation();
-            })
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .when(!self.tools.home, |el| {
                 el.child(self.column_head(a, window, cx))
@@ -141,6 +138,11 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    // The note editor owns text selection. Empty header space
+                    // and buttons still use the same drag as the title bar.
+                    .when(self.tools.shows(&Tab::Notes), |el| {
+                        el.on_any_mouse_down(|_, _, _| window_drag::keep_press())
+                    })
                     .children(body),
             )
             .when(beside, |el| el.child(self.tools_grip(seat, a, cx)))
@@ -245,8 +247,27 @@ impl Desktop {
             _ => None,
         };
         let apart = home.then(|| self.apart_button(a, cx)).flatten();
-        let spare =
-            scale * (actions.as_ref().map_or(0., |_| ACTIONS) + apart.as_ref().map_or(0., |_| 40.));
+        // Allow for the border, row padding and every gap on either side
+        // of the flexible drag region, including when it shrinks to zero.
+        let compact = f32::from(t.control_h_sm);
+        let round = ROUND_ACTION * scale;
+        let mut room = width - COLUMN_PAD - 12. - 1.;
+        let mut gaps = 1.;
+        if actions.is_some() {
+            room -= if home && front == Some(&Tab::Files) {
+                round
+            } else {
+                2. * compact + 4.
+            };
+            gaps += 1.;
+        }
+        if apart.is_some() {
+            room -= round;
+            gaps += 1.;
+        }
+        // At the largest text size the narrowest home column can require
+        // all three actions. Leave at least two glyphs before More.
+        let gap = ((room - 2. * f32::from(size) - 2. - compact) / (gaps + 1.)).clamp(4., GAP);
         let widths: Vec<f32> = tabs
             .iter()
             .map(|(name, tab)| {
@@ -258,12 +279,11 @@ impl Desktop {
                 f32::from(text_width(name, size, window)) + 2. + dot
             })
             .collect();
-        let fit = fitting(&widths, GAP, width - 2. * COLUMN_PAD - spare, 28. * scale);
+        let active = tabs.iter().position(|(_, tab)| Some(tab) == front)?;
+        let fit = fitting(&widths, active, gap, room - gaps * gap, compact);
         // The tab in view always has its place in the row.
-        if let Some(at) = tabs.iter().position(|(_, tab)| Some(tab) == front)
-            && at >= fit
-        {
-            let chosen = tabs.remove(at);
+        if active >= fit {
+            let chosen = tabs.remove(active);
             tabs.insert(fit - 1, chosen);
         }
         let hidden: Vec<Tab> = tabs.drain(fit..).map(|(_, tab)| tab).collect();
@@ -303,7 +323,7 @@ impl Desktop {
                 .pr(px(12.))
                 .flex()
                 .items_center()
-                .gap(px(GAP))
+                .gap(px(gap))
                 .children(
                     tabs.into_iter()
                         .filter_map(|(name, tab)| self.tools_tab(name, tab, size, a, cx)),
@@ -343,7 +363,8 @@ impl Desktop {
         .when(news, |el| {
             el.aria_description(a.label("有新内容", "Something new"))
         })
-        .flex_none()
+        .min_w_0()
+        .flex_shrink_1()
         .max_w_full()
         .h_full()
         .flex()

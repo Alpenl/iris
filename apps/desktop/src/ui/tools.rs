@@ -85,6 +85,10 @@ impl Tools {
         self.front() == Some(tab)
     }
 
+    pub(super) fn selection(&self) -> std::rc::Weak<Tab> {
+        self.layout.selection()
+    }
+
     /// Where the column stands, or `None` while it is closed.
     pub(super) fn seat(&self, window: &Window) -> Option<Seat> {
         let view = window.viewport_size();
@@ -205,8 +209,8 @@ impl Desktop {
             }
         }
         tools.layout.sync(tabs);
-        if tools.open {
-            tools.layout.read();
+        if let Some(front) = tools.front().cloned() {
+            tools.layout.read(&front);
         } else {
             tools.width.cancel();
             tools.menu = None;
@@ -249,13 +253,16 @@ impl Desktop {
         let was = self.tools.seat(window);
         self.tools.release();
         let focused = self.tools_focused(window, cx);
+        let previous = self.tools.front().cloned();
         self.sync_tools(window, cx);
         if !self.tools.open {
             self.fit_column(was, window, cx);
         }
-        // A closed plugin panel takes its focused control along.
-        if (focused || window.focused(cx).is_none()) && !self.modal_open() {
-            window.focus(&self.focus, cx);
+        // Unmounting a background panel must not interrupt the editor.
+        let lost =
+            focused && (self.tools.front().is_none() || self.tools.front() != previous.as_ref());
+        if (lost || window.focused(cx).is_none()) && !self.modal_open() {
+            self.focus_tools(window, cx);
         }
         cx.notify();
     }
@@ -278,10 +285,14 @@ impl Desktop {
         if self.notes.docked() {
             return self.close_notes(cx);
         }
+        let focused = self.tools_focused(window, cx);
         let was = self.tools.seat(window);
         self.tools.fold(window);
         self.sync_tools(window, cx);
         self.fit_column(was, window, cx);
+        if focused && !self.at_home() && !self.modal_open() {
+            window.focus(&self.tools.trigger, cx);
+        }
         cx.notify();
     }
 
@@ -292,8 +303,18 @@ impl Desktop {
             return self.bring_notes(window, cx);
         }
         self.open_tab(tab, window, cx);
-        if *tab == Tab::Files {
-            self.focus_gallery_list(window, cx);
+        self.focus_tools(window, cx);
+    }
+
+    fn focus_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tools.front() {
+            Some(Tab::Files) => self.focus_gallery_list(window, cx),
+            Some(tab) => {
+                if let Some(handle) = self.tools.handles.get(tab) {
+                    window.focus(handle, cx);
+                }
+            }
+            None => window.focus(&self.tools.trigger, cx),
         }
     }
 
