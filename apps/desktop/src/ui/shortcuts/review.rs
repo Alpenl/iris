@@ -1,8 +1,26 @@
 //! Consent is bound to a Keymap preview, including displaced shortcuts.
-use super::catalog::{content_label, scheme_name};
 use crate::ui::kit::{self, Appearance};
 use gpui::{Div, div, prelude::*, px, relative};
 use iris_app::shortcuts::{Blocker, Command, Content, GestureAction, Keymap, Preview, Scheme};
+
+pub(in crate::ui) fn content_label(content: Content, a: Appearance) -> &'static str {
+    match content {
+        Content::Video => a.label("视频", "Video"),
+        Content::Audio => a.label("音频", "Audio"),
+        Content::Image => a.label("图片", "Photo"),
+        Content::Document => a.label("文档", "Document"),
+        Content::Idle => a.label("空窗", "Idle"),
+    }
+}
+
+pub(in crate::ui) fn scheme_name(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Iris => "Iris",
+        Scheme::Mpv => "mpv",
+        Scheme::PotPlayer => "PotPlayer",
+        Scheme::Iina => "IINA",
+    }
+}
 
 /// What a proposed keymap changes. The prompt draws it, and assistive
 /// technology reads the same facts as text.

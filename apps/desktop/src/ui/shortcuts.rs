@@ -4,6 +4,7 @@ mod dispatch;
 mod hints;
 mod pointer;
 mod profile;
+mod review;
 pub(in crate::ui) use profile::{
     GestureRows, gesture_rows, recorded_gestures, restore_keyboard, save_keyboard,
     validate_keyboard,
@@ -19,6 +20,7 @@ use iris_app::{
     shortcuts::{Command, Content, Focus},
 };
 pub use profile::{FileError, export_for_json, export_json, preview_for_json, preview_json};
+pub(in crate::ui) use review::{Review, content_label, scheme_name};
 
 impl Desktop {
     /// AccessKit Windows exposes the description as UIA FullDescription.

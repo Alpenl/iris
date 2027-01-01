@@ -5,6 +5,7 @@ use crate::ui::kit::Appearance;
 pub(super) use crate::ui::settings::catalog::{QueryTerm, QueryTerms};
 #[cfg(test)]
 use crate::ui::settings::catalog::{contains_ci as contains_ascii_ci, highlight_range_utf8};
+use crate::ui::shortcuts::{content_label, scheme_name};
 use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
 use crate::ui::windows::ReferenceMode;
 use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Group, Keymap, Scheme};
@@ -164,38 +165,6 @@ impl Candidate {
     }
 }
 
-fn content_names(content: Content) -> (&'static str, &'static str) {
-    match content {
-        Content::Video => ("视频", "Video"),
-        Content::Audio => ("音频", "Audio"),
-        Content::Image => ("图片", "Photo"),
-        Content::Document => ("文档", "Document"),
-        Content::Idle => ("空窗", "Idle"),
-    }
-}
-
-pub(super) fn content_name(content: Content) -> &'static str {
-    content_names(content).0
-}
-
-pub(super) fn content_label(content: Content, a: Appearance) -> &'static str {
-    let (zh, en) = content_names(content);
-    a.label(zh, en)
-}
-
-fn content_en(content: Content) -> &'static str {
-    content_names(content).1
-}
-
-pub(super) fn scheme_name(scheme: Scheme) -> &'static str {
-    match scheme {
-        Scheme::Iris => "Iris",
-        Scheme::Mpv => "mpv",
-        Scheme::PotPlayer => "PotPlayer",
-        Scheme::Iina => "IINA",
-    }
-}
-
 impl Page {
     fn static_info(self) -> Option<(&'static str, &'static str, &'static str)> {
         macro_rules! pages {
@@ -225,8 +194,8 @@ impl Page {
             return Cow::Borrowed(a.label(zh, en));
         }
         Cow::Owned(match self {
-            Self::Keys(c) if a.english() => format!("{} shortcuts", content_en(c)),
-            Self::Keys(c) => format!("{}快捷键", content_name(c)),
+            Self::Keys(c) if a.english() => format!("{} shortcuts", content_label(c, a)),
+            Self::Keys(c) => format!("{}快捷键", content_label(c, a)),
             Self::Gesture(scope, g) => {
                 format!("{} · {}", content_label(scope, a), a.label(g.zh(), g.en()))
             }
@@ -369,9 +338,9 @@ fn static_item_hint(
         }
         Item::Page(Page::Schemes) => Cow::Borrowed(scheme_name(map.scheme())),
         Item::Import(Some(scope)) | Item::Export(Some(scope)) => Cow::Owned(if a.english() {
-            format!("{} only", content_en(scope))
+            format!("{} only", content_label(scope, a))
         } else {
-            format!("仅{}", content_name(scope))
+            format!("仅{}", content_label(scope, a))
         }),
         Item::Maintenance(topic) => Cow::Borrowed(topic.hint(a.english())),
         Item::Reference(ReferenceMode::Play) => Cow::Borrowed(a.label(

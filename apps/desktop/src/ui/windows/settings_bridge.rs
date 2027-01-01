@@ -182,15 +182,6 @@ fn content_id(content: Content) -> &'static str {
     content_meta(content).0
 }
 
-fn scheme_label(scheme: Scheme) -> &'static str {
-    match scheme {
-        Scheme::Iris => "Iris",
-        Scheme::Mpv => "mpv",
-        Scheme::PotPlayer => "PotPlayer",
-        Scheme::Iina => "IINA",
-    }
-}
-
 fn content_from_id(id: &str) -> Option<Content> {
     Content::ALL.into_iter().find(|&c| content_id(c) == id)
 }
@@ -386,7 +377,7 @@ fn build_shortcuts_snapshot(
     let schemes = Scheme::ALL
         .into_iter()
         .map(|s| {
-            let n = scheme_label(s);
+            let n = shortcuts::scheme_name(s);
             (s.id().into(), n.into(), n.into())
         })
         .collect();

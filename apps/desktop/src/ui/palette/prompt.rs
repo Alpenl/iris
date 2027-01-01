@@ -1,7 +1,8 @@
 //! Switching, recording, disabling and resetting all require an explicit
 //! confirmation. Never apply the first row of a review on Return in search.
-use super::{Bookmark, Desktop, Item, Page, bindings::Review};
+use super::{Bookmark, Desktop, Item, Page};
 use crate::ui::kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, command_button};
+use crate::ui::shortcuts::Review;
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle, Window, div,
     prelude::*, px, relative, rgba,

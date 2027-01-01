@@ -1,6 +1,5 @@
 //! A window-owned command surface. Focus handles identify mounted controls.
 //! Search results never carry executable callbacks or saved player state.
-pub(in crate::ui) mod bindings;
 mod catalog;
 mod color;
 mod decode;

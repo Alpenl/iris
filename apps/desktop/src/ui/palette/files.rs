@@ -1,12 +1,11 @@
 //! The picker is the only source of filesystem grants. Never put paths in
 //! palette history, errors, settings or exported bindings.
-use super::bindings::Review;
 use super::{
     Desktop,
     prompt::{Intent, Transfer},
 };
 use crate::ui::shortcuts::{
-    FileError, export_for_json, export_json, preview_for_json, preview_json,
+    FileError, Review, content_label, export_for_json, export_json, preview_for_json, preview_json,
 };
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::shortcuts::{Content, Error, Keymap, Preview};
@@ -79,9 +78,9 @@ pub(super) fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearan
     match scope {
         Some(content) if a.english() => format!(
             "This import replaces shortcuts and gestures for {} only.",
-            super::catalog::content_label(content, a)
+            content_label(content, a)
         ),
-        Some(content) => format!("导入将替换{}快捷键和手势。", super::catalog::content_label(content, a)),
+        Some(content) => format!("导入将替换{}快捷键和手势。", content_label(content, a)),
         None => a
             .label(
                 "完整导入将替换本窗口全部快捷键和手势，包括单独调整的内容类别。",

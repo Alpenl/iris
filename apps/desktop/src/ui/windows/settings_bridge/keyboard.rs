@@ -228,9 +228,7 @@ pub(super) fn propose(
     } else {
         note
     };
-    let text =
-        crate::ui::palette::bindings::Review::new(local.unwrap_or(&view.keymap), &preview, note, a)
-            .text(a);
+    let text = shortcuts::Review::new(local.unwrap_or(&view.keymap), &preview, note, a).text(a);
     if let Some(state) = editor(cx) {
         state.stage(text.into(), preview);
     }
