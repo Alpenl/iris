@@ -162,7 +162,7 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
 }
 
 fn create_private_directory(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = &mut std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
