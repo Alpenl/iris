@@ -1,23 +1,17 @@
 //! The ordinary desktop review path, with temporary approval for the exact
 //! embedded bytes. The window and media identities are isolated test inputs.
 use super::super::{Bound, ContextKey, PluginCenter, Purpose, Review, Started};
-use crate::ui::plugins::Filters;
+use crate::ui::plugins::{Filters, test_package::authority};
 use futures::executor::block_on;
 use gpui::EntityId;
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{
     Capability, ProfileMode,
-    catalog::{
-        LocalTrust,
-        bundled::{Bundled, Package},
-    },
+    catalog::{LocalTrust, bundled::Bundled},
     grants::Scope,
-    install::{InstallError, InstallStore},
+    install::InstallStore,
     runner::OverlayNode,
 };
-
-#[path = "../../../../../../../crates/iris-plugin-host/tests/support/distribution.rs"]
-mod authority;
 
 #[test]
 fn installed_overlay_reuses_only_the_mounted_approval_and_rejects_late_results() {

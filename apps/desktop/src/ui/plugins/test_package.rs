@@ -3,8 +3,8 @@ use super::{Filters, PluginCenter};
 use iris_base::{rt::CancelToken, text::hex_encode};
 use iris_plugin_host::{
     ProfileMode,
-    catalog::{LocalApproval, LocalTrust},
-    install::InstallStore,
+    catalog::{LocalApproval, LocalTrust, bundled::Package},
+    install::{InstallError, InstallStore},
     manifest::Registration,
 };
 use std::{
@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+
+#[path = "../../../../../crates/iris-plugin-host/tests/support/distribution.rs"]
+pub(super) mod authority;
 
 pub(in crate::ui) const KEY: (u64, u64) = (17, 23);
 

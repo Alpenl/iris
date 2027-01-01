@@ -107,9 +107,6 @@ fn cancellation_and_catalog_failures_never_show_partial_success() {
     }
 }
 
-#[path = "../../../../../../../crates/iris-plugin-host/tests/support/distribution.rs"]
-mod authority;
-
 #[test]
 fn ordinary_delivery_requires_separate_install_activation_and_grant_then_respects_revocation() {
     use super::super::{
@@ -120,6 +117,7 @@ fn ordinary_delivery_requires_separate_install_activation_and_grant_then_respect
     use crate::ui::plugins::{
         Change, Status,
         catalog::{Lease, Purpose},
+        test_package::authority,
     };
     use iris_data::Profile;
     use iris_plugin_host::{
