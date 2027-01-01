@@ -54,6 +54,8 @@ python3 -B scripts/release/package.py --next-dev \
 
 在上文的 `rebuild.py --build` 命令中追加 `--dev-build "$OUT/dev-build.json" --dev-build-sha256 "$DEV_BUILD_SHA256"`，使用独立保存的回执摘要，另行核实同一修订的源码归档。复建脚本会比对源码清单、工具链、原始宿主架构与 SDK 摘要，按原 Dev 构建号和提交编译，再比较两个程序在重定位前的 SHA-256。原生构建输出在 `target/release/`。差异会导致命令失败，保留文件供复核。这份回执不授予签名、自动更新或发布权限。
 
+Next Dev 的初次编译和归档复建都从 Cargo 实际解析的清单确定路径。写入程序的源码位置统一使用 `/iris`，生成文件使用 `/iris/target`，依赖使用 `/cargo/deps/名称-版本`。这些是编译器记录的路径，无需创建同名目录。复验时分别选用不同的源码位置与构建目录，比较两个程序的完整字节，保留实际使用的 SDK 和系统工具版本。
+
 ## 如何判定
 
 在第二个独立干净环境再运行一次。分别保存工具及系统 SDK 的版本、获取来源、许可与摘要，比较两次 `target/<Rust 目标>/release/` 下的程序与原构建的 `unsigned/` 文件。逐项解释路径、时间戳、调试信息及链接顺序引起的差异。缺失构建输入、来源不明或差异无法解释时停止交付。
@@ -62,6 +64,23 @@ python3 -B scripts/release/package.py --next-dev \
 
 从解包后的 `source/` 目录运行 `python3 -E -S -B scripts/test_next_install.py`，可用临时样本核对独立装配、目录和模板。使用另行核实的同修订 CLI 运行 `iris-cli check --sdk-reference tests/fixtures/sdk`，可回放 0.0.3、0.0.9 和 0.0.10 的 JSON 样例。生成页面和工程文档不在这组样本中，`tools/cli/sdk_reference.py` 的完整文档比对需在原修订的全仓检出中执行。
 
-在还原的 `source/` 目录下可以运行 `python3 -E -S -B scripts/official_packages.py prepare ../frozen`，再用同一工具的 `verify ../frozen` 核对两份原始内置包。另行核对六个候选时，使用 `verify-candidates 目录 --index-sha256 独立保存的摘要`。归档保留 WebDAV 脚本和声明、四份待选插件工程与 `crates/iris-plugin-host/examples/distribution.rs`。候选检查不授予安装权限。
+核对两份原始内置包时，从本次复建的输出根目录（如 `cold-1/`）运行以下命令。用尚不存在的 `frozen` 目录保存副本，与 `source/` 分开。工具会拒绝含 `..` 的路径和重定向目录。
+
+```sh
+python3 -E -S -B source/scripts/official_packages.py prepare frozen
+python3 -E -S -B source/scripts/official_packages.py verify frozen
+```
+
+核对两次报告的 `static_archives`、`index_sha256` 和 `source_sha256`。两份内置包完整时，缺少正式签批仍会显示 `readiness: blocked`。另行核对六个候选时，使用 `verify-candidates 目录 --index-sha256 独立保存的摘要`。归档保留 WebDAV 脚本和声明、四份待选插件工程与 `crates/iris-plugin-host/examples/distribution.rs`。候选检查不授予安装权限。
+
+还可在同一输出根目录下复验源码是否足以运行插件测试。以下 POSIX 示例接在 `--metadata` 后执行，沿用本次新建的 Cargo 主目录和目标目录。在 `source/` 内运行测试，确保它们能读到示例的实际清单、脚本和资源。缺一份示例或依赖时应先修正归档输入，不能从工作检出拷贝补齐。
+
+```sh
+(
+  export CARGO_HOME="$PWD/cargo-home" CARGO_TARGET_DIR="$PWD/target"
+  export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
+  cd source && cargo test --frozen -p iris-plugin-host --test bundled_runtime
+)
+```
 
 只有在专用测试系统上才能运行原有 `scripts/check-windows-installer.py` 的安装、重装和卸载检查。macOS 磁盘映像、平台签名、公证、真实媒体播放及 Next 的独立安装身份须分别验证。缺少外部工具、样片、来源、版本、摘要或实际复测记录时，保留缺项，不得宣称完整离线复测、逐字节复现或正式验收通过。
