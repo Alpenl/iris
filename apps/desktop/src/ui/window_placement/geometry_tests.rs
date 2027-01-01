@@ -124,6 +124,40 @@ fn equal_local_bounds_are_not_evidence_of_a_specific_fullscreen_display() {
 }
 
 #[test]
+fn a_repeated_display_key_cannot_claim_the_first_screen() {
+    for key in [[0; 16], [3; 16]] {
+        let first = Screen::new(Some(key), MAIN.work);
+        let other = Screen::new(Some(key), MAIN.work);
+        for mode in [Mode::Fullscreen, Mode::Maximized] {
+            let previous = saved(DESK, other, mode);
+            let (index, restored) = restore(Some(previous), &[first, other], DEFAULT, MIN).unwrap();
+            assert_eq!(index, 0);
+            assert_eq!(restored.mode, Mode::Windowed);
+            assert_eq!(restored.normal, DESK);
+        }
+    }
+}
+
+#[test]
+fn a_nil_uuid_does_not_override_the_old_position_when_a_display_is_removed() {
+    let main = Screen::new(Some([0; 16]), MAIN.work);
+    let side = Screen::new(Some([0; 16]), SIDE.work);
+    assert!(main.uuid.is_none() && side.uuid.is_none());
+    let previous = saved(SIDE_NORMAL, side, Mode::Fullscreen);
+    assert_eq!(
+        restore(Some(previous), &[main, side], DEFAULT, MIN),
+        Some((1, previous))
+    );
+    let (index, restored) = restore(Some(previous), &[main], DEFAULT, MIN).unwrap();
+    assert_eq!(index, 0);
+    assert_eq!(restored.mode, Mode::Windowed);
+    assert_eq!(
+        restored.normal,
+        MAIN.work.centered((SIDE_NORMAL.w, SIDE_NORMAL.h))
+    );
+}
+
+#[test]
 fn partially_visible_is_clamped_and_small_work_area_wins_over_minimum() {
     let raw = Rect::new(1210., -20., 720., 600.);
     assert_eq!(

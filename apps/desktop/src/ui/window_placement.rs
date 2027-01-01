@@ -36,10 +36,10 @@ fn bounds(r: Rect) -> Bounds<Pixels> {
 }
 
 fn screen(display: &dyn PlatformDisplay) -> Screen {
-    Screen {
-        uuid: display.uuid().ok().map(|id| *id.as_bytes()),
-        work: rect(display.visible_bounds()),
-    }
+    Screen::new(
+        display.uuid().ok().map(|id| *id.as_bytes()),
+        rect(display.visible_bounds()),
+    )
 }
 
 fn displays(cx: &App) -> Vec<Rc<dyn PlatformDisplay>> {

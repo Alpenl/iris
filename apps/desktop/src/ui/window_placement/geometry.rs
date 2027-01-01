@@ -160,6 +160,17 @@ pub struct Screen {
     pub work: Rect,
 }
 
+impl Screen {
+    pub fn new(uuid: Option<DisplayKey>, work: Rect) -> Self {
+        // GPUI 0.3's X11 backend returns the nil UUID for every X screen.
+        // It cannot identify a display after hot-plug or across launches.
+        Self {
+            uuid: uuid.filter(|key| *key != [0; 16]),
+            work,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Windowed,
@@ -185,20 +196,20 @@ pub fn restore(
     let primary = screens.iter().position(|screen| screen.work.valid())?;
     let valid = saved.filter(|s| s.normal.valid());
     let matched = valid.and_then(|s| {
-        if let Some(uuid) = s.display {
-            return screens
-                .iter()
-                .position(|d| d.work.valid() && d.uuid == Some(uuid));
-        }
-        if s.mode != Mode::Windowed {
-            // A sliver may survive unplugging a screen, and displays using
-            // local coordinates can overlap. Require a unique former center.
+        if s.display.is_some() || s.mode != Mode::Windowed {
+            // Repeated display keys cannot select a unique monitor. Without
+            // one, a sliver can remain after unplugging another screen, and
+            // displays using local coordinates can overlap.
             let (x, y) = s.normal.center();
             let mut candidates = screens.iter().enumerate().filter(|(_, d)| {
                 let work = d.work;
-                work.valid()
-                    && (work.x..work.x + work.w).contains(&x)
-                    && (work.y..work.y + work.h).contains(&y)
+                if !work.valid() {
+                    return false;
+                }
+                if let Some(id) = s.display {
+                    return d.uuid == Some(id);
+                }
+                (work.x..work.x + work.w).contains(&x) && (work.y..work.y + work.h).contains(&y)
             });
             let (index, _) = candidates.next()?;
             return candidates.next().is_none().then_some(index);
