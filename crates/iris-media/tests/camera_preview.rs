@@ -199,6 +199,23 @@ fn a_broken_cr2_directory_chain_does_not_turn_the_thumbnail_into_a_tiff() {
 }
 
 #[test]
+fn ordinary_tiff_pixels_before_the_first_directory_are_not_a_camera_header() {
+    let mut bytes = camera(b"Canon\0", true, true);
+    let next = 16 + 2 + 12 * 12;
+    bytes[next..next + 4].fill(0);
+    // TIFF permits its first strip immediately after the eight-byte header.
+    // The six RGB bytes end where IFD0 starts, before a CR2 header could fit.
+    bytes.copy_within(16..next + 4, 14);
+    bytes[4..8].copy_from_slice(&14u32.to_le_bytes());
+    bytes[8..14].copy_from_slice(b"CR\x02\0\x01\x02");
+    let strip = 14 + 2 + 7 * 12 + 8;
+    bytes[strip..strip + 4].copy_from_slice(&8u32.to_le_bytes());
+    bytes.truncate(768);
+    let (w, h, _) = thumbnail::decode_bytes(&bytes, &CancelToken::new()).unwrap();
+    assert_eq!((w, h), (1, 2));
+}
+
+#[test]
 fn a_single_reduced_tiff_with_no_secondary_directories_is_still_an_image() {
     let mut bytes = camera(b"Canon\0", true, true);
     bytes[8..16].fill(0);

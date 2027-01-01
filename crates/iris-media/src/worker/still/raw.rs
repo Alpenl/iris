@@ -3,7 +3,7 @@
 //! data or the ordinary TIFF thumbnail for JPEG markers.
 use super::{
     CancelToken, Error, MAX_METADATA, Pixels, Purpose, Reservation, jpeg_sized, pixel_count,
-    tiff::{TiffHeader, cr2_signature},
+    tiff::TiffHeader,
 };
 use std::{io::Cursor, ops::Range, path::Path};
 use tiff::{
@@ -63,10 +63,7 @@ pub(super) fn format(path: &Path) -> Option<RawFormat> {
         .find(|kind| ext.eq_ignore_ascii_case(kind.label()))
 }
 
-fn identified(root: &mut IfdDecoder<'_>, data: &[u8], format: RawFormat) -> Option<()> {
-    if (format == RawFormat::Cr2) != cr2_signature(data) {
-        return None;
-    }
+fn identified(root: &mut IfdDecoder<'_>, format: RawFormat) -> Option<()> {
     let brand = match format {
         RawFormat::Dng => return (four_bytes(root, DNG_VERSION)?[0] == 1).then_some(()),
         RawFormat::Cr2 => "Canon",
@@ -189,10 +186,10 @@ fn inspect(data: &[u8], format: RawFormat, stop: &CancelToken) -> Option<Preview
         return None;
     }
     let hdr = TiffHeader::parse(data)?;
-    let header = if format == RawFormat::Cr2 { 16 } else { 8 };
-    if hdr.first_ifd < header {
+    if (format == RawFormat::Cr2) != hdr.cr2 {
         return None;
     }
+    let header = if hdr.cr2 { 16 } else { 8 };
     let mut fields = Vec::new();
     let mut entries = vec![0..header, directory(data, hdr, hdr.first_ifd, &mut fields)?];
     let mut limits = Limits::default();
@@ -200,7 +197,7 @@ fn inspect(data: &[u8], format: RawFormat, stop: &CancelToken) -> Option<Preview
     limits.decoding_buffer_size = 64 * 1024;
     let mut decoder = Decoder::new(Cursor::new(data)).ok()?.with_limits(limits);
     let mut root = decoder.image_ifd();
-    identified(&mut root, data, format)?;
+    identified(&mut root, format)?;
     if root.get_tag_u32(NewSubfileType).ok()? != 1 {
         return None;
     }

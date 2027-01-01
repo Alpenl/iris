@@ -15,6 +15,7 @@ const MAX_IFD_ENTRIES: usize = 512;
 #[derive(Clone, Copy)]
 pub(in crate::worker::still) struct TiffHeader {
     little: bool,
+    pub(super) cr2: bool,
     pub(in crate::worker::still) first_ifd: usize,
 }
 
@@ -31,7 +32,11 @@ impl TiffHeader {
         } else {
             u32::from_be_bytes(raw_off)
         } as usize;
-        (first_ifd >= 8).then_some(Self { little, first_ifd })
+        (first_ifd >= 8).then_some(Self {
+            little,
+            first_ifd,
+            cr2: first_ifd >= 16 && data.get(8..12) == Some(b"CR\x02\0"),
+        })
     }
 
     #[inline]
@@ -62,10 +67,6 @@ pub(super) fn signature(data: &[u8]) -> bool {
     matches!(data.get(..4), Some(b"II*\0" | b"MM\0*"))
 }
 
-pub(super) fn cr2_signature(data: &[u8]) -> bool {
-    data.get(8..12) == Some(b"CR\x02\0")
-}
-
 pub(super) fn is_bigtiff(data: &[u8]) -> bool {
     matches!(data.get(..4), Some(b"II+\0" | b"MM\0+"))
 }
@@ -83,7 +84,7 @@ fn validate_ifd0(data: &[u8]) -> Result<(), Error> {
     let hdr = TiffHeader::parse(data).ok_or(Error::Open)?;
     // CR2 stores a separate sensor pointer in its header. A broken IFD
     // chain cannot establish that the first directory is a standalone TIFF.
-    if cr2_signature(data) {
+    if hdr.cr2 {
         return Err(Error::ImageUnsupported);
     }
     let bytes = data.get(hdr.first_ifd..).ok_or(Error::Open)?;
