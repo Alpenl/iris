@@ -32,6 +32,7 @@ class NextPreviewTests(unittest.TestCase):
             "schema": 1, "channel": "dev", "stage": "offline-unsigned", "release_eligible": False,
             "target": target, "build": 18, "version": self.version, "commit": self.commit,
             "artifacts": artifacts, "unsigned": {"iris": "2" * 64},
+            "rust_host": preview.HOSTS[target][1], "source_tree_sha256": "6" * 64,
             "assemblies": {form: {"startup_checked": True, "build_sha256": "3" * 64,
                                    "program_tree_sha256": "4" * 64} for form in preview.install.FORMS[target]},
             "sdk_manifest_sha256": None if target == "linux-x86_64" else "5" * 64,
@@ -44,7 +45,7 @@ class NextPreviewTests(unittest.TestCase):
         self.receipt.write_text(json.dumps(self.doc | changes), encoding="utf-8")
 
     def verify(self):
-        preview.verify(self.receipt.parent, self.target, self.commit, 18, self.version)
+        preview.verify(self.receipt.parent, self.target, self.commit, 18, self.version, "6" * 64)
 
     def test_every_native_target_and_both_container_types(self):
         self.assertEqual({entry["target"]: entry["runner"] for entry in preview.matrix()["include"]}, {
@@ -68,7 +69,8 @@ class NextPreviewTests(unittest.TestCase):
         for delta in ({"release_eligible": True}, {"channel": "preview"}, {"schema": True},
                       {"build": 19}, {"version": "0.0.66"}, {"commit": "a" * 40}, {"stage": "release"},
                       {"target": "windows-x86_64"}, {"appimage_runtime_sha256": "9" * 64},
-                      {"assemblies": {}}, {"sdk_manifest_sha256": "2" * 64}):
+                      {"assemblies": {}}, {"sdk_manifest_sha256": "2" * 64},
+                      {"source_tree_sha256": "1" * 64}, {"rust_host": "x86_64-pc-windows-msvc"}):
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 self.save(**delta)
                 self.verify()

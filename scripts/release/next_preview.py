@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Produce and independently read back native, unsigned Iris Next development packages."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -67,12 +68,20 @@ def build(output, target, commit, number, version):
         run(*args)
 
 
-def verify(folder, target, commit, number, version):
+def source_digest():
+    verifier = runpy.run_path(str(HERE / "verify_payload.py"))
+    inventory = verifier["source_manifest"](ROOT)
+    data = json.dumps(inventory, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify(folder, target, commit, number, version, source_sha256):
     """Only read the selected receipt and artifacts. Never execute a downloaded file."""
     require = install.require
     data = install.parse_evidence_json(install._small(folder / "dev-build.json"))
     expected = {"schema": 1, "stage": "offline-unsigned", "release_eligible": False, "channel": "dev",
-                "target": target, "version": version, "build": number, "commit": commit}
+                "target": target, "version": version, "build": number, "commit": commit,
+                "rust_host": HOSTS[target][1], "source_tree_sha256": source_sha256}
     require(isinstance(data, dict) and all(type(data.get(k)) is type(v) and data[k] == v
                                            for k, v in expected.items()), "unexpected development build identity")
     sdk = data.get("sdk_manifest_sha256")
@@ -124,7 +133,7 @@ def main():
     if args.command == "build":
         build(*inputs)
     else:
-        for name, record in sorted(verify(*inputs).items()):
+        for name, record in sorted(verify(*inputs, source_digest()).items()):
             print(record["sha256"], " " + name)
 
 
