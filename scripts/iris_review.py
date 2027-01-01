@@ -181,7 +181,7 @@ def preflight(args):
                 change_sha256=current["change_sha256"], integration_sha256=integrated["change_sha256"],
                 files=current["files"], integration_files=integrated["files"] if "integration-drift" in reasons else [],
                 scopes=sorted(scopes), reasons=sorted(reasons), risk=risk, plan=selected,
-                needs_ui=any(p.startswith("apps/desktop/src/ui/") for p in all_paths),
+                needs_ui=any(p.startswith("apps/desktop/src/") for p in all_paths),
                 next="owner-before-execution" if reasons else "isolated-validation", blocked=bool(reasons))
 
 
@@ -258,7 +258,10 @@ def attribution(root, source, record, preview, authors):
 def review(args, preview, record, policy, allowed):
     target = dict(repo=repository(args.repo), branch=args.branch, pr=args.pr, base=args.base, head=args.head,
                   integration=args.integration, queue=args.queue)
-    require(args.pr > 0 and args.branch and record["target"] == policy["target"] == target
+    require(set(record) == {"target", "change_sha256", "draft", "unresolved", "gaps", "performed_by", "authors",
+                            "patch", "regression", "reviews", "visual", "checks"}
+            and set(policy) == {"target", "erratum_sha256", "source", "queue_actor", "golden", "record_sha256"}
+            and args.pr > 0 and args.branch and record["target"] == policy["target"] == target
             and record["change_sha256"] == preview["change_sha256"], "stale target, patch or review")
     require(record["draft"] is False and type(record["unresolved"]) is int and record["unresolved"] == 0
             and record["gaps"] == [], "draft, unresolved review or verification gap")
@@ -268,7 +271,8 @@ def review(args, preview, record, policy, allowed):
     covered = set()
     for row in record["reviews"]:
         actor, scope = label(row["actor"]), label(row["scope"])
-        require(actor not in authors and actor != executor and DIGEST.fullmatch(row["sha256"])
+        require(set(row) == {"actor", "scope", "sha256"}
+                and actor not in authors and actor != executor and DIGEST.fullmatch(row["sha256"])
                 and (actor, scope, "review") in allowed and scope not in covered,
                 "self-review, duplicate, unscoped or expired reviewer")
         covered.add(scope)

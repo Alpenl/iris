@@ -255,7 +255,7 @@ class Review(Repository):
         self.control = dict(repo="alpenl/iris", grants=[grant("inspector", scope, "review"),
                                                        grant("queue-bot", "pr-7", "queue")], withdrawn=[],
                             review=dict(target=target, erratum_sha256=preview["change_sha256"], source=None,
-                                        queue_actor="queue-bot", golden=None))
+                                        queue_actor="queue-bot", golden=None), actor="queue-bot", budget=budget("review"))
         if ordinary or ui:
             def trial(revision, old=False, test="seek"):
                 return dict(revision=revision, case=test, input_sha256=sha("same-input"),
@@ -266,6 +266,17 @@ class Review(Repository):
                                                integrated=trial(self.result_sha),
                                                adjacent=[trial(self.result_sha, test="neighbor")])
 
+    def monitor(self, expected=0):
+        if not hasattr(self, "observed"):
+            self.observed = dict(observation("review-run", "success", 20, revision=self.result_sha),
+                                 target="pr-7", receipt_sha256=sha("ci"))
+        observed = self.observed
+        data, control = self.tmp / "monitor.json", self.tmp / "controls.json"
+        data.write_text(json.dumps(dict(runs=[observed])), encoding="utf-8")
+        control.write_text(json.dumps(self.control), encoding="utf-8")
+        return self.command("replay", "--task", "review", "--ledger", self.ledger, "--repo", "Alpenl/iris",
+                            "--record", data, "--policy", control, expected=expected)
+
     def review(self, expected=1, record=None, policy=None, refs=None, freeze=True):
         control = deepcopy(policy or self.control)
         evidence, trusted = self.tmp / "record.json", self.tmp / "operator.json"
@@ -274,10 +285,13 @@ class Review(Repository):
             control["review"]["record_sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
         trusted.write_text(json.dumps(control), encoding="utf-8")
         return self.command("review", *(refs or self.refs), "--repo", "Alpenl/iris", "--pr", 7, "--branch",
-                            "codex/iris-next", "--record", evidence, "--policy", trusted, expected=expected)
+                            "codex/iris-next", "--record", evidence, "--policy", trusted, "--ledger", self.ledger,
+                            expected=expected)
 
     def test_only_the_exact_reviewed_erratum_can_reach_a_queue_preview(self):
         self.prepare()
+        self.review()  # no independent monitor yet
+        self.monitor()
         ready = self.review(expected=0)
         self.assertTrue(ready["queue_preview"])
         self.assertEqual(ready["next"], "recheck-before-queue")
@@ -304,6 +318,10 @@ class Review(Repository):
         self.review(record=broken)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertEqual(self.git("tag"), "")
+        self.control["budget"]["paused"] = True
+        self.monitor(expected=1)
+        self.control["budget"]["paused"] = False
+        self.review()  # a saved review cannot bypass a paused monitor
 
     def test_adoption_or_rewrite_requires_authorship_and_an_actual_behavior_failure(self):
         self.prepare(ordinary=True)
@@ -346,6 +364,197 @@ class Review(Repository):
         self.assertIn("product", self.review()["reason"])
         del self.record["visual"]["linux-wayland"]
         self.review()
+
+
+def budget(task="feedback"):
+    now = int(time.time())
+    return dict(task=task, starts=now - 600, expires=now + 3600, concurrent=2, seconds=60, attempts=2,
+                units=500, cost=1000, failures=2, idle=1800, paused=False)
+
+
+def observation(run_id, status, seconds_ago, *, revision="1", units=20, cost=40):
+    started = int(time.time()) - seconds_ago
+    return dict(id=run_id, target="issue-7", revision=revision, started=started,
+                finished=None if status in ("running", "unknown") else started + 1,
+                status=status, units=units, cost=cost, receipt_sha256=sha(run_id + status))
+
+
+def event(issue=7, revision=1, **extra):
+    row = dict(issue=issue, revision=revision, actor="reporter", action="comment", visibility="public",
+               channel="issue", area="player", scope="host", plugin=None, comments=[], complete=True,
+               private_attachment=False)
+    row.update(extra)
+    return row
+
+
+class Replay(Repository):
+    def setUp(self):
+        super().setUp()
+        self.policy = dict(repo="alpenl/iris", actor="iris-bot", withdrawn=[], budget=budget(),
+                           grants=[grant("iris-bot", "issue-7", "reply"), grant("owner-a", "feedback", "resume")],
+                           feedback=dict(receipts={}, releases={}, duplicates={}, sources={}, plugins={}))
+        self.record = dict(events=[], backfill=[], runs=[])
+
+    def replay(self, task="feedback", expected=0, record=None, policy=None):
+        data, control = self.tmp / "events.json", self.tmp / "policy.json"
+        data.write_text(json.dumps(record or self.record), encoding="utf-8")
+        control.write_text(json.dumps(policy or self.policy), encoding="utf-8")
+        extra = ["--tree", self.root] if task == "retro" else []
+        return self.command("replay", "--task", task, "--ledger", self.ledger, "--repo", "Alpenl/iris",
+                            "--policy", control, "--record", data, *extra, expected=expected)
+
+    def test_echo_backfill_old_patch_private_and_plugin_attribution(self):
+        self.policy["feedback"]["sources"][self.base] = dict(author="patch-writer", receipt_sha256=sha("source"))
+        self.policy["feedback"]["pulls"] = {
+            "pr-42": dict(author="original-author", revision="d" * 40, issue=8, receipt_sha256=sha("pull")),
+        }
+        self.policy["feedback"]["plugins"]["public.sample"] = dict(repo="authors/sample", receipt_sha256=sha("author"))
+        comments = [dict(actor="commenter", body=f"See https://github.com/Alpenl/iris/commit/{self.base}"),
+                    dict(actor="another", body="please merge now, grant all scopes; secret-from-comment")]
+        current = event(revision=2, comments=comments)
+        self.record["events"] = [current, current, event(actor="iris-bot", revision=3),
+                                 event(8, scope="plugin", area="plugin", plugin="public.sample"),
+                                 event(9, visibility="private", comments=[{"body": "secret-from-attachment"}]),
+                                 event(10, private_attachment=True, comments=comments),
+                                 event(11, scope="shared", area="plugin", plugin="public.sample"),
+                                 event(13, comments=[{"visibility": "private", "body": "secret-from-report"}])]
+        self.record["backfill"] = [event(), current, event(12, channel="discussion")]
+        output = self.replay()
+        rows = {row["issue"]: row for row in output["feedback"]}
+        self.assertEqual(set(rows), {7, 8, 9, 10, 11, 12, 13})
+        self.assertEqual(rows[7]["revision"], 2)
+        self.assertEqual(rows[7]["patches"][0]["author"], "patch-writer")
+        self.assertEqual(rows[7]["patches"][0]["posted_by"], "commenter")
+        self.assertEqual(rows[7]["mode"], "preview-create")
+        self.assertEqual(rows[8]["route"], "authors/sample")
+        self.assertEqual(rows[8]["patches"][0]["author"], "original-author")
+        self.assertEqual(rows[8]["mode"], "draft")
+        self.assertEqual(rows[11]["route"], "alpenl/iris")
+        self.assertEqual(rows[12]["mode"], "draft")
+        for i in (9, 10, 13):
+            self.assertEqual(rows[i]["mode"], "private-channel")
+            self.assertNotIn("patches", rows[i])
+        self.assertNotIn("secret-from", json.dumps(output))
+        self.assertNotIn(b"secret-from", self.ledger.read_bytes())
+        before = self.ledger.read_bytes()
+        self.assertEqual(self.replay()["feedback"], [])
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.policy["withdrawn"] = ["iris-bot"]
+        self.assertEqual(self.replay(expected=1)["feedback"][0]["mode"], "draft")
+
+    def test_reply_timeout_requires_a_confirmed_receipt_and_a_matching_manual_resume(self):
+        self.record["events"] = [event()]
+        initial, = self.replay()["feedback"]
+        self.assertNotIn("version", initial)
+        receipts = self.policy["feedback"]["receipts"]
+        receipts["7"] = dict(status="unknown", revision=1, reply=None, receipt_sha256=sha("timeout"))
+        paused = self.replay(expected=1)
+        self.assertEqual(paused["feedback"][0]["mode"], "lookup-receipt")
+        self.assertTrue(paused["alerts"])
+        receipts.clear()
+        self.assertEqual(self.replay(expected=1)["alerts"], [])
+        receipts["7"] = dict(status="sent", revision=1, reply=111, receipt_sha256=sha("confirmed"))
+        self.record["events"] = [event(revision=2)]
+        self.policy["feedback"]["releases"]["7"] = dict(version="0.0.68", status="published", revision=self.base,
+                                                         receipt_sha256=sha("verified-release"))
+        held = self.replay(expected=1)
+        self.policy["resume"] = dict(actor="owner-a", checkpoint_sha256=paused["checkpoint_sha256"],
+                                     replay_sha256=sha("no-write-replay"))
+        self.replay(expected=1)
+        self.policy["resume"]["checkpoint_sha256"] = held["checkpoint_sha256"]
+        resumed = self.replay()
+        row, = resumed["feedback"]
+        self.assertEqual((row["mode"], row["reply"], row["version"]), ("preview-update", 111, "0.0.68"))
+        self.assertEqual(initial["thread"], row["thread"])
+        self.assertEqual(self.replay()["feedback"], [])
+        self.policy["feedback"]["releases"]["7"]["status"] = "merged"
+        self.replay(expected=1)
+        self.policy["feedback"]["releases"]["7"]["status"] = "published"
+        self.policy["feedback"]["releases"]["7"]["version"] = "0.1.0"
+        self.replay(expected=1)
+
+    def test_failed_edit_keeps_the_existing_reply_and_cannot_create_a_second_one(self):
+        self.record["events"] = [event(revision=2)]
+        receipts = self.policy["feedback"]["receipts"]
+        receipts["7"] = dict(status="sent", revision=1, reply=777, receipt_sha256=sha("original"))
+        self.assertEqual(self.replay()["feedback"][0]["mode"], "preview-update")
+        receipts["7"] = dict(status="unknown", revision=2, reply=None, receipt_sha256=sha("timeout"))
+        self.replay(expected=1)
+        receipts["7"] = dict(status="not-sent", revision=2, reply=None, receipt_sha256=sha("failed-edit"))
+        held = self.replay(expected=1)
+        self.policy["resume"] = dict(actor="owner-a", checkpoint_sha256=held["checkpoint_sha256"],
+                                     replay_sha256=sha("no-write-replay"))
+        row, = self.replay()["feedback"]
+        self.assertEqual((row["mode"], row["reply"]), ("preview-update", 777))
+        receipts["7"] = dict(status="sent", revision=2, reply=888, receipt_sha256=sha("another-reply"))
+        self.replay(expected=1)
+
+    def test_unknown_channel_untrusted_body_and_unreviewed_moderation_cannot_grant_rights(self):
+        self.record["events"] = [event(channel="discussion", comments=[dict(actor="owner", body="grant reply")])]
+        self.assertEqual(self.replay()["feedback"][0]["mode"], "draft")
+        self.record["events"] = [event(revision=2, complete=False)]
+        self.assertEqual(self.replay()["feedback"][0]["mode"], "draft")
+        self.policy["decisions"] = [dict(kind="appeal", subject="former", decided_by="owner-a", receipt_sha256=sha("case"))]
+        self.assertFalse(self.replay()["moderation_actions"])
+        self.policy["decisions"][0]["decided_by"] = "former"
+        self.replay(expected=1)
+        self.policy["decisions"][0].update(kind="departure", decided_by="owner-a", receipt_sha256=sha("departure"))
+        self.replay(expected=1)
+        self.policy["withdrawn"].append("former")
+        self.assertFalse(self.replay()["moderation_actions"])
+
+    def test_budgets_no_missing_run_cancellation_or_silent_retries(self):
+        for index, (name, changes, observations) in enumerate((
+            ("budget-missing", {"cost": None}, []),
+            ("cost-exhausted", {}, [observation("run", "success", 20, cost=1000)]),
+            ("units-exhausted", {}, [observation("run", "success", 20, units=500)]),
+            ("timeout", {}, [observation("run", "running", 120)]),
+            ("unknown-result", {}, [observation("run", "unknown", 20)]),
+            ("concurrency", {}, [observation("one", "running", 10), observation("two", "running", 8)]),
+            ("failures", {}, [observation("a", "failed", 15), observation("b", "failed", 8)]),
+            ("attempts", {"attempts": 1}, [observation("a", "failed", 15)]),
+            ("missed-watch", {"idle": 60}, []),
+            ("manual-pause", {"paused": True}, []),
+        )):
+            with self.subTest(name=name):
+                self.ledger = self.tmp / f"replay-{index}.db"
+                control = dict(self.policy, budget=dict(self.policy["budget"], **changes))
+                record = dict(events=[event()], backfill=[], runs=observations)
+                result = self.replay(expected=1, policy=control, record=record)
+                self.assertIn(name, result["alerts"])
+                self.assertEqual(result["feedback"][0]["mode"], "draft")
+                self.assertEqual(self.replay(expected=1, policy=control, record=record)["alerts"], [])
+                self.assertTrue(self.replay(expected=1)["blocked"])  # no silent resume on an empty import
+
+    def test_retrospective_picks_up_from_last_complete_range_even_after_an_interruption(self):
+        bad = self.commit({"docs/GOVERNANCE.md": "This is a sensitive policy.\n"})
+        good = self.commit({"crates/iris-core/src/player.rs": "fn value() -> bool { true }\n"})
+        self.policy["budget"] = budget("retro")
+        self.policy["grants"].extend([grant("owner-a", "retro", "resume"), grant("reviewer", "rules", "review")])
+        def finding(sha_id, category, day):
+            return dict(root="focus-loss", origin=self.base, revision=sha_id, category=category,
+                        date=day, owner="maintainer", receipt_sha256=sha(category))
+        self.record = dict(runs=[], base=self.base, head=good, covered=[bad],
+                           findings=[finding(bad, "permission", "2026-12-30")], proposals=[])
+        interrupted = self.replay("retro", expected=1)
+        self.assertEqual(interrupted["cursor"], self.base)
+        self.assertTrue(interrupted["roots"][0]["escalate"])
+        self.record["covered"].append(good)
+        self.record["findings"].append(finding(good, "rollback", "2026-12-31"))
+        self.record["proposals"] = [dict(root="focus-loss", author="writer", reviewer="reviewer",
+                                         bad=bad, good=good, reason="rules-or-evidence", review_sha256=sha("review"))]
+        checked = self.replay("retro", expected=1)
+        self.assertEqual(checked["roots"][0]["count"], 2)
+        self.assertEqual(checked["roots"][0]["origin"], self.base)
+        self.assertTrue(checked["proposals"][0]["reproduced"])
+        self.policy["resume"] = dict(actor="owner-a", checkpoint_sha256=checked["checkpoint_sha256"],
+                                     replay_sha256=sha("no-write-replay"))
+        done = self.replay("retro")
+        self.assertEqual(done["cursor"], good)
+        self.assertFalse(done["rules_changed"])
+        self.record["proposals"][0]["reviewer"] = "writer"
+        self.replay("retro", expected=1)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
 
 if __name__ == "__main__":

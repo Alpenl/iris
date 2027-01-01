@@ -66,7 +66,7 @@
 
 ```sh
 python3 -B scripts/dev.py maintain preflight --tree "$TREE" --base "$BASE" --head "$HEAD" --integration "$INTEGRATION"
-python3 -B scripts/dev.py maintain review --tree "$TREE" --base "$BASE" --head "$HEAD" --integration "$INTEGRATION" --repo Alpenl/iris --branch codex/iris-next --pr 7 --record "$RECORD" --policy "$POLICY"
+python3 -B scripts/dev.py maintain review --tree "$TREE" --base "$BASE" --head "$HEAD" --integration "$INTEGRATION" --repo Alpenl/iris --branch codex/iris-next --pr 7 --record "$RECORD" --policy "$POLICY" --ledger "$LEDGER"
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_maintenance.py
 ```
 
@@ -83,3 +83,18 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_mainte
 每晚按上次成功检查的提交范围复查返修、回退、漏验、重复劳动、误分类、漏收和异常成本。记录日期、现象、触发条件、影响、提交或工单、预防措施、负责人和复验结果。失败保留检查起点，恢复后补查。相同问题按根因汇总，重复出现时在所属规范提出修订并提供能失败的反例。数据、权限、发布和不可恢复问题首次出现即升级。
 
 能确定性检测的错误优先形成回归测试或静态检查。经验记录不能自行改变规则。按[文档治理](GOVERNANCE.md#生命周期)评审后更新权威专题，复核误报和过时条件。历史保留证据链接，避免复制整套规则。运行方式与停机条件见[维护任务](AUTOMATION.md#自动维护任务)。
+
+### 反馈、限额和复盘的离线演练
+
+用同一个仓外私有账本逐批导入已脱敏记录。每次显式运行[本地重放](../scripts/iris_replay.py)，没有定时任务、远端读取、自动回帖或实际费用。以下变量各指向该类任务的独立输入。完整合成样本见[维护场景](../scripts/test_iris_maintenance.py)中的 `Replay` 和 `Review`。
+
+```sh
+python3 -B scripts/dev.py maintain replay --repo Alpenl/iris --task feedback --ledger "$LEDGER" --policy "$FEEDBACK_POLICY" --record "$EVENTS"
+python3 -B scripts/dev.py maintain replay --repo Alpenl/iris --task review --ledger "$LEDGER" --policy "$POLICY" --record "$RUNS"
+python3 -B scripts/dev.py maintain replay --repo Alpenl/iris --task retro --ledger "$LEDGER" --policy "$RETRO_POLICY" --record "$RANGE" --tree "$TREE"
+```
+
+- 每次输入 `runs` 数组。每项保留运行 ID、目标、修订、起止秒数、状态、用量、费用和受控回执摘要。省略上次记录不会清空用量或未决操作。负责人单独指定 `actor` 和 `budget`，按 `task`、`starts`、`expires` 核对周期，`concurrent`、`seconds`、`attempts`、`units`、`cost`、`failures`、`idle` 分别限制并发、时长、尝试、用量、费用、连续失败和巡检间隔。费用与用量统一使用本次约定的整数单位。用 `paused` 人工暂停。勘误排队预览要求同一账本中 `review` 对 `pr-7` 等目标最近一次运行成功，整合提交、检查摘要和当前预算均相符。
+- 反馈另填 `events` 与补查的 `backfill`。按问题号、动作和单调递增的讨论修订核对，提交完整脱敏讨论。评论只用于定位补丁和引用，正文不写账本。由负责人在 `feedback` 节提供挂接到问题的 `pulls`、已核实的 `sources` 和 `plugins`、重复项 `duplicates`、发布实据 `releases` 及写入回执 `receipts`。仅限公开且获 `issue-7` 等明确 `reply` 范围的线程预览创建或更新。未知写入先查证，私密内容不生成回复。邀请、离任、暂停资格和申诉的人工决定可放 `decisions`，不自动执行处置。
+- `alerts` 只列新增告警，`problems` 保留未恢复项。处理后先追加已核实回执并无写权限重放。待只剩 `manual-resume`，负责人在 `resume` 绑定最新 `checkpoint_sha256`、独立重放记录 `replay_sha256` 及获本任务 `resume` 授权的 `actor`。异常仍在、快照变化或旧恢复记录均不能放行。
+- 复盘另传 `base`、`head` 和按 `git rev-list --reverse --topo-order` 排列的已查提交 `covered`。中断只记录连续前缀，补齐并复核后才推进 `cursor`。按 `findings` 的根因和原提交去重，严重问题首次即提示。受审 `proposals` 必须用实际坏提交命中指定规则，并通过独立正常样本。工具不会改写规则或验收结论。

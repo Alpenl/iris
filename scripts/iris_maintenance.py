@@ -13,14 +13,12 @@ import time
 
 if __package__:
     from . import iris_handoff as handoff
+    from .iris_replay import digest, queue_health, replay
     from .run_evidence import DIGEST, parse_evidence_json
 else:
     import iris_handoff as handoff
+    from iris_replay import digest, queue_health, replay
     from run_evidence import DIGEST, parse_evidence_json
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def external_path(path):
@@ -44,9 +42,14 @@ def local_json(path):
 
 def grants(policy, repo, now):
     """Only the operator's out-of-tree controls participate. No event grants rights."""
-    handoff.require(handoff.repository(policy["repo"]) == repo and isinstance(policy["withdrawn"], list)
+    handoff.require(set(policy) <= {"repo", "actor", "grants", "withdrawn", "decisions", "feedback",
+                                    "budget", "resume", "review"}
+                    and handoff.repository(policy["repo"]) == repo and isinstance(policy["withdrawn"], list)
                     and isinstance(policy["grants"], list), "missing repository policy")
     withdrawn = set(map(handoff.label, policy["withdrawn"]))
+    for decision in policy.get("decisions", []):
+        if decision["kind"] in ("departure", "suspension"):
+            handoff.require(handoff.label(decision["subject"]) in withdrawn, "withdraw obsolete grants first")
     active = set()
     for grant in policy["grants"]:
         actor, backup, sponsor = (handoff.label(grant[key]) for key in ("actor", "backup", "approved_by"))
@@ -95,7 +98,7 @@ def ledger(path, *, write, create=False):
             history.append(entry)
         entry = {"previous": previous}
         yield history, entry
-        if write:
+        if write and "kind" in entry:
             db.execute("INSERT INTO history (body, sha256) VALUES (?, ?)", (json.dumps(entry), digest(entry)))
 
 
@@ -121,6 +124,7 @@ def tree_state(root, base=None, files=()):
 def record_claim(args, history, entry, now):
     key = f"{handoff.repository(args.repo)}#{args.issue}"
     handoff.require(args.issue > 0, "invalid issue number")
+    history = [row for row in history if row["kind"] == "claim"]
     latest = {row["issue"]: row for row in history}
     prior = latest.get(key)
     if args.operation == "status":
@@ -176,12 +180,19 @@ def record_claim(args, history, entry, now):
         if other != key and row["stage"] != "delivered":
             handoff.require(all(row[k] != state[k] for k in ("checkout", "branch_id", "index_id")),
                             "worktree, branch or index belongs to another issue")
-    entry.update(state, issue=key, actor=actor, recorded=now, next_check=next_check)
+    entry.update(state, kind="claim", issue=key, actor=actor, recorded=now, next_check=next_check)
     return dict(current=entry)
 
 
 def run(parser, argv):
     commands = parser.add_subparsers(dest="operation", required=True)
+    events = commands.add_parser("replay", allow_abbrev=False, help="Reconcile offline events, limits, alerts and recovery")
+    events.add_argument("--task", choices=("feedback", "repair", "review", "registry", "retro", "release"), required=True)
+    events.add_argument("--repo", required=True)
+    events.add_argument("--ledger", type=Path, required=True, help="private SQLite file outside Git")
+    events.add_argument("--policy", type=Path, required=True, help="operator-owned controls outside Git")
+    events.add_argument("--record", type=Path, required=True, help="redacted observations outside Git")
+    events.add_argument("--tree", type=Path, help="local Git repository for a retrospective")
     for action, help_text in (("preflight", "Read the actual Git diff without executing it"),
                               ("review", "Reconcile independent evidence against the actual integration tree")):
         inspect = commands.add_parser(action, allow_abbrev=False, help=help_text)
@@ -196,6 +207,7 @@ def run(parser, argv):
             inspect.add_argument("--branch", required=True)
             inspect.add_argument("--record", type=Path, required=True)
             inspect.add_argument("--policy", type=Path, required=True)
+            inspect.add_argument("--ledger", type=Path, help="review monitor ledger required for queue preview")
     for action, help_text in (("claim", "Claim an issue in a clean dedicated tree"),
                               ("checkpoint", "Record work, tests and the exact committed file list"),
                               ("transfer", "Hand off a checkpoint to another checkout at the same commit"),
@@ -226,7 +238,14 @@ def run(parser, argv):
     args = parser.parse_args(argv)
     report = dict(external_actions=False, manual_review_required=True, blocked=True)
     try:
-        if args.operation in ("preflight", "review"):
+        if args.operation == "replay":
+            with ledger(args.ledger, write=True, create=True) as (history, entry):
+                data, _ = local_json(args.record)
+                policy, _ = local_json(args.policy)
+                now = int(time.time())
+                allowed = grants(policy, handoff.repository(args.repo), now)
+                report.update(replay(args, data, policy, allowed, history, entry, now))
+        elif args.operation in ("preflight", "review"):
             if __package__:
                 from .iris_review import preflight, review
             else:
@@ -238,7 +257,12 @@ def run(parser, argv):
                 policy, _ = local_json(args.policy)
                 allowed = grants(policy, handoff.repository(args.repo), int(time.time()))
                 handoff.require(policy["review"]["record_sha256"] == sha, "record changed after review")
-                preview.update(review(args, preview, record, policy["review"], allowed))
+                checked = review(args, preview, record, policy["review"], allowed)
+                if checked["queue_preview"]:
+                    handoff.require(args.ledger, "queue preview needs local review monitoring records")
+                    with ledger(args.ledger, write=False) as (history, _):
+                        queue_health(args, record, policy, history, int(time.time()))
+                preview.update(checked)
             report.update(preview)
         else:
             with ledger(args.ledger, write=args.operation != "status", create=args.operation == "claim") as (history, entry):
