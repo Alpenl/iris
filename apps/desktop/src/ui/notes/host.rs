@@ -135,7 +135,7 @@ impl Desktop {
         self.mode == Mode::Normal && self.profile.is_some() && self.reference.is_none()
     }
 
-    pub(super) fn note_owner(&self) -> Option<(u64, u64)> {
+    pub(in crate::ui) fn note_owner(&self) -> Option<(u64, u64)> {
         self.notes_eligible()
             .then_some(self.profile.as_ref()?)
             .map(|p| (p.profile_id(), p.session_id()))

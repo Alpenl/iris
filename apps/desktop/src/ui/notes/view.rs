@@ -387,6 +387,14 @@ impl NotesView {
         !self.search.read(cx).text().trim().is_empty()
     }
 
+    /// A different writer published a note. Keep every editor and its undo
+    /// history in place, even when it is editing the newly changed document.
+    pub(in crate::ui) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.refresh_list(Duration::ZERO, cx);
+        self.refresh_mentions(false, cx);
+        self.refresh_related(cx);
+    }
+
     fn refresh_list(&mut self, pause: Duration, cx: &mut Context<Self>) {
         let (profile, query) = (
             self.profile.clone(),

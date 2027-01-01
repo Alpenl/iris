@@ -483,6 +483,9 @@ impl Desktop {
                     Err(_) => (Outcome::Unknown, Err(DbError::Storage)),
                 };
                 let expired = !guard.active() && outcome != Outcome::Completed;
+                if outcome == Outcome::Completed && !reading {
+                    view.refresh_note_history(cx);
+                }
                 let panel = view.study.panel.as_mut().expect("active study");
                 panel.receipt = receipt.map(|mut r| {
                     r.outcome = outcome;

@@ -911,6 +911,23 @@ impl Desktop {
         cx.defer(move |cx| Windows::hand_to_notes(piece, cx));
     }
 
+    pub(in crate::ui) fn refresh_note_history(&self, cx: &mut Context<Self>) {
+        let Some(owner) = self.note_owner() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            if let Some(view) = cx
+                .try_global::<Windows>()
+                .filter(|windows| windows.note_owner() == Some(owner))
+                .and_then(|windows| windows.notes.as_ref())
+                .filter(|host| host.owner == owner)
+                .map(|host| host.view.clone())
+            {
+                view.update(cx, NotesView::refresh_history);
+            }
+        });
+    }
+
     pub(in crate::ui) fn store_note_text(
         owner: (u64, u64),
         text: String,
