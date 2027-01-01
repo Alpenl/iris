@@ -108,114 +108,14 @@ def _scan_directory(directory: Path) -> dict:
     return entries
 
 
-def _desktop_zip(source, target, version, build, commit):
-    """Validate the embedded installation identity and the exact program tree without launching it."""
-    form = "windows-zip" if target == "windows-x86_64" else "macos-app"
-    base = install.identity(target, form, "stable")
-    prefix = base["root"] + "/"
-    binding = base["compliance"] + "/next-install.json"
-    with zipfile.ZipFile(source) as archive:
-        members = archive.infolist()
-        _require(0 < len(members) <= install.MAX_FILES
-                 and sum(m.file_size for m in members) <= install.MAX_PACKAGE,
-                 "empty or oversized desktop ZIP")
-        files = {}
-        install._unique([m.filename for m in members])
-        for entry in members:
-            mode = entry.external_attr >> 16
-            _require(entry.orig_filename == entry.filename and entry.filename.startswith(prefix)
-                     and mode in (0o100755, 0o100644) and not entry.flag_bits & 1,
-                     "wrong root or invalid ZIP member permissions")
-            path = entry.filename[len(prefix):]
-            install._check_name(path)
-            with archive.open(entry) as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            files[path] = dict(size=entry.file_size, sha256=digest, executable=bool(mode & 0o111))
-        _require(binding in files and files[binding]["size"] <= install.MAX_INPUT, "missing Next installation policy")
-        policy = redelivery._json(archive.read(prefix + binding))
-        _require(isinstance(policy.get("identity"), dict) and iris_tasks.digest(policy.get("input_sha256"))
-                 and policy["input_sha256"] != "0" * 64, "invalid Next installation binding")
-        identity = install.identity(target, form, "stable", open_with=policy["identity"].get("open_with", ()))
-        metadata = dict(schema=1, identity=identity, version=version, build=build, commit=commit)
-        generated, _ = install.generated(metadata, policy["input_sha256"], install._small)
-        for path, data in generated.items():
-            _require(files.get(path) == install.record(*data), "ZIP target, version, commit or channel differs")
-        original = {name: row for name, row in files.items() if name not in generated}
-        build_bytes = install.encode(dict(metadata, files=original))
-        _require(hashlib.sha256(build_bytes).hexdigest() == policy["input_sha256"],
-                 "ZIP differs from its canonical next-build input")
-        player = identity["executable"]
-        _require(player in files and files[player]["executable"], "missing or non-executable Next player")
-        # Use the installer's native CPU, worker and import checks on a private
-        # copy. No archive path is extracted before normalization and validation.
-        with TemporaryDirectory() as temp:
-            payload = Path(temp).resolve()
-            for path, row in files.items():
-                if row["executable"] or path.lower().endswith(".dll"):
-                    output = payload / path
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    with output.open("xb") as sink, archive.open(prefix + path) as member:
-                        install._stream(member, row, sink)
-            install._check_player(payload, identity, files)
-    return dict(input_sha256=policy["input_sha256"], tree_sha256=install._tree(files)), files
-
-
-def _appimage(source):
-    """The type-2 runtime precedes a little-endian SquashFS 4.0 filesystem."""
-    size = source.seek(0, 2)
-    source.seek(0)
-    tail = b""
-    while data := source.read(1 << 20):
-        chunk = tail + data
-        marker = chunk.find(b"hsqs")
-        while 0 <= marker <= len(chunk) - 96:
-            offset = source.tell() - len(chunk) + marker
-            version = struct.unpack_from("<HH", chunk, marker + 28)
-            used, = struct.unpack_from("<Q", chunk, marker + 40)
-            if offset >= 64 and version == (4, 0) and 96 <= used <= size - offset:
-                return
-            marker = chunk.find(b"hsqs", marker + 1)
-        tail = chunk[-95:]
-    raise ValueError("missing AppImage SquashFS filesystem")
-
-
 def _desktop_format(path, role, version, build, commit):
     """Inspect portable container structure only. Native trust and mounting are separate operations."""
     with install._open(path, install.MAX_PACKAGE) as source:
         target = role.rsplit("-", 1)[0].replace("x64", "x86_64")
         if role.endswith("-zip"):
-            return _desktop_zip(source, target, version, build, commit)
-        if role.endswith("-dmg"):
-            size = source.seek(0, 2)
-            _require(size > 512, "truncated DMG")
-            source.seek(-512, 2)
-            footer = source.read(512)
-            offset, length = struct.unpack_from(">QQ", footer, 216)
-            _require(struct.unpack_from(">4sII", footer) == (b"koly", 4, 512)
-                     and 0 < offset <= size - 512 and 0 < length <= min(install.MAX_INPUT, size - 512 - offset),
-                     "invalid DMG trailer")
-            source.seek(offset)
-            blocks = plistlib.loads(source.read(length))["resource-fork"]["blkx"]
-            _require(isinstance(blocks, list) and blocks
-                     and all(isinstance(block, dict) and isinstance(block.get("Data"), bytes)
-                             and block["Data"].startswith(b"mish") for block in blocks), "invalid DMG block map")
-        elif role == "windows-x64-installer":
-            # ISCC can use a 32-bit loader for an x64 installation. Its PE
-            # does not establish the architecture of the installed program.
-            data = source.read(65536)
-            _require(len(data) >= 64 and data.startswith(b"MZ"), "missing Setup header")
-            offset, = struct.unpack_from("<I", data, 60)
-            _require(64 <= offset <= len(data) - 26, "invalid Setup PE offset")
-            magic, machine, sections, optional, flags, kind = struct.unpack_from("<4sHH12xHHH", data, offset)
-            _require(magic == b"PE\0\0" and (machine, kind) in ((0x14c, 0x10b), (0x8664, 0x20b))
-                     and 0 < sections <= 96 and optional >= 96 and flags & 2 and not flags & 0x2000
-                     and offset + 24 + optional + 40 * sections <= len(data), "invalid Setup PE")
-        else:
-            data = source.read(65536)
-            install._native(data, install.identity(target, "linux-appimage", "stable"))
-            _require(data[8:11] == b"AI\x02", "missing type 2 AppImage header")
-            _appimage(source)
-    return None
+            return install.inspect_program(source, target, "stable", version, build, commit)
+        kind = role.rsplit("-", 1)[-1]
+        install.inspect_container(source, target, kind)
 
 
 def _source_inputs(directory, sources, version):

@@ -31,7 +31,7 @@ import next_install as install
 import redelivery
 import preview as site_preview
 import site_delivery
-from test_next_install import header, windows_image
+from test_next_install import header, native_container, windows_image
 
 GATE = runpy.run_path(str(ROOT / "scripts/release/check-release-gate.py"))
 PREVIEW_CHECKS = runpy.run_path(str(ROOT / "scripts/preview-next-checks.py"))
@@ -70,23 +70,6 @@ def _desktop_zip(target, *, channel="stable", commit=COMMIT, build=BUILD):
             archive.writestr(entry, data)
             rows.append(dict(path=path, op="copy", size=len(data), sha256=hashlib.sha256(data).hexdigest()))
     return output.getvalue(), rows
-
-
-def _container(role):
-    if role == "windows-x64-installer":
-        return windows_image("USER32.dll")
-    if role == "linux-x64-appimage":
-        binary = bytearray(header("linux-x86_64"))
-        binary[8:11] = b"AI\x02"
-        squash = bytearray(b"hsqs" + bytes(128))
-        struct.pack_into("<HH", squash, 28, 4, 0)
-        struct.pack_into("<Q", squash, 40, 128)
-        return bytes(binary) + squash
-    block = plistlib.dumps({"resource-fork": {"blkx": [{"Name": role, "Data": b"mish" + bytes(256)}]}})
-    footer = bytearray(512)
-    struct.pack_into(">4sIIIQQQ", footer, 0, b"koly", 4, 512, 1, 0, 0, 512)
-    struct.pack_into(">QQ", footer, 216, 512, len(block))
-    return bytes(512) + block + bytes(footer)
 
 
 def _sources(folder, names):
@@ -201,7 +184,7 @@ class NextCandidateGateTests(unittest.TestCase):
                 target = role.removesuffix("-zip").replace("x64", "x86_64")
                 body, entries[target] = _desktop_zip(target)
             else:
-                body = _container(role)
+                body = native_container(role)
             (self.stage / name).write_bytes(body)
         sources = {
             "iris-source": f"IrisNext-{VERSION}-b{BUILD}.iris-corresponding-source.tar.gz",

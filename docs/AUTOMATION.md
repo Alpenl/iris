@@ -63,11 +63,11 @@ M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输�
 
 经授权后在整合提交的正文写入 `[next-preview]`。先在本地核对 `python3 -B scripts/release/next_preview.py matrix` 和工程检查。推送后分别检查 Checks 和 Next unsigned preview。开发包使用普通桌面功能、独立的 Dev 身份，关闭发行构建的跨单元优化与调试行号。Windows 取安装器和 ZIP，macOS 每个架构取 DMG 和 ZIP，Linux 取 AppImage 和供解包检查的 AppDir 归档。后者不计入七份发行材料。
 
-从同次运行下载目标产物并保留 `dev-build.json` 和 `artifacts/` 的相对位置。在对应提交下用独立获得的提交和运行编号核对。文件摘要、目标、版本、构建号、启动记录或包集合不符就停止使用。
+从受信运行的对应作业摘要中单独保存 `Dev receipt` 后的目标和 SHA-256。下载该次产物，保留 `dev-build.json` 和 `artifacts/` 的相对位置。检出对应提交，使用作业摘要里的值、完整提交和运行编号核对。核对会重算 ZIP 或 AppDir 中的安装身份、原始装配清单和程序树，检查另一个原生容器的结构。摘要、工具链、目标、版本、构建号、启动记录或包集合不符就停止使用。
 
 ```sh
 python3 -B scripts/release/next_preview.py verify --target "$TARGET" \
-  --commit "$COMMIT" --build "$RUN_NUMBER" --output "$DOWNLOAD"
+  --commit "$COMMIT" --build "$RUN_NUMBER" --output "$DOWNLOAD" --dev-build-sha256 "$RECEIPT"
 ```
 
 Windows、macOS 的打包输入由 `fetch-media-sdk.py consume-pinned` 对已下载文件离线核对，保留许可证和对应源码。Linux 依赖系统媒体库，按指定版本和摘要取 AppImage 运行时。启动探针只证明已检查的程序目录能启动、回收和读取更新状态。安装器执行、DMG 挂载、FUSE、用户原有资料保护及真实桌面仍需另验。

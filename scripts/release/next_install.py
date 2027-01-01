@@ -28,6 +28,7 @@ import errno
 import gzip
 import hashlib
 import os
+import plistlib
 from pathlib import Path, PureWindowsPath
 import re
 import runpy
@@ -381,6 +382,134 @@ def _appdir(payload, records, sink):
                     source.seek(0)
                     package.addfile(member, source)
     return dict(sha256=output.digest.hexdigest(), size=output.size, executable=False)
+
+
+def inspect_program(source, target, channel, version, build, commit):
+    """Reconstruct the embedded build inputs from a portable ZIP or AppDir, without launching it."""
+    form = {"macos": "macos-app", "linux": "linux-extracted", "windows": "windows-zip"}[target.split("-")[0]]
+    base = identity(target, form, channel)
+    prefix = base["root"] + "/"
+    binding = base["compliance"] + "/next-install.json"
+    files = {}
+    total = 0
+    with TemporaryDirectory() as temp:
+        payload = Path(temp).resolve()
+
+        def inspect(name, size, mode, stream):
+            nonlocal total
+            total += size
+            require(0 <= size and total <= MAX_PACKAGE and len(files) < MAX_FILES, "oversized program archive")
+            require(name.startswith(prefix) and mode in (0o755, 0o644), "wrong archive root or permissions")
+            path = name[len(prefix):]
+            require(path not in files and (path != binding or size <= MAX_INPUT), "duplicate or oversized policy")
+            # Save only the bounded metadata and files needed by the native
+            # header/import checks. Nothing from the archive is marked executable.
+            if path in (binding, base["executable"], pdf_paths(base)[0]) or (
+                    base["platform"] == "windows" and path.lower().endswith(".dll")):
+                _check_name(path)
+                destination = payload / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("xb") as sink:
+                    shutil.copyfileobj(stream, sink, 1 << 20)
+                with _open(destination, size) as item:
+                    require(os.fstat(item.fileno()).st_size == size, "incomplete program member")
+                    digest = hashlib.file_digest(item, "sha256").hexdigest()
+            else:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            files[path] = dict(size=size, sha256=digest, executable=mode == 0o755)
+
+        if form == "linux-extracted":
+            with tarfile.open(fileobj=source, mode="r|gz") as archive:
+                for entry in archive:
+                    require(entry.type == tarfile.REGTYPE and not entry.sparse, "unexpected AppDir member")
+                    with archive.extractfile(entry) as stream:
+                        inspect(entry.name, entry.size, entry.mode, stream)
+        else:
+            with zipfile.ZipFile(source) as archive:
+                require(0 < len(archive.infolist()) <= MAX_FILES, "empty or oversized desktop ZIP")
+                for entry in archive.infolist():
+                    mode = entry.external_attr >> 16
+                    require(entry.orig_filename == entry.filename and stat.S_ISREG(mode)
+                            and not entry.flag_bits & 1, "invalid ZIP member")
+                    with archive.open(entry) as stream:
+                        inspect(entry.filename, entry.file_size, stat.S_IMODE(mode), stream)
+        _unique(files)
+        require(binding in files, "missing Next installation policy")
+        policy = parse_evidence_json(_small(payload / binding))
+        require(isinstance(policy, dict) and isinstance(policy.get("identity"), dict)
+                and isinstance(policy.get("input_sha256"), str) and DIGEST.fullmatch(policy["input_sha256"])
+                and policy["input_sha256"] != "0" * 64, "invalid Next installation binding")
+        item = identity(target, form, channel, open_with=policy["identity"].get("open_with", ()))
+        metadata = dict(schema=1, identity=item, version=version, build=build, commit=commit)
+        additions, _ = generated(metadata, policy["input_sha256"], _small)
+        for path, data in additions.items():
+            require(files.get(path) == record(*data), "archive target, version, commit or channel differs")
+        original = {name: row for name, row in files.items() if name not in additions}
+        # Generated names such as AppDir's .DirIcon are checked byte-for-byte
+        # above. Enforce the payload admission policy on every input name.
+        for name in original:
+            _check_name(name)
+        build_bytes = encode(dict(metadata, files=original))
+        require(hashlib.sha256(build_bytes).hexdigest() == policy["input_sha256"],
+                "archive differs from its canonical next-build input")
+        require(item["executable"] in files and files[item["executable"]]["executable"],
+                "missing or non-executable Next player")
+        _check_player(payload, item, files)
+    return dict(input_sha256=policy["input_sha256"], tree_sha256=_tree(files)), files
+
+
+def _appimage(source):
+    """The type-2 runtime precedes a little-endian SquashFS 4.0 filesystem."""
+    size = source.seek(0, 2)
+    source.seek(0)
+    tail = b""
+    while data := source.read(1 << 20):
+        chunk = tail + data
+        marker = chunk.find(b"hsqs")
+        while 0 <= marker <= len(chunk) - 96:
+            offset = source.tell() - len(chunk) + marker
+            version = struct.unpack_from("<HH", chunk, marker + 28)
+            used, = struct.unpack_from("<Q", chunk, marker + 40)
+            if offset >= 64 and version == (4, 0) and 96 <= used <= size - offset:
+                return
+            marker = chunk.find(b"hsqs", marker + 1)
+        tail = chunk[-95:]
+    raise ValueError("missing AppImage SquashFS filesystem")
+
+
+def inspect_container(source, target, kind):
+    """Validate native container structure. Does not execute or mount files."""
+    if kind == "dmg":
+        size = source.seek(0, 2)
+        require(size > 512, "truncated DMG")
+        source.seek(-512, 2)
+        footer = source.read(512)
+        offset, length = struct.unpack_from(">QQ", footer, 216)
+        require(struct.unpack_from(">4sII", footer) == (b"koly", 4, 512)
+                 and 0 < offset <= size - 512 and 0 < length <= min(MAX_INPUT, size - 512 - offset),
+                 "invalid DMG trailer")
+        source.seek(offset)
+        blocks = plistlib.loads(source.read(length))["resource-fork"]["blkx"]
+        require(isinstance(blocks, list) and blocks
+                 and all(isinstance(block, dict) and isinstance(block.get("Data"), bytes)
+                         and block["Data"].startswith(b"mish") for block in blocks), "invalid DMG block map")
+    elif kind == "installer":
+        # ISCC can use a 32-bit loader for an x64 installation. Its PE
+        # does not establish the architecture of the installed program.
+        data = source.read(65536)
+        require(len(data) >= 64 and data.startswith(b"MZ"), "missing Setup header")
+        offset, = struct.unpack_from("<I", data, 60)
+        require(64 <= offset <= len(data) - 26, "invalid Setup PE offset")
+        magic, machine, sections, optional, flags, pe_kind = struct.unpack_from("<4sHH12xHHH", data, offset)
+        require(magic == b"PE\0\0" and (machine, pe_kind) in ((0x14c, 0x10b), (0x8664, 0x20b))
+                 and 0 < sections <= 96 and optional >= 96 and flags & 2 and not flags & 0x2000
+                 and offset + 24 + optional + 40 * sections <= len(data), "invalid Setup PE")
+    else:
+        data = source.read(65536)
+        require(kind == "appimage" and target == "linux-x86_64", "unknown native container")
+        _native(data, identity(target, "linux-appimage", "dev"))
+        require(data[8:11] == b"AI\x02", "missing type 2 AppImage header")
+        _appimage(source)
 
 
 def _directory_id(path):

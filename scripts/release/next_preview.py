@@ -75,15 +75,26 @@ def source_digest():
     return hashlib.sha256(data).hexdigest()
 
 
-def verify(folder, target, commit, number, version, source_sha256):
+def verify(folder, target, commit, number, version, source_sha256, receipt_sha256):
     """Only read the selected receipt and artifacts. Never execute a downloaded file."""
     require = install.require
-    data = install.parse_evidence_json(install._small(folder / "dev-build.json"))
+    raw = install._small(folder / "dev-build.json")
+    require(hashlib.sha256(raw).hexdigest() == receipt_sha256, "development receipt digest mismatch")
+    data = install.parse_evidence_json(raw)
+    toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     expected = {"schema": 1, "stage": "offline-unsigned", "release_eligible": False, "channel": "dev",
                 "target": target, "version": version, "build": number, "commit": commit,
-                "rust_host": HOSTS[target][1], "source_tree_sha256": source_sha256}
-    require(isinstance(data, dict) and all(type(data.get(k)) is type(v) and data[k] == v
-                                           for k, v in expected.items()), "unexpected development build identity")
+                "rust_host": HOSTS[target][1], "source_tree_sha256": source_sha256, "toolchain": toolchain}
+    require(isinstance(data, dict) and set(data) == set(expected) | {
+                "unsigned", "sdk_manifest_sha256", "appimage_runtime_sha256", "assemblies", "artifacts"}
+            and all(type(data[k]) is type(v) and data[k] == v for k, v in expected.items()),
+            "unexpected development build identity")
+    platform = target.split("-")[0]
+    suffix = ".exe" if platform == "windows" else ""
+    unsigned = data["unsigned"]
+    require(isinstance(unsigned, dict) and set(unsigned) == {"iris" + suffix, "iris-pdf-worker" + suffix}
+            and all(isinstance(d, str) and install.DIGEST.fullmatch(d) for d in unsigned.values()),
+            "missing raw player or PDF worker digest")
     sdk = data.get("sdk_manifest_sha256")
     linux = target == "linux-x86_64"
     require((sdk is None if linux else isinstance(sdk, str) and install.DIGEST.fullmatch(sdk))
@@ -93,12 +104,13 @@ def verify(folder, target, commit, number, version, source_sha256):
     require(isinstance(assemblies, dict) and set(assemblies) == set(install.FORMS[target]),
             "missing or unexpected assembly")
     for assembly in assemblies.values():
-        require(isinstance(assembly, dict) and assembly.get("startup_checked") is True and all(
+        require(isinstance(assembly, dict) and set(assembly) == {"build_sha256", "program_tree_sha256", "startup_checked"}
+                and assembly["startup_checked"] is True and all(
             isinstance(assembly.get(field), str) and install.DIGEST.fullmatch(assembly[field])
             for field in ("build_sha256", "program_tree_sha256")), "missing native start or assembly digest")
     stem = install.artifact_stem({"version": version, "build": number,
                                   "identity": install.identity(target, install.FORMS[target][0], "dev")})
-    names = {stem + suffix for suffix in SUFFIXES[target.split("-")[0]]}
+    names = {stem + suffix for suffix in SUFFIXES[platform]}
     directory = install._directory(folder / "artifacts")
     artifacts = data.get("artifacts")
     require(isinstance(artifacts, dict) and set(artifacts) == names == {p.name for p in directory.iterdir()},
@@ -106,9 +118,25 @@ def verify(folder, target, commit, number, version, source_sha256):
     for name, record in sorted(artifacts.items()):
         require(isinstance(record, dict) and set(record) == {"size", "sha256", "executable"}
                 and type(record["size"]) is int and 0 < record["size"] <= install.MAX_PACKAGE
-                and type(record["executable"]) is bool and isinstance(record["sha256"], str)
+                and record["executable"] is name.endswith(".AppImage") and isinstance(record["sha256"], str)
                 and install.DIGEST.fullmatch(record["sha256"]), "invalid package record")
-        install._transfer(directory / name, record)
+        with install._open(directory / name, record["size"]) as source:
+            install._stream(source, record)
+            source.seek(0)
+            if name.endswith((".zip", ".AppDir.tar.gz")):
+                form = {"macos": "macos-app", "linux": "linux-extracted", "windows": "windows-zip"}[platform]
+                pins, files = install.inspect_program(source, target, "dev", version, number, commit)
+                require(assemblies[form]["build_sha256"] == pins["input_sha256"]
+                        and assemblies[form]["program_tree_sha256"] == pins["tree_sha256"],
+                        "portable program tree differs from its checked assembly")
+                # Only macOS relocates and ad-hoc signs both copied files after compilation.
+                if platform != "macos":
+                    item = install.identity(target, form, "dev")
+                    for path in (item["executable"], install.pdf_paths(item)[0]):
+                        require(files[path]["sha256"] == unsigned[Path(path).name], "unexpected program bytes")
+            else:
+                kind = {"macos": "dmg", "linux": "appimage", "windows": "installer"}[platform]
+                install.inspect_container(source, target, kind)
     return artifacts
 
 
@@ -122,6 +150,9 @@ def main():
         parser.add_argument("--commit", required=True)
         parser.add_argument("--build", type=int, required=True)
         parser.add_argument("--output", type=Path, required=True)
+        if action == "verify":
+            parser.add_argument("--dev-build-sha256", required=True,
+                                help="Receipt SHA-256 retained separately from this run's artifacts")
     args = cli.parse_args()
     if args.command == "matrix":
         print(json.dumps(matrix(), separators=(",", ":")))
@@ -133,7 +164,7 @@ def main():
     if args.command == "build":
         build(*inputs)
     else:
-        for name, record in sorted(verify(*inputs, source_digest()).items()):
+        for name, record in sorted(verify(*inputs, source_digest(), args.dev_build_sha256).items()):
             print(record["sha256"], " " + name)
 
 

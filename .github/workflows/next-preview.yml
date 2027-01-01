@@ -73,17 +73,23 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - name: Build ordinary development packages and check extracted startup
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           python -B scripts/release/next_preview.py build --target "$TARGET" \
             --commit "$GITHUB_SHA" --build "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/next"
+          receipt="$(python -B -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$RUNNER_TEMP/next/dev-build.json")"
+          echo "sha256=$receipt" >> "$GITHUB_OUTPUT"
+          echo "Dev receipt $TARGET $receipt" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify exact package set, startup evidence and hashes
+        env:
+          RECEIPT: ${{ steps.package.outputs.sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           python -B scripts/release/next_preview.py verify --target "$TARGET" \
-            --commit "$GITHUB_SHA" --build "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/next" \
+            --commit "$GITHUB_SHA" --build "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/next" --dev-build-sha256 "$RECEIPT" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

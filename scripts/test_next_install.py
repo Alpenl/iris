@@ -68,6 +68,23 @@ def windows_image(*imports, dll=False, delay=False, raw_offset=512):
     return bytes(data)
 
 
+def native_container(role):
+    if role == "windows-x64-installer":
+        return windows_image("USER32.dll")
+    if role == "linux-x64-appimage":
+        binary = bytearray(header("linux-x86_64"))
+        binary[8:11] = b"AI\x02"
+        squash = bytearray(b"hsqs" + bytes(128))
+        struct.pack_into("<HH", squash, 28, 4, 0)
+        struct.pack_into("<Q", squash, 40, 128)
+        return bytes(binary) + squash
+    block = plistlib.dumps({"resource-fork": {"blkx": [{"Name": role, "Data": b"mish" + bytes(256)}]}})
+    footer = bytearray(512)
+    struct.pack_into(">4sIIIQQQ", footer, 0, b"koly", 4, 512, 1, 0, 0, 512)
+    struct.pack_into(">QQ", footer, 216, 512, len(block))
+    return bytes(512) + block + bytes(footer)
+
+
 class _Fixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix=""))).resolve()
