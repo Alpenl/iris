@@ -6,8 +6,8 @@ use crate::ui::{
 };
 use iris_app::shortcuts::Command;
 use iris_plugin_host::{
-    BUILTIN_THEME_IDS, Capability, FlowDirection, HostSupport, PresetThemeSpec, UiThemeSpec,
-    ViewAction, ViewBinding, ViewNode, WorkbenchViewDoc,
+    BUILTIN_THEME_IDS, Capability, FlowDirection, HostSupport, PresetThemeSpec, ThemeMode,
+    UiThemeSpec, ViewAction, ViewBinding, ViewNode, WorkbenchViewDoc,
     grants::{Access, Requester, Scope},
     manifest::{ManifestIndex, Registration},
     session::{Configuration, Session},
@@ -144,7 +144,14 @@ fn contrast(a: u32, b: u32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn palette(base: Colors, spec: &UiThemeSpec) -> Option<Colors> {
+fn palette(host: Colors, spec: &UiThemeSpec) -> Option<Colors> {
+    // A partial dark theme on a light window (or the reverse) must inherit
+    // readable text and hover colors before the normal contrast checks.
+    let base = match (spec.mode, luminance(host.window) >= 0.5) {
+        (Some(ThemeMode::Dark), true) => builtin("graphite")?,
+        (Some(ThemeMode::Light), false) => builtin("daylight")?,
+        _ => host,
+    };
     let colors = Colors {
         window: rgb(&spec.window_bg, base.window),
         panel: rgb(&spec.panel, base.panel),
@@ -158,7 +165,7 @@ fn palette(base: Colors, spec: &UiThemeSpec) -> Option<Colors> {
         accent: rgb(&spec.accent, base.accent),
         track: rgb(&spec.timeline_track, base.track),
         // A package cannot weaken the dimming behind a trusted host dialog.
-        scrim: base.scrim,
+        scrim: host.scrim,
     };
     [colors.window, colors.panel, colors.hover, colors.selected]
         .into_iter()
@@ -190,9 +197,38 @@ pub(in crate::ui) struct Plan {
     pub theme_id: Option<&'static str>,
     pub needs_theme: bool,
     pub skipped: bool,
+    pub theme_only: bool,
 }
 
 impl Plan {
+    /// An appearance swatch asks only for this installation's colors. Even
+    /// when the same manifest provides a preset, leave its layout untouched.
+    pub(in crate::ui) fn theme(
+        index: &ManifestIndex,
+        owner: &Registration,
+        base: Colors,
+    ) -> Result<Self, &'static str> {
+        let manifest = index.get(owner).ok_or(MISSING)?;
+        if manifest.entry.is_some() || !manifest.permissions.contains(&Capability::UiTheme) {
+            return Err(UNSUPPORTED);
+        }
+        let colors = manifest
+            .theme
+            .as_ref()
+            .and_then(|spec| palette(base, spec))
+            .ok_or(UNSUPPORTED)?;
+        Ok(Self {
+            owner: owner.clone(),
+            surface: None,
+            directory: None,
+            colors: Some(colors),
+            theme_id: None,
+            needs_theme: true,
+            skipped: false,
+            theme_only: true,
+        })
+    }
+
     pub(in crate::ui) fn review(
         index: &ManifestIndex,
         owner: &Registration,
@@ -245,6 +281,7 @@ impl Plan {
             theme_id,
             needs_theme: needs_theme && colors.is_some(),
             skipped,
+            theme_only: false,
         })
     }
 
@@ -290,7 +327,7 @@ impl Plan {
         if self.needs_theme {
             resolved.theme().map_err(|_| MISSING)?;
         }
-        if index.get(&self.owner).is_some_and(|m| m.preset.is_some()) {
+        if !self.theme_only && index.get(&self.owner).is_some_and(|m| m.preset.is_some()) {
             let spec = resolved.preset(None).map_err(|_| MISSING)?.spec;
             if spec.layout.as_ref().and_then(|l| l.directory_open) != self.directory
                 || (self.needs_theme

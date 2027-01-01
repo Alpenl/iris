@@ -54,6 +54,7 @@ impl PluginCenter {
         &self,
         snapshot: &Snapshot,
         base: Colors,
+        swatch: Option<&Registration>,
     ) -> Result<Plan, &'static str> {
         if snapshot.directory.is_some() || !self.current(ProfileMode::Normal, snapshot) {
             return Err(CHANGED);
@@ -63,6 +64,12 @@ impl PluginCenter {
             .and_then(|item| item.owner.registration())
             .filter(|owner| self.configured(owner))
             .ok_or(UNVERIFIED)?;
+        if let Some(expected) = swatch {
+            if owner != expected {
+                return Err(CHANGED);
+            }
+            return Plan::theme(&self.index, owner, base);
+        }
         let view = self.installed.surface(owner);
         #[cfg(any(test, feature = "devtools"))]
         let view = self
@@ -82,7 +89,7 @@ impl PluginCenter {
         profile: Option<(u64, u64)>,
         consent: bool,
     ) -> Result<(Configuration, Option<Instant>), &'static str> {
-        let fresh = self.proposal(snapshot, base)?;
+        let fresh = self.proposal(snapshot, base, shown.theme_only.then_some(&shown.owner))?;
         if fresh != *shown || !self.matches_profile(profile) {
             return Err(CHANGED);
         }

@@ -1546,13 +1546,9 @@ impl SettingsWindow {
                         t,
                         english,
                         self.nav.highlighted(SettingId::Theme),
-                        move |theme_id, window, cx| {
+                        move |command, window, cx| {
                             let _ = entity.update(cx, |this, cx| {
-                                this.emit(
-                                    SettingsCommand::Save(Change::Theme(theme_id)),
-                                    window,
-                                    cx,
-                                );
+                                this.emit(command, window, cx);
                             });
                         },
                     )

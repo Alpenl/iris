@@ -240,8 +240,8 @@ pub(in crate::ui) struct AboutSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct PluginThemeEntry {
-    pub plugin_id: String,
-    pub theme_id: String,
+    pub owner: iris_plugin_host::manifest::Registration,
+    pub selected: bool,
     pub label: String,
     pub window_rgb: u32,
     pub panel_rgb: u32,
@@ -269,6 +269,7 @@ pub(in crate::ui) struct SettingsState {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum SettingsCommand {
     Save(Change),
+    ReviewPluginTheme(iris_plugin_host::manifest::Registration),
     SetLocalRecording(bool),
     ClearErrorCounts(Option<LocalPreview>),
     RevealProfileDir,

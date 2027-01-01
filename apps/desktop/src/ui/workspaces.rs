@@ -232,16 +232,20 @@ impl Desktop {
         {
             return theme.apply(self.appearance);
         }
-        if self.local_preferences.theme.starts_with("plugin:")
-            && let Some(colors) = self.plugin_center.read(cx).plugin_theme_colors(
-                self.plugins_profile_mode(),
-                &self.local_preferences.theme,
-                self.appearance.colors(),
-            )
-        {
-            return self.appearance.with_palette(colors);
-        }
         self.appearance
+    }
+
+    pub(super) fn selected_plugin_theme(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<&iris_plugin_host::manifest::Registration> {
+        let active = self.workspace.active.as_ref()?;
+        let Origin::Installed(plugin) = &active.origin else {
+            return None;
+        };
+        (matches!(active.theme, Some(ThemeOverride::Custom(_)))
+            && self.configuration_current(&plugin.binding, cx))
+        .then(|| plugin.binding.registration())
     }
 
     fn show_workspace(&mut self, active: Active, window: &mut Window, cx: &mut Context<Self>) {

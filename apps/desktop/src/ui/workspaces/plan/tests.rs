@@ -99,3 +99,19 @@ fn closing_or_reloading_one_theme_only_retires_its_own_overlay() {
     assert_eq!(left.colors().window, 0x0e0f11);
     assert_eq!(right.colors().window, 0x000000);
 }
+
+#[test]
+fn swatches_reject_multibyte_utf8_at_byte_6_without_panicking() {
+    assert_eq!(rgb(&Some("#0b0d10".into()), 0xFFFFFF), 0x0B0D10);
+    assert_eq!(rgb(&Some("#0B0D10FF".into()), 0xFFFFFF), 0x0B0D10);
+    for bad in [
+        "#12345中",
+        "#abc🦀d",
+        "#112233ZZ",
+        "#12345",
+        "#1234567",
+        "0b0d10",
+    ] {
+        assert_eq!(rgb(&Some(bad.into()), 0xABCDEF), 0xABCDEF);
+    }
+}

@@ -16,8 +16,8 @@ pub mod webdav;
 
 pub use iris_api::v2::Capability;
 pub use iris_api::{
-    BUILTIN_THEME_IDS, FlowDirection, PresetThemeSpec, UiThemeSpec, ViewAction, ViewBinding,
-    ViewNode, WorkbenchValidationContext, WorkbenchViewDoc,
+    BUILTIN_THEME_IDS, FlowDirection, PresetThemeSpec, ThemeMode, UiThemeSpec, ViewAction,
+    ViewBinding, ViewNode, WorkbenchValidationContext, WorkbenchViewDoc,
 };
 use iris_api::{
     CommandSpec, PresetSpec, WorkbenchSpec,

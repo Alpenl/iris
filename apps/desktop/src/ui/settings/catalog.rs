@@ -882,7 +882,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         || state
             .plugin_themes
             .iter()
-            .any(|pt| terms.all(|t| any_term(&[&pt.label, &pt.plugin_id, "主题", "theme"], t)))
+            .any(|pt| terms.all(|t| any_term(&[&pt.label, pt.owner.id(), "主题", "theme"], t)))
     {
         push(
             "settings-hit-theme".into(),

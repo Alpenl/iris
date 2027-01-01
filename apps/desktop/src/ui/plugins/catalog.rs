@@ -529,8 +529,7 @@ pub(in crate::ui) struct BundledPluginSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct PluginThemeSummary {
-    pub plugin_id: String,
-    pub theme_id: String,
+    pub owner: Registration,
     pub label: String,
     pub window_rgb: u32,
     pub panel_rgb: u32,
@@ -614,62 +613,6 @@ fn resolve_selected(
         })
         .unwrap_or(0);
     (proj.items.clone(), proj.empty, sel)
-}
-
-fn parse_hex_rgb(raw: &Option<String>, fallback: u32) -> u32 {
-    let Some(hex) = raw.as_deref().and_then(|s| s.trim().strip_prefix('#')) else {
-        return fallback;
-    };
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return fallback;
-    }
-    hex.get(..6)
-        .and_then(|rgb| u32::from_str_radix(rgb, 16).ok())
-        .unwrap_or(fallback)
-}
-
-fn contrast_ratio(a: u32, b: u32) -> f64 {
-    let ch = |byte: u32| {
-        let c = f64::from(byte) / 255.0;
-        if c <= 0.03928 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let lum = |rgb: u32| {
-        0.2126 * ch((rgb >> 16) & 0xff) + 0.7152 * ch((rgb >> 8) & 0xff) + 0.0722 * ch(rgb & 0xff)
-    };
-    let (la, lb) = (lum(a), lum(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-fn theme_colors(
-    base: crate::ui::kit::Colors,
-    spec: &iris_plugin_host::UiThemeSpec,
-) -> Option<crate::ui::kit::Colors> {
-    let c = crate::ui::kit::Colors {
-        window: parse_hex_rgb(&spec.window_bg, base.window),
-        panel: parse_hex_rgb(&spec.panel, base.panel),
-        hover: parse_hex_rgb(&spec.hover, base.hover),
-        selected: parse_hex_rgb(&spec.selected, base.selected),
-        line: parse_hex_rgb(&spec.line, base.line),
-        text: parse_hex_rgb(&spec.text, base.text),
-        muted: parse_hex_rgb(&spec.text_muted, base.muted),
-        dim: parse_hex_rgb(&spec.text_dim, base.dim),
-        faint: parse_hex_rgb(&spec.text_faint, base.faint),
-        accent: parse_hex_rgb(&spec.accent, base.accent),
-        track: parse_hex_rgb(&spec.timeline_track, base.track),
-        scrim: base.scrim,
-    };
-    [c.window, c.panel, c.hover, c.selected]
-        .into_iter()
-        .all(|bg| {
-            contrast_ratio(c.text, bg) >= 4.5
-                && contrast_ratio(c.muted, bg) >= 3.0
-                && contrast_ratio(c.accent, bg) >= 3.0
-        })
-        .then_some(c)
 }
 
 pub(in crate::ui) fn plugins_dir(profile_root: &std::path::Path) -> std::path::PathBuf {
@@ -1474,20 +1417,24 @@ impl PluginCenter {
         self.apply_for_plugin(window, plugin_id, Change::Revoke(capability))
     }
 
-    pub(in crate::ui) fn plugin_themes(&self, window: ProfileMode) -> Vec<PluginThemeSummary> {
+    pub(in crate::ui) fn plugin_themes(
+        &self,
+        window: ProfileMode,
+        base: crate::ui::kit::Colors,
+    ) -> Vec<PluginThemeSummary> {
         if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
             return Vec::new();
         }
-        let base = crate::ui::kit::Appearance::default().colors();
         self.index
             .declarations()
-            .filter(|(owner, _)| self.installed.authorized(owner))
+            .filter(|(owner, _)| self.configured(owner))
             .filter_map(|(owner, manifest)| {
                 let spec = manifest.theme.as_ref()?;
-                let colors = theme_colors(base, spec)?;
+                let colors = crate::ui::workspaces::Plan::theme(&self.index, owner, base)
+                    .ok()?
+                    .colors?;
                 Some(PluginThemeSummary {
-                    plugin_id: owner.id().to_owned(),
-                    theme_id: format!("plugin:{}", owner.id()),
+                    owner: owner.clone(),
                     label: sanitize_label(spec.name.as_deref(), 40)
                         .unwrap_or_else(|| owner.id().to_owned()),
                     window_rgb: colors.window,
@@ -1496,18 +1443,6 @@ impl PluginCenter {
                 })
             })
             .collect()
-    }
-
-    pub(in crate::ui) fn plugin_theme_colors(
-        &self,
-        window: ProfileMode,
-        theme_id: &str,
-        base: crate::ui::kit::Colors,
-    ) -> Option<crate::ui::kit::Colors> {
-        (window == ProfileMode::Normal && self.mode == ProfileMode::Normal)
-            .then(|| self.authorized_owner_by_id(theme_id.strip_prefix("plugin:")?))
-            .flatten()
-            .and_then(|owner| theme_colors(base, self.index.get(&owner)?.theme.as_ref()?))
     }
 
     fn granted_manifests_with(

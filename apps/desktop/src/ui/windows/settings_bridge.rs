@@ -280,7 +280,7 @@ pub(super) fn owner_window(
 /// A native picker can outlive both the originating settings surface and
 /// its player. Recheck both before using any selection, even after reopening
 /// settings on the very same player.
-fn settings_target(
+pub(super) fn settings_target(
     id: WindowId,
     mode: startup::Mode,
     owner: &WeakEntity<Desktop>,
@@ -301,10 +301,15 @@ fn settings_target(
 
 fn allowed(mode: startup::Mode, command: &SettingsCommand) -> bool {
     use SettingsCommand::*;
+    if let Save(iris_data::config::Change::Theme(id)) = command {
+        // Only canonical built-ins can be shared and persisted by the profile.
+        return kit::builtin_theme_id(id) == Some(id.as_str());
+    }
     mode == startup::Mode::Normal
         || !matches!(
             command,
             RevealProfileDir
+                | ReviewPluginTheme(_)
                 | RevealRunLog
                 | RevealEventsLog
                 | BackupExport(_)
@@ -749,13 +754,14 @@ impl Windows {
             .filter(|v| v.mode == startup::Mode::Normal)
             .map(|v| {
                 let window_mode = v.plugins_profile_mode();
+                let selected = v.selected_plugin_theme(cx);
                 v.plugin_center
                     .read(cx)
-                    .plugin_themes(window_mode)
+                    .plugin_themes(window_mode, v.appearance.colors())
                     .into_iter()
                     .map(|item| PluginThemeEntry {
-                        plugin_id: item.plugin_id,
-                        theme_id: item.theme_id,
+                        selected: selected == Some(&item.owner),
+                        owner: item.owner,
                         label: item.label,
                         window_rgb: item.window_rgb,
                         panel_rgb: item.panel_rgb,
@@ -808,7 +814,19 @@ impl Windows {
             return;
         }
         match command {
+            SettingsCommand::ReviewPluginTheme(registration) => {
+                raise_target(mode, &owner, cx, |view, window, cx| {
+                    view.begin_plugin_theme_review(registration, window, cx);
+                });
+            }
             SettingsCommand::Save(change) => {
+                if matches!(change, iris_data::config::Change::Theme(_)) {
+                    with_target(mode, &owner, cx, |view, window, cx| {
+                        if view.selected_plugin_theme(cx).is_some() {
+                            view.restore_workspace(window, cx);
+                        }
+                    });
+                }
                 Self::save_changes(mode, Some(owner), vec![change], cx)
             }
             SettingsCommand::OpenHelp => raise_target(mode, &owner, cx, Desktop::begin_help),
@@ -1459,6 +1477,29 @@ enum HistoryOp {
 mod tests {
     use super::*;
     use startup::Mode;
+
+    #[test]
+    fn only_builtin_swatches_can_change_persisted_preferences() {
+        use iris_data::config::Change;
+        let mut index = iris_plugin_host::manifest::ManifestIndex::default();
+        let owner = index
+            .register(include_bytes!(
+                "../../../../../examples/plugins/slate-minimal/plugin.json"
+            ))
+            .unwrap();
+        let invalid = SettingsCommand::Save(Change::Theme(format!("plugin:{}", owner.id())));
+        let swatch = SettingsCommand::ReviewPluginTheme(owner);
+        for mode in [Mode::Normal, Mode::Private, Mode::Safe] {
+            assert!(!allowed(mode, &invalid));
+            assert_eq!(allowed(mode, &swatch), mode == Mode::Normal);
+            for theme in kit::builtin_themes() {
+                assert!(allowed(
+                    mode,
+                    &SettingsCommand::Save(Change::Theme(theme.id.to_owned()))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn a_warm_normal_profile_exposes_neither_paths_nor_counts_to_restricted_windows() {

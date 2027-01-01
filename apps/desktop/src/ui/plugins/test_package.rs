@@ -164,11 +164,6 @@ pub(super) fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 impl SignedScriptEnv {
     pub(in crate::ui) fn install_source(&mut self, id: &str, login: bool) {
-        use ring::{
-            digest::{SHA256, digest},
-            rand::SystemRandom,
-            signature::{Ed25519KeyPair, KeyPair},
-        };
         let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../plugins/bundled/webdav/plugin.json"
         ))
@@ -189,7 +184,21 @@ impl SignedScriptEnv {
                 include_bytes!("../../../../../plugins/bundled/webdav/plugin.js"),
             ),
         ]);
-        let sha256: [u8; 32] = digest(&SHA256, &archive).as_ref().try_into().unwrap();
+        self.install_archive(id, version, &archive);
+    }
+
+    pub(super) fn install_archive(
+        &mut self,
+        id: &str,
+        version: &str,
+        archive: &[u8],
+    ) -> Registration {
+        use ring::{
+            digest::{SHA256, digest},
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        let sha256: [u8; 32] = digest(&SHA256, archive).as_ref().try_into().unwrap();
         let raw = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(raw.as_ref()).unwrap();
         let sums = format!("{}  {id}-v{version}.irisplugin\n", hex_encode(&sha256));
@@ -197,9 +206,9 @@ impl SignedScriptEnv {
             key.public_key().as_ref().try_into().unwrap(),
             id,
             version,
-            &archive,
+            archive,
             sha256,
             key.sign(sums.as_bytes()).as_ref().try_into().unwrap(),
-        );
+        )
     }
 }

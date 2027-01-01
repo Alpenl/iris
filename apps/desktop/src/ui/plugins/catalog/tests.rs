@@ -321,22 +321,17 @@ fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
 #[test]
 fn plugin_themes_toolbar_and_status_badges_respect_mode_and_grants() {
     let center = installed();
-    let themes = center.plugin_themes(ProfileMode::Normal);
-    assert_eq!(themes.len(), 1);
-    assert_eq!(themes[0].theme_id, "plugin:example.slate-minimal");
-    assert_eq!(themes[0].label, "石板极简");
-    assert!(center.plugin_themes(ProfileMode::Private).is_empty());
     let base = crate::ui::kit::Appearance::default().colors();
-    let colors = center
-        .plugin_theme_colors(ProfileMode::Normal, &themes[0].theme_id, base)
-        .unwrap();
-    assert_eq!(colors.scrim, base.scrim);
-    assert_eq!(colors.window, 0x0B0D10);
-    assert!(
-        center
-            .plugin_theme_colors(ProfileMode::Normal, "example.slate-minimal", base)
-            .is_none()
-    );
+    // A loose registration may describe its own colors but offers no swatch.
+    assert!(center.plugin_themes(ProfileMode::Normal, base).is_empty());
+    let samples = PluginCenter::examples().unwrap();
+    let themes = samples.plugin_themes(ProfileMode::Normal, base);
+    assert_eq!(themes.len(), 1);
+    assert_eq!(themes[0].owner.id(), "example.slate-minimal");
+    assert_eq!(themes[0].label, "石板极简");
+    assert_eq!(themes[0].window_rgb, 0x0B0D10);
+    assert!(samples.plugin_themes(ProfileMode::Private, base).is_empty());
+    assert!(samples.plugin_themes(ProfileMode::Safe, base).is_empty());
     assert!(center.toolbar_items(ProfileMode::Normal).is_empty());
     assert!(center.status_badges(ProfileMode::Normal).is_empty());
 
@@ -398,20 +393,7 @@ fn plugin_themes_toolbar_and_status_badges_respect_mode_and_grants() {
 }
 
 #[test]
-fn parse_hex_rgb_rejects_multibyte_utf8_at_byte_6_without_panicking_and_sanitize_label_blocks_bidi()
-{
-    assert_eq!(parse_hex_rgb(&Some("#0b0d10".into()), 0xFFFFFF), 0x0B0D10);
-    assert_eq!(parse_hex_rgb(&Some("#0B0D10FF".into()), 0xFFFFFF), 0x0B0D10);
-    for bad in [
-        "#12345中",
-        "#abc🦀d",
-        "#112233ZZ",
-        "#12345",
-        "#1234567",
-        "0b0d10",
-    ] {
-        assert_eq!(parse_hex_rgb(&Some(bad.into()), 0xABCDEF), 0xABCDEF);
-    }
+fn sanitize_label_blocks_bidi_and_snapshot_revision_changes() {
     assert_eq!(
         sanitize_label(Some("  石板极简  "), 48),
         Some("石板极简".into())

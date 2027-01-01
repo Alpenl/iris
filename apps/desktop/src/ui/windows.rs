@@ -926,9 +926,28 @@ impl Windows {
             }),
         };
 
+        let observed_owner = owner.clone();
         cx.global_mut::<Self>().settings_opening = true;
         let task = cx.open_window(options, move |window, cx| {
-            let root = cx.new(|cx| SettingsWindow::new(initial, actions, window, cx));
+            let root = cx.new(|cx| {
+                // Plugin approval happens back in the player. A settings
+                // window left open must follow grants, restores and expiry.
+                if mode == startup::Mode::Normal
+                    && let Some(center) = cx.global::<Self>().plugin_center.clone()
+                {
+                    let id = window.window_handle().window_id();
+                    cx.observe(&center, move |_, _, cx| {
+                        let owner = observed_owner.clone();
+                        cx.defer(move |cx| {
+                            if settings_bridge::settings_target(id, mode, &owner, cx).is_some() {
+                                Self::sync_settings_for(mode, Some(owner), None, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                SettingsWindow::new(initial, actions, window, cx)
+            });
             let weak = root.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let _ = weak.update(cx, |view, cx| view.forget_appearance(window, cx));

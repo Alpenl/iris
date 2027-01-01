@@ -1,7 +1,10 @@
 //! Appearance page top visual block (live 16:10 mini-window preview + 3×2 theme
 //! swatch grid) and Tracks page live subtitle preview canvas.
 
-use super::{catalog::timeline_caption, highlight_wash, on_activate, tr, types::PluginThemeEntry};
+use super::{
+    SettingsCommand, catalog::timeline_caption, highlight_wash, on_activate, tr,
+    types::PluginThemeEntry,
+};
 use crate::ui::kit::{
     ThemeTokens, builtin_themes, icons,
     tokens::{rgb_opaque, with_alpha},
@@ -11,7 +14,7 @@ use gpui::{
     Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px,
     relative, rgb, rgba, size,
 };
-use iris_data::config::Preferences;
+use iris_data::config::{Change, Preferences};
 use std::sync::{Arc, OnceLock};
 
 const SCENE_W: usize = 320;
@@ -408,7 +411,7 @@ fn swatch_card(
 }
 
 /// Top visual block of the Appearance page: live preview on the left, 3×2 theme
-/// swatch grid on the right, plus optional authorized plugin theme swatches below.
+/// swatch grid on the right, plus verified plugin themes for explicit review.
 pub(super) fn appearance_hero(
     prefs: &Preferences,
     plugin_themes: &[PluginThemeEntry],
@@ -416,9 +419,10 @@ pub(super) fn appearance_hero(
     t: ThemeTokens,
     english: bool,
     highlighted: bool,
-    on_select_theme: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    on_select_theme: impl Fn(SettingsCommand, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let themes = builtin_themes();
+    let using_plugin = plugin_themes.iter().any(|item| item.selected);
     let scale = (f32::from(t.text_md) / 13.).max(1.);
     let grid_w = (288. * scale).round().min(360.);
     let grid_row = |start: usize| {
@@ -428,7 +432,7 @@ pub(super) fn appearance_hero(
                 .enumerate()
                 .map(|(i, info)| {
                     let idx = start + i;
-                    let selected = prefs.theme.eq_ignore_ascii_case(info.id);
+                    let selected = !using_plugin && prefs.theme.eq_ignore_ascii_case(info.id);
                     let id = info.id.to_owned();
                     let cb = on_select_theme.clone();
                     let st = ThemeTokens::for_theme(info.id);
@@ -442,13 +446,19 @@ pub(super) fn appearance_hero(
                             colors: [st.bg, st.surface, st.accent, st.line, st.line_strong],
                         },
                         t,
-                        move |window, cx| cb(id.clone(), window, cx),
+                        move |window, cx| {
+                            cb(SettingsCommand::Save(Change::Theme(id.clone())), window, cx)
+                        },
                     ))
                 }),
         )
     };
 
-    let plugin_label = tr(english, "插件主题", "Plugin themes");
+    let plugin_label = tr(
+        english,
+        "插件主题 · 在当前播放窗口确认",
+        "Plugin themes · Review in this player window",
+    );
     let plugin_strip = (!plugin_themes.is_empty()).then(|| {
         div()
             .w_full()
@@ -473,24 +483,15 @@ pub(super) fn appearance_hero(
                     .flex_wrap()
                     .gap(px(8.))
                     .children(plugin_themes.iter().enumerate().map(|(idx, pt)| {
-                        let theme_id = pt.theme_id.clone();
-                        let multi = plugin_themes
-                            .iter()
-                            .filter(|other| other.plugin_id == pt.plugin_id)
-                            .count()
-                            > 1;
-                        let a11y_id = if multi {
-                            format!("settings-plugin-theme-{}-{}", pt.plugin_id, pt.theme_id)
-                        } else {
-                            format!("settings-plugin-theme-{}", pt.plugin_id)
-                        };
+                        let owner = pt.owner.clone();
+                        let a11y_id = format!("settings-plugin-theme-{}", owner.id());
                         let cb = on_select_theme.clone();
                         swatch_card(
                             SwatchCard {
                                 id: ("settings-plugin-theme", idx),
                                 a11y_id: SharedString::from(a11y_id),
                                 name: pt.label.clone().into(),
-                                selected: prefs.theme == pt.theme_id,
+                                selected: pt.selected,
                                 builtin: false,
                                 colors: [
                                     rgb_opaque(pt.window_rgb),
@@ -501,7 +502,13 @@ pub(super) fn appearance_hero(
                                 ],
                             },
                             t,
-                            move |window, cx| cb(theme_id.clone(), window, cx),
+                            move |window, cx| {
+                                cb(
+                                    SettingsCommand::ReviewPluginTheme(owner.clone()),
+                                    window,
+                                    cx,
+                                )
+                            },
                         )
                     })),
             )

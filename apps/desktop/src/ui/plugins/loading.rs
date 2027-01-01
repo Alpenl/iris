@@ -18,6 +18,7 @@ mod tests;
 pub(super) enum PendingOpen {
     Select(String),
     Enable(String),
+    Theme(iris_plugin_host::manifest::Registration),
     PackageReview,
     Bundled(String),
     InputArchive { revision: u64, row: usize },
@@ -28,6 +29,7 @@ impl PendingOpen {
     pub(super) fn selection(&self) -> Option<&str> {
         match self {
             Self::Select(id) | Self::Enable(id) | Self::Uninstall(id) => Some(id),
+            Self::Theme(owner) => Some(owner.id()),
             Self::PackageReview | Self::Bundled(_) | Self::InputArchive { .. } => None,
         }
     }
@@ -400,6 +402,12 @@ impl Desktop {
             return;
         }
         match pending {
+            Some(PendingOpen::Theme(owner)) if message.is_none() => {
+                if let Err(err) = self.preview_configuration(&next_page, Some(&owner), window, cx) {
+                    self.offline_list(Err(err), window, cx);
+                }
+                return;
+            }
             Some(PendingOpen::Bundled(id)) if message.is_none() => {
                 if let Err(err) = self.inspect_selected_bundle(&next_page, id, window, cx) {
                     self.offline_list(Err(err), window, cx);

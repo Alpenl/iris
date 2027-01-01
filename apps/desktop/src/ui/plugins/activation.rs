@@ -4,7 +4,7 @@ use crate::ui::workspaces::Plan;
 use gpui::AppContext;
 use gpui::{Context, Entity, EntityId, Window};
 use iris_app::{LoadId, Phase};
-use iris_plugin_host::{ProfileMode, session::Configuration};
+use iris_plugin_host::{ProfileMode, manifest::Registration, session::Configuration};
 use std::rc::Rc;
 
 pub(super) struct Review {
@@ -28,7 +28,7 @@ impl Desktop {
     pub(in crate::ui) fn configuration_current(
         &self,
         binding: &Configuration,
-        cx: &Context<Self>,
+        cx: &gpui::App,
     ) -> bool {
         let center = self.plugin_owner().read(cx);
         profile(self.mode) == ProfileMode::Normal
@@ -58,6 +58,7 @@ impl Desktop {
     pub(super) fn preview_configuration(
         &mut self,
         page: &Rc<Page>,
+        swatch: Option<&Registration>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -69,10 +70,11 @@ impl Desktop {
         {
             return Err("当前资料未授权管理插件。");
         }
-        let plan = self
-            .plugin_owner()
-            .read(cx)
-            .proposal(&page.snapshot, self.appearance.colors())?;
+        let plan = self.plugin_owner().read(cx).proposal(
+            &page.snapshot,
+            self.appearance.colors(),
+            swatch,
+        )?;
         let review = Review {
             plan,
             window: cx.entity_id(),

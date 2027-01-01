@@ -533,6 +533,17 @@ impl Desktop {
         self.begin_plugins_with(Some(PendingOpen::Enable(id)), window, cx);
     }
 
+    pub(in crate::ui) fn begin_plugin_theme_review(
+        &mut self,
+        owner: iris_plugin_host::manifest::Registration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_review_plugins() {
+            self.begin_plugins_with(Some(PendingOpen::Theme(owner)), window, cx);
+        }
+    }
+
     pub(in crate::ui) fn begin_plugin_package_review(
         &mut self,
         window: &mut Window,
@@ -653,7 +664,7 @@ impl Desktop {
                         refresh = true
                     );
                 }
-                Action::Preview => try_route!(self.preview_configuration(page, window, cx)),
+                Action::Preview => try_route!(self.preview_configuration(page, None, window, cx)),
                 Action::ReviewRun | Action::NextRun | Action::Optional(_) => {
                     try_route!(self.review_action(page, action, window, cx), refresh = true);
                 }
