@@ -210,10 +210,59 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
 
 #[test]
 fn embedded_line_seeks_follow_the_paused_primary_across_a_gap_and_reject_stale_input() {
+    embedded_line_seeks(start_clip);
+}
+
+#[test]
+fn one_video_thread_must_not_shorten_the_embedded_subtitle_search() {
+    use crate::{Shared, VideoOutput, worker};
+    use iris_base::rt::{ThreadRole, spawn_thread};
+
+    embedded_line_seeks(|path| {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let (tx, wake) = sync_channel(1);
+        let shared = Arc::new(Shared::new(VideoOutput::Software));
+        let inner = Arc::clone(&shared);
+        let (commands, incoming) = sync_channel(crate::COMMAND_LIMIT);
+        let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
+            let client = Arc::new(worker::open(0.into()).unwrap());
+            client.command(&["set", "vd-lavc-threads", "1"]).unwrap();
+            assert_eq!(client.get_property_f64("vd-lavc-threads").unwrap(), 1.0);
+            let option = "demuxer-readahead-secs";
+            let original = client.get_property_f64(option).unwrap();
+            worker::pump(
+                id,
+                path.to_str().unwrap(),
+                0.into(),
+                &inner,
+                incoming,
+                |_| {
+                    let _ = tx.try_send(());
+                },
+                Arc::clone(&client),
+            )
+            .unwrap();
+            // The scenario finishes with the internal track switched off.
+            assert_eq!(client.get_property_f64(option).unwrap(), original);
+        })
+        .unwrap();
+        let playback = Playback {
+            id,
+            shared,
+            commands,
+            thread: Some(thread),
+            preview_worker: None,
+        };
+        (session, id, playback, wake)
+    });
+}
+
+fn embedded_line_seeks(start: impl FnOnce(PathBuf) -> (Session, LoadId, Playback, Receiver<()>)) {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("embedded.mkv");
     std::fs::write(&clip, crate::timeline::CLIP).unwrap();
-    let (mut session, id, playback, wake) = start_clip(clip);
+    let (mut session, id, playback, wake) = start(clip);
     let wait = |expected: &[Receipt], ready: fn(&crate::Update) -> bool| {
         let until = Instant::now() + Duration::from_secs(5);
         let mut seen = Vec::new();

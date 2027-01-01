@@ -341,6 +341,10 @@ impl Subtitles {
         }
     }
 
+    pub(super) fn native_active(&self) -> bool {
+        self.showing.is_some()
+    }
+
     pub(super) fn embedded_selected(&mut self, id: Option<u32>) {
         if self.showing != id {
             self.showing = id;

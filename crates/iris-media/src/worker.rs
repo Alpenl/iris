@@ -673,11 +673,27 @@ fn pump(
     let mut secondary_sub_pos = u32::MAX;
     apply_subtitle_style(&client, shared, &mut subtitle_style_version);
     apply_secondary_sub_pos(&client, shared, &mut secondary_sub_pos);
+    let live = matches!(shared.input, crate::PlaybackInput::Live(_));
+    // sub-seek only searches cues already decoded from the interleaved
+    // stream. mpv's one-second default misses even short pauses in dialogue
+    // when a software decoder needs few video packets (e.g. one thread).
+    // Request a short look-ahead while an embedded track is selected. Keep
+    // the demuxer's byte limit and never change the live input budget.
+    const READAHEAD: &str = "demuxer-readahead-secs";
+    const DIALOGUE_SECONDS: f64 = 5.0;
+    let normal_readahead = if live {
+        None
+    } else {
+        client
+            .get_property_f64(READAHEAD)
+            .ok()
+            .filter(|&v| v < DIALOGUE_SECONDS)
+    };
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
         split: matches!(shared.input, crate::PlaybackInput::Split(_)),
-        live: matches!(shared.input, crate::PlaybackInput::Live(_)),
+        live,
         decoder: decoder::Settings::new(!software),
         adjustments: color::adjustment::Controls::open(&client, software),
         subtitles: subtitles::Subtitles::new(id, shared.subtitle_input.clone()),
@@ -693,6 +709,7 @@ fn pump(
         let old_size = current.render_size(limit, software);
         let old_layout = current.layout();
         let prior = receipts.finished.len();
+        let embedded = current.subtitles.native_active();
         while let Some(event) = client.wait_event(0.0) {
             if shared.stop.is_cancelled() {
                 return Ok(());
@@ -702,6 +719,13 @@ fn pump(
             current.color.observe(&client, &event);
             current.adjustments.observe(&event);
             current.event(event)?;
+        }
+        let active = current.subtitles.native_active();
+        if let Some(normal) = normal_readahead
+            && embedded != active
+        {
+            let _ = client
+                .set_property_f64_async(READAHEAD, if active { DIALOGUE_SECONDS } else { normal });
         }
         let visible = shared.visible.load(Ordering::Relaxed);
         current.adjustments.set_visible(visible);
