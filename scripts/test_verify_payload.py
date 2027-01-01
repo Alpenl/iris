@@ -746,6 +746,8 @@ class VerifyPayload(unittest.TestCase):
             "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
             "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
             "tests/probes/photo_tiles/panorama.rs",
+            "tests/probes/sync_group/camera-a.mkv", "tests/probes/sync_group/camera-b.mkv",
+            "tests/probes/sync_group/arm.c3d", "tests/probes/sync_group/generate.py",
             "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/probes/pdf_component/fixture.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
             "tests/fixtures/sdk/0.0.3/plugin.json",
             "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
