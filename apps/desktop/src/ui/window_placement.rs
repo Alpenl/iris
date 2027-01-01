@@ -12,7 +12,8 @@ use crate::{
     platform::{self, window_placement as native},
     startup,
 };
-use geometry::{Cycle, Growth, Mode, Rect, Saved, Scale, Screen, Size, record, restore, target};
+pub(super) use geometry::Saved;
+use geometry::{Cycle, Growth, Mode, Rect, Scale, Screen, Size, record, restore, target};
 use gpui::{
     App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Subscription, Task, Window,
     WindowBounds, WindowOptions, point, px, size,
@@ -97,12 +98,21 @@ pub(super) fn initial(mode: startup::Mode, cx: &App) -> WindowOptions {
 /// The notes come back where they last stood in a window of their own, and
 /// stand `beside` the player the first time.
 pub(super) fn notes(beside: Option<Saved>, cx: &App) -> WindowOptions {
-    let (default, min) = ((1180., 760.), (560., 400.));
+    let saved = cx.global::<LayoutState>().notes().or(beside);
+    panel(saved, (1180., 760.), (560., 400.), cx)
+}
+
+/// A window for a panel that leaves the player.
+pub(super) fn panel(
+    saved: Option<Saved>,
+    default: (f32, f32),
+    min: (f32, f32),
+    cx: &App,
+) -> WindowOptions {
     let mut options = platform::options(cx);
     options.window_min_size = Some(size(px(min.0), px(min.1)));
     let list = displays(cx);
     let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
-    let saved = cx.global::<LayoutState>().notes().or(beside);
     if let Some((index, saved)) = restore(saved, &screens, default, min) {
         configure(&mut options, list[index].id(), screens[index].work, saved);
     }

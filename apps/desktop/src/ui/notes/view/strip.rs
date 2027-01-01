@@ -1,5 +1,4 @@
 //! The row of open notes and the buttons beside it.
-use super::super::NotesEvent;
 use super::{NotesView, popup::Popup, tabs::Tab};
 use crate::ui::{
     kit::{self, Button, Glyph, ThemeTokens},
@@ -286,14 +285,7 @@ impl NotesView {
                         },
                     )
                 });
-            end.children(outline).child(self.icon(
-                "notes-pop-out",
-                Glyph::Expand,
-                ("在独立窗口中打开", "Open in its own window"),
-                window,
-                cx,
-                |_, _, cx| cx.emit(NotesEvent::PopOut),
-            ))
+            end.children(outline)
         } else {
             end.child(self.icon(
                 "notes-more",

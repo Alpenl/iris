@@ -501,12 +501,13 @@ impl Desktop {
         let media_info = (!narrow && width >= 900.)
             .then(|| self.titlebar_media_info())
             .flatten();
+        // One switch for each side. Settings stand before the right one.
         let files = Some(self.gallery_button(window, cx));
-        let notes = self.notes_eligible().then(|| self.notes_button(window, cx));
-        let (left, notes_right, files_right) = if self.gallery.right {
-            (notes, None, files)
+        let tools = self.has_tools().then(|| self.tools_button(window, cx));
+        let (left, right) = if self.gallery.right {
+            (tools, files)
         } else {
-            (files, notes, None)
+            (files, tools)
         };
         let drag_area = div()
             .id("titlebar-drag")
@@ -647,9 +648,8 @@ impl Desktop {
             .children(fs_displays)
             .child(preset_pill)
             .child(self.frameless_button(a, t, window, cx))
-            .children(notes_right)
             .child(self.settings_button(cx))
-            .children(files_right)
+            .children(right)
             .when_some(light, |v, light| {
                 v.child(self.pin_light(light, symbols, a, t, window, cx))
             })
@@ -672,6 +672,10 @@ impl Desktop {
     pub(super) fn titlebar_end(&self, window: &Window) -> &gpui::FocusHandle {
         if platform::DRAWS_CAPTION || native::next_light(window).is_some() {
             &self.pin_focus
+        } else if self.gallery.right {
+            &self.gallery.trigger
+        } else if self.has_tools() {
+            &self.tools.trigger
         } else {
             &self.settings_focus
         }
@@ -913,7 +917,7 @@ fn caption_buttons(
 /// its native controls.
 /// Linux keeps the bar of its own decorations.
 pub(super) fn plain_titlebar(
-    title: &'static str,
+    title: impl Into<SharedString>,
     detail: Option<SharedString>,
     buttons: Option<AnyElement>,
     a: kit::Appearance,
@@ -959,7 +963,7 @@ pub(super) fn plain_titlebar(
                         t.text_dim
                     })
                     .map(|v| drag_region(v, window))
-                    .child(div().flex_none().child(title))
+                    .child(div().flex_none().child(title.into()))
                     .children(
                         detail.map(|text| kit::ellipsis_text(text).flex_1().text_color(t.text_dim)),
                     ),

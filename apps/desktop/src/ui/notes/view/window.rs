@@ -9,10 +9,11 @@ use crate::{
     ui::{
         kit::{self, Button, Glyph},
         titlebar::plain_titlebar,
+        tools::{dock_words, follows},
         window_placement::remember_notes,
     },
 };
-use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
 
 pub(in crate::ui) struct NotesWindow {
     view: Entity<NotesView>,
@@ -41,14 +42,10 @@ impl Render for NotesWindow {
                 .disabled(view.active.is_none())
                 .on_activate(cx, |v, _, cx| v.set_split(!v.split, cx))
                 .into_any_element();
-            let dock = view.icon(
-                "notes-dock",
-                Glyph::PanelRight,
-                ("贴回播放窗口", "Dock in the player window"),
-                window,
-                cx,
-                |_, _, cx| cx.emit(NotesEvent::Dock),
-            );
+            let (glyph, words) = dock_words(cx);
+            let dock = view.icon("notes-dock", glyph, words, window, cx, |_, _, cx| {
+                cx.emit(NotesEvent::Dock)
+            });
             let fixed = view.fixed;
             let label = a.label("只跟随这个播放窗口", "Follow only this player");
             let glyph = if fixed { Glyph::PinFill } else { Glyph::Pin };
@@ -70,13 +67,8 @@ impl Render for NotesWindow {
                 .child(dock)
                 .into_any_element()
         });
-        let follows = self.view.read(cx).media.as_ref().map(|media| {
-            SharedString::from(if a.english() {
-                format!("Following {}", media.title)
-            } else {
-                format!("跟随 {}", media.title)
-            })
-        });
+        let media = self.view.read(cx).media.as_ref();
+        let follows = media.map(|media| follows(&media.title, a));
         let view = self.view.downgrade();
         let close = move |_: &mut Window, cx: &mut gpui::App| {
             _ = view.update(cx, |_, cx| cx.emit(NotesEvent::Close))

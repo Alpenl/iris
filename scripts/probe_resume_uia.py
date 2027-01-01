@@ -226,7 +226,7 @@ def validate(pid, stage, output):
     button("transport", "播放")
     if stage == "register":
         seek(1.5, 10)
-        button("gallery", "图库侧栏")
+        button("gallery", "左侧面板")
         expect("rows gallery-list 图库项目 focus=0 ids=gallery-option-1 names=当前目标，影音，anchor.y4m")
         expect("same paused clip")
         button("gallery-more", "更多")

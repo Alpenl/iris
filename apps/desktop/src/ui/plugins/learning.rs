@@ -783,7 +783,7 @@ impl Desktop {
                             center.finish_script_command(profile, &lease, ready)
                         }) {
                             Ok(effects) => {
-                                view.apply_script_effects(&effects, cx);
+                                view.apply_script_commands(&effects, cx);
                                 let mut lines = effects.toasts;
                                 for cmd in effects.commands {
                                     lines.push(format!("已执行命令 · {cmd}"));

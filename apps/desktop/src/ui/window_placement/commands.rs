@@ -227,20 +227,24 @@ impl Desktop {
         }
     }
 
-    /// A frame next to the picture, on the side where the notes dock.
-    pub(in crate::ui) fn beside_picture(&self, window: &Window, cx: &App) -> Option<Saved> {
-        const WIDTH: f32 = 620.;
+    /// A frame next to the picture, on the side where panels dock.
+    pub(in crate::ui) fn beside_picture(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Saved> {
         let display = window.display(cx)?;
         let player = rect(window.inner_window_bounds().get_bounds());
-        // Room that docked notes are about to give back.
+        // Room that a docked panel is about to give back.
         let docked = self.gallery.docked(TOOLS, window);
         let x = if self.gallery.on_right(TOOLS) {
             player.x + player.w - docked
         } else {
-            player.x + docked - WIDTH
+            player.x + docked - width
         };
         Some(Saved {
-            normal: Rect::new(x, player.y, WIDTH, player.h),
+            normal: Rect::new(x, player.y, width, player.h),
             display: screen(display.as_ref()).uuid,
             mode: Mode::Windowed,
         })

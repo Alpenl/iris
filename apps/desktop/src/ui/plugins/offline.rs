@@ -199,7 +199,7 @@ impl Desktop {
                     }
                     self.check_workspace(window, cx);
                     self.check_contributions(window, cx);
-                    self.check_script_panel(window, cx);
+                    self.check_script_panels(cx);
                     self.offline_list(
                         "已撤销此测试版的信任，所有窗口的相关调用已停止。",
                         window,
@@ -343,7 +343,7 @@ impl Desktop {
             }
             self.check_workspace(window, cx);
             self.check_contributions(window, cx);
-            self.check_script_panel(window, cx);
+            self.check_script_panels(cx);
             // The old page and every other open confirmation are now stale.
             self.offline_list("正在保存选择…", window, cx);
         }

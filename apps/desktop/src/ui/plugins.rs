@@ -616,7 +616,7 @@ impl Desktop {
                     if changed {
                         self.check_workspace(window, cx);
                         self.check_contributions(window, cx);
-                        self.check_script_panel(window, cx);
+                        self.check_script_panels(cx);
                     }
                     message = Some(match (changed, change) {
                         (true, Change::Disable) => Ok("此资料的所有窗口已停用该插件。"),

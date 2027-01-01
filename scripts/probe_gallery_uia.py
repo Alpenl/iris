@@ -231,7 +231,7 @@ GALLERY = r"""
     # sources aside before thumbnails can be requested by the first reveal.
     Move-GalleryFixture 398 $false
     Move-GalleryFixture 397 $false
-    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
     $disclosure = $trigger.GetCurrentPattern($expand)
     if ($disclosure.Current.ExpandCollapseState.ToString() -cne 'Collapsed') { throw 'open at startup' }
     Assert-IrisOwner $trigger
@@ -243,7 +243,7 @@ GALLERY = r"""
     $null = Get-GalleryItem 1 $video
     if ($disclosure.Current.ExpandCollapseState.ToString() -cne 'Expanded') { throw 'not expanded' }
     Send-ListKey 117
-    $null = Get-IrisFocus 'gallery' '图库侧栏' $false
+    $null = Get-IrisFocus 'gallery' '左侧面板' $false
     Send-ListKey 117
     $null = Get-GalleryItem 1 $video
     Test-GalleryPage
@@ -404,7 +404,7 @@ GALLERY = r"""
     Test-GalleryToggle 'photo-keep' '翻页保持缩放和位置' 'Off'
     $oldStrip = $row.GetCurrentPattern($choice)
     Send-ListKey 117
-    $null = Get-IrisFocus 'gallery' '图库侧栏' $false
+    $null = Get-IrisFocus 'gallery' '左侧面板' $false
     Send-ListKey 117
     $null = Get-GalleryItem 2 ($current + $a)
 
@@ -423,7 +423,7 @@ GALLERY = r"""
     $stripEnd = $row.GetCurrentPattern($choice)
     $null = Get-IrisTab 'filmstrip-close' '收起胶片条'
     Send-IrisKey 27
-    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $false
+    $trigger = Get-IrisFocus 'gallery' '左侧面板' $false
     if (Find-IrisNode 'photo-filmstrip') { throw 'strip still exposed' }
     $disclosure = $trigger.GetCurrentPattern($expand)
     Assert-IrisOwner $trigger
@@ -438,7 +438,7 @@ GALLERY = r"""
     Test-GalleryChoices @('gallery-photos', 'gallery-rows', 'gallery-right')
     Assert-IrisOwner $trigger
     $disclosure.Collapse()
-    $pause = Get-IrisFocus 'gallery' '图库侧栏' $false
+    $pause = Get-IrisFocus 'gallery' '左侧面板' $false
     if ((Find-IrisNode 'gallery-list') -or $disclosure.Current.ExpandCollapseState.ToString() -cne 'Collapsed') {
         throw 'sidebar still visible'
     }
@@ -472,7 +472,7 @@ def expected():
     second = status("2/398  已选媒体  a.png")
     third = status("3/398  已选媒体  b.png")
     failure = status("397/398  打开失败  p397.png")
-    trigger = button("gallery", "图库侧栏")
+    trigger = button("gallery", "左侧面板")
     video = item(1, "当前目标，影音，clip.y4m")
     a, b = "图片，a.png，缩略图已就绪", "图片，b.png，缩略图已就绪"
     current = "当前目标，"

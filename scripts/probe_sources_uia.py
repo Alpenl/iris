@@ -290,7 +290,7 @@ STEPS = r"""
             $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty,$types::ListItem)
             if ($list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
             # The gallery trigger exposes ExpandCollapse, not Invoke.
-            $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+            $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
             $expand = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
             $trigger.GetCurrentPattern($expand).Collapse()
             $null = Wait-Iris 'gallery-closed' { !(Find-IrisNode 'gallery-list') }

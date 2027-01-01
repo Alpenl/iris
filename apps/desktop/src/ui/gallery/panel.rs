@@ -183,7 +183,7 @@ impl Desktop {
         } else {
             Glyph::PanelLeft
         };
-        let label = a.label("图库侧栏", "Gallery sidebar");
+        let label = gallery.side_name(FILES, a);
         let hint = self
             .keymap
             .keys(
@@ -659,7 +659,7 @@ impl Desktop {
         let shell = div()
             .id("gallery-panel")
             .role(Role::Group)
-            .aria_label(a.label("图库侧栏", "Gallery sidebar"))
+            .aria_label(gallery.side_name(FILES, a))
             .when(gallery.partial, |el| {
                 el.aria_description(a.label(
                     "部分目录未列完，仅显示已载入的项目。",
@@ -883,7 +883,7 @@ impl Desktop {
         let gallery = &self.gallery;
         let [left, right] = gallery.insets(window);
         let seats = gallery.seats(window);
-        let notes = seats[TOOLS].and_then(|seat| self.notes_panel(seat, window, cx));
+        let tools = seats[TOOLS].map(|seat| self.tools_panel(seat, window, cx));
         let body = div()
             .relative()
             .w_full()
@@ -903,7 +903,7 @@ impl Desktop {
                 ),
             )
             .children(self.sides_scrim(window, cx))
-            .children(notes);
+            .children(tools);
         if let Some(strip) = &gallery.strip {
             return body.child(self.filmstrip(strip, window, cx));
         }

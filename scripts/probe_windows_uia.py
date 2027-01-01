@@ -274,7 +274,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         }
         foreach ($id in 'transport', 'position', 'volume', 'jump-time', 'screen',
                  'speed-options', 'subtitle-settings', 'audio-settings', 'mute', 'more', 'ab-loop-tag', 'input-status', 'input-play',
-                 'dock-prev', 'dock-next', 'gallery', 'open-palette', 'notes', 'settings', 'pin-window',
+                 'dock-prev', 'dock-next', 'gallery', 'open-palette', 'settings', 'tools', 'pin-window',
                  'window-minimize', 'window-size', 'window-close') {
             if (Find-IrisNode $id) { throw 'exposed background' }
         }
@@ -407,9 +407,9 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisTab 'more' '更多'
         $null = Get-IrisTab 'screen' '全屏'
         $null = Get-IrisTab 'open-palette' '命令面板'
-        $null = Get-IrisTab 'gallery' '图库侧栏'
-        $null = Get-IrisTab 'notes' '笔记'
+        $null = Get-IrisTab 'gallery' '左侧面板'
         $null = Get-IrisTab 'settings' '设置'
+        $null = Get-IrisTab 'tools' '右侧面板'
         $null = Get-IrisTab 'pin-window' '窗口置顶'
         $null = Get-IrisTab 'transport' '播放'
         $mute = Get-IrisFocus 'mute' '静音' $true
@@ -1463,9 +1463,9 @@ def validate(pid, output, *, m2=False):
             boost, audio, volume + "0/100/100", level, volume + "focus=True", subtitles, audio, speed, more,
             "screen ControlType.Button 全屏 focus=True",
             "open-palette ControlType.Button 命令面板 focus=True",
-            "gallery ControlType.Button 图库侧栏 focus=True",
-            "notes ControlType.Button 笔记 focus=True",
+            "gallery ControlType.Button 左侧面板 focus=True",
             "settings ControlType.Button 设置 focus=True",
+            "tools ControlType.Button 右侧面板 focus=True",
             "pin-window ControlType.Button 窗口置顶 focus=True", play, mute, unmute, level, second, pause, play, "retired transport rejected", "retired volume rejected",
             "retired mute rejected", level, unmute, mute, time + "0/1.5/18", more, menu, one,
             "next-chapter ControlType.Button 下一章 focus=True", two, three,

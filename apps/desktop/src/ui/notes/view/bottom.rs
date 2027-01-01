@@ -205,7 +205,6 @@ impl NotesView {
         let t = self.appearance.tokens();
         self.list_row((id, None), label.clone(), false, window, cx, act)
             .text_color(t.accent)
-            .hover(move |v| v.bg(t.hover))
             .child(kit::ellipsis_text(label).flex_1())
             .children(hint.map(|h| badge(h, t.text_faint, t)))
             .into_any_element()

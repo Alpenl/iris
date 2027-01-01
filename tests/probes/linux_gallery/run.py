@@ -28,7 +28,7 @@ finally:
 IMAGE, ITEM, TOGGLE, LIST = 27, 32, 62, 98
 HORIZONTAL, PRESSED, SELECTABLE, SELECTED, VERTICAL = (1 << bit for bit in (14, 20, 22, 23, 29))
 READY = ax.ENABLED | ax.SENSITIVE | ax.SHOWING | ax.VISIBLE
-GALLERY = ("gallery", "图库侧栏")
+GALLERY = ("gallery", "左侧面板")
 MENU = ("gallery-more", "更多")
 SWITCH = ("gallery-filmstrip", "胶片条")
 GRIP = ("gallery-width", "图库宽度", ax.SLIDER)
