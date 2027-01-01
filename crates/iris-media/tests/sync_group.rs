@@ -8,7 +8,8 @@ use iris_core::{Action, Command, Receipt, Session};
 use iris_media::{Frame, Playback, PlaybackStats};
 use std::{
     path::Path,
-    sync::mpsc::{self, Receiver},
+    rc::Rc,
+    sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
 
@@ -67,7 +68,7 @@ fn inspect(frame: &Frame, back: bool) -> Option<Picture> {
 struct Video {
     session: Session,
     player: Playback,
-    wake: Receiver<()>,
+    wake: Rc<Receiver<()>>,
     back: bool,
     frame: Option<Picture>,
     stats: PlaybackStats,
@@ -75,12 +76,11 @@ struct Video {
 }
 
 impl Video {
-    fn open(folder: &Path, back: bool) -> Self {
+    fn open(folder: &Path, back: bool, notify: SyncSender<()>, wake: Rc<Receiver<()>>) -> Self {
         let path = folder.join(if back { "b.mkv" } else { "a.mkv" });
         std::fs::write(&path, if back { BACK } else { FRONT }).unwrap();
         let mut session = Session::default();
         let id = session.begin().unwrap();
-        let (notify, wake) = mpsc::sync_channel(1);
         let player = Playback::start(id, path, 0, move || {
             let _ = notify.try_send(());
         })
@@ -99,13 +99,14 @@ impl Video {
         video
     }
 
-    fn read(&mut self) {
+    fn read(&mut self) -> bool {
         let Some(next) = self.player.take() else {
-            return;
+            return false;
         };
         let update = next.unwrap();
         assert!(self.session.observe(update.id, update.state));
         self.stats = update.stats;
+        let painted = update.frame.is_some();
         if let Some(frame) = update.frame {
             self.frame = Some(inspect(&frame, self.back).expect("missing marker or joint"));
         }
@@ -115,9 +116,10 @@ impl Video {
                 Receipt::Applied(self.pending.take().expect("unsolicited receipt"))
             );
         }
+        painted
     }
 
-    fn wait(&mut self, until: impl Fn(&Self) -> bool) {
+    fn wait(&mut self, mut until: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             self.read();
@@ -190,9 +192,12 @@ impl Video {
         self.session.state().position.as_millis() as i64
     }
 
-    fn next(&mut self) {
+    fn next(&mut self, mut drain: impl FnMut()) {
         let last = self.frame.unwrap().time_ms;
-        self.wait(|v| v.frame.unwrap().time_ms > last);
+        self.wait(|v| {
+            drain();
+            v.frame.unwrap().time_ms > last
+        });
     }
 
     fn speed(&mut self, percent: u16) {
@@ -261,12 +266,19 @@ impl Group<'_> {
         );
     }
 
-    fn play_until(&mut self, until: i64) -> (Vec<i64>, Vec<i64>) {
+    fn play_until(&mut self, until: i64) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
         let mut offsets = Vec::new();
         let mut pose_offsets = Vec::new();
+        let mut back_updates = Vec::new();
         while self.master.frame.unwrap().time_ms < until {
-            self.master.next();
-            self.back.read();
+            // Each player has just one replaceable delivery slot. Service
+            // both on either wake, including while the master is between
+            // frames. Only a new master image triggers a measurement.
+            self.master.next(|| {
+                if self.back.read() {
+                    back_updates.push(self.back.frame.unwrap().time_ms);
+                }
+            });
             let front = self.master.frame.unwrap();
             let back = self.back.frame.unwrap();
             offsets.push(back.time_ms - front.time_ms);
@@ -282,19 +294,21 @@ impl Group<'_> {
                 }
             }
         }
-        (offsets, pose_offsets)
+        (offsets, pose_offsets, back_updates)
     }
 }
 
 #[test]
 fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
     let dir = tempfile::tempdir().unwrap();
-    let mut primary = Video::open(dir.path(), false);
+    let (notify, wake) = mpsc::sync_channel(1);
+    let wake = Rc::new(wake);
+    let mut primary = Video::open(dir.path(), false, notify.clone(), Rc::clone(&wake));
     primary.seek(400);
     primary.pause(false);
     let mut single = Vec::new();
     while primary.frame.unwrap().time_ms < 800 {
-        primary.next();
+        primary.next(|| {});
         single.push(primary.frame.unwrap().time_ms);
     }
     primary.pause(true);
@@ -305,7 +319,7 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         })
     );
 
-    let mut follower = Video::open(dir.path(), true);
+    let mut follower = Video::open(dir.path(), true, notify, wake);
     let positions = {
         let mut group = Group {
             master: &mut primary,
@@ -324,7 +338,11 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         group.seek(800);
         group.verify_pose(800);
         group.pause(false);
-        let (stable, pose) = group.play_until(1200);
+        let (stable, pose, back_updates) = group.play_until(1200);
+        // libmpv resets drop counters at a seek. Snapshot the actual run
+        // before the speed change and the subsequent realignment.
+        let master_counters = group.master.counters();
+        let back_counters = group.back.counters();
         assert_eq!(stable.len(), pose.len());
         assert!(
             stable.len() >= 2
@@ -334,14 +352,17 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
                     .count()
                     * 2
                     >= stable.len(),
-            "stable_drift_ms={stable:?} master_counters={} back_counters={}",
-            group.master.counters(),
-            group.back.counters()
+            "stable_drift_ms={stable:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
         );
         group.back.speed(200);
-        let (fast, _) = group.play_until(1600);
+        let (fast, _, fast_updates) = group.play_until(1600);
+        let fast_master = group.master.counters();
+        let fast_back = group.back.counters();
         assert_eq!(group.master.session.state().speed_percent, 100);
-        assert!(matches!(group.readings().0, Sample::Drift(ms) if ms > VIDEO_TOLERANCE));
+        assert!(
+            matches!(group.readings().0, Sample::Drift(ms) if ms > VIDEO_TOLERANCE),
+            "double_speed_drift_ms={fast:?} back_updates_ms={fast_updates:?} master_counters={fast_master} back_counters={fast_back}"
+        );
         group.pause(true);
         group.back.speed(100);
         let start = Instant::now();
@@ -352,9 +373,12 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             "paired {}",
             serde_json::json!({
                 "initial_error_ms":wrong, "stable_drift_ms":stable,
+                "back_updates_ms":back_updates,
                 "c3d_vs_picture_ms":pose,
                 "double_speed_drift_ms":fast, "seek_and_realign_us":elapsed.as_micros(),
-                "master_counters":group.master.counters(),
+                "double_speed_back_updates_ms":fast_updates,
+                "master_counters":master_counters, "back_counters":back_counters,
+                "double_speed_master_counters":fast_master, "double_speed_back_counters":fast_back,
             })
         );
 
