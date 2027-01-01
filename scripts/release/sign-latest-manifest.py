@@ -50,6 +50,16 @@ def verify_manifest_signature(
     public_keys: list[bytes],
     openssl: str = "openssl",
 ) -> bool:
+    return verify_ed25519(MANIFEST_SIGNATURE_CONTEXT + manifest_bytes, signature_file_bytes, public_keys, openssl)
+
+
+def verify_ed25519(
+    signed_bytes: bytes,
+    signature_file_bytes: bytes,
+    public_keys: list[bytes],
+    openssl: str,
+) -> bool:
+    """Verify the exact protocol message using a detached base64-encoded signature."""
     if not public_keys or len(signature_file_bytes) > 1024:
         return False
     try:
@@ -61,7 +71,7 @@ def verify_manifest_signature(
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         message = tmp / "message.bin"
-        message.write_bytes(MANIFEST_SIGNATURE_CONTEXT + manifest_bytes)
+        message.write_bytes(signed_bytes)
         sig_file = tmp / "message.sig"
         sig_file.write_bytes(signature)
         for index, key in enumerate(public_keys):

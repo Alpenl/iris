@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -464,6 +465,71 @@ class Redelivery(unittest.TestCase):
             with self.subTest(change=type(changed)):
                 self.pin_support(changed)
                 self.reject("support")
+
+    def test_new_bundled_version_needs_archive_source_and_independent_unrevoked_distribution(self):
+        import official_packages
+
+        candidates = official_packages.bundled_candidates()
+        pid = "iris.webdav"
+        version, package = candidates[pid]
+        original = self.root / (pid + ".irisplugin")
+        original.write_bytes(package)
+        now = int(time.time())
+        claim = dict(schema="iris-plugin-release/v1", publisher=digest(self.public), repository="fixture/player",
+                     plugin_id=pid, version=version, sha256=digest(package), host_version=self.identity["version"],
+                     approved_at=now - 20, valid_until=now + 600, allow_rollback=False, dependencies=[])
+        controls = dict(issuers={pid: dict(repository="fixture/player", public_key=self.keys.decode().strip())},
+                        revocations=dict(publishers=[], repositories=[], versions={}))
+        path = self.root / "issuers.json"
+        key = self.root / "isolated-test.key"
+        key.write_text(self.pem)
+
+        def sign(document, *, update_protocol=False):
+            raw = encode(document)
+            message = self.root / "statement"
+            message.write_bytes(raw)
+            if update_protocol:
+                signature = self.sign(raw)
+            else:
+                data = subprocess.run([self.binary, "pkeyutl", "-sign", "-rawin", "-inkey", str(key),
+                                      "-in", str(message)], capture_output=True, check=True).stdout
+                signature = base64.b64encode(data)
+                self.assertFalse(publish_release.sign.verify_manifest_signature(raw, signature,
+                                                                              [self.public], self.binary))
+            snapshot = json.loads(self.support)
+            snapshot["bundled"][pid] = dict(version=version, sha256=digest(package), manifest=raw.decode(),
+                                             signature=signature.decode().strip())
+            self.pin_support(snapshot)
+
+        def inputs(data):
+            path.write_bytes(encode(data))
+            return [*self.pinned, "--publishers", str(path), "--publishers-sha256", digest(encode(data))]
+
+        with patch.object(official_packages, "bundled_candidates", return_value=candidates):
+            sign(claim)
+            self.reject("support")  # The supplied bytes never vouch for their own issuer.
+            args = inputs(controls)
+            rc, out, error = self.invoke(args)
+            self.assertEqual(rc, 0, error)
+            self.assertEqual(json.loads(out)["publishers_sha256"], digest(encode(controls)))
+            self.reject("support", args[:-1] + ["d" * 64])
+            original.write_bytes(package + b"changed")
+            self.reject("support", args)
+            original.write_bytes(package)
+            for field, denied in (("repositories", ["fixture/player"]), ("versions", {pid: [version]}),
+                                  ("publishers", [claim["publisher"]])):
+                with self.subTest(denied=field):
+                    revoked = deepcopy(controls)
+                    revoked["revocations"][field] = denied
+                    self.reject("support", inputs(revoked))
+            for wrong in ({"repository": "another/repo"}, {"approved_at": now + 3600}, {"valid_until": now},
+                          {"allow_rollback": True}, {"dependencies": [{}]}, {"host_version": "0.0.1"},
+                          {"sha256": "a" * 64}, {"plugin_id": "iris.guides"}, {"version": "0.0.1"}):
+                with self.subTest(changes=wrong):
+                    sign(claim | wrong)
+                    self.reject("support", inputs(controls))
+            sign(claim, update_protocol=True)
+            self.reject("support", inputs(controls))
 
     def test_discovery_is_separate_from_delivery_and_cannot_reduce_supported_packages(self):
         self.receipt["enabled"] = self.delivery["enabled"] = ["M0-5b", "M0-5i", "M3-2f", "M3-3d"]

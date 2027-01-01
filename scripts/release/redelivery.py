@@ -22,6 +22,14 @@ community={id: {version, sha256, github_spec}}. discovery is null while off
 and {sha256, ids} for a separately retained discovery snapshot when enabled.
 Keep every committed package regardless of its presence in discovery.
 
+For each changed bundled version also retain manifest (the exact signed
+iris-plugin-release/v1 JSON text) and signature (base64) in its support
+record and the original <id>.irisplugin alongside --support. Independently
+pin --publishers with --publishers-sha256. That JSON contains issuers
+(changed IDs mapped to {repository, public_key} with base64 Ed25519 keys)
+and revocations (the host's publishers, repositories and versions denial
+lists). A local candidate alone cannot override a frozen version.
+
 --captures contains only en/ and zh-Hans/. Each contains the actual files
 (including its own entry and recovery pages) plus capture.json with schema,
 revision, version, build, channel, legacy_notice, locale and files={filename:
@@ -39,6 +47,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 import zipfile
 import zlib
@@ -230,7 +239,65 @@ def _inventory(delivery, receipt, identity):
     return files
 
 
-def _support(snapshot, delivery):
+def _distribution(pid, row, authority, host, candidate, denials, openssl, directory, stamps):
+    """Read the exact host distribution claim. An update manifest has a different signed message."""
+    require(isinstance(row, dict) and row.keys() == {"version", "sha256", "manifest", "signature"}
+            and isinstance(row["manifest"], str) and isinstance(row["signature"], str)
+            and isinstance(authority, dict) and authority.keys() == {"repository", "public_key"}
+            and isinstance(authority["public_key"], str), "support requires an independent publisher")
+    version, archive = candidate
+    digest = sha256(archive).hexdigest()
+    require((row["version"], row["sha256"]) == (version, digest), "support differs from the candidate source")
+    path = directory / (pid + ".irisplugin")
+    stamps[path] = install._stamp(path.lstat())
+    install._transfer(path, dict(size=len(archive), sha256=digest))
+    keys = release.sign.parse_public_keys(authority["public_key"])
+    manifest = row["manifest"].encode()
+    require(len(keys) == 1 and len(manifest) <= community_plugins.SUMS_LIMIT
+            and release.sign.verify_ed25519(manifest, row["signature"].encode(), keys, openssl),
+            "support publisher signature mismatch")
+    claim = _json(manifest)
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        plugin = _json(package.read("plugin.json"))
+    issued, expires = claim.get("approved_at"), claim.get("valid_until")
+    require(type(issued) is int and type(expires) is int and 0 <= issued <= time.time() < expires < 1 << 64,
+            "support distribution not currently valid")
+    expected = dict(schema="iris-plugin-release/v1", publisher=sha256(keys[0]).hexdigest(),
+                    repository=community_plugins.repository(authority["repository"]), plugin_id=pid,
+                    version=version, host_version=host, sha256=digest, approved_at=issued, valid_until=expires,
+                    allow_rollback=False, dependencies=plugin.get("dependencies", []))
+    require(install.encode(expected) == install.encode(claim)
+            and not community_plugins.revoked(denials, pid, version, expected["repository"], expected["publisher"])
+            and plugin["id"] == pid and plugin["version"] == version
+            and release.version_key(plugin.get("min_iris_version", "0.0.0")) <= release.version_key(host),
+            "support distribution policy differs from the package")
+
+
+def _bundled(records, host, publishers, openssl, directory, stamps):
+    spec = official_source._inventory(official_source.ROOT)
+    shipped = official_source._artifacts(official_source.ROOT / official_source.PLUGINS, spec, embedded=True)
+    frozen = {p["id"]: dict(version=p["version"], sha256=p["sha256"])
+              for p in _json(shipped["index.json"])["packages"]}
+    require(isinstance(records, dict) and records.keys() == frozen.keys(), "support bundled package set mismatch")
+    changed = {pid for pid, row in records.items() if row != frozen[pid]}
+    if not changed:
+        require(publishers is None, "unrelated publisher records for frozen packages")
+        return
+    require(isinstance(publishers, dict) and publishers.keys() == {"issuers", "revocations"}
+            and isinstance(publishers["issuers"], dict) and publishers["issuers"].keys() == changed,
+            "support missing or extra independent publisher")
+    import official_packages
+
+    candidates = official_packages.bundled_candidates()
+    denials = community_plugins.revocations(publishers["revocations"])
+    for pid in changed:
+        require(release.version_key(candidates[pid][0]) > release.version_key(frozen[pid]["version"]),
+                "support cannot replace frozen package bytes")
+        _distribution(pid, records[pid], publishers["issuers"][pid], host, candidates[pid],
+                      denials, openssl, directory, stamps)
+
+
+def _support(snapshot, delivery, publishers, openssl, directory, stamps):
     """Check the supported set before comparing discovery or reading any public files."""
     require(isinstance(snapshot, dict) and snapshot.keys() == {
         "schema", "revision", "enabled", "pptx", "registry", "discovery", "bundled", "official", "community"
@@ -240,11 +307,8 @@ def _support(snapshot, delivery):
     enabled = set(delivery["enabled"])
     require(snapshot["pptx"] == ("included" if "M3-2f" in enabled else "deferred"),
             "support PPTX decision conflicts with delivery")
-    spec = official_source._inventory(official_source.ROOT)
-    shipped = official_source._artifacts(official_source.ROOT / official_source.PLUGINS, spec, embedded=True)
-    bundled = {p["id"]: dict(version=p["version"], sha256=p["sha256"])
-               for p in _json(shipped["index.json"])["packages"]}
-    require(snapshot["bundled"] == bundled, "support bundled version or digest mismatch")
+    bundled = snapshot["bundled"]
+    _bundled(bundled, delivery["version"], publishers, openssl, directory, stamps)
     official = snapshot["official"]
     require(isinstance(official, dict) and official.keys() == OFFICIAL, "support official roles incomplete")
     ids = set(bundled)
@@ -362,10 +426,13 @@ def _compare(folder, locale, identity, delivery, official, keys, openssl):
 
 
 def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, next_keys_sha256,
-            revision, version, build):
+            revision, version, build, publishers=None, publishers_sha256=None):
     """Read-only comparison. No inferred credentials, candidate generation or receipt writing."""
     root = install._directory(captures)
     paths = [p.absolute() for p in (receipt, artifact, support, next_keys)]
+    require((publishers is None) == (publishers_sha256 is None), "missing publisher input or its independent digest")
+    if publishers is not None:
+        paths.append(publishers.absolute())
     require(len(set(paths)) == len(paths) and all(not p.is_relative_to(root) for p in paths),
             "independent controls must be separate from public copies")
     for path in paths:
@@ -383,17 +450,19 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     inventory = _json(_pinned(artifact, approved["artifact_sha256"]))
     files = _inventory(inventory.get("redelivery"), approved, identity)
     raw = _pinned(support, approved["support_sha256"])
+    openssl = shutil.which("openssl")
+    require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
     try:
         supported = _json(raw)
-        scope = _support(supported, inventory["redelivery"])
-    except (ValueError, TypeError, KeyError, RecursionError) as error:
+        sources = _json(_pinned(publishers, publishers_sha256)) if publishers is not None else None
+        scope = _support(supported, inventory["redelivery"], sources, openssl, support.absolute().parent, stamps)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ImportError, AttributeError,
+            zipfile.BadZipFile, zlib.error, subprocess.SubprocessError) as error:
         raise Mismatch("support scope is invalid or inconsistent with delivery") from error
     keys = release.sign.parse_public_keys(_pinned(next_keys, next_keys_sha256).decode("utf-8"))
     legacy = release.sign.parse_public_keys(install._small(release.sign.DEFAULT_PUBLIC_KEYS).decode("utf-8"))
     require(legacy and 0 < len(keys) <= 32 and len(set(keys)) == len(keys) and not set(keys).intersection(legacy),
             "missing, repeated or legacy Next key")
-    openssl = shutil.which("openssl")
-    require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
     observed = {}
     for locale in LANGUAGES:
         observed[locale] = _compare(root / locale, locale, identity, inventory["redelivery"],
@@ -406,7 +475,7 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     return dict(mode="offline-comparison", revision=revision, version=version, build=build, channel="stable",
                 receipt_sha256=receipt_sha256, packages=len(tasks.RELEASE_FILES),
                 inventory_sha256=approved["artifact_sha256"], support_sha256=approved["support_sha256"],
-                next_keys_sha256=next_keys_sha256, support=scope,
+                next_keys_sha256=next_keys_sha256, publishers_sha256=publishers_sha256, support=scope,
                 files_per_locale={k: len(v[0]) - 1 for k, v in observed.items()},
                 capture_sha256={k: v[1] for k, v in observed.items()},
                 release_eligible=False, public_fetch_verified=False, manual_review_required=True,
@@ -421,6 +490,8 @@ def main(argv=None):
     for name in ("receipt-sha256", "next-keys-sha256", "revision", "version"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--build", required=True, type=int)
+    parser.add_argument("--publishers", type=Path)
+    parser.add_argument("--publishers-sha256")
     args = parser.parse_args(argv)
     try:
         result = compare(**vars(args))
