@@ -11,6 +11,7 @@ pub(crate) use command::Operation;
 #[cfg(feature = "devtools")]
 pub(crate) use fixture::Fixture;
 use iris_base::fs_util::{self, FileStamp};
+use iris_updater::recovery::{Mode as UpdateMode, status};
 pub(crate) use selection::{Action, parse};
 use selection::{Request, Target};
 use std::{
@@ -20,6 +21,29 @@ use std::{
 
 const MARKER: &str = "restart.fixture";
 const PREFIX: &str = "iris-next-restart-";
+
+// The unsigned distribution is exclusively a Dev build. The policy can
+// refuse a launch but cannot switch the binary to another channel's data.
+fn matches_package(expected: &str, installation: Option<&status::Installation>) -> bool {
+    installation.is_some_and(|info| {
+        info.channel == "dev"
+            && info.version == env!("CARGO_PKG_VERSION")
+            && expected == format!("{}:{}", info.build, info.commit)
+    })
+}
+
+pub(crate) fn verify_package() -> Result<(), &'static str> {
+    let Some(expected) = option_env!("IRIS_NEXT_DEV_PACKAGE") else {
+        return Ok(());
+    };
+    const ERROR: &str =
+        "missing or mismatched Iris Next Dev installation, restore the complete package";
+    let path = std::env::current_exe().map_err(|_| ERROR)?;
+    let installation = status::installed(&path, UpdateMode::Offline).map_err(|_| ERROR)?;
+    matches_package(expected, installation.as_ref())
+        .then_some(())
+        .ok_or(ERROR)
+}
 
 pub(crate) struct Persistent {
     pub(super) parent: PathBuf,
@@ -231,6 +255,33 @@ impl Scope {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn packaged_identity_is_checked_before_selecting_a_profile() {
+        let mut info = status::Installation {
+            channel: "dev".into(),
+            install_type: "macos-app".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: 7,
+            commit: "a".repeat(40),
+            policy: iris_updater::recovery::Policy::Disabled,
+        };
+        let pin = format!("7:{}", info.commit);
+        assert!(matches_package(&pin, Some(&info)));
+        assert!(!matches_package(&pin, None));
+        assert!(!matches_package(&format!("8:{}", info.commit), Some(&info)));
+        assert!(!matches_package(
+            &format!("7:{}", "b".repeat(40)),
+            Some(&info)
+        ));
+        for channel in ["preview", "stable"] {
+            info.channel = channel.into();
+            assert!(!matches_package(&pin, Some(&info)));
+        }
+        info.channel = "dev".into();
+        info.version = "0.0.65535".into();
+        assert!(!matches_package(&pin, Some(&info)));
+    }
 
     #[test]
     fn portable_data_lives_beside_the_program_never_inside_an_app_bundle() {

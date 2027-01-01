@@ -26,6 +26,27 @@ fn windows_resource_compiler() -> std::ffi::OsString {
 }
 
 fn main() {
+    // Only the offline packager sets this pin. A copied Cargo binary must
+    // not acquire an installation identity from a neighbouring JSON file.
+    println!("cargo:rerun-if-env-changed=IRIS_NEXT_DEV_PACKAGE");
+    if let Some(binding) = std::env::var_os("IRIS_NEXT_DEV_PACKAGE") {
+        let (build, commit) = binding
+            .to_str()
+            .and_then(|s| s.split_once(':'))
+            .expect("expected Next dev build and commit");
+        assert!(
+            build
+                .parse::<u16>()
+                .is_ok_and(|number| number > 0 && number.to_string() == build)
+                && commit.len() == 40
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                && !commit.bytes().all(|b| b == b'0')
+                && std::env::var_os("CARGO_FEATURE_DEVTOOLS").is_none(),
+            "expected ordinary Next dev package with pinned build and commit"
+        );
+    }
     let version = env!("CARGO_PKG_VERSION");
     let patch = version
         .strip_prefix("0.0.")

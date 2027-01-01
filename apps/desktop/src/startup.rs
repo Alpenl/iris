@@ -10,6 +10,7 @@ pub use local::{Selection, check_inputs, recheck_media};
 pub(crate) use local::{is_local as is_local_path, resolve as resolve_local};
 #[cfg(feature = "devtools")]
 pub(crate) use profile::Operation;
+pub(crate) use profile::verify_package;
 pub(crate) use profile::{Action as ProfileAction, parse as parse_with_profile};
 
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};

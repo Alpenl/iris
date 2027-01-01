@@ -17,6 +17,7 @@ mod ui;
 use std::process::ExitCode;
 
 fn run() -> Result<(), &'static str> {
+    startup::verify_package()?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if let Some(result) = startup::update::run(&args) {
         return result;
