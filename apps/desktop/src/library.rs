@@ -147,8 +147,19 @@ pub(crate) async fn resolve_entry(
     path: PathBuf,
     cancel: CancelToken,
 ) -> Result<Option<(LibraryIndex, MediaKey)>, ReadError> {
+    Ok(resolve_file(client, path, cancel)
+        .await?
+        .map(|(index, key, _)| (index, key)))
+}
+
+/// Keep the matched file version across asynchronous desktop callbacks.
+pub(crate) async fn resolve_file(
+    client: &ProfileClient,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<Option<(LibraryIndex, MediaKey, FileStamp)>, ReadError> {
     let (index, media) = lookup(client, path, cancel).await?;
-    Ok(media.map(|key| (index, key)))
+    Ok(media.map(|(key, stamp)| (index, key, stamp)))
 }
 
 /// Keep a negative lookup tied to its index revision until the progress
@@ -160,7 +171,7 @@ pub(crate) async fn resolve_position(
 ) -> Result<Option<(MediaKey, Option<LibraryRevision>)>, ReadError> {
     let (index, verified) = lookup(client, path.clone(), cancel).await?;
     Ok(match verified {
-        Some(media) => Some((media, None)),
+        Some((media, _)) => Some((media, None)),
         None => loose(client, &path).map(|media| (media, Some(index.revision()))),
     })
 }
@@ -169,7 +180,7 @@ async fn lookup(
     client: &ProfileClient,
     path: PathBuf,
     cancel: CancelToken,
-) -> Result<(LibraryIndex, Option<MediaKey>), ReadError> {
+) -> Result<(LibraryIndex, Option<(MediaKey, FileStamp)>), ReadError> {
     if cancel.is_cancelled() {
         return Err(ReadError::Interrupted);
     }
@@ -183,6 +194,7 @@ async fn lookup(
     else {
         return Ok((index, None));
     };
+    let stamp = found.stamp();
     let token = cancel.clone();
     let key = client
         .submit(move |db| {
@@ -198,7 +210,7 @@ async fn lookup(
     if cancel.is_cancelled() {
         return Err(ReadError::Interrupted);
     }
-    Ok((index, Some(key)))
+    Ok((index, Some((key, stamp))))
 }
 
 /// Run on a background executor with exactly one directory picker response.
@@ -395,6 +407,12 @@ mod tests {
                 resolve(&client, clip.clone(), CancelToken::new()).await,
                 Ok(Some(key))
             );
+            let (_, matched, stamp) = resolve_file(&client, clip.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(matched, key);
+            assert_eq!(stamp, FileStamp::follow(&clip).unwrap());
             let read = || {
                 let name = progress_key(key);
                 client

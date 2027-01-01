@@ -101,6 +101,11 @@ pub struct LocalMatch {
 }
 
 impl LocalMatch {
+    /// Version of the exact handle whose bytes matched the indexed digest.
+    pub fn stamp(&self) -> FileStamp {
+        self.stamp
+    }
+
     /// The registry or the file can change while the digest is computed.
     /// Return the identity only after checking both on the profile worker.
     pub fn confirm(self, db: &Database<'_>) -> Result<MediaKey, IndexError> {
