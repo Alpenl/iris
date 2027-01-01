@@ -125,6 +125,83 @@ impl Progress {
     }
 }
 
+/// Where the position in this media is stored.
+pub fn progress_key(media: crate::library::MediaKey) -> String {
+    format!(
+        "progress/{}/{}/{}",
+        media.profile.0, media.content.0, media.revision.0
+    )
+}
+
+// Progress v1: version byte followed by 1..64 fixed records. Each stores
+// two (seconds: u64, nanoseconds: u32) pairs and 16 coverage words, all LE.
+pub const MAX_PROGRESS_CHOICES: usize = 64;
+const RECORD_SIZE: usize = 2 * 12 + 16 * 8;
+
+/// Encode a complete set of confirmed or unordered points for one media revision.
+pub fn encode_progress(progress: &[Progress]) -> Option<Vec<u8>> {
+    if progress.is_empty()
+        || progress.len() > MAX_PROGRESS_CHOICES
+        || !progress.iter().all(Progress::valid)
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(1 + progress.len() * RECORD_SIZE);
+    bytes.push(1);
+    for p in progress {
+        for time in [p.position, p.duration] {
+            bytes.extend(time.as_secs().to_le_bytes());
+            bytes.extend(time.subsec_nanos().to_le_bytes());
+        }
+        for word in p.watched.words() {
+            bytes.extend(word.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+/// Reject the entire record if a timestamp or the candidate set is malformed.
+pub fn decode_progress(bytes: &[u8]) -> Option<Vec<Progress>> {
+    fn read<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
+        let (field, rest) = data.split_first_chunk()?;
+        *data = rest;
+        Some(*field)
+    }
+
+    let records = bytes.strip_prefix(&[1])?;
+    if records.is_empty()
+        || records.len() > RECORD_SIZE * MAX_PROGRESS_CHOICES
+        || !records.len().is_multiple_of(RECORD_SIZE)
+    {
+        return None;
+    }
+    records
+        .as_chunks::<RECORD_SIZE>()
+        .0
+        .iter()
+        .map(|record| {
+            let mut data = record.as_slice();
+            let mut time = || {
+                let seconds = u64::from_le_bytes(read(&mut data)?);
+                let nanos = u32::from_le_bytes(read(&mut data)?);
+                (nanos < 1_000_000_000).then(|| Duration::new(seconds, nanos))
+            };
+            let position = time()?;
+            let duration = time()?;
+            let mut words = [0; 16];
+            for word in &mut words {
+                *word = u64::from_le_bytes(read(&mut data)?);
+            }
+            let progress = Progress {
+                position,
+                duration,
+                watched: Watched::from_words(words),
+            };
+            progress.valid().then_some(progress)
+        })
+        .collect()
+}
+
 fn effective(position: Duration, duration: Duration) -> bool {
     let margin = Duration::from_secs(5);
     position >= margin && position < duration.saturating_sub(margin)

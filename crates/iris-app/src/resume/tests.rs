@@ -49,7 +49,7 @@ fn skip(intro_seconds: u16, outro_seconds: u16) -> FolderSkip {
 }
 fn open_with(player: &Player, target: Target, rev: u64, at_secs: u64) -> Resume {
     Resume::open(player, target, |_| {
-        Ok::<_, ()>(Some((rev, encode(&[saved(at_secs)]))))
+        Ok::<_, ()>(Some((rev, encode_progress(&[saved(at_secs)]).unwrap())))
     })
     .unwrap()
 }
@@ -238,7 +238,7 @@ fn pending_reads_never_initialize_from_a_failed_or_replaced_database() {
     assert!(!resume.restore(Some((1, vec![1]))));
     player.observe(t.load, at(5));
     assert!(resume.confirm(&player, t, open).is_none());
-    assert!(resume.restore(Some((1, encode(&[saved(31)])))));
+    assert!(resume.restore(Some((1, encode_progress(&[saved(31)]).unwrap()))));
     assert!(!resume.restore(None) && resume.pending_key().is_none());
     assert_eq!(resume.preferred(), Some(saved(31)));
 }
@@ -270,7 +270,7 @@ fn queued_saves_are_revoked_and_acknowledging_a_write_never_clears_new_data() {
     assert_eq!(
         active.write(|_, _, expected, value| {
             assert_eq!(expected, Some(10));
-            assert_eq!(decode(value).unwrap(), [saved(2)]);
+            assert_eq!(decode_progress(value).unwrap(), [saved(2)]);
             Ok::<_, ()>(11)
         }),
         Ok(Some(11))
@@ -360,8 +360,14 @@ fn failed_write_keeps_unordered_candidates_until_a_matching_selection_succeeds()
     );
     let mut remote = saved(300);
     remote.watched.mark(sec(1), sec(3), remote.duration);
-    assert!(resume.merge_unordered(&player, t, owner, 2, &encode(&[remote])));
-    assert!(!resume.merge_unordered(&player, t, owner, 2, &encode(&[saved(11)])));
+    assert!(resume.merge_unordered(&player, t, owner, 2, &encode_progress(&[remote]).unwrap()));
+    assert!(!resume.merge_unordered(
+        &player,
+        t,
+        owner,
+        2,
+        &encode_progress(&[saved(11)]).unwrap()
+    ));
     assert_eq!(resume.candidates(), &[saved(17), remote]);
     assert!(resume.preferred().is_none());
     let mut data = vec![];
@@ -403,10 +409,14 @@ fn persisted_times_are_exact_and_malformed_input_is_never_replaced() {
         position: Duration::new(8, 701),
         ..saved(0)
     };
-    let valid = encode(&[exact]);
-    assert_eq!(decode(&valid).unwrap(), [exact]);
+    let valid = encode_progress(&[exact]).unwrap();
+    assert_eq!(decode_progress(&valid).unwrap(), [exact]);
     let mut bad_nanos = valid.clone();
     bad_nanos[9..13].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+    let mut too_long = valid.clone();
+    too_long[1..9].copy_from_slice(&2048u64.to_le_bytes());
+    let mut too_many = vec![1];
+    too_many.extend(valid[1..].repeat(MAX_PROGRESS_CHOICES + 1));
     let (player, t, _) = window();
     for bytes in [
         vec![],
@@ -414,8 +424,8 @@ fn persisted_times_are_exact_and_malformed_input_is_never_replaced() {
         vec![2],
         bad_nanos,
         valid[1..].to_vec(),
-        encode(&[saved(2048)]),
-        encode(&[saved(0); MAX_CHOICES + 1]),
+        too_long,
+        too_many,
     ] {
         assert!(matches!(
             Resume::open(&player, t, |_| Ok::<_, ()>(Some((1, bytes)))),

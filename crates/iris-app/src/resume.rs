@@ -1,10 +1,15 @@
 //! One coordinator across all windows viewing a media revision in a profile session.
 mod markers;
 use crate::{Action, LoadId, OpenRequest, Phase, PlaybackMode, Player, State};
-use iris_core::ProfileMode;
+use iris_core::{
+    ProfileMode,
+    history::{MAX_PROGRESS_CHOICES, decode_progress, encode_progress},
+};
 pub use iris_core::{
     annotations::References,
-    history::{ColorLabel, FolderSkip, PointLink, Progress, TimeLink, Watched, clock},
+    history::{
+        ColorLabel, FolderSkip, PointLink, Progress, TimeLink, Watched, clock, progress_key,
+    },
     library::{ContentId, ContentRevision, MediaKey, ProfileId},
 };
 pub use markers::{Markers, TimeMarker};
@@ -16,14 +21,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-/// Where the position in this media is stored.
-pub fn progress_key(media: MediaKey) -> String {
-    format!(
-        "progress/{}/{}/{}",
-        media.profile.0, media.content.0, media.revision.0
-    )
-}
 
 /// Rebuild from live grants before each callback, including the final save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,7 +463,8 @@ impl Resume {
             return false;
         }
         if let Some((revision, value)) = record {
-            let Some(candidates) = (revision != 0).then(|| decode(&value)).flatten() else {
+            let Some(candidates) = (revision != 0).then(|| decode_progress(&value)).flatten()
+            else {
                 return false;
             };
             self.revision = Some(revision);
@@ -699,7 +697,7 @@ impl Resume {
 
     fn merge(&mut self, revision: u64, value: &[u8]) -> bool {
         let Some(remote) = (revision > self.revision.unwrap_or(0))
-            .then(|| decode(value))
+            .then(|| decode_progress(value))
             .flatten()
         else {
             return false;
@@ -711,7 +709,7 @@ impl Resume {
                 .find(|p| p.position == item.position && p.duration == item.duration)
             {
                 p.watched.union(item.watched);
-            } else if merged.len() < MAX_CHOICES {
+            } else if merged.len() < MAX_PROGRESS_CHOICES {
                 merged.push(item);
             } else {
                 return false;
@@ -757,12 +755,15 @@ impl Resume {
     /// Capture before revoking a load. The detached save contains confirmed
     /// progress only, no player or filesystem handles.
     pub fn prepare_save(&self, player: &Player, target: Target, owner: Owner) -> Option<Save> {
-        (self.owns(player, target, owner) && self.dirty).then(|| Save {
+        if !self.owns(player, target, owner) || !self.dirty {
+            return None;
+        }
+        Some(Save {
             owner,
             authority: Arc::clone(&self.authority),
             key: self.key.clone(),
             revision: self.revision,
-            value: encode(&self.candidates),
+            value: encode_progress(&self.candidates)?,
         })
     }
 
@@ -772,8 +773,11 @@ impl Resume {
         if !save.current() || self.owner != Some(save.owner) || !self.dirty {
             return false;
         }
+        let Some(value) = encode_progress(&self.candidates) else {
+            return false;
+        };
         save.revision = self.revision;
-        save.value = encode(&self.candidates);
+        save.value = value;
         true
     }
 
@@ -787,7 +791,7 @@ impl Resume {
             return false;
         }
         self.revision = Some(revision);
-        self.dirty = save.value != encode(&self.candidates);
+        self.dirty = encode_progress(&self.candidates).as_ref() != Some(&save.value);
         true
     }
 
@@ -808,73 +812,18 @@ impl Resume {
     }
 }
 
-// Progress v1: version byte followed by 1..64 fixed records. Each stores
-// two (seconds: u64, nanoseconds: u32) pairs and 16 coverage words, all LE.
-const MAX_CHOICES: usize = 64;
 /// The single saved position in a raw progress record, for a list or card.
 pub fn saved(record: &[u8]) -> Option<Progress> {
-    match &decode(record)?[..] {
+    match &decode_progress(record)?[..] {
         [one] => Some(*one),
         _ => None,
     }
-}
-
-const RECORD_SIZE: usize = 2 * 12 + 16 * 8;
-
-fn encode(progress: &[Progress]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(1 + progress.len() * RECORD_SIZE);
-    bytes.push(1);
-    for p in progress {
-        for time in [p.position, p.duration] {
-            bytes.extend(time.as_secs().to_le_bytes());
-            bytes.extend(time.subsec_nanos().to_le_bytes());
-        }
-        for word in p.watched.words() {
-            bytes.extend(word.to_le_bytes());
-        }
-    }
-    bytes
 }
 
 fn read<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
     let (field, rest) = data.split_first_chunk()?;
     *data = rest;
     Some(*field)
-}
-
-fn decode(bytes: &[u8]) -> Option<Vec<Progress>> {
-    let records = bytes.strip_prefix(&[1])?;
-    if records.is_empty()
-        || records.len() > RECORD_SIZE * MAX_CHOICES
-        || !records.len().is_multiple_of(RECORD_SIZE)
-    {
-        return None;
-    }
-    records
-        .as_chunks::<RECORD_SIZE>()
-        .0
-        .iter()
-        .map(|record| {
-            let mut data = record.as_slice();
-            let mut time = || {
-                let seconds = u64::from_le_bytes(read(&mut data)?);
-                let nanos = u32::from_le_bytes(read(&mut data)?);
-                (nanos < 1_000_000_000).then(|| Duration::new(seconds, nanos))
-            };
-            let position = time()?;
-            let duration = time()?;
-            let mut words = [0; 16];
-            for word in &mut words {
-                *word = u64::from_le_bytes(read(&mut data)?);
-            }
-            let progress = Progress {
-                position,
-                duration,
-                watched: Watched::from_words(words),
-            };
-            progress.valid().then_some(progress)
-        })
-        .collect()
 }
 
 fn continuous(previous: State, state: State, elapsed: Duration) -> bool {

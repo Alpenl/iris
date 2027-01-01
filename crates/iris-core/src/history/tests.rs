@@ -123,3 +123,55 @@ fn time_marker_encode_rejects_control_and_line_separator_labels() {
         assert!(TimeMarker::encode(&digest, &[mk(bad)]).is_none(), "{bad:?}");
     }
 }
+
+#[test]
+fn imported_progress_and_playback_share_the_same_exact_time_and_coverage() {
+    use crate::library::{ContentId, ContentRevision, MediaKey, ProfileId};
+
+    let key = MediaKey {
+        profile: ProfileId(9),
+        content: ContentId(27),
+        revision: ContentRevision(4),
+    };
+    assert_eq!(progress_key(key), "progress/9/27/4");
+    let mut record = vec![1, 8, 0, 0, 0, 0, 0, 0, 0, 189, 2, 0, 0];
+    record.extend([0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    record.extend([0u8; 128]);
+    record[25] = 3;
+    record[152] = 128;
+    let mut words = [0; 16];
+    words[0] = 3;
+    words[15] = 1 << 63;
+    let point = Progress {
+        position: Duration::new(8, 701),
+        duration: Duration::new(1024, 2),
+        watched: Watched::from_words(words),
+    };
+    assert_eq!(
+        decode_progress(&record).as_deref(),
+        Some([point].as_slice())
+    );
+    assert_eq!(encode_progress(&[point]), Some(record));
+    let other = Progress {
+        position: Duration::ZERO,
+        ..point
+    };
+    let pair = encode_progress(&[point, other]).unwrap();
+    assert_eq!(decode_progress(&pair).unwrap(), [point, other]);
+    assert!(encode_progress(&[]).is_none());
+    assert!(encode_progress(&[point; 65]).is_none());
+    assert!(
+        encode_progress(&[Progress {
+            position: Duration::MAX,
+            ..point
+        }])
+        .is_none()
+    );
+    assert!(
+        encode_progress(&[Progress {
+            duration: Duration::ZERO,
+            ..other
+        }])
+        .is_none()
+    );
+}
