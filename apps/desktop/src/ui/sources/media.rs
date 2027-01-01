@@ -521,7 +521,7 @@ impl Desktop {
             cx,
         );
         self.transport_selected(&request, explicit_user, cx);
-        self.begin_progress(request, Some(key), explicit_user, window, cx);
+        self.begin_progress(request, Some((key, None)), explicit_user, window, cx);
     }
 
     pub(in crate::ui) fn open_album_photo(

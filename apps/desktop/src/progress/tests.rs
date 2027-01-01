@@ -611,7 +611,7 @@ async fn open_media(
         .await
         .unwrap()
         .unwrap()
-        .1
+        .standalone
     } else {
         None
     };
@@ -790,7 +790,7 @@ fn authorized_scan_binds_a_playing_file_before_import_and_delayed_saves_use_the_
             let worker = start_worker(&root).await;
             let client = worker.client();
             let mut history = History::new(client.clone());
-            let loose = crate::library::loose(&client, &path).unwrap();
+            let (loose, _) = crate::library::loose(&client, &path).unwrap();
             let (mut a, ta, mut first) = open_media(&mut history, &path, loose).await;
             if seeded {
                 assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
@@ -881,11 +881,14 @@ fn a_negative_lookup_cannot_outlive_registration() {
         let mut history = History::new(client.clone());
         let mut player = Player::default();
         let request = player.open(path.clone()).unwrap();
-        let (loose, revision) =
-            crate::library::resolve_position(&client, path.clone(), CancelToken::new())
-                .await
-                .unwrap()
-                .unwrap();
+        let crate::library::Position {
+            media: loose,
+            standalone: revision,
+            ..
+        } = crate::library::resolve_position(&client, path.clone(), CancelToken::new())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(loose.is_loose());
         let old = history
             .target(ProfileMode::Normal, loose, request.id())
@@ -919,7 +922,7 @@ fn a_delayed_lookup_cannot_reclaim_the_last_closed_window_after_indexing() {
             let mut history = History::new(client.clone());
             let mut slow = Player::default();
             let request = slow.open(path.clone()).unwrap();
-            let loose = crate::library::loose(&client, &path).unwrap();
+            let (loose, _) = crate::library::loose(&client, &path).unwrap();
             let (mut a, ta, mut first) = open_media(&mut history, &path, loose).await;
             if closed_first {
                 assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));

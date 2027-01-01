@@ -581,7 +581,7 @@ impl Desktop {
         );
         cx.notify();
         let work = cx.background_executor().spawn(async move {
-            let result = crate::library::resolve_entry(&client, path.clone(), cancel).await;
+            let result = crate::library::resolve_file(&client, path.clone(), cancel).await;
             (path, result)
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -606,8 +606,8 @@ impl Desktop {
                     view.stop_slideshow(window, cx);
                     return;
                 }
-                let index = match result {
-                    Ok(Some((index, verified))) if verified == key => index,
+                let (index, stamp) = match result {
+                    Ok(Some((index, verified, stamp))) if verified == key => (index, stamp),
                     error => {
                         view.stop_slideshow(window, cx);
                         view.message = Some(match error {
@@ -629,7 +629,7 @@ impl Desktop {
                 ) {
                     Ok(open) => {
                         view.slideshow_granted(open.id());
-                        view.open_request(open, Some(key), explicit_user, window, cx);
+                        view.open_request(open, Some((key, stamp)), explicit_user, window, cx);
                     }
                     Err(_) => {
                         view.stop_slideshow(window, cx);
@@ -648,7 +648,7 @@ impl Desktop {
     fn open_request(
         &mut self,
         request: OpenRequest,
-        verified: Option<MediaKey>,
+        verified: Option<(MediaKey, iris_base::fs_util::FileStamp)>,
         explicit_user: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -668,8 +668,8 @@ impl Desktop {
             window.focus(self.entry_focus(), cx);
         }
         self.transport_selected(&request, explicit_user, cx);
-        if verified.is_some() {
-            self.begin_progress(request, verified, explicit_user, window, cx);
+        if let Some((key, stamp)) = verified {
+            self.begin_progress(request, Some((key, Some(stamp))), explicit_user, window, cx);
             return;
         }
 

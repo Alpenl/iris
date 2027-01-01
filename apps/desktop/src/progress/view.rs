@@ -1,6 +1,7 @@
 //! Window hooks for the profile-wide progress coordinator.
 use super::Desktop;
 use crate::{
+    library::Position,
     progress::{Checkpoint, Choice, Resolution, folders::Folder},
     startup::Mode,
 };
@@ -10,7 +11,7 @@ use iris_app::{
     AbLoop, Action, Command, LoadId, OpenRequest, Phase, Receipt,
     resume::{Activity, Control, MediaKey, Target},
 };
-use iris_base::rt::CancelToken;
+use iris_base::{fs_util::FileStamp, rt::CancelToken};
 use iris_data::ProfileMode;
 use std::time::Instant;
 
@@ -71,7 +72,7 @@ impl Desktop {
     pub(super) fn begin_progress(
         &mut self,
         request: OpenRequest,
-        verified: Option<MediaKey>,
+        verified: Option<(MediaKey, Option<FileStamp>)>,
         explicit_user: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -90,22 +91,19 @@ impl Desktop {
         } else {
             Folder::capture(&client, ProfileMode::Normal, &request)
         };
-        if !history_enabled {
-            // Do not look up a standalone file in the library or start a
-            // progress load. A folder preference has its own opaque key.
-            // The library may already have verified this explicit selection.
-            self.target = verified
-                .filter(|key| key.profile.0 == client.profile_id())
-                .map(|media| Target {
-                    session: client.session_id(),
-                    mode: ProfileMode::Normal,
-                    media,
-                    load: id,
-                });
-            if folder.is_none() {
-                self.start_request(request, window, cx);
-                return;
-            }
+        // Keep the verified identity for annotations even if this window
+        // never records playback. A local file must still pass the last check.
+        let selected = verified
+            .filter(|(key, _)| key.profile.0 == client.profile_id())
+            .map(|(media, _)| Target {
+                session: client.session_id(),
+                mode: ProfileMode::Normal,
+                media,
+                load: id,
+            });
+        if !history_enabled && folder.is_none() && verified.is_none() {
+            self.start_request(request, window, cx);
+            return;
         }
         let session = client.session_id();
         let path = request.path().to_owned();
@@ -114,8 +112,12 @@ impl Desktop {
         let worker_cancel = cancel.clone();
         let identity = cx.background_executor().spawn(async move {
             let identity = match (history_enabled, verified) {
+                (_, Some((media, stamp))) => Ok(Some(Position {
+                    media,
+                    stamp,
+                    standalone: None,
+                })),
                 (false, _) => Ok(None),
-                (_, Some(media)) => Ok(Some((media, None))),
                 (_, None) => {
                     crate::library::resolve_position(&client, path, worker_cancel.clone()).await
                 }
@@ -144,7 +146,12 @@ impl Desktop {
                 {
                     return None;
                 }
-                let (media, standalone) = result.as_ref().ok().copied().flatten()?;
+                if !history_enabled {
+                    return None;
+                }
+                let Position {
+                    media, standalone, ..
+                } = result.as_ref().ok().copied().flatten()?;
                 let mut history = view.history.as_ref()?.borrow_mut();
                 let target = history.target(ProfileMode::Normal, media, id)?;
                 let opening = history.begin(
@@ -164,6 +171,23 @@ impl Desktop {
                 Some((target, load)) => Some((target, load.await)),
                 None => None,
             };
+            let stamp = result
+                .as_ref()
+                .ok()
+                .copied()
+                .flatten()
+                .and_then(|r| r.stamp);
+            let current = if let Some(stamp) = stamp {
+                let path = request.path().to_owned();
+                let stop = cancel.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        !stop.is_cancelled() && crate::library::matches_file(&path, stamp)
+                    })
+                    .await
+            } else {
+                true
+            };
             let _ = view.update_in(cx, |view, window, cx| {
                 if cancel.is_cancelled()
                     || !view.player.is_current(id)
@@ -176,6 +200,18 @@ impl Desktop {
                     return;
                 }
                 view.progress_cancel = None;
+                if !current {
+                    view.failed(id, window, cx);
+                    view.message = Some(view.appearance.label(
+                        "媒体已更改或不可用，请重新选择",
+                        "Media changed or unavailable. Select it again.",
+                    ));
+                    cx.notify();
+                    return;
+                }
+                if !history_enabled {
+                    view.target = selected;
+                }
                 let usable = !matches!(prepared, Some((_, Err(_)))) && result.is_ok();
                 match prepared {
                     Some((target, Ok(mut track)))

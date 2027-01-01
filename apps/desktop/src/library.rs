@@ -108,13 +108,21 @@ pub(crate) async fn resolve(
 
 /// Progress for a file the user opened directly. Reads metadata only: hashing
 /// a whole film just to remember its position would hold up playback.
-pub(crate) fn loose(client: &ProfileClient, path: &std::path::Path) -> Option<MediaKey> {
+pub(crate) fn loose(
+    client: &ProfileClient,
+    path: &std::path::Path,
+) -> Option<(MediaKey, FileStamp)> {
     let stamp = FileStamp::follow(path).ok()?;
-    Some(MediaKey::loose(
+    let media = MediaKey::loose(
         ProfileId(client.profile_id()),
         path.to_str()?,
         stamp.revision_key(),
-    ))
+    );
+    Some((media, stamp))
+}
+
+pub(crate) fn matches_file(path: &std::path::Path, stamp: FileStamp) -> bool {
+    startup::recheck_media(path) && FileStamp::verify(path, Some(&stamp)).is_ok()
 }
 
 /// Add the one file the user opened, because something of theirs now points at
@@ -162,17 +170,32 @@ pub(crate) async fn resolve_file(
     Ok(media.map(|(key, stamp)| (index, key, stamp)))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Position {
+    pub media: MediaKey,
+    pub stamp: Option<FileStamp>,
+    pub standalone: Option<LibraryRevision>,
+}
+
 /// Keep a negative lookup tied to its index revision until the progress
 /// writer has registered the opened standalone file.
 pub(crate) async fn resolve_position(
     client: &ProfileClient,
     path: PathBuf,
     cancel: CancelToken,
-) -> Result<Option<(MediaKey, Option<LibraryRevision>)>, ReadError> {
+) -> Result<Option<Position>, ReadError> {
     let (index, verified) = lookup(client, path.clone(), cancel).await?;
     Ok(match verified {
-        Some((media, _)) => Some((media, None)),
-        None => loose(client, &path).map(|media| (media, Some(index.revision()))),
+        Some((media, stamp)) => Some(Position {
+            media,
+            stamp: Some(stamp),
+            standalone: None,
+        }),
+        None => loose(client, &path).map(|(media, stamp)| Position {
+            media,
+            stamp: Some(stamp),
+            standalone: Some(index.revision()),
+        }),
     })
 }
 
@@ -376,7 +399,7 @@ mod tests {
                 .await
                 .unwrap();
             let client = worker.client();
-            let before = loose(&client, &clip).unwrap();
+            let (before, _) = loose(&client, &clip).unwrap();
             let store = |key: MediaKey, seconds: u8| {
                 let mut bytes = [0_u8; 153];
                 bytes[0] = 1;
@@ -547,7 +570,7 @@ mod tests {
                 .await
                 .unwrap();
             let client = worker.client();
-            let first = loose(&client, &clip).unwrap();
+            let (first, version) = loose(&client, &clip).unwrap();
             let saved = client
                 .submit(move |db| {
                     db.commit(
@@ -571,11 +594,14 @@ mod tests {
                 .unwrap();
             let client = worker.client();
             assert_eq!(fs::read(&clip).unwrap(), b"takeA");
-            assert_eq!(loose(&client, &clip), Some(first));
+            assert_eq!(loose(&client, &clip), Some((first, version)));
+            assert!(matches_file(&clip, version));
             fs::rename(&clip, root.join("original.mp4")).unwrap();
             fs::rename(&other, &clip).unwrap();
             assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), stamp);
-            let replacement = loose(&client, &clip).unwrap();
+            let (replacement, fresh) = loose(&client, &clip).unwrap();
+            assert!(!matches_file(&clip, version));
+            assert!(matches_file(&clip, fresh));
             assert_eq!(replacement.content, first.content);
             assert_ne!(replacement.revision, first.revision);
             let read = client
