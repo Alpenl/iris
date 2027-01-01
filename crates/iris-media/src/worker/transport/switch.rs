@@ -46,9 +46,15 @@ enum Step {
     Confirmed { paused_only: bool },
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Target {
+    id: u32,
+    revision: u64,
+}
+
 pub(super) struct Switch {
     pub(super) action: Action,
-    target: u32,
+    target: Target,
     deadline: Instant,
     configured: bool,
     paused_at: Option<Duration>,
@@ -61,7 +67,7 @@ pub(super) enum Progress {
     Send(Request),
     Wait,
     Done,
-    CheckOnResume(u32),
+    CheckOnResume(Target),
     Reject,
 }
 
@@ -75,7 +81,7 @@ fn valid_clock(name: &str, error: i32, value: &Value) -> bool {
 /// once it runs, without blocking normal controls or polling while paused.
 pub(super) struct ResumeClock {
     pub(super) action: Action,
-    target: u32,
+    target: Target,
     deadline: Option<Instant>,
     retry_at: Instant,
     reading: Option<u64>,
@@ -83,7 +89,7 @@ pub(super) struct ResumeClock {
 }
 
 impl ResumeClock {
-    pub(super) fn new(target: u32, action: Action, now: Instant) -> Self {
+    pub(super) fn new(target: Target, action: Action, now: Instant) -> Self {
         Self {
             action,
             target,
@@ -118,10 +124,8 @@ impl ResumeClock {
         now: Instant,
         serial: Option<u64>,
     ) -> Progress {
-        if current.aid != Some(self.target)
-            || matches!(self.action, Action::SelectAudio(track) if track.revision != current.track_revision)
-        {
-            return Progress::Done;
+        if current.aid != Some(self.target.id) || self.target.revision != current.track_revision {
+            return Progress::Reject;
         }
         if current.state.paused || current.state.ended || current.seeking {
             *self = Self::new(self.target, self.action, now);
@@ -150,10 +154,13 @@ impl ResumeClock {
 }
 
 impl Switch {
-    pub(super) fn new(target: u32, action: Action, now: Instant) -> Self {
+    pub(super) fn new(target: u32, revision: u64, action: Action, now: Instant) -> Self {
         Self {
             action,
-            target,
+            target: Target {
+                id: target,
+                revision,
+            },
             deadline: now + CLOCK_TIMEOUT,
             configured: false,
             paused_at: None,
@@ -165,7 +172,8 @@ impl Switch {
 
     fn matches(&self, current: &Observed) -> bool {
         self.configured
-            && current.aid == Some(self.target)
+            && current.aid == Some(self.target.id)
+            && current.track_revision == self.target.revision
             && current.audio_output
             && !current.seeking
     }
@@ -278,9 +286,7 @@ impl Switch {
             return Progress::Reject;
         }
         // During a temporary preroll the old policy must still be restored.
-        if !self.restoring()
-            && matches!(self.action, Action::SelectAudio(track) if track.revision != current.track_revision)
-        {
+        if !self.restoring() && self.target.revision != current.track_revision {
             return Progress::Reject;
         }
         if pending || now < self.retry_at {

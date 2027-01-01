@@ -403,6 +403,22 @@ impl Receipts {
                 self.pending = None;
                 return Ok(self.active.map(Command::action));
             }
+            if self.pending.is_none() && current.subtitles.revoked(&edit) {
+                // The native write succeeded, but its sid may now refer to
+                // a different track. Disable it before admitting another
+                // command and reject the original choice, even on success.
+                let serial = self.next_id();
+                if client
+                    .command_with_reply(serial, &["set", "sid", "no"])
+                    .is_err()
+                {
+                    return Ok(self.active.map(Command::action));
+                }
+                self.last = serial;
+                self.pending = self.active.map(Command::action);
+                self.subtitle = Some((super::subtitles::Edit::DisableRevokedTrack, deadline));
+                return Ok(None);
+            }
             if self.pending.is_some() || !current.subtitles.confirmed(&edit) {
                 self.subtitle = Some((edit, deadline));
                 return Ok(None);
@@ -819,7 +835,7 @@ impl Receipts {
                 // track. Its deferred clock no longer belongs to this route.
                 self.resume_clock = None;
                 self.finish_resume(false);
-                self.switching = Some(Switch::new(target, action, now));
+                self.switching = Some(Switch::new(target, observed.track_revision, action, now));
                 return self.poll_switch(observed, now, |serial, request| {
                     request.send(client, serial).is_ok()
                 });
@@ -902,6 +918,36 @@ mod tests {
             assert!(receipts.ready());
             assert_eq!(current.subtitles.snapshot(Duration::ZERO), before);
         }
+        // The native write was accepted, but the menu has been replaced.
+        // A second, distinct write must disable the unverified new sid.
+        let cmd = command(SubtitleAction::Embedded(Some(3)));
+        receipts.active = Some(cmd);
+        assert_eq!(receipts.submit(&client, cmd, &mut current), None);
+        let old = receipts.last;
+        current.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 3,
+            language: "ja".into(),
+            title: String::new(),
+        }]);
+        current.subtitles.embedded_selected(Some(3));
+        let (_, queue) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(receipts.reply(old, 0), Reply::Done);
+        assert_eq!(receipts.dispatch(&client, &mut current, &queue), Ok(None));
+        assert_ne!(old, receipts.last);
+        assert_eq!(receipts.reply(old, 0), Reply::Stale);
+        assert_eq!(receipts.reply(receipts.last, 0), Reply::Done);
+        assert_eq!(receipts.dispatch(&client, &mut current, &queue), Ok(None));
+        assert!(!receipts.ready());
+        current.subtitles.embedded_selected(None);
+        let failure = receipts.dispatch(&client, &mut current, &queue).unwrap();
+        assert_eq!(failure, Some(cmd.action()));
+        receipts.settle(failure);
+        assert_eq!(receipts.finished, [Receipt::Rejected(cmd)]);
+        assert_eq!(
+            current.subtitles.snapshot(Duration::ZERO).primary,
+            before.primary
+        );
     }
 
     #[test]
@@ -1060,7 +1106,9 @@ mod tests {
     fn resumed_track_and_new_control_complete_exactly_once() {
         let now = Instant::now();
         let (mut r, mut current) = paused_without_clock(now);
-        set_tracks(&mut current, &[7, 17], "");
+        // Re-observing the same menu must keep this request alive until
+        // its clock deadline. Changed menus are rejected immediately.
+        set_tracks(&mut current, &[3, 17], "");
         let session = session_for(current.state);
         let track = session.command(Action::CycleAudio).unwrap();
         let speed = session.command(Action::SpeedPercent(150)).unwrap();
@@ -1246,12 +1294,12 @@ mod tests {
     }
 
     fn change_at(now: Instant) -> (Receipts, Observed) {
-        let mut r = Receipts {
-            switching: Some(Switch::new(17, Action::CycleAudio, now)),
-            ..Receipts::default()
-        };
         let mut c = Observed::default();
         set_tracks(&mut c, &[3, 17], "3");
+        let mut r = Receipts {
+            switching: Some(Switch::new(17, c.track_revision, Action::CycleAudio, now)),
+            ..Receipts::default()
+        };
         assert_eq!(c.audio_target(Action::CycleAudio), Some(17));
         c.property("current-ao", Value::Str("null".into()));
         c.property(RATE, Value::Int(16000));
@@ -1497,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_clock_does_not_penalize_pausing_eof_or_removed_tracks() {
+    fn resumed_clock_survives_pausing_and_eof_but_rejects_removed_or_changed_tracks() {
         let now = Instant::now();
         for (name, value) in [
             ("pause", Value::Flag(true)),
@@ -1509,11 +1557,9 @@ mod tests {
             c.property("pause", Value::Flag(false));
             let _ = request(&mut r, &c, now, Request::Clock);
             c.property(name, value);
-            assert!(
-                r.poll_switch(&c, now + Duration::from_secs(8), |_, _| panic!())
-                    .is_none()
-                    && r.ready()
-            );
+            let result = r.poll_switch(&c, now + Duration::from_secs(8), |_, _| panic!());
+            assert_eq!(result, (name == "aid").then_some(Action::CycleAudio));
+            assert!(r.ready());
         }
     }
 
@@ -1567,7 +1613,7 @@ mod tests {
     fn paused_resync_ignores_an_unrelated_restart_and_waits_for_seek_completion() {
         let now = Instant::now();
         let mut r = Receipts {
-            switching: Some(Switch::new(17, Action::CycleAudio, now)),
+            switching: Some(Switch::new(17, 0, Action::CycleAudio, now)),
             ..Receipts::default()
         };
         let mut c = Observed {
@@ -1613,7 +1659,7 @@ mod tests {
     fn in_flight_seek_precedes_selection_and_failed_restore_retires_the_client() {
         let now = Instant::now();
         let mut r = Receipts {
-            switching: Some(Switch::new(17, Action::CycleAudio, now)),
+            switching: Some(Switch::new(17, 0, Action::CycleAudio, now)),
             ..Receipts::default()
         };
         let mut c = Observed {
@@ -1640,6 +1686,53 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_cycle_rejects_a_reordered_or_reused_track_list_before_sending() {
+        for restored in [false, true] {
+            let mut current = Observed::default();
+            set_tracks(&mut current, &[3, 17, 42], "3");
+            current.seeking = true;
+            let mut r = Receipts::default();
+            let cmd = session_for(current.state)
+                .command(Action::CycleAudio)
+                .unwrap();
+            let client = super::super::open(0.into()).unwrap();
+            assert_eq!(r.submit(&client, cmd, &mut current), None);
+            let now = Instant::now();
+            wait(&mut r, &current, now);
+            set_tracks(&mut current, &[3, 42, 17], "3");
+            if restored {
+                set_tracks(&mut current, &[3, 17, 42], "3");
+            }
+            current.seeking = false;
+            assert_eq!(
+                r.poll_switch(&current, now, |_, _| panic!("old selection sent")),
+                Some(cmd.action())
+            );
+            assert!(r.ready());
+        }
+    }
+
+    #[test]
+    fn a_paused_track_cannot_claim_a_changed_route_with_a_late_clock() {
+        for ids in [[7, 17], [17, 3]] {
+            let now = Instant::now();
+            let (mut r, mut current) = paused_without_clock(now);
+            let command = session_for(current.state)
+                .command(Action::CycleAudio)
+                .unwrap();
+            r.deferred = Some(command);
+            current.state.paused = false;
+            let read = request(&mut r, &current, now, Request::Clock);
+            set_tracks(&mut current, &ids, "17");
+            r.audio_event(&answer(read, PTS, Value::Double(1.5)), &mut current, now);
+            let client = super::super::open(0.into()).unwrap();
+            let (_, queue) = std::sync::mpsc::sync_channel(1);
+            assert_eq!(r.dispatch(&client, &mut current, &queue), Ok(None));
+            assert_eq!(r.finished, [Receipt::Rejected(command)]);
+        }
+    }
+
+    #[test]
     fn direct_selection_checks_the_actual_list_again_before_a_deferred_switch() {
         let (now, mut current) = (Instant::now(), Observed::default());
         set_tracks(&mut current, &[3, 17, 42], "3");
@@ -1650,7 +1743,7 @@ mod tests {
         assert_eq!(current.audio_target(action), Some(42));
         assert_eq!(current.audio_target(Action::CycleAudio), Some(17));
         let mut r = Receipts {
-            switching: Some(Switch::new(42, action, now)),
+            switching: Some(Switch::new(42, current.track_revision, action, now)),
             ..Receipts::default()
         };
         current.seeking = true;
@@ -1677,7 +1770,7 @@ mod tests {
             ..current.state.audio.unwrap()
         });
         let mut r = Receipts {
-            switching: Some(Switch::new(17, action, now)),
+            switching: Some(Switch::new(17, current.track_revision, action, now)),
             ..Receipts::default()
         };
         let select = request(&mut r, &current, now, Request::Select(17));

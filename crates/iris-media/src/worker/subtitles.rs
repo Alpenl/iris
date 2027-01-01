@@ -128,7 +128,8 @@ struct CachedSnapshot {
 pub(super) enum Edit {
     Select([Option<u32>; 2]),
     Attach(SubtitleSlot, SubtitleTrack),
-    Embedded(Option<u32>),
+    Embedded(Option<u32>, Arc<[TrackName]>),
+    DisableRevokedTrack,
     Remove(u32),
     Delay(i32),
 }
@@ -137,8 +138,10 @@ impl Edit {
     /// None leaves the native player alone. Some(None) turns its track off.
     fn sid(&self) -> Option<Option<u32>> {
         match self {
-            Self::Embedded(id) => Some(*id),
-            Self::Select([Some(_), _]) | Self::Attach(SubtitleSlot::Primary, _) => Some(None),
+            Self::Embedded(id, _) => Some(*id),
+            Self::Select([Some(_), _])
+            | Self::Attach(SubtitleSlot::Primary, _)
+            | Self::DisableRevokedTrack => Some(None),
             _ => None,
         }
     }
@@ -237,7 +240,7 @@ impl Subtitles {
                 if id.is_some_and(|id| !self.embedded.iter().any(|t| t.id == id)) {
                     return None;
                 }
-                Edit::Embedded(id)
+                Edit::Embedded(id, Arc::clone(&self.embedded))
             }
         })
     }
@@ -261,11 +264,20 @@ impl Subtitles {
         Some(["set".to_owned(), name.to_owned(), value])
     }
 
+    pub(super) fn revoked(&self, edit: &Edit) -> bool {
+        // Track numbers are local to one menu. Holding that immutable menu
+        // also distinguishes A -> B -> A from an unchanged observation.
+        matches!(edit, Edit::Embedded(Some(_), tracks) if !Arc::ptr_eq(tracks, &self.embedded))
+    }
+
     pub(super) fn confirmed(&self, edit: &Edit) -> bool {
-        edit.sid().is_none_or(|id| id == self.showing)
+        !self.revoked(edit) && edit.sid().is_none_or(|id| id == self.showing)
     }
 
     pub(super) fn commit(&mut self, edit: Edit) -> bool {
+        if self.revoked(&edit) {
+            return false;
+        }
         let before = self.selected;
         match edit {
             Edit::Attach(slot, track) => {
@@ -275,8 +287,9 @@ impl Subtitles {
                 self.selected = self.selection(slot, Some(id));
             }
             Edit::Select(selected) => self.selected = selected,
-            Edit::Embedded(Some(_)) => self.selected[0] = None,
-            Edit::Embedded(None) => {}
+            Edit::Embedded(Some(_), _) => self.selected[0] = None,
+            Edit::Embedded(None, _) => {}
+            Edit::DisableRevokedTrack => return false,
             Edit::Remove(id) if !self.remove(id) => return false,
             Edit::Remove(_) => {}
             Edit::Delay(ms) => self.delay_ms = ms,
@@ -297,6 +310,12 @@ impl Subtitles {
     pub(super) fn embedded_tracks(&mut self, tracks: &[iris_mpv::Track]) {
         let tracks: Arc<[_]> = tracks.iter().map(TrackName::new).collect();
         if self.embedded != tracks {
+            if let Some(id) = self.showing
+                && let Some(old) = self.embedded.iter().find(|track| track.id == id)
+                && !tracks.contains(old)
+            {
+                self.saying = None;
+            }
             self.embedded = tracks;
             self.embedded_changed = true;
             self.selection_changed();
@@ -410,7 +429,7 @@ impl Subtitles {
 
         let embedded_selected = self
             .showing
-            .filter(|id| self.embedded.iter().any(|t| t.id == *id));
+            .filter(|id| self.selected[0].is_none() && self.embedded.iter().any(|t| t.id == *id));
         let tracks: Vec<u32> = self.tracks.iter().map(|&(id, _)| id).collect();
         if self.selected == [None, None] {
             let snapshot = SubtitleSnapshot {

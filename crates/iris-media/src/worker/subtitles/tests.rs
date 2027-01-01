@@ -361,6 +361,54 @@ fn delayed_external_line_requests_recheck_the_selection_and_resolve_the_latest_n
 }
 
 #[test]
+fn an_in_flight_embedded_choice_cannot_replace_the_external_pair_after_track_reuse() {
+    for change in [0, 1, 2] {
+        let (session, mut deck) = active_deck(false);
+        deck.embedded_tracks(&[sub_track(1, "eng")]);
+        assert!(attach(&mut deck, &session, Primary, SRT, "srt"));
+        assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));
+        let select = command(&session, SubtitleAction::Embedded(Some(1)));
+        let edit = deck.prepare(select).unwrap();
+        if change == 0 {
+            deck.embedded_tracks(&[]);
+        } else {
+            deck.embedded_tracks(&[sub_track(1, "ja")]);
+            if change == 2 {
+                deck.embedded_tracks(&[sub_track(1, "eng")]);
+            }
+        }
+        deck.embedded_selected(Some(1));
+        deck.embedded_text("late");
+        assert!(!deck.confirmed(&edit));
+        assert!(!deck.commit(edit));
+        let shown = deck.snapshot(Duration::from_secs(1));
+        assert_eq!(shown.selected, [Some(1), Some(2)]);
+        assert_eq!(shown.primary.as_deref(), Some("你好"));
+        assert_eq!(shown.secondary.as_deref(), Some("Second"));
+        assert!(shown.embedded_selected.is_none() && shown.embedded_text.is_none());
+        assert_eq!(
+            deck.snapshot(Duration::ZERO).next,
+            Some(Duration::from_secs(1))
+        );
+    }
+}
+
+#[test]
+fn reused_embedded_ids_cannot_show_text_from_the_previous_track() {
+    let (_, mut deck) = active_deck(false);
+    deck.embedded_tracks(&[sub_track(1, "eng")]);
+    deck.embedded_selected(Some(1));
+    deck.embedded_text("old cue");
+    deck.embedded_tracks(&[sub_track(1, "eng"), sub_track(2, "es")]);
+    assert_eq!(
+        deck.snapshot(Duration::ZERO).embedded_text.as_deref(),
+        Some("old cue")
+    );
+    deck.embedded_tracks(&[sub_track(1, "ja")]);
+    assert!(deck.snapshot(Duration::ZERO).embedded_text.is_none());
+}
+
+#[test]
 fn an_embedded_track_and_a_primary_file_replace_each_other() {
     let (session, mut deck) = active_deck(false);
     let action = |id| command(&session, SubtitleAction::Embedded(id));
