@@ -91,6 +91,20 @@ const BUTTONS: [Button; 17] = [
 ];
 
 impl Reading {
+    fn remember_top(&mut self, lane: usize, offset: ListOffset) {
+        self.views[lane].remember_top(&self.source, offset.item_ix, offset.offset_in_item.into());
+    }
+
+    fn toggle_split(&mut self, right_scroll: ListOffset) {
+        // A hidden list no longer receives scroll updates. Capture its
+        // last visible occurrence before edits can rebase either pane.
+        if self.split {
+            self.remember_top(1, right_scroll);
+        }
+        self.split = !self.split;
+        self.active = usize::from(self.split);
+    }
+
     fn edit(&mut self, edit: Edit) -> Result<(), Error> {
         self.source
             .edit(self.source.version(), edit, &mut self.views)?;
@@ -162,12 +176,8 @@ impl Panel {
     }
     fn capture(&mut self) {
         for i in 0..self.count() {
-            let offset = self.lists[i].logical_scroll_top();
-            self.reading.views[i].remember_top(
-                &self.reading.source,
-                offset.item_ix,
-                offset.offset_in_item.into(),
-            );
+            self.reading
+                .remember_top(i, self.lists[i].logical_scroll_top());
         }
     }
     fn scroll(&self, i: usize) {
@@ -389,8 +399,10 @@ impl Desktop {
         p.status = None;
         match button {
             Button::Split => {
-                p.reading.split = !p.reading.split;
-                p.reading.active = usize::from(p.reading.split);
+                p.reading.toggle_split(p.lists[1].logical_scroll_top());
+                if p.reading.split {
+                    p.scroll(1);
+                }
             }
             Button::Insert => p.edit(Edit::Prepend, self.appearance),
             Button::Sort => p.edit(Edit::Reverse, self.appearance),
@@ -597,6 +609,50 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_pane_returns_to_its_last_visible_repost_after_edits_in_the_other_pane() {
+        let source = Feed::new(3, 5);
+        let mut r = Reading {
+            views: [View::new(&source), View::new(&source)],
+            source,
+            split: true,
+            active: 1,
+        };
+        let row = r.source.rows()[7];
+        assert_eq!(r.source.rows()[0].post, row.post);
+        r.views[1].select(row);
+        r.views[1].next_attachment(&r.source);
+        let selected = r.views[1].locator(&r.source).unwrap();
+        r.views[1].keep_draft(&r.source, selected, "右栏").unwrap();
+        let offset = |item_ix, inset| ListOffset {
+            item_ix,
+            offset_in_item: px(inset),
+        };
+        // The scroll happened since the last edit. The other lane's top
+        // has no information about it once the right lane is hidden.
+        r.toggle_split(offset(7, 11.5));
+        assert_eq!(r.list_focus_after(Button::Split), Some(0));
+        r.edit(Edit::Prepend).unwrap();
+        r.edit(Edit::Reverse).unwrap();
+        r.edit(Edit::SwapAttachments).unwrap();
+        r.toggle_split(offset(0, 0.));
+        assert_eq!(r.list_focus_after(Button::Split), Some(1));
+        assert_eq!(r.source.rows()[24].occurrence, row.occurrence);
+        assert_eq!(r.views[1].top(&r.source), Some((24, 11.5)));
+        assert_eq!(r.views[1].draft(&r.source, row), Some("右栏"));
+        assert_eq!(r.views[0].draft(&r.source, row), None);
+        assert_eq!(
+            r.views[1].locator(&r.source).unwrap().attachment,
+            selected.attachment
+        );
+        r.toggle_split(offset(24, 11.5));
+        r.edit(Edit::Remove(row.occurrence)).unwrap();
+        r.toggle_split(offset(0, 0.));
+        assert_eq!(r.views[1].top(&r.source), Some((24, 0.)));
+        assert_eq!(r.views[1].selected(), 7);
+        assert!(r.views[1].displaced);
+    }
 
     #[test]
     fn reverse_keeps_keyboard_target_visible_and_preserves_the_other_anchor() {
