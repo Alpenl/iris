@@ -322,6 +322,7 @@ pub(in crate::ui) enum SettingsCommand {
     RevealEventsLog,
     ExportDiagnostics,
     OpenFeedback,
+    OpenHelp,
 }
 
 pub(in crate::ui) type CommandHandler =

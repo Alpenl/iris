@@ -759,7 +759,8 @@ impl Windows {
             SettingsCommand::Save(change) => {
                 Self::save_changes(mode, Some(owner), vec![change], cx)
             }
-            SettingsCommand::OpenFeedback => Self::open_feedback(mode, owner, cx),
+            SettingsCommand::OpenHelp => raise_target(mode, &owner, cx, Desktop::begin_help),
+            SettingsCommand::OpenFeedback => raise_target(mode, &owner, cx, Desktop::begin_feedback),
             SettingsCommand::SetLocalRecording(enabled) => {
                 with_target_sync(mode, &owner, cx, |view, _, cx| {
                     view.message = Some(feedback::set_local_diagnostics_recording(

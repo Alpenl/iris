@@ -71,6 +71,27 @@ pub(super) fn render_about_page(
         }
     }
 
+    let help = cx.entity().downgrade();
+    items.push(chevron_row(
+        "settings-about-help".into(),
+        tr(english, "帮助与入门", "Getting started").into(),
+        Some(
+            tr(
+                english,
+                "查看键盘操作、资料恢复与免登录反馈入口",
+                "Find keyboard controls, data recovery and feedback without signing in",
+            )
+            .into(),
+        ),
+        chevron_right,
+        t,
+        move |window, cx| {
+            let _ = help.update(cx, |this, cx| {
+                this.emit(SettingsCommand::OpenHelp, window, cx);
+            });
+        },
+    ));
+
     let e_fb = cx.entity().downgrade();
     items.push(chevron_row(
         "settings-about-feedback".into(),

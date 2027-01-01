@@ -952,19 +952,6 @@ impl Windows {
         .detach();
     }
 
-    fn open_feedback(mode: startup::Mode, owner: WeakEntity<Desktop>, cx: &mut App) {
-        if cx.global::<Self>().quitting {
-            return;
-        }
-        let Some(target) = settings_bridge::find_target_window(mode, &owner, cx) else {
-            return;
-        };
-        let _ = target.update(cx, |view, window, cx| {
-            settings_bridge::raise_window(window);
-            view.begin_help(window, cx);
-        });
-    }
-
     fn closed(cx: &mut App, id: WindowId) {
         {
             let windows = cx.global_mut::<Self>();
