@@ -50,7 +50,6 @@ fn is_ui_surface_capability(cap: Capability) -> bool {
     )
 }
 
-/// Parse declared capabilities from a validated V2 manifest JSON value.
 pub(crate) fn declared_capabilities(manifest: &Value) -> BTreeSet<Capability> {
     manifest["permissions"]
         .as_array()
@@ -74,7 +73,25 @@ fn validate_media_key(key: &str) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Sandboxed CLI host bridge enforcing capability grants and per-(window, load_gen) state.
+struct ByteCounter {
+    used: usize,
+    limit: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.used = self.used.saturating_add(buf.len());
+        if self.used > self.limit {
+            return Err(std::io::Error::other("byte limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct CliHostBridge {
     window_id: u64,
     load_gen: u64,
@@ -162,26 +179,41 @@ impl HostBridge for CliHostBridge {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
         self.require(Capability::ReadState, "state.media.set")?;
         validate_media_key(key)?;
-        if !self.media_state.contains_key(key) && self.media_state.len() >= MAX_MEDIA_KEYS {
+        let exists = self.media_state.contains_key(key);
+        if !exists && self.media_state.len() >= MAX_MEDIA_KEYS {
             return Err(invalid_arg("media state exceeds key limit"));
         }
-        let encoded_len = serde_json::to_vec(&value)
-            .map_err(|_| invalid_arg("unserializable media state value"))?
-            .len();
-        if encoded_len > MAX_MEDIA_VALUE_BYTES {
-            return Err(invalid_arg("media state value exceeds byte limit"));
+        let mut counter = ByteCounter {
+            used: 0,
+            limit: MAX_MEDIA_VALUE_BYTES,
+        };
+        serde_json::to_writer(&mut counter, &value)
+            .map_err(|_| invalid_arg("media state value exceeds byte limit"))?;
+        if let Some(slot) = self.media_state.get_mut(key) {
+            *slot = value;
+        } else {
+            self.media_state.insert(key.to_owned(), value);
         }
-        self.media_state.insert(key.to_owned(), value);
         Ok(())
     }
 
     fn toast(&mut self, text: &str) -> Result<(), HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
         self.require(Capability::Notifications, "ui.toast")?;
-        if text.len() > MAX_TOAST_BYTES || self.toasts.len() >= MAX_RECORDED_ITEMS {
+        if text.trim().is_empty()
+            || text.len() > MAX_TOAST_BYTES
+            || text
+                .chars()
+                .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+        {
+            return Err(invalid_arg(
+                "toast text must be non-empty single-line text within 1024 bytes",
+            ));
+        }
+        if self.toasts.len() >= MAX_RECORDED_ITEMS {
             return Err(invalid_arg("toast exceeds sandbox limit"));
         }
-        self.toasts.push(sanitize_text(text));
+        self.toasts.push(text.to_owned());
         Ok(())
     }
 
@@ -275,6 +307,15 @@ fn missing_entry_diag(file: &str) -> Diagnostic {
     )
 }
 
+fn new_inst(
+    file: &str,
+    module: &CompiledModule,
+    limits: Limits,
+    host: &mut CliHostBridge,
+) -> Result<ScriptInstance, Diagnostic> {
+    ScriptInstance::new(module, limits, host).map_err(|e| runtime_diagnostic(file, &e))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InvocationRecord {
     pub target: String,
@@ -295,7 +336,6 @@ pub(crate) struct RuntimeSnapshot {
     pub instance_open: bool,
 }
 
-/// Live sandboxed script instance owned by `iris-cli dev` (including `--watch`).
 pub(crate) struct LiveScript {
     instance: ScriptInstance,
     host: CliHostBridge,
@@ -323,7 +363,7 @@ impl LiveScript {
     ) -> Result<Self, Diagnostic> {
         let limits = Limits::default();
         let module = CompiledModule::compile(js_source, &limits)
-            .map_err(|err| samples::compile_error(file, &err))?;
+            .map_err(|e| samples::compile_error(file, &e))?;
         let entries = module.entry_exports().to_vec();
         if entries.is_empty() {
             return Err(missing_entry_diag(file));
@@ -335,8 +375,7 @@ impl LiveScript {
             .filter_map(|c| c["id"].as_str().map(str::to_owned))
             .collect();
         let mut host = CliHostBridge::new(1, grants, deadline);
-        let instance = ScriptInstance::new(&module, limits, &mut host)
-            .map_err(|e| runtime_diagnostic(file, &e))?;
+        let instance = new_inst(file, &module, limits, &mut host)?;
         let mut live = Self {
             instance,
             host,
@@ -346,7 +385,6 @@ impl LiveScript {
             viewer: None,
             invocations: Vec::new(),
         };
-
         if live.has_entry(EntryExport::Panel) {
             live.render_panel(file)?;
         } else if live.has_entry(EntryExport::Open) {
@@ -397,7 +435,7 @@ impl LiveScript {
                     .and_then(|v| v.controls.iter().find(|c| c.id == target))
             })
             .map(|c| (c.disabled, c.action.clone()));
-
+        let map_err = |e| runtime_diagnostic(file, &e);
         let kind = if let Some((disabled, action)) = control_action {
             if disabled {
                 return Err(Diagnostic::new(
@@ -409,16 +447,16 @@ impl LiveScript {
                 ));
             }
             match action {
-                ControlAction::Callback(cb_id) => {
+                ControlAction::Callback(cb) => {
                     self.instance
-                        .invoke_callback(cb_id, &mut self.host)
-                        .map_err(|err| runtime_diagnostic(file, &err))?;
+                        .invoke_callback(cb, &mut self.host)
+                        .map_err(map_err)?;
                     "callback"
                 }
                 ControlAction::Command(cmd) => {
                     self.host
                         .run_command(&cmd)
-                        .map_err(|err| runtime_diagnostic(file, &ScriptError::Host(err)))?;
+                        .map_err(|e| map_err(ScriptError::Host(e)))?;
                     "command"
                 }
                 ControlAction::None => {
@@ -434,14 +472,10 @@ impl LiveScript {
         } else {
             let is_cmd = self.command_ids.iter().any(|id| id == target);
             if (target == "run" || is_cmd) && self.has_entry(EntryExport::Run) {
-                self.instance
-                    .run(&mut self.host)
-                    .map_err(|err| runtime_diagnostic(file, &err))?;
+                self.instance.run(&mut self.host).map_err(map_err)?;
                 "run"
             } else if (target == "activate" || is_cmd) && self.has_entry(EntryExport::Activate) {
-                self.instance
-                    .activate(&mut self.host)
-                    .map_err(|err| runtime_diagnostic(file, &err))?;
+                self.instance.activate(&mut self.host).map_err(map_err)?;
                 "activate"
             } else if target == "open" && self.has_entry(EntryExport::Open) {
                 self.open_viewer(file)?;
@@ -539,6 +573,24 @@ fn open_checked_viewer(
     Ok(output)
 }
 
+fn run_control_actions(
+    controls: &[ControlDescriptor],
+    inst: &mut ScriptInstance,
+    host: &mut CliHostBridge,
+    mut handle: impl FnMut(Result<(), ScriptError>) -> Result<(), Diagnostic>,
+) -> Result<(), Diagnostic> {
+    for ctrl in controls {
+        match &ctrl.action {
+            ControlAction::Callback(cb) => handle(inst.invoke_callback(*cb, host))?,
+            ControlAction::Command(cmd) => {
+                handle(host.run_command(cmd).map_err(ScriptError::Host))?
+            }
+            ControlAction::None => {}
+        }
+    }
+    Ok(())
+}
+
 fn execute_primary(
     file: &str,
     module: &CompiledModule,
@@ -557,15 +609,7 @@ fn execute_primary(
     }
     if module.has_entry(EntryExport::Panel) {
         let panel = render_checked_panel(file, inst, host)?;
-        for ctrl in &panel.controls {
-            match &ctrl.action {
-                ControlAction::Callback(cb) => inst.invoke_callback(*cb, host).map_err(map_err)?,
-                ControlAction::Command(cmd) => host
-                    .run_command(cmd)
-                    .map_err(|e| map_err(ScriptError::Host(e)))?,
-                ControlAction::None => {}
-            }
-        }
+        run_control_actions(&panel.controls, inst, host, |r| r.map_err(map_err))?;
         return Ok(render_checked_panel(file, inst, host)?.controls);
     }
     if module.has_entry(EntryExport::Open) {
@@ -603,10 +647,8 @@ fn check_permission_refusal(
     limits: Limits,
 ) -> Result<Value, Diagnostic> {
     let mut host = CliHostBridge::new(1, BTreeSet::new(), None);
-    let mut inst = ScriptInstance::new(module, limits, &mut host)
-        .map_err(|err| runtime_diagnostic(file, &err))?;
+    let mut inst = new_inst(file, module, limits, &mut host)?;
     let mut denied = false;
-
     if module.has_entry(EntryExport::Run) {
         check_denied(file, inst.run(&mut host), &mut denied)?;
     }
@@ -616,28 +658,15 @@ fn check_permission_refusal(
     if module.has_entry(EntryExport::Panel) {
         denied |= declared.iter().copied().any(is_ui_surface_capability);
         if let Some(panel) = check_denied(file, inst.render_panel_output(&mut host), &mut denied)? {
-            for ctrl in &panel.controls {
-                match &ctrl.action {
-                    ControlAction::Callback(cb) => {
-                        check_denied(file, inst.invoke_callback(*cb, &mut host), &mut denied)?;
-                    }
-                    ControlAction::Command(cmd) => {
-                        check_denied(
-                            file,
-                            host.run_command(cmd).map_err(ScriptError::Host),
-                            &mut denied,
-                        )?;
-                    }
-                    ControlAction::None => {}
-                }
-            }
+            run_control_actions(&panel.controls, &mut inst, &mut host, |r| {
+                check_denied(file, r, &mut denied).map(drop)
+            })?;
         }
     }
     if module.has_entry(EntryExport::Open) {
         denied |= declared.contains(&Capability::ReadSelectedResource);
         check_denied(file, inst.open_viewer(&mut host), &mut denied)?;
     }
-
     inst.close();
     if host.side_effects() != 0 {
         return Err(perm_err(
@@ -653,11 +682,7 @@ fn check_permission_refusal(
             "Ensure script actions fail closed when permissions are not granted.",
         ));
     }
-    Ok(json!({
-        "passed": true,
-        "denied_without_grant": denied,
-        "side_effects": host.side_effects()
-    }))
+    Ok(json!({ "passed": true, "denied_without_grant": denied, "side_effects": 0 }))
 }
 
 fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
@@ -668,7 +693,7 @@ fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
         CompiledModule,
         CompiledModule,
     )> = OnceLock::new();
-    let (fuel_limits, loop_mod, heap_limits, oom_mod, proto_dynamic_mod) = PROBES.get_or_init(|| {
+    let (fuel_lim, loop_mod, heap_lim, oom_mod, proto_mod) = PROBES.get_or_init(|| {
         let fuel = Limits {
             max_steps: 500,
             ..Limits::default()
@@ -679,71 +704,56 @@ fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
             max_collection_len: 256,
             ..Limits::default()
         };
+        let compile = |s, l| CompiledModule::compile(s, l).expect("valid probe");
         (
             fuel,
-            CompiledModule::compile(
-                "export function run() { try { while (true) {} } catch (_) {} }",
-                &fuel,
-            )
-            .expect("valid probe"),
+            compile("export function run() { try { while (true) {} } catch (_) {} }", &fuel),
             heap,
-            CompiledModule::compile(
-                r#"export function run() { const c = []; const b = "x".repeat(512); for (let i = 0; i < 64; i++) { c.push(b + i); } }"#,
+            compile(
+                r#"export function run() { const c = []; const b = "x".repeat(512); for (let i = 0; i < 64; i++) c.push(b + i); }"#,
                 &heap,
-            )
-            .expect("valid probe"),
-            CompiledModule::compile(
+            ),
+            compile(
                 r#"export function run() { const k = "__pro" + "to__"; return ({})[k]; }"#,
                 &Limits::default(),
-            )
-            .expect("valid probe"),
+            ),
         )
     });
-
-    let std_limits = Limits::default();
+    let std_lim = Limits::default();
     let mut host = CliHostBridge::new(1, BTreeSet::new(), None);
     let mut run_probe =
-        |module: &CompiledModule, limits: Limits| -> Result<Result<(), ScriptError>, Diagnostic> {
-            let mut inst = ScriptInstance::new(module, limits, &mut host)
-                .map_err(|e| runtime_diagnostic(file, &e))?;
+        |m: &CompiledModule, l: Limits| -> Result<Result<(), ScriptError>, Diagnostic> {
+            let mut inst = new_inst(file, m, l, &mut host)?;
             let res = inst.run(&mut host);
             inst.close();
             Ok(res)
         };
-
-    let fuel_trapped = matches!(
-        run_probe(loop_mod, *fuel_limits)?,
+    let fuel_ok = matches!(
+        run_probe(loop_mod, *fuel_lim)?,
         Err(ScriptError::StepLimitExceeded { .. })
     );
-    let oom_trapped = matches!(
-        run_probe(oom_mod, *heap_limits)?,
+    let oom_ok = matches!(
+        run_probe(oom_mod, *heap_lim)?,
         Err(ScriptError::HeapLimitExceeded { .. }
             | ScriptError::StringLimitExceeded { .. }
             | ScriptError::CollectionLimitExceeded { .. })
     );
-    let globals_blocked = [
+    let globals_ok = [
         ("export function run() { return Deno; }", "Deno"),
-        (
-            r#"export function run() { return fetch("https://example.invalid"); }"#,
-            "fetch",
-        ),
+        (r#"export function run() { return fetch("https://example.invalid"); }"#, "fetch"),
     ]
     .into_iter()
-    .all(|(src, expected)| {
-        matches!(
-            CompiledModule::compile(src, &std_limits),
-            Err(ScriptError::ForbiddenGlobal { ref name, .. }) if name == expected
-        )
+    .all(|(src, exp)| {
+        matches!(CompiledModule::compile(src, &std_lim), Err(ScriptError::ForbiddenGlobal { ref name, .. }) if name == exp)
     });
-    let proto_blocked = matches!(
-        CompiledModule::compile("export function run(o) { return o.__proto__; }", &std_limits),
+    let proto_ok = matches!(
+        CompiledModule::compile("export function run(o) { return o.__proto__; }", &std_lim),
         Err(ScriptError::ForbiddenProperty { ref name, .. }) if name == "__proto__"
     ) && matches!(
-        run_probe(proto_dynamic_mod, std_limits)?,
+        run_probe(proto_mod, std_lim)?,
         Err(ScriptError::ForbiddenProperty { ref name, .. }) if name == "__proto__"
     );
-
-    if !(fuel_trapped && oom_trapped && globals_blocked && proto_blocked) {
+    if !(fuel_ok && oom_ok && globals_ok && proto_ok) {
         return Err(Diagnostic::new(
             file,
             "sandbox",
@@ -753,15 +763,11 @@ fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
         ));
     }
     Ok(json!({
-        "passed": true,
-        "fuel_trap": fuel_trapped,
-        "oom_trap": oom_trapped,
-        "forbidden_globals_blocked": ["Deno", "fetch"],
-        "prototype_escape_blocked": proto_blocked
+        "passed": true, "fuel_trap": true, "oom_trap": true,
+        "forbidden_globals_blocked": ["Deno", "fetch"], "prototype_escape_blocked": true
     }))
 }
 
-/// Run the full real sandboxed test suite (`runtime_executed: true`) against a script or package.
 pub(crate) fn run_script_tests(
     file: &str,
     manifest: &Value,
@@ -770,40 +776,30 @@ pub(crate) fn run_script_tests(
 ) -> Result<Value, Diagnostic> {
     let limits = Limits::default();
     let module = CompiledModule::compile(js_source, &limits)
-        .map_err(|err| samples::compile_error(file, &err))?;
+        .map_err(|e| samples::compile_error(file, &e))?;
     if module.entry_exports().is_empty() {
         return Err(missing_entry_diag(file));
     }
     let declared = declared_capabilities(manifest);
-
-    // 1. Permission refusal before grant (zero host side effects).
     let perm_check = check_permission_refusal(file, &module, &declared, limits)?;
 
-    // 2. Semantic control validation + live execution with declared grants.
     let mut exec_host = CliHostBridge::new(1, declared.clone(), None);
-    let mut exec_inst = ScriptInstance::new(&module, limits, &mut exec_host)
-        .map_err(|err| runtime_diagnostic(file, &err))?;
+    let mut exec_inst = new_inst(file, &module, limits, &mut exec_host)?;
     let validated_controls = execute_primary(file, &module, &mut exec_inst, &mut exec_host, true)?;
     exec_inst.close();
 
-    // 3. Dual-window independent media state (start at 1, survive seek, reset on reopen).
     let mut win1_host = CliHostBridge::new(1, declared.clone(), None);
     let mut win2_host = CliHostBridge::new(2, declared, None);
-    let mut win1_inst = ScriptInstance::new(&module, limits, &mut win1_host)
-        .map_err(|err| runtime_diagnostic(file, &err))?;
-    let mut win2_inst = ScriptInstance::new(&module, limits, &mut win2_host)
-        .map_err(|err| runtime_diagnostic(file, &err))?;
+    let mut win1_inst = new_inst(file, &module, limits, &mut win1_host)?;
+    let mut win2_inst = new_inst(file, &module, limits, &mut win2_host)?;
 
     let _ = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
     let win1_first_state = win1_host.media_state.clone();
-
     win1_host.position_secs = 42.5;
     let _ = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
     let win1_seek_state = win1_host.media_state.clone();
-
     let _ = execute_primary(file, &module, &mut win2_inst, &mut win2_host, false)?;
     let win2_first_state = win2_host.media_state.clone();
-
     win1_host.reopen();
     let win1_controls = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
     let win1_reopen_state = win1_host.media_state.clone();
@@ -812,7 +808,7 @@ pub(crate) fn run_script_tests(
         .iter()
         .find_map(|(k, v)| v.as_i64().map(|n| (k, n)))
     {
-        let num = |state: &BTreeMap<String, Value>| state.get(key).and_then(Value::as_i64);
+        let num = |s: &BTreeMap<String, Value>| s.get(key).and_then(Value::as_i64);
         if first_val != 1
             || num(&win1_seek_state) != Some(2)
             || num(&win2_first_state) != Some(1)
@@ -829,16 +825,17 @@ pub(crate) fn run_script_tests(
         }
     }
 
-    // 4. Close Window 1 and assert late callback / invocation returns ScriptError::Closed
-    //    with ZERO host calls and ZERO effect on Window 2.
     win1_inst.close();
-    let snap = (
-        win1_host.host_calls.load(Ordering::SeqCst),
-        win1_host.toasts.len(),
-        win1_host.commands.len(),
-        win2_host.media_state.clone(),
-        win2_host.toasts.len(),
-    );
+    let snap_of = |h1: &CliHostBridge, h2: &CliHostBridge| {
+        (
+            h1.host_calls.load(Ordering::SeqCst),
+            h1.toasts.len(),
+            h1.commands.len(),
+            h2.media_state.clone(),
+            h2.toasts.len(),
+        )
+    };
+    let snap = snap_of(&win1_host, &win2_host);
     let late_cb = win1_controls
         .iter()
         .find_map(|c| match c.action {
@@ -847,23 +844,17 @@ pub(crate) fn run_script_tests(
         })
         .unwrap_or(CallbackId(1));
     let late_entry = if module.has_entry(EntryExport::Panel) {
-        win1_inst.render_panel(&mut win1_host).map(|_| ())
+        win1_inst.render_panel(&mut win1_host).map(drop)
     } else if module.has_entry(EntryExport::Run) {
         win1_inst.run(&mut win1_host)
     } else if module.has_entry(EntryExport::Activate) {
         win1_inst.activate(&mut win1_host)
     } else {
-        win1_inst.open_viewer(&mut win1_host).map(|_| ())
+        win1_inst.open_viewer(&mut win1_host).map(drop)
     };
     if win1_inst.invoke_callback(late_cb, &mut win1_host) != Err(ScriptError::Closed)
         || late_entry != Err(ScriptError::Closed)
-        || (
-            win1_host.host_calls.load(Ordering::SeqCst),
-            win1_host.toasts.len(),
-            win1_host.commands.len(),
-            win2_host.media_state.clone(),
-            win2_host.toasts.len(),
-        ) != snap
+        || snap_of(&win1_host, &win2_host) != snap
     {
         return Err(Diagnostic::new(
             file,
@@ -876,44 +867,28 @@ pub(crate) fn run_script_tests(
 
     let _ = execute_primary(file, &module, &mut win2_inst, &mut win2_host, false)?;
     win2_inst.close();
-
-    // 5. Sandbox isolation probes (fuel, OOM, forbidden globals, prototype escapes).
     let isolation_check = check_sandbox_isolation(file)?;
 
     Ok(json!({
-        "ok": true,
-        "scope": "script_sandbox_test",
-        "api_version": PLUGIN_API_VERSION,
-        "runtime_executed": true,
-        "id": manifest["id"],
-        "version": manifest["version"],
+        "ok": true, "scope": "script_sandbox_test", "api_version": PLUGIN_API_VERSION,
+        "runtime_executed": true, "id": manifest["id"], "version": manifest["version"],
         "grants": exec_host.grant_names(),
         "checks": {
             "permission_refusal_before_grant": perm_check,
             "semantic_controls_and_execution": {
-                "passed": true,
-                "controls": validated_controls,
-                "commands": exec_host.commands,
-                "toasts": exec_host.toasts,
-                "media_state": exec_host.media_state,
+                "passed": true, "controls": validated_controls, "commands": exec_host.commands,
+                "toasts": exec_host.toasts, "media_state": exec_host.media_state,
             },
             "dual_window_media_state": {
-                "passed": true,
-                "window1_first": win1_first_state,
-                "window1_after_seek": win1_seek_state,
-                "window2_first": win2_first_state,
-                "window1_after_reopen": win1_reopen_state,
-                "window2_isolated": true,
+                "passed": true, "window1_first": win1_first_state,
+                "window1_after_seek": win1_seek_state, "window2_first": win2_first_state,
+                "window1_after_reopen": win1_reopen_state, "window2_isolated": true,
             },
             "late_callback_after_close": {
-                "passed": true,
-                "error": "Closed",
-                "side_effects": 0,
-                "window2_unaffected": true,
+                "passed": true, "error": "Closed", "side_effects": 0, "window2_unaffected": true,
             },
             "sandbox_isolation": isolation_check,
         },
-        "archive": archive_report,
-        "diagnostics": [],
+        "archive": archive_report, "diagnostics": [],
     }))
 }

@@ -131,41 +131,28 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
     let raw = files.remove("plugin.json").ok_or(Archive)?;
     let manifest = parse_manifest(&raw).map_err(InstallError::Manifest)?;
     let entry = PackageEntry::from_manifest(&manifest).map_err(InstallError::Manifest)?;
-    let has_wasm = files.contains_key(WASM_ENTRY);
-    let has_script = files.contains_key(SCRIPT_ENTRY);
-    let mut compiled_script = None;
-    match entry {
-        PackageEntry::Declarative => {
-            if has_wasm || has_script {
-                return Err(Archive);
-            }
-        }
-        PackageEntry::Wasm => {
-            if !has_wasm || has_script {
-                return Err(Archive);
-            }
-        }
-        PackageEntry::Script => {
-            if !has_script || has_wasm {
-                return Err(Archive);
-            }
-            let script_bytes = files.get(SCRIPT_ENTRY).ok_or(Archive)?;
-            let limits = ScriptLimits::default();
-            if script_bytes.len() > limits.max_source_bytes {
-                return Err(InstallError::Limit);
-            }
-            let source = std::str::from_utf8(script_bytes).map_err(|_| Archive)?;
-            if source.trim().is_empty() {
-                return Err(Archive);
-            }
-            // Static parse & sandbox validation ONLY — zero execution during install/load!
-            let compiled = CompiledModule::compile(source, &limits).map_err(|_| Archive)?;
-            if compiled.entry_exports().is_empty() {
-                return Err(Archive);
-            }
-            compiled_script = Some((compiled, script_bytes.len()));
-        }
+    if files.contains_key(WASM_ENTRY) != (entry == PackageEntry::Wasm)
+        || files.contains_key(SCRIPT_ENTRY) != (entry == PackageEntry::Script)
+    {
+        return Err(Archive);
     }
+    let compiled_script = if entry == PackageEntry::Script {
+        let script_bytes = files.get(SCRIPT_ENTRY).ok_or(Archive)?;
+        let limits = ScriptLimits::default();
+        if script_bytes.len() > limits.max_source_bytes {
+            return Err(InstallError::Limit);
+        }
+        let source = std::str::from_utf8(script_bytes).map_err(|_| Archive)?;
+        // Static parse & sandbox validation ONLY — zero execution during install/load!
+        let compiled = (!source.trim().is_empty())
+            .then(|| CompiledModule::compile(source, &limits).ok())
+            .flatten()
+            .filter(|m| !m.entry_exports().is_empty())
+            .ok_or(Archive)?;
+        Some((compiled, script_bytes.len()))
+    } else {
+        None
+    };
     let workspace = validate_assets(&manifest, &files)?;
     Ok(Inspected {
         manifest,
@@ -177,23 +164,24 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
 
 fn check_asset(name: &str, bytes: &[u8]) -> Result<(), InstallError> {
     let lower = name.to_ascii_lowercase();
+    let magic4 = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok());
     if [".exe", ".dll", ".so", ".dylib", ".wasm"]
         .iter()
-        .any(|suffix| lower.ends_with(suffix))
+        .any(|s| lower.ends_with(s))
         || bytes.starts_with(b"MZ")
         || matches!(
-            bytes.get(..4),
+            magic4.map(u32::from_be_bytes),
             Some(
-                b"\x7fELF"
-                    | b"\0asm"
-                    | b"\xcf\xfa\xed\xfe"
-                    | b"\xfe\xed\xfa\xcf"
-                    | b"\xce\xfa\xed\xfe"
-                    | b"\xfe\xed\xfa\xce"
-                    | b"\xca\xfe\xba\xbe"
-                    | b"\xbe\xba\xfe\xca"
-                    | b"\xca\xfe\xba\xbf"
-                    | b"\xbf\xba\xfe\xca"
+                0x7f45_4c46
+                    | 0x0061_736d
+                    | 0xcffa_edfe
+                    | 0xfeed_facf
+                    | 0xcefa_edfe
+                    | 0xfeed_face
+                    | 0xcafe_babe
+                    | 0xbeba_feca
+                    | 0xcafe_babf
+                    | 0xbfba_feca
             )
         )
     {

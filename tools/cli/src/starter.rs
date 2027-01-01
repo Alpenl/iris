@@ -35,13 +35,7 @@ impl Template {
     }
 
     pub fn extension(self) -> &'static str {
-        match self {
-            Self::Js | Self::Counter => "js",
-            Self::Config => "json",
-            Self::Ts => "ts",
-            Self::Jsx => "jsx",
-            Self::Tsx => "tsx",
-        }
+        self.source().0.rsplit('.').next().unwrap_or("js")
     }
 }
 
@@ -52,13 +46,13 @@ pub fn parent(path: &Path) -> &Path {
 }
 
 pub fn pin_check(root: &Path) -> Result<(), &'static str> {
+    fn norm(s: &str) -> impl Iterator<Item = &str> {
+        s.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l))
+    }
     for (name, expected) in PINS {
         let data = input::read(&root.join(name), 4096).map_err(|_| name)?;
-        if std::str::from_utf8(&data)
-            .map_err(|_| name)?
-            .replace("\r\n", "\n")
-            != expected.replace("\r\n", "\n")
-        {
+        let actual = std::str::from_utf8(&data).map_err(|_| name)?;
+        if !norm(actual).eq(norm(expected)) {
             return Err(name);
         }
     }

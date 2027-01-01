@@ -57,8 +57,6 @@ struct Recipient {
     version: ApiVersion,
 }
 
-/// The host chooses one exact registration or saved note before displaying
-/// the review. No target, title, body or path is obtained from the sender.
 pub struct Destination(Target);
 
 enum Target {
@@ -74,8 +72,6 @@ impl Destination {
         Ok(Self(Target::General(target)))
     }
 
-    /// A delegate has its own scoped grant. No user-click authority crosses
-    /// the boundary, so a ReceiveText event cannot forward the request.
     pub fn plugin(
         host: &Host<'_>,
         registered: &SelectedRelease,
@@ -164,18 +160,13 @@ impl Destination {
     }
 }
 
-/// Only trusted native confirmation UI sees this metadata. Do not expose a
-/// note handle to Wasm or store this summary as a reusable authorization.
 pub struct Review {
     pub id: Id,
     pub sender: Registration,
-    /// None for the native, structured insertion from note_highlight.
     pub recipient: Option<String>,
     pub note: Option<AppendTarget>,
     pub contract: Option<DeliveryContract>,
     pub bytes: usize,
-    /// Display the exact staged payload. An editor may receive a late IME
-    /// update after focus leaves it, and the playback clock keeps moving.
     pub preview: String,
 }
 
@@ -196,15 +187,13 @@ impl Receipt {
         }
     }
 
-    /// Move, never clone the receipt. Replacement sessions cannot receive it.
     pub fn into_event(self, sender: &Host<'_>) -> Option<HostEvent<()>> {
-        if sender.registration != &self.origin.registration || !self.origin.valid(sender) {
-            return None;
-        }
-        Some(HostEvent::DeliveryResult {
-            request_id: self.request?,
-            outcome: self.outcome,
-        })
+        (sender.registration == &self.origin.registration && self.origin.valid(sender)).then_some(
+            HostEvent::DeliveryResult {
+                request_id: self.request?,
+                outcome: self.outcome,
+            },
+        )
     }
 }
 
@@ -241,15 +230,11 @@ pub struct Deliveries {
 }
 
 pub enum Dispatch {
-    /// The reviewed receiver took the message. Await its final storage receipt.
     Sent,
     Done(Receipt),
 }
 
 impl Deliveries {
-    /// Explicit text entered in the native control of the selected sender.
-    /// The window owns the request ID. No guest receives the input, target
-    /// or receipt of this local action.
     pub fn review_minutes(
         &mut self,
         host: &Host<'_>,
@@ -257,16 +242,14 @@ impl Deliveries {
         target: AppendTarget,
         text: String,
     ) -> Result<Review, ErrorCode> {
-        let command = HostCommand::DeliverText {
+        let cmd = HostCommand::DeliverText {
             request_id: ticket()?,
             dependency: NOTES.to_owned(),
             text,
         };
-        self.request(host, event, command, Destination::general(target)?)
+        self.request(host, event, cmd, Destination::general(target)?)
     }
 
-    /// Read-only query for the notes.append path. The caller supplies the
-    /// currently resolvable target, without starting its worker.
     pub fn availability(
         host: &mut Host<'_>,
         event: Invocation,
@@ -351,7 +334,6 @@ impl Deliveries {
         })
     }
 
-    /// Only the originating user's panel command can enter this branch.
     pub fn request(
         &mut self,
         host: &Host<'_>,
@@ -441,8 +423,6 @@ impl Deliveries {
         ))
     }
 
-    /// Invoke only after explicit user confirmation. Supply the current
-    /// selection again, or None when the target was closed or became busy.
     pub fn confirm_note(
         &mut self,
         id: Id,
@@ -467,7 +447,7 @@ impl Deliveries {
             UI
         };
         let outcome = if Some(target) != current
-            || point.is_some_and(|point| Some(point.0) != scene || !point.1.valid(host))
+            || point.is_some_and(|pt| Some(pt.0) != scene || !pt.1.valid(host))
         {
             Outcome::Rejected
         } else {
@@ -497,21 +477,17 @@ impl Deliveries {
             || !target.origin.valid(receiver)
             || receiver.access != target.origin.binding.access()
             || !same_window(sender.scope, receiver.scope)
-            || !matches!(
-                store.current(receiver.registration.id(), trust),
-                Ok(Some(pkg)) if pkg.matches_selection(&target.selection)
-            )
+            || !matches!(store.current(receiver.registration.id(), trust), Ok(Some(pkg)) if pkg.matches_selection(&target.selection))
             || p.event.finish(sender, UI, || ()).is_err()
         {
             return Ok(fail());
         }
-        let until = Instant::now() + Duration::from_secs(15);
         let Ok(call) = receiver.session.begin(
             receiver.index,
             &target.origin.binding,
             receiver.scope,
             receiver.access,
-            until,
+            Instant::now() + Duration::from_secs(15),
         ) else {
             return Ok(fail());
         };
@@ -531,7 +507,6 @@ impl Deliveries {
             contract: contract(),
             text,
         };
-        // A failure after the handoff can mean the write already happened.
         if !post(
             &sent.receiver.origin.registration,
             &sent.receiver.call,
@@ -578,7 +553,6 @@ impl Deliveries {
         Ok(Receipt::new(p.id, p.request, p.sender, outcome))
     }
 
-    /// Run on a timer and whenever a source is detached, revoked or exits.
     pub fn reconcile(&mut self, sender: &Host<'_>, receiver: Option<&Host<'_>>) -> Option<Receipt> {
         if let Some(p) = self.review.take_if(|p| {
             !p.event.origin.valid(sender)
@@ -588,7 +562,7 @@ impl Deliveries {
                         receiver.is_none_or(|h| !target.origin.valid(h))
                     }
                     Payload::Note { point, .. } => {
-                        point.as_ref().is_some_and(|p| !p.1.valid(sender))
+                        point.as_ref().is_some_and(|pt| !pt.1.valid(sender))
                     }
                 }
         }) {
@@ -610,7 +584,6 @@ impl Deliveries {
     }
 }
 
-/// Verified playback position and the canonical URI digest, never a URI.
 #[derive(Clone, Copy)]
 pub struct Position<'a> {
     pub scene: Scene,

@@ -19,8 +19,6 @@ pub(super) struct Feed {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Open,
-    // The media is already gone. The producer must retry the exact close
-    // after the consumer makes room, without losing earlier discrete events.
     Closing,
     Closed,
 }
@@ -34,8 +32,6 @@ fn signal(event: &HostEvent<()>) -> Option<Generation> {
     }
 }
 
-/// Issued to one consumer. Reopening an identical scope creates a new lease,
-/// so old callbacks cannot consume or cancel a replacement queue.
 #[derive(Clone)]
 pub struct Subscription(Call);
 
@@ -54,19 +50,17 @@ impl Subscription {
 }
 
 impl Feed {
-    /// Within one uninterrupted generation, retain the last timing and state
-    /// in arrival order. Never replace a seek, a close, or an earlier segment.
     fn coalesce(&mut self, event: &HostEvent<()>) {
         let Some(generation) = signal(event) else {
             return;
         };
-        let replaced = self
+        if let Some(distance) = self
             .queue
             .iter()
             .rev()
             .take_while(|old| signal(old) == Some(generation))
-            .position(|old| std::mem::discriminant(old) == std::mem::discriminant(event));
-        if let Some(distance) = replaced {
+            .position(|old| std::mem::discriminant(old) == std::mem::discriminant(event))
+        {
             self.queue.remove(self.queue.len() - 1 - distance);
         }
     }
@@ -77,8 +71,6 @@ impl Feed {
 }
 
 impl Runtime {
-    /// Only a live worker with an explicit ReadState decision can subscribe.
-    /// A duplicate neither allocates a second queue nor extends the first lease.
     pub fn subscribe(
         &mut self,
         index: &ManifestIndex,
@@ -99,20 +91,16 @@ impl Runtime {
         if !self.session.is_active()
             || access.capability != Capability::ReadState
             || access.requester != Requester::User
-            || !matches!(current, Scope::Normal {profile, window, view, media}
-                if profile != 0 && window != 0 && view != 0 && media != 0)
+            || !matches!(current, Scope::Normal { profile, window, view, media } if ![profile, window, view, media].contains(&0))
         {
             return Err(ErrorCode::Denied);
         }
         if let Some(feed) = &self.feed {
-            return if feed.phase == Phase::Open
+            return (feed.phase == Phase::Open
                 && feed.binding.same_grant(binding)
-                && feed.generation == generation
-            {
-                Ok(Subscription(feed.lease.clone()))
-            } else {
-                Err(ErrorCode::StaleHandle)
-            };
+                && feed.generation == generation)
+                .then(|| Subscription(feed.lease.clone()))
+                .ok_or(ErrorCode::StaleHandle);
         }
         let lease = self
             .session
@@ -131,10 +119,7 @@ impl Runtime {
 
     fn playback(&mut self, index: &ManifestIndex, current: Scope) -> Result<&mut Feed, ErrorCode> {
         self.expire(index);
-        if index.get(&self.registration).is_none() {
-            return Err(ErrorCode::StaleHandle);
-        }
-        if self.scope != current {
+        if index.get(&self.registration).is_none() || self.scope != current {
             return Err(ErrorCode::StaleHandle);
         }
         self.feed.as_mut().ok_or(ErrorCode::Denied)
@@ -158,8 +143,6 @@ impl Runtime {
         Ok(feed)
     }
 
-    /// Delayed callbacks must retain the subscription they observed. A new
-    /// subscription can use the identical scope, grant and media generation.
     pub fn publish_to(
         &mut self,
         index: &ManifestIndex,
@@ -171,8 +154,6 @@ impl Runtime {
         self.publish(index, current, event)
     }
 
-    /// Called synchronously with the current host-owned projection.
-    /// Text payloads and command results have no broadcast route.
     pub fn publish(
         &mut self,
         index: &ManifestIndex,
@@ -206,8 +187,6 @@ impl Runtime {
                     return Err(ErrorCode::StaleHandle);
                 }
                 timing(snapshot.position, snapshot.duration)?;
-                // Never clone the supplied object: title, URL, tracks and
-                // chapters may contain private contents of unbounded size.
                 let projection = PlaybackSnapshot {
                     media: snapshot.media,
                     position: snapshot.position,
@@ -253,8 +232,6 @@ impl Runtime {
             return Err(ErrorCode::StaleHandle);
         }
         if matches!(event, HostEvent::MediaClosed { .. }) {
-            // A subscription controls notification delivery only. It cannot
-            // keep a snapshot alive after this exact media has closed.
             feed.snapshot = None;
             if !opted_in("media_closed") {
                 feed.lease.cancel_token().cancel();
@@ -277,15 +254,13 @@ impl Runtime {
                 paused,
                 ..
             } => {
-                if let Some(snapshot) = &mut feed.snapshot {
-                    snapshot.position = *position;
-                    snapshot.duration = *duration;
-                    snapshot.paused = *paused;
+                if let Some(s) = &mut feed.snapshot {
+                    (s.position, s.duration, s.paused) = (*position, *duration, *paused);
                 }
             }
             HostEvent::Seeked { position, .. } => {
-                if let Some(snapshot) = &mut feed.snapshot {
-                    snapshot.position = *position;
+                if let Some(s) = &mut feed.snapshot {
+                    s.position = *position;
                 }
             }
             HostEvent::MediaClosed { .. } => feed.phase = Phase::Closed,
@@ -295,8 +270,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// One synchronous turn on the existing worker. The feed already owns
-    /// one pending Call. Do not reserve another command or extend its lease.
     pub(crate) fn deliver_playback(
         &mut self,
         index: &ManifestIndex,
@@ -317,8 +290,10 @@ impl Runtime {
             }
             return Ok(false);
         };
-        let generation = feed.generation;
-        let close = matches!(event, HostEvent::MediaClosed { .. });
+        let (generation, close) = (
+            feed.generation,
+            matches!(event, HostEvent::MediaClosed { .. }),
+        );
         let response = send(&feed.lease, generation, event);
         let fault = matches!(
             response,
@@ -328,14 +303,11 @@ impl Runtime {
                 | ErrorCode::QuotaExceeded)
         );
         let result = subscription.check().and(response).and_then(|bytes| {
-            let commands = super::decode(&bytes, Capability::ReadState, None)?;
-            if !commands.is_empty() {
-                return Err(ErrorCode::Denied);
-            }
-            Ok(true)
+            super::decode(&bytes, Capability::ReadState, None)?
+                .is_empty()
+                .then_some(true)
+                .ok_or(ErrorCode::Denied)
         });
-        // A guest-reported error is not transport fault evidence. Never
-        // retry a callback after control has reached guest code.
         if fault {
             self.fault(worker);
         } else if close || result.is_err() {
@@ -345,8 +317,6 @@ impl Runtime {
         result
     }
 
-    /// Consume at the worker boundary. The caller must discard any staged
-    /// bytes if the associated call or worker is cancelled before transfer.
     pub fn next_event(
         &mut self,
         index: &ManifestIndex,
@@ -355,8 +325,6 @@ impl Runtime {
     ) -> Result<Option<HostEvent<()>>, ErrorCode> {
         let feed = self.consumer(index, current, subscription)?;
         let event = feed.queue.pop_front();
-        // The consumer may still be validating the final event. Only retire
-        // when it asks for the next one, or on an explicit cancellation.
         if event.is_none() && feed.phase == Phase::Closed {
             feed.lease.cancel_token().cancel();
             self.prune();
@@ -378,8 +346,7 @@ impl Runtime {
 }
 
 fn timing(position: f64, duration: f64) -> Result<(), ErrorCode> {
-    if !position.is_finite() || !duration.is_finite() || position < 0.0 || duration < 0.0 {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    Ok(())
+    (position.is_finite() && duration.is_finite() && position >= 0.0 && duration >= 0.0)
+        .then_some(())
+        .ok_or(ErrorCode::InvalidArgument)
 }

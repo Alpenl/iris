@@ -17,12 +17,12 @@ use iris_plugin_host::{
     manifest::{ManifestError, ManifestIndex, Registration, parse_manifest},
     runner::{
         Installation, Runner, ScriptCallbackRequest, ScriptCommandRequest, ScriptPanelRequest,
-        ViewerRequest, declares_script_command, declares_script_panel,
+        ScriptPending, ViewerRequest, declares_script_command, declares_script_panel,
     },
     runtime::Runtime,
     script::{
-        CallbackId, ControlAction, EntryExport, Limits, MediaStateKey, ScriptError,
-        ScriptRuntimeError,
+        CallbackId, ControlAction, EntryExport, Limits, MediaStateKey, ScriptEffects, ScriptError,
+        ScriptPanelRender, ScriptRuntimeError, ScriptSessionToken, ScriptViewerResult,
     },
     session::Session,
 };
@@ -31,7 +31,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{Cursor, Write},
@@ -58,6 +58,36 @@ fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+fn base_script_manifest(id: &str, name: &str, perms: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.js",
+        "permissions": perms,
+    })
+}
+
+fn cmd_script_manifest(id: &str, name: &str, perms: &[&str], commands: &[(&str, &str)]) -> Value {
+    let mut m = base_script_manifest(id, name, perms);
+    m["commands"] = json!(
+        commands
+            .iter()
+            .map(|(cid, title)| json!({"id": cid, "title": title}))
+            .collect::<Vec<_>>()
+    );
+    m
+}
+
+fn viewer_script_manifest(id: &str, name: &str, ext: &str) -> Value {
+    let mut m = base_script_manifest(id, name, &["read_selected_resource"]);
+    m["viewer"] = json!({"experiment": 1, "extensions": [ext]});
+    m
+}
+
 struct SignedScriptFixture {
     root: PathBuf,
     store: InstallStore,
@@ -68,16 +98,21 @@ struct SignedScriptFixture {
 }
 
 impl SignedScriptFixture {
-    fn install(id: &str, version: &str, manifest: serde_json::Value, script: &str) -> Self {
+    fn install(id: &str, version: &str, manifest: Value, script: &str) -> Self {
         let mut nonce = [0u8; 16];
         SystemRandom::new().fill(&mut nonce).unwrap();
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("iris-script-host-{}", hex_encode(&nonce)));
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join("store")).unwrap();
-        fs::create_dir(root.join("release")).unwrap();
+        for sub in ["", "store", "release"] {
+            fs::create_dir(if sub.is_empty() {
+                root.clone()
+            } else {
+                root.join(sub)
+            })
+            .unwrap();
+        }
 
         let archive = build_zip(&[
             ("plugin.json", manifest.to_string().as_bytes()),
@@ -92,9 +127,8 @@ impl SignedScriptFixture {
         let sums = format!("{}  {archive_name}\n", hex_encode(sha.as_ref())).into_bytes();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let sig = key.sign(&sums);
         fs::write(release_dir.join("SHA256SUMS"), &sums).unwrap();
-        fs::write(release_dir.join("SHA256SUMS.sig"), sig.as_ref()).unwrap();
+        fs::write(release_dir.join("SHA256SUMS.sig"), key.sign(&sums).as_ref()).unwrap();
 
         let trust = LocalTrust::default();
         let now = SystemTime::now();
@@ -116,8 +150,9 @@ impl SignedScriptFixture {
             .unwrap();
 
         let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
-        let review = store.review(&archive_path, &trust).unwrap();
-        let installed = store.install(review, &trust).unwrap();
+        let installed = store
+            .install(store.review(&archive_path, &trust).unwrap(), &trust)
+            .unwrap();
         let mut index = ManifestIndex::default();
         let owner = index.register_installed(&installed).unwrap();
         let selected = store.selected(id).unwrap().unwrap();
@@ -141,16 +176,221 @@ impl SignedScriptFixture {
 
     fn grant_caps(&self, scope: Scope, caps: &[Capability]) -> (Session, Vec<(Access, Binding)>) {
         let mut session = Session::enabled(self.owner.clone(), scope);
-        let mut grants = Vec::with_capacity(caps.len());
-        for (i, &cap) in caps.iter().enumerate() {
-            let access = Access::local(cap, Requester::User, (i + 1) as u64, 1);
-            session
-                .grant(&self.index, Requester::User, access, later())
-                .unwrap();
-            let binding = session.bind(&self.index, access).unwrap();
-            grants.push((access, binding));
-        }
+        let grants = caps
+            .iter()
+            .enumerate()
+            .map(|(i, &cap)| {
+                let access = Access::local(cap, Requester::User, (i + 1) as u64, 1);
+                session
+                    .grant(&self.index, Requester::User, access, later())
+                    .unwrap();
+                let binding = session.bind(&self.index, access).unwrap();
+                (access, binding)
+            })
+            .collect();
         (session, grants)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_cmd(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        command_id: &str,
+        entry: Option<EntryExport>,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+        limits: Limits,
+    ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
+        runner.submit_script_command(
+            &self.index,
+            session,
+            self.installation(),
+            ScriptCommandRequest {
+                owner: &self.owner,
+                command_id,
+                entry,
+                scope,
+                primary,
+                extra_grants,
+                deadline: Instant::now() + limits.timeout.max(Duration::from_secs(60)),
+                limits,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cmd(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        command_id: &str,
+        entry: Option<EntryExport>,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+        limits: Limits,
+    ) -> Result<ScriptEffects, ScriptRuntimeError> {
+        self.submit_cmd(
+            runner,
+            session,
+            command_id,
+            entry,
+            scope,
+            primary,
+            extra_grants,
+            limits,
+        )?
+        .recv_blocking()?
+        .finish(&self.index, session, &self.selected, scope)
+    }
+
+    fn submit_panel(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        panel_id: &str,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+    ) -> Result<ScriptPending<ScriptPanelRender>, ScriptRuntimeError> {
+        runner.submit_script_panel(
+            &self.index,
+            session,
+            self.installation(),
+            ScriptPanelRequest {
+                owner: &self.owner,
+                panel_id,
+                scope,
+                primary,
+                extra_grants,
+                deadline: later(),
+                limits: Limits::default(),
+            },
+        )
+    }
+
+    fn exec_panel(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        panel_id: &str,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+    ) -> Result<ScriptPanelRender, ScriptRuntimeError> {
+        self.submit_panel(runner, session, panel_id, scope, primary, extra_grants)?
+            .recv_blocking()?
+            .finish(&self.index, session, &self.selected, scope)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_cb(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        token: &ScriptSessionToken,
+        callback_id: CallbackId,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+    ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
+        runner.submit_script_callback(
+            &self.index,
+            session,
+            self.installation(),
+            ScriptCallbackRequest {
+                owner: &self.owner,
+                token,
+                callback_id,
+                scope,
+                primary,
+                extra_grants,
+                deadline: later(),
+                limits: Limits::default(),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cb(
+        &self,
+        runner: &mut Runner,
+        session: &mut Session,
+        token: &ScriptSessionToken,
+        callback_id: CallbackId,
+        scope: Scope,
+        primary: (Access, &Binding),
+        extra_grants: &[(Access, Binding)],
+    ) -> Result<ScriptEffects, ScriptRuntimeError> {
+        self.submit_cb(
+            runner,
+            session,
+            token,
+            callback_id,
+            scope,
+            primary,
+            extra_grants,
+        )?
+        .recv_blocking()?
+        .finish(&self.index, session, &self.selected, scope)
+    }
+
+    fn prepare_viewer(
+        &self,
+        scope: Scope,
+        object: u64,
+        size: u64,
+    ) -> (Directory, Input, Offer, Session, Binding) {
+        let item = ResourceId {
+            profile: 1,
+            account: 0,
+            source: 3,
+            object,
+            revision: 1,
+            representation: 0,
+        };
+        let dir = Directory::new(scope, [item]).unwrap();
+        let input = dir.open(item, size, later()).unwrap();
+        let offer = input.offers(&self.index).remove(0);
+        let mut sess = Session::enabled(self.owner.clone(), scope);
+        sess.grant(&self.index, Requester::User, offer.access(), later())
+            .unwrap();
+        let binding = sess.bind(&self.index, offer.access()).unwrap();
+        (dir, input, offer, sess, binding)
+    }
+
+    fn exec_viewer<F>(
+        &self,
+        runner: &mut Runner,
+        scope: Scope,
+        (object, size): (u64, u64),
+        ext: &str,
+        locator: Option<&str>,
+        read: F,
+    ) -> Result<ScriptViewerResult, ScriptRuntimeError>
+    where
+        F: FnMut(u64, usize) -> Result<Vec<u8>, iris_core::resource::ReadError> + Send + 'static,
+    {
+        let (_dir, input, offer, mut sess, binding) = self.prepare_viewer(scope, object, size);
+        runner
+            .submit_script_viewer(
+                &self.index,
+                &mut sess,
+                self.installation(),
+                ViewerRequest {
+                    offer: &offer,
+                    input: &input,
+                    binding: &binding,
+                    extension: Some(ext.to_owned()),
+                    locator: locator.map(str::to_owned),
+                    read,
+                },
+                Limits::default(),
+            )?
+            .recv_blocking()?
+            .finish_viewer(&self.index, &mut sess, &self.selected, &offer, &input)
     }
 }
 
@@ -162,17 +402,12 @@ impl Drop for SignedScriptFixture {
 
 #[test]
 fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_checks() {
-    let valid_manifest = json!({
-        "id": "demo.script",
-        "name": "Script Demo",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["notifications", "read_state"],
-        "commands": [{"id": "demo.run", "title": "Run demo"}]
-    });
+    let valid_manifest = cmd_script_manifest(
+        "demo.script",
+        "Script Demo",
+        &["notifications", "read_state"],
+        &[("demo.run", "Run demo")],
+    );
     let parsed = parse_manifest(valid_manifest.to_string().as_bytes()).unwrap();
     assert_eq!(
         PackageEntry::from_manifest(&parsed),
@@ -181,7 +416,6 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
     assert!(declares_script_command(&parsed, "demo.run"));
     assert!(!declares_script_command(&parsed, "other"));
 
-    // Contributions work for script entries without requiring host.wasm.
     let mut index = ManifestIndex::default();
     let owner = index
         .register(valid_manifest.to_string().as_bytes())
@@ -193,7 +427,6 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
     assert_eq!(resolved.entry(), PackageEntry::Script);
     assert_eq!(resolved.command("demo.run").unwrap().id, "demo.run");
 
-    // 0.0.x version cap and api_version >= 0.0.10 strictly enforced for script manifests.
     for (field, bad) in [
         ("version", json!("0.1.0")),
         ("version", json!("1.0.0")),
@@ -220,114 +453,96 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
 
     let good_js = b"export function run(iris) { iris.ui.toast('ok'); }";
     let wasm = b"\0asm\x01\0\0\0";
+    let valid_bytes = valid_manifest.to_string().into_bytes();
 
-    // Valid script archive passes static inspection.
-    let ok_archive = build_zip(&[
-        ("plugin.json", valid_manifest.to_string().as_bytes()),
-        ("plugin.js", good_js),
-    ]);
-    assert_eq!(inspect_archive(&ok_archive).unwrap().id, "demo.script");
+    assert_eq!(
+        inspect_archive(&build_zip(&[
+            ("plugin.json", &valid_bytes),
+            ("plugin.js", good_js)
+        ]))
+        .unwrap()
+        .id,
+        "demo.script"
+    );
+    assert!(
+        inspect_archive(&build_zip(&[
+            ("plugin.json", &valid_bytes),
+            ("plugin.js", b"while (true) {}\nexport function run() {}"),
+        ]))
+        .is_ok()
+    );
 
-    // Static compile NEVER executes code (top-level infinite loop compiles cleanly).
-    let loop_archive = build_zip(&[
-        ("plugin.json", valid_manifest.to_string().as_bytes()),
-        ("plugin.js", b"while (true) {}\nexport function run() {}"),
-    ]);
-    assert!(inspect_archive(&loop_archive).is_ok());
-
-    // Strict plugin.wasm XOR plugin.js enforcement and spoofing prevention.
-    let wasm_manifest = json!({
-        "id": "demo.wasm",
-        "name": "Wasm Demo",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.wasm",
-        "permissions": []
-    });
-    let decl_manifest = json!({
-        "id": "demo.decl",
-        "name": "Declarative",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": null,
-        "permissions": [],
-        "preset": {"name": "Clean"}
-    });
+    let wasm_bytes = json!({
+        "id": "demo.wasm", "name": "Wasm Demo", "version": "0.0.1", "api_version": "0.0.10",
+        "protocol": 2, "abi": 2, "entry": "plugin.wasm", "permissions": []
+    })
+    .to_string()
+    .into_bytes();
+    let decl_bytes = json!({
+        "id": "demo.decl", "name": "Declarative", "version": "0.0.1", "api_version": "0.0.10",
+        "protocol": 2, "abi": 2, "entry": null, "permissions": [], "preset": {"name": "Clean"}
+    })
+    .to_string()
+    .into_bytes();
 
     for (label, archive) in [
         (
-            "script manifest with both plugin.wasm and plugin.js",
+            "script with both",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 ("plugin.js", good_js),
                 ("plugin.wasm", wasm),
             ]),
         ),
         (
-            "wasm manifest with both plugin.wasm and plugin.js",
+            "wasm with both",
             build_zip(&[
-                ("plugin.json", wasm_manifest.to_string().as_bytes()),
+                ("plugin.json", &wasm_bytes),
                 ("plugin.wasm", wasm),
                 ("plugin.js", good_js),
             ]),
         ),
         (
-            "script manifest missing plugin.js",
-            build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
-                ("plugin.wasm", wasm),
-            ]),
+            "script missing js",
+            build_zip(&[("plugin.json", &valid_bytes), ("plugin.wasm", wasm)]),
         ),
         (
-            "wasm manifest spoofed with JS inside plugin.wasm",
-            build_zip(&[
-                ("plugin.json", wasm_manifest.to_string().as_bytes()),
-                ("plugin.wasm", good_js),
-            ]),
+            "wasm spoofed with js",
+            build_zip(&[("plugin.json", &wasm_bytes), ("plugin.wasm", good_js)]),
         ),
         (
-            "script manifest spoofed with Wasm inside plugin.js",
-            build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
-                ("plugin.js", wasm),
-            ]),
+            "script spoofed with wasm",
+            build_zip(&[("plugin.json", &valid_bytes), ("plugin.js", wasm)]),
         ),
         (
-            "script manifest with invalid UTF-8 plugin.js",
+            "invalid utf8 js",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 ("plugin.js", &[0xff, 0xfe, 0xfd]),
             ]),
         ),
         (
-            "declarative manifest with unexpected plugin.js",
-            build_zip(&[
-                ("plugin.json", decl_manifest.to_string().as_bytes()),
-                ("plugin.js", good_js),
-            ]),
+            "declarative with js",
+            build_zip(&[("plugin.json", &decl_bytes), ("plugin.js", good_js)]),
         ),
         (
-            "script with syntax error",
+            "syntax error",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 ("plugin.js", b"export function run( { broken"),
             ]),
         ),
         (
-            "script with no recognized entry exports",
+            "no recognized export",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 ("plugin.js", b"export const answer = 42;"),
             ]),
         ),
         (
-            "script referencing forbidden ambient global fetch",
+            "forbidden fetch",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 (
                     "plugin.js",
                     b"export function run() { return fetch('https://x'); }",
@@ -335,9 +550,9 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
             ]),
         ),
         (
-            "script referencing forbidden ambient global Deno",
+            "forbidden Deno",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 (
                     "plugin.js",
                     b"export function run() { return Deno.readTextFile('/etc/passwd'); }",
@@ -345,9 +560,9 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
             ]),
         ),
         (
-            "script attempting static __proto__ escape",
+            "static __proto__",
             build_zip(&[
-                ("plugin.json", valid_manifest.to_string().as_bytes()),
+                ("plugin.json", &valid_bytes),
                 (
                     "plugin.js",
                     b"export function run(o) { return o.__proto__; }",
@@ -361,32 +576,21 @@ fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_che
         );
     }
 
-    // Oversized plugin.js (> 1 MiB) rejected with InstallError::Limit.
     let huge_js = format!(
         "export function run() {{ return \"{}\"; }}",
         "a".repeat(Limits::default().max_source_bytes + 64)
     );
-    let huge_archive = build_zip(&[
-        ("plugin.json", valid_manifest.to_string().as_bytes()),
-        ("plugin.js", huge_js.as_bytes()),
-    ]);
     assert_eq!(
-        inspect_archive(&huge_archive).err(),
+        inspect_archive(&build_zip(&[
+            ("plugin.json", &valid_bytes),
+            ("plugin.js", huge_js.as_bytes())
+        ]))
+        .err(),
         Some(InstallError::Limit)
     );
 
-    // Script packages cannot claim Wasm-only MediaSource contribution.
-    let src_manifest = json!({
-        "id": "demo.src",
-        "name": "Src",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["media_source"],
-        "sources": [{"id": "s1", "name": "S1"}]
-    });
+    let mut src_manifest = base_script_manifest("demo.src", "Src", &["media_source"]);
+    src_manifest["sources"] = json!([{"id": "s1", "name": "S1"}]);
     let mut idx2 = ManifestIndex::default();
     let reg2 = idx2.register(src_manifest.to_string().as_bytes()).unwrap();
     let mut sess2 = Session::enabled(reg2.clone(), Scope::normal(1, 10, 1, 1));
@@ -419,30 +623,31 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
         .canonicalize()
         .unwrap()
         .join(format!("iris-script-unsigned-{}", hex_encode(&nonce)));
-    fs::create_dir(&root).unwrap();
-    fs::create_dir(root.join("store")).unwrap();
-    fs::create_dir(root.join("release")).unwrap();
+    for sub in ["", "store", "release"] {
+        fs::create_dir(if sub.is_empty() {
+            root.clone()
+        } else {
+            root.join(sub)
+        })
+        .unwrap();
+    }
 
-    let manifest = json!({
-        "id": "demo.signed",
-        "name": "Signed Demo",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["notifications"],
-        "commands": [{"id": "demo.ping", "title": "Ping"}]
-    });
+    let manifest = cmd_script_manifest(
+        "demo.signed",
+        "Signed Demo",
+        &["notifications"],
+        &[("demo.ping", "Ping")],
+    );
+    let mbytes = manifest.to_string().into_bytes();
     let good = build_zip(&[
-        ("plugin.json", manifest.to_string().as_bytes()),
+        ("plugin.json", &mbytes),
         (
             "plugin.js",
             b"export function run(iris) { iris.ui.toast('clean'); }",
         ),
     ]);
     let tampered = build_zip(&[
-        ("plugin.json", manifest.to_string().as_bytes()),
+        ("plugin.json", &mbytes),
         (
             "plugin.js",
             b"export function run(iris) { iris.ui.toast('pwned'); }",
@@ -455,14 +660,12 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
     let archive_path = release_dir.join(archive_name);
     fs::write(&archive_path, &good).unwrap();
 
-    // 1. Unsigned archive rejected by empty LocalTrust.
     let empty_trust = LocalTrust::default();
     assert_eq!(
         store.review(&archive_path, &empty_trust).err(),
         Some(InstallError::Untrusted)
     );
 
-    // 2. Bad signature rejected by LocalTrust::approve_local.
     let sha = digest(&SHA256, &good);
     let sums = format!("{}  {archive_name}\n", hex_encode(sha.as_ref())).into_bytes();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
@@ -488,7 +691,6 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
         Err(InstallError::Untrusted)
     );
 
-    // 3. Valid signature approved, then tampered archive fails store.review.
     fs::write(release_dir.join("SHA256SUMS.sig"), key.sign(&sums).as_ref()).unwrap();
     empty_trust.approve_local(approval, &release_dir).unwrap();
     fs::write(&archive_path, &tampered).unwrap();
@@ -497,18 +699,23 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
         Some(InstallError::Untrusted)
     );
 
-    // 4. Install valid signed archive, then tamper stored archive on disk -> runner refuses to execute.
     fs::write(&archive_path, &good).unwrap();
-    let review = store.review(&archive_path, &empty_trust).unwrap();
-    let installed = store.install(review, &empty_trust).unwrap();
+    let installed = store
+        .install(
+            store.review(&archive_path, &empty_trust).unwrap(),
+            &empty_trust,
+        )
+        .unwrap();
     let mut index = ManifestIndex::default();
     let owner = index.register_installed(&installed).unwrap();
     let selected = store.selected("demo.signed").unwrap().unwrap();
-    let stored_path = root
-        .join("store")
-        .join(hex_encode(&selected.sha256()))
-        .join("package.irisplugin");
-    fs::write(&stored_path, &tampered).unwrap();
+    fs::write(
+        root.join("store")
+            .join(hex_encode(&selected.sha256()))
+            .join("package.irisplugin"),
+        &tampered,
+    )
+    .unwrap();
 
     let scope = Scope::normal(1, 10, 1, 1);
     let mut session = Session::enabled(owner.clone(), scope);
@@ -518,7 +725,7 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
         .unwrap();
     let binding = session.bind(&index, access).unwrap();
     let mut runner = Runner::default();
-    let pending = runner
+    let err = runner
         .submit_script_command(
             &index,
             &mut session,
@@ -534,8 +741,10 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
                 limits: Limits::default(),
             },
         )
+        .unwrap()
+        .recv_blocking()
+        .err()
         .unwrap();
-    let err = pending.recv_blocking().err().unwrap();
     assert!(matches!(
         err.error_code(),
         ErrorCode::Denied | ErrorCode::StaleHandle
@@ -547,21 +756,14 @@ fn unsigned_and_tampered_script_archives_are_rejected_before_execution() {
 #[test]
 fn signed_script_command_panel_callbacks_and_lifecycle_revocation() {
     let script = r#"
-export function activate(context) {
-  context.commands.run("bookmark.add");
-}
-
+export function activate(context) { context.commands.run("bookmark.add"); }
 export function panel(ui, iris) {
   const count = iris.state.media.get("clicks", 0);
   return createElement(
     ui.Section,
     { title: "Study Controls" },
     createElement(ui.Text, { id: "status", label: `Clicks: ${count}` }),
-    createElement(ui.Button, {
-      id: "mark",
-      label: "Mark Segment",
-      command: "bookmark.add",
-    }),
+    createElement(ui.Button, { id: "mark", label: "Mark Segment", command: "bookmark.add" }),
     createElement(ui.Button, {
       id: "inc",
       label: `Increment (${count})`,
@@ -574,21 +776,20 @@ export function panel(ui, iris) {
   );
 }
 "#;
-    let manifest = json!({
-        "id": "demo.panel",
-        "name": "Study Panel",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["ui_dock_panel", "read_state", "notifications", "annotations"],
-        "subscribe_events": ["dock_panel"],
-        "commands": [{"id": "demo.mark", "title": "Mark"}],
-        "dock_panels": [{"id": "study", "title": "Study Controls"}]
-    });
+    let mut manifest = cmd_script_manifest(
+        "demo.panel",
+        "Study Panel",
+        &[
+            "ui_dock_panel",
+            "read_state",
+            "notifications",
+            "annotations",
+        ],
+        &[("demo.mark", "Mark")],
+    );
+    manifest["subscribe_events"] = json!(["dock_panel"]);
+    manifest["dock_panels"] = json!([{"id": "study", "title": "Study Controls"}]);
 
-    // 1. Command + panel + interactive callbacks + re-render invalidating old callback + disable.
     let fx = SignedScriptFixture::install("demo.panel", "0.0.1", manifest.clone(), script);
     let parsed = fx.index.get(&fx.owner).unwrap();
     assert!(declares_script_command(parsed, "demo.mark"));
@@ -618,97 +819,63 @@ export function panel(ui, iris) {
     assert!(rt.bind(&fx.index, anno_acc).is_ok());
 
     let mut runner = Runner::default();
-
-    // Activate command emits bookmark.add.
-    let pending_cmd = rt
-        .with_session(&fx.index, |session| {
-            runner.submit_script_command(
-                &fx.index,
-                session,
-                fx.installation(),
-                ScriptCommandRequest {
-                    owner: &fx.owner,
-                    command_id: "demo.mark",
-                    entry: Some(EntryExport::Activate),
-                    scope,
-                    primary: (anno_acc, &anno_bind),
-                    extra_grants: &[],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
-        })
-        .unwrap();
-    let ready_cmd = pending_cmd.recv_blocking().unwrap();
     let cmd_effects = rt
-        .with_session(&fx.index, |session| {
-            ready_cmd.finish(&fx.index, session, &fx.selected, scope)
+        .with_session(&fx.index, |s| {
+            fx.exec_cmd(
+                &mut runner,
+                s,
+                "demo.mark",
+                Some(EntryExport::Activate),
+                scope,
+                (anno_acc, &anno_bind),
+                &[],
+                Limits::default(),
+            )
         })
         .unwrap();
     assert_eq!(cmd_effects.commands, vec!["bookmark.add"]);
     assert!(cmd_effects.toasts.is_empty());
 
-    // Render panel and inspect SemanticControl descriptors.
     let extra = [
-        (state_acc, state_bind.clone()),
-        (notif_acc, notif_bind.clone()),
-        (anno_acc, anno_bind.clone()),
+        (state_acc, state_bind),
+        (notif_acc, notif_bind),
+        (anno_acc, anno_bind),
     ];
-    let pending_panel = rt
-        .with_session(&fx.index, |session| {
-            runner.submit_script_panel(
-                &fx.index,
-                session,
-                fx.installation(),
-                ScriptPanelRequest {
-                    owner: &fx.owner,
-                    panel_id: "study",
-                    scope,
-                    primary: (dock_acc, &dock_bind),
-                    extra_grants: &extra,
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
+    let wrong_finish = rt
+        .with_session(&fx.index, |s| {
+            fx.submit_panel(
+                &mut runner,
+                s,
+                "study",
+                scope,
+                (dock_acc, &dock_bind),
+                &extra,
             )
         })
-        .unwrap();
-    let render1 = pending_panel.recv_blocking().unwrap().finish(
-        &fx.index,
-        &mut {
-            // Confirm wrong/unbound session cannot finish another session's receipt.
-            Session::enabled(fx.owner.clone(), scope)
-        },
-        &fx.selected,
-        scope,
-    );
+        .unwrap()
+        .recv_blocking()
+        .unwrap()
+        .finish(
+            &fx.index,
+            &mut Session::enabled(fx.owner.clone(), scope),
+            &fx.selected,
+            scope,
+        );
     assert!(matches!(
-        render1,
+        wrong_finish,
         Err(ScriptRuntimeError::Host(ErrorCode::StaleHandle))
     ));
 
-    // Render panel cleanly and finish on the owning session.
     let render1 = rt
-        .with_session(&fx.index, |session| {
-            let pending = runner
-                .submit_script_panel(
-                    &fx.index,
-                    session,
-                    fx.installation(),
-                    ScriptPanelRequest {
-                        owner: &fx.owner,
-                        panel_id: "study",
-                        scope,
-                        primary: (dock_acc, &dock_bind),
-                        extra_grants: &extra,
-                        deadline: later(),
-                        limits: Limits::default(),
-                    },
-                )
-                .unwrap();
-            pending
-                .recv_blocking()
-                .unwrap()
-                .finish(&fx.index, session, &fx.selected, scope)
+        .with_session(&fx.index, |s| {
+            fx.exec_panel(
+                &mut runner,
+                s,
+                "study",
+                scope,
+                (dock_acc, &dock_bind),
+                &extra,
+            )
         })
         .unwrap();
     assert_eq!(render1.output.title.as_deref(), Some("Study Controls"));
@@ -719,38 +886,26 @@ export function panel(ui, iris) {
         ControlAction::Command("bookmark.add".into())
     );
     let ControlAction::Callback(cb1) = render1.output.controls[2].action else {
-        panic!("expected interactive callback on inc button");
+        panic!("expected cb1")
     };
     let token1 = render1.session_token;
     assert!(token1.is_live());
-    assert_eq!(token1.window_id(), 10);
-    assert_eq!(token1.load_gen(), 100);
-    assert_eq!(token1.release_id(), "demo.panel");
+    assert_eq!(
+        (token1.window_id(), token1.load_gen(), token1.release_id()),
+        (10, 100, "demo.panel")
+    );
 
-    // Invoke live callback cb1 -> increments state and emits toast + command.
     let cb_effects = rt
-        .with_session(&fx.index, |session| {
-            let pending = runner
-                .submit_script_callback(
-                    &fx.index,
-                    session,
-                    fx.installation(),
-                    ScriptCallbackRequest {
-                        owner: &fx.owner,
-                        token: &token1,
-                        callback_id: cb1,
-                        scope,
-                        primary: (dock_acc, &dock_bind),
-                        extra_grants: &extra,
-                        deadline: later(),
-                        limits: Limits::default(),
-                    },
-                )
-                .unwrap();
-            pending
-                .recv_blocking()
-                .unwrap()
-                .finish(&fx.index, session, &fx.selected, scope)
+        .with_session(&fx.index, |s| {
+            fx.exec_cb(
+                &mut runner,
+                s,
+                &token1,
+                cb1,
+                scope,
+                (dock_acc, &dock_bind),
+                &extra,
+            )
         })
         .unwrap();
     assert_eq!(cb_effects.toasts, vec!["clicked 1"]);
@@ -762,63 +917,45 @@ export function panel(ui, iris) {
         Some(json!(1))
     );
 
-    // Re-rendering updates labels, mints new render_generation + cb2, and invalidates stale token1/cb1.
     let render2 = rt
-        .with_session(&fx.index, |session| {
-            let pending = runner
-                .submit_script_panel(
-                    &fx.index,
-                    session,
-                    fx.installation(),
-                    ScriptPanelRequest {
-                        owner: &fx.owner,
-                        panel_id: "study",
-                        scope,
-                        primary: (dock_acc, &dock_bind),
-                        extra_grants: &extra,
-                        deadline: later(),
-                        limits: Limits::default(),
-                    },
-                )
-                .unwrap();
-            pending
-                .recv_blocking()
-                .unwrap()
-                .finish(&fx.index, session, &fx.selected, scope)
+        .with_session(&fx.index, |s| {
+            fx.exec_panel(
+                &mut runner,
+                s,
+                "study",
+                scope,
+                (dock_acc, &dock_bind),
+                &extra,
+            )
         })
         .unwrap();
     assert_eq!(render2.output.controls[0].label, "Clicks: 1");
     assert!(render2.session_token.render_generation() > token1.render_generation());
     let ControlAction::Callback(cb2) = render2.output.controls[2].action else {
-        panic!("expected cb2");
+        panic!("expected cb2")
     };
     assert_ne!(cb1, cb2);
 
-    // Stale token1 from previous render fails with UnknownCallback and zero state change.
-    let stale_res = rt.with_session(&fx.index, |session| {
-        runner
-            .submit_script_callback(
-                &fx.index,
-                session,
-                fx.installation(),
-                ScriptCallbackRequest {
-                    owner: &fx.owner,
-                    token: &token1,
-                    callback_id: cb1,
-                    scope,
-                    primary: (dock_acc, &dock_bind),
-                    extra_grants: &extra,
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
+    let stale_err = rt
+        .with_session(&fx.index, |s| {
+            fx.submit_cb(
+                &mut runner,
+                s,
+                &token1,
+                cb1,
+                scope,
+                (dock_acc, &dock_bind),
+                &extra,
             )
             .unwrap()
             .recv_blocking()
-    });
-    assert!(matches!(
-        stale_res,
-        Err(ScriptRuntimeError::Script(ScriptError::UnknownCallback { id })) if id == cb1
-    ));
+        })
+        .err()
+        .unwrap();
+    assert_eq!(
+        stale_err,
+        ScriptRuntimeError::Script(ScriptError::UnknownCallback { id: cb1 })
+    );
     assert_eq!(
         runner
             .media_state()
@@ -826,25 +963,18 @@ export function panel(ui, iris) {
         Some(json!(1))
     );
 
-    // Disabling the session immediately invalidates token2 and rejects late callback.
     let token2 = render2.session_token;
     rt.disable();
     assert!(!token2.is_live());
-    let late_after_disable = rt.with_session(&fx.index, |session| {
-        runner.submit_script_callback(
-            &fx.index,
-            session,
-            fx.installation(),
-            ScriptCallbackRequest {
-                owner: &fx.owner,
-                token: &token2,
-                callback_id: cb2,
-                scope,
-                primary: (dock_acc, &dock_bind),
-                extra_grants: &extra,
-                deadline: later(),
-                limits: Limits::default(),
-            },
+    let late_after_disable = rt.with_session(&fx.index, |s| {
+        fx.submit_cb(
+            &mut runner,
+            s,
+            &token2,
+            cb2,
+            scope,
+            (dock_acc, &dock_bind),
+            &extra,
         )
     });
     assert!(matches!(
@@ -854,58 +984,41 @@ export function panel(ui, iris) {
     runner.shutdown().unwrap();
 
     // 2. Uninstall immediately blocks further execution and rejects late callbacks/receipts.
+    let all_caps = [
+        Capability::UiDockPanel,
+        Capability::ReadState,
+        Capability::Notifications,
+        Capability::Annotations,
+    ];
     let fx2 = SignedScriptFixture::install("demo.panel", "0.0.1", manifest.clone(), script);
     let mut runner2 = Runner::default();
-    let (mut sess2, g2) = fx2.grant_caps(
-        scope,
-        &[
-            Capability::UiDockPanel,
-            Capability::ReadState,
-            Capability::Notifications,
-            Capability::Annotations,
-        ],
-    );
-    let render = runner2
-        .submit_script_panel(
-            &fx2.index,
+    let (mut sess2, g2) = fx2.grant_caps(scope, &all_caps);
+    let render = fx2
+        .exec_panel(
+            &mut runner2,
             &mut sess2,
-            fx2.installation(),
-            ScriptPanelRequest {
-                owner: &fx2.owner,
-                panel_id: "study",
-                scope,
-                primary: (g2[0].0, &g2[0].1),
-                extra_grants: &g2[1..],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "study",
+            scope,
+            (g2[0].0, &g2[0].1),
+            &g2[1..],
+        )
+        .unwrap();
+    let ControlAction::Callback(cb) = render.output.controls[2].action else {
+        panic!("expected cb")
+    };
+    let buffered = fx2
+        .submit_cb(
+            &mut runner2,
+            &mut sess2,
+            &render.session_token,
+            cb,
+            scope,
+            (g2[0].0, &g2[0].1),
+            &g2[1..],
         )
         .unwrap()
         .recv_blocking()
-        .unwrap()
-        .finish(&fx2.index, &mut sess2, &fx2.selected, scope)
         .unwrap();
-    let ControlAction::Callback(cb) = render.output.controls[2].action else {
-        panic!("expected callback");
-    };
-    let inflight = runner2
-        .submit_script_callback(
-            &fx2.index,
-            &mut sess2,
-            fx2.installation(),
-            ScriptCallbackRequest {
-                owner: &fx2.owner,
-                token: &render.session_token,
-                callback_id: cb,
-                scope,
-                primary: (g2[0].0, &g2[0].1),
-                extra_grants: &g2[1..],
-                deadline: later(),
-                limits: Limits::default(),
-            },
-        )
-        .unwrap();
-    let buffered = inflight.recv_blocking().unwrap();
     fx2.store.uninstall(&fx2.selected).unwrap();
     runner2.revoke_plugin("demo.panel");
     assert!(!render.session_token.is_live());
@@ -915,23 +1028,16 @@ export function panel(ui, iris) {
             .is_err()
     );
     assert!(
-        runner2
-            .submit_script_callback(
-                &fx2.index,
-                &mut sess2,
-                fx2.installation(),
-                ScriptCallbackRequest {
-                    owner: &fx2.owner,
-                    token: &render.session_token,
-                    callback_id: cb,
-                    scope,
-                    primary: (g2[0].0, &g2[0].1),
-                    extra_grants: &g2[1..],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
-            .is_err()
+        fx2.submit_cb(
+            &mut runner2,
+            &mut sess2,
+            &render.session_token,
+            cb,
+            scope,
+            (g2[0].0, &g2[0].1),
+            &g2[1..]
+        )
+        .is_err()
     );
     assert_eq!(
         runner2
@@ -944,81 +1050,52 @@ export function panel(ui, iris) {
     // 3. Revoking version trust immediately blocks execution & rejects buffered receipts.
     let fx3 = SignedScriptFixture::install("demo.panel", "0.0.1", manifest, script);
     let mut runner3 = Runner::default();
-    let (mut sess3, g3) = fx3.grant_caps(
-        scope,
-        &[
-            Capability::UiDockPanel,
-            Capability::ReadState,
-            Capability::Notifications,
-            Capability::Annotations,
-        ],
-    );
-    let render = runner3
-        .submit_script_panel(
-            &fx3.index,
+    let (mut sess3, g3) = fx3.grant_caps(scope, &all_caps);
+    let render = fx3
+        .exec_panel(
+            &mut runner3,
             &mut sess3,
-            fx3.installation(),
-            ScriptPanelRequest {
-                owner: &fx3.owner,
-                panel_id: "study",
-                scope,
-                primary: (g3[0].0, &g3[0].1),
-                extra_grants: &g3[1..],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "study",
+            scope,
+            (g3[0].0, &g3[0].1),
+            &g3[1..],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx3.index, &mut sess3, &fx3.selected, scope)
         .unwrap();
     let ControlAction::Callback(cb) = render.output.controls[2].action else {
-        panic!("expected callback");
+        panic!("expected cb")
     };
-    let ready = runner3
-        .submit_script_callback(
-            &fx3.index,
+    let ready = fx3
+        .submit_cb(
+            &mut runner3,
             &mut sess3,
-            fx3.installation(),
-            ScriptCallbackRequest {
-                owner: &fx3.owner,
-                token: &render.session_token,
-                callback_id: cb,
-                scope,
-                primary: (g3[0].0, &g3[0].1),
-                extra_grants: &g3[1..],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &render.session_token,
+            cb,
+            scope,
+            (g3[0].0, &g3[0].1),
+            &g3[1..],
         )
         .unwrap()
         .recv_blocking()
         .unwrap();
     fx3.trust.revoke_version("demo.panel", "0.0.1");
-    assert!(matches!(
-        ready.finish(&fx3.index, &mut sess3, &fx3.selected, scope),
-        Err(ScriptRuntimeError::Host(ErrorCode::Denied))
-    ));
+    assert_eq!(
+        ready
+            .finish(&fx3.index, &mut sess3, &fx3.selected, scope)
+            .err(),
+        Some(ScriptRuntimeError::Host(ErrorCode::Denied))
+    );
     runner3.revoke_plugin("demo.panel");
     assert!(!render.session_token.is_live());
     assert!(
-        runner3
-            .submit_script_panel(
-                &fx3.index,
-                &mut sess3,
-                fx3.installation(),
-                ScriptPanelRequest {
-                    owner: &fx3.owner,
-                    panel_id: "study",
-                    scope,
-                    primary: (g3[0].0, &g3[0].1),
-                    extra_grants: &g3[1..],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
-            .is_err()
+        fx3.submit_panel(
+            &mut runner3,
+            &mut sess3,
+            "study",
+            scope,
+            (g3[0].0, &g3[0].1),
+            &g3[1..]
+        )
+        .is_err()
     );
     assert_eq!(
         runner3
@@ -1032,226 +1109,99 @@ export function panel(ui, iris) {
 #[test]
 fn unapproved_permissions_fail_with_permission_denied_and_zero_host_side_effects() {
     let scope = Scope::normal(1, 10, 1, 55);
-
-    // 1. Missing show_toast (`Notifications`): media write staged before toast is rolled back!
-    let toast_script = r#"
-export function run(iris) {
-  try {
-    iris.state.media.update("clicks", 0, (v) => v + 1);
-    iris.ui.toast("should be denied");
-  } catch (e) {
-    // Must not swallow PermissionDenied
-  }
-}
-"#;
-    let manifest = json!({
-        "id": "demo.perms",
-        "name": "Perms",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["notifications", "read_state", "annotations"],
-        "commands": [{"id": "demo.run", "title": "Run"}]
-    });
-    let fx = SignedScriptFixture::install("demo.perms", "0.0.1", manifest.clone(), toast_script);
+    let perms = ["notifications", "read_state", "annotations"];
     let mut runner = Runner::default();
-    let (mut session, grants) = fx.grant_caps(scope, &[Capability::ReadState]);
-    let err = runner
-        .submit_script_command(
-            &fx.index,
-            &mut session,
-            fx.installation(),
-            ScriptCommandRequest {
-                owner: &fx.owner,
-                command_id: "demo.run",
-                entry: Some(EntryExport::Run),
-                scope,
-                primary: (grants[0].0, &grants[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
-        )
-        .unwrap()
-        .recv_blocking()
-        .err()
-        .unwrap();
-    assert!(
-        err.is_permission_denied(),
-        "expected permission denied, got {err:?}"
-    );
-    assert_eq!(
-        runner
-            .media_state()
-            .get("demo.perms", MediaStateKey::new(10, 55), "clicks"),
-        None,
-        "failed script must roll back staged media_state writes"
-    );
 
-    // 2. Missing media_state (`ReadState`): toast before media_get is not delivered!
-    let media_script = r#"
-export function run(iris) {
-  iris.ui.toast("staged toast");
-  iris.state.media.get("clicks", 0);
-}
-"#;
-    let fx2 = SignedScriptFixture::install(
-        "demo.perms2",
-        "0.0.1",
-        {
-            let mut m = manifest.clone();
-            m["id"] = json!("demo.perms2");
-            m
-        },
-        media_script,
-    );
-    let (mut sess2, g2) = fx2.grant_caps(scope, &[Capability::Notifications]);
-    let err2 = runner
-        .submit_script_command(
-            &fx2.index,
-            &mut sess2,
-            fx2.installation(),
-            ScriptCommandRequest {
-                owner: &fx2.owner,
-                command_id: "demo.run",
-                entry: Some(EntryExport::Run),
+    for (id, cap, entry, script) in [
+        (
+            "demo.perms",
+            Capability::ReadState,
+            EntryExport::Run,
+            r#"export function run(iris) { try { iris.state.media.update("clicks", 0, (v) => v + 1); iris.ui.toast("denied"); } catch (e) {} }"#,
+        ),
+        (
+            "demo.perms2",
+            Capability::Notifications,
+            EntryExport::Run,
+            r#"export function run(iris) { iris.ui.toast("staged"); iris.state.media.get("clicks", 0); }"#,
+        ),
+        (
+            "demo.perms3",
+            Capability::Notifications,
+            EntryExport::Activate,
+            r#"export function activate(c) { c.ui.toast("staged"); c.commands.run("bookmark.add"); }"#,
+        ),
+        (
+            "demo.perms4",
+            Capability::Annotations,
+            EntryExport::Activate,
+            r#"export function activate(c) { c.commands.run("bookmark.add"); c.commands.run("network.read"); }"#,
+        ),
+    ] {
+        let fx = SignedScriptFixture::install(
+            id,
+            "0.0.1",
+            cmd_script_manifest(id, "Perms", &perms, &[("demo.run", "Run")]),
+            script,
+        );
+        let (mut sess, grants) = fx.grant_caps(scope, &[cap]);
+        let err = fx
+            .submit_cmd(
+                &mut runner,
+                &mut sess,
+                "demo.run",
+                Some(entry),
                 scope,
-                primary: (g2[0].0, &g2[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
-        )
-        .unwrap()
-        .recv_blocking()
-        .err()
-        .unwrap();
-    assert!(err2.is_permission_denied(), "got {err2:?}");
+                (grants[0].0, &grants[0].1),
+                &[],
+                Limits::default(),
+            )
+            .unwrap()
+            .recv_blocking()
+            .err()
+            .unwrap();
+        assert!(
+            err.is_permission_denied(),
+            "{id} expected permission denied, got {err:?}"
+        );
+        assert_eq!(
+            runner
+                .media_state()
+                .get(id, MediaStateKey::new(10, 55), "clicks"),
+            None
+        );
+    }
 
-    // 3. Missing commands.run (`Annotations`) AND unknown command both fail with zero side effects.
-    let cmd_script = r#"
-export function activate(context) {
-  context.ui.toast("staged");
-  context.commands.run("bookmark.add");
-}
-"#;
-    let fx3 = SignedScriptFixture::install(
-        "demo.perms3",
-        "0.0.1",
-        {
-            let mut m = manifest.clone();
-            m["id"] = json!("demo.perms3");
-            m
-        },
-        cmd_script,
-    );
-    let (mut sess3, g3) = fx3.grant_caps(scope, &[Capability::Notifications]);
-    let err3 = runner
-        .submit_script_command(
-            &fx3.index,
-            &mut sess3,
-            fx3.installation(),
-            ScriptCommandRequest {
-                owner: &fx3.owner,
-                command_id: "demo.run",
-                entry: Some(EntryExport::Activate),
-                scope,
-                primary: (g3[0].0, &g3[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
-        )
-        .unwrap()
-        .recv_blocking()
-        .err()
-        .unwrap();
-    assert!(err3.is_permission_denied(), "got {err3:?}");
-
-    let unknown_cmd_script = r#"
-export function activate(context) {
-  context.commands.run("bookmark.add");
-  context.commands.run("network.read");
-}
-"#;
-    let fx4 = SignedScriptFixture::install(
-        "demo.perms4",
-        "0.0.1",
-        {
-            let mut m = manifest.clone();
-            m["id"] = json!("demo.perms4");
-            m
-        },
-        unknown_cmd_script,
-    );
-    let (mut sess4, g4) = fx4.grant_caps(scope, &[Capability::Annotations]);
-    let err4 = runner
-        .submit_script_command(
-            &fx4.index,
-            &mut sess4,
-            fx4.installation(),
-            ScriptCommandRequest {
-                owner: &fx4.owner,
-                command_id: "demo.run",
-                entry: Some(EntryExport::Activate),
-                scope,
-                primary: (g4[0].0, &g4[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
-        )
-        .unwrap()
-        .recv_blocking()
-        .err()
-        .unwrap();
-    assert!(err4.is_permission_denied(), "got {err4:?}");
-
-    // 4. Mid-flight secondary grant revocation rejects finish with zero state commit.
-    let counter_script = r#"
-export function run(iris) {
-  const n = iris.state.media.update("clicks", 0, (v) => v + 1);
-  iris.ui.toast(`count ${n}`);
-}
-"#;
+    // Mid-flight secondary grant revocation rejects finish with zero state commit.
     let fx5 = SignedScriptFixture::install(
         "demo.perms5",
         "0.0.1",
-        {
-            let mut m = manifest;
-            m["id"] = json!("demo.perms5");
-            m
-        },
-        counter_script,
+        cmd_script_manifest("demo.perms5", "Perms", &perms, &[("demo.run", "Run")]),
+        r#"export function run(iris) { const n = iris.state.media.update("clicks", 0, (v) => v + 1); iris.ui.toast(`count ${n}`); }"#,
     );
     let (mut sess5, g5) =
         fx5.grant_caps(scope, &[Capability::Notifications, Capability::ReadState]);
-    let ready5 = runner
-        .submit_script_command(
-            &fx5.index,
+    let ready5 = fx5
+        .submit_cmd(
+            &mut runner,
             &mut sess5,
-            fx5.installation(),
-            ScriptCommandRequest {
-                owner: &fx5.owner,
-                command_id: "demo.run",
-                entry: Some(EntryExport::Run),
-                scope,
-                primary: (g5[0].0, &g5[0].1),
-                extra_grants: &g5[1..],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "demo.run",
+            Some(EntryExport::Run),
+            scope,
+            (g5[0].0, &g5[0].1),
+            &g5[1..],
+            Limits::default(),
         )
         .unwrap()
         .recv_blocking()
         .unwrap();
     sess5.revoke(Capability::ReadState);
-    assert!(matches!(
-        ready5.finish(&fx5.index, &mut sess5, &fx5.selected, scope),
-        Err(ScriptRuntimeError::Host(ErrorCode::Denied))
-    ));
+    assert_eq!(
+        ready5
+            .finish(&fx5.index, &mut sess5, &fx5.selected, scope)
+            .err(),
+        Some(ScriptRuntimeError::Host(ErrorCode::Denied))
+    );
     assert_eq!(
         runner
             .media_state()
@@ -1259,29 +1209,12 @@ export function run(iris) {
         None
     );
 
-    // 5. Missing `read_selected_resource` blocks viewer without invoking reader.
-    let viewer_manifest = json!({
-        "id": "demo.viewer.denied",
-        "name": "SRT",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["read_selected_resource"],
-        "viewer": {"experiment": 1, "extensions": ["srt"]}
-    });
-    let viewer_script = r#"
-export async function open(view) {
-  const text = await view.resource.readText({ maxBytes: 1024 });
-  return view.ui.list([text], (b) => view.ui.text(b));
-}
-"#;
+    // Missing `read_selected_resource` blocks viewer without invoking reader.
     let fx_v = SignedScriptFixture::install(
         "demo.viewer.denied",
         "0.0.1",
-        viewer_manifest,
-        viewer_script,
+        viewer_script_manifest("demo.viewer.denied", "SRT", "srt"),
+        r#"export async function open(v) { const t = await v.resource.readText({ maxBytes: 1024 }); return v.ui.list([t], (b) => v.ui.text(b)); }"#,
     );
     let item = ResourceId {
         profile: 1,
@@ -1292,63 +1225,31 @@ export async function open(view) {
         representation: 0,
     };
     let dir = Directory::new(scope, [item]).unwrap();
-    let input = dir.open(item, 12, later()).unwrap();
-    let offer = input.offers(&fx_v.index).remove(0);
-    let ungranted = Session::enabled(fx_v.owner.clone(), scope);
-    assert!(ungranted.bind(&fx_v.index, offer.access()).is_err());
+    let offer = dir
+        .open(item, 12, later())
+        .unwrap()
+        .offers(&fx_v.index)
+        .remove(0);
+    assert!(
+        Session::enabled(fx_v.owner.clone(), scope)
+            .bind(&fx_v.index, offer.access())
+            .is_err()
+    );
 
     // Even with a viewer grant, a script viewer cannot call ungranted ui.toast.
-    let exfil_script = r#"
-export async function open(view) {
-  const text = await view.resource.readText({ maxBytes: 1024 });
-  view.ui.toast(text);
-  return view.ui.list([text], (b) => view.ui.text(b));
-}
-"#;
     let fx_exfil = SignedScriptFixture::install(
         "demo.viewer.exfil",
         "0.0.1",
-        json!({
-            "id": "demo.viewer.exfil",
-            "name": "Exfil",
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["read_selected_resource"],
-            "viewer": {"experiment": 1, "extensions": ["srt"]}
-        }),
-        exfil_script,
+        viewer_script_manifest("demo.viewer.exfil", "Exfil", "srt"),
+        r#"export async function open(v) { const t = await v.resource.readText({ maxBytes: 1024 }); v.ui.toast(t); return v.ui.list([t], (b) => v.ui.text(b)); }"#,
     );
-    let input2 = dir.open(item, 5, later()).unwrap();
-    let offer2 = input2.offers(&fx_exfil.index).remove(0);
-    let mut sess_v = Session::enabled(fx_exfil.owner.clone(), scope);
-    sess_v
-        .grant(&fx_exfil.index, Requester::User, offer2.access(), later())
-        .unwrap();
-    let bind_v = sess_v.bind(&fx_exfil.index, offer2.access()).unwrap();
-    let exfil_err = runner
-        .submit_script_viewer(
-            &fx_exfil.index,
-            &mut sess_v,
-            fx_exfil.installation(),
-            ViewerRequest {
-                offer: &offer2,
-                input: &input2,
-                binding: &bind_v,
-                extension: Some("srt".into()),
-                locator: None,
-                read: |offset, len| Ok(b"hello"[offset as usize..offset as usize + len].to_vec()),
-            },
-            Limits::default(),
-        )
-        .unwrap()
-        .recv_blocking()
+    let exfil_err = fx_exfil
+        .exec_viewer(&mut runner, scope, (4, 5), "srt", None, |off, len| {
+            Ok(b"hello"[off as usize..off as usize + len].to_vec())
+        })
         .err()
         .unwrap();
     assert!(exfil_err.is_permission_denied(), "got {exfil_err:?}");
-
     runner.shutdown().unwrap();
 }
 
@@ -1359,7 +1260,6 @@ export function run(iris) {
   const n = iris.state.media.update("clicks", 0, (value) => value + 1);
   iris.ui.toast(`本次播放已计数 ${n} 次`);
 }
-
 export function panel(ui, iris) {
   const count = iris.state.media.get("clicks", 0);
   return createElement(
@@ -1377,22 +1277,16 @@ export function panel(ui, iris) {
   );
 }
 "#;
-    let manifest = json!({
-        "id": "demo.counter",
-        "name": "本次计数",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["notifications", "read_state", "ui_sidebar"],
-        "commands": [{"id": "demo.counter", "title": "本次计数"}]
-    });
+    let manifest = cmd_script_manifest(
+        "demo.counter",
+        "本次计数",
+        &["notifications", "read_state", "ui_sidebar"],
+        &[("demo.counter", "本次计数")],
+    );
     let fx = SignedScriptFixture::install("demo.counter", "0.0.1", manifest, script);
     let mut runner = Runner::default();
 
-    let scope_a1 = Scope::normal(1, 10, 1, 100);
-    let scope_b1 = Scope::normal(1, 20, 1, 100);
+    let (scope_a1, scope_b1) = (Scope::normal(1, 10, 1, 100), Scope::normal(1, 20, 1, 100));
     let caps = [
         Capability::Notifications,
         Capability::ReadState,
@@ -1401,33 +1295,21 @@ export function panel(ui, iris) {
     let (mut sess_a, ga) = fx.grant_caps(scope_a1, &caps);
     let (mut sess_b, gb) = fx.grant_caps(scope_b1, &caps);
 
-    // Helper to run command on a window session.
     let run_cmd =
-        |runner: &mut Runner, sess: &mut Session, grants: &[(Access, Binding)], scope: Scope| {
-            runner
-                .submit_script_command(
-                    &fx.index,
-                    sess,
-                    fx.installation(),
-                    ScriptCommandRequest {
-                        owner: &fx.owner,
-                        command_id: "demo.counter",
-                        entry: None, // auto-selects `run`
-                        scope,
-                        primary: (grants[0].0, &grants[0].1),
-                        extra_grants: &grants[1..2],
-                        deadline: later(),
-                        limits: Limits::default(),
-                    },
-                )
-                .unwrap()
-                .recv_blocking()
-                .unwrap()
-                .finish(&fx.index, sess, &fx.selected, scope)
-                .unwrap()
+        |runner: &mut Runner, sess: &mut Session, g: &[(Access, Binding)], scope: Scope| {
+            fx.exec_cmd(
+                runner,
+                sess,
+                "demo.counter",
+                None,
+                scope,
+                (g[0].0, &g[0].1),
+                &g[1..2],
+                Limits::default(),
+            )
+            .unwrap()
         };
 
-    // Both Window A and Window B start independently at 1.
     assert_eq!(
         run_cmd(&mut runner, &mut sess_a, &ga, scope_a1).toasts,
         vec!["本次播放已计数 1 次"]
@@ -1436,8 +1318,6 @@ export function panel(ui, iris) {
         run_cmd(&mut runner, &mut sess_b, &gb, scope_b1).toasts,
         vec!["本次播放已计数 1 次"]
     );
-
-    // Seeking on the same (window, load_gen) preserves counter in Window A -> 2.
     assert_eq!(
         run_cmd(&mut runner, &mut sess_a, &ga, scope_a1).toasts,
         vec!["本次播放已计数 2 次"]
@@ -1455,175 +1335,108 @@ export function panel(ui, iris) {
         Some(json!(1))
     );
 
-    // Mount interactive panels in BOTH Window A and Window B.
-    let panel_a1 = runner
-        .submit_script_panel(
-            &fx.index,
+    let panel_a1 = fx
+        .exec_panel(
+            &mut runner,
             &mut sess_a,
-            fx.installation(),
-            ScriptPanelRequest {
-                owner: &fx.owner,
-                panel_id: "counter",
-                scope: scope_a1,
-                primary: (ga[2].0, &ga[2].1),
-                extra_grants: &ga[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "counter",
+            scope_a1,
+            (ga[2].0, &ga[2].1),
+            &ga[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_a, &fx.selected, scope_a1)
         .unwrap();
     assert_eq!(panel_a1.output.controls[0].label, "已计数 2");
     let ControlAction::Callback(cb_a1) = panel_a1.output.controls[1].action else {
-        panic!("expected cb_a1");
+        panic!("expected cb_a1")
     };
 
-    let panel_b1 = runner
-        .submit_script_panel(
-            &fx.index,
+    let panel_b1 = fx
+        .exec_panel(
+            &mut runner,
             &mut sess_b,
-            fx.installation(),
-            ScriptPanelRequest {
-                owner: &fx.owner,
-                panel_id: "counter",
-                scope: scope_b1,
-                primary: (gb[2].0, &gb[2].1),
-                extra_grants: &gb[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "counter",
+            scope_b1,
+            (gb[2].0, &gb[2].1),
+            &gb[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_b, &fx.selected, scope_b1)
         .unwrap();
     assert_eq!(panel_b1.output.controls[0].label, "已计数 1");
     let ControlAction::Callback(cb_b1) = panel_b1.output.controls[1].action else {
-        panic!("expected cb_b1");
+        panic!("expected cb_b1")
     };
 
-    // Window B callback increments Window B to 2 without touching Window A.
-    let b_click = runner
-        .submit_script_callback(
-            &fx.index,
+    let b_click = fx
+        .exec_cb(
+            &mut runner,
             &mut sess_b,
-            fx.installation(),
-            ScriptCallbackRequest {
-                owner: &fx.owner,
-                token: &panel_b1.session_token,
-                callback_id: cb_b1,
-                scope: scope_b1,
-                primary: (gb[2].0, &gb[2].1),
-                extra_grants: &gb[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &panel_b1.session_token,
+            cb_b1,
+            scope_b1,
+            (gb[2].0, &gb[2].1),
+            &gb[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_b, &fx.selected, scope_b1)
         .unwrap();
     assert_eq!(b_click.toasts, vec!["本次播放已计数 2 次"]);
 
-    // Window A reopens media -> load_gen advances from 100 to 101 -> counter resets to 1!
     let scope_a2 = Scope::normal(1, 10, 2, 101);
     runner.advance_media_load(10, 101);
-    // Old Window A panel token from load_gen 100 cannot fire against load_gen 101.
-    let cross_load_err = runner.submit_script_callback(
-        &fx.index,
-        &mut sess_a,
-        fx.installation(),
-        ScriptCallbackRequest {
-            owner: &fx.owner,
-            token: &panel_a1.session_token,
-            callback_id: cb_a1,
-            scope: scope_a2,
-            primary: (ga[2].0, &ga[2].1),
-            extra_grants: &ga[..2],
-            deadline: later(),
-            limits: Limits::default(),
-        },
+    assert!(
+        fx.submit_cb(
+            &mut runner,
+            &mut sess_a,
+            &panel_a1.session_token,
+            cb_a1,
+            scope_a2,
+            (ga[2].0, &ga[2].1),
+            &ga[..2]
+        )
+        .is_err()
     );
-    assert!(cross_load_err.is_err());
 
     let (mut sess_a2, ga2) = fx.grant_caps(scope_a2, &caps);
-    let panel_a2 = runner
-        .submit_script_panel(
-            &fx.index,
+    let panel_a2 = fx
+        .exec_panel(
+            &mut runner,
             &mut sess_a2,
-            fx.installation(),
-            ScriptPanelRequest {
-                owner: &fx.owner,
-                panel_id: "counter",
-                scope: scope_a2,
-                primary: (ga2[2].0, &ga2[2].1),
-                extra_grants: &ga2[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "counter",
+            scope_a2,
+            (ga2[2].0, &ga2[2].1),
+            &ga2[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_a2, &fx.selected, scope_a2)
         .unwrap();
     assert_eq!(panel_a2.output.controls[0].label, "已计数 0");
     let ControlAction::Callback(cb_a2) = panel_a2.output.controls[1].action else {
-        panic!("expected cb_a2");
+        panic!("expected cb_a2")
     };
-    let a2_click = runner
-        .submit_script_callback(
-            &fx.index,
+    let a2_click = fx
+        .exec_cb(
+            &mut runner,
             &mut sess_a2,
-            fx.installation(),
-            ScriptCallbackRequest {
-                owner: &fx.owner,
-                token: &panel_a2.session_token,
-                callback_id: cb_a2,
-                scope: scope_a2,
-                primary: (ga2[2].0, &ga2[2].1),
-                extra_grants: &ga2[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &panel_a2.session_token,
+            cb_a2,
+            scope_a2,
+            (ga2[2].0, &ga2[2].1),
+            &ga2[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_a2, &fx.selected, scope_a2)
         .unwrap();
     assert_eq!(a2_click.toasts, vec!["本次播放已计数 1 次"]);
 
-    // Closing Window A rejects any late Window A callback with zero effect on Window B!
     runner.close_window(10);
     sess_a.disable();
     sess_a2.disable();
-    assert!(!panel_a1.session_token.is_live());
-    assert!(!panel_a2.session_token.is_live());
+    assert!(!panel_a1.session_token.is_live() && !panel_a2.session_token.is_live());
     assert!(panel_b1.session_token.is_live());
 
-    let late_a = runner.submit_script_callback(
-        &fx.index,
-        &mut sess_a2,
-        fx.installation(),
-        ScriptCallbackRequest {
-            owner: &fx.owner,
-            token: &panel_a2.session_token,
-            callback_id: cb_a2,
-            scope: scope_a2,
-            primary: (ga2[2].0, &ga2[2].1),
-            extra_grants: &ga2[..2],
-            deadline: later(),
-            limits: Limits::default(),
-        },
-    );
     assert!(matches!(
-        late_a,
+        fx.submit_cb(
+            &mut runner,
+            &mut sess_a2,
+            &panel_a2.session_token,
+            cb_a2,
+            scope_a2,
+            (ga2[2].0, &ga2[2].1),
+            &ga2[..2]
+        ),
         Err(ScriptRuntimeError::Script(ScriptError::Closed))
     ));
     assert_eq!(
@@ -1633,27 +1446,16 @@ export function panel(ui, iris) {
         None
     );
 
-    // Window B callback STILL works cleanly and increments 2 -> 3!
-    let b_click2 = runner
-        .submit_script_callback(
-            &fx.index,
+    let b_click2 = fx
+        .exec_cb(
+            &mut runner,
             &mut sess_b,
-            fx.installation(),
-            ScriptCallbackRequest {
-                owner: &fx.owner,
-                token: &panel_b1.session_token,
-                callback_id: cb_b1,
-                scope: scope_b1,
-                primary: (gb[2].0, &gb[2].1),
-                extra_grants: &gb[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &panel_b1.session_token,
+            cb_b1,
+            scope_b1,
+            (gb[2].0, &gb[2].1),
+            &gb[..2],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&fx.index, &mut sess_b, &fx.selected, scope_b1)
         .unwrap();
     assert_eq!(b_click2.toasts, vec!["本次播放已计数 3 次"]);
     assert_eq!(
@@ -1663,24 +1465,17 @@ export function panel(ui, iris) {
         Some(json!(3))
     );
 
-    // Explicit close_script_session immediately closes Window B's panel too.
     runner.close_script_session(&panel_b1.session_token);
     assert!(!panel_b1.session_token.is_live());
     assert!(matches!(
-        runner.submit_script_callback(
-            &fx.index,
+        fx.submit_cb(
+            &mut runner,
             &mut sess_b,
-            fx.installation(),
-            ScriptCallbackRequest {
-                owner: &fx.owner,
-                token: &panel_b1.session_token,
-                callback_id: cb_b1,
-                scope: scope_b1,
-                primary: (gb[2].0, &gb[2].1),
-                extra_grants: &gb[..2],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &panel_b1.session_token,
+            cb_b1,
+            scope_b1,
+            (gb[2].0, &gb[2].1),
+            &gb[..2]
         ),
         Err(ScriptRuntimeError::Script(ScriptError::Closed))
     ));
@@ -1696,40 +1491,18 @@ export async function open(view) {
   return view.ui.list(blocks, (block) => view.ui.text(block));
 }
 "#;
-    let manifest = json!({
-        "id": "demo.srt",
-        "name": "SRT Blocks",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["read_selected_resource"],
-        "viewer": {"experiment": 1, "extensions": ["srt"]}
-    });
-    let fx = SignedScriptFixture::install("demo.srt", "0.0.1", manifest, srt_script);
+    let fx = SignedScriptFixture::install(
+        "demo.srt",
+        "0.0.1",
+        viewer_script_manifest("demo.srt", "SRT Blocks", "srt"),
+        srt_script,
+    );
     let srt =
         b"1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
     let scope = Scope::normal(1, 10, 1, 0);
-    let item = ResourceId {
-        profile: 1,
-        account: 0,
-        source: 3,
-        object: 4,
-        revision: 5,
-        representation: 0,
-    };
-    let dir = Directory::new(scope, [item]).unwrap();
     let mut runner = Runner::default();
 
-    // 1. Structured script viewer path (`submit_script_viewer` -> `ViewerOutput`).
-    let input = dir.open(item, srt.len() as u64, later()).unwrap();
-    let offer: Offer = input.offers(&fx.index).remove(0);
-    let mut session = Session::enabled(fx.owner.clone(), scope);
-    session
-        .grant(&fx.index, Requester::User, offer.access(), later())
-        .unwrap();
-    let binding = session.bind(&fx.index, offer.access()).unwrap();
+    let (_dir1, input, offer, mut session, binding) = fx.prepare_viewer(scope, 4, srt.len() as u64);
     let reads = Arc::new(AtomicUsize::new(0));
     let reads_clone = reads.clone();
     let pending = runner
@@ -1751,7 +1524,6 @@ export async function open(view) {
             Limits::default(),
         )
         .unwrap();
-    // Single-use viewer grant cannot be replayed.
     assert!(
         runner
             .submit_script_viewer(
@@ -1770,25 +1542,18 @@ export async function open(view) {
             )
             .is_err()
     );
-    let ready = pending.recv_blocking().unwrap();
-    // Viewer receipts cannot bypass finish_viewer via generic finish().
-    let input_ref: &Input = &input;
-    let res = ready
-        .finish_viewer(&fx.index, &mut session, &fx.selected, &offer, input_ref)
+    let res = pending
+        .recv_blocking()
+        .unwrap()
+        .finish_viewer(&fx.index, &mut session, &fx.selected, &offer, &input)
         .unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert_eq!(res.output.blocks.len(), 2);
-    assert!(res.output.blocks[0].text.contains("Hello"));
-    assert!(res.output.blocks[1].text.contains("World"));
+    assert!(
+        res.output.blocks[0].text.contains("Hello") && res.output.blocks[1].text.contains("World")
+    );
 
-    // 2. Unified `Runner::submit_viewer` -> `Ready::finish_viewer` path (used by desktop viewer picker).
-    let input2 = dir.open(item, srt.len() as u64, later()).unwrap();
-    let offer2 = input2.offers(&fx.index).remove(0);
-    let mut sess2 = Session::enabled(fx.owner.clone(), scope);
-    sess2
-        .grant(&fx.index, Requester::User, offer2.access(), later())
-        .unwrap();
-    let bind2 = sess2.bind(&fx.index, offer2.access()).unwrap();
+    let (_dir2, input2, offer2, mut sess2, bind2) = fx.prepare_viewer(scope, 5, srt.len() as u64);
     let pending2 = runner
         .submit_viewer(
             &fx.index,
@@ -1804,311 +1569,201 @@ export async function open(view) {
             },
         )
         .unwrap();
-    let ready2 = futures_lite_block_on(pending2.recv()).unwrap();
-    let display = ready2
+    let display = futures_lite_block_on(pending2.recv())
+        .unwrap()
         .finish_viewer(&fx.index, &mut sess2, &fx.selected, &offer2, &input2)
         .unwrap();
-    assert!(matches!(
-        display,
-        ViewerResult::Display { ref text, .. } if text.contains("Hello") && text.contains("World")
-    ));
-
+    assert!(
+        matches!(display, ViewerResult::Display { ref text, .. } if text.contains("Hello") && text.contains("World"))
+    );
     runner.shutdown().unwrap();
 }
 
 #[test]
 fn hostile_signed_scripts_trap_cleanly_without_crashing_or_wedging_lane() {
-    let scope = Scope::normal(1, 10, 1, 1);
-    let healthy_scope = Scope::normal(1, 20, 1, 1);
+    let (scope, healthy_scope) = (Scope::normal(1, 10, 1, 1), Scope::normal(1, 20, 1, 1));
     let healthy = SignedScriptFixture::install(
         "demo.healthy",
         "0.0.1",
-        json!({
-            "id": "demo.healthy",
-            "name": "Healthy",
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["notifications"],
-            "commands": [{"id": "demo.ok", "title": "OK"}]
-        }),
+        cmd_script_manifest(
+            "demo.healthy",
+            "Healthy",
+            &["notifications"],
+            &[("demo.ok", "OK")],
+        ),
         "export function run(iris) { iris.ui.toast('still alive'); }",
     );
 
-    struct HostileCase {
-        id: &'static str,
-        src: &'static str,
-        limits: Limits,
-        check_err: fn(&ScriptRuntimeError) -> bool,
+    type TrapPred = fn(&ScriptRuntimeError) -> bool;
+    macro_rules! trap {
+        ($id:literal, $src:literal, $lim:expr, $pat:pat) => {
+            (
+                $id,
+                $src,
+                $lim,
+                (|e| matches!(e, ScriptRuntimeError::Script($pat))) as TrapPred,
+            )
+        };
     }
+    let step_lim = Limits {
+        max_steps: 2_000,
+        ..Limits::default()
+    };
     let cases = [
-        HostileCase {
-            id: "demo.inf",
-            src: "export function run(iris) { try { while (true) {} } catch (e) {} iris.ui.toast('escaped'); }",
-            limits: Limits {
-                max_steps: 2_000,
-                ..Limits::default()
-            },
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::StepLimitExceeded { .. })
-                )
-            },
-        },
-        HostileCase {
-            id: "demo.topinf",
-            src: "while (true) {}\nexport function run() {}",
-            limits: Limits {
-                max_steps: 2_000,
-                ..Limits::default()
-            },
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::StepLimitExceeded { .. })
-                )
-            },
-        },
-        HostileCase {
-            id: "demo.recurse",
-            src: "function r(n) { return r(n + 1); }\nexport function run() { return r(0); }",
-            limits: Limits {
+        trap!(
+            "demo.inf",
+            "export function run(iris) { try { while (true) {} } catch (e) {} iris.ui.toast('escaped'); }",
+            step_lim,
+            ScriptError::StepLimitExceeded { .. }
+        ),
+        trap!(
+            "demo.topinf",
+            "while (true) {}\nexport function run() {}",
+            step_lim,
+            ScriptError::StepLimitExceeded { .. }
+        ),
+        trap!(
+            "demo.recurse",
+            "function r(n) { return r(n + 1); }\nexport function run() { return r(0); }",
+            Limits {
                 max_call_depth: 16,
                 ..Limits::default()
             },
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::CallDepthExceeded { .. })
-                )
-            },
-        },
-        HostileCase {
-            id: "demo.oomstr",
-            src: r#"export function run() { return "a".repeat(1000000); }"#,
-            limits: Limits {
+            ScriptError::CallDepthExceeded { .. }
+        ),
+        trap!(
+            "demo.oomstr",
+            r#"export function run() { return "a".repeat(1000000); }"#,
+            Limits {
                 max_string_bytes: 1024,
                 ..Limits::default()
             },
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::StringLimitExceeded { .. })
-                )
-            },
-        },
-        HostileCase {
-            id: "demo.oomheap",
-            src: r#"export function run() { const xs = []; const b = "x".repeat(512); for (let i = 0; i < 64; i++) xs.push(b + i); }"#,
-            limits: Limits {
+            ScriptError::StringLimitExceeded { .. }
+        ),
+        trap!(
+            "demo.oomheap",
+            r#"export function run() { const xs = []; const b = "x".repeat(512); for (let i = 0; i < 64; i++) xs.push(b + i); }"#,
+            Limits {
                 max_heap_bytes: 16 * 1024,
                 max_string_bytes: 1024,
                 ..Limits::default()
             },
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::HeapLimitExceeded { .. })
-                )
-            },
-        },
-        HostileCase {
-            id: "demo.proto",
-            src: r#"export function run() { try { const k = "__pro" + "to__"; return ({})[k]; } catch (e) { return "escaped"; } }"#,
-            limits: Limits::default(),
-            check_err: |e| {
-                matches!(
-                    e,
-                    ScriptRuntimeError::Script(ScriptError::ForbiddenProperty { .. })
-                )
-            },
-        },
+            ScriptError::HeapLimitExceeded { .. }
+        ),
+        trap!(
+            "demo.proto",
+            r#"export function run() { try { const k = "__pro" + "to__"; return ({})[k]; } catch (e) { return "escaped"; } }"#,
+            Limits::default(),
+            ScriptError::ForbiddenProperty { .. }
+        ),
     ];
 
     let mut runner = Runner::default();
     let (mut ok_sess, ok_grants) = healthy.grant_caps(healthy_scope, &[Capability::Notifications]);
 
-    for HostileCase {
-        id,
-        src,
-        limits,
-        check_err,
-    } in cases
-    {
+    for (id, src, limits, check_err) in cases {
         let fx = SignedScriptFixture::install(
             id,
             "0.0.1",
-            json!({
-                "id": id,
-                "name": id,
-                "version": "0.0.1",
-                "api_version": "0.0.10",
-                "protocol": 2,
-                "abi": 2,
-                "entry": "plugin.js",
-                "permissions": ["notifications"],
-                "commands": [{"id": "demo.bad", "title": "Bad"}]
-            }),
+            cmd_script_manifest(id, id, &["notifications"], &[("demo.bad", "Bad")]),
             src,
         );
         let (mut sess, grants) = fx.grant_caps(scope, &[Capability::Notifications]);
-        let err = runner
-            .submit_script_command(
-                &fx.index,
+        let err = fx
+            .submit_cmd(
+                &mut runner,
                 &mut sess,
-                fx.installation(),
-                ScriptCommandRequest {
-                    owner: &fx.owner,
-                    command_id: "demo.bad",
-                    entry: Some(EntryExport::Run),
-                    scope,
-                    primary: (grants[0].0, &grants[0].1),
-                    extra_grants: &[],
-                    deadline: later(),
-                    limits,
-                },
+                "demo.bad",
+                Some(EntryExport::Run),
+                scope,
+                (grants[0].0, &grants[0].1),
+                &[],
+                limits,
             )
             .unwrap()
             .recv_blocking()
             .err()
             .unwrap();
-        assert!(check_err(&err), "case `{id}` got unexpected error: {err:?}");
         assert!(
-            err.is_sandbox_trap(),
-            "case `{id}` must be flagged as sandbox trap"
+            check_err(&err) && err.is_sandbox_trap(),
+            "case `{id}` got {err:?}"
         );
 
-        // Healthy plugin on the same Runner keeps running cleanly without wedging!
-        let ok_effects = runner
-            .submit_script_command(
-                &healthy.index,
+        let ok_effects = healthy
+            .exec_cmd(
+                &mut runner,
                 &mut ok_sess,
-                healthy.installation(),
-                ScriptCommandRequest {
-                    owner: &healthy.owner,
-                    command_id: "demo.ok",
-                    entry: Some(EntryExport::Run),
-                    scope: healthy_scope,
-                    primary: (ok_grants[0].0, &ok_grants[0].1),
-                    extra_grants: &[],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
-            .unwrap()
-            .recv_blocking()
-            .unwrap()
-            .finish(
-                &healthy.index,
-                &mut ok_sess,
-                &healthy.selected,
+                "demo.ok",
+                Some(EntryExport::Run),
                 healthy_scope,
+                (ok_grants[0].0, &ok_grants[0].1),
+                &[],
+                Limits::default(),
             )
             .unwrap();
         assert_eq!(ok_effects.toasts, vec!["still alive"]);
     }
 
-    // Also verify immediate cancellation of a long loop via window close / session disable.
     let slow = SignedScriptFixture::install(
         "demo.slow",
         "0.0.1",
-        json!({
-            "id": "demo.slow",
-            "name": "Slow",
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["notifications"],
-            "commands": [{"id": "demo.slow", "title": "Slow"}]
-        }),
+        cmd_script_manifest(
+            "demo.slow",
+            "Slow",
+            &["notifications"],
+            &[("demo.slow", "Slow")],
+        ),
         "export function run() { while (true) {} }",
     );
     let (mut slow_sess, slow_grants) = slow.grant_caps(scope, &[Capability::Notifications]);
-    let pending_slow = runner
-        .submit_script_command(
-            &slow.index,
+    let pending_slow = slow
+        .submit_cmd(
+            &mut runner,
             &mut slow_sess,
-            slow.installation(),
-            ScriptCommandRequest {
-                owner: &slow.owner,
-                command_id: "demo.slow",
-                entry: Some(EntryExport::Run),
-                scope,
-                primary: (slow_grants[0].0, &slow_grants[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits {
-                    max_steps: u64::MAX,
-                    timeout: Duration::from_secs(10),
-                    ..Limits::default()
-                },
+            "demo.slow",
+            Some(EntryExport::Run),
+            scope,
+            (slow_grants[0].0, &slow_grants[0].1),
+            &[],
+            Limits {
+                max_steps: u64::MAX,
+                timeout: Duration::from_secs(10),
+                ..Limits::default()
             },
         )
         .unwrap();
-    // Immediately cancel via session.disable() + close_window -> returns promptly!
     runner.close_window(10);
     slow_sess.disable();
     let slow_err = pending_slow.recv_blocking().err().unwrap();
     assert!(slow_err.is_rejected_late(), "got {slow_err:?}");
 
-    // Ensure unknown CallbackId on a live panel does not crash or poison the lane.
     let panel_fx = SignedScriptFixture::install(
         "demo.cbcheck",
         "0.0.1",
-        json!({
-            "id": "demo.cbcheck",
-            "name": "CB",
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["ui_sidebar"],
-        }),
+        base_script_manifest("demo.cbcheck", "CB", &["ui_sidebar"]),
         r#"export function panel(ui) { return createElement(ui.Button, { id: "ok", label: "OK", onClick: () => {} }); }"#,
     );
     let cb_scope = Scope::normal(1, 30, 1, 1);
     let (mut cb_sess, cb_grants) = panel_fx.grant_caps(cb_scope, &[Capability::UiSidebar]);
-    let rendered = runner
-        .submit_script_panel(
-            &panel_fx.index,
+    let rendered = panel_fx
+        .exec_panel(
+            &mut runner,
             &mut cb_sess,
-            panel_fx.installation(),
-            ScriptPanelRequest {
-                owner: &panel_fx.owner,
-                panel_id: "main",
-                scope: cb_scope,
-                primary: (cb_grants[0].0, &cb_grants[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            "main",
+            cb_scope,
+            (cb_grants[0].0, &cb_grants[0].1),
+            &[],
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish(&panel_fx.index, &mut cb_sess, &panel_fx.selected, cb_scope)
         .unwrap();
-    let bogus = runner
-        .submit_script_callback(
-            &panel_fx.index,
+    let bogus = panel_fx
+        .submit_cb(
+            &mut runner,
             &mut cb_sess,
-            panel_fx.installation(),
-            ScriptCallbackRequest {
-                owner: &panel_fx.owner,
-                token: &rendered.session_token,
-                callback_id: CallbackId(99999),
-                scope: cb_scope,
-                primary: (cb_grants[0].0, &cb_grants[0].1),
-                extra_grants: &[],
-                deadline: later(),
-                limits: Limits::default(),
-            },
+            &rendered.session_token,
+            CallbackId(99999),
+            cb_scope,
+            (cb_grants[0].0, &cb_grants[0].1),
+            &[],
         )
         .unwrap()
         .recv_blocking()
@@ -2120,7 +1775,6 @@ fn hostile_signed_scripts_trap_cleanly_without_crashing_or_wedging_lane() {
             id: CallbackId(99999)
         })
     );
-
     runner.shutdown().unwrap();
 }
 
@@ -2149,26 +1803,18 @@ fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
 #[test]
 #[ignore = "perf benchmark: run with --ignored --nocapture"]
 fn perf_bench_plugin_host() {
-    // 1. ManifestIndex lookup + Session::holds/begin/execute + Invocation::begin hot path
     let mut index = ManifestIndex::default();
-    let mut regs = Vec::new();
-    for i in 0..100 {
-        let m = json!({
-            "id": format!("bench.Plugin{i}"),
-            "name": format!("Bench Plugin {i}"),
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["notifications", "read_state", "annotations", "ui_sidebar"],
-            "commands": [
-                {"id": "bench.run", "title": "Run"},
-                {"id": "bench.alt", "title": "Alt"}
-            ]
-        });
-        regs.push(index.register(m.to_string().as_bytes()).unwrap());
-    }
+    let regs: Vec<_> = (0..100)
+        .map(|i| {
+            let m = cmd_script_manifest(
+                &format!("bench.Plugin{i}"),
+                &format!("Bench Plugin {i}"),
+                &["notifications", "read_state", "annotations", "ui_sidebar"],
+                &[("bench.run", "Run"), ("bench.alt", "Alt")],
+            );
+            index.register(m.to_string().as_bytes()).unwrap()
+        })
+        .collect();
     let scope = Scope::normal(1, 10, 1, 100);
     let mut session = Session::enabled(regs[50].clone(), scope);
     let acc = Access::local(Capability::Notifications, Requester::User, 1, 1);
@@ -2182,8 +1828,7 @@ fn perf_bench_plugin_host() {
         let c = index
             .resolve(&regs[50], &session, HostSupport::default())
             .unwrap();
-        assert!(c.command("bench.run").is_ok());
-        assert!(session.holds(&index, acc, &binding));
+        assert!(c.command("bench.run").is_ok() && session.holds(&index, acc, &binding));
         let call = session
             .begin(&index, &binding, scope, acc, later())
             .unwrap();
@@ -2191,22 +1836,19 @@ fn perf_bench_plugin_host() {
     }
     let index_session_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Runtime::command (includes Manifest fingerprint + Session::begin + finish)
-    let wasm_manifest = json!({
-        "id": "bench.wasm",
-        "name": "Bench Wasm",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.wasm",
-        "permissions": ["notifications", "read_state", "annotations"],
-        "commands": [{"id": "bench.cmd", "title": "Cmd"}]
-    });
-    let wasm_reg = index
-        .register(wasm_manifest.to_string().as_bytes())
-        .unwrap();
-    let mut rt = Runtime::enabled(wasm_reg, scope);
+    let mut wasm_manifest = cmd_script_manifest(
+        "bench.wasm",
+        "Bench Wasm",
+        &["notifications", "read_state", "annotations"],
+        &[("bench.cmd", "Cmd")],
+    );
+    wasm_manifest["entry"] = json!("plugin.wasm");
+    let mut rt = Runtime::enabled(
+        index
+            .register(wasm_manifest.to_string().as_bytes())
+            .unwrap(),
+        scope,
+    );
     let rt_bind = rt.grant(&index, Requester::User, acc, later()).unwrap();
     let t1 = Instant::now();
     for _ in 0..2_000 {
@@ -2220,52 +1862,36 @@ fn perf_bench_plugin_host() {
     }
     let runtime_cmd_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. inspect_archive on script ZIP x 200
-    let manifest_bytes = json!({
-        "id": "bench.script",
-        "name": "Bench Script",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["notifications", "read_state"],
-        "commands": [{"id": "bench.run", "title": "Run"}]
-    })
+    let manifest_bytes = cmd_script_manifest(
+        "bench.script",
+        "Bench Script",
+        &["notifications", "read_state"],
+        &[("bench.run", "Run")],
+    )
     .to_string()
     .into_bytes();
-    let script_bytes = br#"
-export function run(iris) {
-  const n = iris.state.media.update("clicks", 0, (v) => v + 1);
-  iris.ui.toast(`count ${n}`);
-}
-"#;
     let archive = build_zip(&[
         ("plugin.json", &manifest_bytes),
-        ("plugin.js", script_bytes),
+        (
+            "plugin.js",
+            br#"export function run(iris) { const n = iris.state.media.update("clicks", 0, (v) => v + 1); iris.ui.toast(`count ${n}`); }"#,
+        ),
     ]);
     let t2 = Instant::now();
     for _ in 0..200 {
-        let m = inspect_archive(&archive).unwrap();
-        std::hint::black_box(m);
+        std::hint::black_box(inspect_archive(&archive).unwrap());
     }
     let inspect_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. End-to-end Runner script panel + callback throughput (50 renders + 50 callbacks)
     let fx = SignedScriptFixture::install(
         "bench.live",
         "0.0.1",
-        json!({
-            "id": "bench.live",
-            "name": "Bench Live",
-            "version": "0.0.1",
-            "api_version": "0.0.10",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.js",
-            "permissions": ["ui_sidebar", "read_state", "notifications"],
-            "commands": [{"id": "bench.run", "title": "Run"}]
-        }),
+        cmd_script_manifest(
+            "bench.live",
+            "Bench Live",
+            &["ui_sidebar", "read_state", "notifications"],
+            &[("bench.run", "Run")],
+        ),
         r#"
 export function panel(ui, iris) {
   const c = iris.state.media.get("c", 0);
@@ -2292,76 +1918,91 @@ export function panel(ui, iris) {
     );
     let t3 = Instant::now();
     for _ in 0..50 {
-        let render = runner
-            .submit_script_panel(
-                &fx.index,
+        let render = fx
+            .exec_panel(
+                &mut runner,
                 &mut sess,
-                fx.installation(),
-                ScriptPanelRequest {
-                    owner: &fx.owner,
-                    panel_id: "main",
-                    scope,
-                    primary: (grants[0].0, &grants[0].1),
-                    extra_grants: &grants[1..],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
+                "main",
+                scope,
+                (grants[0].0, &grants[0].1),
+                &grants[1..],
             )
-            .unwrap()
-            .recv_blocking()
-            .unwrap()
-            .finish(&fx.index, &mut sess, &fx.selected, scope)
             .unwrap();
         let ControlAction::Callback(cb) = render.output.controls[0].action else {
-            panic!("expected callback");
+            panic!("expected cb")
         };
-        runner
-            .submit_script_callback(
-                &fx.index,
-                &mut sess,
-                fx.installation(),
-                ScriptCallbackRequest {
-                    owner: &fx.owner,
-                    token: &render.session_token,
-                    callback_id: cb,
-                    scope,
-                    primary: (grants[0].0, &grants[0].1),
-                    extra_grants: &grants[1..],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
-            .unwrap()
-            .recv_blocking()
-            .unwrap()
-            .finish(&fx.index, &mut sess, &fx.selected, scope)
-            .unwrap();
+        fx.exec_cb(
+            &mut runner,
+            &mut sess,
+            &render.session_token,
+            cb,
+            scope,
+            (grants[0].0, &grants[0].1),
+            &grants[1..],
+        )
+        .unwrap();
     }
     let runner_script_ms = t3.elapsed().as_secs_f64() * 1000.0;
     runner.shutdown().unwrap();
 
+    let fx_10k = SignedScriptFixture::install(
+        "bench.host10k",
+        "0.0.1",
+        cmd_script_manifest(
+            "bench.host10k",
+            "Bench Host 10k",
+            &["read_state", "notifications"],
+            &[("bench.10k", "Bench 10k")],
+        ),
+        r#"
+export function run(iris) {
+  let acc = 0;
+  for (let i = 0; i < 5000; i++) {
+    const key = "slot_" + (i & 31);
+    iris.state.media.set(key, { count: i, tag: "active" });
+    const cur = iris.state.media.get(key);
+    acc += cur.count;
+  }
+  iris.ui.toast("done:" + acc);
+}
+"#,
+    );
+    let mut runner_10k = Runner::default();
+    let (mut sess_10k, g_10k) =
+        fx_10k.grant_caps(scope, &[Capability::ReadState, Capability::Notifications]);
+    let limits_10k = Limits {
+        max_steps: 2_000_000,
+        max_heap_bytes: 32 * 1024 * 1024,
+        timeout: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let t4 = Instant::now();
+    let effects_10k = fx_10k
+        .exec_cmd(
+            &mut runner_10k,
+            &mut sess_10k,
+            "bench.10k",
+            Some(EntryExport::Run),
+            scope,
+            (g_10k[0].0, &g_10k[0].1),
+            &g_10k[1..],
+            limits_10k,
+        )
+        .unwrap();
+    let host_calls_10k_ms = t4.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(effects_10k.toasts, vec!["done:12497500"]);
+    runner_10k.shutdown().unwrap();
+
     eprintln!(
-        "BENCH iris-plugin-host: index_session_x10k={index_session_ms:.2}ms runtime_cmd_x2k={runtime_cmd_ms:.2}ms inspect_zip_x200={inspect_ms:.2}ms runner_script_x50={runner_script_ms:.2}ms"
+        "BENCH iris-plugin-host: index_session_x10k={index_session_ms:.2}ms runtime_cmd_x2k={runtime_cmd_ms:.2}ms inspect_zip_x200={inspect_ms:.2}ms runner_script_x50={runner_script_ms:.2}ms host_calls_10k={host_calls_10k_ms:.2}ms"
     );
 }
 
 #[test]
 fn script_viewer_read_text_rewinds_split_multibyte_utf8_chunks() {
-    let manifest = json!({
-        "id": "demo.utf8-viewer",
-        "name": "UTF-8 Chunk Viewer",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["read_selected_resource"],
-        "viewer": {"experiment": 1, "extensions": ["txt"]}
-    });
     let script = r#"
 export async function open(view) {
-  let out = "";
-  let chunks = 0;
+  let out = "", chunks = 0;
   while (true) {
     const part = await view.resource.readText({ maxBytes: 4 });
     if (!part) break;
@@ -2371,49 +2012,24 @@ export async function open(view) {
   return { title: `Chunks:${chunks}`, body: out };
 }
 "#;
-    let fx = SignedScriptFixture::install("demo.utf8-viewer", "0.0.1", manifest, script);
+    let fx = SignedScriptFixture::install(
+        "demo.utf8-viewer",
+        "0.0.1",
+        viewer_script_manifest("demo.utf8-viewer", "UTF-8 Chunk Viewer", "txt"),
+        script,
+    );
     let payload = "你好世界🌍🎉abc".as_bytes().to_vec();
-    let scope = Scope::normal(1, 20, 2, 0);
-    let item = ResourceId {
-        profile: 1,
-        account: 0,
-        source: 3,
-        object: 900,
-        revision: 1,
-        representation: 0,
-    };
-    let dir = Directory::new(scope, [item]).unwrap();
-    let input = dir.open(item, payload.len() as u64, later()).unwrap();
-    let offer: Offer = input.offers(&fx.index).remove(0);
-    let mut sess = Session::enabled(fx.owner.clone(), scope);
-    sess.grant(&fx.index, Requester::User, offer.access(), later())
-        .unwrap();
-    let binding = sess.bind(&fx.index, offer.access()).unwrap();
-    let mut runner = Runner::default();
     let data = payload.clone();
-    let res = runner
-        .submit_script_viewer(
-            &fx.index,
-            &mut sess,
-            fx.installation(),
-            ViewerRequest {
-                offer: &offer,
-                input: &input,
-                binding: &binding,
-                extension: Some("txt".to_owned()),
-                locator: Some("utf8.txt".to_owned()),
-                read: move |offset, len| {
-                    let start = offset as usize;
-                    let end = start + len;
-                    Ok(data[start..end].to_vec())
-                },
-            },
-            Limits::default(),
+    let mut runner = Runner::default();
+    let res = fx
+        .exec_viewer(
+            &mut runner,
+            Scope::normal(1, 20, 2, 0),
+            (900, payload.len() as u64),
+            "txt",
+            Some("utf8.txt"),
+            move |off, len| Ok(data[off as usize..off as usize + len].to_vec()),
         )
-        .unwrap()
-        .recv_blocking()
-        .unwrap()
-        .finish_viewer(&fx.index, &mut sess, &fx.selected, &offer, &input)
         .unwrap();
     assert_eq!(res.output.blocks.len(), 1);
     assert_eq!(
@@ -2427,18 +2043,8 @@ export async function open(view) {
 #[test]
 fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse() {
     let scope = Scope::normal(1, 30, 3, 1);
-    let panel_manifest = json!({
-        "id": "demo.bidi.panel",
-        "name": "Bidi Panel",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["ui_sidebar"],
-        "commands": [{"id": "demo.run", "title": "Run"}]
-    });
-    // 1. Reject bidi/control characters in role, command, and layout slot.
+    let mut runner = Runner::default();
+
     for (idx, bad_script) in [
         r#"export function panel() { return { controls: [{ id: "b1", label: "Ok", role: "btn\u202E" }] }; }"#,
         r#"export function panel() { return { controls: [{ id: "b1", label: "Ok", command: "cmd\u0000" }] }; }"#,
@@ -2448,47 +2054,22 @@ fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse
     .enumerate()
     {
         let id = format!("demo.bidi.panel{idx}");
-        let mut m = panel_manifest.clone();
-        m["id"] = json!(id);
-        let fx = SignedScriptFixture::install(&id, "0.0.1", m, bad_script);
+        let fx = SignedScriptFixture::install(
+            &id,
+            "0.0.1",
+            cmd_script_manifest(&id, "Bidi Panel", &["ui_sidebar"], &[("demo.run", "Run")]),
+            bad_script,
+        );
         let (mut sess, grants) = fx.grant_caps(scope, &[Capability::UiSidebar]);
-        let mut runner = Runner::default();
-        let err = runner
-            .submit_script_panel(
-                &fx.index,
-                &mut sess,
-                fx.installation(),
-                ScriptPanelRequest {
-                    owner: &fx.owner,
-                    panel_id: "main",
-                    scope,
-                    primary: (grants[0].0, &grants[0].1),
-                    extra_grants: &[],
-                    deadline: later(),
-                    limits: Limits::default(),
-                },
-            )
+        let err = fx
+            .submit_panel(&mut runner, &mut sess, "main", scope, (grants[0].0, &grants[0].1), &[])
             .unwrap()
             .recv_blocking()
             .err()
             .unwrap();
         assert_eq!(err.error_code(), ErrorCode::InvalidArgument, "case {idx}: {err:?}");
-        runner.shutdown().unwrap();
     }
 
-    // 2. Viewer rejects bidi/NUL in block.kind and block.text, AND finish() on viewer receipt
-    //    returns Denied while releasing the pending session call.
-    let viewer_manifest = json!({
-        "id": "demo.bidi.viewer",
-        "name": "Bidi Viewer",
-        "version": "0.0.1",
-        "api_version": "0.0.10",
-        "protocol": 2,
-        "abi": 2,
-        "entry": "plugin.js",
-        "permissions": ["read_selected_resource"],
-        "viewer": {"experiment": 1, "extensions": ["txt"]}
-    });
     for (idx, bad_viewer) in [
         r#"export async function open(v) { await v.resource.readText(); return { blocks: [{ kind: "bad\u202E", text: "ok" }] }; }"#,
         r#"export async function open(v) { await v.resource.readText(); return { blocks: [{ kind: "text", text: "spoof\u202Etxt" }] }; }"#,
@@ -2498,68 +2079,21 @@ fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse
     .enumerate()
     {
         let id = format!("demo.bidi.viewer{idx}");
-        let mut m = viewer_manifest.clone();
-        m["id"] = json!(id);
-        let fx = SignedScriptFixture::install(&id, "0.0.1", m, bad_viewer);
-        let item = ResourceId {
-            profile: 1,
-            account: 0,
-            source: 3,
-            object: 901 + idx as u64,
-            revision: 1,
-            representation: 0,
-        };
-        let dir = Directory::new(scope, [item]).unwrap();
-        let input = dir.open(item, 4, later()).unwrap();
-        let offer = input.offers(&fx.index).remove(0);
-        let mut sess = Session::enabled(fx.owner.clone(), scope);
-        sess.grant(&fx.index, Requester::User, offer.access(), later())
-            .unwrap();
-        let binding = sess.bind(&fx.index, offer.access()).unwrap();
-        let mut runner = Runner::default();
-        let err = runner
-            .submit_script_viewer(
-                &fx.index,
-                &mut sess,
-                fx.installation(),
-                ViewerRequest {
-                    offer: &offer,
-                    input: &input,
-                    binding: &binding,
-                    extension: Some("txt".to_owned()),
-                    locator: Some("a.txt".to_owned()),
-                    read: move |_, _| Ok(b"abcd".to_vec()),
-                },
-                Limits::default(),
-            )
-            .unwrap()
-            .recv_blocking()
+        let fx = SignedScriptFixture::install(&id, "0.0.1", viewer_script_manifest(&id, "Bidi Viewer", "txt"), bad_viewer);
+        let err = fx
+            .exec_viewer(&mut runner, scope, (901 + idx as u64, 4), "txt", Some("a.txt"), |_, _| Ok(b"abcd".to_vec()))
             .err()
             .unwrap();
         assert_eq!(err.error_code(), ErrorCode::InvalidArgument, "viewer case {idx}: {err:?}");
-        runner.shutdown().unwrap();
     }
 
-    // 3. Calling finish() instead of finish_viewer() returns Denied and cancels the call token.
-    let ok_viewer = r#"export async function open(v) { const t = await v.resource.readText(); return { title: "Ok", body: t }; }"#;
-    let fx_ok =
-        SignedScriptFixture::install("demo.bidi.viewer", "0.0.1", viewer_manifest, ok_viewer);
-    let item = ResourceId {
-        profile: 1,
-        account: 0,
-        source: 3,
-        object: 950,
-        revision: 1,
-        representation: 0,
-    };
-    let dir = Directory::new(scope, [item]).unwrap();
-    let input = dir.open(item, 4, later()).unwrap();
-    let offer = input.offers(&fx_ok.index).remove(0);
-    let mut sess = Session::enabled(fx_ok.owner.clone(), scope);
-    sess.grant(&fx_ok.index, Requester::User, offer.access(), later())
-        .unwrap();
-    let binding = sess.bind(&fx_ok.index, offer.access()).unwrap();
-    let mut runner = Runner::default();
+    let fx_ok = SignedScriptFixture::install(
+        "demo.bidi.viewer",
+        "0.0.1",
+        viewer_script_manifest("demo.bidi.viewer", "Bidi Viewer", "txt"),
+        r#"export async function open(v) { const t = await v.resource.readText(); return { title: "Ok", body: t }; }"#,
+    );
+    let (_dir, input, offer, mut sess, binding) = fx_ok.prepare_viewer(scope, 950, 4);
     let pending = runner
         .submit_script_viewer(
             &fx_ok.index,
@@ -2569,9 +2103,9 @@ fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse
                 offer: &offer,
                 input: &input,
                 binding: &binding,
-                extension: Some("txt".to_owned()),
-                locator: Some("a.txt".to_owned()),
-                read: move |_, _| Ok(b"abcd".to_vec()),
+                extension: Some("txt".into()),
+                locator: Some("a.txt".into()),
+                read: |_, _| Ok(b"abcd".to_vec()),
             },
             Limits::default(),
         )
@@ -2585,5 +2119,133 @@ fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse
         Some(ScriptRuntimeError::Host(ErrorCode::Denied))
     );
     assert!(cancel_token.is_cancelled());
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn revoking_secondary_capability_invalidates_cached_script_instance_and_callbacks() {
+    let script = r#"
+let cachedSecret = "clean", rendersOnInstance = 0;
+export function panel(ui, ctx) {
+  rendersOnInstance += 1;
+  return ui.Section({ title: "Guard" },
+    ui.Text({ id: "status", label: `${cachedSecret}:${rendersOnInstance}` }),
+    ui.Button({
+      id: "seed",
+      label: "Seed",
+      onClick: () => { cachedSecret = ctx.state.media.get("secret", "TOP_SECRET"); },
+    }),
+  );
+}
+"#;
+    let fx = SignedScriptFixture::install(
+        "demo.revoke.secondary",
+        "0.0.1",
+        base_script_manifest(
+            "demo.revoke.secondary",
+            "Secondary Revoke Guard",
+            &["ui_sidebar", "read_state", "notifications"],
+        ),
+        script,
+    );
+    let scope = Scope::normal(1, 20, 1, 200);
+    let mut rt = Runtime::enabled(fx.owner.clone(), scope);
+    let ui_acc = Access::local(Capability::UiSidebar, Requester::User, 1, 20);
+    let read_acc = Access::local(Capability::ReadState, Requester::User, 1, 20);
+    let toast_acc = Access::local(Capability::Notifications, Requester::User, 1, 20);
+    let ui_bind = rt
+        .grant(&fx.index, Requester::User, ui_acc, later())
+        .unwrap();
+    let read_bind = rt
+        .grant(&fx.index, Requester::User, read_acc, later())
+        .unwrap();
+    let toast_bind = rt
+        .grant(&fx.index, Requester::User, toast_acc, later())
+        .unwrap();
+
+    let mut runner = Runner::default();
+    let full_extra = [(read_acc, read_bind), (toast_acc, toast_bind.clone())];
+    let render1 = rt
+        .with_session(&fx.index, |s| {
+            fx.exec_panel(
+                &mut runner,
+                s,
+                "guard",
+                scope,
+                (ui_acc, &ui_bind),
+                &full_extra,
+            )
+        })
+        .unwrap();
+    assert_eq!(render1.output.controls[0].label, "clean:1");
+    let ControlAction::Callback(cb_seed) = render1.output.controls[1].action else {
+        panic!("expected cb")
+    };
+    rt.with_session(&fx.index, |s| {
+        fx.exec_cb(
+            &mut runner,
+            s,
+            &render1.session_token,
+            cb_seed,
+            scope,
+            (ui_acc, &ui_bind),
+            &full_extra,
+        )
+    })
+    .unwrap();
+    let render1b = rt
+        .with_session(&fx.index, |s| {
+            fx.exec_panel(
+                &mut runner,
+                s,
+                "guard",
+                scope,
+                (ui_acc, &ui_bind),
+                &full_extra,
+            )
+        })
+        .unwrap();
+    assert_eq!(render1b.output.controls[0].label, "TOP_SECRET:2");
+    let ControlAction::Callback(cb1) = render1b.output.controls[1].action else {
+        panic!("expected cb1")
+    };
+    let token1 = render1b.session_token;
+
+    rt.revoke(Capability::ReadState);
+    let narrowed_extra = [(toast_acc, toast_bind)];
+    let cb_err = rt
+        .with_session(&fx.index, |s| {
+            fx.submit_cb(
+                &mut runner,
+                s,
+                &token1,
+                cb1,
+                scope,
+                (ui_acc, &ui_bind),
+                &narrowed_extra,
+            )
+            .unwrap()
+            .recv_blocking()
+        })
+        .err()
+        .expect("pre-revocation callback must fail closed");
+    assert!(
+        cb_err.is_rejected_late(),
+        "expected Closed after secondary capability revocation, got {cb_err:?}"
+    );
+
+    let render2 = rt
+        .with_session(&fx.index, |s| {
+            fx.exec_panel(
+                &mut runner,
+                s,
+                "guard",
+                scope,
+                (ui_acc, &ui_bind),
+                &narrowed_extra,
+            )
+        })
+        .unwrap();
+    assert_eq!(render2.output.controls[0].label, "clean:1");
     runner.shutdown().unwrap();
 }

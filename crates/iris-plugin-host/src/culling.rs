@@ -182,46 +182,34 @@ impl Contribution {
             action: session.begin(index, grant, folder.scope, actual, expires)?,
             display: None,
         };
-        let cancel_pending = |session: &mut Session, pending: &Permit| {
-            session.cancel(&pending.action);
-            if let Some(display) = &pending.display {
-                session.cancel(display);
+        let step = (|| -> Result<Call, ErrorCode> {
+            if purpose == Use::Marks {
+                // A surviving annotations grant must not outlive the view that
+                // identified the selected photos. Propagate cancellation into
+                // the worker even before the next desktop observation.
+                let view = pending.display.insert(session.begin(
+                    index,
+                    &self.display,
+                    folder.scope,
+                    folder.access(Use::Compare),
+                    expires,
+                )?);
+                view.cancel_token()
+                    .link(pending.action.cancel_token())
+                    .map_err(|_| ErrorCode::Cancelled)?;
             }
-        };
-        if purpose == Use::Marks {
-            // A surviving annotations grant must not outlive the view that
-            // identified the selected photos. Propagate cancellation into
-            // the worker even before the next desktop observation.
-            let view = match session.begin(
-                index,
-                &self.display,
-                folder.scope,
-                folder.access(Use::Compare),
-                expires,
-            ) {
-                Ok(call) => pending.display.insert(call),
-                Err(err) => {
-                    cancel_pending(session, &pending);
-                    return Err(err);
+            session.begin(index, grant, folder.scope, actual, expires)
+        })();
+        match step {
+            Ok(action) => session.execute(index, &action, folder.scope, actual, || pending),
+            Err(err) => {
+                session.cancel(&pending.action);
+                if let Some(display) = &pending.display {
+                    session.cancel(display);
                 }
-            };
-            if view
-                .cancel_token()
-                .link(pending.action.cancel_token())
-                .is_err()
-            {
-                cancel_pending(session, &pending);
-                return Err(ErrorCode::Cancelled);
+                Err(err)
             }
         }
-        let action = match session.begin(index, grant, folder.scope, actual, expires) {
-            Ok(call) => call,
-            Err(err) => {
-                cancel_pending(session, &pending);
-                return Err(err);
-            }
-        };
-        session.execute(index, &action, folder.scope, actual, || pending)
     }
 }
 

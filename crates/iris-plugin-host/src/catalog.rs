@@ -57,7 +57,6 @@ pub enum Kind {
     Tool,
 }
 
-/// Schema 2 declarations. Author names and permission hints are display text.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -99,10 +98,8 @@ impl Entry {
             && self.homepage.as_deref().is_none_or(|raw| {
                 label(raw, 512)
                     && raw.starts_with("https://")
-                    && validate_stream_url(raw).is_ok_and(|url| {
-                        url.scheme() == "https"
-                            && url.username().is_empty()
-                            && url.password().is_none()
+                    && validate_stream_url(raw).is_ok_and(|u| {
+                        u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
                     })
             })
             && self
@@ -121,10 +118,10 @@ impl Entry {
         {
             return Err(CatalogError::MinimumHost);
         }
-        if !check_api_compatibility(Some(&self.api_version), PLUGIN_API_VERSION).is_compatible() {
-            return Err(CatalogError::IncompatibleApi);
-        }
-        Ok(())
+        check_api_compatibility(Some(&self.api_version), PLUGIN_API_VERSION)
+            .is_compatible()
+            .then_some(())
+            .ok_or(CatalogError::IncompatibleApi)
     }
 }
 
@@ -141,7 +138,6 @@ pub struct Catalog(Registry);
 const REGISTRY_LIMIT: usize = 512 * 1024;
 
 impl Catalog {
-    /// Load the user-selected local registry. No cache or automatic fallback.
     pub fn read(path: &Path, mode: ProfileMode) -> Result<Self, CatalogError> {
         if mode != ProfileMode::Normal {
             return Err(InstallError::ReadOnly.into());
@@ -149,11 +145,9 @@ impl Catalog {
         Self::parse(&read_local(path, REGISTRY_LIMIT)?.0)
     }
 
-    /// Decode a bounded local registry.json before replacing the last good view.
     pub fn parse(bytes: &[u8]) -> Result<Self, CatalogError> {
         let mut registry: Registry = bounded_json::decode_exact(bytes, REGISTRY_LIMIT)
             .map_err(|_| CatalogError::InvalidDirectory)?;
-        let mut ids = BTreeSet::new();
         if registry.schema_version != 2
             || registry.entries.len() > 256
             || registry
@@ -163,6 +157,7 @@ impl Catalog {
         {
             return Err(CatalogError::InvalidDirectory);
         }
+        let mut ids = BTreeSet::new();
         for entry in &mut registry.entries {
             if !entry.valid() || !ids.insert(entry.id.to_ascii_lowercase()) {
                 return Err(CatalogError::InvalidDirectory);
@@ -173,7 +168,6 @@ impl Catalog {
         Ok(Self(registry))
     }
 
-    /// The directory's claimed date, independent of release verification.
     pub fn updated_at(&self) -> Option<&str> {
         self.0.updated_at.as_deref()
     }
@@ -196,8 +190,6 @@ impl Catalog {
         self.preview(id, &read_local(sums, release::SUMS_LIMIT)?.0, store, trust)
     }
 
-    /// Read SHA256SUMS supplied for the selected author. No archive is touched
-    /// until the user requests review. Identity comes from independent material.
     pub fn preview<'a>(
         &'a self,
         id: &str,
@@ -212,7 +204,7 @@ impl Catalog {
         let release = verified_release(trust, id, &version, asset.sha256);
         let status = match &release {
             Err(error) => Status::Blocked((*error).into()),
-            Ok(release) => classify(entry, &asset, &release.source, selected.as_ref())
+            Ok(rel) => classify(entry, &asset, &rel.source, selected.as_ref())
                 .unwrap_or_else(Status::Blocked),
         };
         Ok(Preview {
@@ -288,15 +280,12 @@ impl Preview<'_> {
         self.status
     }
     pub fn source(&self) -> Option<&VerifiedSource> {
-        self.release.as_ref().map(|release| &release.source)
+        self.release.as_ref().map(|r| &r.source)
     }
     pub fn valid_until(&self) -> Option<SystemTime> {
-        self.release.as_ref().map(|release| release.valid_until)
+        self.release.as_ref().map(|r| r.valid_until)
     }
 
-    /// Only the installer can produce a review. Require the same release,
-    /// repository, profile selection and actual declarations. An approval
-    /// then goes through InstallStore::install and its fresh authority check.
     pub fn review(
         self,
         path: &Path,
@@ -327,8 +316,6 @@ impl Preview<'_> {
     }
 }
 
-/// Additional review prompts derived from the two actual packages. Always
-/// display the full manifest and require explicit confirmation regardless.
 pub struct Changes {
     pub added_permissions: Vec<Capability>,
     pub dependencies_changed: bool,
@@ -341,14 +328,13 @@ pub fn changes(review: &InstallReview, prior: &InstalledPackage) -> Result<Chang
     if !review.replaces(prior) {
         return Err(InstallError::Stale);
     }
-    let old = prior.manifest();
-    let new = review.manifest();
+    let (old, new) = (prior.manifest(), review.manifest());
     Ok(Changes {
         added_permissions: new
             .permissions
             .iter()
             .copied()
-            .filter(|cap| !old.permissions.contains(cap))
+            .filter(|c| !old.permissions.contains(c))
             .collect(),
         dependencies_changed: new.dependencies != old.dependencies,
         network_changed: new.network != old.network,

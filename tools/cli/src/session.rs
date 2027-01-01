@@ -42,41 +42,29 @@ fn parse_target_id(arg: OsString) -> Option<String> {
 }
 
 fn parse_grant(arg: OsString) -> Option<Capability> {
-    let text = arg.to_str()?;
-    let cap = samples::parse_capability(text)?;
+    let cap = samples::parse_capability(arg.to_str()?)?;
     samples::is_allowed_script_capability(cap).then_some(cap)
 }
 
 pub fn parse(args: Vec<OsString>) -> Option<Options> {
     let mut args = args.into_iter();
-    let mut seconds = None;
-    let mut stop_file = None;
-    let mut deno = None;
-    let mut reference = None;
-    let mut sha256 = None;
-    let mut plain = false;
-    let mut invocations = Vec::new();
+    let (mut seconds, mut stop_file, mut deno, mut reference, mut sha256) =
+        (None, None, None, None, None);
+    let (mut plain, mut no_grants, mut invocations) = (false, false, Vec::new());
     let mut explicit_grants: Option<BTreeSet<Capability>> = None;
-    let mut no_grants = false;
     let path = loop {
         let arg = args.next()?;
         match arg.to_str() {
             Some("--watch") if seconds.is_none() => {
-                let duration = args.next()?.to_str()?.parse::<u64>().ok()?;
-                if !(1..=120).contains(&duration) {
-                    return None;
-                }
-                seconds = Some(duration);
+                let d = args.next()?.to_str()?.parse::<u64>().ok()?;
+                seconds = Some((1..=120).contains(&d).then_some(d)?);
             }
             Some("--stop-file") if stop_file.is_none() => {
                 stop_file = Some(local_path(args.next()?)?)
             }
             Some("--deno") if deno.is_none() => {
-                let binary = local_path(args.next()?)?;
-                if !binary.is_absolute() {
-                    return None;
-                }
-                deno = Some(binary)
+                let bin = local_path(args.next()?)?;
+                deno = Some(bin.is_absolute().then_some(bin)?);
             }
             Some("--sdk-reference") if reference.is_none() => {
                 reference = Some(local_path(args.next()?)?)
@@ -85,11 +73,12 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
                 sha256 = Some(input::digest_arg(&args.next()?)?)
             }
             Some("--invoke") if invocations.len() < 32 => {
-                invocations.push(parse_target_id(args.next()?)?);
+                invocations.push(parse_target_id(args.next()?)?)
             }
             Some("--grant") if !no_grants => {
-                let cap = parse_grant(args.next()?)?;
-                explicit_grants.get_or_insert_default().insert(cap);
+                explicit_grants
+                    .get_or_insert_default()
+                    .insert(parse_grant(args.next()?)?);
             }
             Some("--no-grants") if !no_grants && explicit_grants.is_none() => {
                 no_grants = true;
@@ -98,20 +87,15 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
             Some("--plain") if !plain => plain = true,
             Some("--") => {
                 let path = args.next()?;
-                if !input::local(&path) {
-                    return None;
-                }
-                break path.into();
+                break input::local(&path).then(|| path.into())?;
             }
             _ => break local_path(arg)?,
         }
     };
-    // A reviewed archive is a single immutable input. Never poll it, run
-    // external tools or fall back to resolving a neighboring source project.
     if args.next().is_some()
-        || stop_file.is_some() && seconds.is_none()
+        || (stop_file.is_some() && seconds.is_none())
         || input::is_archive(&path) != sha256.is_some()
-        || sha256.is_some() && (seconds.is_some() || deno.is_some())
+        || (sha256.is_some() && (seconds.is_some() || deno.is_some()))
     {
         return None;
     }
@@ -150,7 +134,6 @@ pub fn parse_scenario(args: &[OsString]) -> Option<Options> {
         return Some(options);
     }
 
-    // Real sandboxed script test mode: `iris-cli test [--deno ABS] [--sha256 HEX] [--] INPUT`
     let mut options = parse(args.to_vec())?;
     if options.plain
         || options.deadline.until.is_some()
@@ -192,7 +175,6 @@ impl<T: PartialEq, E: PartialEq> Session<T, E> {
                 break;
             }
             let candidate = prepare(self.current.as_ref());
-            // A cancellation during validation takes precedence over the new result.
             if let Some(reason) = deadline.stopped() {
                 publish(self, "stopped", Some(reason))?;
                 break;
@@ -203,8 +185,6 @@ impl<T: PartialEq, E: PartialEq> Session<T, E> {
             if deadline.until.is_none() {
                 break;
             }
-            // Check no more than four times a second. Cancellation is observed
-            // during this idle interval as well as during child execution.
             for _ in 0..5 {
                 if deadline.stopped().is_some() {
                     break;
@@ -243,27 +223,36 @@ impl<T: PartialEq, E: PartialEq> Session<T, E> {
 mod tests {
     use super::*;
 
+    fn parse_strs(args: &[&str]) -> Option<Options> {
+        parse(args.iter().map(OsString::from).collect())
+    }
+
+    fn parse_scen(args: &[&str]) -> Option<Options> {
+        parse_scenario(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
     #[test]
     fn errors_never_displace_the_last_valid_instance_or_spin_the_output() {
         let mut state = Session::new();
-        assert_eq!(state.update(Err("missing")), Some("rejected"));
-        assert_eq!(state.revision, 0);
+        assert_eq!(
+            (state.update(Err("missing")), state.revision),
+            (Some("rejected"), 0)
+        );
         assert_eq!(state.update(Ok("original")), Some("ready"));
         assert_eq!(state.update(Ok("original")), None);
         assert_eq!(state.update(Err("denied")), Some("rejected"));
         assert_eq!(state.update(Err("denied")), None);
-        assert_eq!(state.current, Some("original"));
-        assert_eq!(state.revision, 1);
+        assert_eq!((state.current, state.revision), (Some("original"), 1));
         assert_eq!(state.update(Ok("original")), Some("restored"));
         assert_eq!(state.update(Ok("next")), Some("reloaded"));
-        assert_eq!(state.current, Some("next"));
-        assert_eq!(state.revision, 2);
-        assert_eq!(state.failure, None);
+        assert_eq!(
+            (state.current, state.revision, state.failure),
+            (Some("next"), 2, None)
+        );
     }
 
     #[test]
     fn dev_requires_a_finite_watch_and_cannot_enable_writes_or_network_paths() {
-        let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
         for bad in [
             &["--watch", "0", "p"][..],
             &["--watch", "121", "p"],
@@ -284,9 +273,9 @@ mod tests {
             &["--no-grants", "--grant", "read_state", "p"],
             &["p", "q"],
         ] {
-            assert!(parse(bad).is_none(), "{bad:?}");
+            assert!(parse_strs(bad).is_none(), "{bad:?}");
         }
-        let options = parse(&[
+        let options = parse_strs(&[
             "--plain",
             "--watch",
             "120",
@@ -300,7 +289,7 @@ mod tests {
             "-p",
         ])
         .unwrap();
-        assert!(options.plain);
+        assert!(options.plain && options.deno.is_none() && options.deadline.until.is_some());
         assert_eq!(options.path, PathBuf::from("-p"));
         assert_eq!(options.reference, Some(PathBuf::from("edition")));
         assert_eq!(options.invocations, vec!["counter.increment"]);
@@ -308,17 +297,13 @@ mod tests {
             options.grants,
             Some(BTreeSet::from([Capability::ReadState]))
         );
-        assert!(options.deno.is_none());
-        assert!(options.deadline.until.is_some());
-        assert!(parse(&["p"]).unwrap().deadline.until.is_none());
+        assert!(parse_strs(&["p"]).unwrap().deadline.until.is_none());
     }
 
     #[test]
     fn preview_only_accepts_a_single_digest_for_a_one_shot_archive() {
-        let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
-        let hash = "AB".repeat(32);
-        let package = "preview.irisplugin";
-        let options = parse(&["--plain", "--sha256", &hash, "--", package]).unwrap();
+        let (hash, package) = ("AB".repeat(32), "preview.irisplugin");
+        let options = parse_strs(&["--plain", "--sha256", &hash, "--", package]).unwrap();
         assert_eq!(options.sha256, Some(hash.to_ascii_lowercase()));
         assert!(options.plain);
         for bad in [
@@ -336,41 +321,42 @@ mod tests {
                 "https://example.invalid/a.irisplugin",
             ],
         ] {
-            assert!(parse(bad).is_none(), "{bad:?}");
+            assert!(parse_strs(bad).is_none(), "{bad:?}");
         }
     }
 
     #[test]
     fn archive_scenarios_require_a_digest_selected_outside_the_package() {
-        let parse =
-            |args: &[&str]| parse_scenario(&args.iter().map(OsString::from).collect::<Vec<_>>());
         let hash = "ab".repeat(32);
-        let options = parse(&[
-            "--expect-position",
-            "5",
-            "--sha256",
-            &hash,
-            "sample.irisplugin",
-        ])
-        .unwrap();
-        assert_eq!(options.sha256.as_ref(), Some(&hash));
-        assert!(parse(&["--expect-position", "5", "sample.irisplugin"]).is_none());
-        assert!(parse(&["--expect-position", "5", "--sha256", &hash, "sample"]).is_none());
-        assert!(parse(&["--expect-position", "5", "sample"]).is_some());
-        // Script test mode also requires --sha256 for archives and accepts scripts directly.
-        let script_opts = parse(&["counter"]).unwrap();
-        assert!(script_opts.script_test);
-        assert!(parse(&["sample.irisplugin"]).is_none());
-        let arch_test = parse(&["--sha256", &hash, "sample.irisplugin"]).unwrap();
-        assert!(arch_test.script_test);
+        assert_eq!(
+            parse_scen(&[
+                "--expect-position",
+                "5",
+                "--sha256",
+                &hash,
+                "sample.irisplugin"
+            ])
+            .unwrap()
+            .sha256
+            .as_ref(),
+            Some(&hash)
+        );
+        assert!(parse_scen(&["--expect-position", "5", "sample.irisplugin"]).is_none());
+        assert!(parse_scen(&["--expect-position", "5", "--sha256", &hash, "sample"]).is_none());
+        assert!(parse_scen(&["--expect-position", "5", "sample"]).is_some());
+        assert!(parse_scen(&["counter"]).unwrap().script_test);
+        assert!(parse_scen(&["sample.irisplugin"]).is_none());
+        assert!(
+            parse_scen(&["--sha256", &hash, "sample.irisplugin"])
+                .unwrap()
+                .script_test
+        );
     }
 
     #[test]
     fn a_seek_scenario_is_finite_and_never_enables_tools_or_watching() {
-        let scenario =
-            |args: &[&str]| parse_scenario(&args.iter().map(OsString::from).collect::<Vec<_>>());
         assert_eq!(
-            scenario(&[
+            parse_scen(&[
                 "--expect-position",
                 "124.75",
                 "--sdk-reference",
@@ -389,7 +375,7 @@ mod tests {
             &["--expect-position", "10", "--deno", "/bin/deno", "p"],
             &["--expect-position", "10", "--plain", "p"],
         ] {
-            assert!(scenario(bad).is_none());
+            assert!(parse_scen(bad).is_none());
         }
     }
 
@@ -418,9 +404,8 @@ mod tests {
             )
             .unwrap();
         std::fs::remove_file(marker).unwrap();
-        assert_eq!(status, 0);
+        assert_eq!((status, state.revision), (0, 1));
         assert_eq!(events, [(Some("active"), "stopped", Some("cancelled"))]);
-        assert_eq!(state.revision, 1);
     }
 
     #[test]
@@ -435,8 +420,8 @@ mod tests {
             .run(
                 &deadline,
                 |_| Err("invalid"),
-                |state, phase, reason| {
-                    events.push((state.failure, phase, reason));
+                |s, p, r| {
+                    events.push((s.failure, p, r));
                     Ok(())
                 },
             )
@@ -453,17 +438,23 @@ mod tests {
 
     #[test]
     fn deadlines_stop_on_expiry_or_a_local_marker() {
-        let expired = Deadline {
-            until: Some(Instant::now()),
-            stop_file: None,
-        };
-        assert_eq!(expired.stopped(), Some("timeout"));
+        assert_eq!(
+            Deadline {
+                until: Some(Instant::now()),
+                stop_file: None
+            }
+            .stopped(),
+            Some("timeout")
+        );
         let marker = PathBuf::from(option_env!("CARGO_MANIFEST_DIR").unwrap_or("tools/cli"))
             .join("Cargo.toml");
-        let cancelled = Deadline {
-            until: None,
-            stop_file: Some(marker),
-        };
-        assert_eq!(cancelled.stopped(), Some("cancelled"));
+        assert_eq!(
+            Deadline {
+                until: None,
+                stop_file: Some(marker)
+            }
+            .stopped(),
+            Some("cancelled")
+        );
     }
 }

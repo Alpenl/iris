@@ -46,13 +46,13 @@ pub enum HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            Self::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Self::Cancelled => f.write_str("host operation cancelled"),
             Self::Timeout => f.write_str("host operation timed out"),
-            Self::LimitExceeded(msg) => write!(f, "host limit exceeded: {msg}"),
-            Self::InvalidArgument(msg) => write!(f, "invalid host argument: {msg}"),
-            Self::Unavailable(msg) => write!(f, "host capability unavailable: {msg}"),
-            Self::Internal(msg) => write!(f, "host internal error: {msg}"),
+            Self::LimitExceeded(m) => write!(f, "host limit exceeded: {m}"),
+            Self::InvalidArgument(m) => write!(f, "invalid host argument: {m}"),
+            Self::Unavailable(m) => write!(f, "host capability unavailable: {m}"),
+            Self::Internal(m) => write!(f, "host internal error: {m}"),
         }
     }
 }
@@ -131,14 +131,10 @@ pub enum ScriptError {
 }
 
 impl ScriptError {
-    /// Only normal JS exceptions (`Thrown` and non-security `Runtime` errors) may be caught
-    /// by script `try/catch` blocks. Sandbox limits, cancellation, timeouts, forbidden globals/
-    /// properties, and host permission errors always unwind out of the script immediately.
     pub fn is_catchable(&self) -> bool {
         matches!(self, Self::Thrown { .. } | Self::Runtime { .. })
     }
 
-    /// Source location if this error originated at a known token or AST node.
     pub fn span(&self) -> Option<SourceSpan> {
         match self {
             Self::Syntax { span, .. } | Self::ForbiddenSyntax { span, .. } => Some(*span),
@@ -164,7 +160,6 @@ impl ScriptError {
             span,
         }
     }
-
     #[cold]
     pub(crate) fn runtime(message: impl Into<String>, span: Option<SourceSpan>) -> Self {
         Self::Runtime {
@@ -172,7 +167,6 @@ impl ScriptError {
             span,
         }
     }
-
     #[cold]
     pub(crate) fn forbidden_global(name: impl Into<String>, span: Option<SourceSpan>) -> Self {
         Self::ForbiddenGlobal {
@@ -180,7 +174,6 @@ impl ScriptError {
             span,
         }
     }
-
     #[cold]
     pub(crate) fn forbidden_prop(name: impl Into<String>, span: Option<SourceSpan>) -> Self {
         Self::ForbiddenProperty {
@@ -188,14 +181,12 @@ impl ScriptError {
             span,
         }
     }
-
     #[cold]
     pub(crate) fn invalid_control(reason: impl Into<String>) -> Self {
         Self::InvalidControl {
             reason: reason.into(),
         }
     }
-
     #[cold]
     pub(crate) fn invalid_output(reason: impl Into<String>) -> Self {
         Self::InvalidOutput {
@@ -206,6 +197,13 @@ impl ScriptError {
 
 impl fmt::Display for ScriptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fmt_at = |f: &mut fmt::Formatter<'_>,
+                      label: &str,
+                      msg: &str,
+                      span: &Option<SourceSpan>| match span {
+            Some(s) => write!(f, "{label} at {s}: {msg}"),
+            None => write!(f, "{label}: {msg}"),
+        };
         match self {
             Self::SourceTooLarge { size, limit } => {
                 write!(f, "script source size {size} exceeds limit {limit}")
@@ -214,14 +212,10 @@ impl fmt::Display for ScriptError {
             Self::ForbiddenSyntax { feature, span } => {
                 write!(f, "forbidden syntax `{feature}` at {span}")
             }
-            Self::ForbiddenGlobal { name, span } => match span {
-                Some(s) => write!(f, "forbidden ambient global `{name}` at {s}"),
-                None => write!(f, "forbidden ambient global `{name}`"),
-            },
-            Self::ForbiddenProperty { name, span } => match span {
-                Some(s) => write!(f, "forbidden property `{name}` at {s}"),
-                None => write!(f, "forbidden property `{name}`"),
-            },
+            Self::ForbiddenGlobal { name, span } => {
+                fmt_at(f, "forbidden ambient global", name, span)
+            }
+            Self::ForbiddenProperty { name, span } => fmt_at(f, "forbidden property", name, span),
             Self::StepLimitExceeded { limit } => {
                 write!(f, "script exceeded step budget ({limit} steps)")
             }
@@ -243,23 +237,18 @@ impl fmt::Display for ScriptError {
             Self::CallbackLimitExceeded { limit } => {
                 write!(f, "script exceeded callback registration limit ({limit})")
             }
-            Self::Timeout { limit } => {
-                write!(
-                    f,
-                    "script execution timed out after {}ms",
-                    limit.as_millis()
-                )
-            }
+            Self::Timeout { limit } => write!(
+                f,
+                "script execution timed out after {}ms",
+                limit.as_millis()
+            ),
             Self::Cancelled => f.write_str("script execution cancelled"),
             Self::MissingExport { name } => write!(f, "missing required script export `{name}`"),
             Self::InvalidControl { reason } => write!(f, "invalid semantic control: {reason}"),
             Self::InvalidOutput { reason } => write!(f, "invalid script output: {reason}"),
             Self::UnknownCallback { id } => write!(f, "unknown or stale callback {id}"),
             Self::Closed => f.write_str("script instance is closed"),
-            Self::Runtime { message, span } => match span {
-                Some(s) => write!(f, "runtime error at {s}: {message}"),
-                None => write!(f, "runtime error: {message}"),
-            },
+            Self::Runtime { message, span } => fmt_at(f, "runtime error", message, span),
             Self::Thrown { message } => write!(f, "uncaught script exception: {message}"),
             Self::Host(err) => err.fmt(f),
         }

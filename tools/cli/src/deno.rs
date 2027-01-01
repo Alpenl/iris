@@ -118,11 +118,12 @@ impl Deno {
         if !version.success || !compatible(&version.stdout) {
             return Err(Failure::Version);
         }
-        for (file, data) in starter::PINS {
+        for (file, data) in starter::PINS
+            .into_iter()
+            .chain([("lint.json", LINT_CONFIG), ("author_lint.js", LINT_RULES)])
+        {
             fs::write(tool.workspace.join(file), data)?;
         }
-        fs::write(tool.workspace.join("lint.json"), LINT_CONFIG)?;
-        fs::write(tool.workspace.join("author_lint.js"), LINT_RULES)?;
         Ok(tool)
     }
 
@@ -208,67 +209,56 @@ impl Deno {
     }
 
     pub fn format(&self) -> Result<Output, Failure> {
+        let ext = self.template.extension();
         self.invoke(
-            &[
-                "fmt",
-                "--no-config",
-                "--no-editorconfig",
-                "--ext",
-                self.template.extension(),
-                "-",
-            ],
+            &["fmt", "--no-config", "--no-editorconfig", "--ext", ext, "-"],
             true,
         )
     }
 
+    fn lint_target(&self, target: &str) -> Result<Output, Failure> {
+        self.invoke(&["lint", "--config=lint.json", "--json", target], false)
+    }
+
     pub fn lint(&self) -> Result<Output, Failure> {
-        self.invoke(
-            &["lint", "--config=lint.json", "--json", self.source()],
-            false,
-        )
+        self.lint_target(self.source())
     }
 
     pub fn lint_compiled(&self) -> Result<Output, Failure> {
-        self.invoke(
-            &["lint", "--config=lint.json", "--json", "output.js"],
-            false,
-        )
+        self.lint_target("output.js")
     }
 
     pub fn check(&self) -> Result<Output, Failure> {
-        self.invoke(
-            &[
-                "check",
-                "--config=deno.json",
-                "--no-remote",
-                "--no-npm",
-                "--cached-only",
-                "--deny-import",
-                "--lock=deno.lock",
-                "--frozen-lockfile",
-                "--no-code-cache",
-                self.source(),
-            ],
-            false,
-        )
+        let mut args = vec![
+            "check",
+            "--config=deno.json",
+            "--no-remote",
+            "--no-npm",
+            "--cached-only",
+            "--deny-import",
+            "--lock=deno.lock",
+            "--frozen-lockfile",
+            "--no-code-cache",
+        ];
+        args.push(self.source());
+        self.invoke(&args, false)
     }
 
     pub fn transpile(&self) -> Result<Output, Failure> {
         let out_path = self.workspace.join("output.js");
         let _ = fs::remove_file(&out_path);
-        let mut report = self.invoke(
-            &[
-                "transpile",
-                "--config=deno.json",
-                "--no-remote",
-                "--no-npm",
-                "--source-map=none",
-                "-o",
-                "output.js",
-                self.source(),
-            ],
-            false,
-        )?;
+        let src = self.source();
+        let args = [
+            "transpile",
+            "--config=deno.json",
+            "--no-remote",
+            "--no-npm",
+            "--source-map=none",
+            "-o",
+            "output.js",
+            src,
+        ];
+        let mut report = self.invoke(&args, false)?;
         if report.success {
             report.stdout =
                 input::read(&out_path, 1024 * 1024).map_err(|_| Failure::Unavailable)?;

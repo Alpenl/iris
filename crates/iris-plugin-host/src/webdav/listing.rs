@@ -97,6 +97,10 @@ fn child(parent: &Url, raw: &str) -> Option<(String, Url, bool)> {
             return None;
         }
         resolved.path().strip_prefix(parent.path())?
+    } else if raw.contains(':') {
+        // RFC 3986 §4.2: a relative-path reference's first segment cannot contain
+        // an unencoded colon (`javascript:...`, `file:...`, `https:evil/...`).
+        return None;
     } else {
         raw
     };

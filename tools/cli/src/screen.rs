@@ -73,14 +73,13 @@ fn blocked(field: &str) -> Diagnostic {
 
 /// Keep the archive's explanation and the live dev/preview on the same policy.
 pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diagnostic> {
-    let mut requested = BTreeSet::new();
     let is_script = match wire["entry"].as_str() {
         None => false,
         Some(SCRIPT_ENTRY) => true,
         Some(_) => return Err(crate::package::preview_entry()),
     };
-    if wire["network"].as_object().is_some_and(|obj| {
-        obj.values()
+    if wire["network"].as_object().is_some_and(|o| {
+        o.values()
             .any(|v| v.as_array().is_none_or(|a| !a.is_empty()))
     }) {
         return Err(blocked("network"));
@@ -95,6 +94,7 @@ pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diag
             return Err(blocked(field));
         }
     }
+    let mut requested = BTreeSet::new();
     for value in wire["permissions"]
         .as_array()
         .into_iter()
@@ -125,77 +125,80 @@ pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diag
     Ok(requested)
 }
 
-fn ui_err(
+fn ensure_ui(
+    ok: bool,
     file: &str,
     field: &str,
     code: &'static str,
     reason: &'static str,
     hint: &'static str,
-) -> Diagnostic {
-    Diagnostic::new(file, field, code, reason, hint)
+) -> Result<(), Diagnostic> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(file, field, code, reason, hint))
+    }
+}
+
+fn valid_non_empty_line(s: &str, limit: usize) -> bool {
+    !s.trim().is_empty() && validate_single_line(s, limit).is_ok()
 }
 
 /// Unified semantic control gate enforcing non-empty accessible names and valid ARIA roles.
 pub(crate) fn validate_control_descriptor(
     file: &str,
-    control: &ControlDescriptor,
+    c: &ControlDescriptor,
 ) -> Result<(), Diagnostic> {
-    if control.id.trim().is_empty() || validate_single_line(&control.id, 128).is_err() {
-        return Err(ui_err(
-            file,
-            "controls.id",
-            "IRIS-UI-003",
-            "control missing valid identifier",
-            "Provide a distinct, single-line control ID within 128 bytes.",
-        ));
-    }
-    if !matches!(
-        control.role.as_str(),
-        "button" | "text" | "toggle" | "range" | "command" | "viewer" | "preset"
-    ) {
-        return Err(ui_err(
-            file,
-            "controls.role",
-            "IRIS-UI-003",
-            "invalid semantic control role",
-            "Use a supported semantic role such as button, text, toggle or range.",
-        ));
-    }
-    if control.label.trim().is_empty() || validate_single_line(&control.label, 256).is_err() {
-        return Err(ui_err(
-            file,
-            "button.label",
-            "IRIS-UI-002",
-            "missing or invalid accessible name",
-            "Give every emitted control a non-empty single-line accessible label.",
-        ));
-    }
-    if let Some(desc) = &control.description
-        && validate_single_line(desc, 512).is_err()
-    {
-        return Err(ui_err(
+    ensure_ui(
+        valid_non_empty_line(&c.id, 128),
+        file,
+        "controls.id",
+        "IRIS-UI-003",
+        "control missing valid identifier",
+        "Provide a distinct, single-line control ID within 128 bytes.",
+    )?;
+    ensure_ui(
+        matches!(
+            c.role.as_str(),
+            "button" | "text" | "toggle" | "range" | "command" | "viewer" | "preset"
+        ),
+        file,
+        "controls.role",
+        "IRIS-UI-003",
+        "invalid semantic control role",
+        "Use a supported semantic role such as button, text, toggle or range.",
+    )?;
+    ensure_ui(
+        valid_non_empty_line(&c.label, 256),
+        file,
+        "button.label",
+        "IRIS-UI-002",
+        "missing or invalid accessible name",
+        "Give every emitted control a non-empty single-line accessible label.",
+    )?;
+    if let Some(desc) = &c.description {
+        ensure_ui(
+            validate_single_line(desc, 512).is_ok(),
             file,
             "controls.description",
             "IRIS-UI-002",
             "invalid control description",
             "Keep control descriptions single-line and free of control/bidi characters.",
-        ));
+        )?;
     }
-    if let ControlAction::Command(cmd) = &control.action
-        && (cmd.trim().is_empty() || validate_single_line(cmd, 128).is_err())
-    {
-        return Err(ui_err(
+    if let ControlAction::Command(cmd) = &c.action {
+        ensure_ui(
+            valid_non_empty_line(cmd, 128),
             file,
             "button.command",
             "IRIS-UI-003",
             "invalid control command target",
             "Specify a valid command identifier.",
-        ));
+        )?;
     }
     Ok(())
 }
 
-/// Validate a slice of script-emitted controls for unique IDs, semantic roles, and accessible names.
 pub(crate) fn validate_control_set(
     file: &str,
     controls: &[ControlDescriptor],
@@ -203,78 +206,67 @@ pub(crate) fn validate_control_set(
     let mut ids = BTreeSet::new();
     for control in controls {
         validate_control_descriptor(file, control)?;
-        if !ids.insert(control.id.as_str()) {
-            return Err(ui_err(
-                file,
-                "controls.id",
-                "IRIS-UI-003",
-                "duplicate control identifier in panel output",
-                "Assign each emitted control a unique id.",
-            ));
-        }
+        ensure_ui(
+            ids.insert(control.id.as_str()),
+            file,
+            "controls.id",
+            "IRIS-UI-003",
+            "duplicate control identifier in panel output",
+            "Assign each emitted control a unique id.",
+        )?;
     }
     Ok(())
 }
 
 fn validate_optional_title(file: &str, field: &str, title: Option<&str>) -> Result<(), Diagnostic> {
-    if title.is_some_and(|t| validate_single_line(t, 256).is_err()) {
-        return Err(ui_err(
-            file,
-            field,
-            "IRIS-UI-002",
-            "invalid output title",
-            "Use a single-line title within 256 bytes free of control or bidi characters.",
-        ));
-    }
-    Ok(())
+    ensure_ui(
+        title.is_none_or(|t| validate_single_line(t, 256).is_ok()),
+        file,
+        field,
+        "IRIS-UI-002",
+        "invalid output title",
+        "Use a single-line title within 256 bytes free of control or bidi characters.",
+    )
 }
 
-/// Validate panel title, layout slots, and emitted controls.
 pub(crate) fn validate_panel_output(file: &str, panel: &PanelOutput) -> Result<(), Diagnostic> {
     validate_optional_title(file, "panel.title", panel.title.as_deref())?;
     let mut slots = BTreeSet::new();
     for slot in &panel.layout {
-        if slot.trim().is_empty()
-            || validate_single_line(slot, 128).is_err()
-            || !slots.insert(slot.as_str())
-        {
-            return Err(ui_err(
-                file,
-                "controls.layout",
-                "IRIS-UI-003",
-                "invalid or duplicate panel layout slot",
-                "Use unique single-line slot identifiers within 128 bytes.",
-            ));
-        }
+        ensure_ui(
+            valid_non_empty_line(slot, 128) && slots.insert(slot.as_str()),
+            file,
+            "controls.layout",
+            "IRIS-UI-003",
+            "invalid or duplicate panel layout slot",
+            "Use unique single-line slot identifiers within 128 bytes.",
+        )?;
     }
     validate_control_set(file, &panel.controls)
 }
 
-/// Validate viewer title, blocks (forbidding NUL, non-whitespace controls, and bidi overrides),
-/// and emitted controls.
 pub(crate) fn validate_viewer_output(file: &str, viewer: &ViewerOutput) -> Result<(), Diagnostic> {
     validate_optional_title(file, "viewer.title", viewer.title.as_deref())?;
     for block in &viewer.blocks {
-        if block.kind.trim().is_empty() || validate_single_line(&block.kind, 64).is_err() {
-            return Err(ui_err(
-                file,
-                "viewer.blocks",
-                "IRIS-UI-003",
-                "invalid viewer block kind",
-                "Use a non-empty single-line viewer block kind within 64 bytes.",
-            ));
-        }
-        if block.text.chars().any(|c| {
+        ensure_ui(
+            valid_non_empty_line(&block.kind, 64),
+            file,
+            "viewer.blocks",
+            "IRIS-UI-003",
+            "invalid viewer block kind",
+            "Use a non-empty single-line viewer block kind within 64 bytes.",
+        )?;
+        let bad_text = block.text.chars().any(|c| {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || iris_api::is_bidi_control(c)
-        }) {
-            return Err(ui_err(
-                file,
-                "viewer.blocks",
-                "IRIS-UI-002",
-                "disallowed control or bidi character in viewer text",
-                "Remove NUL, control and bidirectional override characters from viewer output.",
-            ));
-        }
+        });
+        ensure_ui(
+            !bad_text,
+            file,
+            "viewer.blocks",
+            "IRIS-UI-002",
+            "disallowed control or bidi character in viewer text",
+            "Remove NUL, control and bidirectional override characters from viewer output.",
+        )?;
     }
     validate_control_set(file, &viewer.controls)
 }
@@ -284,14 +276,6 @@ pub(crate) fn sanitize_text(value: &str) -> String {
         .chars()
         .filter(|&c| !c.is_control() && !iris_api::is_bidi_control(c))
         .collect()
-}
-
-fn action_label(action: &ControlAction) -> Option<String> {
-    match action {
-        ControlAction::None => None,
-        ControlAction::Command(cmd) => Some(format!("command:{cmd}")),
-        ControlAction::Callback(id) => Some(format!("callback:{id}")),
-    }
 }
 
 impl Screen {
@@ -320,22 +304,27 @@ impl Screen {
     }
 
     fn add_descriptor(&mut self, desc: &ControlDescriptor) {
+        let action = match &desc.action {
+            ControlAction::None => None,
+            ControlAction::Command(cmd) => Some(format!("command:{cmd}")),
+            ControlAction::Callback(id) => Some(format!("callback:{id}")),
+        };
         self.controls.push(Control {
             id: sanitize_text(&desc.id),
             role: sanitize_text(&desc.role),
             label: sanitize_text(&desc.label),
-            action: action_label(&desc.action),
+            action,
             description: desc.description.as_deref().map(sanitize_text),
             disabled: desc.disabled,
         });
     }
 
     fn add_manifest_commands(&mut self, wire: &Value) {
-        for command in wire["commands"].as_array().into_iter().flatten() {
+        for cmd in wire["commands"].as_array().into_iter().flatten() {
             self.add(
-                command["id"].as_str().unwrap_or_default(),
+                cmd["id"].as_str().unwrap_or_default(),
                 "command",
-                command["title"].as_str().unwrap_or_default(),
+                cmd["title"].as_str().unwrap_or_default(),
             );
         }
     }
@@ -395,18 +384,13 @@ impl Screen {
         display: &Display,
         sample: Landing,
     ) -> Result<Self, Diagnostic> {
-        let identity = wire["id"].as_str().unwrap_or_default();
+        let id = wire["id"].as_str().unwrap_or_default();
         let perms = if kind == Template::Config {
             preview_permissions(wire)?
         } else {
             BTreeSet::new()
         };
-        let mut screen = Self::empty(
-            identity,
-            wire["name"].as_str().unwrap_or(identity),
-            perms,
-            sample,
-        );
+        let mut screen = Self::empty(id, wire["name"].as_str().unwrap_or(id), perms, sample);
         if kind == Template::Config {
             if let Some(preset) = wire["preset"]["name"].as_str() {
                 screen.add("preset", "preset", preset);
@@ -425,7 +409,6 @@ impl Screen {
         Ok(screen)
     }
 
-    /// Build a Screen directly from real sandboxed script execution results.
     pub fn from_script(
         wire: &Value,
         permissions: BTreeSet<String>,
@@ -433,13 +416,13 @@ impl Screen {
         viewer: Option<&ViewerOutput>,
         sample: Landing,
     ) -> Self {
-        let identity = wire["id"].as_str().unwrap_or_default();
+        let id = wire["id"].as_str().unwrap_or_default();
         let title = panel
             .and_then(|p| p.title.as_deref())
             .or_else(|| viewer.and_then(|v| v.title.as_deref()))
             .or_else(|| wire["name"].as_str())
-            .unwrap_or(identity);
-        let mut screen = Self::empty(identity, title, permissions, sample);
+            .unwrap_or(id);
+        let mut screen = Self::empty(id, title, permissions, sample);
         if let Some(panel) = panel {
             if !panel.layout.is_empty() {
                 for slot in &panel.layout {
@@ -455,17 +438,16 @@ impl Screen {
                     }
                 }
             } else {
-                for desc in &panel.controls {
-                    screen.add_descriptor(desc);
-                }
+                panel.controls.iter().for_each(|d| screen.add_descriptor(d));
             }
         } else if let Some(viewer) = viewer {
             for (idx, block) in viewer.blocks.iter().enumerate() {
                 screen.add(&format!("block-{idx}"), "text", &block.text);
             }
-            for desc in &viewer.controls {
-                screen.add_descriptor(desc);
-            }
+            viewer
+                .controls
+                .iter()
+                .for_each(|d| screen.add_descriptor(d));
         } else {
             screen.add_manifest_commands(wire);
         }
@@ -477,21 +459,20 @@ impl Screen {
         if self.identity != last.identity {
             return Err(blocked("id"));
         }
-        if !self.permissions.is_subset(&last.permissions) {
-            return Err(Diagnostic::new(
-                MANIFEST,
-                "permissions",
-                "IRIS-PLUGIN-001",
-                "the new revision requests additional permissions",
-                "The previous preview is still active. Review the added permissions before starting a new session.",
-            ));
-        }
+        ensure_ui(
+            self.permissions.is_subset(&last.permissions),
+            MANIFEST,
+            "permissions",
+            "IRIS-PLUGIN-001",
+            "the new revision requests additional permissions",
+            "The previous preview is still active. Review the added permissions before starting a new session.",
+        )?;
         if let Some(id) = &last.focus
-            && let Some(previous) = last.controls.iter().find(|c| &c.id == id)
+            && let Some(prev) = last.controls.iter().find(|c| &c.id == id)
             && self
                 .controls
                 .iter()
-                .any(|c| &c.id == id && c.role == previous.role)
+                .any(|c| &c.id == id && c.role == prev.role)
         {
             self.focus = Some(id.clone());
         }

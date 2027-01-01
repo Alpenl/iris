@@ -53,20 +53,16 @@ impl From<io::Error> for InstallError {
 
 impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // No archive names, external paths, raw manifest values or credentials.
         write!(f, "offline plugin installation: {self:?}")
     }
 }
 
 impl std::error::Error for InstallError {}
 
-/// A static inspection is suitable for a preview, never for registration.
 pub fn inspect_archive(bytes: &[u8]) -> Result<Manifest, InstallError> {
     archive::inspect(bytes).map(|checked| checked.manifest)
 }
 
-/// Opaque publisher and repository identities supplied by the release authority,
-/// not an author label, download URL or a token from the package.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedSource {
@@ -85,8 +81,6 @@ impl VerifiedSource {
     }
 }
 
-/// Result of independently verifying the publisher's release material. This is
-/// an in-process value, not a second signature format or a cached authorization.
 #[derive(Clone)]
 pub struct VerifiedRelease {
     pub source: VerifiedSource,
@@ -96,15 +90,9 @@ pub struct VerifiedRelease {
     pub valid_until: SystemTime,
 }
 
-/// Supplied by the trusted application, outside the archive. Verify the signed
-/// release and its host requirements offline. Consult current publisher, source
-/// and version revocations on every call, including recovery. Unknown or stale
-/// authority must fail. The installer deliberately has no permissive fallback.
 pub trait ReleaseVerifier {
     fn verify(&self, id: &str, version: &str) -> Result<VerifiedRelease, InstallError>;
 
-    /// Existing verifiers check data compatibility as part of verify. A
-    /// narrower authority may additionally require recovery-specific consent.
     fn check_rollback(&self, id: &str, version: &str) -> Result<(), InstallError> {
         self.verify(id, version).map(drop)
     }
@@ -138,10 +126,9 @@ fn verify_source_release(
     sha256: [u8; 32],
     expected_source: &VerifiedSource,
 ) -> Result<(), InstallError> {
-    if &verified_release(trust, id, version, sha256)?.source != expected_source {
-        return Err(InstallError::SourceChanged);
-    }
-    Ok(())
+    (&verified_release(trust, id, version, sha256)?.source == expected_source)
+        .then_some(())
+        .ok_or(InstallError::SourceChanged)
 }
 
 struct Package {
@@ -198,8 +185,6 @@ impl Package {
     }
 }
 
-/// Review and confirmation are separate operations. Dropping a review refuses
-/// the installation and writes nothing, including no lock or temporary file.
 pub struct InstallReview {
     package: Package,
     owner: Arc<()>,
@@ -234,7 +219,6 @@ impl InstallReview {
         Ok(())
     }
     pub(crate) fn matches_prior(&self, expected: Option<&SelectedRelease>) -> bool {
-        // A removed selection still has a history stamp for commit-time checks.
         match expected {
             None => self.prior_version.is_none(),
             Some(prior) => {
@@ -251,8 +235,6 @@ impl InstallReview {
     }
 }
 
-/// A selection record for display and pin changes only. It remains readable
-/// if the archive was revoked or damaged and conveys no right to use it.
 #[derive(Clone)]
 pub struct SelectedRelease {
     id: String,
@@ -280,10 +262,9 @@ impl SelectedRelease {
         &self,
         owner: &Arc<()>,
         record_stamp: FileStamp,
-        release: (&str, &str, &VerifiedSource, [u8; 32]),
+        (id, version, source, sha256): (&str, &str, &VerifiedSource, [u8; 32]),
         pinned: bool,
     ) -> bool {
-        let (id, version, source, sha256) = release;
         Arc::ptr_eq(&self.owner, owner)
             && self.record_stamp == record_stamp
             && self.id == id
@@ -296,7 +277,6 @@ impl SelectedRelease {
     pub fn suspended(&self) -> bool {
         self.suspended
     }
-
     pub fn same_selection(&self, other: &Self) -> bool {
         self.suspended == other.suspended
             && self.matches_parts(
@@ -323,8 +303,6 @@ impl SelectedRelease {
     }
 }
 
-/// Immutable bytes from the exact reviewed release. The declaration index can
-/// register this package, but enabling it and granting access remain separate.
 pub struct InstalledPackage {
     package: Package,
     owner: Arc<()>,
@@ -340,17 +318,13 @@ impl InstalledPackage {
             digest: self.sha256(),
         }
     }
-
     pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
         self.manifest().id == registration.id()
             && registration.installed(&self.owner, self.record_stamp, self.sha256())
     }
-
-    /// Recheck the source before applying any asynchronous result.
     pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
         self.package.recheck(trust)
     }
-
     pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
         !selection.suspended
             && selection.matches_parts(
@@ -365,9 +339,6 @@ impl InstalledPackage {
                 self.pinned,
             )
     }
-
-    /// Retain only verified declarations during a directory scan. Actual
-    /// execution must reload and verify the selected archive separately.
     pub fn into_declaration(self) -> InstalledDeclaration {
         InstalledDeclaration {
             selected: SelectedRelease {
@@ -394,10 +365,7 @@ impl InstalledPackage {
             .get_or_init(|| manifest_fingerprint(&self.package.manifest))
     }
     pub(crate) fn compiled_script(&self) -> Option<(&CompiledModule, usize)> {
-        self.package
-            .compiled_script
-            .as_ref()
-            .map(|(module, size)| (module, *size))
+        self.package.compiled_script.as_ref().map(|(m, s)| (m, *s))
     }
     pub fn manifest_bytes(&self) -> &[u8] {
         &self.package.raw_manifest
@@ -416,7 +384,6 @@ impl InstalledPackage {
     }
 }
 
-/// Inert metadata for an exact installed release. No archive payload or grants.
 pub struct InstalledDeclaration {
     manifest: Manifest,
     workspace: Option<Box<crate::WorkbenchViewDoc>>,
@@ -424,12 +391,9 @@ pub struct InstalledDeclaration {
 }
 
 impl InstalledDeclaration {
-    /// The exact primary tree validated with the package's locale and asset
-    /// inventories. Auxiliary views and executable modules are not exposed.
     pub fn workspace_view(&self) -> Option<&crate::WorkbenchViewDoc> {
         self.workspace.as_deref()
     }
-
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }

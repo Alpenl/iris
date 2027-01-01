@@ -24,19 +24,28 @@ struct Frame {
     screen: Screen,
     archive: Option<Value>,
     runtime: Option<RuntimeSnapshot>,
-    /// Live sandboxed instance kept open across rejected reloads; dropped on replace/stop.
     live: Option<LiveScript>,
 }
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.data == other.data
-            && self.script_source == other.script_source
-            && self.scope == other.scope
-            && self.screen == other.screen
-            && self.archive == other.archive
-            && self.runtime == other.runtime
+        (
+            &self.kind,
+            &self.data,
+            &self.script_source,
+            self.scope,
+            &self.screen,
+            &self.archive,
+            &self.runtime,
+        ) == (
+            &other.kind,
+            &other.data,
+            &other.script_source,
+            other.scope,
+            &other.screen,
+            &other.archive,
+            &other.runtime,
+        )
     }
 }
 
@@ -78,21 +87,30 @@ fn changed(file: &str) -> Diagnostic {
     )
 }
 
-fn reject_seek_on_script(file: &str, hint: &'static str) -> Diagnostic {
-    Diagnostic::new(
-        file,
-        "entry",
-        "IRIS-PLUGIN-001",
-        "seek-position scenario applies to declarative preset packages only",
-        hint,
-    )
+fn check_same_kind(
+    file: &str,
+    kind: Template,
+    prev: &Frame,
+    hint: &'static str,
+) -> Result<(), Diagnostic> {
+    if kind != prev.kind {
+        Err(Diagnostic::new(
+            file,
+            "entry",
+            "IRIS-PLUGIN-001",
+            "project entry changed",
+            hint,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn expect_position(screen: &Screen, expected: Option<f64>, file: &str) -> Result<(), Diagnostic> {
     if let Some(expected) = expected
         && screen
             .sample_seek_target_seconds
-            .is_none_or(|target| (target - expected).abs() > 1e-9)
+            .is_none_or(|t| (t - expected).abs() > 1e-9)
     {
         return Err(Diagnostic::new(
             file,
@@ -114,43 +132,40 @@ fn build_script_frame(
     archive: Option<Value>,
 ) -> Result<Frame, Diagnostic> {
     if ctx.options.expected_position.is_some() {
-        return Err(reject_seek_on_script(
+        return Err(Diagnostic::new(
             if archive.is_some() { MANIFEST } else { file },
+            "entry",
+            "IRIS-PLUGIN-001",
+            "seek-position scenario applies to declarative preset packages only",
             "Run `iris-cli test` without --expect-position for script packages.",
         ));
     }
     let perms = screen::preview_permissions(wire)?;
-    if let Some(previous) = ctx.last {
-        if kind != previous.kind {
-            return Err(Diagnostic::new(
-                file,
-                "entry",
-                "IRIS-PLUGIN-001",
-                "project entry changed",
-                "Start a separate dev session for a different source type.",
-            ));
-        }
-        Screen::from_script(wire, perms.clone(), None, None, ctx.sample)
-            .inherit(&previous.screen)?;
-    }
-    if let Some(previous) = ctx.last
-        && previous.kind == kind
-        && previous.data == data
-        && previous.script_source.as_deref() == Some(js_source.as_str())
-        && previous.scope == scope
-        && previous.archive == archive
-        && previous.live.is_some()
-    {
-        return Ok(Frame {
+    if let Some(prev) = ctx.last {
+        check_same_kind(
+            file,
             kind,
-            data,
-            script_source: Some(js_source),
-            scope,
-            screen: previous.screen.clone(),
-            archive,
-            runtime: previous.runtime.clone(),
-            live: None,
-        });
+            prev,
+            "Start a separate dev session for a different source type.",
+        )?;
+        Screen::from_script(wire, perms.clone(), None, None, ctx.sample).inherit(&prev.screen)?;
+        if prev.data == data
+            && prev.script_source.as_deref() == Some(js_source.as_str())
+            && prev.scope == scope
+            && prev.archive == archive
+            && prev.live.is_some()
+        {
+            return Ok(Frame {
+                kind,
+                data,
+                script_source: Some(js_source),
+                scope,
+                screen: prev.screen.clone(),
+                archive,
+                runtime: prev.runtime.clone(),
+                live: None,
+            });
+        }
     }
     let declared = sandbox::declared_capabilities(wire);
     let grants = match &ctx.options.grants {
@@ -175,8 +190,8 @@ fn build_script_frame(
         Some(ctx.options.deadline.clone()),
     )?;
     let mut screen = Screen::from_script(wire, perms, live.panel(), live.viewer(), ctx.sample);
-    if let Some(previous) = ctx.last {
-        screen.inherit(&previous.screen)?;
+    if let Some(prev) = ctx.last {
+        screen.inherit(&prev.screen)?;
     }
     let runtime = live.snapshot();
     Ok(Frame {
@@ -232,13 +247,13 @@ fn prepare(
     if let Some(hash) = options.sha256.as_deref() {
         let mut display = Display::default();
         let checked = archive::open(&options.path, Some(hash), Some(&mut display))?;
-        if let Some(js_source) = checked.script_source {
+        if let Some(js) = checked.script_source {
             return build_script_frame(
                 &ctx,
                 (SCRIPT_ENTRY, Template::Config, "local_v2_archive"),
                 Vec::new(),
                 &checked.wire,
-                js_source,
+                js,
                 Some(checked.report),
             );
         }
@@ -259,29 +274,26 @@ fn prepare(
         let mut display = Display::default();
         let (scope, wire) =
             package::inspect_with_display(&source.root, &data, Mode::Check, Some(&mut display))?;
-        let frame = if let Some(js_source) = display.script_source.take() {
+        let frame = if let Some(js) = display.script_source.take() {
             build_script_frame(
                 &ctx,
                 (SCRIPT_ENTRY, source.kind, scope),
                 data.clone(),
                 &wire,
-                js_source,
+                js,
                 None,
             )?
         } else {
             let mut screen = Screen::build(source.kind, &wire, &display, sample)?;
             expect_position(&screen, options.expected_position, source.name())?;
-            if let Some(previous) = last {
-                if source.kind != previous.kind {
-                    return Err(Diagnostic::new(
-                        source.name(),
-                        "entry",
-                        "IRIS-PLUGIN-001",
-                        "project entry changed",
-                        "Start a separate preview for a different source type.",
-                    ));
-                }
-                screen.inherit(&previous.screen)?;
+            if let Some(prev) = last {
+                check_same_kind(
+                    source.name(),
+                    source.kind,
+                    prev,
+                    "Start a separate preview for a different source type.",
+                )?;
+                screen.inherit(&prev.screen)?;
             }
             declarative_frame(source.kind, data.clone(), scope, screen, None)
         };
@@ -289,15 +301,15 @@ fn prepare(
         return Ok(frame);
     }
 
-    let (scope, wire, js_source) = if let Some(previous) = cache
+    let (scope, wire, js_source) = if let Some(prev) = cache
         .as_ref()
-        .filter(|entry| entry.data == data && entry.kind == source.kind)
+        .filter(|e| e.data == data && e.kind == source.kind)
     {
-        previous.result.clone()?
+        prev.result.clone()?
     } else {
         let result = prepare_script_source(&source, &data, options)
             .map(|p| (p.scope, p.manifest, p.js_source));
-        if !matches!(&result, Err(error) if error.field == "toolchain") {
+        if !matches!(&result, Err(e) if e.field == "toolchain") {
             *cache = Some(LastBuild {
                 kind: source.kind,
                 data: data.clone(),
@@ -325,10 +337,10 @@ fn verify_stable_inputs(
     checked: &[(String, Vec<u8>)],
     sample: Landing,
 ) -> Result<(), Diagnostic> {
-    let current = Source::resolve(&options.path)?;
-    if current.path != source.path
-        || current.kind != source.kind
-        || input::read(&current.path, MESSAGE_LIMIT).as_deref() != Ok(data)
+    let cur = Source::resolve(&options.path)?;
+    if cur.path != source.path
+        || cur.kind != source.kind
+        || input::read(&cur.path, MESSAGE_LIMIT).as_deref() != Ok(data)
     {
         return Err(changed(source.name()));
     }
@@ -372,29 +384,27 @@ fn publish(
 ) -> io::Result<()> {
     let rt = state.current.as_ref().and_then(|f| f.runtime.as_ref());
     let runtime_executed = rt.is_some()
-        || state.failure.as_ref().is_some_and(|err| {
-            is_runtime_error_field(&err.field)
-                || (err.field == "permissions" && err.reason.starts_with("permission denied"))
+        || state.failure.as_ref().is_some_and(|e| {
+            is_runtime_error_field(&e.field)
+                || (e.field == "permissions" && e.reason.starts_with("permission denied"))
         });
     let grants = rt.map(|r| r.grants.clone()).unwrap_or_default();
-
-    let is_plain = options.plain;
-    let mode_label = if runtime_executed {
-        "sandboxed dev"
-    } else {
-        "offline preview"
-    };
-    if is_plain {
+    if options.plain {
+        let label = if runtime_executed {
+            "sandboxed dev"
+        } else {
+            "offline preview"
+        };
         writeln!(
             output,
-            "Iris · {mode_label} · {phase} · revision {}",
+            "Iris · {label} · {phase} · revision {}",
             state.revision
         )?;
-        if let Some(err) = &state.failure {
+        if let Some(e) = &state.failure {
             writeln!(
                 output,
                 "{} · {} · {} · {}\n{}",
-                err.code, err.file, err.field, err.reason, err.hint
+                e.code, e.file, e.field, e.reason, e.hint
             )?;
         }
         if let Some(frame) = &state.current {
@@ -406,11 +416,11 @@ fn publish(
                 };
                 writeln!(output, "Archive · SHA-256 {hash} · UNVERIFIED · {note}")?;
             }
-            let screen = &frame.screen;
+            let s = &frame.screen;
             if runtime_executed && !grants.is_empty() {
                 writeln!(output, "Granted permissions · {}", grants.join(", "))?;
-            } else if !runtime_executed && !screen.permissions.is_empty() {
-                let names: Vec<_> = screen.permissions.iter().map(String::as_str).collect();
+            } else if !runtime_executed && !s.permissions.is_empty() {
+                let names: Vec<_> = s.permissions.iter().map(String::as_str).collect();
                 writeln!(
                     output,
                     "Requested permissions · {} · none granted",
@@ -420,23 +430,23 @@ fn publish(
             writeln!(
                 output,
                 "{} · sample window {} · {} s",
-                screen.title, screen.sample_window, screen.sample_position_seconds
+                s.title, s.sample_window, s.sample_position_seconds
             )?;
-            for item in &screen.controls {
-                let cursor = if screen.focus.as_ref() == Some(&item.id) {
+            for item in &s.controls {
+                let cur = if s.focus.as_ref() == Some(&item.id) {
                     ">"
                 } else {
                     " "
                 };
-                writeln!(output, "{cursor} [{}] {}", item.role, item.label)?;
+                writeln!(output, "{cur} [{}] {}", item.role, item.label)?;
             }
             if let Some(rt) = &frame.runtime {
-                for toast in &rt.toasts {
-                    writeln!(output, "Toast · {toast}")?;
-                }
-                for cmd in &rt.commands {
-                    writeln!(output, "Command · {cmd}")?;
-                }
+                rt.toasts
+                    .iter()
+                    .try_for_each(|t| writeln!(output, "Toast · {t}"))?;
+                rt.commands
+                    .iter()
+                    .try_for_each(|c| writeln!(output, "Command · {c}"))?;
             }
         }
         if let Some(reason) = stop {
@@ -473,7 +483,7 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
         if let Some(hash) = options.sha256.as_deref() {
             let mut display = Display::default();
             let checked = archive::open(&options.path, Some(hash), Some(&mut display))?;
-            let js_source = checked.script_source.ok_or_else(|| {
+            let js = checked.script_source.ok_or_else(|| {
                 Diagnostic::new(
                     MANIFEST,
                     "entry",
@@ -485,28 +495,25 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
             return sandbox::run_script_tests(
                 SCRIPT_ENTRY,
                 &checked.wire,
-                &js_source,
+                &js,
                 Some(&checked.report),
             );
         }
         let source = Source::resolve(&options.path)?;
         let data = input::read(&source.path, MESSAGE_LIMIT)
-            .map_err(|err| Diagnostic::input(source.name(), "$", err))?;
+            .map_err(|e| Diagnostic::input(source.name(), "$", e))?;
         let prepared = prepare_script_source(&source, &data, options)?;
         sandbox::run_script_tests(source.name(), &prepared.manifest, &prepared.js_source, None)
     })();
-
     let (code, report) = match result {
         Ok(report) => (0, report),
-        Err(diagnostic) => (
+        Err(diag) => (
             1,
             json!({
-                "ok": false,
-                "scope": "script_sandbox_test",
-                "api_version": PLUGIN_API_VERSION,
-                "runtime_executed": is_runtime_error_field(&diagnostic.field)
-                    || matches!(diagnostic.field.as_str(), "permissions" | "button.label" | "controls.id" | "controls.role"),
-                "diagnostics": [diagnostic],
+                "ok": false, "scope": "script_sandbox_test", "api_version": PLUGIN_API_VERSION,
+                "runtime_executed": is_runtime_error_field(&diag.field)
+                    || matches!(diag.field.as_str(), "permissions" | "button.label" | "controls.id" | "controls.role"),
+                "diagnostics": [diag],
             }),
         ),
     };

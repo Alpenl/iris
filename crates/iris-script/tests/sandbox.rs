@@ -1456,8 +1456,67 @@ export function panel(ui, iris) {
     }
     let panel_json_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
+    // 6-9. Heavy string, incremental `+=`, and JSON roundtrip benchmarks
+    let heavy_limits = Limits {
+        max_steps: 10_000_000,
+        max_heap_bytes: 128 * 1024 * 1024,
+        timeout: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let mut bench_run = |src: &str, run_limits: Limits| -> f64 {
+        let m = CompiledModule::compile(src, &heavy_limits).unwrap();
+        let mut inst = ScriptInstance::new(&m, run_limits, &mut host).unwrap();
+        let t = Instant::now();
+        inst.run(&mut host).unwrap();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let ascii_64kb_ms = bench_run(
+        r#"export function run(iris) {
+          const s = "abcdefghij0123456789klmnopqrst01".repeat(2048);
+          let acc = 0;
+          for (let i = 0; i < 4000; i++) {
+            const pos = (i * 15) & 65503;
+            acc += s.length + s.charCodeAt(pos) + s[pos].length + s.slice(pos, pos + 16).length;
+          }
+          iris.state.media.set("a64", acc);
+        }"#,
+        heavy_limits,
+    );
+    let unicode_32kb_ms = bench_run(
+        r#"export function run(iris) {
+          const s = "字幕😀测试Line".repeat(1600);
+          let acc = 0;
+          for (let i = 0; i < 1500; i++) {
+            const pos = i * 10;
+            acc += s.length + s.charCodeAt(pos) + s.slice(pos, pos + 12).length;
+          }
+          iris.state.media.set("u32", acc);
+        }"#,
+        heavy_limits,
+    );
+    let concat_3k_ms = bench_run(
+        r#"export function run(iris) {
+          let out = "";
+          for (let i = 0; i < 3000; i++) { out += "segment-entry-" + i + "\n"; }
+          iris.state.media.set("cat", out.length);
+        }"#,
+        Limits::default(),
+    );
+    let json_rt_ms = bench_run(
+        r#"const PAYLOAD = [];
+        for (let i = 0; i < 150; i++) {
+          PAYLOAD.push({ id: "ch-" + i, title: "Chapter " + i, start: i * 1500, active: (i & 1) === 0 });
+        }
+        export function run(iris) {
+          let total = 0;
+          for (let r = 0; r < 40; r++) { total += JSON.parse(JSON.stringify(PAYLOAD)).length; }
+          iris.state.media.set("json_rt", total);
+        }"#,
+        heavy_limits,
+    );
+
     eprintln!(
-        "BENCH iris-script: compile_35kb_x20={compile_ms:.2}ms eval_loop={eval_ms:.2}ms regex_srt_400={regex_srt_ms:.2}ms string_ops_8kb={string_ops_ms:.2}ms panel_jsx_json_x100={panel_json_ms:.2}ms"
+        "BENCH iris-script: compile_35kb_x20={compile_ms:.2}ms eval_loop={eval_ms:.2}ms regex_srt_400={regex_srt_ms:.2}ms string_ops_8kb={string_ops_ms:.2}ms panel_jsx_json_x100={panel_json_ms:.2}ms ascii_64kb_x4k={ascii_64kb_ms:.2}ms unicode_32kb_x1500={unicode_32kb_ms:.2}ms concat_3k={concat_3k_ms:.2}ms json_rt_150_x40={json_rt_ms:.2}ms"
     );
 }
 
@@ -1833,4 +1892,197 @@ export function run(iris) {
             "utf16Cmp": true,
         }))
     );
+}
+
+#[test]
+fn gc_counts_default_export_and_deduplicates_shared_strings() {
+    let mut host = TestHost::default();
+    let limits = Limits {
+        max_heap_bytes: 96 * 1024,
+        max_string_bytes: 64 * 1024,
+        ..Limits::default()
+    };
+    let bypass_src = r#"export default "x".repeat(49152);
+export function panel() { return { id: "btn", label: "ok" }; }
+export function run() { return "y".repeat(57344).length; }"#;
+    let bypass_mod = CompiledModule::compile(bypass_src, &limits).unwrap();
+    let mut inst = ScriptInstance::new(&bypass_mod, limits, &mut host).unwrap();
+    inst.render_panel(&mut host).unwrap();
+    assert!(matches!(
+        inst.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded { .. })
+    ));
+
+    let shared_src = r#"const SHARED = "s".repeat(16384), REFS = Array(500).fill(SHARED);
+export function panel() { return { id: "btn", label: String(REFS.length) }; }"#;
+    let shared_mod = CompiledModule::compile(shared_src, &limits).unwrap();
+    let mut shared_inst = ScriptInstance::new(&shared_mod, limits, &mut host).unwrap();
+    for _ in 0..4 {
+        assert_eq!(shared_inst.render_panel(&mut host).unwrap()[0].label, "500");
+    }
+}
+
+#[test]
+fn array_pop_shift_splice_and_length_shrink_refund_heap_slots() {
+    let mut host = TestHost::default();
+    let limits = Limits {
+        max_heap_bytes: 64 * 1024,
+        max_steps: 400_000,
+        ..Limits::default()
+    };
+    let src = r#"export function run(iris) {
+      const a = [];
+      for (let r = 0; r < 50; r++) {
+        for (let i = 0; i < 64; i++) a.push(i);
+        for (let i = 0; i < 16; i++) { a.pop(); a.shift(); }
+        a.splice(0, 16); a.length = 0;
+      }
+      iris.state.media.set("len", a.length);
+    }"#;
+    let module = CompiledModule::compile(src, &limits).unwrap();
+    ScriptInstance::new(&module, limits, &mut host)
+        .unwrap()
+        .run(&mut host)
+        .unwrap();
+    assert_eq!(host.media_state.get("len"), Some(&json!(0)));
+}
+
+#[test]
+fn json_parse_streams_fuel_depth_and_collection_limits_without_intermediate_oom() {
+    let mut host = TestHost::default();
+    let nums: Vec<_> = (0..200).map(|i| i.to_string()).collect();
+    let src = format!(
+        "const RAW = {:?}; export function run() {{ return JSON.parse(RAW).length; }}",
+        format!("[{}]", nums.join(","))
+    );
+    let tight_fuel = Limits {
+        max_steps: 40,
+        ..Limits::default()
+    };
+    let module = CompiledModule::compile(&src, &tight_fuel).unwrap();
+    let mut exec = |lim| {
+        ScriptInstance::new(&module, lim, &mut host)
+            .unwrap()
+            .run(&mut host)
+    };
+    assert!(matches!(
+        exec(tight_fuel),
+        Err(ScriptError::StepLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        exec(Limits {
+            max_collection_len: 32,
+            ..Limits::default()
+        }),
+        Err(ScriptError::CollectionLimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn delete_operator_evaluates_side_effects_and_enforces_optional_chain_forbidden_props() {
+    let mut host = TestHost::default();
+    let limits = Limits::default();
+    let m = CompiledModule::compile(
+        r#"export function run(iris) {
+          let calls = 0;
+          function side() { calls += 1; return 123; }
+          const obj = { a: 1, b: 2 }, nul = null;
+          iris.state.media.set("del", [calls, delete side(), delete obj?.a, delete nul?.a, "a" in obj, obj.b, calls]);
+        }"#,
+        &limits,
+    )
+    .unwrap();
+    ScriptInstance::new(&m, limits, &mut host)
+        .unwrap()
+        .run(&mut host)
+        .unwrap();
+    assert_eq!(
+        host.media_state.get("del"),
+        Some(&json!([0, true, true, true, false, 2, 1]))
+    );
+
+    let bad = CompiledModule::compile(
+        r#"export function run() { const obj = { x: 1 }, k = ["__pro", "to__"].join(""); return delete obj?.[k]; }"#,
+        &limits,
+    )
+    .unwrap();
+    assert!(matches!(
+        ScriptInstance::new(&bad, limits, &mut host)
+            .unwrap()
+            .run(&mut host),
+        Err(ScriptError::ForbiddenProperty { .. })
+    ));
+}
+
+#[test]
+fn utf16_surrogate_starts_with_ends_with_and_empty_index_of_accuracy() {
+    let mut host = TestHost::default();
+    let limits = Limits::default();
+    let m = CompiledModule::compile(
+        r#"export function run(iris) {
+          const s = "😀abc";
+          iris.state.media.set("u16", [
+            s.startsWith("😀", 0), s.startsWith("abc", 1), s.startsWith("abc", 2),
+            "😀".endsWith("😀", 1), "😀".endsWith("😀", 2),
+            "😀".indexOf("", 1), "😀".indexOf("", 5), s.slice(2, 5),
+          ]);
+        }"#,
+        &limits,
+    )
+    .unwrap();
+    ScriptInstance::new(&m, limits, &mut host)
+        .unwrap()
+        .run(&mut host)
+        .unwrap();
+    assert_eq!(
+        host.media_state.get("u16"),
+        Some(&json!([true, false, true, false, true, 1, 2, "abc"]))
+    );
+}
+
+#[test]
+fn lexer_rejects_trailing_ident_after_numbers_bad_separators_and_handles_ls_ps_continuations() {
+    let limits = Limits::default();
+    for bad in [
+        "export const x = 123abc;",
+        "export const x = 0x1g;",
+        "export const x = 1__2;",
+        "export const x = 123_;",
+        "export const x = 0._5;",
+    ] {
+        assert!(
+            matches!(
+                CompiledModule::compile(bad, &limits),
+                Err(ScriptError::Syntax { .. })
+            ),
+            "{bad}"
+        );
+    }
+    let mut host = TestHost::default();
+    let src = format!(
+        "export function run(iris) {{ iris.state.media.set(\"cont\", \"ab\\{}cd\\{}ef\"); }}",
+        '\u{2028}', '\u{2029}'
+    );
+    let m = CompiledModule::compile(&src, &limits).unwrap();
+    ScriptInstance::new(&m, limits, &mut host)
+        .unwrap()
+        .run(&mut host)
+        .unwrap();
+    assert_eq!(host.media_state.get("cont"), Some(&json!("abcdef")));
+}
+
+#[test]
+fn string_plus_equals_runs_under_default_4mib_heap_without_false_oom() {
+    let mut host = TestHost::default();
+    let limits = Limits::default();
+    let m = CompiledModule::compile(
+        r#"export function run(iris) { let s = ""; for (let i = 0; i < 3000; i++) s += "entry-" + i + ";"; iris.state.media.set("len", s.length); }"#,
+        &limits,
+    )
+    .unwrap();
+    ScriptInstance::new(&m, limits, &mut host)
+        .unwrap()
+        .run(&mut host)
+        .unwrap();
+    assert_eq!(host.media_state.get("len"), Some(&json!(31890)));
 }

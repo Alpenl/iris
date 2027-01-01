@@ -36,14 +36,11 @@ pub struct Insertion {
 }
 
 pub enum Captured {
-    /// Already encoded by the host, never forwarded to guest memory.
     Frame(Vec<u8>),
     Subtitle(String),
 }
 
 impl Insertion {
-    /// Pin the original selected cut, checkpoint and action before asking
-    /// the player for a frame or cue. A cursor move must not retarget it.
     pub fn begin(
         host: &Host<'_>,
         event: Invocation,
@@ -110,8 +107,6 @@ impl Insertion {
     }
 }
 
-/// A checked snapshot of an existing SetTimedText blob or a local result.
-/// Never indexed globally. Hiding the view drops all presentation text.
 pub struct Transcript {
     source: Origin,
     scene: Scene,
@@ -203,9 +198,7 @@ impl Transcript {
         {
             return Err(ErrorCode::QuotaExceeded);
         }
-        let mut ids = BTreeSet::new();
-        let mut previous = 0;
-        let mut active = Vec::with_capacity(8);
+        let (mut ids, mut previous, mut active) = (BTreeSet::new(), 0, Vec::with_capacity(8));
         for row in &rows {
             if !iris_api::is_valid_id(&row.segment_id)
                 || !ids.insert(&row.segment_id)
@@ -217,7 +210,7 @@ impl Transcript {
                 || row
                     .translation
                     .as_ref()
-                    .is_some_and(|text| iris_api::validate_text(text, 4096).is_err())
+                    .is_some_and(|t| iris_api::validate_text(t, 4096).is_err())
             {
                 return Err(ErrorCode::InvalidArgument);
             }
@@ -251,8 +244,6 @@ impl Transcript {
         Ok(())
     }
 
-    /// Follow the displayed media clock. A seek never moves a background
-    /// transcription task's cursor, and gaps display no stale previous row.
     pub fn follow(
         &self,
         host: &Host<'_>,
@@ -301,7 +292,7 @@ impl Transcript {
         let row = self
             .rows
             .iter()
-            .find(|row| row.segment_id == selected.segment)
+            .find(|r| r.segment_id == selected.segment)
             .ok_or(ErrorCode::StaleHandle)?;
         let at = track.scene.link(row.start_ms.0, selected.digest)?;
         event.finish(host, &[Capability::TranscribeAudio], || {
@@ -322,8 +313,6 @@ pub struct Quote<'a> {
     pub digest: &'a str,
 }
 
-/// The host resolves an embedded audio track and a fixed endpoint/account
-/// handle. No plugin-supplied URL or file bytes enter this path.
 #[derive(Clone, Copy)]
 pub struct Clip<'a> {
     pub panel: &'a str,
@@ -332,8 +321,6 @@ pub struct Clip<'a> {
     pub recipient: u64,
 }
 
-/// One selected clip and one independent, explicitly approved upload. An
-/// approval for an equally sized clip or a different account cannot match.
 pub struct Transfer {
     source: Origin,
     scene: Scene,
@@ -368,8 +355,6 @@ impl Transfer {
         {
             return Err(ErrorCode::InvalidArgument);
         }
-        // The learning panel's existing limit is eight seconds of mono
-        // 16 kHz s16le. Show and send the very same canonical WAV.
         if pcm.len() > 8 * MEDIA_AUDIO_SAMPLE_RATE as usize {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -386,11 +371,10 @@ impl Transfer {
             .ok_or(ErrorCode::Denied)?;
         service.validate().map_err(|_| ErrorCode::Denied)?;
         let source = event.origin.clone();
-        let handle = ticket()?.0;
         let access = Access::local(
             Capability::UploadSelection,
             Requester::User,
-            handle,
+            ticket()?.0,
             scene.key.revision.0,
         )
         .to_recipient(recipient, 44 + pcm.len() as u64 * 2);
@@ -426,8 +410,6 @@ impl Transfer {
         &self.track
     }
 
-    /// The trusted transport receives the reviewed bytes only inside execute.
-    /// Do not grant a raw network capability to the media-notes worker.
     pub fn send<T>(
         self,
         uploader: &mut Host<'_>,
@@ -455,18 +437,22 @@ impl Transfer {
 fn wav(pcm: &[i16]) -> Vec<u8> {
     let size = pcm.len() as u32 * 2;
     let mut bytes = Vec::with_capacity(size as usize + 44);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(size + 36).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u16.to_le_bytes());
-    bytes.extend_from_slice(&1_u16.to_le_bytes());
-    bytes.extend_from_slice(&MEDIA_AUDIO_SAMPLE_RATE.to_le_bytes());
-    bytes.extend_from_slice(&(MEDIA_AUDIO_SAMPLE_RATE * 2).to_le_bytes());
-    bytes.extend_from_slice(&2_u16.to_le_bytes());
-    bytes.extend_from_slice(&16_u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&size.to_le_bytes());
+    for chunk in [
+        &b"RIFF"[..],
+        &(size + 36).to_le_bytes(),
+        b"WAVEfmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &MEDIA_AUDIO_SAMPLE_RATE.to_le_bytes(),
+        &(MEDIA_AUDIO_SAMPLE_RATE * 2).to_le_bytes(),
+        &2_u16.to_le_bytes(),
+        &16_u16.to_le_bytes(),
+        b"data",
+        &size.to_le_bytes(),
+    ] {
+        bytes.extend_from_slice(chunk);
+    }
     bytes.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
     bytes
 }

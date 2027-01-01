@@ -148,15 +148,15 @@ impl Session {
             return Err(ErrorCode::Unsupported);
         }
         let theme = match theme {
-            Some(access)
-                if access.capability == Capability::UiTheme
-                    && access.requester == Requester::User
+            None => None,
+            Some(a)
+                if a.capability == Capability::UiTheme
+                    && a.requester == Requester::User
                     && manifest.theme.is_some() =>
             {
-                Some(self.bind(index, access)?)
+                Some(self.bind(index, a)?)
             }
             Some(_) => return Err(ErrorCode::Denied),
-            None => None,
         };
         Ok(Configuration {
             registration: self.registration.clone(),
@@ -347,12 +347,9 @@ impl Session {
             }
             return Err(error);
         }
-        if call.deadline.is_expired() {
+        if let Err(error) = call.check_live() {
             call.cancel.cancel();
-            return Err(ErrorCode::Timeout);
-        }
-        if call.cancel.is_cancelled() || call.worker.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
+            return Err(error);
         }
         pending.ok_or(ErrorCode::StaleHandle)?;
         if actual.outbound() {

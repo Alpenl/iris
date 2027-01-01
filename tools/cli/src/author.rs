@@ -9,8 +9,18 @@ use iris_api::v2::MESSAGE_LIMIT;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+fn diag(
+    file: &str,
+    field: &str,
+    code: &'static str,
+    reason: &'static str,
+    hint: &'static str,
+) -> Diagnostic {
+    Diagnostic::new(file, field, code, reason, hint)
+}
+
 fn unsupported() -> Diagnostic {
-    Diagnostic::new(
+    diag(
         "input",
         "$",
         "IRIS-PLUGIN-004",
@@ -20,7 +30,7 @@ fn unsupported() -> Diagnostic {
 }
 
 fn pin_error(name: &str) -> Diagnostic {
-    Diagnostic::new(
+    diag(
         name,
         "toolchain",
         "IRIS-PLUGIN-002",
@@ -68,10 +78,7 @@ impl Source {
         } else {
             starter::PROJECTS
                 .into_iter()
-                .find(|candidate| {
-                    path.file_name()
-                        .is_some_and(|file| file == candidate.source().0)
-                })
+                .find(|c| path.file_name().is_some_and(|f| f == c.source().0))
                 .ok_or_else(unsupported)?
         };
         if kind.requires_pins() {
@@ -97,6 +104,11 @@ impl Source {
             .unwrap_or(self.kind.source().0)
     }
 
+    fn utf8<'a>(&self, data: &'a [u8]) -> Result<&'a str, Diagnostic> {
+        std::str::from_utf8(data)
+            .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))
+    }
+
     pub(super) fn validate(
         &self,
         data: &[u8],
@@ -115,9 +127,9 @@ impl Source {
                 return Ok(("script_declaration", Value::Null));
             }
         } else if self.kind == Template::Ts {
-            samples::typescript_header(data).map_err(|mut error| {
-                error.file = self.name().into();
-                error
+            samples::typescript_header(data).map_err(|mut err| {
+                err.file = self.name().into();
+                err
             })?;
         }
         let verified = verify::script(
@@ -149,15 +161,15 @@ impl Source {
                     Mode::Check,
                     Some(&mut display),
                 )?;
-                let Some(js_source) = display.script_source else {
-                    return Err(Diagnostic::new(
+                let js_source = display.script_source.ok_or_else(|| {
+                    diag(
                         self.name(),
                         "entry",
                         "IRIS-PLUGIN-004",
                         "expected a script entry plugin.js",
                         "Declare \"entry\": \"plugin.js\" in plugin.json.",
-                    ));
-                };
+                    )
+                })?;
                 Ok(PreparedScript {
                     scope,
                     manifest,
@@ -166,13 +178,11 @@ impl Source {
             }
             Template::Js | Template::Counter => {
                 let (header, module) = samples::javascript_checked(self.name(), data)?;
-                let scope = if let Some(tool) = tool {
-                    verify::script(tool, self.name(), self.kind, data, true)?.scope
-                } else {
-                    "script_declaration"
+                let scope = match tool {
+                    Some(t) => verify::script(t, self.name(), self.kind, data, true)?.scope,
+                    None => "script_declaration",
                 };
-                let text = std::str::from_utf8(data)
-                    .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
+                let text = self.utf8(data)?;
                 let manifest = samples::synthesize_manifest(
                     self.name(),
                     Some(&header),
@@ -189,16 +199,14 @@ impl Source {
             }
             Template::Ts | Template::Jsx | Template::Tsx => {
                 let (header, default_id, default_name) = if self.kind == Template::Ts {
-                    let h = samples::typescript_header(data).map_err(|mut error| {
-                        error.file = self.name().into();
-                        error
+                    let h = samples::typescript_header(data).map_err(|mut err| {
+                        err.file = self.name().into();
+                        err
                     })?;
                     (Some(h), "demo.script", "Script")
                 } else {
-                    let raw = std::str::from_utf8(data)
-                        .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
                     (
-                        samples::optional_header(self.name(), raw)?,
+                        samples::optional_header(self.name(), self.utf8(data)?)?,
                         "demo.panel",
                         "Controls",
                     )
@@ -211,7 +219,7 @@ impl Source {
                     true,
                 )?;
                 let js_source = verified.compiled_js.ok_or_else(|| {
-                    Diagnostic::new(
+                    diag(
                         self.name(),
                         "source",
                         "IRIS-PLUGIN-003",
@@ -245,12 +253,11 @@ impl Source {
         declaration: &Value,
     ) -> Result<&'static str, Diagnostic> {
         let file = self.name();
+        let fmt_err = |code, reason, hint| diag(file, "format", code, reason, hint);
         tool.stage(data)?;
         let output = tool.format()?;
         if !output.success || output.stdout.is_empty() || output.stdout.len() > MESSAGE_LIMIT {
-            return Err(Diagnostic::new(
-                file,
-                "format",
+            return Err(fmt_err(
                 "IRIS-PLUGIN-003",
                 "formatting failed or exceeded the size limit",
                 "Check the source syntax and size.",
@@ -261,23 +268,12 @@ impl Source {
             return Ok("format_unchanged");
         }
         if !write {
-            let offset = data
-                .iter()
-                .zip(&formatted)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let prefix = &data[..offset];
-            let mut issue = Diagnostic::new(
-                file,
-                "format",
+            let mut issue = fmt_err(
                 "IRIS-PLUGIN-003",
                 "formatting differs",
                 "Review the source and explicitly pass fmt --write to apply.",
             );
-            issue.position = Some(Position {
-                line: prefix.iter().filter(|&&b| b == b'\n').count() + 1,
-                column: prefix.iter().rev().take_while(|&&b| b != b'\n').count() + 1,
-            });
+            issue.position = Some(diff_position(data, &formatted));
             return Err(issue);
         }
         self.validate_format(data, &formatted, declaration, Some(tool))?;
@@ -285,9 +281,7 @@ impl Source {
             starter::pin_check(&self.root).map_err(pin_error)?;
         }
         starter::replace(&self.path, data, &formatted).map_err(|_| {
-            Diagnostic::new(
-                file,
-                "format",
+            fmt_err(
                 "IRIS-PLUGIN-004",
                 "write refused, source changed or unavailable",
                 "Confirm the path and permissions. Recheck the current file before retrying.",
@@ -303,8 +297,6 @@ impl Source {
         declaration: &Value,
         tool: Option<&Deno>,
     ) -> Result<(), Diagnostic> {
-        // Compare the full validated JSON, not a reserialized Manifest that
-        // could normalize away an explicit selector or permission change.
         let (_, after) = self.validate(formatted, Mode::Check, tool)?;
         fn first_line(bytes: &[u8]) -> Option<&str> {
             std::str::from_utf8(bytes)
@@ -312,22 +304,18 @@ impl Source {
                 .and_then(|s| s.lines().next())
                 .map(|line| line.trim_end_matches('\r'))
         }
+        let (old_first, new_first) = (first_line(data), first_line(formatted));
         let unchanged = match self.kind {
-            Template::Ts | Template::Js | Template::Counter => {
-                first_line(data) == first_line(formatted)
-            }
+            Template::Ts | Template::Js | Template::Counter => old_first == new_first,
             Template::Config => declaration == &after,
             Template::Jsx | Template::Tsx => {
-                let (old_first, new_first) = (first_line(data), first_line(formatted));
-                let has_header =
-                    |line: Option<&str>| line.is_some_and(|l| l.starts_with(input::PREFIX));
-                let header_ok =
-                    (!has_header(old_first) && !has_header(new_first)) || old_first == new_first;
-                declaration == &after && header_ok
+                let has_hdr = |l: Option<&str>| l.is_some_and(|s| s.starts_with(input::PREFIX));
+                declaration == &after
+                    && ((!has_hdr(old_first) && !has_hdr(new_first)) || old_first == new_first)
             }
         };
         if !unchanged {
-            return Err(Diagnostic::new(
+            return Err(diag(
                 self.name(),
                 "format",
                 "IRIS-PLUGIN-003",
@@ -388,6 +376,27 @@ pub fn execute(request: &Request) -> Result<(&'static str, Value), Diagnostic> {
         Ok((scope, declaration))
     } else {
         source.validate(&data, request.mode, tool.as_ref())
+    }
+}
+
+pub(crate) fn diff_position(data: &[u8], formatted: &[u8]) -> Position {
+    let mut offset = data
+        .iter()
+        .zip(formatted)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while offset > 0 && offset < data.len() && (data[offset] & 0xC0) == 0x80 {
+        offset -= 1;
+    }
+    let prefix = &data[..offset];
+    let line_start = prefix
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_slice = &prefix[line_start..];
+    Position {
+        line: prefix.iter().filter(|&&b| b == b'\n').count() + 1,
+        column: std::str::from_utf8(line_slice).map_or(line_slice.len(), |s| s.chars().count()) + 1,
     }
 }
 

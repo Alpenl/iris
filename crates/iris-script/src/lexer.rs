@@ -1,150 +1,58 @@
 //! UTF-8 ES JavaScript lexer with parser-driven regex and template continuation scanning.
-use crate::error::{ScriptError, SourceSpan};
-use std::sync::Arc;
+use crate::{
+    ast::JsStr,
+    error::{ScriptError, SourceSpan},
+};
+use std::{collections::HashSet, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TokenKind {
-    Eof,
-    Ident(Arc<str>),
-    Number(f64),
-    Str(Arc<str>),
-    TemplateNoSub(String),
-    TemplateHead(String),
-    TemplateMiddle(String),
-    TemplateTail(String),
-    Regex(Box<(String, String)>),
-    // Keywords
-    KwAsync,
-    KwAwait,
-    KwBreak,
-    KwCase,
-    KwCatch,
-    KwConst,
-    KwContinue,
-    KwDebugger,
-    KwDefault,
-    KwDelete,
-    KwDo,
-    KwElse,
-    KwExport,
-    KwFalse,
-    KwFinally,
-    KwFor,
-    KwFunction,
-    KwIf,
-    KwImport,
-    KwIn,
-    KwInstanceof,
-    KwLet,
-    KwNew,
-    KwNull,
-    KwReturn,
-    KwSwitch,
-    KwThis,
-    KwThrow,
-    KwTrue,
-    KwTry,
-    KwTypeof,
-    KwVar,
-    KwVoid,
-    KwWhile,
-    KwWith,
-    // Punctuators
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    Dot,
-    DotDotDot,
-    Semicolon,
-    Comma,
-    Colon,
-    Question,
-    QuestionDot,
-    QuestionQuestion,
-    QuestionQuestionEq,
-    Arrow,
-    Plus,
-    PlusPlus,
-    PlusEq,
-    Minus,
-    MinusMinus,
-    MinusEq,
-    Star,
-    StarStar,
-    StarEq,
-    StarStarEq,
-    Slash,
-    SlashEq,
-    Percent,
-    PercentEq,
-    Amp,
-    AmpAmp,
-    AmpEq,
-    AmpAmpEq,
-    Pipe,
-    PipePipe,
-    PipeEq,
-    PipePipeEq,
-    Caret,
-    CaretEq,
-    Tilde,
-    Bang,
-    BangEq,
-    BangEqEq,
-    Eq,
-    EqEq,
-    EqEqEq,
-    Lt,
-    LtEq,
-    LtLt,
-    LtLtEq,
-    Gt,
-    GtEq,
-    GtGt,
-    GtGtEq,
-    GtGtGt,
-    GtGtGtEq,
+#[derive(Clone, Copy)]
+pub(crate) struct LexerCursor {
+    pos: usize,
+    line: usize,
+    col: usize,
 }
 
-macro_rules! for_each_keyword {
-    ($cb:ident) => {
-        $cb!(
-            "async" => KwAsync, "await" => KwAwait, "break" => KwBreak, "case" => KwCase,
-            "catch" => KwCatch, "const" => KwConst, "continue" => KwContinue,
-            "debugger" => KwDebugger, "default" => KwDefault, "delete" => KwDelete,
-            "do" => KwDo, "else" => KwElse, "export" => KwExport, "false" => KwFalse,
-            "finally" => KwFinally, "for" => KwFor, "function" => KwFunction, "if" => KwIf,
-            "import" => KwImport, "in" => KwIn, "instanceof" => KwInstanceof, "let" => KwLet,
-            "new" => KwNew, "null" => KwNull, "return" => KwReturn, "switch" => KwSwitch,
-            "this" => KwThis, "throw" => KwThrow, "true" => KwTrue, "try" => KwTry,
-            "typeof" => KwTypeof, "var" => KwVar, "void" => KwVoid, "while" => KwWhile,
-            "with" => KwWith
-        );
-    };
-}
-
-macro_rules! keyword_str_match {
-    ($($s:literal => $v:ident),*) => {
+macro_rules! define_tokens {
+    (keywords: { $($ks:literal => $kv:ident),* $(,)? }, punct: { $($pv:ident),* $(,)? }) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub(crate) enum TokenKind {
+            Eof, Ident(Arc<str>), Number(f64), Str(JsStr),
+            TemplateNoSub(String), TemplateHead(String), TemplateMiddle(String), TemplateTail(String),
+            Regex(Box<(String, String)>),
+            $($kv,)* $($pv,)*
+        }
         impl TokenKind {
             pub(crate) const fn as_keyword_str(&self) -> Option<&'static str> {
-                Some(match self {
-                    $(Self::$v => $s,)*
-                    _ => return None,
-                })
+                Some(match self { $(Self::$kv => $ks,)* _ => return None })
             }
             fn from_keyword(text: &str) -> Option<Self> {
-                Some(match text {
-                    $($s => Self::$v,)*
-                    _ => return None,
-                })
+                Some(match text { $($ks => Self::$kv,)* _ => return None })
             }
         }
     };
 }
-for_each_keyword!(keyword_str_match);
+
+define_tokens! {
+    keywords: {
+        "async" => KwAsync, "await" => KwAwait, "break" => KwBreak, "case" => KwCase,
+        "catch" => KwCatch, "const" => KwConst, "continue" => KwContinue, "debugger" => KwDebugger,
+        "default" => KwDefault, "delete" => KwDelete, "do" => KwDo, "else" => KwElse,
+        "export" => KwExport, "false" => KwFalse, "finally" => KwFinally, "for" => KwFor,
+        "function" => KwFunction, "if" => KwIf, "import" => KwImport, "in" => KwIn,
+        "instanceof" => KwInstanceof, "let" => KwLet, "new" => KwNew, "null" => KwNull,
+        "return" => KwReturn, "switch" => KwSwitch, "this" => KwThis, "throw" => KwThrow,
+        "true" => KwTrue, "try" => KwTry, "typeof" => KwTypeof, "var" => KwVar,
+        "void" => KwVoid, "while" => KwWhile, "with" => KwWith,
+    },
+    punct: {
+        LParen, RParen, LBrace, RBrace, LBracket, RBracket, Dot, DotDotDot, Semicolon, Comma, Colon,
+        Question, QuestionDot, QuestionQuestion, QuestionQuestionEq, Arrow, Plus, PlusPlus, PlusEq,
+        Minus, MinusMinus, MinusEq, Star, StarStar, StarEq, StarStarEq, Slash, SlashEq,
+        Percent, PercentEq, Amp, AmpAmp, AmpEq, AmpAmpEq, Pipe, PipePipe, PipeEq, PipePipeEq,
+        Caret, CaretEq, Tilde, Bang, BangEq, BangEqEq, Eq, EqEq, EqEqEq,
+        Lt, LtEq, LtLt, LtLtEq, Gt, GtEq, GtGt, GtGtEq, GtGtGt, GtGtGtEq,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Token {
@@ -154,13 +62,13 @@ pub(crate) struct Token {
     pub had_newline_before: bool,
 }
 
-#[derive(Clone)]
 pub(crate) struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     line: usize,
     col: usize,
+    ident_pool: HashSet<Arc<str>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -171,7 +79,33 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            ident_pool: HashSet::with_capacity(64),
         }
+    }
+
+    #[inline]
+    pub(crate) fn cursor(&self) -> LexerCursor {
+        LexerCursor {
+            pos: self.pos,
+            line: self.line,
+            col: self.col,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_cursor(&mut self, c: LexerCursor) {
+        self.pos = c.pos;
+        self.line = c.line;
+        self.col = c.col;
+    }
+
+    pub(crate) fn intern_ident(&mut self, text: &str) -> Arc<str> {
+        if let Some(existing) = self.ident_pool.get(text) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(text);
+        self.ident_pool.insert(Arc::clone(&arc));
+        arc
     }
 
     pub(crate) fn span(&self) -> SourceSpan {
@@ -467,11 +401,11 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == quote {
-                let s: Arc<str> = if out.is_empty() {
-                    Arc::from(&self.src[seg_start..self.pos])
+                let s = if out.is_empty() {
+                    JsStr::from_str(&self.src[seg_start..self.pos])
                 } else {
                     out.push_str(&self.src[seg_start..self.pos]);
-                    Arc::from(out)
+                    JsStr::from_string(out)
                 };
                 self.advance_ascii(1);
                 return Ok(TokenKind::Str(s));
@@ -505,7 +439,7 @@ impl<'a> Lexer<'a> {
             'f' => out.push('\u{000C}'),
             'v' => out.push('\u{000B}'),
             '0' => out.push('\0'),
-            '\n' | '\r' => {}
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => {}
             'x' => out.push(char::from_u32(self.scan_hex_digits(2, span)?).unwrap()),
             'u' if self.peek_byte(0) == Some(b'{') => {
                 self.advance_ascii(1);
@@ -543,7 +477,7 @@ impl<'a> Lexer<'a> {
                     && self.starts_with("\\u")
                     && self.bytes.len() >= self.pos + 6
                 {
-                    let saved = self.clone();
+                    let saved = self.cursor();
                     self.advance_ascii(2);
                     if let Ok(low) = self.scan_hex_digits(4, span)
                         && (0xDC00..=0xDFFF).contains(&low)
@@ -553,7 +487,7 @@ impl<'a> Lexer<'a> {
                         out.push(c);
                         return Ok(());
                     }
-                    *self = saved;
+                    self.set_cursor(saved);
                 }
                 out.push(
                     char::from_u32(code)
@@ -579,19 +513,50 @@ impl<'a> Lexer<'a> {
         Ok(val)
     }
 
-    fn scan_decimal_digits(&mut self, has_underscore: &mut bool) -> bool {
+    fn scan_digits_with_sep(
+        &mut self,
+        radix: u32,
+        has_underscore: &mut bool,
+        span: SourceSpan,
+    ) -> Result<bool, ScriptError> {
         let mut saw_digit = false;
+        let mut prev_sep = false;
         while let Some(b) = self.peek_byte(0) {
-            if b.is_ascii_digit() {
+            if (b as char).is_digit(radix) {
                 saw_digit = true;
+                prev_sep = false;
+                self.advance_ascii(1);
             } else if b == b'_' {
+                if !saw_digit || prev_sep {
+                    return Err(ScriptError::syntax(
+                        "invalid numeric separator placement",
+                        span,
+                    ));
+                }
                 *has_underscore = true;
+                prev_sep = true;
+                self.advance_ascii(1);
             } else {
                 break;
             }
-            self.advance_ascii(1);
         }
-        saw_digit
+        if prev_sep {
+            return Err(ScriptError::syntax(
+                "trailing numeric separator is not allowed",
+                span,
+            ));
+        }
+        Ok(saw_digit)
+    }
+
+    fn reject_trailing_ident_after_number(&self, span: SourceSpan) -> Result<(), ScriptError> {
+        if self.peek_char().is_some_and(is_ident_start) {
+            return Err(ScriptError::syntax(
+                "identifier immediately after numeric literal",
+                span,
+            ));
+        }
+        Ok(())
     }
 
     fn scan_number(&mut self, span: SourceSpan) -> Result<TokenKind, ScriptError> {
@@ -603,23 +568,24 @@ impl<'a> Lexer<'a> {
         }
         let start = self.pos;
         let mut has_underscore = false;
-        self.scan_decimal_digits(&mut has_underscore);
+        self.scan_digits_with_sep(10, &mut has_underscore, span)?;
         if self.peek_byte(0) == Some(b'.') && !self.starts_with("..") {
             self.advance_ascii(1);
-            self.scan_decimal_digits(&mut has_underscore);
+            self.scan_digits_with_sep(10, &mut has_underscore, span)?;
         }
         if matches!(self.peek_byte(0), Some(b'e' | b'E')) {
             self.advance_ascii(1);
             if matches!(self.peek_byte(0), Some(b'+' | b'-')) {
                 self.advance_ascii(1);
             }
-            if !self.scan_decimal_digits(&mut has_underscore) {
+            if !self.scan_digits_with_sep(10, &mut has_underscore, span)? {
                 return Err(ScriptError::syntax(
                     "missing exponent digits in number literal",
                     span,
                 ));
             }
         }
+        self.reject_trailing_ident_after_number(span)?;
         let raw = &self.src[start..self.pos];
         let value = if !has_underscore {
             raw.parse::<f64>()
@@ -634,27 +600,27 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_radix_int(&mut self, radix: u32, span: SourceSpan) -> Result<TokenKind, ScriptError> {
-        let mut buf = String::new();
-        while let Some(b) = self.peek_byte(0) {
-            if (b as char).is_digit(radix) {
-                buf.push(b as char);
-                self.advance_ascii(1);
-            } else if b == b'_' {
-                self.advance_ascii(1);
-            } else {
-                break;
-            }
-        }
-        if buf.is_empty() {
+        let start = self.pos;
+        let mut has_underscore = false;
+        if !self.scan_digits_with_sep(radix, &mut has_underscore, span)? {
             return Err(ScriptError::syntax(
                 "missing digits after radix prefix",
                 span,
             ));
         }
-        let val = u64::from_str_radix(&buf, radix)
+        self.reject_trailing_ident_after_number(span)?;
+        let raw = &self.src[start..self.pos];
+        let clean;
+        let digits = if has_underscore {
+            clean = raw.chars().filter(|&c| c != '_').collect::<String>();
+            clean.as_str()
+        } else {
+            raw
+        };
+        let val = u64::from_str_radix(digits, radix)
             .map(|v| v as f64)
             .unwrap_or_else(|_| {
-                buf.chars().fold(0f64, |acc, c| {
+                digits.chars().fold(0f64, |acc, c| {
                     acc * (radix as f64) + f64::from(c.to_digit(radix).unwrap())
                 })
             });
@@ -677,7 +643,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let text = &self.src[start..self.pos];
-        TokenKind::from_keyword(text).unwrap_or_else(|| TokenKind::Ident(Arc::from(text)))
+        TokenKind::from_keyword(text).unwrap_or_else(|| TokenKind::Ident(self.intern_ident(text)))
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<bool, ScriptError> {

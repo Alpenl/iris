@@ -127,41 +127,53 @@ pub(crate) fn is_allowed_script_capability(cap: Capability) -> bool {
     )
 }
 
-pub(crate) fn capability_name(cap: Capability) -> &'static str {
-    match cap {
-        Capability::ReadState => "read_state",
-        Capability::ControlPlayback => "control_playback",
-        Capability::MediaSource => "media_source",
-        Capability::UrlResolver => "url_resolver",
-        Capability::MediaEnhance => "media_enhance",
-        Capability::Annotations => "annotations",
-        Capability::Secrets => "secrets",
-        Capability::Notifications => "notifications",
-        Capability::UiSidebar => "ui_sidebar",
-        Capability::UiDockPanel => "ui_dock_panel",
-        Capability::UiTextChanges => "ui_text_changes",
-        Capability::InsertVideoFrame => "insert_video_frame",
-        Capability::ReadSubtitleCue => "read_subtitle_cue",
-        Capability::TranscribeAudio => "transcribe_audio",
-        Capability::ReadMediaAudio => "read_media_audio",
-        Capability::ReadLocalFiles => "read_local_files",
-        Capability::ReadSelectedResource => "read_selected_resource",
-        Capability::UiStatus => "ui_status",
-        Capability::UiOverlay => "ui_overlay",
-        Capability::UiToolbar => "ui_toolbar",
-        Capability::UiModal => "ui_modal",
-        Capability::UiTheme => "ui_theme",
-        Capability::NetHttp => "net_http",
-        Capability::UploadSelection => "upload_selection",
-        Capability::NetWs => "net_ws",
-        Capability::NetTcp => "net_tcp",
-        Capability::ReadChapters => "read_chapters",
-        Capability::SubtitleTranslate => "subtitle_translate",
-    }
+macro_rules! capabilities {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        pub(crate) fn capability_name(cap: Capability) -> &'static str {
+            match cap {
+                $(Capability::$variant => $name,)*
+            }
+        }
+
+        #[inline]
+        pub(crate) fn parse_capability(name: &str) -> Option<Capability> {
+            match name {
+                $($name => Some(Capability::$variant),)*
+                _ => None,
+            }
+        }
+    };
 }
 
-pub(crate) fn parse_capability(name: &str) -> Option<Capability> {
-    serde_json::from_value(Value::String(name.to_owned())).ok()
+capabilities! {
+    ReadState => "read_state",
+    ControlPlayback => "control_playback",
+    MediaSource => "media_source",
+    UrlResolver => "url_resolver",
+    MediaEnhance => "media_enhance",
+    Annotations => "annotations",
+    Secrets => "secrets",
+    Notifications => "notifications",
+    UiSidebar => "ui_sidebar",
+    UiDockPanel => "ui_dock_panel",
+    UiTextChanges => "ui_text_changes",
+    InsertVideoFrame => "insert_video_frame",
+    ReadSubtitleCue => "read_subtitle_cue",
+    TranscribeAudio => "transcribe_audio",
+    ReadMediaAudio => "read_media_audio",
+    ReadLocalFiles => "read_local_files",
+    ReadSelectedResource => "read_selected_resource",
+    UiStatus => "ui_status",
+    UiOverlay => "ui_overlay",
+    UiToolbar => "ui_toolbar",
+    UiModal => "ui_modal",
+    UiTheme => "ui_theme",
+    NetHttp => "net_http",
+    UploadSelection => "upload_selection",
+    NetWs => "net_ws",
+    NetTcp => "net_tcp",
+    ReadChapters => "read_chapters",
+    SubtitleTranslate => "subtitle_translate",
 }
 
 fn script_error(file: &str, field: &str, reason: &'static str, hint: &'static str) -> Diagnostic {
@@ -231,14 +243,19 @@ pub(crate) fn compile_static(file: &str, text: &str) -> Result<CompiledModule, D
 }
 
 fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diagnostic> {
-    let err = |field, reason, hint| script_error(file, field, reason, hint);
-    if raw.len() + input::PREFIX.len() > 1024 {
-        return Err(err(
-            "@iris",
-            "oversized sample header",
-            "Keep the first line within 1024 bytes.",
-        ));
-    }
+    let ensure = |ok: bool, field, reason, hint| {
+        if ok {
+            Ok(())
+        } else {
+            Err(script_error(file, field, reason, hint))
+        }
+    };
+    ensure(
+        raw.len() + input::PREFIX.len() <= 1024,
+        "@iris",
+        "oversized sample header",
+        "Keep the first line within 1024 bytes.",
+    )?;
     let data = raw.as_bytes();
     let header: ScriptHeader = json::parse(file, data)
         .and_then(|wire| json::typed(file, "@iris", data, &wire))
@@ -248,98 +265,83 @@ fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diag
             }
             issue
         })?;
-    if !is_valid_id(&header.id) || is_reserved_official_id(&header.id) {
-        return Err(err(
-            "id",
-            "invalid or reserved script identifier",
-            "Use a non-official plugin ID.",
-        ));
-    }
-    if header
-        .name
-        .as_deref()
-        .is_some_and(|n| n.trim().is_empty() || validate_single_line(n, 256).is_err())
-    {
-        return Err(err(
-            "name",
-            "invalid script display name",
-            "Use a non-empty single-line display name within 256 bytes.",
-        ));
-    }
-    if header.version.as_deref().is_some_and(|v| {
-        !matches!(
-            ApiVersion::parse(v),
-            Some(ApiVersion {
-                major: 0,
-                minor: 0,
-                ..
-            })
-        )
-    }) {
-        return Err(err(
-            "version",
-            "script packages require a strict 0.0.x version",
-            "Use a 0.0.x version such as 0.0.1.",
-        ));
-    }
-    if header
-        .when
-        .as_deref()
-        .is_some_and(|w| w.trim().is_empty() || validate_single_line(w, 64).is_err())
-    {
-        return Err(err(
-            "when",
-            "invalid activation condition",
-            "Use a non-empty single-line activation key such as media.active.",
-        ));
-    }
+    ensure(
+        is_valid_id(&header.id) && !is_reserved_official_id(&header.id),
+        "id",
+        "invalid or reserved script identifier",
+        "Use a non-official plugin ID.",
+    )?;
+    ensure(
+        header
+            .name
+            .as_deref()
+            .is_none_or(|n| !n.trim().is_empty() && validate_single_line(n, 256).is_ok()),
+        "name",
+        "invalid script display name",
+        "Use a non-empty single-line display name within 256 bytes.",
+    )?;
+    ensure(
+        header.version.as_deref().is_none_or(|v| {
+            matches!(
+                ApiVersion::parse(v),
+                Some(ApiVersion {
+                    major: 0,
+                    minor: 0,
+                    ..
+                })
+            )
+        }),
+        "version",
+        "script packages require a strict 0.0.x version",
+        "Use a 0.0.x version such as 0.0.1.",
+    )?;
+    ensure(
+        header
+            .when
+            .as_deref()
+            .is_none_or(|w| !w.trim().is_empty() && validate_single_line(w, 64).is_ok()),
+        "when",
+        "invalid activation condition",
+        "Use a non-empty single-line activation key such as media.active.",
+    )?;
     if let Some(perms) = &header.permissions {
         let mut seen = BTreeSet::new();
-        if perms
-            .iter()
-            .any(|&cap| !seen.insert(cap) || !is_allowed_script_capability(cap))
-        {
-            return Err(err(
-                "permissions",
-                "duplicate or disallowed script header permission",
-                "Declare unique local script permissions only.",
-            ));
-        }
+        ensure(
+            perms
+                .iter()
+                .all(|&cap| seen.insert(cap) && is_allowed_script_capability(cap)),
+            "permissions",
+            "duplicate or disallowed script header permission",
+            "Declare unique local script permissions only.",
+        )?;
     }
     if let Some(contributes) = &header.contributes {
         let mut ids = BTreeSet::new();
         match contributes {
-            Contribution::Commands(list)
-                if list.is_empty() || list.iter().any(|id| !is_valid_id(id) || !ids.insert(id)) =>
-            {
-                return Err(err(
-                    "contributes.commands",
-                    "invalid or duplicate command",
-                    "Declare distinct command IDs.",
-                ));
-            }
-            Contribution::Viewers(list)
-                if list.is_empty()
-                    || list.iter().any(|v| {
+            Contribution::Commands(list) => ensure(
+                !list.is_empty() && list.iter().all(|id| is_valid_id(id) && ids.insert(id)),
+                "contributes.commands",
+                "invalid or duplicate command",
+                "Declare distinct command IDs.",
+            )?,
+            Contribution::Viewers(list) => ensure(
+                !list.is_empty()
+                    && list.iter().all(|v| {
                         let mut exts = BTreeSet::new();
-                        !is_valid_id(&v.id)
-                            || !ids.insert(&v.id)
-                            || v.intents.as_slice() != ["view"]
-                            || v.extensions.is_empty()
-                            || v.extensions.iter().any(|ext| {
-                                ext.is_empty()
-                                    || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                                    || !exts.insert(ext.to_ascii_lowercase())
+                        is_valid_id(&v.id)
+                            && ids.insert(&v.id)
+                            && v.intents.as_slice() == ["view"]
+                            && !v.extensions.is_empty()
+                            && v.extensions.iter().all(|ext| {
+                                !ext.is_empty()
+                                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                                    && exts.insert(ext.to_ascii_lowercase())
                             })
-                    }) =>
-            {
-                return Err(err(
-                    "contributes.viewers",
-                    "invalid or duplicate viewer declaration",
-                    "Use distinct viewer IDs, local extensions and the view intent.",
-                ));
-            }
-            _ => (),
+                    }),
+                "contributes.viewers",
+                "invalid or duplicate viewer declaration",
+                "Use distinct viewer IDs, local extensions and the view intent.",
+            )?,
         }
     }
     Ok(header)
@@ -438,6 +440,53 @@ pub(super) fn javascript(bytes: &[u8]) -> Result<&'static str, Diagnostic> {
     Ok("script_declaration")
 }
 
+/// Strip `//` and `/* ... */` JS comments while preserving `'...'`, `"..."`, and `` `...` `` literals.
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&src[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push(' ');
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 /// Statically determine the minimal V2 capabilities for a script source without executing it.
 pub(crate) fn infer_permissions(
     header: Option<&ScriptHeader>,
@@ -447,9 +496,13 @@ pub(crate) fn infer_permissions(
     if let Some(explicit) = header.and_then(|h| h.permissions.as_ref()) {
         return explicit.clone();
     }
+    let clean = strip_js_comments(js_source);
     let mut caps = BTreeSet::new();
-    let has_str =
-        |s: &str| js_source.contains(&format!("\"{s}\"")) || js_source.contains(&format!("'{s}'"));
+    let has_str = |s: &str| {
+        clean.contains(&format!("\"{s}\""))
+            || clean.contains(&format!("'{s}'"))
+            || clean.contains(&format!("`{s}`"))
+    };
     if has_str("bookmark.add") {
         caps.insert(Capability::Annotations);
     }
@@ -464,12 +517,12 @@ pub(crate) fn infer_permissions(
     {
         caps.insert(Capability::ControlPlayback);
     }
-    if js_source.contains(".toast(") {
+    if clean.contains(".toast(") {
         caps.insert(Capability::Notifications);
     }
     if [".media.get(", ".media.set(", ".media.update("]
         .into_iter()
-        .any(|p| js_source.contains(p))
+        .any(|p| clean.contains(p))
     {
         caps.insert(Capability::ReadState);
     }

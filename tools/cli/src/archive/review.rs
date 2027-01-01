@@ -58,12 +58,13 @@ fn comparison(previous: &Checked, candidate: &Checked) -> Result<Value, Diagnost
             "Select two archives of the same plugin. Check the publisher separately.",
         ));
     }
-    let before = permissions(old);
-    let after = permissions(new);
-    let from = contributions(old);
-    let to = contributions(new);
-    let mut changed = Vec::new();
-    let mut added = Vec::new();
+    let (before, after, from, to) = (
+        permissions(old),
+        permissions(new),
+        contributions(old),
+        contributions(new),
+    );
+    let (mut changed, mut added) = (Vec::new(), Vec::new());
     for (name, value) in &to {
         match from.get(name) {
             None => added.push(name),
@@ -71,11 +72,8 @@ fn comparison(previous: &Checked, candidate: &Checked) -> Result<Value, Diagnost
             Some(_) => (),
         }
     }
-    let removed = from
-        .keys()
-        .filter(|name| !to.contains_key(*name))
-        .collect::<Vec<_>>();
-    let scopes = [
+    let removed: Vec<_> = from.keys().filter(|n| !to.contains_key(*n)).collect();
+    let scopes: Vec<_> = [
         "entry",
         "network",
         "local_files",
@@ -87,8 +85,8 @@ fn comparison(previous: &Checked, candidate: &Checked) -> Result<Value, Diagnost
         "sensitive_keys",
     ]
     .into_iter()
-    .filter(|field| old[*field] != new[*field])
-    .collect::<Vec<_>>();
+    .filter(|f| old[*f] != new[*f])
+    .collect();
     let prior_api = old["api_version"].as_str().unwrap_or_default();
     let supported =
         iris_api::check_api_compatibility(new["api_version"].as_str(), prior_api).is_compatible();

@@ -117,17 +117,13 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
     } else {
         author::execute(&request).map(|(scope, declaration)| {
             let mut report = json!({
-                "ok": true,
-                "api_version": PLUGIN_API_VERSION,
-                "scope": scope,
-                "runtime_executed": false,
-                "diagnostics": []
+                "ok": true, "api_version": PLUGIN_API_VERSION, "scope": scope,
+                "runtime_executed": false, "diagnostics": []
             });
             package::mark_viewer(&mut report, &declaration);
             if request.mode == Mode::Reference {
                 report["experimental"] = json!(true);
                 report["publishable"] = json!(false);
-                report["runtime_executed"] = json!(false);
                 report["grants"] = json!([]);
             }
             report
@@ -135,14 +131,9 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
     };
     match result {
         Ok(report) => (0, report),
-        Err(diagnostic) => (
+        Err(diag) => (
             1,
-            json!({
-                "ok": false,
-                "api_version": PLUGIN_API_VERSION,
-                "runtime_executed": false,
-                "diagnostics": [diagnostic]
-            }),
+            json!({"ok": false, "api_version": PLUGIN_API_VERSION, "runtime_executed": false, "diagnostics": [diag]}),
         ),
     }
 }
@@ -161,9 +152,10 @@ fn main() -> ExitCode {
     }
     let (status, report) = execute(args);
     if writeln!(std::io::stdout().lock(), "{report}").is_err() {
-        return ExitCode::FAILURE;
+        ExitCode::FAILURE
+    } else {
+        ExitCode::from(status)
     }
-    ExitCode::from(status)
 }
 
 #[cfg(test)]

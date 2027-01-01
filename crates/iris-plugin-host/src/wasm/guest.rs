@@ -182,18 +182,19 @@ impl Guest {
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or(ErrorCode::Unsupported)?;
-        let abi = instance
-            .get_typed_func::<(), i32>(&mut store, "iris_abi_version")
-            .map_err(|_| ErrorCode::Unsupported)?;
-        let alloc = instance
-            .get_typed_func(&mut store, "iris_alloc")
-            .map_err(|_| ErrorCode::Unsupported)?;
-        let dealloc = instance
-            .get_typed_func(&mut store, "iris_dealloc")
-            .map_err(|_| ErrorCode::Unsupported)?;
-        let event = instance
-            .get_typed_func(&mut store, "iris_on_event")
-            .map_err(|_| ErrorCode::Unsupported)?;
+        macro_rules! func {
+            ($name:literal) => {
+                instance
+                    .get_typed_func(&mut store, $name)
+                    .map_err(|_| ErrorCode::Unsupported)?
+            };
+        }
+        let abi: TypedFunc<(), i32> = func!("iris_abi_version");
+        let (alloc, dealloc, event) = (
+            func!("iris_alloc"),
+            func!("iris_dealloc"),
+            func!("iris_on_event"),
+        );
         if abi.call(&mut store, ()).map_err(|err| trap(&store, err))? != ABI_VERSION as i32 {
             return Err(ErrorCode::Unsupported);
         }

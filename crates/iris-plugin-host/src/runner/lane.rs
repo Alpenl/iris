@@ -531,22 +531,30 @@ impl Clock {
             initial_media,
         };
         match std::mem::replace(&mut job.action, ScriptAction::RenderPanel) {
-            ScriptAction::Command { entry } => {
-                let res = script.run_command(package, store, trust, &ctx, entry);
-                self.finish_script(&job, package, (None, None), res, false, |s, r| {
+            ScriptAction::Command { entry } => self.finish_script(
+                &job,
+                package,
+                (None, None),
+                script.run_command(package, store, trust, &ctx, entry),
+                false,
+                |s, r| {
                     if let ReplySlot::ScriptCommand(tx) = s {
                         let _ = tx.try_send(r);
                     }
-                })
-            }
-            ScriptAction::RenderPanel => {
-                let res = script.render_panel(package, store, trust, &ctx);
-                self.finish_script(&job, package, (None, None), res, true, |s, r| {
+                },
+            ),
+            ScriptAction::RenderPanel => self.finish_script(
+                &job,
+                package,
+                (None, None),
+                script.render_panel(package, store, trust, &ctx),
+                true,
+                |s, r| {
                     if let ReplySlot::ScriptPanel(tx) = s {
                         let _ = tx.try_send(r);
                     }
-                })
-            }
+                },
+            ),
             ScriptAction::InvokeCallback { token, callback_id } => {
                 let res = script.invoke_callback(package, store, trust, &ctx, &token, callback_id);
                 self.finish_script(&job, package, (Some(token), None), res, false, |s, r| {
@@ -558,21 +566,18 @@ impl Clock {
             ScriptAction::Viewer {
                 reader,
                 input_token,
-            } => {
-                let res = script.open_viewer(package, store, trust, &ctx, reader);
-                self.finish_script(
-                    &job,
-                    package,
-                    (None, Some(input_token)),
-                    res,
-                    false,
-                    |s, r| {
-                        if let ReplySlot::ScriptViewer(tx) = s {
-                            let _ = tx.try_send(r);
-                        }
-                    },
-                )
-            }
+            } => self.finish_script(
+                &job,
+                package,
+                (None, Some(input_token)),
+                script.open_viewer(package, store, trust, &ctx, reader),
+                false,
+                |s, r| {
+                    if let ReplySlot::ScriptViewer(tx) = s {
+                        let _ = tx.try_send(r);
+                    }
+                },
+            ),
         }
     }
 }
