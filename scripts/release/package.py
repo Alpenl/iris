@@ -1390,6 +1390,10 @@ def release_build_command(target, prefix, env, *, native=False, next_dev=None):
             raise ValueError("macOS release builds require a verified media SDK prefix")
         # Header padding is required for install_name_tool to rewrite load commands.
         env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
+        if next_dev is not None:
+            # Dev omits debug info. Apple ld derives LC_UUID before rustc's
+            # strip step, so exclude native objects' absolute OSO paths at link time.
+            env["RUSTFLAGS"] += " -C link-arg=-Wl,-S"
     elif target in LINUX_RUST_TARGETS.values():
         # Linux GNU ld / lld does not accept macOS ld64's -headerpad_max_install_names.
         env.pop("RUSTFLAGS", None)

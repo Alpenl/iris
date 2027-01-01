@@ -1011,6 +1011,9 @@ class DevPackageTests(_Fixture):
                 self.assertIn(f"--remap-path-prefix={directory}={stable}", flags)
             if self.target.startswith("macos-"):
                 self.assertIn("link-arg=-Wl,-headerpad_max_install_names", flags)
+                self.assertIn("link-arg=-Wl,-S", flags)
+            else:
+                self.assertNotIn("link-arg=-Wl,-S", flags)
             if self.target.startswith("windows-"):
                 self.assertIn("target-feature=+crt-static", flags)
                 self.assertIn("link-arg=/PDBALTPATH:%_PDB%", flags)

@@ -279,6 +279,7 @@ class RebuildTests(unittest.TestCase):
             self.assertNotIn("RUSTFLAGS", env)
         else:
             self.assertIn("headerpad_max_install_names", env["RUSTFLAGS"])
+            self.assertNotIn("link-arg=-Wl,-S", env["RUSTFLAGS"])
             self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
         output = self.out / "target" / triple / "release"
         output.mkdir(parents=True)
