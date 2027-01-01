@@ -1,5 +1,8 @@
 //! Cross-platform private per-job IPC channel between host and PDF worker.
-//! Unix uses an anonymous `UnixStream::pair()` with bounded timeouts;
+//! Unix uses two separate anonymous `UnixStream::pair()` channels (stdin and
+//! stdout) with bounded timeouts so `shutdown_write()` closes the dedicated
+//! stdin writer instead of half-closing a shared socket (which hits a Darwin
+//! `AF_UNIX` `shutdown(SHUT_WR)` lost-wakeup race against concurrent `read()`);
 //! Windows uses an overlapped single-instance outbound pipe for `stdin`
 //! (preventing deadlocks on stalled writes) plus a non-inheritable anonymous
 //! pipe with `PeekNamedPipe` for `stdout`.
@@ -11,47 +14,66 @@ mod imp {
     use super::*;
     use std::{
         io::{Read, Write},
-        net::Shutdown,
         os::unix::net::UnixStream,
     };
 
-    pub(crate) struct WorkerEndpoint(UnixStream);
+    pub(crate) struct WorkerEndpoint {
+        pub(super) stdin: UnixStream,
+        pub(super) stdout: UnixStream,
+    }
 
     impl WorkerEndpoint {
         pub(crate) fn into_stdio(self) -> io::Result<(std::process::Stdio, std::process::Stdio)> {
             use std::os::fd::OwnedFd;
-            let read_end = self.0.try_clone()?;
             Ok((
-                std::process::Stdio::from(OwnedFd::from(read_end)),
-                std::process::Stdio::from(OwnedFd::from(self.0)),
+                std::process::Stdio::from(OwnedFd::from(self.stdin)),
+                std::process::Stdio::from(OwnedFd::from(self.stdout)),
             ))
         }
     }
 
-    pub(in crate::platform::pdf) struct WorkerChannel(UnixStream);
+    pub(in crate::platform::pdf) struct WorkerChannel {
+        stdin_write: Option<UnixStream>,
+        stdout_read: Option<UnixStream>,
+    }
 
     impl WorkerChannel {
         pub(in crate::platform::pdf) fn pair(poll: Duration) -> io::Result<(Self, WorkerEndpoint)> {
-            let (parent, child) = UnixStream::pair()?;
-            parent.set_read_timeout(Some(poll))?;
-            parent.set_write_timeout(Some(poll))?;
-            Ok((Self(parent), WorkerEndpoint(child)))
+            let (stdin_write, stdin) = UnixStream::pair()?;
+            let (stdout_read, stdout) = UnixStream::pair()?;
+            stdin_write.set_write_timeout(Some(poll))?;
+            stdout_read.set_read_timeout(Some(poll))?;
+            Ok((
+                Self {
+                    stdin_write: Some(stdin_write),
+                    stdout_read: Some(stdout_read),
+                },
+                WorkerEndpoint { stdin, stdout },
+            ))
         }
 
         pub(in crate::platform::pdf) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
+            match self.stdout_read.as_mut() {
+                Some(stream) => stream.read(buf),
+                None => Ok(0),
+            }
         }
 
         pub(in crate::platform::pdf) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.write(buf)
+            match self.stdin_write.as_mut() {
+                Some(stream) => stream.write(buf),
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
         }
 
         pub(in crate::platform::pdf) fn shutdown_write(&mut self) -> io::Result<()> {
-            self.0.shutdown(Shutdown::Write)
+            self.stdin_write = None;
+            Ok(())
         }
 
         pub(in crate::platform::pdf) fn shutdown_both(&mut self) {
-            let _ = self.0.shutdown(Shutdown::Both);
+            self.stdin_write = None;
+            self.stdout_read = None;
         }
     }
 }
@@ -378,3 +400,69 @@ mod imp {
 pub(crate) use imp::OwnedHandle;
 pub(in crate::platform::pdf) use imp::WorkerChannel;
 pub(crate) use imp::WorkerEndpoint;
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_write_delivers_eof_reliably_after_large_writes() {
+        use super::*;
+        use std::io::{Read, Write};
+
+        let payload = vec![0x5Au8; 256 * 1024];
+        for _ in 0..32 {
+            let (mut host, endpoint) = WorkerChannel::pair(Duration::from_millis(15)).unwrap();
+            let (mut child_in, mut child_out) = (endpoint.stdin, endpoint.stdout);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut rem = payload.len();
+                    let mut buf = [0u8; 8192];
+                    while rem > 0 {
+                        let n = child_in.read(&mut buf[..rem.min(8192)]).unwrap();
+                        assert!(n > 0, "unexpected early EOF with {rem} bytes left");
+                        rem -= n;
+                    }
+                    assert_eq!(child_in.read(&mut [0u8; 1]).unwrap(), 0);
+                    child_out.write_all(b"OK").unwrap();
+                });
+                let mut off = 0;
+                while off < payload.len() {
+                    match host.write(&payload[off..]) {
+                        Ok(n) => off += n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => panic!("write failed: {e}"),
+                    }
+                }
+                host.shutdown_write().unwrap();
+                let mut reply = [0u8; 2];
+                let mut got = 0;
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while got < 2 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for child reply after shutdown_write"
+                    );
+                    match host.read(&mut reply[got..]) {
+                        Ok(0) => panic!("unexpected EOF before reply"),
+                        Ok(n) => got += n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => panic!("read failed: {e}"),
+                    }
+                }
+                assert_eq!(&reply, b"OK");
+            });
+        }
+    }
+}

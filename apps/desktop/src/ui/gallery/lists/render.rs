@@ -1,5 +1,9 @@
 use super::*;
-use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use crate::ui::gallery::panel::{
+    ListOptionSpec, bind_page_scroll, empty_list_view, listbox_frame, listbox_option,
+    subview_footer_bar, subview_status_bar,
+};
+use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph};
 use gpui::FontWeight;
 use std::ops::Range;
 
@@ -152,8 +156,6 @@ impl View {
         let list_focused = self.focus.is_focused(window);
         let node = self.mount.option_node(index);
         let click = self.mount.clone();
-        let select = click.clone();
-        let weak = cx.weak_entity();
         let row_body = match &self.page {
             Page::Catalog(items) => {
                 let item = items.get(index)?;
@@ -236,62 +238,42 @@ impl View {
             Page::Catalog(_) => None,
         };
         Some(
-            div()
-                .id(("playlist-option", node))
-                .accessibility_id(format!("playlist-item-{index}"))
-                .role(Role::ListBoxOption)
-                .aria_label(label)
-                .aria_selected(selected)
-                .aria_position_in_set(index)
-                .aria_size_of_set(self.count())
-                .when(selected && list_focused, |el| el.aria_active_descendant())
-                .relative()
-                .flex()
-                .items_center()
-                .px(px(10.))
-                .h(px(ROW_HEIGHT))
-                .w_full()
-                .rounded(t.r_sm)
-                .overflow_hidden()
-                .cursor_pointer()
-                .when(selected, |el| {
-                    el.bg(t.selected)
-                        .text_color(t.text)
-                        .when(list_focused && window.last_input_was_keyboard(), |el| {
-                            el.child(kit::kb_focus_ring_overlay(t))
-                        })
-                })
-                .when(!selected, |el| {
-                    el.text_color(t.text_muted)
-                        .hover(move |s| s.bg(t.hover).text_color(t.text))
-                })
-                .active(move |s| s.bg(t.selected))
-                .child(row_body)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.select_playlist_row(&click, index, node, window, cx)
-                }))
-                .when_some(row_ctx, |el, (session, media, can_up, can_down)| {
-                    el.on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            let path = view.playlist_row_path(session, media);
-                            view.open_playlist_row_menu(
-                                index,
-                                path,
-                                (can_up, can_down),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    )
-                })
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.select_playlist_row(&select, index, node, window, cx)
-                    });
-                }),
+            listbox_option(
+                ListOptionSpec {
+                    id: ("playlist-option", node),
+                    a11y_id: format!("playlist-item-{index}"),
+                    aria_label: label,
+                    index,
+                    size: self.count(),
+                    selected,
+                    list_focused,
+                    height: ROW_HEIGHT,
+                    unselected_color: t.text_muted,
+                },
+                t,
+                window,
+                cx,
+                move |view, window, cx| view.select_playlist_row(&click, index, node, window, cx),
+            )
+            .items_center()
+            .child(row_body)
+            .when_some(row_ctx, |el, (session, media, can_up, can_down)| {
+                el.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        let path = view.playlist_row_path(session, media);
+                        view.open_playlist_row_menu(
+                            index,
+                            path,
+                            (can_up, can_down),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+            }),
         )
     }
 
@@ -305,63 +287,28 @@ impl View {
                 "Arrow keys select. Enter opens or plays. Esc goes back.",
             )
         };
-        let mut list = div()
-            .id(&self.focus)
-            .track_focus(&self.focus)
-            .accessibility_id("playlist-rows")
-            .role(Role::ListBox)
-            .aria_orientation(Orientation::Vertical)
-            .aria_size_of_set(self.count())
-            .aria_label(match &self.page {
+        let list = listbox_frame(
+            &self.focus,
+            "playlist-rows",
+            match &self.page {
                 Page::Catalog(_) => a.label("播放列表", "Playlists"),
                 Page::List(_) => a.label("列表项目", "Playlist items"),
-            })
-            .aria_description(description)
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(rgba(0))
-            .focus_visible(move |el| el.border_color(t.accent));
+            },
+            self.count(),
+            t,
+        )
+        .aria_description(description);
         if self.count() == 0 {
-            return list.flex().items_center().justify_center().child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .py(px(12.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(kit::icons::render(
-                        Glyph::Layers,
-                        IconSize::Lg,
-                        t.text_faint,
-                        t,
-                    ))
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(t.text_sm)
-                            .text_color(t.text_dim)
-                            .child(description),
-                    ),
-            );
+            return list
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(empty_list_view(Glyph::Layers, description, t));
         }
-        for (action, key) in [
-            (AccessibleAction::ScrollUp, "pageup"),
-            (AccessibleAction::ScrollDown, "pagedown"),
-        ] {
-            let weak = cx.weak_entity();
-            let mount = self.mount.clone();
-            list = list.on_a11y_action(action, move |_, window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.move_playlist_cursor(&mount, key, window, cx)
-                });
-            });
-        }
+        let scroll_mount = self.mount.clone();
+        let list = bind_page_scroll(list, cx, move |view, key, window, cx| {
+            view.move_playlist_cursor(&scroll_mount, key, window, cx)
+        });
         let mount = self.mount.clone();
         list.child(
             uniform_list(
@@ -610,35 +557,10 @@ impl View {
                 "Arrows select. Enter opens or plays.",
             )
         };
-        body = body.child(
-            div()
-                .id("playlist-status")
-                .role(Role::Status)
-                .aria_label(help)
-                .flex_none()
-                .w_full()
-                .px(px(10.))
-                .py(px(5.))
-                .bg(t.bg)
-                .border_t_1()
-                .border_color(t.line)
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(help),
-        );
+        body = body.child(subview_status_bar("playlist-status", help, t));
 
-        let footer = div()
-            .flex_none()
-            .w_full()
-            .px(px(8.))
-            .py(px(6.))
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .bg(t.bg)
-            .border_t_1()
-            .border_color(t.line)
-            .children(self.buttons.iter().map(|&(action, ref focus)| {
+        let footer =
+            subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
                 let (id, text, label) = if self.review.is_some() && action == Button::Back {
                     (
                         "cancel-file",

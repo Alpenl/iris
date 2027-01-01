@@ -1,4 +1,8 @@
 use super::*;
+use crate::ui::gallery::panel::{
+    ListOptionSpec, bind_page_scroll, empty_list_view, listbox_frame, listbox_option,
+    subview_footer_bar, subview_status_bar,
+};
 use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
 use gpui::FontWeight;
 use std::ops::Range;
@@ -177,89 +181,68 @@ impl Collection {
         let list_focused = self.focus.is_focused(window);
         let node = self.mount.option_node(index);
         let click = self.mount.clone();
-        let select = click.clone();
-        let weak = cx.weak_entity();
         Some(
-            div()
-                .id(("library-record", node))
-                .accessibility_id(format!("library-item-{}", row.target.key.content.0))
-                .role(Role::ListBoxOption)
-                .aria_label(format!("{aria_title} · {dir}"))
-                .aria_selected(selected)
-                .aria_position_in_set(index)
-                .aria_size_of_set(self.visible.len())
-                .when(selected && list_focused, |el| el.aria_active_descendant())
-                .relative()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(2.))
-                .h(px(ROW_HEIGHT))
-                .pl(px(10.))
-                .pr(px(10.))
-                .w_full()
-                .rounded(t.r_sm)
-                .overflow_hidden()
-                .cursor_pointer()
-                .when(selected, |el| {
-                    el.bg(t.selected)
-                        .text_color(t.text)
-                        .when(list_focused && window.last_input_was_keyboard(), |el| {
-                            el.child(kit::kb_focus_ring_overlay(t))
-                        })
-                })
-                .when(!selected, |el| {
-                    el.text_color(if row.available {
+            listbox_option(
+                ListOptionSpec {
+                    id: ("library-record", node),
+                    a11y_id: format!("library-item-{}", row.target.key.content.0),
+                    aria_label: format!("{aria_title} · {dir}"),
+                    index,
+                    size: self.visible.len(),
+                    selected,
+                    list_focused,
+                    height: ROW_HEIGHT,
+                    unselected_color: if row.available {
                         t.text_muted
                     } else {
                         t.text_dim
-                    })
-                    .hover(move |s| s.bg(t.hover).text_color(t.text))
-                })
-                .active(move |s| s.bg(t.selected))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(
-                            kit::ellipsis_text(file_name)
-                                .flex_1()
-                                .text_size(t.text_sm)
-                                .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
-                        )
-                        .when(row.favorite, |el| {
-                            el.child(kit::icons::render_px(Glyph::StarFill, px(11.), t.accent))
-                        })
-                        .when(row.bookmarked, |el| {
-                            el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
-                        })
-                        .when(!row.available, |el| {
-                            el.child(kit::facts(
-                                vec![(a.label("失联", "Offline").into(), true)],
-                                t,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .font_family(t.font_mono)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .truncate()
-                        .child(dir),
-                )
-                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    },
+                },
+                t,
+                window,
+                cx,
+                move |desktop, window, cx| {
                     desktop.collection_select(&click, index, Some(node), window, cx)
-                }))
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = weak.update(cx, |desktop, cx| {
-                        desktop.collection_select(&select, index, Some(node), window, cx)
-                    });
-                }),
+                },
+            )
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        kit::ellipsis_text(file_name)
+                            .flex_1()
+                            .text_size(t.text_sm)
+                            .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
+                    )
+                    .when(row.favorite, |el| {
+                        el.child(kit::icons::render_px(Glyph::StarFill, px(11.), t.accent))
+                    })
+                    .when(row.bookmarked, |el| {
+                        el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
+                    })
+                    .when(!row.available, |el| {
+                        el.child(kit::facts(
+                            vec![(a.label("失联", "Offline").into(), true)],
+                            t,
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .truncate()
+                    .child(dir),
+            ),
         )
     }
 
@@ -280,64 +263,29 @@ impl Collection {
                 "Arrows select. Space toggles favorites. Enter plays or locates a file. Esc returns.",
             )
         };
-        let mut options = div()
-            .id(&self.focus)
-            .track_focus(&self.focus)
-            .accessibility_id("library-records")
-            .role(Role::ListBox)
-            .aria_label(format!(
+        let options = listbox_frame(
+            &self.focus,
+            "library-records",
+            format!(
                 "{} · {}",
                 a.label("本地资料库", "Local library"),
                 self.scope.label(a)
-            ))
-            .aria_orientation(Orientation::Vertical)
-            .aria_size_of_set(self.visible.len())
-            .aria_description(keys)
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(rgba(0))
-            .focus_visible(move |el| el.border_color(t.accent));
+            ),
+            self.visible.len(),
+            t,
+        )
+        .aria_description(keys);
         if self.visible.is_empty() {
-            return options.flex().items_center().justify_center().child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .py(px(12.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(kit::icons::render(
-                        Glyph::Star,
-                        IconSize::Lg,
-                        t.text_faint,
-                        t,
-                    ))
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(t.text_sm)
-                            .text_color(t.text_dim)
-                            .child(keys),
-                    ),
-            );
+            return options
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(empty_list_view(Glyph::Star, keys, t));
         }
-        for (action, key) in [
-            (AccessibleAction::ScrollUp, "pageup"),
-            (AccessibleAction::ScrollDown, "pagedown"),
-        ] {
-            let weak = cx.weak_entity();
-            let mount = self.mount.clone();
-            options = options.on_a11y_action(action, move |_, window, cx| {
-                let _ = weak.update(cx, |desktop, cx| {
-                    desktop.collection_move(&mount, key, window, cx)
-                });
-            });
-        }
+        let scroll_mount = self.mount.clone();
+        let options = bind_page_scroll(options, cx, move |desktop, key, window, cx| {
+            desktop.collection_move(&scroll_mount, key, window, cx)
+        });
         let mount = self.mount.clone();
         options.child(
             uniform_list(
@@ -621,36 +569,11 @@ impl Collection {
             )
         };
         if self.decision.is_none() {
-            body = body.child(
-                div()
-                    .id("library-status")
-                    .role(Role::Status)
-                    .aria_label(message)
-                    .flex_none()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .bg(t.bg)
-                    .border_t_1()
-                    .border_color(t.line)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(message),
-            );
+            body = body.child(subview_status_bar("library-status", message, t));
         }
 
-        let footer = div()
-            .flex_none()
-            .w_full()
-            .px(px(8.))
-            .py(px(6.))
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .bg(t.bg)
-            .border_t_1()
-            .border_color(t.line)
-            .children(self.buttons.iter().map(|&(action, ref focus)| {
+        let footer =
+            subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
                 let (id, caption, label) = self.labels(action, a);
                 let spoken = if action == LibraryAction::Filter {
                     format!("{label} · {caption}")

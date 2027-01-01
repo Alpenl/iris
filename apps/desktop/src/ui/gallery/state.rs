@@ -155,9 +155,12 @@ struct Anchor {
 #[derive(Default)]
 pub struct Rows {
     source: Vec<Row>,
+    id_index: HashMap<u64, usize>,
+    slots_sorted: bool,
     visible: Vec<usize>,
     pub filter: Filter,
     pub source_has_photos: bool,
+    source_has_non_photos: bool,
     pub has_photos: bool,
     pub has_covers: bool,
     pub photo_count: usize,
@@ -166,6 +169,9 @@ pub struct Rows {
     wanted: Option<u64>,
     pub cursor: Option<usize>,
     target: Option<usize>,
+    target_row: Option<usize>,
+    mark_ids: Option<HashSet<u64>>,
+    query_ids: Option<HashSet<u64>>,
     anchors: [Option<Anchor>; 3],
     pub moved: bool,
 }
@@ -213,8 +219,7 @@ impl Rows {
 
     /// Both kinds are present, or a filter already hides one of them.
     pub fn filterable(&self) -> bool {
-        self.filter != Filter::All
-            || self.source_has_photos && self.source.iter().any(|row| !row.photo)
+        self.filter != Filter::All || (self.source_has_photos && self.source_has_non_photos)
     }
 
     pub fn height(&self) -> f32 {
@@ -236,11 +241,19 @@ impl Rows {
         start..start + count
     }
 
+    fn source_slot_pos(&self, slot: usize) -> Option<usize> {
+        if self.slots_sorted {
+            let idx = self.source.partition_point(|row| row.slot < slot);
+            (self.source.get(idx).is_some_and(|row| row.slot == slot)).then_some(idx)
+        } else {
+            self.source.iter().position(|row| row.slot == slot)
+        }
+    }
+
     pub fn photo_at_slot(&self, slot: usize) -> Option<Row> {
-        self.visible
-            .iter()
-            .map(|&i| self.source[i])
-            .find(|row| row.photo && row.slot == slot)
+        let source_idx = self.source_slot_pos(slot)?;
+        let row = self.source[source_idx];
+        (row.photo && self.visible.binary_search(&source_idx).is_ok()).then_some(row)
     }
 
     pub fn target(&self) -> Option<usize> {
@@ -248,10 +261,7 @@ impl Rows {
     }
 
     pub fn target_row(&self) -> Option<usize> {
-        let slot = self.target?;
-        self.visible
-            .iter()
-            .position(|&index| self.source[index].slot == slot)
+        self.target_row
     }
 
     pub fn select(&mut self, index: usize) -> bool {
@@ -274,21 +284,29 @@ impl Rows {
     /// A different cursor is a browsing choice, not a transport command.
     pub fn follow(&mut self, slot: Option<usize>) -> bool {
         let was_following = self
-            .source
-            .iter()
-            .any(|row| Some(row.slot) == self.target && Some(row.id) == self.wanted);
-        let Some(new) = self.source.iter().position(|row| Some(row.slot) == slot) else {
+            .wanted
+            .and_then(|id| self.id_index.get(&id).copied())
+            .is_some_and(|i| Some(self.source[i].slot) == self.target);
+        let Some(new) = slot.and_then(|s| self.source_slot_pos(s)) else {
             self.target = None;
+            self.target_row = None;
             return false;
         };
         self.target = slot;
+        self.target_row = if self.slots_sorted {
+            self.visible.binary_search(&new).ok()
+        } else {
+            self.visible
+                .iter()
+                .position(|&i| Some(self.source[i].slot) == slot)
+        };
         if !was_following {
             return false;
         }
         // Keep tracking hidden items too. The visible cursor can stay put
         // until a matching item arrives or the user makes another choice.
         self.wanted = Some(self.source[new].id);
-        if let Ok(index) = self.visible.binary_search(&new) {
+        if let Some(index) = self.target_row {
             return self.select(index);
         }
         false
@@ -304,7 +322,7 @@ impl Rows {
     }
 
     fn closest(&self, id: u64) -> Option<usize> {
-        let original = self.source.iter().position(|row| row.id == id)?;
+        let original = *self.id_index.get(&id)?;
         match self.visible.binary_search(&original) {
             Ok(at) => Some(at),
             Err(_) if self.visible.is_empty() => None,
@@ -342,27 +360,44 @@ impl Rows {
         order.retain(|slot| slots.contains(slot));
     }
 
-    fn project(&mut self, matching: Option<&HashSet<u64>>) {
-        self.visible = self
-            .source
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| {
-                let visible = match self.filter {
-                    Filter::All => true,
-                    Filter::Media => !row.photo,
-                    Filter::Photos => row.photo && matching.is_none_or(|ids| ids.contains(&row.id)),
-                };
-                visible.then_some(i)
-            })
-            .collect();
-        self.photo_count = self
-            .visible
-            .iter()
-            .filter(|&&i| self.source[i].photo)
-            .count();
-        self.has_photos = self.photo_count > 0;
-        self.has_covers = self.visible.iter().any(|&i| self.source[i].pictured());
+    fn project(&mut self) {
+        self.visible.clear();
+        let mut photo_count = 0usize;
+        let mut has_covers = false;
+        let mut target_row = None;
+        for (i, row) in self.source.iter().enumerate() {
+            let kind_ok = match self.filter {
+                Filter::All => true,
+                Filter::Media => !row.photo,
+                Filter::Photos => {
+                    row.photo
+                        && self
+                            .mark_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&row.id))
+                }
+            };
+            if kind_ok
+                && self
+                    .query_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&row.id))
+            {
+                let vis_idx = self.visible.len();
+                self.visible.push(i);
+                if row.photo {
+                    photo_count += 1;
+                }
+                has_covers |= row.pictured();
+                if target_row.is_none() && Some(row.slot) == self.target {
+                    target_row = Some(vis_idx);
+                }
+            }
+        }
+        self.photo_count = photo_count;
+        self.has_photos = photo_count > 0;
+        self.has_covers = has_covers;
+        self.target_row = target_row;
         self.cursor = self
             .wanted
             .and_then(|id| self.closest(id))
@@ -370,12 +405,14 @@ impl Rows {
     }
 
     pub fn filter_to(&mut self, next: Filter, top: f32) -> f32 {
-        self.refine(next, top, None)
+        self.mark_ids = None;
+        self.refine(next, top)
     }
 
     pub fn filter_query(&mut self, matching: Option<&HashSet<u64>>, top: f32) -> f32 {
         let anchor = self.anchor(top);
-        self.project(matching);
+        self.query_ids = matching.cloned();
+        self.project();
         self.position(anchor)
     }
 
@@ -384,16 +421,17 @@ impl Rows {
     }
 
     pub fn filter_marked(&mut self, matching: &HashSet<u64>, top: f32) -> f32 {
-        self.refine(Filter::Photos, top, Some(matching))
+        self.mark_ids = Some(matching.clone());
+        self.refine(Filter::Photos, top)
     }
 
-    fn refine(&mut self, next: Filter, top: f32, matching: Option<&HashSet<u64>>) -> f32 {
+    fn refine(&mut self, next: Filter, top: f32) -> f32 {
         let anchor = self.anchor(top);
         if anchor.is_some() {
             self.anchors[self.filter as usize] = anchor;
         }
         self.filter = next;
-        self.project(matching);
+        self.project();
         self.position(self.anchors[next as usize].or(anchor))
     }
 
@@ -412,23 +450,42 @@ impl Rows {
         same_source: bool,
         top: f32,
     ) -> Option<f32> {
-        let ids: HashSet<_> = next.iter().map(|row| row.id).collect();
-        if ids.len() != next.len() {
-            return None;
+        let mut id_index = HashMap::with_capacity(next.len());
+        let mut has_photos = false;
+        let mut has_non_photos = false;
+        let mut slots_sorted = true;
+        let mut prev_slot = 0usize;
+        let mut target_pos = None;
+        for (i, row) in next.iter().enumerate() {
+            if id_index.insert(row.id, i).is_some() {
+                return None;
+            }
+            if i > 0 && row.slot <= prev_slot {
+                slots_sorted = false;
+            }
+            prev_slot = row.slot;
+            if target_pos.is_none() && Some(row.slot) == target {
+                target_pos = Some(i);
+            }
+            if row.photo {
+                has_photos = true;
+            } else {
+                has_non_photos = true;
+            }
         }
-        self.target = target.filter(|slot| next.iter().any(|r| r.slot == *slot));
+        self.target = target_pos.and(target);
         self.moved = false;
         if same_source {
             self.anchors[self.filter as usize] = self.anchor(top);
             let survivor = |id| {
-                if ids.contains(&id) {
+                if id_index.contains_key(&id) {
                     return Some(id);
                 }
-                let old = self.source.iter().position(|r| r.id == id)?;
+                let old = *self.id_index.get(&id)?;
                 self.source[old + 1..]
                     .iter()
                     .chain(self.source[..old].iter().rev())
-                    .find(|r| ids.contains(&r.id))
+                    .find(|r| id_index.contains_key(&r.id))
                     .map(|r| r.id)
             };
             let wanted = self.wanted.and_then(survivor);
@@ -437,20 +494,23 @@ impl Rows {
             for (filter, anchor) in self.anchors.iter_mut().enumerate() {
                 if let Some(old) = *anchor {
                     *anchor = survivor(old.id).map(|id| Anchor { id, ..old });
-                    self.moved |= filter == self.filter as usize && !ids.contains(&old.id);
+                    self.moved |= filter == self.filter as usize && !id_index.contains_key(&old.id);
                 }
             }
         } else {
             self.anchors.fill(None);
-            self.wanted = next
-                .iter()
-                .find(|r| Some(r.slot) == self.target)
-                .or_else(|| next.first())
-                .map(|r| r.id);
+            self.wanted = target_pos
+                .map(|i| next[i].id)
+                .or_else(|| next.first().map(|r| r.id));
         }
-        self.source_has_photos = next.iter().any(|row| row.photo);
+        self.source_has_photos = has_photos;
+        self.source_has_non_photos = has_non_photos;
+        self.slots_sorted = slots_sorted;
         self.source = next;
-        self.project(None);
+        self.id_index = id_index;
+        self.mark_ids = None;
+        self.query_ids = None;
+        self.project();
         Some(self.position(self.anchors[self.filter as usize]))
     }
 }

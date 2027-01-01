@@ -273,7 +273,9 @@ impl Desktop {
             }
         }
         let controls = Controls::new(buttons, cx);
-        let panel = self.study.panel.as_mut().expect("mounted");
+        let Some(panel) = self.study.panel.as_mut() else {
+            return;
+        };
         panel.key = key;
         panel.controls = controls;
         let focus = if panel.editable(mode) {
@@ -339,6 +341,9 @@ impl Desktop {
                     all.insert(at, panel.field.read(cx).focus.clone());
                 }
                 let n = all.len();
+                if n == 0 {
+                    return;
+                }
                 let next = all
                     .iter()
                     .position(|h| h.is_focused(window))

@@ -501,6 +501,20 @@ fn install_pdf_viewer(
     Ok(store)
 }
 
+fn install_pdf_v1(
+    root: &Path,
+    trust: &LocalTrust,
+) -> std::result::Result<InstallStore, InstallError> {
+    install_pdf_viewer(
+        root,
+        trust,
+        "0.0.1",
+        PDF_VIEWER_V1,
+        PDF_VIEWER_V1_SHA,
+        &PDF_VIEWER_V1_SIG,
+    )
+}
+
 fn webdav_pdf_source(bytes: &[u8], revision: u64) -> ReadSource {
     ReadSource::from_bytes(
         ResourceId {
@@ -521,36 +535,22 @@ fn open_pdf_via_viewer(
     origin: Origin,
     window: u64,
 ) -> Result<(crate::ui::PluginLease, Arc<ReadSource>, u64, Instant)> {
-    let view = center.reserve_viewer(KEY).ok_or(CHANGED)?;
-    let expires = Instant::now() + Duration::from_secs(60);
-    let selection = origin.prepare(KEY.0, view)?.bind(
-        Scope::normal(KEY.0, window, view, 0),
-        expires,
-        &CancelToken::new(),
+    let (mut list, lease, displayed) = execution::tests::run_viewer_display(
+        center,
+        KEY,
+        origin,
+        window,
+        Instant::now() + Duration::from_secs(60),
+        |offers| {
+            assert_eq!(offers.len(), 1);
+            assert!(
+                offers[0]
+                    .viewer()
+                    .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+            );
+            Some(0)
+        },
     )?;
-    let mut list = Candidates::collect(center, KEY, selection)?;
-    assert_eq!(list.offers.len(), 1);
-    assert!(
-        list.offers[0]
-            .viewer()
-            .is_some_and(|spec| spec.matches(None, b"%PDF-"))
-    );
-    check_package(
-        list.current(center, KEY).ok_or(CHANGED)?,
-        list.selection.local(),
-        list.selection.input.token(),
-    )?;
-    list.checked = true;
-    let (lease, pending) = list.start(center, KEY, None)?;
-    let ready = futures::executor::block_on(pending.recv()).map_err(|_| CHANGED)?;
-    let displayed =
-        match center.finish_viewer(KEY, &lease, &list.offers[0], &list.selection.input, ready) {
-            Ok(page) => page,
-            Err(error) => {
-                center.release_activation(&lease.id);
-                return Err(error);
-            }
-        };
     assert!(matches!(displayed, ViewerResult::Display { .. }));
     let plugin_lease = center.take_pdf_lease(KEY, &lease, &list.offers[0])?;
     let size = list.selection.input.size();
@@ -561,6 +561,20 @@ fn open_pdf_via_viewer(
         list.selection.take_authorized_source().ok_or(CHANGED)?
     };
     Ok((plugin_lease, source, size, deadline))
+}
+
+fn collect_empty(center: &mut PluginCenter, origin: Origin, window: u64) -> &'static str {
+    let selected = execution::tests::bind_viewer_selection(
+        center,
+        KEY,
+        origin,
+        window,
+        Instant::now() + Duration::from_secs(30),
+    )
+    .unwrap();
+    let err = Candidates::collect(center, KEY, selected).err().unwrap();
+    assert_eq!(err, EMPTY);
+    err
 }
 
 #[test]
@@ -590,20 +604,7 @@ fn v01_zero_plugin_startup_refuses_local_extensionless_and_webdav_pdf_without_pd
             Origin::Authorized(webdav_pdf_source(&pdf, 1), "report.pdf".into()),
         ),
     ] {
-        let view = center.reserve_viewer(KEY).unwrap();
-        let selected = origin
-            .prepare(KEY.0, view)
-            .unwrap()
-            .bind(
-                Scope::normal(KEY.0, window, view, 0),
-                Instant::now() + Duration::from_secs(30),
-                &CancelToken::new(),
-            )
-            .unwrap();
-        assert_eq!(
-            Candidates::collect(&center, KEY, selected).err(),
-            Some(EMPTY)
-        );
+        collect_empty(&mut center, origin, window);
     }
 
     // Original files remain untouched on disk.
@@ -665,20 +666,11 @@ fn untrusted_unsigned_and_tampered_pdf_viewer_packages_are_rejected() {
 
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     scan(&mut center, &root);
-    let view = center.reserve_viewer(KEY).unwrap();
     let pdf = crate::platform::pdf::fixture::sample(2);
-    let selected = Origin::Authorized(webdav_pdf_source(&pdf, 1), "doc.pdf".into())
-        .prepare(KEY.0, view)
-        .unwrap()
-        .bind(
-            Scope::normal(KEY.0, 1, view, 0),
-            Instant::now() + Duration::from_secs(30),
-            &CancelToken::new(),
-        )
-        .unwrap();
-    assert_eq!(
-        Candidates::collect(&center, KEY, selected).err(),
-        Some(EMPTY)
+    collect_empty(
+        &mut center,
+        Origin::Authorized(webdav_pdf_source(&pdf, 1), "doc.pdf".into()),
+        1,
     );
     center.take_runner().shutdown().unwrap();
 }
@@ -686,13 +678,12 @@ fn untrusted_unsigned_and_tampered_pdf_viewer_packages_are_rejected() {
 #[test]
 fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_split_rotation_and_lifecycle()
  {
-    use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host};
+    use crate::platform::pdf::{fixture as pdf_fixture, host};
     use crate::ui::plugins::catalog::Change;
     use iris_app::{
         document::{DocumentError, DocumentView, PageTarget, PageText},
         resources::ReadPurpose,
     };
-    use iris_base::fs_util::new_file::content_sha256;
     use iris_plugin_host::{Capability, install::InstallError};
 
     let temp = tempfile::tempdir().unwrap();
@@ -709,71 +700,29 @@ fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_
 
     // Install third-party signed PDF viewer ("vendor.pdf-reader" != "studio.document-viewer").
     let trust = LocalTrust::default();
-    let store = install_pdf_viewer(
-        &root,
-        &trust,
-        "0.0.1",
-        PDF_VIEWER_V1,
-        PDF_VIEWER_V1_SHA,
-        &PDF_VIEWER_V1_SIG,
-    )
-    .unwrap();
+    let store = install_pdf_v1(&root, &trust).unwrap();
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
     scan(&mut center, &root);
 
     // Invalid payloads are rejected by magic / Wasm validation with zero PluginLease issued.
-    assert!(open_pdf_via_viewer(&mut center, Origin::Local(bad_pdf), 10).is_err());
-    assert!(open_pdf_via_viewer(&mut center, Origin::Local(bad_version), 11).is_err());
-    assert!(
-        open_pdf_via_viewer(
-            &mut center,
+    for (window, origin) in [
+        (10, Origin::Local(bad_pdf)),
+        (11, Origin::Local(bad_version)),
+        (
+            12,
             Origin::Authorized(
                 webdav_pdf_source(b"PK\x03\x04pptx-data", 1),
-                "deck.pptx".into()
+                "deck.pptx".into(),
             ),
-            12,
-        )
-        .is_err()
-    );
+        ),
+    ] {
+        assert!(open_pdf_via_viewer(&mut center, origin, window).is_err());
+    }
     assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
 
     // Optional live iris-pdf-worker verification (when worker binary is built).
-    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let mut cur = exe.parent()?;
-            for _ in 0..5 {
-                let candidate = cur.join(host::WORKER_NAME);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                cur = cur.parent()?;
-            }
-            None
-        });
-    let engine = worker_bin.filter(|p| p.is_file()).map(|worker| {
-        let stage = root.join("pdf-stage");
-        fs::create_dir(&stage).unwrap();
-        let fake_exe = stage.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-        let staged_worker = stage.join(host::WORKER_NAME);
-        fs::write(&fake_exe, b"host").unwrap();
-        fs::copy(&worker, &staged_worker).unwrap();
-        let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
-        fs::write(
-            stage.join(host::DIGEST_NAME),
-            format!("{digest}  {}\n", host::WORKER_NAME),
-        )
-        .unwrap();
-        let installed = host::verify_sibling(&fake_exe).expect("verified sibling pdf worker");
-        PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>)
-    });
-    if engine.is_none() {
-        assert!(
-            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
-            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker binary was not found"
-        );
-    }
+    let pdf_stage = crate::platform::pdf::test_pdf_engine_if_available();
+    let engine = pdf_stage.as_ref().map(|(_, engine, _)| engine.clone());
 
     // 1. Open local .pdf, extensionless %PDF-, and WebDAV .pdf through unified viewer flow
     //    and verify dual-window / split-pane pages 3 & 80, rotated page 2, and text extraction.
@@ -885,23 +834,19 @@ fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_
     scan(&mut center, &root);
     assert!(!center.viewer_lease_current(&lease));
     source.revoke_all();
-    assert_eq!(
-        open_pdf_via_viewer(&mut center, Origin::Local(local_pdf.clone()), 33).err(),
-        Some(EMPTY)
-    );
-    assert_eq!(
-        open_pdf_via_viewer(&mut center, Origin::Local(extensionless_pdf.clone()), 34).err(),
-        Some(EMPTY)
-    );
-    assert_eq!(
-        open_pdf_via_viewer(
-            &mut center,
-            Origin::Authorized(webdav_pdf_source(&pdf80, 3), "remote.pdf".into()),
+    for (window, origin) in [
+        (33, Origin::Local(local_pdf.clone())),
+        (34, Origin::Local(extensionless_pdf.clone())),
+        (
             35,
-        )
-        .err(),
-        Some(EMPTY)
-    );
+            Origin::Authorized(webdav_pdf_source(&pdf80, 3), "remote.pdf".into()),
+        ),
+    ] {
+        assert_eq!(
+            open_pdf_via_viewer(&mut center, origin, window).err(),
+            Some(EMPTY)
+        );
+    }
     let suspended = store.selected("vendor.pdf-reader").unwrap().unwrap();
     assert!(suspended.suspended());
     store.set_suspended(&suspended, false).unwrap();
@@ -924,32 +869,23 @@ fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_
     source.revoke_all();
     center_store.unwrap().uninstall(&selected).unwrap();
     scan(&mut center, &root);
-    assert_eq!(
-        open_pdf_via_viewer(&mut center, Origin::Local(local_pdf.clone()), 41).err(),
-        Some(EMPTY)
-    );
-    assert_eq!(
-        open_pdf_via_viewer(
-            &mut center,
-            Origin::Authorized(webdav_pdf_source(&pdf80, 4), "remote.pdf".into()),
+    for (window, origin) in [
+        (41, Origin::Local(local_pdf.clone())),
+        (
             42,
-        )
-        .err(),
-        Some(EMPTY)
-    );
+            Origin::Authorized(webdav_pdf_source(&pdf80, 4), "remote.pdf".into()),
+        ),
+    ] {
+        assert_eq!(
+            open_pdf_via_viewer(&mut center, origin, window).err(),
+            Some(EMPTY)
+        );
+    }
     assert_eq!(fs::read(&local_pdf).unwrap(), pdf80);
     assert_eq!(fs::read(&extensionless_pdf).unwrap(), pdf80);
 
     // Reinstall verified 0.0.1 restores PDF viewing.
-    install_pdf_viewer(
-        &root,
-        &trust,
-        "0.0.1",
-        PDF_VIEWER_V1,
-        PDF_VIEWER_V1_SHA,
-        &PDF_VIEWER_V1_SIG,
-    )
-    .unwrap();
+    install_pdf_v1(&root, &trust).unwrap();
     scan(&mut center, &root);
 
     // 6. Version Trust Revocation (0.0.1) kills active lease immediately, persists across
@@ -968,14 +904,7 @@ fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_
         Some(EMPTY)
     );
     assert!(matches!(
-        install_pdf_viewer(
-            &root,
-            &trust,
-            "0.0.1",
-            PDF_VIEWER_V1,
-            PDF_VIEWER_V1_SHA,
-            &PDF_VIEWER_V1_SIG,
-        ),
+        install_pdf_v1(&root, &trust),
         Err(InstallError::Revoked)
     ));
     // Verify revocation persists across a fresh LocalTrust restart.
@@ -987,11 +916,12 @@ fn verified_third_party_pdf_viewer_plugin_end_to_end_local_extensionless_webdav_
     ));
 
     // Installing non-revoked signed 0.0.2 restores local, extensionless, and WebDAV PDF viewing.
+    let v2 = pdf_viewer_v2();
     install_pdf_viewer(
         &root,
         &trust,
         "0.0.2",
-        PDF_VIEWER_V2,
+        &v2,
         PDF_VIEWER_V2_SHA,
         &PDF_VIEWER_V2_SIG,
     )
@@ -1038,33 +968,14 @@ fn direct_single_extensionless_pdf_open_refuses_without_plugins_and_opens_with_v
     // verified-viewer refusal notice and leaves the file untouched.
     let mut empty_center = PluginCenter::for_profile(ProfileMode::Normal);
     scan(&mut empty_center, &root);
-    let view = empty_center.reserve_viewer(KEY).unwrap();
-    let selected = Origin::Local(direct_path.clone())
-        .prepare(KEY.0, view)
-        .unwrap()
-        .bind(
-            Scope::normal(KEY.0, 70, view, 0),
-            Instant::now() + Duration::from_secs(30),
-            &CancelToken::new(),
-        )
-        .unwrap();
-    let err = Candidates::collect(&empty_center, KEY, selected).err();
-    assert_eq!(err, Some(EMPTY));
-    assert!(err.unwrap().contains("没有适用于此项的已核验查看器"));
+    let err = collect_empty(&mut empty_center, Origin::Local(direct_path.clone()), 70);
+    assert!(err.contains("没有适用于此项的已核验查看器"));
     empty_center.take_runner().shutdown().unwrap();
 
     // With a verified signed third-party PDF viewer installed, direct open of
     // the same extensionless `%PDF-` file opens cleanly and holds a live lease.
     let trust = LocalTrust::default();
-    install_pdf_viewer(
-        &root,
-        &trust,
-        "0.0.1",
-        PDF_VIEWER_V1,
-        PDF_VIEWER_V1_SHA,
-        &PDF_VIEWER_V1_SIG,
-    )
-    .unwrap();
+    install_pdf_v1(&root, &trust).unwrap();
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     scan(&mut center, &root);
     let (lease, source, size, _) =

@@ -108,15 +108,7 @@ fn encode_auth_payload(auth: &WebDavAuth) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[cfg(test)]
 pub(in crate::ui) struct Review {
-    pub folder: Folder,
-    destination: HttpDestination,
-    auth: WebDavAuth,
-}
-
-#[cfg(not(test))]
-pub(super) struct Review {
     pub folder: Folder,
     destination: HttpDestination,
     auth: WebDavAuth,
@@ -168,57 +160,53 @@ impl Review {
     }
 
     pub fn auth_label(&self, english: bool) -> &'static str {
-        match (&self.auth, english) {
-            (WebDavAuth::Anonymous, false) => "身份验证：匿名只读",
-            (WebDavAuth::Anonymous, true) => "Authentication: Anonymous read-only",
-            (WebDavAuth::Basic { .. }, false) => "身份验证：HTTP Basic（凭据已隐藏）",
-            (WebDavAuth::Basic { .. }, true) => "Authentication: HTTP Basic (credentials hidden)",
-            (WebDavAuth::Digest { .. }, false) => "身份验证：HTTP Digest（凭据已隐藏）",
-            (WebDavAuth::Digest { .. }, true) => "Authentication: HTTP Digest (credentials hidden)",
-            (WebDavAuth::Auto { .. }, false) => "身份验证：自动协商（优先 Digest，凭据已隐藏）",
-            (WebDavAuth::Auto { .. }, true) => {
-                "Authentication: Auto (Digest preferred, credentials hidden)"
-            }
-        }
+        let (zh, en) = match &self.auth {
+            WebDavAuth::Anonymous => ("身份验证：匿名只读", "Authentication: Anonymous read-only"),
+            WebDavAuth::Basic { .. } => (
+                "身份验证：HTTP Basic（凭据已隐藏）",
+                "Authentication: HTTP Basic (credentials hidden)",
+            ),
+            WebDavAuth::Digest { .. } => (
+                "身份验证：HTTP Digest（凭据已隐藏）",
+                "Authentication: HTTP Digest (credentials hidden)",
+            ),
+            WebDavAuth::Auto { .. } => (
+                "身份验证：自动协商（优先 Digest，凭据已隐藏）",
+                "Authentication: Auto (Digest preferred, credentials hidden)",
+            ),
+        };
+        if english { en } else { zh }
     }
 
     pub fn warning(&self, english: bool) -> &'static str {
-        if self.auth.is_authenticated() {
-            return match (self.destination, english) {
-                (HttpDestination::Public, false) => {
-                    "此地址只允许连接到公网 HTTPS 服务。凭据仅发送至此来源，不随重定向转发。"
-                }
-                (HttpDestination::Public, true) => {
-                    "This address may connect only to public HTTPS services. Credentials are sent only to this origin and never forwarded on redirect."
-                }
-                (_, false) if self.folder.url().scheme() == "http" => {
-                    "本地直连，HTTP 未加密。仅在可信网络中使用账号密码继续。"
-                }
-                (_, true) if self.folder.url().scheme() == "http" => {
-                    "Direct local HTTP connection (unencrypted). Use credentials only on a trusted network."
-                }
-                (_, false) => "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。凭据仅限本次会话。",
-                (_, true) => {
-                    "Connects directly to this local address and port; valid HTTPS certificate required. Credentials stay scoped to this session."
-                }
-            };
-        }
-        match (self.destination, english) {
-            (HttpDestination::Public, false) => "此地址只允许连接到公网 HTTPS 服务。",
-            (HttpDestination::Public, true) => {
-                "This address may connect only to public HTTPS services."
-            }
-            (_, false) if self.folder.url().scheme() == "http" => {
-                "本地直连，HTTP 未加密。仅在可信网络中继续。"
-            }
-            (_, true) if self.folder.url().scheme() == "http" => {
-                "Direct local HTTP connection (unencrypted). Continue only on a trusted network."
-            }
-            (_, false) => "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
-            (_, true) => {
-                "Connects directly to this local address and port; valid HTTPS certificate required."
-            }
-        }
+        let http = self.folder.url().scheme() == "http";
+        let (zh, en) = match (self.auth.is_authenticated(), self.destination, http) {
+            (true, HttpDestination::Public, _) => (
+                "此地址只允许连接到公网 HTTPS 服务。凭据仅发送至此来源，不随重定向转发。",
+                "This address may connect only to public HTTPS services. Credentials are sent only to this origin and never forwarded on redirect.",
+            ),
+            (true, _, true) => (
+                "本地直连，HTTP 未加密。仅在可信网络中使用账号密码继续。",
+                "Direct local HTTP connection (unencrypted). Use credentials only on a trusted network.",
+            ),
+            (true, _, false) => (
+                "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。凭据仅限本次会话。",
+                "Connects directly to this local address and port; valid HTTPS certificate required. Credentials stay scoped to this session.",
+            ),
+            (false, HttpDestination::Public, _) => (
+                "此地址只允许连接到公网 HTTPS 服务。",
+                "This address may connect only to public HTTPS services.",
+            ),
+            (false, _, true) => (
+                "本地直连，HTTP 未加密。仅在可信网络中继续。",
+                "Direct local HTTP connection (unencrypted). Continue only on a trusted network.",
+            ),
+            (false, _, false) => (
+                "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
+                "Connects directly to this local address and port; valid HTTPS certificate required.",
+            ),
+        };
+        if english { en } else { zh }
     }
 
     pub fn approve(self, profile: u64) -> Result<Session, Error> {
@@ -284,25 +272,7 @@ struct VaultBinding {
     slot: Slot,
 }
 
-#[cfg(test)]
 pub(in crate::ui) struct Session {
-    profile: u64,
-    id: u64,
-    account: u64,
-    destination: HttpDestination,
-    auth: WebDavAuth,
-    retention: Option<Retention>,
-    vault_binding: Option<VaultBinding>,
-    cancel: CancelToken,
-    pub expires: Instant,
-    folder: Folder,
-    listing: u64,
-    rows: Vec<Entry>,
-    objects: HashMap<String, identity::Object>,
-}
-
-#[cfg(not(test))]
-pub(super) struct Session {
     profile: u64,
     id: u64,
     account: u64,
@@ -324,7 +294,6 @@ impl Drop for Session {
     }
 }
 
-#[cfg(test)]
 pub(in crate::ui) struct Request {
     folder: Folder,
     scope: NetworkScope,
@@ -334,21 +303,7 @@ pub(in crate::ui) struct Request {
     expires: Instant,
 }
 
-#[cfg(not(test))]
-pub(super) struct Request {
-    folder: Folder,
-    scope: NetworkScope,
-    auth: WebDavAuth,
-    allow_local_http_auth: bool,
-    cancel: CancelToken,
-    expires: Instant,
-}
-
-#[cfg(test)]
 pub(in crate::ui) struct Listing(Folder, Vec<Entry>);
-
-#[cfg(not(test))]
-pub(super) struct Listing(Folder, Vec<Entry>);
 
 impl Request {
     pub fn run(self) -> Result<Listing, Error> {
@@ -376,16 +331,7 @@ impl Request {
     }
 }
 
-#[cfg(test)]
 pub(in crate::ui) struct Selection {
-    pub title: String,
-    pub source: ReadSource,
-    pub size: u64,
-    pub expires: Instant,
-}
-
-#[cfg(not(test))]
-pub(super) struct Selection {
     pub title: String,
     pub source: ReadSource,
     pub size: u64,
@@ -557,64 +503,7 @@ impl Session {
         Ok(selection)
     }
 
-    /// Issue a `.no_store()` selection bound to an explicit revocation token
-    /// owned by the window's remote queue. Authenticated selections remain
-    /// strictly bound to `self.cancel` as well so disconnect, account switch,
-    /// or session drop revokes every authenticated reader immediately.
-    pub fn open_with_cancel(
-        &mut self,
-        index: usize,
-        cancel: &CancelToken,
-    ) -> Result<Selection, Error> {
-        self.check(&self.folder)?;
-        let item = self.rows.get(index).ok_or(Error::Denied)?;
-        let Target::File {
-            url,
-            size: Some(size),
-            etag: Some(tag),
-        } = &item.target
-        else {
-            return Err(Error::Response);
-        };
-        let (object, revision) =
-            identity::bind(&mut self.objects, url.as_str(), *size, tag).ok_or(Error::Limit)?;
-        let source = ReadSource::from_http(
-            ResourceId {
-                profile: self.profile,
-                account: self.account,
-                source: self.id,
-                object,
-                revision,
-                representation: 0,
-            },
-            HttpSelection {
-                mode: ProfileMode::Normal,
-                destination: self.destination,
-                url: url.as_str(),
-                size: *size,
-                etag: tag,
-                auth: self.auth.clone(),
-            },
-        )
-        .map_err(|_| Error::Response)?
-        .no_store();
-        source.revoke_with(cancel).map_err(|_| Error::Cancelled)?;
-        if self.is_authenticated() {
-            source
-                .revoke_with(&self.cancel)
-                .map_err(|_| Error::Cancelled)?;
-        }
-        Ok(Selection {
-            title: item.name.clone(),
-            source,
-            size: *size,
-            expires: self.expires,
-        })
-    }
-
-    /// The save worker retains this selection only for one approved output.
-    /// Reuse and pausing remain subject to each response's cache directives.
-    pub fn select(&mut self, index: usize) -> Result<Selection, Error> {
+    fn build_selection(&mut self, index: usize) -> Result<Selection, Error> {
         self.check(&self.folder)?;
         let item = self.rows.get(index).ok_or(Error::Denied)?;
         let Target::File {
@@ -646,15 +535,44 @@ impl Session {
             },
         )
         .map_err(|_| Error::Response)?;
-        source
-            .revoke_with(&self.cancel)
-            .map_err(|_| Error::Cancelled)?;
         Ok(Selection {
             title: item.name.clone(),
             source,
             size: *size,
             expires: self.expires,
         })
+    }
+
+    /// Issue a `.no_store()` selection bound to an explicit revocation token
+    /// owned by the window's remote queue. Authenticated selections remain
+    /// strictly bound to `self.cancel` as well so disconnect, account switch,
+    /// or session drop revokes every authenticated reader immediately.
+    pub fn open_with_cancel(
+        &mut self,
+        index: usize,
+        cancel: &CancelToken,
+    ) -> Result<Selection, Error> {
+        let mut sel = self.build_selection(index)?;
+        sel.source = sel.source.no_store();
+        sel.source
+            .revoke_with(cancel)
+            .map_err(|_| Error::Cancelled)?;
+        if self.is_authenticated() {
+            sel.source
+                .revoke_with(&self.cancel)
+                .map_err(|_| Error::Cancelled)?;
+        }
+        Ok(sel)
+    }
+
+    /// The save worker retains this selection only for one approved output.
+    /// Reuse and pausing remain subject to each response's cache directives.
+    pub fn select(&mut self, index: usize) -> Result<Selection, Error> {
+        let sel = self.build_selection(index)?;
+        sel.source
+            .revoke_with(&self.cancel)
+            .map_err(|_| Error::Cancelled)?;
+        Ok(sel)
     }
 
     /// Explicitly authorize a reviewed root file and a caller-approved subset

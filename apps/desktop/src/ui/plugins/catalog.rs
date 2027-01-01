@@ -51,26 +51,18 @@ pub(super) enum Tag {
 
 impl Tag {
     pub(super) fn label_bilingual(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::All, false) => "全部",
-            (Self::All, true) => "All",
-            (Self::Workspace, false) => "工作区",
-            (Self::Workspace, true) => "Workspace",
-            (Self::Preset, false) => "预设",
-            (Self::Preset, true) => "Preset",
-            (Self::Theme, false) => "主题",
-            (Self::Theme, true) => "Theme",
-            (Self::Viewer, false) => "内容查看器",
-            (Self::Viewer, true) => "Content viewer",
-            (Self::Source, false) => "来源",
-            (Self::Source, true) => "Source",
-            (Self::Command, false) => "命令",
-            (Self::Command, true) => "Command",
-            (Self::Panel, false) => "面板",
-            (Self::Panel, true) => "Panel",
-            (Self::Tool, false) => "工具",
-            (Self::Tool, true) => "Tool",
-        }
+        let (zh, en) = match self {
+            Self::All => ("全部", "All"),
+            Self::Workspace => ("工作区", "Workspace"),
+            Self::Preset => ("预设", "Preset"),
+            Self::Theme => ("主题", "Theme"),
+            Self::Viewer => ("内容查看器", "Content viewer"),
+            Self::Source => ("来源", "Source"),
+            Self::Command => ("命令", "Command"),
+            Self::Panel => ("面板", "Panel"),
+            Self::Tool => ("工具", "Tool"),
+        };
+        if english { en } else { zh }
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -114,24 +106,17 @@ pub(super) enum Status {
 
 impl Status {
     pub(super) fn label_bilingual(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::All, false) => "全部",
-            (Self::All, true) => "All",
-            (Self::Enabled, false) => "已启用",
-            (Self::Enabled, true) => "Enabled",
-            (Self::Running, false) => "运行中",
-            (Self::Running, true) => "Running",
-            (Self::Granted, false) => "已授权",
-            (Self::Granted, true) => "Granted",
-            (Self::Disabled, false) => "未启用",
-            (Self::Disabled, true) => "Disabled",
-            (Self::Unverified, false) => "未核验",
-            (Self::Unverified, true) => "Unverified",
-            (Self::Compatible, false) => "版本兼容",
-            (Self::Compatible, true) => "Compatible",
-            (Self::Incompatible, false) => "不兼容",
-            (Self::Incompatible, true) => "Incompatible",
-        }
+        let (zh, en) = match self {
+            Self::All => ("全部", "All"),
+            Self::Enabled => ("已启用", "Enabled"),
+            Self::Running => ("运行中", "Running"),
+            Self::Granted => ("已授权", "Granted"),
+            Self::Disabled => ("未启用", "Disabled"),
+            Self::Unverified => ("未核验", "Unverified"),
+            Self::Compatible => ("版本兼容", "Compatible"),
+            Self::Incompatible => ("不兼容", "Incompatible"),
+        };
+        if english { en } else { zh }
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -826,8 +811,9 @@ impl PluginCenter {
 
     fn format_item_diagnostics(&self, item: &Item, english: bool) -> String {
         use std::fmt::Write;
+        let l = |zh, en| if english { en } else { zh };
+        let sep = l("、", ", ");
         let meta = super::presentation::DetailMeta::parse(item.detail.as_deref());
-        let status = item.status.label_bilingual(english);
         let tags: Vec<_> = item
             .tags
             .iter()
@@ -839,52 +825,31 @@ impl PluginCenter {
         let mut out = String::new();
         let _ = writeln!(out, "ID: {}", item.owner.id());
         if let Some(version) = meta.version {
-            let _ = writeln!(
-                out,
-                "{}: {version}",
-                if english { "Version" } else { "版本" }
-            );
+            let _ = writeln!(out, "{}: {version}", l("版本", "Version"));
         }
         if let Some(api) = meta.api {
             let _ = writeln!(out, "API: {api}");
         }
-        let _ = writeln!(out, "{}: {status}", if english { "Status" } else { "状态" });
         let _ = writeln!(
             out,
-            "{}: {sessions}",
-            if english {
-                "Active sessions"
-            } else {
-                "活动会话"
-            }
+            "{}: {}",
+            l("状态", "Status"),
+            item.status.label_bilingual(english)
         );
+        let _ = writeln!(out, "{}: {sessions}", l("活动会话", "Active sessions"));
         if !tags.is_empty() {
-            let sep = if english { ", " } else { "、" };
-            let _ = writeln!(
-                out,
-                "{}: {}",
-                if english { "Kinds" } else { "类别" },
-                tags.join(sep)
-            );
+            let _ = writeln!(out, "{}: {}", l("类别", "Kinds"), tags.join(sep));
         }
-        let mut flags = Vec::new();
-        if meta.pinned {
-            flags.push(if english { "pinned" } else { "已固定" });
-        }
-        if meta.suspended {
-            flags.push(if english { "suspended" } else { "已停用" });
-        }
-        if meta.revoked {
-            flags.push(if english { "revoked" } else { "已撤销" });
-        }
+        let flags: Vec<_> = [
+            (meta.pinned, l("已固定", "pinned")),
+            (meta.suspended, l("已停用", "suspended")),
+            (meta.revoked, l("已撤销", "revoked")),
+        ]
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect();
         if !flags.is_empty() {
-            let sep = if english { ", " } else { "、" };
-            let _ = writeln!(
-                out,
-                "{}: {}",
-                if english { "Flags" } else { "标记" },
-                flags.join(sep)
-            );
+            let _ = writeln!(out, "{}: {}", l("标记", "Flags"), flags.join(sep));
         }
         if let Some(sha) = meta.sha256 {
             let _ = writeln!(out, "SHA-256: {sha}");
@@ -892,35 +857,26 @@ impl PluginCenter {
         let _ = writeln!(
             out,
             "{}: {}",
-            if english {
-                "Permissions"
-            } else {
-                "声明权限"
-            },
+            l("声明权限", "Permissions"),
             item.permissions.len()
         );
         for &(cap, grant) in &item.permissions {
             let label = super::presentation::permission_label(cap, english);
-            let grant_label = match (grant, english) {
-                (Grant::User, false) => "已授权（用户）",
-                (Grant::User, true) => "granted (user)",
-                (Grant::Delegated, false) => "已授权（委托）",
-                (Grant::Delegated, true) => "granted (delegated)",
-                (Grant::Hint, false) => "提示",
-                (Grant::Hint, true) => "hint",
-                (Grant::None, false) => "未授权",
-                (Grant::None, true) => "not granted",
+            let grant_label = match grant {
+                Grant::User => l("已授权（用户）", "granted (user)"),
+                Grant::Delegated => l("已授权（委托）", "granted (delegated)"),
+                Grant::Hint => l("提示", "hint"),
+                Grant::None => l("未授权", "not granted"),
             };
             let _ = writeln!(out, "  - {label} [{grant_label}]");
         }
         let _ = write!(
             out,
             "{}",
-            if english {
-                "Runtime quota and plugin log history are not collected in this build."
-            } else {
-                "此构建不收集运行时配额或插件日志历史。"
-            }
+            l(
+                "此构建不收集运行时配额或插件日志历史。",
+                "Runtime quota and plugin log history are not collected in this build.",
+            )
         );
         out
     }
@@ -1064,7 +1020,7 @@ impl PluginCenter {
             .collect()
     }
 
-    pub(in crate::ui) fn disable_plugin(&mut self, window: ProfileMode, plugin_id: &str) -> bool {
+    fn apply_for_plugin(&mut self, window: ProfileMode, plugin_id: &str, change: Change) -> bool {
         let mut snapshot = self.project(window, Filters::default(), None, None);
         let Some(index) = snapshot
             .items
@@ -1074,7 +1030,11 @@ impl PluginCenter {
             return false;
         };
         snapshot.selected = index;
-        self.apply(window, &snapshot, Change::Disable)
+        self.apply(window, &snapshot, change)
+    }
+
+    pub(in crate::ui) fn disable_plugin(&mut self, window: ProfileMode, plugin_id: &str) -> bool {
+        self.apply_for_plugin(window, plugin_id, Change::Disable)
     }
 
     pub(in crate::ui) fn revoke_plugin_permission(
@@ -1083,16 +1043,7 @@ impl PluginCenter {
         plugin_id: &str,
         capability: Capability,
     ) -> bool {
-        let mut snapshot = self.project(window, Filters::default(), None, None);
-        let Some(index) = snapshot
-            .items
-            .iter()
-            .position(|item| item.owner.id() == plugin_id)
-        else {
-            return false;
-        };
-        snapshot.selected = index;
-        self.apply(window, &snapshot, Change::Revoke(capability))
+        self.apply_for_plugin(window, plugin_id, Change::Revoke(capability))
     }
 
     pub(in crate::ui) fn plugin_themes(&self, window: ProfileMode) -> Vec<PluginThemeSummary> {

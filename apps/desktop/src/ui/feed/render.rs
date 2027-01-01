@@ -88,8 +88,12 @@ impl Panel {
         let version = source.version();
         let trip = self.trip.as_ref().map(|trip| trip.owner.clone());
         let disabled = self.disabled(button);
-        if disabled {
-            let styled = kit::style_button(
+        let style = ButtonStyle::new(variant, size)
+            .selected(selected)
+            .disabled(disabled)
+            .busy(disabled);
+        let styled = if disabled {
+            kit::style_button(
                 div()
                     .id(&self.buttons[i])
                     .role(Role::Button)
@@ -104,72 +108,68 @@ impl Panel {
                         tree.parent_node().set_disabled();
                         tree.parent_node().set_busy();
                     }),
-                ButtonStyle::new(variant, size)
-                    .selected(selected)
-                    .disabled(true)
-                    .busy(true),
+                style,
                 t,
-            );
-            return styled
-                .when_some(icon, |d, (glyph, ink)| {
-                    d.child(icons::render(glyph, IconSize::Sm, ink, t))
-                })
-                .child(label);
-        }
-        let invoke = move |view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>| {
-            let Some(panel) = &view.feed else { return };
-            if !panel.owner.same_token(&owner) {
-                return;
-            }
-            let same_trip = match (&trip, &panel.trip) {
-                (None, None) => true,
-                (Some(t), Some(actual)) => t.same_token(&actual.owner),
-                _ => false,
-            };
-            if button != Button::Close
-                && (!same_trip
-                    || panel.reading.active != lane
-                    || !target.is_some_and(|item| panel.reading.source.current(version, item))
-                    || panel.reading.views[lane].locator(&panel.reading.source) != target)
-            {
-                return;
-            }
-            // A late Expand must never collapse the same item, or vice versa.
-            if button == Button::Expand {
-                let current = &panel.reading.views[lane];
-                if (current.expanded == Some(current.selected())) != expanded {
+            )
+        } else {
+            let invoke = move |view: &mut Desktop,
+                               window: &mut Window,
+                               cx: &mut Context<Desktop>| {
+                let Some(panel) = &view.feed else { return };
+                if !panel.owner.same_token(&owner) {
                     return;
                 }
-            }
-            view.feed_action(button, window, cx);
-        };
-        if button == Button::Close {
-            let base = command_button("feed-close".to_owned(), label, &self.buttons[i], cx, invoke);
-            return kit::style_icon_button(base, Glyph::Close, false, false, false, t);
-        }
-        let styled = kit::style_button(
-            command_button(
-                format!("feed-{name}"),
-                label.clone(),
-                &self.buttons[i],
-                cx,
-                invoke.clone(),
-            )
-            .when(button == Button::Expand, |v| {
-                let weak = cx.weak_entity();
-                let action = if expanded {
-                    AccessibleAction::Collapse
-                } else {
-                    AccessibleAction::Expand
+                let same_trip = match (&trip, &panel.trip) {
+                    (None, None) => true,
+                    (Some(t), Some(actual)) => t.same_token(&actual.owner),
+                    _ => false,
                 };
-                v.aria_expanded(expanded)
-                    .on_a11y_action(action, move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| invoke(view, window, cx));
-                    })
-            }),
-            ButtonStyle::new(variant, size).selected(selected),
-            t,
-        );
+                if button != Button::Close
+                    && (!same_trip
+                        || panel.reading.active != lane
+                        || !target.is_some_and(|item| panel.reading.source.current(version, item))
+                        || panel.reading.views[lane].locator(&panel.reading.source) != target)
+                {
+                    return;
+                }
+                // A late Expand must never collapse the same item, or vice versa.
+                if button == Button::Expand {
+                    let current = &panel.reading.views[lane];
+                    if (current.expanded == Some(current.selected())) != expanded {
+                        return;
+                    }
+                }
+                view.feed_action(button, window, cx);
+            };
+            if button == Button::Close {
+                let base =
+                    command_button("feed-close".to_owned(), label, &self.buttons[i], cx, invoke);
+                return kit::style_icon_button(base, Glyph::Close, false, false, false, t);
+            }
+            kit::style_button(
+                command_button(
+                    format!("feed-{name}"),
+                    label.clone(),
+                    &self.buttons[i],
+                    cx,
+                    invoke.clone(),
+                )
+                .when(button == Button::Expand, |v| {
+                    let weak = cx.weak_entity();
+                    let action = if expanded {
+                        AccessibleAction::Collapse
+                    } else {
+                        AccessibleAction::Expand
+                    };
+                    v.aria_expanded(expanded)
+                        .on_a11y_action(action, move |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| invoke(view, window, cx));
+                        })
+                }),
+                style,
+                t,
+            )
+        };
         styled
             .when_some(icon, |d, (glyph, ink)| {
                 d.child(icons::render(glyph, IconSize::Sm, ink, t))
@@ -490,11 +490,14 @@ impl Panel {
                         && lane < panel.count()
                     {
                         let f = &panel.reading.source;
+                        let Some(last) = f.rows().len().checked_sub(1) else {
+                            return;
+                        };
                         let i = f
                             .index(panel.reading.views[lane].selected())
                             .unwrap_or_default()
                             .saturating_add_signed(delta)
-                            .min(f.rows().len() - 1);
+                            .min(last);
                         panel.reveal(lane, i);
                         host.select_feed_row(lane, f.rows()[i], window, cx);
                     }

@@ -71,10 +71,6 @@ impl BuiltinThemeInfo {
     pub fn display_name(self, english: bool) -> &'static str {
         if english { self.en } else { self.zh }
     }
-
-    pub fn display_description(self, english: bool) -> &'static str {
-        if english { self.desc_en } else { self.desc_zh }
-    }
 }
 
 /// Returns metadata for all six built-in themes in canonical display order.

@@ -184,10 +184,9 @@ fn signed_fixture(archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
     signed_fixture_at(&input, archive)
 }
 
-fn signed_fixture_at(input: &Path, archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
-    let (dir, profile) = fixture();
+fn copy_fixture_files(input: &Path, dest: &Path, archive: (&str, usize)) {
     for name in ["trust", "release"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
+        fs::create_dir(dest.join(name)).unwrap();
     }
     for (name, limit) in [
         ("trust/approval.json", APPROVAL_LIMIT),
@@ -196,8 +195,13 @@ fn signed_fixture_at(input: &Path, archive: (&str, usize)) -> (tempfile::TempDir
         archive,
     ] {
         let (bytes, _) = read(&input.join(name), limit).unwrap();
-        fs::write(dir.path().join(name), bytes).unwrap();
+        fs::write(dest.join(name), bytes).unwrap();
     }
+}
+
+fn signed_fixture_at(input: &Path, archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
+    let (dir, profile) = fixture();
+    copy_fixture_files(input, dir.path(), archive);
     (dir, profile)
 }
 
@@ -477,18 +481,11 @@ impl PluginCenter {
             std::env::var_os("IRIS_CULLING_FIXTURE_DIR")
                 .expect("run install_culling_fixture first"),
         );
-        for name in ["trust", "release"] {
-            fs::create_dir(root.join(name)).unwrap();
-        }
-        for (name, limit) in [
-            ("trust/approval.json", APPROVAL_LIMIT),
-            ("release/SHA256SUMS", SUMS_LIMIT),
-            ("release/SHA256SUMS.sig", 64),
+        copy_fixture_files(
+            &input,
+            &root,
             ("release/example.culling-v0.0.1.irisplugin", 32 << 20),
-        ] {
-            let (bytes, _) = read(&input.join(name), limit).unwrap();
-            fs::write(root.join(name), bytes).unwrap();
-        }
+        );
         let key = (client.profile_id(), client.session_id());
         let trust = LocalTrust::default();
         let authority = trust.clone();

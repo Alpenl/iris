@@ -272,7 +272,7 @@ impl Desktop {
             return;
         }
         self.stop_slideshow(window, cx);
-        self.gallery.replace_local(&batch, window);
+        self.gallery.replace_local(&batch, window, cx);
         self.gallery.refresh_slideshow_buttons(window, cx);
         let focused = self.inputs.focused(window);
         self.inputs.remount(cx);
@@ -343,7 +343,7 @@ impl Desktop {
         }
         if let Some(browser) = rows.source() {
             self.gallery
-                .replace_source(&rows.batch, browser, session, imported.stamps, window);
+                .replace_source(&rows.batch, browser, session, imported.stamps, window, cx);
             self.gallery.refresh_slideshow_buttons(window, cx);
         }
         if self.inputs.focused(window) {

@@ -51,13 +51,36 @@ async fn finish(save: Option<Checkpoint>) -> bool {
     }
 }
 
+async fn start_worker(root: &TempDir) -> ProfileWorker {
+    ProfileWorker::start(root.path().into(), ProfileMode::Normal)
+        .await
+        .unwrap()
+}
+
+fn observe(
+    track: &mut Tracking,
+    player: &mut Player,
+    t: Target,
+    at: Instant,
+) -> Option<Checkpoint> {
+    track.observe(player, t, Activity::Playback, at, |_| panic!())
+}
+
+async fn db_revision(worker: &ProfileWorker) -> Result<u64, DbError> {
+    worker
+        .client()
+        .submit(|db| db.revision())
+        .unwrap()
+        .recv()
+        .await
+        .unwrap()
+}
+
 #[test]
 fn open_delivery_order_cannot_reverse_two_explicit_user_opens() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let start = Instant::now();
         let mut prepare = || {
@@ -78,23 +101,21 @@ fn open_delivery_order_cannot_reverse_two_explicit_user_opens() {
         let mut current = fast.await.unwrap();
         for tick in [0, 1] {
             second.observe(b.load, clock(20 + tick));
-            finish(current.observe(
+            finish(observe(
+                &mut current,
                 &mut second,
                 b,
-                Activity::Playback,
                 start + Duration::from_secs(tick),
-                |_| panic!(),
             ))
             .await;
         }
         let mut old = slow.await.unwrap();
         first.observe(a.load, clock(400));
-        finish(old.observe(
+        finish(observe(
+            &mut old,
             &mut first,
             a,
-            Activity::Playback,
             start + Duration::from_secs(2),
-            |_| panic!(),
         ))
         .await;
         assert!(old.finish(&first, a).is_none());
@@ -114,20 +135,17 @@ fn open_delivery_order_cannot_reverse_two_explicit_user_opens() {
 fn concurrent_record_revision_is_reloaded_before_saving_both_candidates() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut player, t, mut track) = open(&mut history).await;
         let start = Instant::now();
         for n in [0, 1] {
             player.observe(t.load, clock(16 + n));
-            finish(track.observe(
+            finish(observe(
+                &mut track,
                 &mut player,
                 t,
-                Activity::Playback,
                 start + Duration::from_secs(n),
-                |_| panic!(),
             ))
             .await;
         }
@@ -162,16 +180,7 @@ fn concurrent_record_revision_is_reloaded_before_saving_both_candidates() {
         assert_eq!(choices.len(), 2);
         assert_eq!(choices[0].position, Duration::from_secs(17));
         assert_eq!(choices[1].position, Duration::from_secs(321));
-        assert_eq!(
-            worker
-                .client()
-                .submit(|db| db.revision())
-                .unwrap()
-                .recv()
-                .await
-                .unwrap(),
-            Ok(2)
-        );
+        assert_eq!(db_revision(&worker).await, Ok(2));
         drop(history);
         worker.shutdown().unwrap();
     });
@@ -181,25 +190,14 @@ fn concurrent_record_revision_is_reloaded_before_saving_both_candidates() {
 fn new_window_rewatch_revokes_an_old_snapshot_even_if_old_close_runs_last() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut a, ta, mut old) = open(&mut history).await;
         let (mut b, tb, mut new) = open(&mut history).await;
         let start = Instant::now();
         for tick in [0, 1] {
             a.observe(ta.load, clock(700 + tick));
-            assert!(
-                old.observe(
-                    &mut a,
-                    ta,
-                    Activity::Playback,
-                    start + Duration::from_secs(tick),
-                    |_| panic!()
-                )
-                .is_none()
-            );
+            assert!(observe(&mut old, &mut a, ta, start + Duration::from_secs(tick)).is_none());
         }
         let late = old.finish(&a, ta).unwrap();
         b.observe(tb.load, clock(300));
@@ -207,13 +205,7 @@ fn new_window_rewatch_revokes_an_old_snapshot_even_if_old_close_runs_last() {
         new.submitted(&b, tb, seek, Some(Control::Seek));
         b.observe(tb.load, clock(12));
         new.receipt(&b, tb, seek, true);
-        let current = new.observe(
-            &mut b,
-            tb,
-            Activity::Playback,
-            start + Duration::from_secs(3),
-            |_| panic!(),
-        );
+        let current = observe(&mut new, &mut b, tb, start + Duration::from_secs(3));
         assert!(finish(current).await);
         assert_eq!(
             new.progress(&b, tb).unwrap().position,
@@ -223,16 +215,7 @@ fn new_window_rewatch_revokes_an_old_snapshot_even_if_old_close_runs_last() {
         b.close();
         a.close();
         assert_eq!(late.await, Ok(false));
-        assert_eq!(
-            worker
-                .client()
-                .submit(|db| db.revision())
-                .unwrap()
-                .recv()
-                .await
-                .unwrap(),
-            Ok(1)
-        );
+        assert_eq!(db_revision(&worker).await, Ok(1));
         drop(history);
         worker.shutdown().unwrap();
     });
@@ -242,9 +225,7 @@ fn new_window_rewatch_revokes_an_old_snapshot_even_if_old_close_runs_last() {
 fn delayed_seek_receipt_from_an_old_window_cannot_undo_a_confirmed_rewatch() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut a, ta, mut old) = open(&mut history).await;
         let (mut b, tb, mut live) = open(&mut history).await;
@@ -256,16 +237,10 @@ fn delayed_seek_receipt_from_an_old_window_cannot_undo_a_confirmed_rewatch() {
         live.submitted(&b, tb, second, Some(Control::Seek));
         b.observe(tb.load, clock(12));
         live.receipt(&b, tb, second, true);
-        assert!(
-            finish(live.observe(&mut b, tb, Activity::Playback, Instant::now(), |_| panic!()))
-                .await
-        );
+        assert!(finish(observe(&mut live, &mut b, tb, Instant::now())).await);
         a.observe(ta.load, clock(770));
         old.receipt(&a, ta, first, true);
-        assert!(
-            old.observe(&mut a, ta, Activity::Playback, Instant::now(), |_| panic!())
-                .is_none()
-        );
+        assert!(observe(&mut old, &mut a, ta, Instant::now()).is_none());
         assert!(old.finish(&a, ta).is_none());
         assert!(live.finish(&b, tb).is_none());
         drop(history);
@@ -284,9 +259,7 @@ fn delayed_seek_receipt_from_an_old_window_cannot_undo_a_confirmed_rewatch() {
 fn disabled_stale_or_replaced_sessions_cannot_publish_a_prepared_save() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut player, t, mut track) = open(&mut history).await;
         for mode in [ProfileMode::Private, ProfileMode::Safe] {
@@ -295,17 +268,7 @@ fn disabled_stale_or_replaced_sessions_cannot_publish_a_prepared_save() {
         let now = Instant::now();
         for n in [0, 1] {
             player.observe(t.load, clock(20 + n));
-            assert!(
-                track
-                    .observe(
-                        &mut player,
-                        t,
-                        Activity::Playback,
-                        now + Duration::from_secs(n),
-                        |_| panic!()
-                    )
-                    .is_none()
-            );
+            assert!(observe(&mut track, &mut player, t, now + Duration::from_secs(n)).is_none());
         }
         assert!(
             track
@@ -321,16 +284,7 @@ fn disabled_stale_or_replaced_sessions_cannot_publish_a_prepared_save() {
         let pending = track.finish(&player, t).unwrap();
         drop(history);
         assert_eq!(pending.await, Err(DbError::Stale));
-        assert_eq!(
-            worker
-                .client()
-                .submit(|db| db.revision())
-                .unwrap()
-                .recv()
-                .await
-                .unwrap(),
-            Ok(0)
-        );
+        assert_eq!(db_revision(&worker).await, Ok(0));
         worker.shutdown().unwrap();
     });
 }
@@ -339,43 +293,21 @@ fn disabled_stale_or_replaced_sessions_cannot_publish_a_prepared_save() {
 fn commands_interrupt_coverage_until_the_matching_receipts_and_observed_pause() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut player, t, mut track) = open(&mut history).await;
         let start = Instant::now();
         player.observe(t.load, clock(1));
-        finish(track.observe(&mut player, t, Activity::Playback, start, |_| panic!())).await;
+        finish(observe(&mut track, &mut player, t, start)).await;
         let first = player.command(Action::SeekBy(1)).unwrap();
         let second = player.command(Action::Toggle).unwrap();
         track.submitted(&player, t, first, Some(Control::Seek));
         track.submitted(&player, t, second, Some(Control::Pause));
         player.observe(t.load, clock(2));
         track.receipt(&player, t, second, true);
-        assert!(
-            track
-                .observe(
-                    &mut player,
-                    t,
-                    Activity::Playback,
-                    start + Duration::from_secs(1),
-                    |_| panic!()
-                )
-                .is_none()
-        );
+        assert!(observe(&mut track, &mut player, t, start + Duration::from_secs(1)).is_none());
         track.receipt(&player, t, first, true);
-        assert!(
-            track
-                .observe(
-                    &mut player,
-                    t,
-                    Activity::Playback,
-                    start + Duration::from_secs(2),
-                    |_| panic!()
-                )
-                .is_none()
-        );
+        assert!(observe(&mut track, &mut player, t, start + Duration::from_secs(2)).is_none());
         assert_eq!(track.progress(&player, t), None);
         player.observe(
             t.load,
@@ -385,12 +317,11 @@ fn commands_interrupt_coverage_until_the_matching_receipts_and_observed_pause() 
             },
         );
         assert!(
-            finish(track.observe(
+            finish(observe(
+                &mut track,
                 &mut player,
                 t,
-                Activity::Playback,
-                start + Duration::from_secs(3),
-                |_| panic!()
+                start + Duration::from_secs(3)
             ))
             .await
         );
@@ -408,21 +339,13 @@ fn commands_interrupt_coverage_until_the_matching_receipts_and_observed_pause() 
 fn periodic_and_eof_writes_survive_immediate_load_replacement_without_filling_a_gap() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut player, t, mut track) = open(&mut history).await;
         let start = Instant::now();
         for n in 0..=5 {
             player.observe(t.load, clock(30 + n));
-            let save = track.observe(
-                &mut player,
-                t,
-                Activity::Playback,
-                start + Duration::from_secs(n),
-                |_| panic!(),
-            );
+            let save = observe(&mut track, &mut player, t, start + Duration::from_secs(n));
             assert_eq!(finish(save).await, n == 5);
         }
         player.observe(
@@ -433,28 +356,16 @@ fn periodic_and_eof_writes_survive_immediate_load_replacement_without_filling_a_
             },
         );
         assert!(
-            track
-                .observe(
-                    &mut player,
-                    t,
-                    Activity::Playback,
-                    start + Duration::from_millis(5500),
-                    |_| panic!()
-                )
-                .is_none()
+            observe(
+                &mut track,
+                &mut player,
+                t,
+                start + Duration::from_millis(5500)
+            )
+            .is_none()
         );
         player.observe(t.load, clock(36));
-        assert!(
-            track
-                .observe(
-                    &mut player,
-                    t,
-                    Activity::Playback,
-                    start + Duration::from_secs(6),
-                    |_| panic!()
-                )
-                .is_none()
-        );
+        assert!(observe(&mut track, &mut player, t, start + Duration::from_secs(6)).is_none());
         player.observe(
             t.load,
             State {
@@ -462,13 +373,7 @@ fn periodic_and_eof_writes_survive_immediate_load_replacement_without_filling_a_
                 ..clock(1000)
             },
         );
-        let eof = track.observe(
-            &mut player,
-            t,
-            Activity::Playback,
-            start + Duration::from_secs(7),
-            |_| panic!(),
-        );
+        let eof = observe(&mut track, &mut player, t, start + Duration::from_secs(7));
         player.open("next.mkv".into()).unwrap();
         assert!(track.finish(&player, t).is_none());
         assert!(finish(eof).await);
@@ -487,9 +392,7 @@ fn periodic_and_eof_writes_survive_immediate_load_replacement_without_filling_a_
 fn actual_sqlite_reopen_resumes_the_confirmed_pause_and_excludes_gaps() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let mut history = History::new(worker.client());
         let (mut player, t, mut track) = open(&mut history).await;
         let start = Instant::now();
@@ -521,12 +424,11 @@ fn actual_sqlite_reopen_resumes_the_confirmed_pause_and_excludes_gaps() {
         ));
         track.receipt(&player, t, pause, true);
         assert!(
-            finish(track.observe(
+            finish(observe(
+                &mut track,
                 &mut player,
                 t,
-                Activity::Playback,
-                start + Duration::from_secs(5),
-                |_| panic!()
+                start + Duration::from_secs(5)
             ))
             .await
         );
@@ -536,9 +438,7 @@ fn actual_sqlite_reopen_resumes_the_confirmed_pause_and_excludes_gaps() {
         drop(history);
         worker.shutdown().unwrap();
 
-        let next = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let next = start_worker(&root).await;
         let mut reopened = History::new(next.client());
         let (mut player, current, mut track) = open(&mut reopened).await;
         assert_ne!(t.session, current.session);
@@ -571,9 +471,7 @@ fn actual_sqlite_reopen_resumes_the_confirmed_pause_and_excludes_gaps() {
 fn unordered_positions_survive_reopen_and_only_an_acknowledged_choice_resolves_them() {
     let root = TempDir::new().unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let worker = start_worker(&root).await;
         let client = worker.client();
         let mut history = History::new(client.clone());
         let mut independent = History::new(client.clone());
@@ -584,9 +482,7 @@ fn unordered_positions_survive_reopen_and_only_an_acknowledged_choice_resolves_t
             let command = p.command(Action::Seek(Duration::from_secs(at))).unwrap();
             track.submitted(p, t, command, Some(Control::Seek));
             track.receipt(p, t, command, true);
-            assert!(
-                finish(track.observe(p, t, Activity::Playback, Instant::now(), |_| panic!())).await
-            );
+            assert!(finish(observe(track, p, t, Instant::now())).await);
         }
         assert!(right.progress(&b, tb).is_none());
         let mut reopened = History::new(client.clone());
@@ -630,8 +526,7 @@ fn unordered_positions_survive_reopen_and_only_an_acknowledged_choice_resolves_t
                 p.observe(t.load, clock(13));
             }
             assert_eq!(
-                finish(track.observe(&mut p, t, Activity::Playback, Instant::now(), |_| panic!()))
-                    .await,
+                finish(observe(&mut track, &mut p, t, Instant::now())).await,
                 applied
             );
             if !applied {

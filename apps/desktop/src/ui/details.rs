@@ -649,7 +649,11 @@ impl Desktop {
                     .when(!footer.is_empty(), |v| v.child(row.w_full().gap(t.sp_2))),
             )
         };
-        Some(kit::modal_backdrop("details-backdrop", px(0.), t).child(card))
+        Some(
+            kit::modal_backdrop("details-backdrop", px(0.), t)
+                .on_pinch(|_, _, cx| cx.stop_propagation())
+                .child(card),
+        )
     }
 }
 

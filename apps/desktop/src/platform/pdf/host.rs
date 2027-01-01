@@ -1117,37 +1117,16 @@ mod tests {
         use crate::platform::pdf::{channel::WorkerChannel, fixture, record};
         use std::time::{Duration, Instant};
 
-        let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let exe = std::env::current_exe().ok()?;
-                let mut cur = exe.parent()?;
-                for _ in 0..5 {
-                    let candidate = cur.join(WORKER_NAME);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                    cur = cur.parent()?;
-                }
-                None
-            });
-        let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path().canonicalize().unwrap();
+        let Some(host) = crate::platform::pdf::stage_test_worker(&root) else {
             assert!(
                 std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
                 "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker.exe missing"
             );
             return;
         };
-
-        let stage = tempfile::tempdir().unwrap();
-        let root = stage.path().canonicalize().unwrap();
-        let fake_exe = root.join("iris.exe");
         let staged = root.join(WORKER_NAME);
-        fs::write(&fake_exe, b"host").unwrap();
-        fs::copy(&worker_bin, &staged).unwrap();
-        let digest = hex_encode(&content_sha256(&fs::read(&staged).unwrap()));
-        fs::write(root.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
-        let host = verify_sibling(&fake_exe).expect("verify_sibling failed");
         let before_dir_aces = win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root)");
         let before_worker_aces =
             win_sandbox::dacl_ace_count(&staged).expect("dacl_ace_count(staged)");

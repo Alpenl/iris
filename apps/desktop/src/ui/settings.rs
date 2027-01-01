@@ -112,6 +112,14 @@ impl JumpState {
         (epoch, catalog::scroll_slot_for(id, category))
     }
 
+    fn open_gestures(&mut self) -> usize {
+        self.category = Category::Playback;
+        self.subpage = None;
+        self.advanced_open[Category::Playback.index()] = true;
+        self.highlight = None;
+        catalog::gestures_scroll_slot()
+    }
+
     fn clear_if_epoch(&mut self, epoch: u64) -> bool {
         if self.highlight.is_some_and(|(_, active)| active == epoch) {
             self.highlight = None;
@@ -221,9 +229,11 @@ impl SettingsWindow {
             state.alternate_mono,
         );
         let english_changed = appearance.english() != self.appearance.english();
-        let ui_font_changed = state.preferences.ui_font != self.state.preferences.ui_font;
-        let mono_font_changed = state.preferences.mono_font != self.state.preferences.mono_font;
-        let sub_font_changed = state.preferences.sub_font != self.state.preferences.sub_font;
+        let fonts_changed = [
+            state.preferences.ui_font != self.state.preferences.ui_font,
+            state.preferences.mono_font != self.state.preferences.mono_font,
+            state.preferences.sub_font != self.state.preferences.sub_font,
+        ];
         self.state = state;
         self.appearance = appearance;
         sync_window_appearance(window, self.appearance, cx);
@@ -243,29 +253,20 @@ impl SettingsWindow {
                 });
             }
         }
-        if ui_font_changed {
-            set_line_if_unfocused(
-                &self.ui_font_input,
-                &custom_font_text(&self.state.preferences.ui_font),
-                window,
-                cx,
-            );
-        }
-        if mono_font_changed {
-            set_line_if_unfocused(
-                &self.mono_font_input,
-                &custom_font_text(&self.state.preferences.mono_font),
-                window,
-                cx,
-            );
-        }
-        if sub_font_changed {
-            set_line_if_unfocused(
+        let ui_text = custom_font_text(&self.state.preferences.ui_font);
+        let mono_text = custom_font_text(&self.state.preferences.mono_font);
+        for (changed, field, value) in [
+            (fonts_changed[0], &self.ui_font_input, ui_text.as_str()),
+            (fonts_changed[1], &self.mono_font_input, mono_text.as_str()),
+            (
+                fonts_changed[2],
                 &self.sub_font_input,
-                &self.state.preferences.sub_font,
-                window,
-                cx,
-            );
+                self.state.preferences.sub_font.as_str(),
+            ),
+        ] {
+            if changed {
+                set_line_if_unfocused(field, value, window, cx);
+            }
         }
         cx.notify();
     }
@@ -289,6 +290,10 @@ impl SettingsWindow {
         self.confirm_key = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    pub(in crate::ui) fn is_recording_shortcut(&self) -> bool {
+        self.recording_shortcut.is_some()
     }
 
     pub(in crate::ui) fn forget_appearance(&self, window: &mut Window, cx: &mut App) {
@@ -373,6 +378,9 @@ impl SettingsWindow {
             cx.notify();
         });
         self.scroll.set_offset(point(px(0.), px(0.)));
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -386,6 +394,15 @@ impl SettingsWindow {
             SearchTarget::Category(category) => {
                 self.clear_search(window, cx);
                 self.select_category(*category, cx);
+            }
+            SearchTarget::Gestures => {
+                self.clear_search(window, cx);
+                let mut slot = self.nav.open_gestures();
+                if self.has_notice() {
+                    slot += 1;
+                }
+                self.scroll.scroll_to_item(slot);
+                cx.notify();
             }
             SearchTarget::Subpage { category, subpage } => {
                 self.clear_search(window, cx);
@@ -468,7 +485,16 @@ impl SettingsWindow {
             return;
         }
         let stroke = &event.keystroke;
-        if stroke.key == "w" && stroke.modifiers == gpui::Modifiers::secondary_key(cx) {
+        if stroke.key == "escape" && !event.is_held && self.confirm_key.take().is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if stroke.key == "w"
+            && !event.is_held
+            && stroke.modifiers == gpui::Modifiers::secondary_key(cx)
+        {
             window.prevent_default();
             cx.stop_propagation();
             self.close(window, cx);
@@ -511,26 +537,12 @@ impl SettingsWindow {
     ) -> Div {
         let searching = !self.query.trim().is_empty();
         let search_focused = self.search.read(cx).focus.is_focused(window);
-        let show_placeholder = {
-            let draft = &self.search.read(cx).draft;
-            draft.text.is_empty() && draft.mark.is_none()
-        };
-        let placeholder = if english {
-            "Search settings"
-        } else {
-            "搜索设置"
-        };
-
         let clear_btn = (!self.query.is_empty()).then(|| {
             let entity = cx.entity().downgrade();
             kit::Button::compact_icon(
                 "settings-search-clear",
                 Glyph::Close,
-                if english {
-                    "Clear search"
-                } else {
-                    "清除搜索"
-                },
+                tr(english, "清除搜索", "Clear search"),
                 t,
             )
             .accessibility_id("settings-search-clear")
@@ -555,28 +567,12 @@ impl SettingsWindow {
             .border_color(if search_focused { t.accent } else { t.line })
             .on_key_down(cx.listener(Self::handle_search_key))
             .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .when(show_placeholder, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .items_center()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(placeholder),
-                        )
-                    })
-                    .child(self.search.clone()),
-            )
+            .child(line_with_placeholder(
+                self.search.clone(),
+                tr(english, "搜索设置", "Search settings"),
+                t,
+                cx,
+            ))
             .children(clear_btn);
 
         let category_rows = Category::ALL.into_iter().map(|cat| {
@@ -593,49 +589,44 @@ impl SettingsWindow {
             let label = cat.label(english);
             let id = SharedString::from(format!("settings-tab-{}", cat.id()));
             let entity = cx.entity().downgrade();
-            let entity_ax = entity.clone();
-            div()
-                .id(id.clone())
-                .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .aria_selected(active)
-                .cursor_pointer()
-                .flex_none()
-                .h(px(32.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(t.r_sm)
-                .border_1()
-                .border_color(gpui::rgba(0))
-                .text_size(t.text_md)
-                .when(active, |d| d.bg(t.selected).text_color(t.text))
-                .when(!active, |d| {
-                    d.text_color(t.text_muted)
-                        .hover(move |s| s.bg(t.hover).text_color(t.text))
-                })
-                .focus_visible(move |s| s.border_color(t.accent))
-                .on_click(move |_, window, cx| {
+            on_activate(
+                div()
+                    .id(id.clone())
+                    .accessibility_id(id)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .cursor_pointer()
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(t.r_sm)
+                    .border_1()
+                    .border_color(gpui::rgba(0))
+                    .text_size(t.text_md)
+                    .when(active, |d| d.bg(t.selected).text_color(t.text))
+                    .when(!active, |d| {
+                        d.text_color(t.text_muted)
+                            .hover(move |s| s.bg(t.hover).text_color(t.text))
+                    })
+                    .focus_visible(move |s| s.border_color(t.accent)),
+                move |window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.clear_search(window, cx);
                         this.select_category(cat, cx);
                     });
-                })
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = entity_ax.update(cx, |this, cx| {
-                        this.clear_search(window, cx);
-                        this.select_category(cat, cx);
-                    });
-                })
-                .child(icons::render(
-                    glyph,
-                    IconSize::Md,
-                    if active { t.text } else { t.text_dim },
-                    t,
-                ))
-                .child(label)
+                },
+            )
+            .child(icons::render(
+                glyph,
+                IconSize::Md,
+                if active { t.text } else { t.text_dim },
+                t,
+            ))
+            .child(label)
         });
 
         div()
@@ -725,49 +716,15 @@ impl SettingsWindow {
         trailing: AnyElement,
         t: ThemeTokens,
     ) -> AnyElement {
-        div()
-            .id(SharedString::from(id.to_owned()))
-            .w_full()
-            .flex_none()
-            .min_h(px(40.))
-            .py(px(8.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(150.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .text_color(t.text)
-                            .child(title.to_owned()),
-                    )
-                    .when_some(desc.filter(|d| !d.is_empty()), |d, text| {
-                        d.child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(text.to_owned()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .max_w_full()
-                    .child(trailing),
-            )
-            .into_any_element()
+        row_shell(
+            SharedString::from(id.to_owned()),
+            false,
+            title.to_owned(),
+            desc.filter(|d| !d.is_empty()).map(|d| d.to_owned().into()),
+            trailing,
+            8.,
+            t,
+        )
     }
 
     fn render_setting_row(
@@ -818,62 +775,33 @@ impl SettingsWindow {
                     .children(options.iter().enumerate().map(|(i, opt)| {
                         let active = i == current;
                         let disabled = no_alt_mono && i == 1;
-                        let label = opt.label(english);
-                        let seg_id = SharedString::from(format!("settings-{}-{i}", id.id()));
-                        let entity_click = entity.clone();
-                        let entity_ax = entity.clone();
-                        let base = div()
-                            .id(seg_id.clone())
-                            .accessibility_id(seg_id)
-                            .role(Role::Button)
-                            .aria_label(label)
-                            .aria_selected(active)
-                            .when(disabled, |d| {
-                                d.aria_description(if english {
-                                    "No alternate system monospace font detected"
-                                } else {
-                                    "系统未检测到替代等宽字体"
-                                })
-                                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                            })
-                            .when(!disabled, |d| {
-                                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(move |_, window, cx| {
-                                        if !active
-                                            && let Some(change) = catalog::change_for_segment(id, i)
-                                        {
-                                            let _ = entity_click.update(cx, |this, cx| {
-                                                this.emit(
-                                                    SettingsCommand::Save(change.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    })
-                                    .on_a11y_action(
-                                        AccessibleAction::Click,
-                                        move |_, window, cx| {
-                                            if !active
-                                                && let Some(change) =
-                                                    catalog::change_for_segment(id, i)
-                                            {
-                                                let _ = entity_ax.update(cx, |this, cx| {
-                                                    this.emit(
-                                                        SettingsCommand::Save(change.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                    )
-                            })
-                            .child(label);
-                        style_segment(base, active, disabled, t)
-                            .flex_none()
-                            .h(t.control_h_md)
-                            .px(px(11.))
+                        let disabled_desc = disabled.then_some(tr(
+                            english,
+                            "系统未检测到替代等宽字体",
+                            "No alternate system monospace font detected",
+                        ));
+                        let entity = entity.clone();
+                        segment_item(
+                            SharedString::from(format!("settings-{}-{i}", id.id())),
+                            opt.get(english),
+                            active,
+                            disabled,
+                            disabled_desc,
+                            t,
+                            move |window, cx| {
+                                if let Some(change) = catalog::change_for_segment(id, i) {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.emit(
+                                            SettingsCommand::Save(change.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        )
+                        .h(t.control_h_md)
+                        .px(px(11.))
                     }))
                     .into_any_element()
             }
@@ -923,20 +851,11 @@ impl SettingsWindow {
                 )
                 .into_any_element()
             }
-            ControlKind::FontWithPreset {
-                placeholder_zh,
-                placeholder_en,
-            } => {
+            ControlKind::FontWithPreset { placeholder } => {
                 let current_val = match spec.id {
                     SettingId::UiFont => prefs.ui_font.as_str(),
                     _ => prefs.mono_font.as_str(),
                 };
-                let input = match spec.id {
-                    SettingId::UiFont => self.ui_font_input.clone(),
-                    _ => self.mono_font_input.clone(),
-                };
-                let is_system = current_val == "system";
-                let is_iris = current_val == "iris";
                 let no_alt =
                     spec.id == SettingId::MonoFont && !self.appearance.has_alternate_mono();
                 let id = spec.id;
@@ -948,260 +867,134 @@ impl SettingsWindow {
                     .aria_label(title)
                     .children(
                         [
-                            ("Iris", 0usize, is_iris, false),
+                            ("Iris", 0usize, current_val == "iris", false),
                             (
-                                if english { "System" } else { "系统" },
+                                tr(english, "系统", "System"),
                                 1usize,
-                                is_system,
+                                current_val == "system",
                                 no_alt,
                             ),
                         ]
                         .into_iter()
                         .map(|(label, idx, active, disabled)| {
-                            let seg_id =
-                                SharedString::from(format!("settings-font-{}-{idx}", id.id()));
-                            let e1 = e_seg.clone();
-                            let e2 = e_seg.clone();
-                            let base = div()
-                                .id(seg_id.clone())
-                                .accessibility_id(seg_id)
-                                .role(Role::Button)
-                                .aria_label(label)
-                                .aria_selected(active)
-                                .when(!disabled, |d| {
-                                    d.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        if !active
-                                            && let Some(change) =
-                                                catalog::change_for_segment(id, idx)
-                                        {
-                                            let _ = e1.update(cx, |this, cx| {
-                                                this.emit(
-                                                    SettingsCommand::Save(change.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    })
-                                    .on_a11y_action(
-                                        AccessibleAction::Click,
-                                        move |_, window, cx| {
-                                            if !active
-                                                && let Some(change) =
-                                                    catalog::change_for_segment(id, idx)
-                                            {
-                                                let _ = e2.update(cx, |this, cx| {
-                                                    this.emit(
-                                                        SettingsCommand::Save(change.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                    )
-                                })
-                                .child(label);
-                            style_segment(base, active, disabled, t)
-                                .flex_none()
-                                .h(t.control_h_md)
-                                .px(px(10.))
+                            let e = e_seg.clone();
+                            segment_item(
+                                SharedString::from(format!("settings-font-{}-{idx}", id.id())),
+                                label,
+                                active,
+                                disabled,
+                                None,
+                                t,
+                                move |window, cx| {
+                                    if let Some(change) = catalog::change_for_segment(id, idx) {
+                                        let _ = e.update(cx, |this, cx| {
+                                            this.emit(
+                                                SettingsCommand::Save(change.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )
+                            .h(t.control_h_md)
+                            .px(px(10.))
                         }),
                     );
-                let box_el = self.render_font_input(
-                    id,
-                    input,
-                    if english {
-                        placeholder_en
-                    } else {
-                        placeholder_zh
-                    },
-                    t,
-                    english,
-                    window,
-                    cx,
-                );
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .child(seg)
-                    .child(box_el)
+                    .child(self.render_font_input(
+                        id,
+                        placeholder.get(english),
+                        t,
+                        english,
+                        window,
+                        cx,
+                    ))
                     .into_any_element()
             }
-            ControlKind::FontOnly {
-                placeholder_zh,
-                placeholder_en,
-            } => self
-                .render_font_input(
-                    spec.id,
-                    self.sub_font_input.clone(),
-                    if english {
-                        placeholder_en
-                    } else {
-                        placeholder_zh
-                    },
-                    t,
-                    english,
-                    window,
-                    cx,
-                )
+            ControlKind::FontOnly { placeholder } => self
+                .render_font_input(spec.id, placeholder.get(english), t, english, window, cx)
                 .into_any_element(),
             ControlKind::FolderPicker => {
-                let e_pick = cx.entity().downgrade();
-                let e_rev = e_pick.clone();
-                let e_ask = e_pick.clone();
                 let has_dir = !prefs.screenshot_dir.is_empty();
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .when(has_dir, |d| {
-                        d.child(
-                            kit::Button::secondary(
-                                "settings-shot-dir-reveal",
-                                if english { "Reveal" } else { "打开目录" },
-                                t,
-                            )
-                            .h(t.control_h_md)
-                            .on_press(move |window, cx| {
-                                let _ = e_rev.update(cx, |this, cx| {
-                                    this.emit(SettingsCommand::RevealScreenshotDir, window, cx);
-                                });
-                            }),
-                        )
-                        .child(
-                            kit::Button::secondary(
-                                "settings-shot-dir-ask",
-                                if english {
-                                    "Ask each time"
-                                } else {
-                                    "每次询问"
-                                },
-                                t,
-                            )
-                            .h(t.control_h_md)
-                            .on_press(move |window, cx| {
-                                let _ = e_ask.update(cx, |this, cx| {
-                                    this.emit(
-                                        SettingsCommand::Save(Change::ScreenshotDir(String::new())),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                        )
-                    })
-                    .child(
-                        kit::Button::secondary(
-                            "settings-shot-dir-pick",
-                            if english {
-                                "Choose folder"
-                            } else {
-                                "选择目录"
-                            },
+                        d.child(cmd_button(
+                            "settings-shot-dir-reveal",
+                            tr(english, "打开目录", "Reveal"),
+                            kit::ButtonVariant::Secondary,
+                            false,
+                            SettingsCommand::RevealScreenshotDir,
                             t,
-                        )
-                        .h(t.control_h_md)
-                        .on_press(move |window, cx| {
-                            let _ = e_pick.update(cx, |this, cx| {
-                                this.emit(SettingsCommand::PickScreenshotDir, window, cx);
-                            });
-                        }),
-                    )
+                            cx,
+                        ))
+                        .child(cmd_button(
+                            "settings-shot-dir-ask",
+                            tr(english, "每次询问", "Ask each time"),
+                            kit::ButtonVariant::Secondary,
+                            false,
+                            SettingsCommand::Save(Change::ScreenshotDir(String::new())),
+                            t,
+                            cx,
+                        ))
+                    })
+                    .child(cmd_button(
+                        "settings-shot-dir-pick",
+                        tr(english, "选择目录", "Choose folder"),
+                        kit::ButtonVariant::Secondary,
+                        false,
+                        SettingsCommand::PickScreenshotDir,
+                        t,
+                        cx,
+                    ))
                     .into_any_element()
             }
         };
 
         let effective_desc: Option<SharedString> = if spec.id == SettingId::ScreenshotDir {
-            if prefs.screenshot_dir.is_empty() {
-                Some(
-                    if english {
-                        "Ask each time when saving"
-                    } else {
-                        "每次保存时选择目录"
-                    }
-                    .into(),
-                )
+            Some(if prefs.screenshot_dir.is_empty() {
+                tr(english, "每次保存时选择目录", "Ask each time when saving").into()
             } else {
-                Some(prefs.screenshot_dir.clone().into())
-            }
+                prefs.screenshot_dir.clone().into()
+            })
         } else {
             desc.map(Into::into)
         };
 
-        div()
-            .id(SharedString::from(format!("settings-row-{}", spec.id.id())))
-            .relative()
-            .w_full()
-            .flex_none()
-            .min_h(px(40.))
-            .py(px(8.))
-            .when(highlighted, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(-10.))
-                        .right(px(-10.))
-                        .rounded(t.r_sm)
-                        .bg(t.accent_tint),
-                )
-            })
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(150.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(t.text_md).text_color(t.text).child(title))
-                    .when_some(effective_desc, |d, text| {
-                        d.child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(text),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .max_w_full()
-                    .child(control),
-            )
-            .into_any_element()
+        row_shell(
+            SharedString::from(format!("settings-row-{}", spec.id.id())),
+            highlighted,
+            title,
+            effective_desc,
+            control,
+            0.,
+            t,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_font_input(
         &self,
         id: SettingId,
-        input: Entity<SingleLine>,
         placeholder: &'static str,
         t: ThemeTokens,
         english: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let focused = input.read(cx).focus.is_focused(window);
-        let show_ph = {
-            let d = &input.read(cx).draft;
-            d.text.is_empty() && d.mark.is_none()
+        let input = match id {
+            SettingId::UiFont => self.ui_font_input.clone(),
+            SettingId::MonoFont => self.mono_font_input.clone(),
+            _ => self.sub_font_input.clone(),
         };
+        let focused = input.read(cx).focus.is_focused(window);
         let e_key = cx.entity().downgrade();
         let e_apply = e_key.clone();
         div()
@@ -1228,33 +1021,12 @@ impl SettingsWindow {
                             cx.stop_propagation();
                         }
                     })
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .when(show_ph, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_dim)
-                                        .child(placeholder),
-                                )
-                            })
-                            .child(input),
-                    ),
+                    .child(line_with_placeholder(input, placeholder, t, cx)),
             )
             .child(
                 kit::Button::secondary(
                     SharedString::from(format!("settings-font-apply-{}", id.id())),
-                    if english { "Apply" } else { "应用" },
+                    tr(english, "应用", "Apply"),
                     t,
                 )
                 .h(t.control_h_md)
@@ -1273,58 +1045,21 @@ impl SettingsWindow {
         english: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let title = link.title.get(english);
-        let desc = link.desc.map(|d| d.get(english));
         let cat = link.category;
         let kind = link.subpage_kind;
-        let id = SharedString::from(format!("settings-{}", kind.id()));
         let entity = cx.entity().downgrade();
-        let entity_ax = entity.clone();
-        div()
-            .id(id.clone())
-            .accessibility_id(id)
-            .role(Role::Button)
-            .aria_label(title)
-            .when_some(desc, |d, text| d.aria_description(text))
-            .map(|row| row_wash(row, t))
-            .cursor_pointer()
-            .w_full()
-            .flex_none()
-            .min_h(px(40.))
-            .py(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .focus_visible(move |s| s.border_color(t.accent))
-            .on_click(move |_, _, cx| {
+        chevron_row(
+            SharedString::from(format!("settings-{}", kind.id())),
+            link.title.get(english).into(),
+            link.desc.map(|d| d.get(english).into()),
+            CHEVRON_RIGHT_SVG,
+            t,
+            move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     this.open_subpage(cat, Some(kind.to_subpage()), cx);
                 });
-            })
-            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                let _ = entity_ax.update(cx, |this, cx| {
-                    this.open_subpage(cat, Some(kind.to_subpage()), cx);
-                });
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(t.text_md).text_color(t.text).child(title))
-                    .when_some(desc, |d, text| {
-                        d.child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(text),
-                        )
-                    }),
-            )
-            .child(icons::render_bytes(CHEVRON_RIGHT_SVG, px(12.), t.text_dim))
-            .into_any_element()
+            },
+        )
     }
 
     fn render_gesture_rows(
@@ -1365,53 +1100,31 @@ impl SettingsWindow {
                     let active = act_id == current;
                     let opt_label = if english { en.clone() } else { zh.clone() };
                     let next_action = (!act_id.is_empty()).then(|| act_id.clone());
-                    let next_ax = next_action.clone();
-                    let c1 = content.clone();
-                    let s1 = slot.clone();
-                    let c2 = content.clone();
-                    let s2 = slot.clone();
-                    let e1 = e_seg.clone();
-                    let e2 = e_seg.clone();
-                    let seg_id = SharedString::from(format!("settings-gesture-{gi}-{oi}"));
-                    let base = div()
-                        .id(seg_id.clone())
-                        .accessibility_id(seg_id)
-                        .role(Role::Button)
-                        .aria_label(opt_label.clone())
-                        .aria_selected(active)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            if !active {
-                                let _ = e1.update(cx, |this, cx| {
-                                    this.emit(
-                                        SettingsCommand::SetGesture {
-                                            content: c1.clone(),
-                                            slot: s1.clone(),
-                                            action: next_action.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        })
-                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            if !active {
-                                let _ = e2.update(cx, |this, cx| {
-                                    this.emit(
-                                        SettingsCommand::SetGesture {
-                                            content: c2.clone(),
-                                            slot: s2.clone(),
-                                            action: next_ax.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        })
-                        .child(opt_label);
-                    style_segment(base, active, false, t).flex_none().px(px(9.))
+                    let c = content.clone();
+                    let s = slot.clone();
+                    let e = e_seg.clone();
+                    segment_item(
+                        SharedString::from(format!("settings-gesture-{gi}-{oi}")),
+                        opt_label,
+                        active,
+                        false,
+                        None,
+                        t,
+                        move |window, cx| {
+                            let _ = e.update(cx, |this, cx| {
+                                this.emit(
+                                    SettingsCommand::SetGesture {
+                                        content: c.clone(),
+                                        slot: s.clone(),
+                                        action: next_action.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .px(px(9.))
                 }))
                 .into_any_element();
             out.push(self.render_action_row(
@@ -1440,61 +1153,51 @@ impl SettingsWindow {
             format!("{count} 项")
         };
         let entity = cx.entity().downgrade();
-        let entity_ax = entity.clone();
         let chevron = if expanded {
             CHEVRON_DOWN_SVG
         } else {
             CHEVRON_RIGHT_SVG
         };
-        div()
-            .id(SharedString::from(format!(
-                "settings-advanced-{}",
-                category.id()
-            )))
-            .accessibility_id(SharedString::from(format!(
-                "settings-advanced-{}",
-                category.id()
-            )))
-            .role(Role::Button)
-            .aria_label(format!("{label} {count_text}"))
-            .aria_expanded(expanded)
-            .map(|row| row_wash(row, t))
-            .cursor_pointer()
-            .w_full()
-            .flex_none()
-            .h(px(40.))
-            .mt(px(24.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .focus_visible(move |s| s.border_color(t.accent))
-            .on_click(move |_, _, cx| {
+        let adv_id = SharedString::from(format!("settings-advanced-{}", category.id()));
+        on_activate(
+            div()
+                .id(adv_id.clone())
+                .accessibility_id(adv_id)
+                .role(Role::Button)
+                .aria_label(format!("{label} {count_text}"))
+                .aria_expanded(expanded)
+                .map(|row| row_wash(row, t))
+                .cursor_pointer()
+                .w_full()
+                .flex_none()
+                .h(px(40.))
+                .mt(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .focus_visible(move |s| s.border_color(t.accent)),
+            move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     this.nav.toggle_advanced(category);
                     cx.notify();
                 });
-            })
-            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                let _ = entity_ax.update(cx, |this, cx| {
-                    this.nav.toggle_advanced(category);
-                    cx.notify();
-                });
-            })
-            .child(icons::render_bytes(chevron, px(12.), t.text_dim))
-            .child(
-                div()
-                    .text_size(t.text_md)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(count_text),
-            )
-            .into_any_element()
+            },
+        )
+        .child(icons::render_bytes(chevron, px(12.), t.text_dim))
+        .child(
+            div()
+                .text_size(t.text_md)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(count_text),
+        )
+        .into_any_element()
     }
 
     fn append_setting_group(
@@ -1559,52 +1262,47 @@ impl SettingsWindow {
             }
             for (index, hit) in hits.into_iter().enumerate() {
                 let entity = cx.entity().downgrade();
-                let entity_ax = entity.clone();
-                let hit_click = hit.clone();
-                let hit_ax = hit.clone();
+                let hit_act = hit.clone();
                 let row_id = SharedString::from(format!("settings-hit-{index}"));
                 items.push(
-                    div()
-                        .id(row_id.clone())
-                        .accessibility_id(row_id)
-                        .role(Role::Button)
-                        .aria_label(format!("{} {}", hit.title, hit.breadcrumb))
-                        .map(|row| row_wash(row, t))
-                        .cursor_pointer()
-                        .w_full()
-                        .flex_none()
-                        .min_h(px(40.))
-                        .py(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .focus_visible(move |s| s.border_color(t.accent))
-                        .on_click(move |_, window, cx| {
+                    on_activate(
+                        div()
+                            .id(row_id.clone())
+                            .accessibility_id(row_id)
+                            .role(Role::Button)
+                            .aria_label(format!("{} {}", hit.title, hit.breadcrumb))
+                            .map(|row| row_wash(row, t))
+                            .cursor_pointer()
+                            .w_full()
+                            .flex_none()
+                            .min_h(px(40.))
+                            .py(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .focus_visible(move |s| s.border_color(t.accent)),
+                        move |window, cx| {
                             let _ = entity.update(cx, |this, cx| {
-                                this.activate_search_hit(&hit_click, window, cx);
+                                this.activate_search_hit(&hit_act, window, cx);
                             });
-                        })
-                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            let _ = entity_ax.update(cx, |this, cx| {
-                                this.activate_search_hit(&hit_ax, window, cx);
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .child(hit.title),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(hit.breadcrumb),
-                        )
-                        .into_any_element(),
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(t.text_md)
+                            .text_color(t.text)
+                            .child(hit.title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(hit.breadcrumb),
+                    )
+                    .into_any_element(),
                 );
             }
             return items;
@@ -1780,6 +1478,119 @@ impl SettingsWindow {
 }
 
 /// The one large line that names a settings page.
+pub(super) const fn tr<'a>(english: bool, zh: &'a str, en: &'a str) -> &'a str {
+    if english { en } else { zh }
+}
+
+pub(super) fn line_with_placeholder(
+    input: Entity<SingleLine>,
+    placeholder: &'static str,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    let show_ph = {
+        let d = &input.read(cx).draft;
+        d.text.is_empty() && d.mark.is_none()
+    };
+    div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .when(show_ph, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(placeholder),
+            )
+        })
+        .child(input)
+}
+
+fn row_shell(
+    id: SharedString,
+    highlighted: bool,
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    trailing: AnyElement,
+    trailing_gap: f32,
+    t: ThemeTokens,
+) -> AnyElement {
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .flex_none()
+        .min_h(px(40.))
+        .py(px(8.))
+        .when(highlighted, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-10.))
+                    .right(px(-10.))
+                    .rounded(t.r_sm)
+                    .bg(t.accent_tint),
+            )
+        })
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .child(title.into()),
+                )
+                .when_some(desc, |d, text| {
+                    d.child(
+                        div()
+                            .text_size(t.text_sm)
+                            .text_color(t.text_dim)
+                            .child(text),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .when(trailing_gap > 0., |d| d.gap(px(trailing_gap)))
+                .max_w_full()
+                .child(trailing),
+        )
+        .into_any_element()
+}
+
+pub(super) fn muted_note(text: impl Into<SharedString>, py_val: f32, t: ThemeTokens) -> AnyElement {
+    div()
+        .w_full()
+        .py(px(py_val))
+        .text_size(t.text_sm)
+        .text_color(t.text_dim)
+        .child(text.into())
+        .into_any_element()
+}
+
 pub(super) fn page_title_size(t: ThemeTokens) -> gpui::Pixels {
     px((f32::from(t.text_md) * 1.7).round())
 }
@@ -1801,6 +1612,236 @@ pub(super) fn row_wash(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
             .group_hover(GROUP, move |s| s.bg(t.hover))
             .group_active(GROUP, move |s| s.bg(t.selected)),
     )
+}
+
+/// Bind both pointer click and accessibility Click to one handler.
+pub(super) fn on_activate(
+    el: Stateful<Div>,
+    f: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let f_ax = f.clone();
+    el.on_click(move |_, window, cx| f(window, cx))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            f_ax(window, cx)
+        })
+}
+
+/// Shared segmented control option button used across settings tabs.
+pub(super) fn segment_item(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    disabled_desc: Option<&'static str>,
+    t: ThemeTokens,
+    on_select: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let label = label.into();
+    let base = div()
+        .id(id.clone())
+        .accessibility_id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .when(disabled, |d| {
+            d.when_some(disabled_desc, |d, desc| d.aria_description(desc))
+                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+        })
+        .when(!disabled, |d| {
+            on_activate(
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                move |window, cx| {
+                    if !active {
+                        on_select(window, cx);
+                    }
+                },
+            )
+        })
+        .child(label);
+    style_segment(base, active, disabled, t).flex_none()
+}
+
+/// Clickable disclosure row with title, optional description, and trailing chevron.
+pub(super) fn chevron_row(
+    id: SharedString,
+    title: SharedString,
+    desc: Option<SharedString>,
+    chevron: &'static [u8],
+    t: ThemeTokens,
+    on_press: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let desc = desc.filter(|d| !d.is_empty());
+    on_activate(
+        div()
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .when_some(desc.clone(), |d, text| d.aria_description(text))
+            .map(|row| row_wash(row, t))
+            .cursor_pointer()
+            .w_full()
+            .flex_none()
+            .min_h(px(40.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .focus_visible(move |s| s.border_color(t.accent)),
+        on_press,
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().text_size(t.text_md).text_color(t.text).child(title))
+            .when_some(desc, |d, text| {
+                d.child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim)
+                        .child(text),
+                )
+            }),
+    )
+    .child(icons::render_bytes(chevron, px(12.), t.text_dim))
+    .into_any_element()
+}
+
+/// Info status banner box shared across settings tabs and subpages.
+pub(super) fn status_box(
+    id: &'static str,
+    text: SharedString,
+    mb: f32,
+    px_pad: f32,
+    py_pad: f32,
+    t: ThemeTokens,
+) -> AnyElement {
+    div()
+        .w_full()
+        .flex_none()
+        .mb(px(mb))
+        .px(px(px_pad))
+        .py(px(py_pad))
+        .bg(t.bg)
+        .rounded(t.r_sm)
+        .child(kit::status_banner(id, text, BannerTone::Info, t))
+        .into_any_element()
+}
+
+pub(super) fn styled_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    variant: kit::ButtonVariant,
+    t: ThemeTokens,
+) -> kit::Button {
+    match variant {
+        kit::ButtonVariant::Primary => kit::Button::primary(id, label, t),
+        kit::ButtonVariant::Ghost => kit::Button::ghost(id, label, t),
+        kit::ButtonVariant::Danger => kit::Button::danger(id, label, t),
+        _ => kit::Button::secondary(id, label, t),
+    }
+}
+
+/// Settings action button that dispatches a [`SettingsCommand`] on press.
+pub(super) fn cmd_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    variant: kit::ButtonVariant,
+    disabled: bool,
+    command: SettingsCommand,
+    t: ThemeTokens,
+    cx: &Context<SettingsWindow>,
+) -> Stateful<Div> {
+    let entity = cx.entity().downgrade();
+    styled_button(id, label, variant, t)
+        .h(t.control_h_md)
+        .disabled(disabled)
+        .on_press(move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.emit(command.clone(), window, cx);
+            });
+        })
+}
+
+pub(super) struct ConfirmSpec<'a> {
+    pub key: String,
+    pub ask_id: SharedString,
+    pub cancel_id: SharedString,
+    pub confirm_id: SharedString,
+    pub ask_label: &'a str,
+    pub confirm_label: &'a str,
+    pub ask_variant: kit::ButtonVariant,
+    pub disabled: bool,
+    pub gap: f32,
+    pub command: SettingsCommand,
+}
+
+/// Two-step inline confirmation control (Ask button -> Cancel + Confirm danger button).
+pub(super) fn confirm_buttons(
+    view: &SettingsWindow,
+    spec: ConfirmSpec<'_>,
+    t: ThemeTokens,
+    english: bool,
+    cx: &Context<SettingsWindow>,
+) -> AnyElement {
+    let ConfirmSpec {
+        key,
+        ask_id,
+        cancel_id,
+        confirm_id,
+        ask_label,
+        confirm_label,
+        ask_variant,
+        disabled,
+        gap,
+        command,
+    } = spec;
+    if !disabled && view.confirm_key.as_deref() == Some(key.as_str()) {
+        let e_yes = cx.entity().downgrade();
+        let e_no = e_yes.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(gap))
+            .child(
+                kit::Button::secondary(cancel_id, tr(english, "取消", "Cancel"), t)
+                    .h(t.control_h_md)
+                    .on_press(move |_, cx| {
+                        let _ = e_no.update(cx, |this, cx| {
+                            this.confirm_key = None;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                kit::Button::danger(confirm_id, confirm_label, t)
+                    .h(t.control_h_md)
+                    .on_press(move |window, cx| {
+                        let _ = e_yes.update(cx, |this, cx| {
+                            this.confirm_key = None;
+                            this.emit(command.clone(), window, cx);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .into_any_element()
+    } else {
+        let e_ask = cx.entity().downgrade();
+        styled_button(ask_id, ask_label, ask_variant, t)
+            .h(t.control_h_md)
+            .disabled(disabled)
+            .on_press(move |_, cx| {
+                let _ = e_ask.update(cx, |this, cx| {
+                    this.confirm_key = Some(key.clone());
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for SettingsWindow {

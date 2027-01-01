@@ -31,65 +31,29 @@ pub(in crate::ui) enum TimelineVisibility {
     Hidden,
 }
 
-pub(in crate::ui) fn ui_size_from_str(value: &str) -> UiSize {
-    match value {
-        "small" => UiSize::Small,
-        "large" => UiSize::Large,
-        "xlarge" => UiSize::XLarge,
-        _ => UiSize::Standard,
-    }
+macro_rules! str_enum {
+    ($from:ident, $to:ident, $ty:ty, default: $def:ident => $def_s:literal, $($var:ident => $s:literal),+ $(,)?) => {
+        pub(in crate::ui) fn $from(value: &str) -> $ty {
+            match value { $($s => <$ty>::$var,)+ _ => <$ty>::$def }
+        }
+        pub(in crate::ui) fn $to(value: $ty) -> &'static str {
+            match value { <$ty>::$def => $def_s, $(<$ty>::$var => $s,)+ }
+        }
+    };
 }
 
-pub(in crate::ui) fn ui_size_to_str(size: UiSize) -> &'static str {
-    match size {
-        UiSize::Small => "small",
-        UiSize::Standard => "standard",
-        UiSize::Large => "large",
-        UiSize::XLarge => "xlarge",
-    }
-}
+str_enum!(ui_size_from_str, ui_size_to_str, UiSize,
+    default: Standard => "standard", Small => "small", Large => "large", XLarge => "xlarge");
+str_enum!(playback_mode_from_str, playback_mode_to_str, PlaybackMode,
+    default: Pause => "pause", Next => "next", RepeatAll => "repeat_all", Loop => "loop", Shuffle => "shuffle");
+str_enum!(capture_format_from_str, capture_format_to_str, Format,
+    default: Png => "png", Jpeg => "jpeg", Webp => "webp");
 
 pub(in crate::ui) fn timeline_visibility_from_str(value: &str) -> TimelineVisibility {
     match value {
         "hover" => TimelineVisibility::Hover,
         "hidden" => TimelineVisibility::Hidden,
         _ => TimelineVisibility::Always,
-    }
-}
-
-pub(in crate::ui) fn playback_mode_from_str(value: &str) -> PlaybackMode {
-    match value {
-        "next" => PlaybackMode::Next,
-        "repeat_all" => PlaybackMode::RepeatAll,
-        "loop" => PlaybackMode::Loop,
-        "shuffle" => PlaybackMode::Shuffle,
-        _ => PlaybackMode::Pause,
-    }
-}
-
-pub(in crate::ui) fn playback_mode_to_str(mode: PlaybackMode) -> &'static str {
-    match mode {
-        PlaybackMode::Pause => "pause",
-        PlaybackMode::Next => "next",
-        PlaybackMode::RepeatAll => "repeat_all",
-        PlaybackMode::Loop => "loop",
-        PlaybackMode::Shuffle => "shuffle",
-    }
-}
-
-pub(in crate::ui) fn capture_format_from_str(value: &str) -> Format {
-    match value {
-        "jpeg" => Format::Jpeg,
-        "webp" => Format::Webp,
-        _ => Format::Png,
-    }
-}
-
-pub(in crate::ui) fn capture_format_to_str(format: Format) -> &'static str {
-    match format {
-        Format::Png => "png",
-        Format::Jpeg => "jpeg",
-        Format::Webp => "webp",
     }
 }
 
@@ -147,57 +111,41 @@ pub(in crate::ui) fn audio_effects_from_preferences(
 }
 
 pub(in crate::ui) fn apply_change(prefs: &mut Preferences, change: &Change) {
-    match change {
-        Change::SeekStep(v) => prefs.seek_step = *v,
-        Change::ResumePlayback(v) => prefs.resume_playback = *v,
-        Change::SimultaneousPlayback(v) => prefs.simultaneous_playback = *v,
-        Change::RememberWindowSize(v) => prefs.remember_window_size = *v,
-        Change::AlwaysOnTopMode(v) => prefs.always_on_top_mode = v.clone(),
-        Change::OpenWindowSize(v) => prefs.open_window_size = v.clone(),
-        Change::FitWindowToVideo(v) => prefs.fit_window_to_video = *v,
-        Change::FramelessWindow(v) => prefs.frameless_window = *v,
-        Change::FullscreenHideMs(v) => prefs.fullscreen_hide_ms = *v,
-        Change::Theme(v) => prefs.theme = v.clone(),
-        Change::UiSize(v) => prefs.ui_size = v.clone(),
-        Change::Language(v) => prefs.language = v.clone(),
-        Change::UiFont(v) => prefs.ui_font = v.clone(),
-        Change::MonoFont(v) => prefs.mono_font = v.clone(),
-        Change::TimelineStyle(v) => prefs.timeline_style = v.clone(),
-        Change::TimelineVisibility(v) => prefs.timeline_visibility = v.clone(),
-        Change::DockStyle(v) => prefs.dock_style = v.clone(),
-        Change::SidebarSide(v) => prefs.sidebar_side = v.clone(),
-        Change::SidebarEdgeReveal(v) => prefs.sidebar_edge_reveal = *v,
-        Change::EndBehavior(v) => prefs.end_behavior = v.clone(),
-        Change::HoldSpeed(v) => prefs.hold_speed = *v,
-        Change::SpeedStep(v) => prefs.speed_step = *v,
-        Change::SingleWindow(v) => prefs.single_window = *v,
-        Change::HardwareDecoding(v) => prefs.hardware_decoding = *v,
-        Change::ScreenshotFormat(v) => prefs.screenshot_format = v.clone(),
-        Change::ScreenshotSubtitles(v) => prefs.screenshot_subtitles = *v,
-        Change::StartWindow(v) => prefs.start_window = v.clone(),
-        Change::MusicModeFit(v) => prefs.music_mode_fit = *v,
-        Change::FineTools(v) => prefs.fine_tools = *v,
-        Change::OsdPosition(v) => prefs.osd_position = v.clone(),
-        Change::FullscreenClock(v) => prefs.fullscreen_clock = v.clone(),
-        Change::ScreenshotDir(v) => prefs.screenshot_dir = v.clone(),
-        Change::ScreenshotClipboard(v) => prefs.screenshot_clipboard = *v,
-        Change::PhotoDefaultView(v) => prefs.photo_default_view = v.clone(),
-        Change::PhotoDblclick(v) => prefs.photo_dblclick = v.clone(),
-        Change::PhotoFilmstrip(v) => prefs.photo_filmstrip = *v,
-        Change::SubLang(v) => prefs.sub_lang = v.clone(),
-        Change::SubFont(v) => prefs.sub_font = v.clone(),
-        Change::SubBorder(v) => prefs.sub_border = *v,
-        Change::SubShadow(v) => prefs.sub_shadow = *v,
-        Change::SubBgOpacity(v) => prefs.sub_bg_opacity = *v,
-        Change::SecondarySubPos(v) => prefs.secondary_sub_pos = *v,
-        Change::AssOverride(v) => prefs.ass_override = v.clone(),
-        Change::AudioPitch(v) => prefs.audio_pitch = *v,
-        Change::AudioPassthrough(v) => prefs.audio_passthrough = v.clone(),
-        Change::AudioGain(v) => prefs.audio_gain = *v,
-        Change::DownmixNormalize(v) => prefs.downmix_normalize = *v,
-        Change::DownmixLfe(v) => prefs.downmix_lfe = *v,
-        Change::DownmixCenter(v) => prefs.downmix_center = *v,
-        Change::DownmixSurround(v) => prefs.downmix_surround = *v,
+    macro_rules! apply {
+        (copy: [$($cv:ident => $cf:ident),* $(,)?], clone: [$($sv:ident => $sf:ident),* $(,)?]) => {
+            match change {
+                $(Change::$cv(v) => prefs.$cf = *v,)*
+                $(Change::$sv(v) => prefs.$sf = v.clone(),)*
+            }
+        };
+    }
+    apply! {
+        copy: [
+            SeekStep => seek_step, ResumePlayback => resume_playback,
+            SimultaneousPlayback => simultaneous_playback, RememberWindowSize => remember_window_size,
+            FitWindowToVideo => fit_window_to_video, FramelessWindow => frameless_window,
+            FullscreenHideMs => fullscreen_hide_ms, SidebarEdgeReveal => sidebar_edge_reveal,
+            HoldSpeed => hold_speed, SpeedStep => speed_step, SingleWindow => single_window,
+            HardwareDecoding => hardware_decoding, ScreenshotSubtitles => screenshot_subtitles,
+            MusicModeFit => music_mode_fit, FineTools => fine_tools,
+            ScreenshotClipboard => screenshot_clipboard, PhotoFilmstrip => photo_filmstrip,
+            SubBorder => sub_border, SubShadow => sub_shadow, SubBgOpacity => sub_bg_opacity,
+            SecondarySubPos => secondary_sub_pos, AudioPitch => audio_pitch, AudioGain => audio_gain,
+            DownmixNormalize => downmix_normalize, DownmixLfe => downmix_lfe,
+            DownmixCenter => downmix_center, DownmixSurround => downmix_surround,
+        ],
+        clone: [
+            AlwaysOnTopMode => always_on_top_mode, OpenWindowSize => open_window_size,
+            Theme => theme, UiSize => ui_size, Language => language, UiFont => ui_font,
+            MonoFont => mono_font, TimelineStyle => timeline_style,
+            TimelineVisibility => timeline_visibility, DockStyle => dock_style,
+            SidebarSide => sidebar_side, EndBehavior => end_behavior,
+            ScreenshotFormat => screenshot_format, StartWindow => start_window,
+            OsdPosition => osd_position, FullscreenClock => fullscreen_clock,
+            ScreenshotDir => screenshot_dir, PhotoDefaultView => photo_default_view,
+            PhotoDblclick => photo_dblclick, SubLang => sub_lang, SubFont => sub_font,
+            AssOverride => ass_override, AudioPassthrough => audio_passthrough,
+        ]
     }
 }
 

@@ -431,8 +431,8 @@ impl Desktop {
         self.fine_tools = prefs.fine_tools;
         self.music_mode_fit = prefs.music_mode_fit;
         self.osd_position = prefs.osd_position.clone();
-        self.fullscreen_clock = prefs.fullscreen_clock.clone();
-        if self.fullscreen_clock == "off" {
+        if prefs.fullscreen_clock != self.fullscreen_clock {
+            self.fullscreen_clock = prefs.fullscreen_clock.clone();
             self.clock_task = None;
         }
         self.timeline_visibility =
@@ -751,8 +751,10 @@ impl Desktop {
         self.stage_menu = None;
         self.colors = video::color::Colors::new(request.id());
         let saved_style = self.subtitles.style.clone();
+        let saved_secondary_pos = self.subtitles.secondary_sub_pos;
         self.subtitles = subtitles::Subtitles::new(cx);
         self.subtitles.apply_style(saved_style);
+        self.subtitles.apply_secondary_sub_pos(saved_secondary_pos);
         self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
         self.more = controls::More::new(cx);
@@ -776,10 +778,10 @@ impl Desktop {
             .parent()
             .map(startup::file_title)
             .filter(|name| !name.is_empty());
-        // A modal or a gallery selection retains focus during automatic advancement.
+        // A modal or a gallery selection/search retains focus during automatic advancement.
         if !self.modal_open()
             && !self.notes_focused(window, cx)
-            && !self.gallery.focused(window)
+            && !self.gallery.any_focused(window, cx)
             && !self.gallery.slideshow_focused(window)
         {
             window.focus(&self.focus, cx);
@@ -914,7 +916,7 @@ impl Desktop {
             self.note_load_failed(id, cx);
             if !self.modal_open()
                 && !self.notes_focused(window, cx)
-                && !self.gallery.focused(window)
+                && !self.gallery.any_focused(window, cx)
                 && !self.gallery.slideshow_focused(window)
             {
                 window.focus(self.entry_focus(), cx);
@@ -1067,8 +1069,7 @@ impl Desktop {
         if (update.state.paused || update.state.ended) && self.speed.is_holding() {
             self.cancel_speed(cx);
         }
-        let applied = update.receipts.clone();
-        for receipt in update.receipts {
+        for &receipt in &update.receipts {
             #[cfg(all(feature = "devtools", iris_native_video_probe))]
             if let Some(trial) = &mut self.seek_trial {
                 trial.meter.observe(receipt, trial.meter.elapsed());
@@ -1110,7 +1111,7 @@ impl Desktop {
             });
         }
         if update.state.still_image {
-            self.track_note_photo(&applied);
+            self.track_note_photo(&update.receipts);
             self.photo
                 .mount(id, update.frame.as_ref(), update.full_size, cx);
             if update.state.animation_failed {
@@ -1326,11 +1327,6 @@ impl Desktop {
         }
     }
 
-    fn toggle_subtitles_quick(&mut self, cx: &mut Context<Self>) {
-        self.subtitles.visible = !self.subtitles.visible;
-        cx.notify();
-    }
-
     pub(super) fn open_stage_menu(
         &mut self,
         position: gpui::Point<Pixels>,
@@ -1348,11 +1344,10 @@ impl Desktop {
             .as_deref()
             .is_some_and(|uri| self.is_favorite_uri(uri, cx));
         let has_multi_audio = state.audio.is_some_and(|t| t.count > 1);
-        let has_subs = !self.subtitles.snapshot.tracks.is_empty()
-            || !self.subtitles.snapshot.embedded.is_empty()
-            || self.subtitles.snapshot.primary.is_some()
-            || self.subtitles.snapshot.secondary.is_some();
+        let has_subs = self.subtitles.has_any();
+        let subs_shown = self.subtitles.is_shown();
         let is_photo = state.still_image;
+        let can_transform = is_photo || self.video.layout().is_some();
         use context_menu::MenuEntry;
         let mut entries = vec![
             MenuEntry::action(
@@ -1379,26 +1374,22 @@ impl Desktop {
                 ),
             ));
             entries.push(
-                MenuEntry::toggle(
-                    "subs",
-                    a.label("显示字幕", "Show subtitles"),
-                    self.subtitles.visible,
-                )
-                .enabled(has_subs),
+                MenuEntry::toggle("subs", a.label("显示字幕", "Show subtitles"), subs_shown)
+                    .enabled(has_subs),
             );
             entries.push(
                 MenuEntry::action("audio", a.label("切换音轨", "Next audio track"))
                     .enabled(has_multi_audio),
             );
         }
-        entries.push(MenuEntry::action(
-            "rotate",
-            a.label("顺时针旋转 90°", "Rotate 90° CW"),
-        ));
-        entries.push(MenuEntry::action(
-            "flip-h",
-            a.label("水平翻转", "Flip horizontal"),
-        ));
+        entries.push(
+            MenuEntry::action("rotate", a.label("顺时针旋转 90°", "Rotate 90° CW"))
+                .enabled(can_transform),
+        );
+        entries.push(
+            MenuEntry::action("flip-h", a.label("水平翻转", "Flip horizontal"))
+                .enabled(can_transform),
+        );
         entries.push(MenuEntry::Separator);
         entries.push(
             MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
@@ -1442,6 +1433,54 @@ impl Desktop {
         cx.notify();
     }
 
+    fn open_path_context_menu(
+        &mut self,
+        play_label: &'static str,
+        reorder: Option<(bool, bool)>,
+        position: gpui::Point<Pixels>,
+        target: ContextMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = match &target {
+            ContextMenuTarget::GalleryFile { path, .. }
+            | ContextMenuTarget::GalleryPlaylist { path, .. } => path.as_deref(),
+            ContextMenuTarget::Stage => None,
+        };
+        let uri = path
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 4096);
+        let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
+        let has_local = path.is_some_and(|p| p.is_absolute());
+        let a = self.workspace_appearance(cx);
+        use context_menu::MenuEntry;
+        let mut entries = vec![
+            MenuEntry::action("play", play_label),
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(uri.is_some()),
+            MenuEntry::Separator,
+        ];
+        if let Some((can_up, can_down)) = reorder {
+            entries.extend([
+                MenuEntry::action("move-up", a.label("上移", "Move up")).enabled(can_up),
+                MenuEntry::action("move-down", a.label("下移", "Move down")).enabled(can_down),
+                MenuEntry::Separator,
+            ]);
+        }
+        entries.extend([
+            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
+                .enabled(has_local),
+            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
+        ]);
+        self.stage_menu = Some(context_menu::ContextMenuState::new(
+            [f32::from(position.x), f32::from(position.y)],
+            entries,
+            target,
+        ));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     pub(in crate::ui) fn open_gallery_file_menu(
         &mut self,
         index: usize,
@@ -1450,12 +1489,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() || self.choosing {
+        if self.modal_open() || self.choosing || self.gallery_row_info(index).is_none() {
             return;
         }
-        let Some((_, _)) = self.gallery_row_info(index) else {
-            return;
-        };
         let path = self
             .inputs
             .gallery_batch()
@@ -1463,37 +1499,24 @@ impl Desktop {
             .get(slot)
             .and_then(|item| item.path())
             .map(std::path::Path::to_owned);
-        let uri = path
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .filter(|s| !s.is_empty() && s.len() <= 4096);
-        let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
-        let has_local = path.as_deref().is_some_and(|p| p.is_absolute());
-        let a = self.workspace_appearance(cx);
-        use context_menu::MenuEntry;
-        let entries = vec![
-            MenuEntry::action("play", a.label("打开 / 播放", "Play / Open")),
-            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
-                .enabled(uri.is_some()),
-            MenuEntry::Separator,
-            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
-                .enabled(has_local),
-            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
-        ];
-        self.stage_menu = Some(context_menu::ContextMenuState::new(
-            [f32::from(position.x), f32::from(position.y)],
-            entries,
+        let play_label = self
+            .workspace_appearance(cx)
+            .label("打开 / 播放", "Play / Open");
+        self.open_path_context_menu(
+            play_label,
+            None,
+            position,
             ContextMenuTarget::GalleryFile { index, path },
-        ));
-        window.focus(&self.focus, cx);
-        cx.notify();
+            window,
+            cx,
+        );
     }
 
     pub(in crate::ui) fn open_playlist_row_menu(
         &mut self,
         index: usize,
         path: Option<std::path::PathBuf>,
-        (can_up, can_down): (bool, bool),
+        reorder: (bool, bool),
         position: gpui::Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1501,33 +1524,15 @@ impl Desktop {
         if self.modal_open() || self.choosing {
             return;
         }
-        let uri = path
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .filter(|s| !s.is_empty() && s.len() <= 4096);
-        let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
-        let has_local = path.as_deref().is_some_and(|p| p.is_absolute());
-        let a = self.workspace_appearance(cx);
-        use context_menu::MenuEntry;
-        let entries = vec![
-            MenuEntry::action("play", a.label("播放", "Play")),
-            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
-                .enabled(uri.is_some()),
-            MenuEntry::Separator,
-            MenuEntry::action("move-up", a.label("上移", "Move up")).enabled(can_up),
-            MenuEntry::action("move-down", a.label("下移", "Move down")).enabled(can_down),
-            MenuEntry::Separator,
-            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
-                .enabled(has_local),
-            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
-        ];
-        self.stage_menu = Some(context_menu::ContextMenuState::new(
-            [f32::from(position.x), f32::from(position.y)],
-            entries,
+        let play_label = self.workspace_appearance(cx).label("播放", "Play");
+        self.open_path_context_menu(
+            play_label,
+            Some(reorder),
+            position,
             ContextMenuTarget::GalleryPlaylist { index, path },
-        ));
-        window.focus(&self.focus, cx);
-        cx.notify();
+            window,
+            cx,
+        );
     }
 
     fn dismiss_stage_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1576,18 +1581,10 @@ impl Desktop {
             ContextMenuTarget::Stage => match action_id {
                 "toggle" => self.perform(Action::Toggle, cx),
                 "mute" => self.perform(self.player.toggle_mute(), cx),
-                "prev" => {
-                    if let Some(a) = self.player.step_queue(iris_app::QueueStep::Previous) {
-                        self.queue_action(a, window, cx);
-                    }
-                }
-                "next" => {
-                    if let Some(a) = self.player.step_queue(iris_app::QueueStep::Next) {
-                        self.queue_action(a, window, cx);
-                    }
-                }
+                "prev" => self.step_queue_action(iris_app::QueueStep::Previous, window, cx),
+                "next" => self.step_queue_action(iris_app::QueueStep::Next, window, cx),
                 "speed" => self.cycle_speed_quick(cx),
-                "subs" => self.toggle_subtitles_quick(cx),
+                "subs" => self.toggle_subtitles(cx),
                 "audio" => self.cycle_audio_quick(cx),
                 "rotate" => self.perform(Action::Video(iris_app::VideoAction::RotateClockwise), cx),
                 "flip-h" => self.perform(Action::Video(iris_app::VideoAction::FlipHorizontal), cx),
@@ -1595,60 +1592,52 @@ impl Desktop {
                 "frameless" => self.toggle_frameless(window, cx),
                 "pin" => self.press_pin(window, cx),
                 "screenshot" => self.begin_screenshot(window, cx),
-                "copy-frame" => self.begin_screenshot(window, cx),
+                "copy-frame" => self.begin_copy_frame(window, cx),
                 "notes" => self.open_notes(window, cx),
                 "details" => self.begin_details(window, cx),
                 "settings" => self.open_settings(window, cx),
                 _ => {}
             },
             ContextMenuTarget::GalleryFile { index, path } => match action_id {
-                "play" => {
-                    self.activate_gallery_row(index, window, cx);
-                }
-                "favorite" => {
-                    if let Some(uri) = path.as_deref().and_then(|p| p.to_str()) {
-                        self.toggle_favorite_uri(uri.to_owned(), cx);
-                    }
-                }
-                "reveal" => {
-                    if let Some(path) = path.filter(|p| p.is_absolute()) {
-                        cx.reveal_path(&path);
-                    }
-                }
-                "copy-path" => {
-                    if let Some(path) = path.filter(|p| p.is_absolute()) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            path.display().to_string(),
-                        ));
-                    }
-                }
-                _ => {}
+                "play" => self.activate_gallery_row(index, window, cx),
+                _ => self.activate_path_menu_action(action_id, path, cx),
             },
             ContextMenuTarget::GalleryPlaylist { index, path } => match action_id {
                 "play" => self.playlist_context_action(index, "play", window, cx),
                 "move-up" => self.playlist_context_action(index, "up", window, cx),
                 "move-down" => self.playlist_context_action(index, "down", window, cx),
-                "favorite" => {
-                    if let Some(uri) = path.as_deref().and_then(|p| p.to_str()) {
-                        self.toggle_favorite_uri(uri.to_owned(), cx);
-                    }
-                }
-                "reveal" => {
-                    if let Some(path) = path.filter(|p| p.is_absolute()) {
-                        cx.reveal_path(&path);
-                    }
-                }
-                "copy-path" => {
-                    if let Some(path) = path.filter(|p| p.is_absolute()) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            path.display().to_string(),
-                        ));
-                    }
-                }
-                _ => {}
+                _ => self.activate_path_menu_action(action_id, path, cx),
             },
         }
         cx.notify();
+    }
+
+    fn activate_path_menu_action(
+        &mut self,
+        action_id: &str,
+        path: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        match action_id {
+            "favorite" => {
+                if let Some(uri) = path.as_deref().and_then(|p| p.to_str()) {
+                    self.toggle_favorite_uri(uri.to_owned(), cx);
+                }
+            }
+            "reveal" => {
+                if let Some(path) = path.filter(|p| p.is_absolute()) {
+                    cx.reveal_path(&path);
+                }
+            }
+            "copy-path" => {
+                if let Some(path) = path.filter(|p| p.is_absolute()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        path.display().to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn stage_menu_overlay(

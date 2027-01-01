@@ -12,6 +12,7 @@ use state::{Dock, Filter, Layout, Mode, Mount, Pick, Row, Rows};
 
 mod collection;
 mod filmstrip;
+pub(in crate::ui) use filmstrip::PhotoGridEntry;
 mod lists;
 mod local;
 mod marks;
@@ -195,10 +196,15 @@ impl Gallery {
     /// Bind once when accepting a new gesture, including browsing-only drops.
     /// Slots in LocalBatch cannot reorder. Allocate a separate identity for
     /// every occurrence, including repeated paths and re-drops of the same file.
-    pub(super) fn replace_local(&mut self, batch: &LocalBatch, window: &mut Window) {
+    pub(super) fn replace_local(
+        &mut self,
+        batch: &LocalBatch,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         let snapshot = local::index(batch, &mut self.next_id);
         self.source_stamps = Default::default();
-        self.bind(Some(snapshot), None, batch.start_row(), window);
+        self.bind(Some(snapshot), None, batch.start_row(), window, cx);
     }
 
     pub(super) fn replace_source(
@@ -208,6 +214,7 @@ impl Gallery {
         session: u64,
         stamps: crate::library::PreviewStamps,
         window: &mut Window,
+        cx: &mut Context<Desktop>,
     ) {
         let visible = local::Source::new(browser, session);
         if self
@@ -222,6 +229,7 @@ impl Gallery {
             Some(visible),
             batch.start_row(),
             window,
+            cx,
         );
     }
 
@@ -231,11 +239,14 @@ impl Gallery {
         source: Option<local::Source>,
         target: Option<usize>,
         window: &mut Window,
+        cx: &mut Context<Desktop>,
     ) {
         self.album = None;
         self.lists.view = None;
         self.collection = None;
         self.marks = marks::State::default();
+        self.search_query.clear();
+        self.reset_search_input(window, cx);
         self.slides.reset_span();
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
@@ -364,6 +375,36 @@ impl Gallery {
             .is_some_and(|s| s.read(cx).focus.is_focused(window))
     }
 
+    fn reset_search_input(&self, window: &mut Window, cx: &mut Context<Desktop>) {
+        if let Some(field) = self.search.clone() {
+            field.update(cx, |input, cx| {
+                if !input.draft.text.is_empty() || input.draft.mark.is_some() {
+                    input.draft.text.clear();
+                    input.draft.mark = None;
+                    input.draft.set_selection(0..0);
+                    window.notify_text_input_changed(&input.focus);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn any_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focused(window) || self.search_focused(window, cx)
+    }
+
+    /// Returns `None` while IME composition is active (so Escape lets IME cancel),
+    /// `Some(true)` when the raw draft text is non-empty (including whitespace),
+    /// or `Some(false)` when the search box is empty.
+    pub(super) fn search_escape_has_draft(&self, cx: &gpui::App) -> Option<bool> {
+        let draft = &self.search.as_ref()?.read(cx).draft;
+        if draft.mark.is_some() {
+            None
+        } else {
+            Some(!draft.text.is_empty())
+        }
+    }
+
     fn dragging(&self) -> bool {
         self.dock.resizing() || self.scroll_drag.is_some()
     }
@@ -433,7 +474,12 @@ impl Gallery {
 }
 
 impl Desktop {
-    pub(in crate::ui) fn disconnect_album(&mut self, source: u64, window: &mut Window) {
+    pub(in crate::ui) fn disconnect_album(
+        &mut self,
+        source: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .gallery
             .album
@@ -441,7 +487,7 @@ impl Desktop {
             .is_some_and(|a| a.id() == source)
         {
             self.inputs.stop();
-            self.gallery.bind(None, None, None, window);
+            self.gallery.bind(None, None, None, window, cx);
         }
     }
 
@@ -472,7 +518,7 @@ impl Desktop {
             timer.await;
             let _ = weak.update_in(cx, |view, window, cx| {
                 if view.gallery.album.as_ref().is_some_and(|a| a.id() == id) {
-                    view.disconnect_album(id, window);
+                    view.disconnect_album(id, window, cx);
                     view.message = Some(view.appearance.label(
                         "图库访问已到期，请重新选择来源。",
                         "Gallery access expired. Select the source again.",
@@ -502,6 +548,7 @@ impl Desktop {
             None,
             None,
             window,
+            cx,
         );
         gallery.album = Some(album);
         if let Some(panel) = &mut gallery.panel {
@@ -599,6 +646,11 @@ impl Desktop {
             return;
         }
         self.gallery.search_query = query.clone();
+        if !query.is_empty()
+            && let Some(panel) = &mut self.gallery.panel
+        {
+            panel.preview = false;
+        }
         self.gallery.previews.suspend(window);
         let top = self.gallery.top();
         let batch = self.inputs.gallery_batch();
@@ -627,15 +679,16 @@ impl Desktop {
         cx.notify();
     }
 
-    fn clear_gallery_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_gallery_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gallery.reset_search_input(window, cx);
         if let Some(field) = self.gallery.search.clone() {
-            field.update(cx, |input, cx| {
-                input.draft.text.clear();
-                input.draft.set_selection(0..0);
-                cx.notify();
-            });
             self.filter_gallery_by_text(&field, window, cx);
         }
+    }
+
+    pub(super) fn focus_gallery_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gallery.focus_list(window, cx);
+        cx.notify();
     }
 
     fn restore_gallery_focus(
@@ -651,7 +704,7 @@ impl Desktop {
     }
 
     fn hide_gallery(&mut self, reason: Hide, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.gallery.focused(window);
+        let focused = self.gallery.any_focused(window, cx);
         let Some(panel) = self.gallery.panel.take() else {
             return;
         };

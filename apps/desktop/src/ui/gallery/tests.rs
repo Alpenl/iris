@@ -431,3 +431,53 @@ fn a_recycled_option_must_be_rendered_again_before_any_activation() {
     assert!(mount.accepts_node(1, replacement));
     assert!(!mount.accepts_node(2, replacement));
 }
+
+#[test]
+fn text_search_filters_all_media_and_photos_and_composes_with_marks() {
+    let mut rows = directory();
+    let p0 = rows.at(0).unwrap(); // photo slot 0
+    let m1 = rows.at(1).unwrap(); // media slot 1
+    let p2 = rows.at(2).unwrap(); // photo slot 2
+    let m3 = rows.at(3).unwrap(); // media slot 3
+    let query = HashSet::from([p0.id, m1.id, p2.id]);
+
+    // Filter::All must respect filter_query.
+    rows.filter_query(Some(&query), 0.);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.at(0), Some(p0));
+    assert_eq!(rows.at(1), Some(m1));
+    assert_eq!(rows.at(2), Some(p2));
+    assert_eq!(rows.target_row(), Some(0));
+
+    // Switching to Media preserves the text query and shows only matching media.
+    rows.filter_to(Filter::Media, 0.);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.at(0), Some(m1));
+    assert_eq!(rows.target_row(), None);
+
+    // Switching to Photos preserves the text query and shows only matching photos.
+    rows.filter_to(Filter::Photos, 0.);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.at(0), Some(p0));
+    assert_eq!(rows.at(1), Some(p2));
+    assert_eq!(rows.target_row(), Some(0));
+
+    // Combining photo marks with text search intersects both filters.
+    let marks = HashSet::from([p2.id, m3.id]);
+    rows.filter_marked(&marks, 0.);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.at(0), Some(p2));
+
+    // Clearing the text query keeps the photo marks filter active.
+    rows.filter_query(None, 0.);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.at(0), Some(p2));
+
+    // Replacing rows resets both query and mark filters.
+    rows.filter_to(Filter::All, 0.);
+    rows.filter_query(Some(&query), 0.);
+    assert_eq!(rows.len(), 3);
+    rows.replace(episodes(), Some(2), false, 0.).unwrap();
+    assert_eq!(rows.len(), 398);
+    assert_eq!(rows.target_row(), Some(2));
+}

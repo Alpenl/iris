@@ -124,6 +124,44 @@ pub(super) struct PlaybackBridge {
     executor_started: bool,
 }
 
+fn playback_event(
+    generation: Generation,
+    state: State,
+    duration: f64,
+    state_changed: bool,
+) -> HostEvent<()> {
+    let position = state.position.as_secs_f64();
+    if state.ended {
+        HostEvent::MediaEnded { generation }
+    } else if state_changed {
+        let mut event = HostEvent::StateChanged {
+            generation,
+            snapshot: Default::default(),
+        };
+        if let HostEvent::StateChanged { snapshot, .. } = &mut event {
+            snapshot.media = Some(generation.media);
+            snapshot.paused = state.paused;
+            snapshot.position = position;
+            snapshot.duration = duration;
+        }
+        event
+    } else {
+        HostEvent::Tick {
+            generation,
+            position,
+            duration,
+            paused: state.paused,
+        }
+    }
+}
+
+fn is_fatal_publish(err: &Result<(), ErrorCode>) -> bool {
+    matches!(
+        err,
+        Err(ErrorCode::StaleHandle | ErrorCode::Cancelled | ErrorCode::Timeout)
+    )
+}
+
 impl PlaybackBridge {
     pub(super) fn is_empty(&self) -> bool {
         self.runtimes.is_empty()
@@ -171,12 +209,12 @@ impl PlaybackBridge {
                     generation: active.generation,
                     position: state.position.as_secs_f64(),
                 };
-                if matches!(
-                    active
-                        .runtime
-                        .publish_to(index, active.scope, &subscription, &event),
-                    Err(ErrorCode::StaleHandle | ErrorCode::Cancelled | ErrorCode::Timeout)
-                ) {
+                if is_fatal_publish(&active.runtime.publish_to(
+                    index,
+                    active.scope,
+                    &subscription,
+                    &event,
+                )) {
                     stale.push(key.clone());
                     continue;
                 }
@@ -187,42 +225,23 @@ impl PlaybackBridge {
                     current_index,
                     order,
                 };
-                if matches!(
-                    active
-                        .runtime
-                        .publish_to(index, active.scope, &subscription, &event),
-                    Err(ErrorCode::StaleHandle | ErrorCode::Cancelled | ErrorCode::Timeout)
-                ) {
+                if is_fatal_publish(&active.runtime.publish_to(
+                    index,
+                    active.scope,
+                    &subscription,
+                    &event,
+                )) {
                     stale.push(key.clone());
                     continue;
                 }
             }
             let duration = state.duration.map_or(0.0, |d| d.as_secs_f64());
-            let position = state.position.as_secs_f64();
-            let event = if state.ended {
-                HostEvent::MediaEnded {
-                    generation: active.generation,
-                }
-            } else if active.initial || active.last_paused != Some(state.paused) {
-                let mut event = HostEvent::StateChanged {
-                    generation: active.generation,
-                    snapshot: Default::default(),
-                };
-                if let HostEvent::StateChanged { snapshot, .. } = &mut event {
-                    snapshot.media = Some(active.generation.media);
-                    snapshot.paused = state.paused;
-                    snapshot.position = position;
-                    snapshot.duration = duration;
-                }
-                event
-            } else {
-                HostEvent::Tick {
-                    generation: active.generation,
-                    position,
-                    duration,
-                    paused: state.paused,
-                }
-            };
+            let event = playback_event(
+                active.generation,
+                state,
+                duration,
+                active.initial || active.last_paused != Some(state.paused),
+            );
             match active
                 .runtime
                 .publish_to(index, active.scope, &subscription, &event)
@@ -304,18 +323,22 @@ impl PlaybackBridge {
     }
 
     #[cfg(test)]
+    fn active_mut(&mut self, owner: &Registration) -> Result<&mut ActiveRuntime, ErrorCode> {
+        let key = owner.id().to_ascii_lowercase();
+        self.runtimes
+            .get_mut(&key)
+            .filter(|a| a.owner == *owner)
+            .ok_or(ErrorCode::StaleHandle)
+    }
+
+    #[cfg(test)]
     pub(super) fn next_event(
         &mut self,
         index: &ManifestIndex,
         owner: &Registration,
         subscription: &Subscription,
     ) -> Result<Option<HostEvent<()>>, ErrorCode> {
-        let key = owner.id().to_ascii_lowercase();
-        let active = self
-            .runtimes
-            .get_mut(&key)
-            .filter(|a| a.owner == *owner)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let active = self.active_mut(owner)?;
         active.runtime.next_event(index, active.scope, subscription)
     }
 
@@ -326,22 +349,16 @@ impl PlaybackBridge {
         owner: &Registration,
         subscription: &Subscription,
     ) -> Result<Option<PlaybackSnapshot>, ErrorCode> {
-        let key = owner.id().to_ascii_lowercase();
-        let active = self
-            .runtimes
-            .get_mut(&key)
-            .filter(|a| a.owner == *owner)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let active = self.active_mut(owner)?;
         active.runtime.snapshot(index, active.scope, subscription)
     }
 
-    /// Execute one bounded non-media control invocation with single-layer
-    /// recursion rejection and per-owner fault isolation.
     #[cfg(test)]
-    pub(super) fn invoke_control<T>(
+    fn run_control<T>(
         &mut self,
         index: &ManifestIndex,
         req: ControlRequest<'_>,
+        retire_on_fault: bool,
         transport: impl FnOnce(&mut Invocation, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
         apply: impl FnOnce(&[HostCommand]) -> T,
     ) -> Result<T, ErrorCode> {
@@ -367,17 +384,32 @@ impl PlaybackBridge {
             .command(index, command_id, &binding, scope, access, deadline)?;
         let done = job.exchange(transport);
         let result = active.runtime.finish(index, done, scope, access, apply);
-        if matches!(
-            result,
-            Err(ErrorCode::Timeout
-                | ErrorCode::IoError
-                | ErrorCode::Internal
-                | ErrorCode::QuotaExceeded)
-        ) && let Some(mut faulted) = self.runtimes.remove(&key)
+        if retire_on_fault
+            && matches!(
+                result,
+                Err(ErrorCode::Timeout
+                    | ErrorCode::IoError
+                    | ErrorCode::Internal
+                    | ErrorCode::QuotaExceeded)
+            )
+            && let Some(mut faulted) = self.runtimes.remove(&key)
         {
             faulted.stop();
         }
         result
+    }
+
+    /// Execute one bounded non-media control invocation with single-layer
+    /// recursion rejection and per-owner fault isolation.
+    #[cfg(test)]
+    pub(super) fn invoke_control<T>(
+        &mut self,
+        index: &ManifestIndex,
+        req: ControlRequest<'_>,
+        transport: impl FnOnce(&mut Invocation, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
+        apply: impl FnOnce(&[HostCommand]) -> T,
+    ) -> Result<T, ErrorCode> {
+        self.run_control(index, req, true, transport, apply)
     }
 
     /// Run a slow-export chunk stream (`ChunkMode::Export`) without dropping
@@ -389,31 +421,16 @@ impl PlaybackBridge {
         req: ControlRequest<'_>,
         stream: impl FnOnce(&mut Chunks<'_>) -> Result<Vec<u8>, ErrorCode>,
     ) -> Result<(), ErrorCode> {
-        let _guard = DispatchGuard::enter(&self.dispatching)?;
-        let ControlRequest {
-            owner,
-            command_id,
-            scope,
-            access,
-            deadline,
-        } = req;
-        let key = owner.id().to_ascii_lowercase();
-        let active = self
-            .runtimes
-            .get_mut(&key)
-            .filter(|a| a.owner == *owner && a.scope == scope)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let binding = active
-            .runtime
-            .grant(index, Requester::User, access, deadline)?;
-        let job = active
-            .runtime
-            .command(index, command_id, &binding, scope, access, deadline)?;
-        let done = job.exchange(|invocation, _| {
-            let mut chunks = invocation.chunks(ChunkMode::Export)?;
-            stream(&mut chunks)
-        });
-        active.runtime.finish(index, done, scope, access, |_| ())
+        self.run_control(
+            index,
+            req,
+            false,
+            |invocation, _| {
+                let mut chunks = invocation.chunks(ChunkMode::Export)?;
+                stream(&mut chunks)
+            },
+            |_| (),
+        )
     }
 }
 
@@ -581,31 +598,8 @@ impl Observer {
             return Err(ErrorCode::StaleHandle);
         }
         let state = current(player, self.request.load).inspect_err(|_| self.stop())?;
-        let generation = FIRST;
-        let position = state.position.as_secs_f64();
         let duration = state.duration.ok_or(ErrorCode::Unsupported)?.as_secs_f64();
-        let event = if state.ended {
-            HostEvent::MediaEnded { generation }
-        } else if self.initial {
-            let mut event = HostEvent::StateChanged {
-                generation,
-                snapshot: Default::default(),
-            };
-            if let HostEvent::StateChanged { snapshot, .. } = &mut event {
-                snapshot.media = Some(generation.media);
-                snapshot.paused = state.paused;
-                snapshot.position = position;
-                snapshot.duration = duration;
-            }
-            event
-        } else {
-            HostEvent::Tick {
-                generation,
-                position,
-                duration,
-                paused: state.paused,
-            }
-        };
+        let event = playback_event(FIRST, state, duration, self.initial);
         self.deliver(desk, event)?;
         self.initial = false;
         Ok(())
@@ -727,16 +721,57 @@ mod unit_tests {
     fn open_player() -> (Player, LoadId) {
         let mut player = Player::default();
         let load = player.open("private-local-media.mkv".into()).unwrap().id();
+        observe_pos(&mut player, load, 10, false);
+        (player, load)
+    }
+
+    fn observe_pos(player: &mut Player, load: LoadId, secs: u64, ended: bool) {
         assert!(player.observe(
             load,
             State {
                 duration: Some(Duration::from_secs(120)),
-                position: Duration::from_secs(10),
+                position: Duration::from_secs(secs),
                 paused: false,
+                ended,
                 ..State::default()
             }
         ));
-        (player, load)
+    }
+
+    fn sub_start<'a>(
+        owner: &Registration,
+        scope: Scope,
+        load: LoadId,
+        deadline: Instant,
+    ) -> SubscriptionStart<'a> {
+        SubscriptionStart {
+            owner: owner.clone(),
+            command_id: "observe",
+            scope,
+            load,
+            generation: Generation {
+                media: Id(1),
+                context: Id(1),
+                seek: Id(0),
+            },
+            deadline,
+        }
+    }
+
+    fn ctl_req<'a>(
+        owner: &'a Registration,
+        command_id: &'a str,
+        scope: Scope,
+        cap: Capability,
+        deadline: Instant,
+    ) -> ControlRequest<'a> {
+        ControlRequest {
+            owner,
+            command_id,
+            scope,
+            access: Access::local(cap, Requester::User, 1, 1),
+            deadline,
+        }
     }
 
     #[test]
@@ -778,10 +813,10 @@ mod unit_tests {
         assert!(!center.has_active_playback());
         assert!(!center.has_playback_executor());
         // Safe / Private profiles never allow playback bridge activation.
-        let mut private = PluginCenter::for_profile(ProfileMode::Private);
-        assert_eq!(private.playback_mut().err(), Some(ErrorCode::Denied));
-        let mut safe = PluginCenter::for_profile(ProfileMode::Safe);
-        assert_eq!(safe.playback_mut().err(), Some(ErrorCode::Denied));
+        for mode in [ProfileMode::Private, ProfileMode::Safe] {
+            let mut restricted = PluginCenter::for_profile(mode);
+            assert_eq!(restricted.playback_mut().err(), Some(ErrorCode::Denied));
+        }
         // Even registering 100 manifests without explicit user enable/grant
         // keeps playback bridge completely unallocated.
         center
@@ -803,53 +838,23 @@ mod unit_tests {
         let owner = index.register(&manifest_bytes("sample.observer")).unwrap();
         let (mut player, load) = open_player();
         let scope = Scope::normal(7, 1, 1, 1);
-        let generation = Generation {
-            media: Id(1),
-            context: Id(1),
-            seek: Id(0),
-        };
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut bridge = PlaybackBridge::default();
         let sub = bridge
-            .start_subscription(
-                &index,
-                SubscriptionStart {
-                    owner: owner.clone(),
-                    command_id: "observe",
-                    scope,
-                    load,
-                    generation,
-                    deadline,
-                },
-                |_, _| Ok(ok_empty()),
-            )
+            .start_subscription(&index, sub_start(&owner, scope, load, deadline), |_, _| {
+                Ok(ok_empty())
+            })
             .unwrap();
         assert!(!bridge.has_executor());
 
         // Initial StateChanged + burst of Ticks coalesce down to latest Tick
         bridge.observe_player(&index, &player, load, false, None);
         for sec in 11..=15 {
-            assert!(player.observe(
-                load,
-                State {
-                    duration: Some(Duration::from_secs(120)),
-                    position: Duration::from_secs(sec),
-                    paused: false,
-                    ..State::default()
-                }
-            ));
+            observe_pos(&mut player, load, sec, false);
             bridge.observe_player(&index, &player, load, false, None);
         }
         // Discrete Seeked + QueueChanged + MediaEnded + MediaClosed must all survive
-        assert!(player.observe(
-            load,
-            State {
-                duration: Some(Duration::from_secs(120)),
-                position: Duration::from_secs(42),
-                paused: false,
-                ..State::default()
-            }
-        ));
+        observe_pos(&mut player, load, 42, false);
         bridge.observe_player(
             &index,
             &player,
@@ -857,16 +862,7 @@ mod unit_tests {
             true,
             Some((5, Some(2), QueueOrder::Sequential)),
         );
-        assert!(player.observe(
-            load,
-            State {
-                duration: Some(Duration::from_secs(120)),
-                position: Duration::from_secs(120),
-                paused: false,
-                ended: true,
-                ..State::default()
-            }
-        ));
+        observe_pos(&mut player, load, 120, true);
         bridge.observe_player(&index, &player, load, false, None);
 
         let snap = bridge
@@ -913,41 +909,20 @@ mod unit_tests {
         let owner = index.register(&manifest_bytes("sample.exporter")).unwrap();
         let (player, load) = open_player();
         let scope = Scope::normal(7, 1, 1, 1);
-        let generation = Generation {
-            media: Id(1),
-            context: Id(1),
-            seek: Id(0),
-        };
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut bridge = PlaybackBridge::default();
         let _sub = bridge
-            .start_subscription(
-                &index,
-                SubscriptionStart {
-                    owner: owner.clone(),
-                    command_id: "observe",
-                    scope,
-                    load,
-                    generation,
-                    deadline,
-                },
-                |_, _| Ok(ok_empty()),
-            )
+            .start_subscription(&index, sub_start(&owner, scope, load, deadline), |_, _| {
+                Ok(ok_empty())
+            })
             .unwrap();
 
         // Single-layer recursion guard: entering while dispatching is Denied.
         let nested_guard = DispatchGuard::enter(&bridge.dispatching).unwrap();
-        let notify = Access::local(Capability::Notifications, Requester::User, 1, 1);
         assert_eq!(
             bridge.invoke_control(
                 &index,
-                ControlRequest {
-                    owner: &owner,
-                    command_id: "notify",
-                    scope,
-                    access: notify,
-                    deadline,
-                },
+                ctl_req(&owner, "notify", scope, Capability::Notifications, deadline),
                 |_, _| Ok(ok_empty()),
                 |_| ()
             ),
@@ -956,18 +931,11 @@ mod unit_tests {
         drop(nested_guard);
 
         // Slow-export chunk streaming preserves exact ordering under backpressure
-        let enhance = Access::local(Capability::MediaEnhance, Requester::User, 1, 1);
         let mut collected = Vec::new();
         bridge
             .run_export_chunks(
                 &index,
-                ControlRequest {
-                    owner: &owner,
-                    command_id: "enhance",
-                    scope,
-                    access: enhance,
-                    deadline,
-                },
+                ctl_req(&owner, "enhance", scope, Capability::MediaEnhance, deadline),
                 |chunks| {
                     chunks.offer(0, b"chunk-0")?;
                     // Consumer has not drained yet -> Backpressure, chunk 0 NOT dropped
@@ -997,13 +965,7 @@ mod unit_tests {
         assert_eq!(
             bridge.invoke_control(
                 &index,
-                ControlRequest {
-                    owner: &owner,
-                    command_id: "notify",
-                    scope,
-                    access: notify,
-                    deadline,
-                },
+                ctl_req(&owner, "notify", scope, Capability::Notifications, deadline),
                 move |_, _| Ok(oversized),
                 |_| ()
             ),
@@ -1020,53 +982,31 @@ mod unit_tests {
         let healthy = index.register(&manifest_bytes("sample.healthy")).unwrap();
         let (mut player, load) = open_player();
         let scope = Scope::normal(7, 1, 1, 1);
-        let generation = Generation {
-            media: Id(1),
-            context: Id(1),
-            seek: Id(0),
-        };
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut bridge = PlaybackBridge::default();
         let sub_faulty = bridge
-            .start_subscription(
-                &index,
-                SubscriptionStart {
-                    owner: faulty.clone(),
-                    command_id: "observe",
-                    scope,
-                    load,
-                    generation,
-                    deadline,
-                },
-                |_, _| Ok(ok_empty()),
-            )
+            .start_subscription(&index, sub_start(&faulty, scope, load, deadline), |_, _| {
+                Ok(ok_empty())
+            })
             .unwrap();
         let sub_healthy = bridge
             .start_subscription(
                 &index,
-                SubscriptionStart {
-                    owner: healthy.clone(),
-                    command_id: "observe",
-                    scope,
-                    load,
-                    generation,
-                    deadline,
-                },
+                sub_start(&healthy, scope, load, deadline),
                 |_, _| Ok(ok_empty()),
             )
             .unwrap();
 
-        let notify = Access::local(Capability::Notifications, Requester::User, 1, 1);
         assert_eq!(
             bridge.invoke_control(
                 &index,
-                ControlRequest {
-                    owner: &faulty,
-                    command_id: "notify",
+                ctl_req(
+                    &faulty,
+                    "notify",
                     scope,
-                    access: notify,
-                    deadline,
-                },
+                    Capability::Notifications,
+                    deadline
+                ),
                 |_, _| Err(ErrorCode::Timeout),
                 |_| ()
             ),
@@ -1076,15 +1016,7 @@ mod unit_tests {
         assert_eq!(sub_faulty.check(), Err(ErrorCode::Cancelled));
         assert!(sub_healthy.check().is_ok());
         assert_eq!(player.phase(), Phase::Playing);
-        assert!(player.observe(
-            load,
-            State {
-                duration: Some(Duration::from_secs(120)),
-                position: Duration::from_secs(25),
-                paused: false,
-                ..State::default()
-            }
-        ));
+        observe_pos(&mut player, load, 25, false);
         bridge.observe_player(&index, &player, load, false, None);
         assert!(matches!(
             bridge.next_event(&index, &healthy, &sub_healthy).unwrap(),

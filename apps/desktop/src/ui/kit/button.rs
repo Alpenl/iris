@@ -8,13 +8,11 @@
 
 use gpui::{
     AccessibleAction, AnyElement, AnyView, App, ClickEvent, Context, Div, ElementId, FocusHandle,
-    FontWeight, MouseButton, MouseDownEvent, Rgba, Role, SharedString, Stateful, StyleRefinement,
-    Svg, Window, div, prelude::*, px, rgba,
+    FontWeight, MouseButton, Rgba, Role, SharedString, Stateful, StyleRefinement, Svg, Window, div,
+    prelude::*, px, rgba,
 };
 
 use super::icons::{self, Glyph, IconSize};
-use super::model::ControlState;
-use super::surface::tooltip_view;
 use super::tokens::ThemeTokens;
 
 /// Group name registered on ghost/icon buttons so child glyphs brighten on hover.
@@ -71,13 +69,6 @@ impl ButtonStyle {
 
     pub const fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
-        self
-    }
-
-    pub fn with_control_state(mut self, state: ControlState) -> Self {
-        self.selected = state.selected.unwrap_or(false);
-        self.disabled = state.disabled.is_some();
-        self.busy = state.busy.is_some();
         self
     }
 
@@ -366,7 +357,6 @@ pub struct Button {
     theme: ThemeTokens,
     label: Option<SharedString>,
     leading: Option<Glyph>,
-    trailing: Option<Glyph>,
     mono: bool,
     selected: bool,
     disabled: bool,
@@ -409,7 +399,6 @@ impl Button {
             theme: t,
             label: None,
             leading: None,
-            trailing: None,
             mono: false,
             selected: false,
             disabled: false,
@@ -579,11 +568,6 @@ impl Button {
         self
     }
 
-    pub fn trailing_icon(mut self, glyph: Glyph) -> Self {
-        self.trailing = Some(glyph);
-        self
-    }
-
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -599,19 +583,6 @@ impl Button {
         self
     }
 
-    pub fn control_state(mut self, state: ControlState) -> Self {
-        if let Some(sel) = state.selected {
-            self.selected = sel;
-            self.aria_toggled = Some(sel);
-        }
-        if let Some(reason) = state.reason() {
-            self.aria_description = Some(reason.into());
-        }
-        self.disabled = state.disabled.is_some();
-        self.busy = state.busy.is_some();
-        self
-    }
-
     pub fn stop_mouse_down(mut self, button: MouseButton) -> Self {
         self.stop_buttons.push(button);
         self
@@ -620,35 +591,6 @@ impl Button {
     pub fn tooltip(mut self, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
         self.tooltip = Some(Box::new(build));
         self
-    }
-
-    pub fn disabled_with_tip(
-        self,
-        disabled: bool,
-        reason: impl Into<SharedString>,
-        normal: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
-    ) -> Self {
-        if disabled {
-            let reason = reason.into();
-            let t = self.theme;
-            self.disabled(true)
-                .aria_description(reason.clone())
-                .tooltip(tooltip_view(t, reason, None))
-        } else {
-            self.tooltip(normal)
-        }
-    }
-
-    pub fn busy_with_tip(self, busy: bool, reason: impl Into<SharedString>) -> Self {
-        if busy {
-            let reason = reason.into();
-            let t = self.theme;
-            self.busy(true)
-                .aria_description(reason.clone())
-                .tooltip(tooltip_view(t, reason, None))
-        } else {
-            self
-        }
     }
 
     #[inline]
@@ -744,9 +686,6 @@ impl Button {
                         )
                     })
                     .when_some(self.label, |d, text| d.child(text))
-                    .when_some(self.trailing, |d, g| {
-                        d.child(icons::render(g, icon_sz, fg, t))
-                    })
             }
             Face::Icon { glyph, compact } => {
                 style_icon_button(base, glyph, compact, self.selected, !enabled, t)
@@ -842,22 +781,6 @@ impl Button {
     ) -> AnyElement {
         let (base, click) = self.resolve(click);
         bind_in_row(base, click).into_any_element()
-    }
-
-    /// Anchor menus open on mouse-down to position against pointer coordinates.
-    pub fn on_left_down(
-        self,
-        press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        let (base, press) = self.resolve(press);
-        base.when_some(press, |d, press| d.on_mouse_down(MouseButton::Left, press))
-            .into_any_element()
-    }
-
-    /// Builds a non-interactive preview/static element (e.g. visual specimens or disabled chips).
-    pub fn build_static(self) -> Stateful<Div> {
-        let (base, _) = self.resolve(());
-        base
     }
 }
 

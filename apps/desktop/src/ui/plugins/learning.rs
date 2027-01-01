@@ -16,8 +16,10 @@ use iris_plugin_host::{
     grants::{Access, Requester, Scope},
     highlights::native::Authorization,
     install::ReleaseVerifier,
+    manifest::Registration,
     runner::{self, Runner, ScriptPending},
-    script::{Limits, ScriptEffects, ScriptPanelRender},
+    script::{Limits, ScriptEffects, ScriptPanelRender, ScriptRuntimeError},
+    session::SessionId,
 };
 use std::{
     rc::Rc,
@@ -608,6 +610,126 @@ impl Desktop {
         Ok(())
     }
 
+    fn start_waiting_notification(
+        &mut self,
+        page: &Page,
+        waiting_text: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(SessionId, Rc<Page>)> {
+        let active = self.contributions.active.as_ref()?;
+        let id = active.lease.id.clone();
+        let snapshot = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            page.snapshot.filters,
+            Some(&active.lease.owner),
+        );
+        let waiting = Page::notification(snapshot, waiting_text.to_owned(), true, cx);
+        if let Some(panel) = &mut self.plugins {
+            waiting.focus(Action::Refresh, window, cx);
+            panel.page = waiting.clone();
+        }
+        cx.notify();
+        Some((id, waiting))
+    }
+
+    fn verify_waiting_contribution(
+        &mut self,
+        waiting: &Rc<Page>,
+        id: &SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Lease, (u64, u64), bool)> {
+        if !self
+            .plugins
+            .as_ref()
+            .is_some_and(|panel| Rc::ptr_eq(&panel.page, waiting))
+        {
+            return None;
+        }
+        let active = self.contributions.active.as_ref()?;
+        let same = self.plugin_center.read(cx).inspect(|_, sessions| {
+            sessions
+                .iter()
+                .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
+        }) == Some(true);
+        if !same {
+            self.check_contributions(window, cx);
+            return None;
+        }
+        let lease = active.lease.clone();
+        let profile = active.context.profile;
+        let still_valid = self.contribution_context(cx) == Some(active.context);
+        Some((lease, profile, still_valid))
+    }
+
+    fn finish_waiting_notification(
+        &mut self,
+        waiting: &Page,
+        owner: &Registration,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.release_contributions(cx);
+        let snapshot = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            waiting.snapshot.filters,
+            Some(owner),
+        );
+        let done = Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
+        done.focus(Action::Refresh, window, cx);
+        if let Some(panel) = &mut self.plugins {
+            panel.page = done;
+        }
+        cx.notify();
+    }
+
+    fn spawn_waiting_contribution<R: 'static>(
+        &mut self,
+        page: &Page,
+        waiting_text: &'static str,
+        fut: impl std::future::Future<Output = R> + 'static,
+        finish: impl FnOnce(
+            &mut Self,
+            &Rc<Page>,
+            Lease,
+            (u64, u64),
+            bool,
+            R,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, waiting)) = self.start_waiting_notification(page, waiting_text, window, cx)
+        else {
+            return;
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            let result = fut.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                let Some((lease, profile, still_valid)) =
+                    view.verify_waiting_contribution(&waiting, &id, window, cx)
+                else {
+                    return;
+                };
+                finish(
+                    view,
+                    &waiting,
+                    lease,
+                    profile,
+                    still_valid,
+                    result,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn wait_preview(
         &mut self,
         page: &Page,
@@ -615,79 +737,29 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = &self.contributions.active else {
-            return;
-        };
-        let id = active.lease.id.clone();
-        let snapshot = self.plugin_center.read(cx).snapshot(
-            ProfileMode::Normal,
-            page.snapshot.filters,
-            Some(&active.lease.owner),
-        );
-        let waiting = Page::notification(
-            snapshot,
-            "正在等待插件通知，可随时取消。".to_owned(),
-            true,
-            cx,
-        );
-        if let Some(panel) = &mut self.plugins {
-            waiting.focus(Action::Refresh, window, cx);
-            panel.page = waiting.clone();
-        }
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = pending.recv().await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if !view
-                    .plugins
-                    .as_ref()
-                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
-                {
-                    return;
-                }
-                let Some(active) = view.contributions.active.as_ref() else {
-                    return;
-                };
-                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
-                    sessions
-                        .iter()
-                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
-                }) == Some(true);
-                if !same {
-                    view.check_contributions(window, cx);
-                    return;
-                }
-                let owner = active.lease.owner.clone();
-
-                let message = if view.contribution_context(cx) != Some(active.context) {
+        self.spawn_waiting_contribution(
+            page,
+            "正在等待插件通知，可随时取消。",
+            async move { pending.recv().await },
+            |view, waiting, lease, profile, still_valid, result, window, cx| {
+                let message = if !still_valid {
                     CHANGED.to_owned()
                 } else {
                     match result {
                         Ok(ready) => view
                             .plugin_center
                             .update(cx, |center, _| {
-                                center.finish_preview(active.context.profile, &active.lease, ready)
+                                center.finish_preview(profile, &lease, ready)
                             })
                             .unwrap_or_else(|error| error.to_owned()),
                         Err(_) => "未能取得通知，已停止运行。".to_owned(),
                     }
                 };
-                view.release_contributions(cx);
-                let snapshot = view.plugin_center.read(cx).snapshot(
-                    ProfileMode::Normal,
-                    waiting.snapshot.filters,
-                    Some(&owner),
-                );
-                let done =
-                    Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
-                done.focus(Action::Refresh, window, cx);
-                if let Some(panel) = &mut view.plugins {
-                    panel.page = done;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                view.finish_waiting_notification(waiting, &lease.owner, &message, window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn wait_script_command(
@@ -697,108 +769,47 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = &self.contributions.active else {
-            return;
-        };
-        let id = active.lease.id.clone();
-        let snapshot = self.plugin_center.read(cx).snapshot(
-            ProfileMode::Normal,
-            page.snapshot.filters,
-            Some(&active.lease.owner),
-        );
-        let waiting = Page::notification(
-            snapshot,
-            "正在沙箱中运行脚本命令，可随时取消。".to_owned(),
-            true,
-            cx,
-        );
-        if let Some(panel) = &mut self.plugins {
-            waiting.focus(Action::Refresh, window, cx);
-            panel.page = waiting.clone();
-        }
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = pending.recv().await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if !view
-                    .plugins
-                    .as_ref()
-                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
-                {
-                    return;
-                }
-                let Some(active) = view.contributions.active.as_ref() else {
-                    return;
-                };
-                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
-                    sessions
-                        .iter()
-                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
-                }) == Some(true);
-                if !same {
-                    view.check_contributions(window, cx);
-                    return;
-                }
-                let owner = active.lease.owner.clone();
-                let message = if view.contribution_context(cx) != Some(active.context) {
+        self.spawn_waiting_contribution(
+            page,
+            "正在沙箱中运行脚本命令，可随时取消。",
+            async move { pending.recv().await },
+            |view, waiting, lease, profile, still_valid, result, window, cx| {
+                let denied = "权限不足，已拒绝执行该操作。";
+                let message = if !still_valid {
                     CHANGED.to_owned()
                 } else {
                     match result {
-                        Ok(ready) => {
-                            let finished = view.plugin_center.update(cx, |center, _| {
-                                center.finish_script_command(
-                                    active.context.profile,
-                                    &active.lease,
-                                    ready,
-                                )
-                            });
-                            match finished {
-                                Ok(effects) => {
-                                    view.apply_script_effects(&effects, cx);
-                                    let mut lines = effects.toasts;
-                                    for cmd in effects.commands {
-                                        lines.push(format!("已执行命令 · {cmd}"));
-                                    }
-                                    if lines.is_empty() {
-                                        "脚本命令已完成。".to_owned()
-                                    } else {
-                                        lines.join("\n")
-                                    }
+                        Ok(ready) => match view.plugin_center.update(cx, |center, _| {
+                            center.finish_script_command(profile, &lease, ready)
+                        }) {
+                            Ok(effects) => {
+                                view.apply_script_effects(&effects, cx);
+                                let mut lines = effects.toasts;
+                                for cmd in effects.commands {
+                                    lines.push(format!("已执行命令 · {cmd}"));
                                 }
-                                Err(err) if err.is_sandbox_trap() => {
-                                    "脚本触发沙箱限制，已安全停止。".to_owned()
+                                if lines.is_empty() {
+                                    "脚本命令已完成。".to_owned()
+                                } else {
+                                    lines.join("\n")
                                 }
-                                Err(err) if err.is_permission_denied() => {
-                                    "权限不足，已拒绝执行该操作。".to_owned()
-                                }
-                                Err(_) => "脚本命令已取消或授权失效。".to_owned(),
                             }
+                            Err(err) => {
+                                script_error_text(err, denied, "脚本命令已取消或授权失效。")
+                                    .to_owned()
+                            }
+                        },
+                        Err(err) => {
+                            script_error_text(err, denied, "未能完成脚本命令，已停止运行。")
+                                .to_owned()
                         }
-                        Err(err) if err.is_sandbox_trap() => {
-                            "脚本触发沙箱限制，已安全停止。".to_owned()
-                        }
-                        Err(err) if err.is_permission_denied() => {
-                            "权限不足，已拒绝执行该操作。".to_owned()
-                        }
-                        Err(_) => "未能完成脚本命令，已停止运行。".to_owned(),
                     }
                 };
-                view.release_contributions(cx);
-                let snapshot = view.plugin_center.read(cx).snapshot(
-                    ProfileMode::Normal,
-                    waiting.snapshot.filters,
-                    Some(&owner),
-                );
-                let done =
-                    Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
-                done.focus(Action::Refresh, window, cx);
-                if let Some(panel) = &mut view.plugins {
-                    panel.page = done;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                view.finish_waiting_notification(waiting, &lease.owner, &message, window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn wait_script_panel(
@@ -810,51 +821,12 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = &self.contributions.active else {
-            return;
-        };
-        let id = active.lease.id.clone();
-        let snapshot = self.plugin_center.read(cx).snapshot(
-            ProfileMode::Normal,
-            page.snapshot.filters,
-            Some(&active.lease.owner),
-        );
-        let waiting = Page::notification(
-            snapshot,
-            "正在沙箱中渲染脚本面板，可随时取消。".to_owned(),
-            true,
-            cx,
-        );
-        if let Some(panel) = &mut self.plugins {
-            waiting.focus(Action::Refresh, window, cx);
-            panel.page = waiting.clone();
-        }
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = pending.recv().await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if !view
-                    .plugins
-                    .as_ref()
-                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
-                {
-                    return;
-                }
-                let Some(active) = view.contributions.active.as_ref() else {
-                    return;
-                };
-                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
-                    sessions
-                        .iter()
-                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
-                }) == Some(true);
-                if !same {
-                    view.check_contributions(window, cx);
-                    return;
-                }
-                let owner = active.lease.owner.clone();
-                let profile = active.context.profile;
-                let still_valid = view.contribution_context(cx) == Some(active.context);
+        self.spawn_waiting_contribution(
+            page,
+            "正在沙箱中渲染脚本面板，可随时取消。",
+            async move { pending.recv().await },
+            move |view, waiting, lease, profile, still_valid, result, window, cx| {
+                let denied = "权限不足，已拒绝挂载脚本面板。";
                 let rendered = if !still_valid {
                     Err(CHANGED)
                 } else {
@@ -862,22 +834,16 @@ impl Desktop {
                         Ok(ready) => view
                             .plugin_center
                             .update(cx, |center, _| {
-                                center.finish_script_panel(profile, &active.lease, ready)
+                                center.finish_script_panel(profile, &lease, ready)
                             })
                             .map_err(|err| {
-                                if err.is_sandbox_trap() {
-                                    "脚本触发沙箱限制，已安全停止。"
-                                } else if err.is_permission_denied() {
-                                    "权限不足，已拒绝挂载脚本面板。"
-                                } else {
-                                    "脚本面板渲染已取消或授权失效。"
-                                }
+                                script_error_text(err, denied, "脚本面板渲染已取消或授权失效。")
                             }),
-                        Err(err) if err.is_sandbox_trap() => Err("脚本触发沙箱限制，已安全停止。"),
-                        Err(err) if err.is_permission_denied() => {
-                            Err("权限不足，已拒绝挂载脚本面板。")
-                        }
-                        Err(_) => Err("未能渲染脚本面板，已停止运行。"),
+                        Err(err) => Err(script_error_text(
+                            err,
+                            denied,
+                            "未能渲染脚本面板，已停止运行。",
+                        )),
                     }
                 };
                 match rendered {
@@ -886,14 +852,15 @@ impl Desktop {
                             return;
                         };
                         active.cancel = None;
-                        let lease = active.lease.clone();
-                        view.plugin_action(&waiting, Action::Close, window, cx);
+                        view.plugin_action(waiting, Action::Close, window, cx);
                         if let Err(err) = view.mount_script_panel(
-                            profile,
-                            lease,
-                            panel_id,
-                            primary_cap,
-                            render,
+                            super::script_panel::ScriptPanelMount {
+                                profile,
+                                lease,
+                                panel_id,
+                                primary_capability: primary_cap,
+                                render,
+                            },
                             window,
                             cx,
                         ) {
@@ -902,28 +869,33 @@ impl Desktop {
                         }
                     }
                     Err(problem) => {
-                        view.release_contributions(cx);
-                        let snapshot = view.plugin_center.read(cx).snapshot(
-                            ProfileMode::Normal,
-                            waiting.snapshot.filters,
-                            Some(&owner),
-                        );
-                        let done = Page::notification(
-                            snapshot,
-                            format!("{}\n{problem}", owner.id()),
-                            false,
+                        view.finish_waiting_notification(
+                            waiting,
+                            &lease.owner,
+                            problem,
+                            window,
                             cx,
                         );
-                        done.focus(Action::Refresh, window, cx);
-                        if let Some(panel) = &mut view.plugins {
-                            panel.page = done;
-                        }
-                        cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+fn script_error_text(
+    err: ScriptRuntimeError,
+    denied: &'static str,
+    fallback: &'static str,
+) -> &'static str {
+    if err.is_sandbox_trap() {
+        "脚本触发沙箱限制，已安全停止。"
+    } else if err.is_permission_denied() {
+        denied
+    } else {
+        fallback
     }
 }
 

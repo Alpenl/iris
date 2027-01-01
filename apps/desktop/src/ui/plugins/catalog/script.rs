@@ -144,12 +144,12 @@ impl PluginCenter {
         )
     }
 
-    pub(in crate::ui::plugins) fn finish_script_command(
+    fn finish_script<T>(
         &mut self,
         profile: (u64, u64),
         lease: &Lease,
-        ready: ScriptReady<ScriptEffects>,
-    ) -> Result<ScriptEffects, ScriptRuntimeError> {
+        ready: ScriptReady<T>,
+    ) -> Result<T, ScriptRuntimeError> {
         let (_, current, _) = self
             .installation(profile, &lease.owner)
             .ok_or(ErrorCode::StaleHandle)?;
@@ -159,6 +159,62 @@ impl PluginCenter {
             .find(|s| lease.matches(&self.index, s))
             .ok_or(ErrorCode::StaleHandle)?;
         ready.finish(&self.index, session, &current, lease.scope)
+    }
+
+    fn prepare_panel_session(
+        &self,
+        profile: (u64, u64),
+        lease: &Lease,
+    ) -> Result<(runner::Installation, usize), ScriptRuntimeError> {
+        if self.mode != ProfileMode::Normal {
+            return Err(ErrorCode::Denied.into());
+        }
+        let installation = self
+            .installation(profile, &lease.owner)
+            .ok_or(ErrorCode::StaleHandle)?;
+        let idx = self
+            .sessions
+            .iter()
+            .position(|s| lease.matches(&self.index, s))
+            .ok_or(ErrorCode::StaleHandle)?;
+        Ok((installation, idx))
+    }
+
+    pub(in crate::ui::plugins) fn finish_script_command(
+        &mut self,
+        profile: (u64, u64),
+        lease: &Lease,
+        ready: ScriptReady<ScriptEffects>,
+    ) -> Result<ScriptEffects, ScriptRuntimeError> {
+        self.finish_script(profile, lease, ready)
+    }
+
+    fn run_script_panel(
+        runner: &mut iris_plugin_host::runner::Runner,
+        index: &iris_plugin_host::manifest::ManifestIndex,
+        session: &mut Session,
+        lease: &Lease,
+        installation: runner::Installation,
+        panel_id: &str,
+        limits: Limits,
+    ) -> Result<ScriptPending<ScriptPanelRender>, ScriptRuntimeError> {
+        let grants = lease
+            .script_grants(is_script_panel_primary)
+            .ok_or(ErrorCode::Denied)?;
+        runner.submit_script_panel(
+            index,
+            session,
+            installation,
+            ScriptPanelRequest {
+                owner: &lease.owner,
+                panel_id,
+                scope: lease.scope,
+                primary: grants.primary,
+                extra_grants: &grants.extra,
+                deadline: lease.expires,
+                limits,
+            },
+        )
     }
 
     pub(in crate::ui::plugins) fn submit_script_panel(
@@ -172,22 +228,14 @@ impl PluginCenter {
         if self.mode != ProfileMode::Normal || !lease.matches(&self.index, session) {
             return Err(ErrorCode::Denied.into());
         }
-        let grants = lease
-            .script_grants(is_script_panel_primary)
-            .ok_or(ErrorCode::Denied)?;
-        self.runner.submit_script_panel(
+        Self::run_script_panel(
+            &mut self.runner,
             &self.index,
             session,
+            lease,
             installation,
-            ScriptPanelRequest {
-                owner: &lease.owner,
-                panel_id,
-                scope: lease.scope,
-                primary: grants.primary,
-                extra_grants: &grants.extra,
-                deadline: lease.expires,
-                limits,
-            },
+            panel_id,
+            limits,
         )
     }
 
@@ -197,15 +245,7 @@ impl PluginCenter {
         lease: &Lease,
         ready: ScriptReady<ScriptPanelRender>,
     ) -> Result<ScriptPanelRender, ScriptRuntimeError> {
-        let (_, current, _) = self
-            .installation(profile, &lease.owner)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|s| lease.matches(&self.index, s))
-            .ok_or(ErrorCode::StaleHandle)?;
-        ready.finish(&self.index, session, &current, lease.scope)
+        self.finish_script(profile, lease, ready)
     }
 
     /// Re-render an already-mounted script panel on its existing authorized
@@ -217,33 +257,15 @@ impl PluginCenter {
         panel_id: &str,
         limits: Limits,
     ) -> Result<ScriptPending<ScriptPanelRender>, ScriptRuntimeError> {
-        if self.mode != ProfileMode::Normal {
-            return Err(ErrorCode::Denied.into());
-        }
-        let installation = self
-            .installation(profile, &lease.owner)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let grants = lease
-            .script_grants(is_script_panel_primary)
-            .ok_or(ErrorCode::Denied)?;
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|s| lease.matches(&self.index, s))
-            .ok_or(ErrorCode::StaleHandle)?;
-        self.runner.submit_script_panel(
+        let (installation, idx) = self.prepare_panel_session(profile, lease)?;
+        Self::run_script_panel(
+            &mut self.runner,
             &self.index,
-            session,
+            &mut self.sessions[idx],
+            lease,
             installation,
-            ScriptPanelRequest {
-                owner: &lease.owner,
-                panel_id,
-                scope: lease.scope,
-                primary: grants.primary,
-                extra_grants: &grants.extra,
-                deadline: lease.expires,
-                limits,
-            },
+            panel_id,
+            limits,
         )
     }
 
@@ -255,23 +277,13 @@ impl PluginCenter {
         callback_id: CallbackId,
         limits: Limits,
     ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
-        if self.mode != ProfileMode::Normal {
-            return Err(ErrorCode::Denied.into());
-        }
-        let installation = self
-            .installation(profile, &lease.owner)
-            .ok_or(ErrorCode::StaleHandle)?;
+        let (installation, idx) = self.prepare_panel_session(profile, lease)?;
         let grants = lease
             .script_grants(is_script_panel_primary)
             .ok_or(ErrorCode::Denied)?;
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|s| lease.matches(&self.index, s))
-            .ok_or(ErrorCode::StaleHandle)?;
         self.runner.submit_script_callback(
             &self.index,
-            session,
+            &mut self.sessions[idx],
             installation,
             ScriptCallbackRequest {
                 owner: &lease.owner,
@@ -292,15 +304,7 @@ impl PluginCenter {
         lease: &Lease,
         ready: ScriptReady<ScriptEffects>,
     ) -> Result<ScriptEffects, ScriptRuntimeError> {
-        let (_, current, _) = self
-            .installation(profile, &lease.owner)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|s| lease.matches(&self.index, s))
-            .ok_or(ErrorCode::StaleHandle)?;
-        ready.finish(&self.index, session, &current, lease.scope)
+        self.finish_script(profile, lease, ready)
     }
 
     /// Issue a fresh activation lease for an explicit script command/panel call

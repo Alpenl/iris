@@ -97,7 +97,7 @@ impl Desktop {
         self.perform(Action::Subtitle(action), cx);
     }
 
-    pub(super) fn toggle_subtitles(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn toggle_subtitles(&mut self, cx: &mut Context<Self>) {
         let snapshot = &self.subtitles.snapshot;
         let external = snapshot.selected.iter().any(Option::is_some);
         // The player draws an embedded track, so hiding it switches it off.

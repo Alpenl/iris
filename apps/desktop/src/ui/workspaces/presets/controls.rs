@@ -275,6 +275,20 @@ impl Mounted {
             .py(px(4.))
             .rounded(t.r_sm)
             .text_size(t.text_sm);
+            let row = |button: Stateful<Div>,
+                       bg: gpui::Rgba,
+                       border: gpui::Rgba,
+                       fg: gpui::Rgba,
+                       hover_border: gpui::Rgba| {
+                button
+                    .justify_between()
+                    .bg(bg)
+                    .border_color(border)
+                    .text_color(fg)
+                    .hover(move |s| s.bg(t.hover).border_color(hover_border).text_color(t.text))
+                    .active(move |s| s.bg(t.selected).text_color(t.text))
+                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+            };
             let styled = match action {
                 Action::Apply => button
                     .mt(px(4.))
@@ -305,44 +319,29 @@ impl Mounted {
                         icons::render(Glyph::Restore, IconSize::Sm, t.danger, t)
                             .group_hover("workspace-forget", move |s| s.text_color(t.bg)),
                     ),
-                Action::Cancel | Action::CancelTransfer => button
-                    .justify_between()
-                    .bg(t.bg)
-                    .border_color(t.line_strong)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(Glyph::Close, IconSize::Sm, t.text_dim, t)),
+                Action::Cancel | Action::CancelTransfer => {
+                    row(button, t.bg, t.line_strong, t.text_muted, t.line_strong)
+                        .child(icons::render(Glyph::Close, IconSize::Sm, t.text_dim, t))
+                }
                 Action::Change(Edit::Theme) => {
                     let (win_rgb, acc_rgb, is_override) = swatch_preview;
-                    button
-                        .justify_between()
-                        .bg(t.surface)
-                        .border_color(if is_override { t.accent } else { t.line })
-                        .text_color(t.text)
-                        .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
-                        .active(move |s| s.bg(t.selected).text_color(t.text))
-                        .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                        .child(theme_swatch(win_rgb, acc_rgb, is_override, t))
+                    row(
+                        button,
+                        t.surface,
+                        if is_override { t.accent } else { t.line },
+                        t.text,
+                        t.accent,
+                    )
+                    .child(theme_swatch(win_rgb, acc_rgb, is_override, t))
                 }
-                Action::Change(Edit::Clock) => button
-                    .justify_between()
-                    .bg(t.surface)
-                    .border_color(t.line)
-                    .text_color(t.text)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(toggle_indicator(layout.clock, false, t)),
-                Action::Change(Edit::Side) => button
-                    .justify_between()
-                    .bg(t.surface)
-                    .border_color(t.line)
-                    .text_color(t.text)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
+                Action::Change(Edit::Clock) => {
+                    row(button, t.surface, t.line, t.text, t.line_strong).child(toggle_indicator(
+                        layout.clock,
+                        false,
+                        t,
+                    ))
+                }
+                Action::Change(Edit::Side) => row(button, t.surface, t.line, t.text, t.line_strong)
                     .child(icons::render(
                         if layout.left {
                             Glyph::PanelLeft
@@ -353,87 +352,70 @@ impl Mounted {
                         t.accent,
                         t,
                     )),
-                Action::Change(Edit::Buttons) => button
-                    .justify_between()
-                    .bg(t.surface)
-                    .border_color(t.line)
-                    .text_color(t.text)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
-                Action::Change(Edit::Source) | Action::Source => button
-                    .when(action == Action::Source && index == 0, |b| b.mt(px(4.)))
-                    .justify_between()
-                    .bg(t.surface)
-                    .border_color(t.line)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(
-                        source_glyph(layout.source),
+                Action::Change(Edit::Buttons) => {
+                    row(button, t.surface, t.line, t.text, t.line_strong).child(icons::render(
+                        Glyph::Sliders,
                         IconSize::Sm,
                         t.text_dim,
                         t,
-                    )),
-                Action::Change(Edit::Reference) | Action::Reference => button
-                    .when(action == Action::Reference && index == 0, |b| b.mt(px(4.)))
-                    .justify_between()
-                    .bg(t.surface)
-                    .border_color(t.line)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.line_strong).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(
-                        reference_glyph(layout.reference),
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    )),
-                Action::Import => button
-                    .mt(px(4.))
-                    .justify_between()
-                    .bg(t.bg)
-                    .border_color(t.line_strong)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(
-                        Glyph::FolderOpen,
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    )),
-                Action::Export => button
-                    .justify_between()
-                    .bg(t.bg)
-                    .border_color(t.line_strong)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text)),
-                Action::Edit => button
-                    .when(index == 0, |b| b.mt(px(4.)))
-                    .justify_between()
-                    .bg(t.surface_raised)
-                    .border_color(t.line_strong)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
-                Action::Next => button
-                    .justify_between()
-                    .bg(t.surface_raised)
-                    .border_color(t.line_strong)
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
-                    .active(move |s| s.bg(t.selected).text_color(t.text))
-                    .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
-                    .child(icons::render(Glyph::Layers, IconSize::Sm, t.accent, t)),
+                    ))
+                }
+                Action::Change(Edit::Source) | Action::Source => row(
+                    button.when(action == Action::Source && index == 0, |b| b.mt(px(4.))),
+                    t.surface,
+                    t.line,
+                    t.text_muted,
+                    t.line_strong,
+                )
+                .child(icons::render(
+                    source_glyph(layout.source),
+                    IconSize::Sm,
+                    t.text_dim,
+                    t,
+                )),
+                Action::Change(Edit::Reference) | Action::Reference => row(
+                    button.when(action == Action::Reference && index == 0, |b| b.mt(px(4.))),
+                    t.surface,
+                    t.line,
+                    t.text_muted,
+                    t.line_strong,
+                )
+                .child(icons::render(
+                    reference_glyph(layout.reference),
+                    IconSize::Sm,
+                    t.text_dim,
+                    t,
+                )),
+                Action::Import => row(
+                    button.mt(px(4.)),
+                    t.bg,
+                    t.line_strong,
+                    t.text_muted,
+                    t.accent,
+                )
+                .child(icons::render(
+                    Glyph::FolderOpen,
+                    IconSize::Sm,
+                    t.text_dim,
+                    t,
+                )),
+                Action::Export => row(button, t.bg, t.line_strong, t.text_muted, t.accent),
+                Action::Edit => row(
+                    button.when(index == 0, |b| b.mt(px(4.))),
+                    t.surface_raised,
+                    t.line_strong,
+                    t.text_muted,
+                    t.accent,
+                )
+                .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
+                Action::Next => row(
+                    button,
+                    t.surface_raised,
+                    t.line_strong,
+                    t.text_muted,
+                    t.accent,
+                )
+                .child(icons::render(Glyph::Layers, IconSize::Sm, t.accent, t)),
             };
             body = body.child(styled);
         }

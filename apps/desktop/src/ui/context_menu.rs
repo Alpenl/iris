@@ -2,7 +2,9 @@
 //! Imports only `kit` and `gpui` so stage, queue and file menus share one surface
 //! without introducing module cycles.
 use super::kit::{self, Appearance, Glyph, IconSize, ThemeTokens, icons};
-use gpui::{AnyElement, App, MouseButton, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AccessibleAction, AnyElement, App, MouseButton, Role, SharedString, Window, div, prelude::*, px,
+};
 
 const MENU_WIDTH: f32 = 228.;
 const MENU_MARGIN: f32 = 8.;
@@ -220,118 +222,86 @@ pub(in crate::ui) fn render_context_menu(
     let items: Vec<AnyElement> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| match entry {
-            MenuEntry::Separator => kit::menu_divider(t).into_any_element(),
-            MenuEntry::Action {
-                id: entry_id,
-                label,
-                shortcut,
-                enabled,
-            } => {
-                let active = *enabled && selected == Some(index);
-                let ink = if !enabled { t.text_faint } else { t.text };
-                let on_select = on_select.clone();
-                let entry_id = *entry_id;
-                div()
-                    .id((id, index))
-                    .accessibility_id(entry_id)
-                    .min_h(t.row_h)
-                    .w_full()
+        .map(|(index, entry)| {
+            let (entry_id, label, shortcut, checked, enabled) = match entry {
+                MenuEntry::Separator => return kit::menu_divider(t).into_any_element(),
+                MenuEntry::Action {
+                    id,
+                    label,
+                    shortcut,
+                    enabled,
+                } => (*id, label, shortcut, None, *enabled),
+                MenuEntry::Toggle {
+                    id,
+                    label,
+                    shortcut,
+                    checked,
+                    enabled,
+                } => (*id, label, shortcut, Some(*checked), *enabled),
+            };
+            let active = enabled && selected == Some(index);
+            let ink = if !enabled { t.text_faint } else { t.text };
+            let on_click = on_select.clone();
+            let on_ax = on_select.clone();
+            let gutter = match checked {
+                Some(is_checked) => div()
+                    .w(px(CHECK_GUTTER - 6.))
                     .flex_none()
-                    .px(px(10.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .rounded(t.r_sm)
-                    .text_size(t.text_sm)
-                    .text_color(ink)
-                    .when(active, |el| el.bg(t.selected))
-                    .when(*enabled, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(if active { t.selected } else { t.hover }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                on_select(entry_id, window, cx);
-                                cx.stop_propagation();
-                            })
-                    })
-                    .when(!enabled, |el| el.opacity(0.55))
-                    .child(div().w(px(CHECK_GUTTER - 6.)).flex_none())
-                    .child(kit::ellipsis_text(label.clone()).flex_1().min_w_0())
-                    .when_some(shortcut.clone(), |el, hint| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .font_family(a.mono())
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .whitespace_nowrap()
-                                .child(hint),
-                        )
-                    })
-                    .into_any_element()
-            }
-            MenuEntry::Toggle {
-                id: entry_id,
-                label,
-                shortcut,
-                checked,
-                enabled,
-            } => {
-                let active = *enabled && selected == Some(index);
-                let ink = if !enabled { t.text_faint } else { t.text };
-                let on_select = on_select.clone();
-                let entry_id = *entry_id;
-                div()
-                    .id((id, index))
-                    .accessibility_id(entry_id)
-                    .aria_selected(*checked)
-                    .min_h(t.row_h)
-                    .w_full()
-                    .flex_none()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(t.r_sm)
-                    .text_size(t.text_sm)
-                    .text_color(ink)
-                    .when(active, |el| el.bg(t.selected))
-                    .when(*enabled, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(if active { t.selected } else { t.hover }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                on_select(entry_id, window, cx);
-                                cx.stop_propagation();
-                            })
-                    })
-                    .when(!enabled, |el| el.opacity(0.55))
-                    .child(
+                    .justify_center()
+                    .when(is_checked, |el| {
+                        el.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+                    }),
+                None => div().w(px(CHECK_GUTTER - 6.)).flex_none(),
+            };
+            div()
+                .id((id, index))
+                .accessibility_id(entry_id)
+                .role(Role::MenuItem)
+                .aria_label(label.clone())
+                .when_some(checked, |el, is_checked| el.aria_selected(is_checked))
+                .min_h(t.row_h)
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(t.r_sm)
+                .text_size(t.text_sm)
+                .text_color(ink)
+                .when(active, |el| el.bg(t.selected))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(if active { t.selected } else { t.hover }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            on_click(entry_id, window, cx);
+                            cx.stop_propagation();
+                        })
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            on_ax(entry_id, window, cx);
+                        })
+                })
+                .when(!enabled, |el| {
+                    el.opacity(0.55)
+                        .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                })
+                .child(gutter)
+                .child(kit::ellipsis_text(label.clone()).flex_1().min_w_0())
+                .when_some(shortcut.clone(), |el, hint| {
+                    el.child(
                         div()
-                            .w(px(CHECK_GUTTER - 6.))
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(*checked, |el| {
-                                el.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
-                            }),
+                            .font_family(a.mono())
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .whitespace_nowrap()
+                            .child(hint),
                     )
-                    .child(kit::ellipsis_text(label.clone()).flex_1().min_w_0())
-                    .when_some(shortcut.clone(), |el, hint| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .font_family(a.mono())
-                                .text_size(t.text_xs)
-                                .text_color(t.text_dim)
-                                .whitespace_nowrap()
-                                .child(hint),
-                        )
-                    })
-                    .into_any_element()
-            }
+                })
+                .into_any_element()
         })
         .collect();
 
@@ -346,6 +316,7 @@ pub(in crate::ui) fn render_context_menu(
         .child(
             div()
                 .id(SharedString::from(format!("{id}-panel")))
+                .role(Role::Menu)
                 .occlude()
                 .absolute()
                 .left(px(left))

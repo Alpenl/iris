@@ -6,6 +6,160 @@ use std::ops::Range;
 /// Where every row of the sidebar starts, inside the list's own 1px border.
 pub(super) const INSET: f32 = 11.;
 
+pub(super) fn empty_list_view(glyph: Glyph, message: &'static str, t: ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .px(px(16.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .child(kit::icons::render(glyph, IconSize::Lg, t.text_faint, t))
+        .child(
+            div()
+                .text_center()
+                .text_size(t.text_sm)
+                .text_color(t.text_dim)
+                .child(message),
+        )
+}
+
+pub(super) fn listbox_frame(
+    focus: &FocusHandle,
+    a11y_id: &'static str,
+    aria_label: impl Into<gpui::SharedString>,
+    size_of_set: usize,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(focus)
+        .track_focus(focus)
+        .accessibility_id(a11y_id)
+        .role(Role::ListBox)
+        .aria_label(aria_label.into())
+        .aria_orientation(Orientation::Vertical)
+        .aria_size_of_set(size_of_set)
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .bg(t.surface)
+        .border_1()
+        .border_color(rgba(0))
+        .focus_visible(move |el| el.border_color(t.accent))
+}
+
+pub(super) fn subview_status_bar(
+    id: &'static str,
+    message: &'static str,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(message)
+        .flex_none()
+        .w_full()
+        .px(px(10.))
+        .py(px(5.))
+        .bg(t.bg)
+        .border_t_1()
+        .border_color(t.line)
+        .text_size(t.text_xs)
+        .text_color(t.text_dim)
+        .child(message)
+}
+
+pub(super) struct ListOptionSpec {
+    pub id: (&'static str, u64),
+    pub a11y_id: String,
+    pub aria_label: String,
+    pub index: usize,
+    pub size: usize,
+    pub selected: bool,
+    pub list_focused: bool,
+    pub height: f32,
+    pub unselected_color: gpui::Rgba,
+}
+
+pub(super) fn listbox_option(
+    spec: ListOptionSpec,
+    t: ThemeTokens,
+    window: &Window,
+    cx: &Context<Desktop>,
+    on_select: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+) -> Stateful<Div> {
+    let weak = cx.weak_entity();
+    let click = on_select.clone();
+    div()
+        .id(spec.id)
+        .accessibility_id(spec.a11y_id)
+        .role(Role::ListBoxOption)
+        .aria_label(spec.aria_label)
+        .aria_selected(spec.selected)
+        .aria_position_in_set(spec.index)
+        .aria_size_of_set(spec.size)
+        .when(spec.selected && spec.list_focused, |el| {
+            el.aria_active_descendant()
+        })
+        .relative()
+        .flex()
+        .px(px(10.))
+        .h(px(spec.height))
+        .w_full()
+        .rounded(t.r_sm)
+        .overflow_hidden()
+        .cursor_pointer()
+        .when(spec.selected, |el| {
+            el.bg(t.selected).text_color(t.text).when(
+                spec.list_focused && window.last_input_was_keyboard(),
+                |el| el.child(kit::kb_focus_ring_overlay(t)),
+            )
+        })
+        .when(!spec.selected, |el| {
+            el.text_color(spec.unselected_color)
+                .hover(move |s| s.bg(t.hover).text_color(t.text))
+        })
+        .active(move |s| s.bg(t.selected))
+        .on_click(cx.listener(move |desktop, _, window, cx| click(desktop, window, cx)))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            let _ = weak.update(cx, |desktop, cx| on_select(desktop, window, cx));
+        })
+}
+
+pub(super) fn bind_page_scroll(
+    mut listbox: Stateful<Div>,
+    cx: &Context<Desktop>,
+    on_move: impl Fn(&mut Desktop, &'static str, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+) -> Stateful<Div> {
+    for (action, key) in [
+        (AccessibleAction::ScrollUp, "pageup"),
+        (AccessibleAction::ScrollDown, "pagedown"),
+    ] {
+        let weak = cx.weak_entity();
+        let on_move = on_move.clone();
+        listbox = listbox.on_a11y_action(action, move |_, window, cx| {
+            let _ = weak.update(cx, |desktop, cx| on_move(desktop, key, window, cx));
+        });
+    }
+    listbox
+}
+
+pub(super) fn subview_footer_bar(t: ThemeTokens) -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .px(px(8.))
+        .py(px(6.))
+        .flex()
+        .flex_wrap()
+        .gap(px(4.))
+        .bg(t.bg)
+        .border_t_1()
+        .border_color(t.line)
+}
+
 impl Desktop {
     pub(in crate::ui) fn gallery_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let gallery = &self.gallery;
@@ -380,26 +534,17 @@ impl Desktop {
         let rows = &self.gallery.rows;
         let stale = self.gallery_stale();
         let scroll = self.gallery.scroll.clone();
-        let mut list = div()
-            .id(&panel.list)
-            .track_focus(&panel.list)
-            .accessibility_id("gallery-list")
-            .role(Role::ListBox)
-            .aria_label(a.label("图库项目", "Gallery items"))
-            .aria_orientation(Orientation::Vertical)
-            .aria_size_of_set(if stale { 0 } else { rows.len() })
-            .w_full()
-            .min_h_0()
-            .flex_1()
-            .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(rgba(0))
-            .focus_visible(move |el| el.border_color(t.accent))
-            .on_scroll(move |_, _, _| {
-                // A wheel gesture supersedes a keyboard reveal in the same frame.
-                scroll.0.borrow_mut().deferred_scroll_to_item = None;
-            });
+        let mut list = listbox_frame(
+            &panel.list,
+            "gallery-list",
+            a.label("图库项目", "Gallery items"),
+            if stale { 0 } else { rows.len() },
+            t,
+        )
+        .on_scroll(move |_, _, _| {
+            // A wheel gesture supersedes a keyboard reveal in the same frame.
+            scroll.0.borrow_mut().deferred_scroll_to_item = None;
+        });
         if stale || rows.len() == 0 {
             let view = cx.weak_entity();
             let owner = self.gallery.mount.clone();
@@ -438,24 +583,7 @@ impl Desktop {
                     .inset_0()
                     .size_full(),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(12.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(kit::icons::render(glyph, IconSize::Lg, t.text_faint, t))
-                        .child(
-                            div()
-                                .text_center()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_dim)
-                                .child(message),
-                        ),
-                );
+                .child(empty_list_view(glyph, message, t));
         }
         list = list.aria_description(a.label(
             "上下键移动，回车打开。F6 切换区域，Esc 收起。",
@@ -572,7 +700,7 @@ impl Desktop {
             .on_hover(cx.listener(move |view, hover: &bool, window, cx| {
                 if !*hover
                     && view.gallery_live(&mount)
-                    && !view.gallery.focused(window)
+                    && !view.gallery.any_focused(window, cx)
                     && view.gallery.panel.as_ref().is_some_and(|p| p.preview)
                 {
                     view.hide_gallery(Hide::Close, window, cx);

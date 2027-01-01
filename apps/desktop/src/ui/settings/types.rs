@@ -33,46 +33,34 @@ impl Category {
     ];
 
     pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::General => 0,
-            Self::Appearance => 1,
-            Self::Playback => 2,
-            Self::Tracks => 3,
-            Self::Shortcuts => 4,
-            Self::Plugins => 5,
-            Self::About => 6,
-        }
+        self as usize
     }
 
     pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Playback => "playback",
-            Self::Tracks => "tracks",
-            Self::Shortcuts => "shortcuts",
-            Self::Plugins => "plugins",
-            Self::About => "about",
-        }
+        const IDS: [&str; 7] = [
+            "general",
+            "appearance",
+            "playback",
+            "tracks",
+            "shortcuts",
+            "plugins",
+            "about",
+        ];
+        IDS[self as usize]
     }
 
     pub(crate) const fn label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::General, false) => "常规",
-            (Self::General, true) => "General",
-            (Self::Appearance, false) => "外观",
-            (Self::Appearance, true) => "Appearance",
-            (Self::Playback, false) => "播放",
-            (Self::Playback, true) => "Playback",
-            (Self::Tracks, false) => "字幕与音频",
-            (Self::Tracks, true) => "Tracks & Audio",
-            (Self::Shortcuts, false) => "快捷键",
-            (Self::Shortcuts, true) => "Shortcuts",
-            (Self::Plugins, false) => "插件",
-            (Self::Plugins, true) => "Plugins",
-            (Self::About, false) => "关于",
-            (Self::About, true) => "About",
-        }
+        const LABELS: [(&str, &str); 7] = [
+            ("常规", "General"),
+            ("外观", "Appearance"),
+            ("播放", "Playback"),
+            ("字幕与音频", "Tracks & Audio"),
+            ("快捷键", "Shortcuts"),
+            ("插件", "Plugins"),
+            ("关于", "About"),
+        ];
+        let (zh, en) = LABELS[self as usize];
+        if english { en } else { zh }
     }
 }
 
@@ -99,27 +87,23 @@ impl Subpage {
     }
 
     pub(crate) fn label(&self, english: bool, plugins: &[PluginEntry]) -> String {
-        match (self, english) {
-            (Self::Account, false) => "账号与本机诊断".into(),
-            (Self::Account, true) => "Account & Local Diagnostics".into(),
-            (Self::Files, false) => "文件关联与缩略图".into(),
-            (Self::Files, true) => "File Associations & Thumbnails".into(),
-            (Self::Backup, false) => "备份与还原".into(),
-            (Self::Backup, true) => "Backup & Restore".into(),
-            (Self::History, false) => "历史与数据".into(),
-            (Self::History, true) => "History & Data".into(),
-            (Self::Presets, false) => "工作区预设".into(),
-            (Self::Presets, true) => "Workspace Presets".into(),
-            (Self::PluginPerms, false) => "权限总览".into(),
-            (Self::PluginPerms, true) => "Permissions Overview".into(),
-            (Self::PluginAdd, false) => "添加插件".into(),
-            (Self::PluginAdd, true) => "Add Plugin".into(),
-            (Self::PluginDetail(id), _) => plugins
-                .iter()
-                .find(|p| p.id == *id)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| id.clone()),
-        }
+        let (zh, en) = match self {
+            Self::Account => ("账号与本机诊断", "Account & Local Diagnostics"),
+            Self::Files => ("文件关联与缩略图", "File Associations & Thumbnails"),
+            Self::Backup => ("备份与还原", "Backup & Restore"),
+            Self::History => ("历史与数据", "History & Data"),
+            Self::Presets => ("工作区预设", "Workspace Presets"),
+            Self::PluginPerms => ("权限总览", "Permissions Overview"),
+            Self::PluginAdd => ("添加插件", "Add Plugin"),
+            Self::PluginDetail(id) => {
+                return plugins
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| id.clone());
+            }
+        };
+        if english { en } else { zh }.into()
     }
 }
 
@@ -228,7 +212,6 @@ pub(in crate::ui) struct PluginEntry {
     pub is_error: bool,
     pub can_uninstall: bool,
     pub permissions: Vec<PluginPermission>,
-    pub diagnostics: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,8 +279,6 @@ pub(in crate::ui) struct SettingsState {
     pub resolved_english: bool,
     pub notice: Option<SharedString>,
     pub alternate_mono: Option<&'static str>,
-    pub installed_ui_fonts: Vec<String>,
-    pub installed_mono_fonts: Vec<String>,
     pub plugin_themes: Vec<PluginThemeEntry>,
     pub general: GeneralSnapshot,
     pub presets: PresetsSnapshot,

@@ -227,6 +227,21 @@ impl Desktop {
         }
     }
 
+    fn resize_for_frameless(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if mode(window) == Mode::Windowed
+            && let Some((id, _)) = self.placement.source
+        {
+            let goal = if on {
+                Goal::Scale(Scale::Current, id)
+            } else {
+                let mut frame = rect(window.bounds());
+                frame.h += self.chrome_height();
+                Goal::Bounds(frame)
+            };
+            self.place(goal, window, cx);
+        }
+    }
+
     pub(in crate::ui) fn apply_policy(
         &mut self,
         policy: super::Policy,
@@ -243,18 +258,8 @@ impl Desktop {
         {
             self.message = Some(message);
         }
-        if prev.frameless != policy.frameless
-            && mode(window) == Mode::Windowed
-            && let Some((id, _)) = self.placement.source
-        {
-            let goal = if policy.frameless {
-                Goal::Scale(Scale::Current, id)
-            } else {
-                let mut frame = rect(window.bounds());
-                frame.h += self.chrome_height();
-                Goal::Bounds(frame)
-            };
-            self.place(goal, window, cx);
+        if prev.frameless != policy.frameless {
+            self.resize_for_frameless(policy.frameless, window, cx);
         }
         if prev.frameless != policy.frameless || prev.hide != policy.hide {
             self.window_activity(window, cx);
@@ -378,18 +383,7 @@ impl Desktop {
             )
         });
         // Keep the picture where it is and give the bars their own room back.
-        if mode(window) == Mode::Windowed
-            && let Some((id, _)) = self.placement.source
-        {
-            let goal = if on {
-                Goal::Scale(Scale::Current, id)
-            } else {
-                let mut frame = rect(window.bounds());
-                frame.h += self.chrome_height();
-                Goal::Bounds(frame)
-            };
-            self.place(goal, window, cx);
-        }
+        self.resize_for_frameless(on, window, cx);
         self.window_activity(window, cx);
         cx.notify();
     }
@@ -584,16 +578,22 @@ impl Desktop {
                 });
                 // The pointer may stay where a drag ended.
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    // A pulled window keeps its bars until the pointer moves again.
-                    if phase == DispatchPhase::Capture && event.position != PULLED {
-                        let at = Some(event.position);
-                        let _ = released
-                            .update(cx, |view, cx| view.pointer_moved(at, false, window, cx));
+                    if phase == DispatchPhase::Capture {
+                        crate::ui::window_drag::keep_press();
+                        // A pulled window keeps its bars until the pointer moves again.
+                        if event.position != PULLED {
+                            let at = Some(event.position);
+                            let _ = released
+                                .update(cx, |view, cx| view.pointer_moved(at, false, window, cx));
+                        }
                     }
                 });
                 // Leaving does not change the last position the window knows.
                 window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
+                        if event.pressed_button != Some(gpui::MouseButton::Left) {
+                            crate::ui::window_drag::keep_press();
+                        }
                         let pressed = event.pressed_button.is_some();
                         let _ = view
                             .update(cx, |view, cx| view.pointer_moved(None, pressed, window, cx));

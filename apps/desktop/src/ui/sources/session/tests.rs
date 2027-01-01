@@ -386,46 +386,12 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
 
 #[test]
 fn m0_6c_webdav_authorized_pdf_opens_renders_and_revokes_cleanly() {
-    use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host};
+    use crate::platform::pdf::{fixture as pdf_fixture, host, test_pdf_engine_if_available};
     use iris_app::document::PageText;
-    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
-    use std::{fs, path::PathBuf, sync::Arc};
 
-    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let mut cur = exe.parent()?;
-            for _ in 0..5 {
-                let candidate = cur.join(host::WORKER_NAME);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                cur = cur.parent()?;
-            }
-            None
-        });
-    let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
-        assert!(
-            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
-            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker missing"
-        );
+    let Some((_stage, engine, _revoke)) = test_pdf_engine_if_available() else {
         return;
     };
-    let stage = tempfile::tempdir().unwrap();
-    let stage_root = stage.path().canonicalize().unwrap();
-    let fake_exe = stage_root.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-    let staged_worker = stage_root.join(host::WORKER_NAME);
-    fs::write(&fake_exe, b"host").unwrap();
-    fs::copy(&worker_bin, &staged_worker).unwrap();
-    let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
-    fs::write(
-        stage_root.join(host::DIGEST_NAME),
-        format!("{digest}  {}\n", host::WORKER_NAME),
-    )
-    .unwrap();
-    let installed = host::verify_sibling(&fake_exe).unwrap();
-    let engine = PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>);
 
     let pdf_bytes = pdf_fixture::sample(3);
     let pdf_len = pdf_bytes.len();
@@ -706,24 +672,24 @@ pub(in crate::ui) mod auth_loopback {
             .map(str::to_owned);
         let range = headers.get("range").cloned();
 
+        let empty_reply = |code: &str| {
+            format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
         let (status, response_bytes) = {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let authed = auth_header
                 .as_deref()
                 .is_some_and(|hdr| verify_auth(&guard, method, path, hdr));
-            if !authed {
+            let res = if !authed {
                 let challenge = www_authenticate(guard.mode, guard.realm, guard.nonce);
-                let wire = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                guard.requests.push(RecordedRequest {
-                    method: method.to_owned(),
-                    path: path.to_owned(),
-                    auth_scheme,
-                    range,
-                    status: 401,
-                });
-                (401, wire.into_bytes())
+                (
+                    401,
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                )
             } else if method == "PROPFIND" && path == "/dav/" {
                 let mut rows = String::new();
                 for file in &guard.files {
@@ -737,28 +703,20 @@ pub(in crate::ui) mod auth_loopback {
                     ));
                 }
                 let xml = format!(r#"<multistatus xmlns="DAV:">{rows}</multistatus>"#);
-                let wire = format!(
-                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                    xml.len()
-                );
-                guard.requests.push(RecordedRequest {
-                    method: method.to_owned(),
-                    path: path.to_owned(),
-                    auth_scheme,
-                    range,
-                    status: 207,
-                });
-                (207, wire.into_bytes())
+                (
+                    207,
+                    format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    )
+                    .into_bytes(),
+                )
             } else if method == "GET"
                 && let Some(leaf) = path.strip_prefix("/dav/")
             {
-                let response = if let Some(file) = guard.files.iter().find(|f| f.name == leaf) {
+                if let Some(file) = guard.files.iter().find(|f| f.name == leaf) {
                     if headers.get("if-match").map(String::as_str) != Some(file.etag.as_str()) {
-                        (
-                            412,
-                            b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .to_vec(),
-                        )
+                        (412, empty_reply("412 Precondition Failed"))
                     } else if let Some((start, end)) = headers
                         .get("range")
                         .and_then(|r| parse_byte_range(r, file.bytes.len()))
@@ -774,41 +732,22 @@ pub(in crate::ui) mod auth_loopback {
                         wire.extend_from_slice(slice);
                         (206, wire)
                     } else {
-                        (
-                            416,
-                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .to_vec(),
-                        )
+                        (416, empty_reply("416 Range Not Satisfiable"))
                     }
                 } else {
-                    (
-                        404,
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_vec(),
-                    )
-                };
-                guard.requests.push(RecordedRequest {
-                    method: method.to_owned(),
-                    path: path.to_owned(),
-                    auth_scheme,
-                    range,
-                    status: response.0,
-                });
-                response
+                    (404, empty_reply("404 Not Found"))
+                }
             } else {
-                guard.requests.push(RecordedRequest {
-                    method: method.to_owned(),
-                    path: path.to_owned(),
-                    auth_scheme,
-                    range,
-                    status: 405,
-                });
-                (
-                    405,
-                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_vec(),
-                )
-            }
+                (405, empty_reply("405 Method Not Allowed"))
+            };
+            guard.requests.push(RecordedRequest {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                auth_scheme,
+                range,
+                status: res.0,
+            });
+            res
         };
         let _ = status;
         let _ = stream.write_all(&response_bytes);
@@ -1050,7 +989,7 @@ pub(in crate::ui) mod auth_loopback {
 }
 
 #[derive(Default)]
-struct TestMemoryVault {
+pub(in crate::ui) struct TestMemoryVault {
     entries: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
 }
 
@@ -1089,35 +1028,57 @@ impl CredentialVault for TestMemoryVault {
     }
 }
 
-struct TestUnavailableVault;
-
-impl CredentialVault for TestUnavailableVault {
-    fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
-        Err(VaultError::Unavailable)
+pub(in crate::ui) fn assert_auth_required(url: &str, auth: Option<WebDavAuth>, profile: u64) {
+    let review = match auth {
+        Some(auth) => Review::with_auth(url, auth),
+        None => Review::new(url),
     }
-
-    fn load(&self, _slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-        Err(VaultError::Unavailable)
-    }
-
-    fn remove_if_matches(&self, _slot: Slot) -> Result<bool, VaultError> {
-        Err(VaultError::Unavailable)
-    }
+    .unwrap();
+    let session = review
+        .approve_with_vault(profile, Arc::new(TestMemoryVault::default()))
+        .unwrap();
+    assert_eq!(
+        session
+            .request(session.folder().clone())
+            .unwrap()
+            .run()
+            .err(),
+        Some(Error::AuthRequired)
+    );
 }
 
-struct TestCorruptVault;
+pub(in crate::ui) fn listed_session(
+    url: &str,
+    auth: WebDavAuth,
+    profile: u64,
+    vault: Arc<dyn CredentialVault + Send + Sync>,
+) -> Session {
+    let mut session = Review::with_auth(url, auth)
+        .unwrap()
+        .approve_with_vault(profile, vault)
+        .unwrap();
+    let listing = session
+        .request(session.folder().clone())
+        .unwrap()
+        .run()
+        .unwrap();
+    session.receive(listing).unwrap();
+    session
+}
 
-impl CredentialVault for TestCorruptVault {
+struct TestFailingVault(VaultError);
+
+impl CredentialVault for TestFailingVault {
     fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
-        Err(VaultError::ChangedOrUnreadable)
+        Err(self.0)
     }
 
     fn load(&self, _slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-        Err(VaultError::ChangedOrUnreadable)
+        Err(self.0)
     }
 
     fn remove_if_matches(&self, _slot: Slot) -> Result<bool, VaultError> {
-        Err(VaultError::ChangedOrUnreadable)
+        Err(self.0)
     }
 }
 
@@ -1199,13 +1160,16 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
         assert_eq!(
             Review::with_auth(&server.dav_url(), auth_builder.clone())
                 .unwrap()
-                .approve_with_vault(7, Arc::new(TestCorruptVault))
+                .approve_with_vault(
+                    7,
+                    Arc::new(TestFailingVault(VaultError::ChangedOrUnreadable))
+                )
                 .err(),
             Some(Error::Denied)
         );
         let mem_only = Review::with_auth(&server.dav_url(), auth_builder.clone())
             .unwrap()
-            .approve_with_vault(7, Arc::new(TestUnavailableVault))
+            .approve_with_vault(7, Arc::new(TestFailingVault(VaultError::Unavailable)))
             .unwrap();
         assert!(mem_only.is_authenticated());
         assert_eq!(mem_only.retention(), Some(Retention::SessionOnly));
@@ -1320,18 +1284,9 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
             }
             ServerAuthMode::MultiPreferDigest => WebDavAuth::auto("bob", "bob-secret-pw").unwrap(),
         };
-        let mut bob_session = Review::with_auth(&server.dav_url(), bob_auth)
-            .unwrap()
-            .approve_with_vault(7, vault.clone())
-            .unwrap();
+        let mut bob_session = listed_session(&server.dav_url(), bob_auth, 7, vault.clone());
         assert_ne!(bob_session.account(), 0);
         assert_ne!(bob_session.account(), alice_account);
-        let bob_listing = bob_session
-            .request(bob_session.folder().clone())
-            .unwrap()
-            .run()
-            .unwrap();
-        bob_session.receive(bob_listing).unwrap();
         let bob_extless = bob_session.open(2).unwrap();
         assert_eq!(bob_extless.source.identity().account, bob_session.account());
         let bob_handle = bob_extless
@@ -1347,47 +1302,14 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
 
 #[test]
 fn authenticated_webdav_dual_window_pdf_pages_3_and_80_isolated_and_revoked_on_disconnect() {
-    use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host};
+    use crate::platform::pdf::{fixture as pdf_fixture, host, test_pdf_engine_if_available};
     use auth_loopback::{AuthWebDavServer, ServerAuthMode};
     use iris_app::document::PageText;
-    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
-    use std::{fs, path::PathBuf, sync::Arc};
+    use std::sync::Arc;
 
-    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let mut cur = exe.parent()?;
-            for _ in 0..5 {
-                let candidate = cur.join(host::WORKER_NAME);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                cur = cur.parent()?;
-            }
-            None
-        });
-    let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
-        assert!(
-            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
-            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker missing"
-        );
+    let Some((_stage, engine, _revoke)) = test_pdf_engine_if_available() else {
         return;
     };
-    let stage = tempfile::tempdir().unwrap();
-    let stage_root = stage.path().canonicalize().unwrap();
-    let fake_exe = stage_root.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-    let staged_worker = stage_root.join(host::WORKER_NAME);
-    fs::write(&fake_exe, b"host").unwrap();
-    fs::copy(&worker_bin, &staged_worker).unwrap();
-    let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
-    fs::write(
-        stage_root.join(host::DIGEST_NAME),
-        format!("{digest}  {}\n", host::WORKER_NAME),
-    )
-    .unwrap();
-    let installed = host::verify_sibling(&fake_exe).unwrap();
-    let engine = PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>);
 
     let pdf80 = pdf_fixture::sample(80);
     let server = AuthWebDavServer::start(
@@ -1396,20 +1318,13 @@ fn authenticated_webdav_dual_window_pdf_pages_3_and_80_isolated_and_revoked_on_d
         &[("manual80.pdf", &pdf80, "\"v80\"")],
     );
     let vault = Arc::new(TestMemoryVault::default());
-    let mut session = Review::with_auth(
+    let mut session = listed_session(
         &server.dav_url(),
         WebDavAuth::digest("reader", "digest-pass-80").unwrap(),
-    )
-    .unwrap()
-    .approve_with_vault(7, vault.clone())
-    .unwrap();
+        7,
+        vault.clone(),
+    );
     let slot = session.vault_slot().unwrap();
-    let listing = session
-        .request(session.folder().clone())
-        .unwrap()
-        .run()
-        .unwrap();
-    session.receive(listing).unwrap();
 
     // Open two independent window handles to the same authenticated WebDAV PDF.
     let win1_file = session.open(0).unwrap();

@@ -120,6 +120,13 @@ impl AuthField {
         self.as_str().chars().count()
     }
 
+    fn unit_len(&self) -> usize {
+        match self.kind {
+            AuthFieldKind::Username => self.as_str().encode_utf16().count(),
+            AuthFieldKind::Password => self.char_count(),
+        }
+    }
+
     fn masked_display(&self) -> String {
         match self.kind {
             AuthFieldKind::Username => self.as_str().to_owned(),
@@ -128,52 +135,45 @@ impl AuthField {
     }
 
     fn validation_error(&self) -> &'static str {
-        match (self.kind, self.appearance.english()) {
-            (AuthFieldKind::Username, false) => "用户名须为单行，最多 256 字节，不能含控制字符。",
-            (AuthFieldKind::Username, true) => {
-                "Username must be a single line up to 256 bytes without control characters."
-            }
-            (AuthFieldKind::Password, false) => "密码须为单行，最多 4096 字节，不能含控制字符。",
-            (AuthFieldKind::Password, true) => {
-                "Password must be a single line up to 4096 bytes without control characters."
-            }
+        let a = self.appearance;
+        match self.kind {
+            AuthFieldKind::Username => a.label(
+                "用户名须为单行，最多 256 字节，不能含控制字符。",
+                "Username must be a single line up to 256 bytes without control characters.",
+            ),
+            AuthFieldKind::Password => a.label(
+                "密码须为单行，最多 4096 字节，不能含控制字符。",
+                "Password must be a single line up to 4096 bytes without control characters.",
+            ),
         }
     }
 
     fn field_meta(&self) -> (&'static str, &'static str, &'static str, &'static str, Role) {
-        match (self.kind, self.appearance.english()) {
-            (AuthFieldKind::Username, false) => (
+        let a = self.appearance;
+        match self.kind {
+            AuthFieldKind::Username => (
                 "source-auth-username",
-                "用户名",
-                "输入 WebDAV 用户名，不写入链接或日志。",
+                a.label("用户名", "Username"),
+                a.label(
+                    "输入 WebDAV 用户名，不写入链接或日志。",
+                    "Enter WebDAV username. Never placed in URLs or logs.",
+                ),
                 "source-auth-username-text",
                 Role::TextInput,
             ),
-            (AuthFieldKind::Username, true) => (
-                "source-auth-username",
-                "Username",
-                "Enter WebDAV username. Never placed in URLs or logs.",
-                "source-auth-username-text",
-                Role::TextInput,
-            ),
-            (AuthFieldKind::Password, false) => (
+            AuthFieldKind::Password => (
                 "source-auth-password",
-                "密码",
+                a.label("密码", "Password"),
                 if self.bytes.is_empty() {
-                    "请输入密码。仅用于本会话验证，不明文落盘或暴露。"
+                    a.label(
+                        "请输入密码。仅用于本会话验证，不明文落盘或暴露。",
+                        "Enter password. Used for this session only; never stored in plaintext.",
+                    )
                 } else {
-                    "已输入密码（已隐藏）。仅用于本会话验证，不明文落盘或暴露。"
-                },
-                "source-auth-password-text",
-                Role::PasswordInput,
-            ),
-            (AuthFieldKind::Password, true) => (
-                "source-auth-password",
-                "Password",
-                if self.bytes.is_empty() {
-                    "Enter password. Used for this session only; never stored in plaintext."
-                } else {
-                    "Password entered (hidden). Used for this session only; never stored in plaintext."
+                    a.label(
+                        "已输入密码（已隐藏）。仅用于本会话验证，不明文落盘或暴露。",
+                        "Password entered (hidden). Used for this session only; never stored in plaintext.",
+                    )
                 },
                 "source-auth-password-text",
                 Role::PasswordInput,
@@ -300,8 +300,9 @@ impl AuthField {
         let t = self.appearance.tokens();
         let style = window.text_style();
         let display = self.masked_display();
+        let display_len = display.len();
         let run = TextRun {
-            len: display.len(),
+            len: display_len,
             font: style.font(),
             color: t.text.into(),
             background_color: None,
@@ -310,12 +311,12 @@ impl AuthField {
         };
         let line = window
             .text_system()
-            .shape_line(display.clone().into(), t.text_md, &[run], None);
-        let at = line.x_for_index(display.len());
+            .shape_line(display.into(), t.text_md, &[run], None);
+        let at = line.x_for_index(display_len);
         let offset = (at + px(2.) - bounds.size.width).max(px(0.));
         let origin = point(bounds.left() - offset, bounds.top());
         let height = bounds.size.height;
-        if !display.is_empty() {
+        if display_len > 0 {
             let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         }
         let caret = self
@@ -474,10 +475,7 @@ impl EntityInputHandler for AuthField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = match self.kind {
-            AuthFieldKind::Username => self.as_str().encode_utf16().count(),
-            AuthFieldKind::Password => self.char_count(),
-        };
+        let end = self.unit_len();
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -487,10 +485,7 @@ impl EntityInputHandler for AuthField {
     fn set_selected_text_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut Context<Self>) {}
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(match self.kind {
-            AuthFieldKind::Username => self.as_str().encode_utf16().count(),
-            AuthFieldKind::Password => self.char_count(),
-        })
+        Some(self.unit_len())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -521,11 +516,7 @@ impl EntityInputHandler for AuthField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.splice_range(range, text) {
-            self.notify_change(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.replace_text_in_range(range, text, window, cx);
     }
 
     fn bounds_for_range(
@@ -544,10 +535,7 @@ impl EntityInputHandler for AuthField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(match self.kind {
-            AuthFieldKind::Username => self.as_str().encode_utf16().count(),
-            AuthFieldKind::Password => self.char_count(),
-        })
+        Some(self.unit_len())
     }
 }
 

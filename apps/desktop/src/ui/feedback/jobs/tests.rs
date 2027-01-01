@@ -21,8 +21,20 @@ fn finish(pending: Reply) -> Result<Draft, DbError> {
     block_on(pending.recv()).unwrap()
 }
 
+fn start_worker(root: &tempfile::TempDir) -> ProfileWorker {
+    block_on(ProfileWorker::start(
+        root.path().into(),
+        ProfileMode::Normal,
+    ))
+    .unwrap()
+}
+
+fn try_run(client: &ProfileClient, request: Request) -> Result<Draft, DbError> {
+    finish(queue(client, request, CancelToken::new()))
+}
+
 fn run(client: &ProfileClient, request: Request) -> Draft {
-    finish(queue(client, request, CancelToken::new())).unwrap()
+    try_run(client, request).unwrap()
 }
 
 #[test]
@@ -37,11 +49,7 @@ fn a_reopened_draft_uses_the_editors_character_and_accessibility_limits() {
 fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text() {
     use Command::{Delete, Replace, Restore, Retry, Save, ShowDraft};
     let root = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let writer = start_worker(&root);
     let client = writer.client();
     let peer = writer.client();
     let mut drafts = Drafts::default();
@@ -56,10 +64,7 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
         Request::Replace(empty, Some("其他窗口的文字".into())),
     );
     assert!(drafts.changed(original.revision().generation()));
-    assert!(matches!(
-        finish(queue(&client, old_save, CancelToken::new())),
-        Err(DbError::Conflict)
-    ));
+    assert!(matches!(try_run(&client, old_save), Err(DbError::Conflict)));
 
     // Opening or refreshing discovers only presence. Composition started
     // during an explicit read also prevents us from showing its result.
@@ -106,7 +111,7 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
     assert!(drafts.shown().is_none());
     assert!(drafts.request(Replace, Some(&own)).is_none());
     assert!(matches!(
-        finish(queue(&client, old_delete, CancelToken::new())),
+        try_run(&client, old_delete),
         Err(DbError::Conflict)
     ));
     assert_eq!(own.text(), "当前未保存的文字");
@@ -131,11 +136,7 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
 fn replacing_a_draft_with_the_same_generation_and_length_requires_a_fresh_review() {
     use Command::{Delete, Replace, Restore, Retry, ShowDraft};
     let root = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let writer = start_worker(&root);
     let client = writer.client();
     let empty = run(&client, Request::Read(None));
     let original = run(
@@ -162,10 +163,7 @@ fn replacing_a_draft_with_the_same_generation_and_length_requires_a_fresh_review
     fs::rename(&path, &backup).unwrap();
     fs::write(&path, &replaced).unwrap();
     for request in stale {
-        assert!(matches!(
-            finish(queue(&client, request, CancelToken::new())),
-            Err(DbError::Conflict)
-        ));
+        assert!(matches!(try_run(&client, request), Err(DbError::Conflict)));
         assert_eq!(fs::read_to_string(&path).unwrap(), replaced);
     }
     assert_eq!(fs::read_to_string(&backup).unwrap(), initial);
@@ -192,11 +190,7 @@ fn replacing_a_draft_with_the_same_generation_and_length_requires_a_fresh_review
 #[test]
 fn a_profile_draft_that_cannot_be_previewed_is_left_intact_and_does_not_authorize_writes() {
     let root = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let writer = start_worker(&root);
     let client = writer.client();
     let mut base = run(&client, Request::Read(None)).revision();
     // Simulate a record accepted by the file schema but unsuitable for the
@@ -212,10 +206,7 @@ fn a_profile_draft_that_cannot_be_previewed_is_left_intact_and_does_not_authoriz
         base = finish(seed).unwrap().revision();
         let before = fs::read(&file).unwrap();
         for request in [Request::Read(None), Request::Read(Some(base))] {
-            assert!(matches!(
-                finish(queue(&client, request, CancelToken::new())),
-                Err(DbError::Corrupt)
-            ));
+            assert!(matches!(try_run(&client, request), Err(DbError::Corrupt)));
         }
         assert_eq!(fs::read(&file).unwrap(), before);
     }
@@ -225,11 +216,7 @@ fn a_profile_draft_that_cannot_be_previewed_is_left_intact_and_does_not_authoriz
 #[test]
 fn two_open_editors_cannot_restore_replace_or_delete_an_obsolete_draft() {
     let root = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let writer = start_worker(&root);
     let first = writer.client();
     let second = writer.client();
     let empty = run(&first, Request::Read(None)).revision();
@@ -255,10 +242,7 @@ fn two_open_editors_cannot_restore_replace_or_delete_an_obsolete_draft() {
         &format!("e{}", "\u{301}".repeat(128)),
     ] {
         let invalid = Request::Replace(first_reply.revision(), Some(rejected.into()));
-        assert!(matches!(
-            finish(queue(&first, invalid, CancelToken::new())),
-            Err(DbError::Invalid)
-        ));
+        assert!(matches!(try_run(&first, invalid), Err(DbError::Invalid)));
     }
     assert_eq!(
         run(&second, Request::Read(Some(first_reply.revision()))).text(),
@@ -274,10 +258,7 @@ fn two_open_editors_cannot_restore_replace_or_delete_an_obsolete_draft() {
         Request::Read(Some(displayed)),
         Request::Replace(displayed, None),
     ] {
-        assert!(matches!(
-            finish(queue(&second, stale, CancelToken::new())),
-            Err(DbError::Conflict)
-        ));
+        assert!(matches!(try_run(&second, stale), Err(DbError::Conflict)));
     }
     let fresh = run(&second, Request::Read(Some(saved.revision())));
     assert_eq!(fresh.text(), Some("第二份"));
@@ -287,10 +268,7 @@ fn two_open_editors_cannot_restore_replace_or_delete_an_obsolete_draft() {
         Request::Read(Some(fresh.revision())),
         Request::Replace(other, Some("旧草稿".into())),
     ] {
-        assert!(matches!(
-            finish(queue(&second, stale, CancelToken::new())),
-            Err(DbError::Conflict)
-        ));
+        assert!(matches!(try_run(&second, stale), Err(DbError::Conflict)));
     }
     assert!(run(&second, Request::Read(None)).text().is_none());
     writer.shutdown().unwrap();
@@ -299,14 +277,7 @@ fn two_open_editors_cannot_restore_replace_or_delete_an_obsolete_draft() {
 #[test]
 fn cancellation_while_queued_and_a_late_owner_do_not_resurrect_or_erase_text() {
     let root = tempfile::tempdir().unwrap();
-    let open = || {
-        block_on(ProfileWorker::start(
-            root.path().into(),
-            ProfileMode::Normal,
-        ))
-        .unwrap()
-    };
-    let writer = open();
+    let writer = start_worker(&root);
     let first = writer.client();
     let initial = run(&first, Request::Read(None));
     let saved = run(
@@ -331,22 +302,14 @@ fn cancellation_while_queued_and_a_late_owner_do_not_resurrect_or_erase_text() {
     block_on(block.recv()).unwrap();
     assert!(matches!(finish(pending), Err(DbError::Stale)));
     writer.shutdown().unwrap();
-    let reopened = open();
+    let reopened = start_worker(&root);
     let current = reopened.client();
     assert!(matches!(
-        finish(queue(
-            &current,
-            Request::Read(Some(saved.revision())),
-            CancelToken::new()
-        )),
+        try_run(&current, Request::Read(Some(saved.revision()))),
         Err(DbError::Conflict)
     ));
     assert!(matches!(
-        finish(queue(
-            &current,
-            Request::Replace(saved.revision(), None),
-            CancelToken::new()
-        )),
+        try_run(&current, Request::Replace(saved.revision(), None)),
         Err(DbError::Stale)
     ));
     assert_eq!(run(&current, Request::Read(None)).text(), Some("仍需保留"));
@@ -360,11 +323,7 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     use iris_app::diagnostics::{Diagnostics, Fault, Scope};
     let root = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let writer = start_worker(&root);
     let first = writer.client();
     let mut diagnostics = Diagnostics::new(Scope::Normal);
     diagnostics.record_open(&Err::<(), _>("synthetic://guest@example.invalid/film.mov"));
@@ -415,11 +374,7 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     assert_eq!(fs::read_dir(revoked.path()).unwrap().count(), 0);
     assert_eq!(fs::read_to_string(body).unwrap(), review.report.text());
     writer.shutdown().unwrap();
-    let reopened = block_on(ProfileWorker::start(
-        root.path().into(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let reopened = start_worker(&root);
     let draft = run(&reopened.client(), Request::Read(None));
     assert_eq!(draft.text(), Some("  原文与空格 🎬  "));
     reopened.shutdown().unwrap();

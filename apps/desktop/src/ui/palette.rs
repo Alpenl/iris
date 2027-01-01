@@ -276,6 +276,7 @@ impl Desktop {
                 .filter(|_| page == Page::Repairs && self.repair_target(cx).is_some())
                 .flat_map(|review| review.rows(self.appearance.english(), query)),
         );
+        let terms = catalog::query_terms(query);
         let candidates = candidates.chain(
             (page == Page::Commands)
                 .then(|| self.resume_choices())
@@ -288,7 +289,7 @@ impl Desktop {
                         Item::Resume(choice),
                         target.content,
                         &self.keymap,
-                        query,
+                        &terms,
                     )
                 }),
         );

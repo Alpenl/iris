@@ -136,7 +136,150 @@ impl Panel {
     }
 }
 
+pub(super) struct QueuedRemote {
+    pub request: OpenRequest,
+    pub key: MediaKey,
+    pub profile: (u64, u64),
+    pub input: Input,
+    pub source: Rc<ReadSource>,
+    pub expires: Instant,
+    pub title: String,
+    pub explicit_user: bool,
+}
+
+struct SourceJob<R> {
+    profile: Option<(u64, u64)>,
+    revision: u64,
+    updates: async_channel::Receiver<Progress>,
+    work: Task<(R, oneshot::Sender<()>)>,
+    drained: oneshot::Receiver<()>,
+}
+
 impl Desktop {
+    fn chain_retiring(&mut self, drained: oneshot::Receiver<()>, cx: &Context<Self>) {
+        let earlier = self.retiring.take();
+        self.retiring = Some(
+            cx.spawn(async move |_, _| {
+                let _ = drained.await;
+                if let Some(task) = earlier {
+                    task.await?;
+                }
+                Ok(())
+            })
+            .shared(),
+        );
+    }
+
+    fn watch_source_expiry(
+        &self,
+        id: LoadId,
+        withdrawn: async_channel::Receiver<()>,
+        expires: Instant,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Task<()> {
+        let timeout = cx
+            .background_executor()
+            .timer(expires.saturating_duration_since(Instant::now()));
+        cx.spawn_in(window, async move |weak, cx| {
+            let _ = futures::future::select(Box::pin(withdrawn.recv()), timeout).await;
+            let _ = weak.update_in(cx, |host, window, cx| {
+                let status = host.appearance.label(
+                    "来源授权已到期或撤销，已停止点播。",
+                    "Source authorization expired or was revoked. Playback stopped.",
+                );
+                host.stop_source_media(id, status, window, cx);
+            });
+        })
+    }
+
+    fn source_root_for(
+        &self,
+        profile: Option<(u64, u64)>,
+        panel_profile: Option<(u64, u64)>,
+        cx: &Context<Self>,
+    ) -> Option<Scratch> {
+        cx.try_global::<SourceRoot>()
+            .and_then(|root| root.for_window(self.mode))
+            .filter(|_| profile.is_some() && profile == panel_profile)
+    }
+
+    fn spawn_source_job<R: Send + 'static>(
+        &mut self,
+        job: SourceJob<R>,
+        is_current: impl Fn(&Panel) -> bool + 'static,
+        on_cancel: impl FnOnce() + 'static,
+        on_finish: impl FnOnce(&mut Self, R, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SourceJob {
+            profile,
+            revision,
+            updates,
+            work,
+            drained,
+        } = job;
+        if let Some(panel) = &mut self.sources {
+            panel.media_progress = None;
+            panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
+                while let Ok(progress) = updates.recv().await {
+                    let current = weak.update_in(cx, |host, _, cx| {
+                        let valid =
+                            host.source_profile() == profile && host.inputs.current(revision);
+                        let Some(panel) = host
+                            .sources
+                            .as_mut()
+                            .filter(|p| valid && p.profile == profile && is_current(p))
+                        else {
+                            return false;
+                        };
+                        panel.media_progress = Some(progress);
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(current, Ok(true)) {
+                        on_cancel();
+                        break;
+                    }
+                }
+                let (result, owner) = work.await;
+                let _ = weak.update_in(cx, |host, window, cx| on_finish(host, result, window, cx));
+                drop(owner);
+            }));
+            panel.mount(window, cx);
+        }
+        self.chain_retiring(drained, cx);
+    }
+
+    fn validate_source_panel_profile(
+        &self,
+        profile: Option<(u64, u64)>,
+        panel_profile: Option<(u64, u64)>,
+        revision: u64,
+    ) -> Option<(u64, u64)> {
+        profile.filter(|p| {
+            self.mode == Mode::Normal
+                && Some(*p) == panel_profile
+                && self.inputs.current(revision)
+                && self.player.phase() != Phase::Closed
+        })
+    }
+
+    fn install_source_playback(
+        &mut self,
+        request: &OpenRequest,
+        title: String,
+        playing: Playing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_request(request, false, window, cx);
+        self.details.clear();
+        self.title = title;
+        self.source_playback = Some(playing);
+    }
+
     pub(super) fn begin_direct_media(
         &mut self,
         review: http_url::DirectReview,
@@ -145,19 +288,17 @@ impl Desktop {
     ) {
         let a = self.appearance;
         let profile = self.source_profile();
-        let Some(panel) = &mut self.sources else {
+        let Some(panel_profile) = self.sources.as_ref().map(|p| p.profile) else {
             return;
         };
-        let Some(root) = cx
-            .try_global::<SourceRoot>()
-            .and_then(|root| root.for_window(self.mode))
-            .filter(|_| profile.is_some() && profile == panel.profile)
-        else {
-            panel.notice = Some(a.label(
-                "当前窗口没有可用的普通资料或私有临时目录，无法点播。",
-                "No normal profile or private temp directory is available for playback.",
-            ));
-            panel.mount(window, cx);
+        let Some(root) = self.source_root_for(profile, panel_profile, cx) else {
+            if let Some(panel) = &mut self.sources {
+                panel.notice = Some(a.label(
+                    "当前窗口没有可用的普通资料或私有临时目录，无法点播。",
+                    "No normal profile or private temp directory is available for playback.",
+                ));
+                panel.mount(window, cx);
+            }
             return;
         };
         let cancel = CancelToken::new();
@@ -182,52 +323,33 @@ impl Desktop {
             };
             (outcome, owner)
         });
-        let earlier = self.retiring.take();
-        self.retiring = Some(
-            cx.spawn(async move |_, _| {
-                let _ = drained.await;
-                if let Some(task) = earlier {
-                    task.await?;
-                }
-                Ok(())
-            })
-            .shared(),
-        );
-        panel.media_progress = None;
-        panel.direct_cancel = Some(cancel.clone());
-        panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
-            while let Ok(progress) = updates.recv().await {
-                let current = weak.update_in(cx, |host, _, cx| {
-                    if host.source_profile() != profile || !host.inputs.current(revision) {
-                        return false;
-                    }
-                    let Some(panel) = &mut host.sources else {
-                        return false;
-                    };
-                    if panel.profile != profile
-                        || !panel
-                            .direct_cancel
-                            .as_ref()
-                            .is_some_and(|c| c.same_token(&cancel))
-                    {
-                        return false;
-                    }
-                    panel.media_progress = Some(progress);
-                    cx.notify();
-                    true
-                });
-                if !matches!(current, Ok(true)) {
-                    cancel.cancel();
-                    break;
-                }
-            }
-            let (result, owner) = work.await;
-            let _ = weak.update_in(cx, |host, window, cx| {
+        if let Some(panel) = &mut self.sources {
+            panel.direct_cancel = Some(cancel.clone());
+        }
+        let check_cancel = cancel.clone();
+        let stop_cancel = cancel.clone();
+        self.spawn_source_job(
+            SourceJob {
+                profile,
+                revision,
+                updates,
+                work,
+                drained,
+            },
+            move |p| {
+                p.direct_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.same_token(&check_cancel))
+            },
+            move || {
+                stop_cancel.cancel();
+            },
+            move |host, result, window, cx| {
                 host.finish_direct_media(cancel, revision, result, window, cx);
-            });
-            drop(owner);
-        }));
-        panel.mount(window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn finish_direct_media(
@@ -240,32 +362,36 @@ impl Desktop {
     ) {
         let a = self.appearance;
         let profile = self.source_profile();
-        let Some(panel) = &mut self.sources else {
+        let panel_profile = {
+            let Some(panel) = &mut self.sources else {
+                return;
+            };
+            if !panel
+                .direct_cancel
+                .as_ref()
+                .is_some_and(|active| active.same_token(&cancel))
+            {
+                return;
+            }
+            panel.direct_cancel = None;
+            panel.media_progress = None;
+            panel.loading = None;
+            panel.profile
+        };
+        let Some(profile) = self.validate_source_panel_profile(profile, panel_profile, revision)
+        else {
+            cancel.cancel();
+            if let Some(panel) = &mut self.sources {
+                panel.disconnect();
+                panel.notice = Some(a.label(
+                    "当前窗口或所选内容已更改，点播已取消。",
+                    "Window or selection changed; playback cancelled.",
+                ));
+                panel.mount(window, cx);
+            }
             return;
         };
-        if !panel
-            .direct_cancel
-            .as_ref()
-            .is_some_and(|active| active.same_token(&cancel))
-        {
-            return;
-        }
-        panel.direct_cancel = None;
-        panel.media_progress = None;
-        panel.loading = None;
-        let Some(profile) = profile.filter(|p| {
-            self.mode == Mode::Normal
-                && Some(*p) == panel.profile
-                && self.inputs.current(revision)
-                && self.player.phase() != Phase::Closed
-        }) else {
-            cancel.cancel();
-            panel.disconnect();
-            panel.notice = Some(a.label(
-                "当前窗口或所选内容已更改，点播已取消。",
-                "Window or selection changed; playback cancelled.",
-            ));
-            panel.mount(window, cx);
+        let Some(panel) = &mut self.sources else {
             return;
         };
         let (input, media) = match result {
@@ -309,52 +435,46 @@ impl Desktop {
             return;
         };
         let id = request.id();
-        self.prepare_request(&request, false, window, cx);
-        self.details.clear();
-        self.title = format!(
+        let watch = self.watch_source_expiry(id, withdrawn, media.expires, window, cx);
+        let title = format!(
             "{} · {}",
             media.title,
             a.label("直链点播", "Direct URL playback")
         );
+        self.install_source_playback(
+            &request,
+            title,
+            Playing {
+                id,
+                profile,
+                input,
+                owner: Owner::Token(media.cancel),
+                _revoke: revoke,
+                _wake: watch,
+            },
+            window,
+            cx,
+        );
         self.transport_selected(id, true, cx);
-        let timeout = cx
-            .background_executor()
-            .timer(media.expires.saturating_duration_since(Instant::now()));
-        let watch = cx.spawn_in(window, async move |weak, cx| {
-            let _ = futures::future::select(Box::pin(withdrawn.recv()), timeout).await;
-            let _ = weak.update_in(cx, |host, window, cx| {
-                let status = host.appearance.label(
-                    "来源授权已到期或撤销，已停止点播。",
-                    "Source authorization expired or was revoked. Playback stopped.",
-                );
-                host.stop_source_media(id, status, window, cx);
-            });
-        });
-        self.source_playback = Some(Playing {
-            id,
-            profile,
-            input,
-            owner: Owner::Token(media.cancel),
-            _revoke: revoke,
-            _wake: watch,
-        });
         self.start_request(request, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_queued_remote(
         &mut self,
-        request: OpenRequest,
-        key: MediaKey,
-        profile: (u64, u64),
-        input: Input,
-        source: Rc<ReadSource>,
-        expires: Instant,
-        title: String,
-        explicit_user: bool,
+        queued: QueuedRemote,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let QueuedRemote {
+            request,
+            key,
+            profile,
+            input,
+            source,
+            expires,
+            title,
+            explicit_user,
+        } = queued;
         let a = self.appearance;
         let id = request.id();
         let Some((revoke, withdrawn)) = withdrawal(&source).ok().filter(|_| input.check().is_ok())
@@ -363,31 +483,23 @@ impl Desktop {
             return;
         };
         self.inputs.clear_pending_resolution();
-        self.prepare_request(&request, false, window, cx);
-        self.details.clear();
-        self.title = format!("{} · {}", title, a.label("来源点播", "Source playback"));
+        let watch = self.watch_source_expiry(id, withdrawn, expires, window, cx);
+        let full_title = format!("{} · {}", title, a.label("来源点播", "Source playback"));
+        self.install_source_playback(
+            &request,
+            full_title,
+            Playing {
+                id,
+                profile,
+                input,
+                owner: Owner::Token(CancelToken::new()),
+                _revoke: revoke,
+                _wake: watch,
+            },
+            window,
+            cx,
+        );
         self.transport_selected(id, explicit_user, cx);
-        let timeout = cx
-            .background_executor()
-            .timer(expires.saturating_duration_since(Instant::now()));
-        let watch = cx.spawn_in(window, async move |weak, cx| {
-            let _ = futures::future::select(Box::pin(withdrawn.recv()), timeout).await;
-            let _ = weak.update_in(cx, |host, window, cx| {
-                let status = host.appearance.label(
-                    "来源授权已到期或撤销，已停止点播。",
-                    "Source authorization expired or was revoked. Playback stopped.",
-                );
-                host.stop_source_media(id, status, window, cx);
-            });
-        });
-        self.source_playback = Some(Playing {
-            id,
-            profile,
-            input,
-            owner: Owner::Token(CancelToken::new()),
-            _revoke: revoke,
-            _wake: watch,
-        });
         self.begin_progress(request, Some(key), explicit_user, window, cx);
     }
 
@@ -429,17 +541,7 @@ impl Desktop {
         let work = cx
             .background_executor()
             .spawn(async move { (input::prepare_photo(root, grant), owner) });
-        let earlier = self.retiring.take();
-        self.retiring = Some(
-            cx.spawn(async move |_, _| {
-                let _ = drained.await;
-                if let Some(task) = earlier {
-                    task.await?;
-                }
-                Ok(())
-            })
-            .shared(),
-        );
+        self.chain_retiring(drained, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let (result, owner) = work.await;
             let _ = weak.update_in(cx, |view, window, cx| {
@@ -489,10 +591,6 @@ impl Desktop {
                     return;
                 };
                 let id = request.id();
-                view.prepare_request(&request, false, window, cx);
-                view.details.clear();
-                view.title = format!("{} · {}", file.title, a.label("远端图片", "Remote photo"));
-                view.gallery.follow(Some(slot));
                 let watch = cx.spawn_in(window, async move |weak, cx| {
                     let _ = withdrawn.recv().await;
                     let _ = weak.update_in(cx, |host, window, cx| {
@@ -502,14 +600,21 @@ impl Desktop {
                         host.stop_source_media(id, status, window, cx);
                     });
                 });
-                view.source_playback = Some(Playing {
-                    id,
-                    profile,
-                    input,
-                    owner: Owner::Photo(pending),
-                    _revoke: revoke,
-                    _wake: watch,
-                });
+                view.install_source_playback(
+                    &request,
+                    format!("{} · {}", file.title, a.label("远端图片", "Remote photo")),
+                    Playing {
+                        id,
+                        profile,
+                        input,
+                        owner: Owner::Photo(pending),
+                        _revoke: revoke,
+                        _wake: watch,
+                    },
+                    window,
+                    cx,
+                );
+                view.gallery.follow(Some(slot));
                 view.start_request(request, window, cx);
             });
             drop(owner);
@@ -525,22 +630,28 @@ impl Desktop {
     ) {
         let a = self.appearance;
         let profile = self.source_profile();
+        let Some(panel_profile) = self
+            .sources
+            .as_ref()
+            .filter(|p| p.session.is_some() && p.selected.is_some())
+            .map(|p| p.profile)
+        else {
+            return;
+        };
+        let Some(root) = self.source_root_for(profile, panel_profile, cx) else {
+            if let Some(panel) = &mut self.sources {
+                panel.notice = Some(a.label(
+                    "当前窗口没有可用的普通资料或私有临时目录，无法点播。",
+                    "No normal profile or private temp directory is available for playback.",
+                ));
+                cx.notify();
+            }
+            return;
+        };
         let Some(panel) = &mut self.sources else {
             return;
         };
         let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
-            return;
-        };
-        let Some(root) = cx
-            .try_global::<SourceRoot>()
-            .and_then(|root| root.for_window(self.mode))
-            .filter(|_| profile.is_some() && profile == panel.profile)
-        else {
-            panel.notice = Some(a.label(
-                "当前窗口没有可用的普通资料或私有临时目录，无法点播。",
-                "No normal profile or private temp directory is available for playback.",
-            ));
-            cx.notify();
             return;
         };
         let (source, job) = if action == super::Action::ApproveSplit {
@@ -612,52 +723,29 @@ impl Desktop {
         let work = cx
             .background_executor()
             .spawn(async move { (job.run(root), owner) });
-        let earlier = self.retiring.take();
-        self.retiring = Some(
-            cx.spawn(async move |_, _| {
-                let _ = drained.await;
-                if let Some(task) = earlier {
-                    task.await?;
-                }
-                Ok(())
-            })
-            .shared(),
-        );
-        panel.media_progress = None;
         panel.reading = Some(source.clone());
-        panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
-            while let Ok(progress) = updates.recv().await {
-                let current = weak.update_in(cx, |host, _, cx| {
-                    if host.source_profile() != profile || !host.inputs.current(revision) {
-                        return false;
-                    }
-                    let Some(panel) = &mut host.sources else {
-                        return false;
-                    };
-                    if panel.profile != profile
-                        || !panel
-                            .reading
-                            .as_ref()
-                            .is_some_and(|r| Rc::ptr_eq(r, &source))
-                    {
-                        return false;
-                    }
-                    panel.media_progress = Some(progress);
-                    cx.notify();
-                    true
-                });
-                if !matches!(current, Ok(true)) {
-                    source.revoke_all();
-                    break;
-                }
-            }
-            let (result, owner) = work.await;
-            let _ = weak.update_in(cx, |host, window, cx| {
+        let check_source = source.clone();
+        let stop_source = source.clone();
+        self.spawn_source_job(
+            SourceJob {
+                profile,
+                revision,
+                updates,
+                work,
+                drained,
+            },
+            move |p| {
+                p.reading
+                    .as_ref()
+                    .is_some_and(|r| Rc::ptr_eq(r, &check_source))
+            },
+            move || stop_source.revoke_all(),
+            move |host, result, window, cx| {
                 host.finish_source_media(source, revision, selection, result, window, cx);
-            });
-            drop(owner);
-        }));
-        panel.mount(window, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     fn finish_source_media(
@@ -671,31 +759,35 @@ impl Desktop {
     ) {
         let a = self.appearance;
         let profile = self.source_profile();
-        let Some(panel) = &mut self.sources else {
+        let panel_profile = {
+            let Some(panel) = &mut self.sources else {
+                return;
+            };
+            if !panel
+                .reading
+                .as_ref()
+                .is_some_and(|active| Rc::ptr_eq(active, &source))
+            {
+                return;
+            }
+            panel.reading = None;
+            panel.media_progress = None;
+            panel.loading = None;
+            panel.profile
+        };
+        let Some(profile) = self.validate_source_panel_profile(profile, panel_profile, revision)
+        else {
+            if let Some(panel) = &mut self.sources {
+                panel.disconnect();
+                panel.notice = Some(a.label(
+                    "当前窗口或所选内容已更改，点播已取消。",
+                    "Window or selection changed; playback cancelled.",
+                ));
+                panel.mount(window, cx);
+            }
             return;
         };
-        if !panel
-            .reading
-            .as_ref()
-            .is_some_and(|active| Rc::ptr_eq(active, &source))
-        {
-            return;
-        }
-        panel.reading = None;
-        panel.media_progress = None;
-        panel.loading = None;
-        let Some(profile) = profile.filter(|p| {
-            self.mode == Mode::Normal
-                && Some(*p) == panel.profile
-                && self.inputs.current(revision)
-                && self.player.phase() != Phase::Closed
-        }) else {
-            panel.disconnect();
-            panel.notice = Some(a.label(
-                "当前窗口或所选内容已更改，点播已取消。",
-                "Window or selection changed; playback cancelled.",
-            ));
-            panel.mount(window, cx);
+        let Some(panel) = &mut self.sources else {
             return;
         };
         if !selection.current(panel.session.as_ref(), panel.selected) {
@@ -770,17 +862,6 @@ impl Desktop {
             return;
         };
         let id = request.id();
-        self.prepare_request(&request, false, window, cx);
-        // Local imports may authorize photo operations and sidecars. This
-        // one-use input grants neither. Keep locators out of the window title.
-        self.details.clear();
-        self.title = a
-            .label(
-                "WebDAV 点播 · 从“浏览 WebDAV 来源”可停止并断开",
-                "WebDAV playback · Stop & disconnect from Browse WebDAV Sources",
-            )
-            .into();
-        self.transport_selected(id, true, cx);
         let timeout = cx
             .background_executor()
             .timer(session.expires.saturating_duration_since(Instant::now()));
@@ -824,14 +905,27 @@ impl Desktop {
                 host.stop_source_media(id, status, window, cx);
             });
         });
-        self.source_playback = Some(Playing {
-            id,
-            profile,
-            input,
-            owner,
-            _revoke: revoke,
-            _wake: watch,
-        });
+        // Local imports may authorize photo operations and sidecars. This
+        // one-use input grants neither. Keep locators out of the window title.
+        self.install_source_playback(
+            &request,
+            a.label(
+                "WebDAV 点播 · 从“浏览 WebDAV 来源”可停止并断开",
+                "WebDAV playback · Stop & disconnect from Browse WebDAV Sources",
+            )
+            .into(),
+            Playing {
+                id,
+                profile,
+                input,
+                owner,
+                _revoke: revoke,
+                _wake: watch,
+            },
+            window,
+            cx,
+        );
+        self.transport_selected(id, true, cx);
         self.start_request(request, window, cx);
     }
 
@@ -888,7 +982,7 @@ impl Desktop {
             ..
         }) = &self.source_playback
         {
-            self.disconnect_album(file.identity().source, window);
+            self.disconnect_album(file.identity().source, window, cx);
         }
         // Invalidate the generation first, without reporting a user stop as
         // a decoder failure. Never let a late timeout stop a replacement load.
@@ -906,7 +1000,7 @@ impl Desktop {
             panel.playing = None;
             panel.notice = Some(status);
             panel.mount(window, cx);
-        } else if !self.modal_open() && !self.gallery.focused(window) {
+        } else if !self.modal_open() && !self.gallery.any_focused(window, cx) {
             window.focus(self.entry_focus(), cx);
         }
         cx.notify();

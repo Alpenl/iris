@@ -74,6 +74,14 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn begin_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_frame_capture(Action::SaveFrame, window, cx);
+    }
+
+    pub(in crate::ui) fn begin_copy_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_frame_capture(Action::CopyFrame, window, cx);
+    }
+
+    fn begin_frame_capture(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.choosing
             || self.modal_open()
             || !window.is_window_active()
@@ -85,7 +93,7 @@ impl Desktop {
         self.begin_details(window, cx);
         if let Some(dialog) = &self.details.dialog {
             let token = dialog.access.token.clone();
-            self.detail_action(Action::SaveFrame, &token, window, cx);
+            self.detail_action(action, &token, window, cx);
         }
     }
 
@@ -263,61 +271,37 @@ impl Desktop {
         let configured = (!default_dir.is_empty())
             .then(|| PathBuf::from(&default_dir))
             .filter(|p| p.is_absolute() && p.is_dir());
-        if let Some(folder) = configured {
-            let grant = token.clone();
-            let result = cx.background_executor().spawn(async move {
-                if grant.is_cancelled() {
-                    return Err(ErrorKind::Interrupted.into());
-                }
-                let target = destination(&folder, name)?;
-                capture::save(target, &prepared.bytes, &grant)
-            });
-            cx.spawn_in(window, async move |view, cx| {
-                let mut saved = false;
-                let status = match result.await {
-                    Ok(()) => {
-                        saved = true;
-                        if prepared.captions {
-                            "已保存截图及字幕"
-                        } else {
-                            "已保存截图，无叠加字幕"
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                        "默认目录已有同名文件或目标已更改，请换目录或手动选择。"
-                    }
-                    Err(_) => "无法保存到默认截图目录，请检查权限。",
-                };
-                let _ = view.update(cx, |view, cx| {
-                    if let Some(dialog) = view.share_details(&token) {
-                        dialog.status = status;
-                        dialog.saved_size = saved.then_some(prepared.dimensions);
-                        dialog.busy = false;
-                        cx.notify();
-                    }
-                });
+        let picked = configured.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(format!("在此文件夹新建 {name}").into()),
             })
-            .detach();
-            return;
-        }
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(format!("在此文件夹新建 {name}").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let mut saved = false;
-            let status = match picked.await {
-                Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    if !view
-                        .update(cx, |view, _| {
-                            view.share_details(&token).is_some_and(|d| d.busy)
-                        })
-                        .unwrap_or(false)
-                    {
-                        return;
+            let folder = if let Some(folder) = configured {
+                Ok((folder, true))
+            } else {
+                match picked.unwrap().await {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        if !view
+                            .update(cx, |view, _| {
+                                view.share_details(&token).is_some_and(|d| d.busy)
+                            })
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                        Ok((paths.remove(0), false))
                     }
+                    Ok(Ok(None)) => Err("已取消截图保存"),
+                    _ => Err("无法选择截图文件夹。"),
+                }
+            };
+            let (saved, status) = match folder {
+                Err(status) => (false, status),
+                Ok((dir, is_default)) => {
                     let grant = token.clone();
                     let result = cx
                         .background_executor()
@@ -325,27 +309,36 @@ impl Desktop {
                             if grant.is_cancelled() {
                                 return Err(ErrorKind::Interrupted.into());
                             }
-                            let target = destination(&paths[0], name)?;
-                            capture::save(target, &prepared.bytes, &grant)
+                            capture::save(destination(&dir, name)?, &prepared.bytes, &grant)
                         })
                         .await;
                     match result {
-                        Ok(()) => {
-                            saved = true;
+                        Ok(()) => (
+                            true,
                             if prepared.captions {
                                 "已保存截图及字幕"
                             } else {
                                 "已保存截图，无叠加字幕"
-                            }
-                        }
-                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                            "已有同名文件或目标已更改，请选择其他文件夹。"
-                        }
-                        Err(_) => "无法保存截图，请检查目录权限。",
+                            },
+                        ),
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => (
+                            false,
+                            if is_default {
+                                "默认目录已有同名文件或目标已更改，请换目录或手动选择。"
+                            } else {
+                                "已有同名文件或目标已更改，请选择其他文件夹。"
+                            },
+                        ),
+                        Err(_) => (
+                            false,
+                            if is_default {
+                                "无法保存到默认截图目录，请检查权限。"
+                            } else {
+                                "无法保存截图，请检查目录权限。"
+                            },
+                        ),
                     }
                 }
-                Ok(Ok(None)) => "已取消截图保存",
-                _ => "无法选择截图文件夹。",
             };
             let _ = view.update(cx, |view, cx| {
                 if let Some(dialog) = view.share_details(&token) {

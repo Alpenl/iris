@@ -1,25 +1,21 @@
 //! Appearance page top visual block (live 16:10 mini-window preview + 3×2 theme
 //! swatch grid) and Tracks page live subtitle preview canvas.
 
-use super::{catalog::timeline_caption, types::PluginThemeEntry};
+use super::{catalog::timeline_caption, on_activate, tr, types::PluginThemeEntry};
 use crate::ui::kit::{
     ThemeTokens, builtin_themes, icons,
     tokens::{rgb_opaque, with_alpha},
 };
 use gpui::{
-    AccessibleAction, App, Bounds, Div, FontWeight, ObjectFit, RenderImage, Role, SharedString,
-    Stateful, Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, Div, FontWeight, ObjectFit, RenderImage, Rgba, Role, SharedString, Stateful,
+    Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use iris_data::config::Preferences;
 use std::sync::Arc;
 
 const SCENE_W: usize = 320;
 const SCENE_H: usize = 200;
-
-// Monochrome play triangle rendered through GPUI's alpha-mask SVG pipeline.
 const PLAY_TRI_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path fill="currentColor" d="M1 0l8 5-8 5z"/></svg>"#;
-
-// Normalized energy curve heights (0.0 baseline .. 1.0 peak) mirroring the mockup silhouette.
 const ENERGY_POINTS: &[(f32, f32)] = &[
     (0.00, 0.14),
     (0.08, 0.22),
@@ -36,37 +32,35 @@ const ENERGY_POINTS: &[(f32, f32)] = &[
     (1.00, 0.18),
 ];
 
-fn sample_energy(u: f32) -> f32 {
-    let u = u.clamp(0., 1.);
-    for pair in ENERGY_POINTS.windows(2) {
-        let (x0, y0) = pair[0];
-        let (x1, y1) = pair[1];
-        if u <= x1 {
-            let t = ((u - x0) / (x1 - x0).max(1e-4)).clamp(0., 1.);
-            let s = t * t * (3. - 2. * t);
+fn sample_curve(x: f32, pts: &[(f32, f32)], smooth: bool) -> f32 {
+    if x <= pts[0].0 {
+        return pts[0].1;
+    }
+    for pair in pts.windows(2) {
+        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+        if x <= x1 {
+            let t = ((x - x0) / (x1 - x0).max(1e-4)).clamp(0., 1.);
+            let s = if smooth { t * t * (3. - 2. * t) } else { t };
             return y0 + (y1 - y0) * s;
         }
     }
-    ENERGY_POINTS[ENERGY_POINTS.len() - 1].1
+    pts[pts.len() - 1].1
 }
 
-fn mini_energy_curve(accent: gpui::Rgba) -> impl IntoElement {
+fn mini_energy_curve(accent: Rgba) -> impl IntoElement {
     let ink = with_alpha(accent, 0.40);
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             if w <= 1. || h <= 1. {
                 return;
             }
-            let step = 1.0_f32;
-            let count = (w / step).ceil() as usize;
-            for i in 0..count {
-                let x = i as f32 * step;
-                let col_w = (w - x).min(step);
-                let u = (x + col_w * 0.5) / w;
-                let bar_h = (sample_energy(u) * h).clamp(0., h);
+            for i in 0..w.ceil() as usize {
+                let x = i as f32;
+                let col_w = (w - x).min(1.);
+                let bar_h =
+                    (sample_curve((x + col_w * 0.5) / w, ENERGY_POINTS, true) * h).clamp(0., h);
                 if bar_h > 0. {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -105,35 +99,11 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-#[inline]
-fn blend_rgb(dst: [f32; 3], src: [f32; 3], alpha: f32) -> [f32; 3] {
-    lerp_rgb(dst, src, alpha)
-}
-
-fn piecewise_linear(x: f32, pts: &[(f32, f32)]) -> f32 {
-    if x <= pts[0].0 {
-        return pts[0].1;
-    }
-    for pair in pts.windows(2) {
-        let (x0, y0) = pair[0];
-        let (x1, y1) = pair[1];
-        if x <= x1 {
-            let t = ((x - x0) / (x1 - x0).max(1e-4)).clamp(0., 1.);
-            return y0 + (y1 - y0) * t;
-        }
-    }
-    pts[pts.len() - 1].1
-}
-
 /// Rasterizes the mockup's twilight landscape into a BGRA `RenderImage` so the
 /// mini preview and subtitle preview render true gradients (GPUI `svg()` is monochrome).
 pub(super) fn build_preview_scene() -> Arc<RenderImage> {
-    let sky_top = rgb_f(0x27_385c);
-    let sky_horizon = rgb_f(0xd9_8a6a);
-    let sun_col = rgb_f(0xff_e0b0);
-    let ridge_far = rgb_f(0x6a_5a78);
-    let ridge_mid = rgb_f(0x3a_3d5c);
-    let ridge_near = rgb_f(0x1c_2238);
+    let (sky_top, sky_horizon, sun_col) = (rgb_f(0x27_385c), rgb_f(0xd9_8a6a), rgb_f(0xff_e0b0));
+    let (ridge_far, ridge_mid, ridge_near) = (rgb_f(0x6a_5a78), rgb_f(0x3a_3d5c), rgb_f(0x1c_2238));
     let far_pts: &[(f32, f32)] = &[
         (0., 128.),
         (60., 88.),
@@ -151,37 +121,28 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
         for x in 0..SCENE_W {
             let xf = x as f32 + 0.5;
             let mut color = sky;
-
-            let dx = xf - 212.;
-            let dy = yf - 98.;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let dist = ((xf - 212.).powi(2) + (yf - 98.).powi(2)).sqrt();
             if dist < 44. {
-                let halo = (1. - dist / 44.).powi(2) * 0.24;
-                color = blend_rgb(color, sun_col, halo);
+                color = lerp_rgb(color, sun_col, (1. - dist / 44.).powi(2) * 0.24);
             }
             if dist < 18. {
-                let disc = (17.5 - dist).clamp(0., 1.);
-                color = blend_rgb(color, sun_col, disc);
+                color = lerp_rgb(color, sun_col, (17.5 - dist).clamp(0., 1.));
             }
-
-            let far_y = piecewise_linear(xf, far_pts);
-            if yf >= far_y - 1. {
-                let cov = (yf - (far_y - 0.5)).clamp(0., 1.);
-                color = blend_rgb(color, ridge_far, cov);
+            for (ridge_y, col) in [
+                (sample_curve(xf, far_pts, false), ridge_far),
+                (
+                    148. - 14. * (xf * 0.022 + 0.4).sin() - 9. * (xf * 0.055 - 0.9).sin(),
+                    ridge_mid,
+                ),
+                (
+                    176. - 8. * (xf * 0.03 + 1.2).sin() - 5. * (xf * 0.068).sin(),
+                    ridge_near,
+                ),
+            ] {
+                if yf >= ridge_y - 1. {
+                    color = lerp_rgb(color, col, (yf - (ridge_y - 0.5)).clamp(0., 1.));
+                }
             }
-
-            let mid_y = 148. - 14. * ((xf * 0.022 + 0.4).sin()) - 9. * ((xf * 0.055 - 0.9).sin());
-            if yf >= mid_y - 1. {
-                let cov = (yf - (mid_y - 0.5)).clamp(0., 1.);
-                color = blend_rgb(color, ridge_mid, cov);
-            }
-
-            let near_y = 176. - 8. * ((xf * 0.03 + 1.2).sin()) - 5. * ((xf * 0.068).sin());
-            if yf >= near_y - 1. {
-                let cov = (yf - (near_y - 0.5)).clamp(0., 1.);
-                color = blend_rgb(color, ridge_near, cov);
-            }
-
             let idx = (y * SCENE_W + x) * 4;
             bgra[idx] = color[2].round().clamp(0., 255.) as u8;
             bgra[idx + 1] = color[1].round().clamp(0., 255.) as u8;
@@ -197,9 +158,6 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
 
 fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
     let floating = prefs.dock_style == "floating";
-    let show_timeline = prefs.timeline_visibility != "hidden";
-    let energy = prefs.timeline_style == "energy";
-
     let base = div()
         .flex()
         .flex_col()
@@ -220,7 +178,7 @@ fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
             d.flex_none().border_t_1().border_color(t.line)
         });
 
-    base.when(show_timeline, |d| {
+    base.when(prefs.timeline_visibility != "hidden", |d| {
         d.child(
             div()
                 .relative()
@@ -229,7 +187,9 @@ fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
                 .overflow_hidden()
                 .flex()
                 .items_end()
-                .when(energy, |d| d.child(mini_energy_curve(t.accent)))
+                .when(prefs.timeline_style == "energy", |d| {
+                    d.child(mini_energy_curve(t.accent))
+                })
                 .child(
                     div()
                         .w_full()
@@ -245,9 +205,10 @@ fn mini_dock(prefs: &Preferences, t: ThemeTokens) -> Div {
             .items_center()
             .justify_center()
             .gap(px(7.))
-            .child(icons::render_bytes(PLAY_TRI_SVG, px(6.), t.text_dim))
-            .child(icons::render_bytes(PLAY_TRI_SVG, px(8.), t.text_muted))
-            .child(icons::render_bytes(PLAY_TRI_SVG, px(6.), t.text_dim)),
+            .children(
+                [(6., t.text_dim), (8., t.text_muted), (6., t.text_dim)]
+                    .map(|(sz, col)| icons::render_bytes(PLAY_TRI_SVG, px(sz), col)),
+            ),
     )
 }
 
@@ -257,15 +218,8 @@ fn mini_window(
     t: ThemeTokens,
     english: bool,
 ) -> Stateful<Div> {
-    let frameless = prefs.frameless_window;
     let floating = prefs.dock_style == "floating";
     let sidebar_left = prefs.sidebar_side == "left";
-    let aria = if english {
-        "Live preview of the Iris window with current appearance settings"
-    } else {
-        "按当前外观设置显示的 Iris 窗口预览"
-    };
-
     let sidebar = div()
         .w(relative(0.27))
         .h_full()
@@ -277,11 +231,12 @@ fn mini_window(
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(div().h(px(13.)).bg(t.hover))
-        .child(div().h(px(13.)).rounded(px(2.)).bg(t.selected))
-        .child(div().h(px(13.)).bg(t.hover))
-        .child(div().h(px(13.)).bg(t.hover));
-
+        .children([false, true, false, false].map(|active| {
+            div()
+                .h(px(13.))
+                .when(active, |d| d.rounded(px(2.)))
+                .bg(if active { t.selected } else { t.hover })
+        }));
     let picture = div()
         .relative()
         .flex_1()
@@ -300,7 +255,11 @@ fn mini_window(
     div()
         .id("settings-mini-preview")
         .role(Role::Image)
-        .aria_label(aria)
+        .aria_label(tr(
+            english,
+            "按当前外观设置显示的 Iris 窗口预览",
+            "Live preview of the Iris window with current appearance settings",
+        ))
         .w_full()
         .h(px(212.))
         .overflow_hidden()
@@ -310,7 +269,7 @@ fn mini_window(
         .border_color(t.line)
         .flex()
         .flex_col()
-        .when(!frameless, |d| {
+        .when(!prefs.frameless_window, |d| {
             d.child(
                 div()
                     .flex_none()
@@ -323,9 +282,9 @@ fn mini_window(
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(div().size(px(5.)).rounded(t.r_pill).bg(t.text_faint))
-                    .child(div().size(px(5.)).rounded(t.r_pill).bg(t.text_faint))
-                    .child(div().size(px(5.)).rounded(t.r_pill).bg(t.text_faint)),
+                    .children(
+                        (0..3).map(|_| div().size(px(5.)).rounded(t.r_pill).bg(t.text_faint)),
+                    ),
             )
         })
         .child(div().flex_1().min_h(px(0.)).w_full().flex().map(|d| {
@@ -338,80 +297,105 @@ fn mini_window(
         .when(!floating, |d| d.child(mini_dock(prefs, t)))
 }
 
-fn theme_card(
-    index: usize,
-    id: &'static str,
-    name: &'static str,
+struct SwatchPalette {
+    bg: Rgba,
+    surface: Rgba,
+    accent: Rgba,
+    line: Rgba,
+    line_strong: Rgba,
+}
+
+struct SwatchCard {
+    id: (&'static str, usize),
+    a11y_id: SharedString,
+    name: SharedString,
     selected: bool,
+    builtin: bool,
+    palette: SwatchPalette,
+}
+
+fn swatch_card(
+    card: SwatchCard,
     t: ThemeTokens,
-    on_select: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
-    let swatch_tokens = ThemeTokens::for_theme(id);
-    let click_cb = on_select.clone();
-    let ax_cb = on_select;
-    div()
-        .id(("settings-theme", index))
-        .accessibility_id(SharedString::from(format!("settings-theme-{id}")))
-        .role(Role::Button)
-        .aria_label(name)
-        .aria_selected(selected)
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.))
-        .text_size(t.text_sm)
-        .line_height(relative(1.25))
-        .when(selected, |d| d.text_color(t.text))
-        .when(!selected, |d| {
-            d.text_color(t.text_dim)
-                .hover(move |s| s.text_color(t.text))
-        })
-        .focus_visible(move |s| s.border_color(t.accent))
-        .on_click(move |_, window, cx| click_cb(id, window, cx))
-        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            ax_cb(id, window, cx);
-        })
+    on_select: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let SwatchCard {
+        id,
+        a11y_id,
+        name,
+        selected,
+        builtin,
+        palette,
+    } = card;
+    let swatch = div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .when(builtin, |d| d.rounded(t.r_md))
+        .bg(palette.bg)
+        .border_1()
+        .border_color(palette.line_strong)
         .child(
             div()
-                .w_full()
-                .h(px(88.))
-                .p(px(2.))
-                .rounded(t.r_md + px(4.))
-                .border_2()
-                .border_color(if selected { t.accent } else { rgba(0) })
-                .child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .overflow_hidden()
-                        .rounded(t.r_md)
-                        .bg(swatch_tokens.bg)
-                        .border_1()
-                        .border_color(swatch_tokens.line_strong)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .left(relative(0.68))
-                                .bg(swatch_tokens.surface)
-                                .border_l_1()
-                                .border_color(swatch_tokens.line),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(8.))
-                                .bottom(px(9.))
-                                .w(relative(0.44))
-                                .h(px(3.))
-                                .bg(swatch_tokens.accent),
-                        ),
-                ),
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .left(relative(0.68))
+                .bg(palette.surface)
+                .border_l_1()
+                .border_color(palette.line),
         )
-        .child(div().w_full().min_h(px(32.)).text_center().child(name))
+        .child(
+            div()
+                .absolute()
+                .left(px(if builtin { 8. } else { 6. }))
+                .bottom(px(if builtin { 9. } else { 7. }))
+                .w(relative(0.44))
+                .h(px(3.))
+                .bg(palette.accent),
+        );
+
+    on_activate(
+        div()
+            .id(id)
+            .accessibility_id(a11y_id)
+            .role(Role::Button)
+            .aria_label(name.clone())
+            .aria_selected(selected)
+            .cursor_pointer()
+            .when(!builtin, |d| d.w(px(108.)))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(if builtin { 6. } else { 5. }))
+            .text_size(t.text_sm)
+            .when(builtin, |d| d.line_height(relative(1.25)))
+            .when(selected, |d| d.text_color(t.text))
+            .when(!selected, |d| {
+                d.text_color(t.text_dim)
+                    .hover(move |s| s.text_color(t.text))
+            })
+            .focus_visible(move |s| s.border_color(t.accent)),
+        on_select,
+    )
+    .child(
+        div()
+            .w_full()
+            .h(px(if builtin { 88. } else { 56. }))
+            .p(px(2.))
+            .when(builtin, |d| d.rounded(t.r_md + px(4.)))
+            .border_2()
+            .border_color(if selected { t.accent } else { rgba(0) })
+            .child(swatch),
+    )
+    .child(
+        div()
+            .w_full()
+            .when(builtin, |d| d.min_h(px(32.)))
+            .text_center()
+            .child(name),
+    )
 }
 
 /// Top visual block of the Appearance page: live preview on the left, 3×2 theme
@@ -438,18 +422,30 @@ pub(super) fn appearance_hero(
                     let selected = prefs.theme.eq_ignore_ascii_case(info.id);
                     let id = info.id.to_owned();
                     let cb = on_select_theme.clone();
-                    div().flex_1().min_w(px(0.)).child(theme_card(
-                        idx,
-                        info.id,
-                        info.display_name(english),
-                        selected,
+                    let st = ThemeTokens::for_theme(info.id);
+                    div().flex_1().min_w(px(0.)).child(swatch_card(
+                        SwatchCard {
+                            id: ("settings-theme", idx),
+                            a11y_id: SharedString::from(format!("settings-theme-{}", info.id)),
+                            name: info.display_name(english).into(),
+                            selected,
+                            builtin: true,
+                            palette: SwatchPalette {
+                                bg: st.bg,
+                                surface: st.surface,
+                                accent: st.accent,
+                                line: st.line,
+                                line_strong: st.line_strong,
+                            },
+                        },
                         t,
-                        move |_, window, cx| cb(id.clone(), window, cx),
+                        move |window, cx| cb(id.clone(), window, cx),
                     ))
                 }),
         )
     };
 
+    let plugin_label = tr(english, "插件主题", "Plugin themes");
     let plugin_strip = (!plugin_themes.is_empty()).then(|| {
         div()
             .w_full()
@@ -462,99 +458,41 @@ pub(super) fn appearance_hero(
                     .text_size(t.text_sm)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_dim)
-                    .child(if english {
-                        "Plugin themes"
-                    } else {
-                        "插件主题"
-                    }),
+                    .child(plugin_label),
             )
             .child(
                 div()
                     .id("settings-plugin-themes")
                     .role(Role::Group)
-                    .aria_label(if english {
-                        "Plugin themes"
-                    } else {
-                        "插件主题"
-                    })
+                    .aria_label(plugin_label)
                     .w_full()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
                     .children(plugin_themes.iter().enumerate().map(|(idx, pt)| {
-                        let selected = prefs.theme == pt.theme_id;
                         let theme_id = pt.theme_id.clone();
-                        let theme_id_ax = theme_id.clone();
-                        let label = pt.label.clone();
-                        let cb1 = on_select_theme.clone();
-                        let cb2 = on_select_theme.clone();
-                        let bg = rgb_opaque(pt.window_rgb);
-                        let panel = rgb_opaque(pt.panel_rgb);
-                        let accent = rgb_opaque(pt.accent_rgb);
-                        div()
-                            .id(("settings-plugin-theme", idx))
-                            .accessibility_id(SharedString::from(format!(
-                                "settings-plugin-theme-{}",
-                                pt.plugin_id
-                            )))
-                            .role(Role::Button)
-                            .aria_label(label.clone())
-                            .aria_selected(selected)
-                            .cursor_pointer()
-                            .w(px(108.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(5.))
-                            .text_size(t.text_sm)
-                            .when(selected, |d| d.text_color(t.text))
-                            .when(!selected, |d| {
-                                d.text_color(t.text_dim)
-                                    .hover(move |s| s.text_color(t.text))
-                            })
-                            .focus_visible(move |s| s.border_color(t.accent))
-                            .on_click(move |_, window, cx| cb1(theme_id.clone(), window, cx))
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                cb2(theme_id_ax.clone(), window, cx);
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(56.))
-                                    .p(px(2.))
-                                    .border_2()
-                                    .border_color(if selected { t.accent } else { rgba(0) })
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .size_full()
-                                            .overflow_hidden()
-                                            .bg(bg)
-                                            .border_1()
-                                            .border_color(t.line_strong)
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .right_0()
-                                                    .left(relative(0.68))
-                                                    .bg(panel)
-                                                    .border_l_1()
-                                                    .border_color(t.line),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(6.))
-                                                    .bottom(px(7.))
-                                                    .w(relative(0.44))
-                                                    .h(px(3.))
-                                                    .bg(accent),
-                                            ),
-                                    ),
-                            )
-                            .child(div().w_full().text_center().child(label))
+                        let cb = on_select_theme.clone();
+                        swatch_card(
+                            SwatchCard {
+                                id: ("settings-plugin-theme", idx),
+                                a11y_id: SharedString::from(format!(
+                                    "settings-plugin-theme-{}",
+                                    pt.plugin_id
+                                )),
+                                name: pt.label.clone().into(),
+                                selected: prefs.theme == pt.theme_id,
+                                builtin: false,
+                                palette: SwatchPalette {
+                                    bg: rgb_opaque(pt.window_rgb),
+                                    surface: rgb_opaque(pt.panel_rgb),
+                                    accent: rgb_opaque(pt.accent_rgb),
+                                    line: t.line,
+                                    line_strong: t.line_strong,
+                                },
+                            },
+                            t,
+                            move |window, cx| cb(theme_id.clone(), window, cx),
+                        )
                     })),
             )
     });
@@ -602,7 +540,7 @@ pub(super) fn appearance_hero(
                     div()
                         .id("settings-theme-grid")
                         .role(Role::Group)
-                        .aria_label(if english { "Theme" } else { "主题" })
+                        .aria_label(tr(english, "主题", "Theme"))
                         .w(px(grid_w))
                         .flex_none()
                         .flex()
@@ -622,39 +560,37 @@ pub(super) fn subtitle_preview(
     t: ThemeTokens,
     english: bool,
 ) -> Div {
-    let sample = if english {
-        "Before nightfall, we can cross that ridge"
-    } else {
-        "天黑之前，我们就能翻过那座山"
-    };
-    let caption = if english {
-        "Size, position, secondary track, and audio device are adjusted in the playback track panel."
-    } else {
-        "字号、位置、第二字幕和输出设备，播放时在字幕与音轨面板里调。"
-    };
+    let sample = tr(
+        english,
+        "天黑之前，我们就能翻过那座山",
+        "Before nightfall, we can cross that ridge",
+    );
+    let caption = tr(
+        english,
+        "字号、位置、第二字幕和输出设备，播放时在字幕与音轨面板里调。",
+        "Size, position, secondary track, and audio device are adjusted in the playback track panel.",
+    );
     let font_family: SharedString = if prefs.sub_font.trim().is_empty() {
         t.font_ui.into()
     } else {
         prefs.sub_font.clone().into()
     };
-    let bg_alpha = (f32::from(prefs.sub_bg_opacity.min(100))) / 100.0;
+    let bg_alpha = f32::from(prefs.sub_bg_opacity.min(100)) / 100.0;
     let stroke = (prefs.sub_border.clamp(0., 10.) * 0.35) as f32;
     let shadow = (prefs.sub_shadow.clamp(0., 10.) * 0.45) as f32;
-    let fg = rgb(0xffffff);
     let black = rgb(0x000000);
     let stroke_color = with_alpha(black, if stroke > 0.05 { 0.96 } else { 0.0 });
     let shadow_color = with_alpha(black, if shadow > 0.05 { 0.78 } else { 0.0 });
-    let box_bg = with_alpha(black, bg_alpha);
-
-    let offsets: [(f32, f32); 8] = [
+    let diag = stroke * 0.7;
+    let offsets = [
         (-stroke, 0.),
         (stroke, 0.),
         (0., -stroke),
         (0., stroke),
-        (-stroke * 0.7, -stroke * 0.7),
-        (stroke * 0.7, -stroke * 0.7),
-        (-stroke * 0.7, stroke * 0.7),
-        (stroke * 0.7, stroke * 0.7),
+        (-diag, -diag),
+        (diag, -diag),
+        (-diag, diag),
+        (diag, diag),
     ];
 
     div()
@@ -668,11 +604,11 @@ pub(super) fn subtitle_preview(
             div()
                 .id("settings-subtitle-preview")
                 .role(Role::Image)
-                .aria_label(if english {
-                    "Live subtitle style preview"
-                } else {
-                    "字幕样式实时预览"
-                })
+                .aria_label(tr(
+                    english,
+                    "字幕样式实时预览",
+                    "Live subtitle style preview",
+                ))
                 .relative()
                 .w_full()
                 .h(px(150.))
@@ -702,8 +638,8 @@ pub(super) fn subtitle_preview(
                                 .relative()
                                 .px(px(10.))
                                 .py(px(3.))
-                                .bg(box_bg)
-                                .font_family(font_family.clone())
+                                .bg(with_alpha(black, bg_alpha))
+                                .font_family(font_family)
                                 .text_size(px(21.))
                                 .line_height(relative(1.3))
                                 .when(shadow > 0.05, |d| {
@@ -731,7 +667,7 @@ pub(super) fn subtitle_preview(
                                 .child(
                                     div()
                                         .relative()
-                                        .text_color(fg)
+                                        .text_color(rgb(0xffffff))
                                         .whitespace_nowrap()
                                         .child(sample),
                                 ),
