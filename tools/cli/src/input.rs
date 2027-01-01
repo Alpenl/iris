@@ -294,6 +294,23 @@ pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
     read_with_meta(path, &meta, limit)
 }
 
+/// An explicitly chosen sample need not be inside a project. Check each
+/// traversed directory before reading the next component, even before '..'.
+pub(crate) fn read_sample(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
+    let mut prefix = PathBuf::new();
+    if let Some(parent) = path.parent() {
+        for part in parent.components() {
+            prefix.push(part);
+            if !matches!(part, Component::Prefix(_) | Component::RootDir)
+                && !metadata(&prefix)?.is_dir()
+            {
+                return Err(InputError::Unsafe);
+            }
+        }
+    }
+    read(path, limit)
+}
+
 pub(crate) fn read_reference(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, InputError> {
     let (file, meta) = reference_meta(root, name)?;
     read_with_meta(&file, &meta, limit)

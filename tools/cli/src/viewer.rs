@@ -1,6 +1,6 @@
 //! Explicit author samples are immutable for one dev/test session. The bridge
 //! exposes only an independent, bounded UTF-8 cursor during each open(view).
-use crate::{Diagnostic, input, starter};
+use crate::{Diagnostic, input};
 use iris_api::v2::{
     CHUNK_LIMIT, HostCommand, Id, MESSAGE_LIMIT, Reply, VIEWER_MAX_BYTES, VIEWER_MAX_READS,
     ViewerResult, ViewerSpec,
@@ -29,13 +29,11 @@ impl SampleFile {
         if let Some(bytes) = self.bytes.get() {
             return Ok(bytes.clone());
         }
-        let bytes = input::metadata(starter::parent(&self.path))
-            .and_then(|_| input::read(&self.path, VIEWER_MAX_BYTES))
-            .map_err(|err| {
-                let mut issue = Diagnostic::input("sample", "sample_file", err);
-                issue.hint = "Select a readable, unlinked local sample of at most 4 MiB.";
-                issue
-            })?;
+        let bytes = input::read_sample(&self.path, VIEWER_MAX_BYTES).map_err(|err| {
+            let mut issue = Diagnostic::input("sample", "sample_file", err);
+            issue.hint = "Select a readable, unlinked local sample of at most 4 MiB.";
+            issue
+        })?;
         Ok(self.bytes.get_or_init(|| bytes.into()).clone())
     }
 }

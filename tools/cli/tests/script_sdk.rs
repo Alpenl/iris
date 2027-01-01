@@ -293,6 +293,33 @@ fn viewer_watch_pins_the_selected_bytes_and_retains_the_last_deliverable_page() 
 }
 
 #[test]
+fn viewer_contract_requires_an_unlinked_path_through_every_directory() {
+    let ws = Workspace::new();
+    ws.run(&["create", "--template", "viewer", "reader.js"], 0);
+    ws.save("data/part/chosen.srt", "Synthetic sample");
+    let direct = ws.0.join("data/part/chosen.srt");
+    // macOS may expose the temp directory through /var -> /private/var.
+    // Windows canonicalize adds a device prefix outside local CLI syntax.
+    #[cfg(unix)]
+    let direct = direct.canonicalize().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("data", ws.0.join("link")).unwrap();
+    for cmd in ["dev", "preview", "test"] {
+        for path in ["data/part/chosen.srt", direct.to_str().unwrap()] {
+            let good = ws.run(&[cmd, "--sample-file", path, "reader.js"], 0);
+            assert!(good.to_string().contains("Synthetic sample"));
+        }
+        #[cfg(unix)]
+        for path in ["link/part/chosen.srt", "link/../data/part/chosen.srt"] {
+            let bad = ws.run(&[cmd, "--sample-file", path, "reader.js"], 1);
+            assert_eq!(bad["diagnostics"][0]["field"], "sample_file");
+            assert_eq!(bad["runtime_executed"], false);
+            assert!(!bad.to_string().contains("Synthetic sample"));
+        }
+    }
+}
+
+#[test]
 fn viewer_sample_rejects_unsafe_inputs_mismatches_and_read_budget_overruns() {
     let ws = Workspace::new();
     let header = r#"// @iris {"id":"demo.viewer","contributes":{"viewers":[{"id":"page","extensions":["srt"],"intents":["view"]}]}}"#;

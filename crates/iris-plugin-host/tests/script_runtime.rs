@@ -401,6 +401,33 @@ impl Drop for SignedScriptFixture {
 }
 
 #[test]
+fn viewer_contract_checks_both_directions_before_accepting_a_script_archive() {
+    let viewer = viewer_script_manifest("demo.reader", "Reader", "txt");
+    let command = cmd_script_manifest(
+        "demo.command",
+        "Command",
+        &["notifications"],
+        &[("go", "Go")],
+    );
+    let open = "export function open(view) { return view.resource.readText(); }";
+    let run = "export function run(ctx) { return 'ordinary'; }";
+    let inspect = |wire: &Value, source: &str| {
+        inspect_archive(&build_zip(&[
+            ("plugin.json", wire.to_string().as_bytes()),
+            ("plugin.js", source.as_bytes()),
+        ]))
+    };
+    assert!(inspect(&viewer, open).is_ok());
+    assert!(inspect(&command, run).is_ok());
+    let mut combined = viewer.clone();
+    combined["commands"] = command["commands"].clone();
+    let both = format!("{open}\n{run}");
+    assert!(inspect(&combined, &both).is_ok());
+    assert_eq!(inspect(&viewer, run).err(), Some(InstallError::Archive));
+    assert_eq!(inspect(&command, &both).err(), Some(InstallError::Archive));
+}
+
+#[test]
 fn unified_manifest_and_archive_validation_enforces_xor_utf8_size_and_static_checks() {
     let valid_manifest = cmd_script_manifest(
         "demo.script",
