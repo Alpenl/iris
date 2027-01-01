@@ -1035,16 +1035,16 @@ impl Desktop {
             Err(Error::ImageLimit) => {
                 self.failed(id, window, cx);
                 self.message = Some(self.appearance.label(
-                    "图片过大，无法打开（上限约 2.6 亿像素、256 MB）",
-                    "Image too large to open (limit about 268 megapixels, 256 MB)",
+                    "超出此格式的图片尺寸、文件大小或解码内存上限。可继续翻页。",
+                    "This image exceeds the dimensions, file size or decode memory limit for its format. You can continue browsing.",
                 ));
                 return;
             }
             Err(Error::ImageUnsupported) => {
                 self.failed(id, window, cx);
                 self.message = Some(self.appearance.label(
-                    "暂不支持预览此图片格式（支持 PNG/JPEG/WebP/GIF/APNG/TIFF、未压缩 BMP 与含内嵌预览的 DNG），可继续浏览其他文件",
-                    "This image format is not supported for bounded preview (supported: PNG, JPEG, WebP, GIF, APNG, TIFF, uncompressed BMP, and DNG with embedded preview). You can continue browsing other items.",
+                    "暂不支持预览此图片。可打开 PNG/JPEG/WebP/GIF/APNG/TIFF、未压缩 BMP、部分静态 JPEG XL 和含内嵌预览的 DNG。可继续翻页。",
+                    "This image cannot be previewed. You can continue browsing PNG, JPEG, WebP, GIF, APNG, TIFF, uncompressed BMP, supported JPEG XL stills and DNG files with embedded previews.",
                 ));
                 return;
             }

@@ -14,6 +14,9 @@ test-audio-clock = []
 serde_json.workspace = true
 gif = "0.14"
 image-webp = "0.2"
+jxl-bitstream = "1.1"
+jxl-oxide = { version = "0.12.6", default-features = false }
+jxl-oxide-common = "1"
 moxcms = { version = "0.8", default-features = false }
 png = "0.18"
 tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }

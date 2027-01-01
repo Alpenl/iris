@@ -1,15 +1,12 @@
 //! A single immutable file snapshot and the existing media worker own the
 //! animation. No mpv clock, playback-mode changes, or per-frame file reads.
-use super::{Error, Frame, Purpose, Viewer};
+use super::{Error, Frame, Purpose, Reservation, Viewer};
 use iris_base::rt::CancelToken;
 use iris_core::{Action, Command, Receipt};
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc::Receiver,
-    },
+    sync::{atomic::Ordering, mpsc::Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -24,8 +21,6 @@ const MAX_INPUT: usize = 32 * 1024 * 1024;
 const MAX_EDGE: u32 = 4096;
 const MAX_PIXELS: u64 = 8_388_608;
 const MAX_FRAMES: u32 = 4096;
-const ALL_WINDOWS: usize = 400 * 1024 * 1024;
-static RESERVED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -37,13 +32,7 @@ enum Format {
 pub(super) struct Plan {
     format: Format,
     size: (u32, u32),
-    charge: usize,
-}
-
-impl Drop for Plan {
-    fn drop(&mut self) {
-        RESERVED.fetch_sub(self.charge, Ordering::Relaxed);
-    }
+    _reservation: Reservation,
 }
 
 fn check(stop: &CancelToken) -> Result<(), Error> {
@@ -142,22 +131,10 @@ pub(super) fn probe(
     // disposal backup, conversion, latest delivery). Codec internals and
     // the window's independently owned GPU copy aren't an RSS guarantee.
     let charge = len as usize + super::MAX_METADATA + pixels * 4 * 5;
-    // Visible tiles may share the animation pool but must leave headroom
-    // for one maximum-sized foreground animation when paging.
-    let limit = if purpose == Purpose::Tile {
-        ALL_WINDOWS - (MAX_INPUT + super::MAX_METADATA + MAX_PIXELS as usize * 4 * 5)
-    } else {
-        ALL_WINDOWS
-    };
-    RESERVED
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(charge).filter(|sum| *sum <= limit)
-        })
-        .map_err(|_| Error::ImageLimit)?;
     Ok(Some(Plan {
         format,
         size,
-        charge,
+        _reservation: Reservation::new(charge, purpose)?,
     }))
 }
 

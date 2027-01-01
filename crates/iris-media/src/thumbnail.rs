@@ -26,7 +26,7 @@ type Decoder = fn(&[u8], &CancelToken) -> Result<Option<Pixels>, Error>;
 /// Embedded previews and animation posters are never original stills.
 pub fn still_extension(ext: &OsStr) -> Option<&'static str> {
     [
-        "png", "jpg", "jpeg", "jpe", "jfif", "webp", "tif", "tiff", "bmp",
+        "png", "jpg", "jpeg", "jpe", "jfif", "webp", "tif", "tiff", "bmp", "jxl",
     ]
     .into_iter()
     .find(|kind| ext.eq_ignore_ascii_case(kind))
@@ -150,8 +150,8 @@ pub fn decode_bytes(bytes: &[u8], stop: &CancelToken) -> Result<(u32, u32, Vec<u
     if bytes.len() > MAX_INPUT {
         return Err(Error::ImageLimit);
     }
-    if super::is_jxl_signature(bytes) {
-        return Err(Error::ImageUnsupported);
+    if super::jxl::signature(bytes) {
+        return finish_bgra(super::jxl::decode(bytes, Purpose::Tile, stop)?, true, stop);
     }
     if let Some(plan) = animation::probe(
         bytes,

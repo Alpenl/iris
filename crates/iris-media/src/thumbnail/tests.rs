@@ -19,7 +19,7 @@ fn alpha_pair() -> Vec<u8> {
 #[test]
 fn shared_probe_preserves_media_fallback_but_a_gallery_request_cannot_play_a_movie() {
     for ext in [
-        "PNG", "jpg", "JPEG", "jpe", "JfIf", "WebP", "tif", "TIFF", "BmP",
+        "PNG", "jpg", "JPEG", "jpe", "JfIf", "WebP", "tif", "TIFF", "BmP", "JxL",
     ] {
         assert_eq!(
             still_extension(OsStr::new(ext)).unwrap(),

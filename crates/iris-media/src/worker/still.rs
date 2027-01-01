@@ -7,7 +7,10 @@ use std::{
     fs::File,
     io::{Cursor, Read, Seek},
     path::Path,
-    sync::{atomic::Ordering, mpsc::Receiver},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
+    },
     thread,
 };
 
@@ -17,6 +20,7 @@ pub(super) use animation::Patch;
 mod bmp;
 mod dng;
 mod icc;
+mod jxl;
 mod orientation;
 #[path = "../thumbnail.rs"]
 pub mod thumbnail;
@@ -24,7 +28,7 @@ mod tiff;
 
 // Recognized still formats whose bounded local decoder is intentionally not
 // shipped. Fail closed instead of falling through to unbounded libmpv.
-const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["jxl", "cr2", "nef", "arw", "avif", "heic", "heif"];
+const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["cr2", "nef", "arw", "avif", "heic", "heif"];
 
 pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -32,10 +36,6 @@ pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
             .iter()
             .any(|kind| ext.eq_ignore_ascii_case(kind))
     })
-}
-
-pub(super) fn is_jxl_signature(header: &[u8]) -> bool {
-    header.starts_with(b"\xff\x0a") || header.starts_with(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
 }
 
 // Independent bounds on the file snapshot and on one decoded source image.
@@ -65,6 +65,34 @@ enum Purpose {
     Viewer,
     Tile,
     Reference,
+}
+
+// The clocked codecs and JPEG XL both own potentially large workspaces.
+// Background tiles must leave room for one foreground decode across windows.
+const SINGLE_WORKSPACE: usize = 200 << 20;
+static RESERVED: AtomicUsize = AtomicUsize::new(0);
+struct Reservation(usize);
+
+impl Reservation {
+    fn new(charge: usize, purpose: Purpose) -> Result<Self, Error> {
+        let limit = if purpose == Purpose::Tile {
+            SINGLE_WORKSPACE
+        } else {
+            2 * SINGLE_WORKSPACE
+        };
+        RESERVED
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(charge).filter(|sum| *sum <= limit)
+            })
+            .map_err(|_| Error::ImageLimit)?;
+        Ok(Self(charge))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.fetch_sub(self.0, Ordering::Relaxed);
+    }
 }
 
 struct Viewer<'a> {
@@ -352,7 +380,18 @@ fn read_image(
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
     let header = &header[..count];
-    if is_unsupported_image_extension(path) || is_jxl_signature(header) {
+    if is_unsupported_image_extension(path) {
+        return Err(Error::ImageUnsupported);
+    }
+    let is_jxl = jxl::signature(header);
+    if is_jxl && revision.len() > jxl::MAX_INPUT as u64 {
+        return Err(Error::ImageLimit);
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
+        && !is_jxl
+    {
         return Err(Error::ImageUnsupported);
     }
     if path
@@ -380,7 +419,7 @@ fn read_image(
     } else {
         animation::probe(header, &mut file, revision.len(), purpose, stop)?
     };
-    if !is_dng && !is_tiff && animation.is_none() && decode.is_none() {
+    if !is_dng && !is_tiff && !is_jxl && animation.is_none() && decode.is_none() {
         return Ok(None);
     }
     file.rewind().map_err(|_| Error::Open)?;
@@ -408,6 +447,8 @@ fn read_image(
     } else if is_tiff {
         let pixels = tiff::decode(&bytes, stop)?.ok_or(Error::ImageUnsupported)?;
         (pixels, None)
+    } else if is_jxl {
+        (jxl::decode(&bytes, purpose, stop)?, None)
     } else {
         let Some(pixels) = decode.ok_or(Error::Open)?(&bytes, stop)? else {
             return Ok(None);

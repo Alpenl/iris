@@ -157,6 +157,76 @@ fn bitmap_rejects_missing_rows_bad_palette_and_huge_dimensions_before_allocation
 }
 
 #[test]
+fn jpeg_xl_codestream_and_container_have_the_same_oriented_srgb_and_straight_alpha_in_every_view() {
+    use iris_media::thumbnail;
+    let dir = tempfile::tempdir().unwrap();
+    let stop = iris_base::rt::CancelToken::new();
+    for (name, bytes, alpha) in [
+        (
+            "plain.jxl",
+            include_bytes!("../../../tests/fixtures/preview/plain.jxl").as_slice(),
+            false,
+        ),
+        (
+            "alpha.JXL",
+            include_bytes!("../../../tests/fixtures/preview/alpha.jxl").as_slice(),
+            true,
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let update = load(&path).unwrap();
+        assert!(update.state.still_image && update.state.paused && !update.state.animated_image);
+        assert_eq!(update.embedded_sensor, None);
+        let revision = update.still_revision.unwrap();
+        let original = pixels(update, (192, 128));
+        let tile = thumbnail::load_indexed(&path, revision, None, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (160, 107));
+        assert_eq!(tile.revision, revision);
+        assert_eq!(
+            thumbnail::decode_bytes(bytes, &stop).unwrap(),
+            (160, 107, tile.bgra.clone())
+        );
+        let compare = thumbnail::reference(&path, &stop).unwrap();
+        assert_eq!(compare.bgra, original);
+        for (w, h, data) in [(192, 128, &original), (160, 107, &tile.bgra)] {
+            let point = |x: usize, y: usize| &data[4 * ((y * h / 4) * w + x * w / 4)..][..4];
+            assert_eq!(point(1, 1), [14, 8, 245, 255]);
+            assert_eq!(point(3, 1), [9, 248, 8, if alpha { 192 } else { 255 }]);
+            assert_eq!(point(1, 3), [243, 11, 6, if alpha { 128 } else { 255 }]);
+            assert_eq!(point(3, 3)[3], if alpha { 0 } else { 255 });
+        }
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(load(&path).is_err());
+        assert!(thumbnail::load(&path, None, &stop).is_err());
+        assert!(thumbnail::load_indexed(&path, revision, None, &stop).is_err());
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(pixels(load(&path).unwrap(), (192, 128)), original);
+    }
+}
+
+#[test]
+fn jpeg_xl_input_limit_precedes_the_file_snapshot_and_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.jxl");
+    std::fs::write(&path, b"\xff\x0a").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((8 << 20) + 1)
+        .unwrap();
+    assert_eq!(load(&path).unwrap_err(), Error::ImageLimit);
+    let stop = iris_base::rt::CancelToken::new();
+    assert!(matches!(
+        iris_media::thumbnail::load(&path, None, &stop),
+        Err(Error::ImageLimit)
+    ));
+}
+
+#[test]
 fn replaced_png_keeps_each_loads_unpremultiplied_alpha() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("透明 #1.PNG");
