@@ -1,17 +1,15 @@
-"""Offline Topic discovery exercise. See scripts/test_community_topics.py for a replay.
+"""Read-only Topic discovery over captured, bounded search pages and release files.
 
-The caller supplies captured GitHub search responses and release bytes, and
-independent test bindings for repository IDs, names, keys and licence texts.
-No transport, persistent trust, installation, publication or workflow here.
-Only the preview pages use the existing registry schema. Findings and archive
-identities stay outside the directory and confer no review or permissions.
+The operator supplies independent repository/key bindings and license digests.
+No guest, installer, publishing action or network runs here. Use community_catalog.py
+to inspect a capture, or to verify a separately approved snapshot and its cache.
 """
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
-import runpy
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,13 +17,13 @@ from typing import NamedTuple
 import zipfile
 import zlib
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import legacy_snapshot
 from release import community_plugins as community
 from run_evidence import parse_evidence_json
 
-author = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+author = community.author
 
 
 class Incomplete(Exception):
@@ -117,8 +115,27 @@ class Listing:
     license_digest: str
     entry: dict
 
-    def identity(self):
-        return self.repository_id, self.entry["github_spec"].lower(), self.publisher, self.entry["id"]
+    def archive(self):
+        return ArchiveIdentity(self.repository_id, self.entry["github_spec"], self.entry["id"], self.version,
+                               self.digest, self.publisher, self.license_digest,
+                               sha256(encode(self.entry["permissions_hint"])).hexdigest(),
+                               sha256(encode(self.entry["dependencies"])).hexdigest())
+
+
+def verified_signature(openssl, key, message, signature):
+    if len(key) != 32 or len(signature) != 64:
+        return False
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        # Raw Ed25519 public key in SubjectPublicKeyInfo form, independent of
+        # the updater's keys and context. No tool or argument comes from a repo.
+        (work / "public.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + key)
+        (work / "sums").write_bytes(message)
+        (work / "signature").write_bytes(signature)
+        verified = subprocess.run([openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                                   "-inkey", "public.der", "-in", "sums", "-sigfile", "signature"],
+                                  cwd=work, capture_output=True, timeout=10)
+        return verified.returncode == 0
 
 
 def inspect_release(rid, repo, sample, key, licenses, host, openssl):
@@ -150,25 +167,14 @@ def inspect_release(rid, repo, sample, key, licenses, host, openssl):
         raise Quarantine("release_identity")
     if community.version(sample.min_iris_version) > community.version(host):
         raise Quarantine("minimum_host")
-    with tempfile.TemporaryDirectory() as temp:
-        work = Path(temp)
-        # Raw Ed25519 public key in SubjectPublicKeyInfo form, independent of
-        # the updater's keys and context. No tool or argument comes from a repo.
-        (work / "public.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + key)
-        (work / "sums").write_bytes(sample.sums)
-        (work / "signature").write_bytes(sample.signature)
-        verified = subprocess.run([openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
-                                   "-inkey", "public.der", "-in", "sums", "-sigfile", "signature"],
-                                  cwd=work, capture_output=True, timeout=10)
-        if verified.returncode:
-            raise Quarantine("signature")
-        package = work / "sample.irisplugin"
-        package.write_bytes(sample.archive)
-        parts = author["extract_archive_safely"](package, work / "contents")
-    manifest = parse_evidence_json(parts["plugin.json"])
-    author["validate_manifest"](manifest)
-    if bool(manifest.get("entry")) != ("plugin.wasm" in parts):
-        raise Quarantine("entry_point")
+    if community.version(version)[:2] != (0, 0):
+        raise Quarantine("unsupported_release_series")
+    if not verified_signature(openssl, key, sample.sums, sample.signature):
+        raise Quarantine("signature")
+    try:
+        manifest = community.checked_manifest(sample.archive)
+    except community.InvalidEntry as error:
+        raise Quarantine("entry_point") from error
     if pid != manifest["id"] or version != manifest["version"]:
         raise Quarantine("release_identity")
     notes = release.get("body")
@@ -222,6 +228,11 @@ class ArchiveIdentity(NamedTuple):
     archive_sha256: str
     publisher_sha256: str
     license_sha256: str
+    permissions_sha256: str
+    dependencies_sha256: str
+
+    def identity(self):
+        return self.repository_id, self.repository.lower(), self.publisher_sha256, self.plugin_id
 
 
 @dataclass(frozen=True)
@@ -238,10 +249,10 @@ class Preview:
         return sha256(encode([self.audit, [sha256(page).hexdigest() for page in self.pages]])).hexdigest()
 
 
-class TopicReplay:
-    """One isolated replay of complete captures. No way to install or publish."""
+class TopicIndex:
+    """A full or incremental observation. Only complete snapshots can be retained."""
 
-    def __init__(self, first, stop, *, host, keys, licenses, openssl):
+    def __init__(self, first, stop, *, host, keys, licenses, openssl, denials=None):
         self.first, self.stop = first, stop
         self.host, self.openssl = host, openssl
         self.keys, self.licenses = dict(keys), dict(licenses)
@@ -250,12 +261,69 @@ class TopicReplay:
         _, pins = legacy_snapshot.inputs()
         manual = community.committed_directory(community.BASELINE.read_bytes(), pins)
         self.manual = {e["id"].lower(): e["github_spec"].lower() for e in manual["entries"]}
-        self._known, self._versions, self._active = {}, {}, {}
+        self._known, self._active = {}, {}
+        self.denials = community.revocations() if denials is None else community.revocations(denials)
         self._removed = set()
+        self._last_alerts = set()
         self._latest = -1
         self.preview = Preview(None, False, (), (), (), ())
 
-    def _snapshot(self, rows, at, complete, findings):
+    def checkpoint(self):
+        """Retain identity after delisting, without retaining removed display text."""
+        if not self.preview.complete:
+            raise Incomplete("incomplete_snapshot")
+        return self._checkpoint(self._known, self._removed, self.preview.findings)
+
+    @staticmethod
+    def _checkpoint(known, removed, findings):
+        return dict(archives=[known[k]._asdict() for k in sorted(known)],
+                    withdrawn=sorted(removed, key=lambda key: (key[0], key[1] or "")), findings=findings)
+
+    def restore(self, state, pages, at, revision):
+        """Reconstruct from an authenticated checkpoint and the complete set of referenced pages."""
+        known, rows = {}, {}
+        for item in state["archives"]:
+            row = ArchiveIdentity(**item)
+            community.validate_plugin_id(row.plugin_id)
+            community.repository(row.repository)
+            key = row.plugin_id.lower()
+            if (key in known or type(row.repository_id) is not int or row.repository_id <= 0
+                    or community.version(row.version)[:2] != (0, 0)
+                    or any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in row[4:])):
+                raise Incomplete("invalid_history")
+            known[key] = row
+        removed = set()
+        for key, version in state["withdrawn"]:
+            community.validate_plugin_id(key)
+            if version is not None:
+                community.version(version)
+            removed.add((key.lower(), version))
+        for raw in pages:
+            for entry in community.directory_entries(parse_evidence_json(raw), schemas=(2,)):
+                pid, _ = community.source(entry)
+                key = pid.lower()
+                record = known[key]
+                row = Listing(record.repository_id, record.publisher_sha256, record.version,
+                              record.archive_sha256, record.license_sha256, entry)
+                if (key in rows or row.archive() != record or (key, None) in removed
+                        or (key, row.version) in removed):
+                    raise Incomplete("invalid_snapshot_entry")
+                rows[key] = row
+        findings = []
+        for rid, reason in state["findings"]:
+            if type(rid) is not int or rid < 0 or not re.fullmatch(r"[a-z_]{1,64}", reason):
+                raise Incomplete("invalid_findings")
+            findings.append((rid, reason))
+        restored = self._snapshot(rows, at, True, findings)
+        if restored.revision != revision or restored.pages != tuple(pages):
+            raise Incomplete("snapshot_mismatch")
+        if not community.same_json(self._checkpoint(known, removed, restored.findings), state):
+            raise Incomplete("ambiguous_checkpoint")
+        self._latest, self._known, self._active, self._removed = at, known, rows, removed
+        self._last_alerts = set(restored.findings)
+        self.preview = replace(restored, new_findings=())
+
+    def _snapshot(self, rows, at, complete, findings, changes=()):
         ordered = [rows[key] for key in sorted(rows)]
         pages = directories(rows, at) if rows else ()
         # Read back the whole set before a single page, digest or observation
@@ -270,10 +338,12 @@ class TopicReplay:
                 raise Incomplete("stale_page")
         if not community.same_json(restored, [row.entry for row in ordered]):
             raise Incomplete("snapshot_mismatch")
-        audit = tuple(ArchiveIdentity(row.repository_id, row.entry["github_spec"], row.entry["id"], row.version,
-                                      row.digest, row.publisher, row.license_digest) for row in ordered)
-        alerts = tuple(sorted(set(findings)))
-        fresh = tuple(sorted(set(alerts) - set(self.preview.findings)))
+        audit = tuple(row.archive() for row in ordered)
+        alerts = tuple(sorted(set(findings).union(changes)))
+        # A second consecutive upgrade still needs review. Only ongoing issues
+        # with the same reason are deduplicated; transitions are computed against
+        # the last accepted archive and cannot repeat for an unchanged sample.
+        fresh = tuple(sorted((set(findings) - self._last_alerts).union(changes)))
         return Preview(at, complete, pages, audit, alerts, fresh)
 
     def withdraw(self, pid, version=None):
@@ -301,9 +371,12 @@ class TopicReplay:
         if (repo["private"] is not False or repo["archived"] is not False or repo["fork"] is not False
                 or not isinstance(repo["topics"], list) or "iris-plugin" not in repo["topics"]):
             raise Quarantine("ineligible_repository")
-        if rid not in captures:
-            raise Incomplete("unavailable_release")
-        sample = captures[rid]
+        if not isinstance(repo["license"], dict) or repo["license"].get("spdx_id") in (None, "", "NOASSERTION", "NONE"):
+            raise Quarantine("unverified_license")
+        try:
+            sample = captures[rid]
+        except KeyError as error:
+            raise Incomplete("unavailable_release") from error
         if sample is None:
             raise Quarantine("no_public_release")
         pid, name = community.source({"id": sample.plugin_id, "github_spec": repo["full_name"]})
@@ -317,23 +390,27 @@ class TopicReplay:
         if (key, row.version) in self._removed:
             raise Quarantine("withdrawn")
         old = self._known.get(key)
-        if old and old.identity() != row.identity():
-            raise Quarantine("source_changed")
-        issued = self._versions.get((key, row.version))
-        if issued and issued != row.digest:
-            raise Quarantine("replaced_version")
-        if issued and old.version != row.version:
-            raise Quarantine("older_release_replayed")
+        if community.revoked(self.denials, pid, row.version, name, row.publisher):
+            raise Quarantine("revoked")
+        if old:
+            if old.identity() != row.archive().identity():
+                raise Quarantine("source_changed")
+            if old.version == row.version and old.archive_sha256 != row.digest:
+                raise Quarantine("replaced_version")
+            if community.version(row.version) < community.version(old.version):
+                raise Quarantine("older_release_replayed")
         return row
 
-    def refresh(self, at, read_page, captures):
+    def refresh(self, at, read_page, captures, *, incremental=False):
         """Replace the in-memory preview only after a complete, consistent scan."""
-        findings = []
+        findings, changes = [], []
         try:
             if type(at) is not int or at <= self._latest:
                 raise Incomplete("stale_capture")
             datetime.fromtimestamp(at, timezone.utc)
             self._latest = at
+            if incremental and self.preview.observed_at is None:
+                raise Incomplete("missing_baseline")
             found = repositories(self.first, self.stop, read_page)
             groups = {}
             for rid, repo in sorted(found.items()):
@@ -347,6 +424,20 @@ class TopicReplay:
                     groups.setdefault(row.entry["id"].lower(), []).append(row)
 
             rows = {}
+            if incremental:
+                for key, row in self._active.items():
+                    # A changed record can add or replace a qualified release.
+                    # Only a full reconciliation or an explicit denial can
+                    # remove a listing; a broken update cannot erase its pin.
+                    repo = row.entry["github_spec"]
+                    public = self.keys.get((row.repository_id, repo.lower()))
+                    if community.revoked(self.denials, row.entry["id"], row.version, repo, row.publisher):
+                        findings.append((row.repository_id, "revoked"))
+                    elif (not public or sha256(public).hexdigest() != row.publisher
+                          or row.license_digest not in self.licenses or key in self.manual):
+                        raise Incomplete("full_refresh_required")
+                    else:
+                        rows[key] = row
             for key, group in groups.items():
                 if len(group) > 1:
                     findings.extend((row.repository_id, "duplicate_id") for row in group)
@@ -356,17 +447,28 @@ class TopicReplay:
                 if not old:
                     findings.append((row.repository_id, "new"))
                 else:
-                    if old.digest != row.digest:
-                        findings.append((row.repository_id, "release_changed"))
-                    if old.license_digest != row.license_digest:
-                        findings.append((row.repository_id, "license_changed"))
-                    for field in ("permissions_hint", "dependencies"):
-                        if not community.same_json(old.entry[field], row.entry[field]):
-                            findings.append((row.repository_id, field + "_changed"))
+                    if old.archive_sha256 != row.digest:
+                        changes.append((row.repository_id, "release_changed"))
+                    if old.license_sha256 != row.license_digest:
+                        changes.append((row.repository_id, "license_changed"))
+                    identity = row.archive()
+                    if old.permissions_sha256 != identity.permissions_sha256:
+                        changes.append((row.repository_id, "permissions_hint_changed"))
+                    if old.dependencies_sha256 != identity.dependencies_sha256:
+                        changes.append((row.repository_id, "dependencies_changed"))
                 rows[key] = row
+            for row in rows.values():
+                for dep in row.entry["dependencies"]:
+                    key = dep["id"].lower()
+                    provider = rows.get(key)
+                    if (provider is None or provider.entry["github_spec"].lower() != dep.get("github_spec", "").lower()
+                            or community.version(provider.version) < community.version(dep["min_version"])):
+                        findings.append((row.repository_id, "dependency_license_unverified"))
+                    elif key in self._known and provider.license_digest != self._known[key].license_sha256:
+                        changes.append((row.repository_id, "dependency_license_changed"))
             for key in self._active.keys() - rows.keys():
                 findings.append((self._active[key].repository_id, "not_listed"))
-            next_preview = self._snapshot(rows, at, True, findings)
+            next_preview = self._snapshot(rows, at, True, findings, changes)
         except (Incomplete, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError,
                 subprocess.TimeoutExpired) as error:
             reason = str(error) if isinstance(error, Incomplete) else "unverified_capture"
@@ -376,7 +478,7 @@ class TopicReplay:
                                    () if issue == old.findings else issue)
             return self.preview
         self._active = rows
-        self._known.update(rows)
-        self._versions.update({(key, row.version): row.digest for key, row in rows.items()})
+        self._known.update({key: row.archive() for key, row in rows.items()})
+        self._last_alerts = set(next_preview.findings)
         self.preview = next_preview
         return next_preview

@@ -1,4 +1,5 @@
 """Synthetic GitHub pages and locally signed, inert archives. No network or credentials."""
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -14,8 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-sys.path.insert(0, str(ROOT / "tests/probes/community"))
-import topics
+from release import community_catalog as catalog, community_topics as topics
 from test_package import _openssl_with_ed25519_rawin
 
 PID = "sample.reader"
@@ -85,6 +85,10 @@ class SignedCaptures:
         return subprocess.run([self.openssl, *arguments], check=True, capture_output=True,
                               timeout=10, cwd=self.work).stdout
 
+    def sign(self, message):
+        (self.work / "message").write_bytes(message)
+        return self.crypto("pkeyutl", "-sign", "-rawin", "-inkey", "fixture.pem", "-in", "message")
+
     def capture(self, rid=1, version="0.0.1", *, pid=PID, extra=None, **changes):
         manifest = json.loads((ROOT / "examples/plugins/slate-minimal/plugin.json").read_bytes())
         manifest.update(id=pid, version=version, **changes)
@@ -96,8 +100,7 @@ class SignedCaptures:
         raw = stream.getvalue()
         filename = f"{pid}-v{version}.irisplugin"
         sums = f"{sha256(raw).hexdigest()}  {filename}\n".encode()
-        (self.work / "sums").write_bytes(sums)
-        signature = self.crypto("pkeyutl", "-sign", "-rawin", "-inkey", "fixture.pem", "-in", "sums")
+        signature = self.sign(sums)
         repo = repository(rid)["full_name"]
         release = dict(draft=False, prerelease=False, tag_name=f"v{version}", body="Preview",
                        html_url=f"https://github.com/{repo}/releases/tag/v{version}",
@@ -111,7 +114,7 @@ class SignedTopicTests(unittest.TestCase):
         self.openssl = fixture.openssl
         self.capture = fixture.capture
         keys = {(n, repository(n)["full_name"]): fixture.public for n in (1, 2)}
-        self.replay = topics.TopicReplay(0, 1024, host="0.0.67", openssl=self.openssl, keys=keys,
+        self.replay = topics.TopicIndex(0, 1024, host="0.0.67", openssl=self.openssl, keys=keys,
                                          licenses={sha256(MIT).hexdigest(): "MIT", sha256(APACHE).hexdigest(): "Apache-2.0"})
         self.first = self.capture()
         self.enterContext(patch.object(topics.community, "fetch", side_effect=AssertionError("offline")))
@@ -170,6 +173,32 @@ class SignedTopicTests(unittest.TestCase):
         changed = self.replay.refresh(2003, pages(repository(1)), {1: self.capture(name="Repacked")})
         self.assertIn((1, "replaced_version"), changed.findings)
         self.assertEqual(changed.pages, ())
+
+    def test_repeated_issue_code_is_new_for_a_distinct_archive_and_older_unseen_release_is_rejected(self):
+        source = pages(repository(1))
+        self.replay.refresh(2000, source, {1: self.first})
+        for i in (3, 5):
+            update = self.capture(version=f"0.0.{i}")
+            changed = self.replay.refresh(2000+i, source, {1: update})
+            self.assertIn((1, "release_changed"), changed.new_findings)
+            self.assertFalse(self.replay.refresh(2001+i, source, {1: update}).new_findings)
+        unseen = self.replay.refresh(2010, source, {1: self.capture(version="0.0.4")})
+        self.assertIn((1, "older_release_replayed"), unseen.findings)
+        self.assertEqual(unseen.pages, ())
+
+    def test_only_the_approved_license_of_the_exact_dependency_source_counts(self):
+        dependency = dict(id="other.provider", min_version="0.0.1", github_spec="author/reader-2", feature="Playback")
+        consumer = self.capture(dependencies=[dependency])
+        provider = self.capture(2, pid=dependency["id"])
+        first = self.replay.refresh(2000, pages(repository(1), repository(2)), {1: consumer, 2: provider})
+        self.assertEqual(first.findings, ((1, "new"), (2, "new")))
+        changed = self.replay.refresh(2001, pages(repository(1), repository(2, license={"spdx_id": "Apache-2.0"})),
+                                      {1: consumer, 2: replace(provider, license_text=APACHE)})
+        self.assertIn((1, "dependency_license_changed"), changed.findings)
+        self.assertIn((2, "license_changed"), changed.findings)
+        missing = self.replay.refresh(2002, pages(repository(1)), {1: consumer})
+        self.assertIn((1, "dependency_license_unverified"), missing.findings)
+        self.assertEqual(missing.audit[0].plugin_id, PID)
 
     def test_corrupt_or_interrupted_page_generation_cannot_commit_even_part_of_a_scan(self):
         page = pages(repository(1))
@@ -230,10 +259,256 @@ class SignedTopicTests(unittest.TestCase):
         changed = self.replay.refresh(2012, pages(repository(1, license={"spdx_id": "Apache-2.0"})),
                                       {1: replace(updated, license_text=APACHE)})
         self.assertEqual({code for _, code in changed.findings},
-                         {"permissions_hint_changed", "license_changed", "dependencies_changed", "release_changed"})
+                         {"permissions_hint_changed", "license_changed", "dependencies_changed", "release_changed",
+                          "dependency_license_unverified"})
         self.assertEqual(changed.audit[0].version, "0.0.5")
         self.replay.withdraw(PID)
         self.assertEqual(self.replay.refresh(2013, page, {1: updated}).pages, ())
+
+
+def record_capture(root, at, items, *, incremental=False, first=0, stop=1024):
+    metadata = dict(first=first, stop=stop, observed_at=at, incremental=incremental)
+    (root / "capture.json").write_bytes(topics.encode(metadata))
+    reader = pages(*(repository(i) for i in items))
+    (root / "pages").mkdir(parents=True, exist_ok=True)
+
+    def store(low, high, page):
+        raw = reader(low, high, page)
+        (root / "pages" / f"{low}-{high}-{page}.json").write_bytes(raw)
+        return raw
+
+    topics.repositories(first, stop, store)
+    for rid, item in items.items():
+        folder = root / "releases" / str(rid)
+        folder.mkdir(parents=True, exist_ok=True)
+        meta = dict(release=item.release, plugin_id=item.plugin_id, min_iris_version=item.min_iris_version)
+        for name, data in (("release.json", topics.encode(meta)), ("LICENSE", item.license_text),
+                           ("SHA256SUMS", item.sums), ("SHA256SUMS.sig", item.signature),
+                           ("package.irisplugin", item.archive)):
+            (folder / name).write_bytes(data)
+
+class StaticCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.author = SignedCaptures(self.enterContext(tempfile.TemporaryDirectory()))
+        self.authority = SignedCaptures(self.enterContext(tempfile.TemporaryDirectory()))
+        self.openssl = self.authority.openssl
+        self.directory = self.root / "directory"
+        self.cache = self.root / "cache"
+        self.capture = self.root / "capture"
+        (self.capture / "pages").mkdir(parents=True)
+        self.policy_path = self.root / "policy.json"
+        self.settings = dict(source="directory/review", directory_key=self.authority.public.hex(),
+                             host_version="0.0.67", max_age_seconds=300,
+                             keys=[dict(repository_id=i, repository=repository(i)["full_name"],
+                                        public_key=self.author.public.hex()) for i in (1, 2)],
+                             licenses={sha256(MIT).hexdigest(): "MIT"},
+                             revocations=dict(publishers=[], repositories=[], versions={}))
+        self.policy_path.write_bytes(topics.encode(self.settings))
+        self.policy = catalog.policy_file(self.policy_path)
+        self.first = self.author.capture()
+        self.record(2000, {1: self.first})
+        self.enterContext(patch.object(topics.community, "fetch", side_effect=AssertionError("offline")))
+
+    def record(self, at, items, **changes):
+        record_capture(self.capture, at, items, **changes)
+
+    def scan(self, now=2010):
+        return catalog.collect(self.directory, self.capture, self.policy, now, self.openssl)
+
+    def stage(self, now=2010, signature=None):
+        approval = signature if signature is not None else self.authority.sign(self.scan(now).statement)
+        return catalog.stage(self.directory, self.capture, self.policy, approval, now, self.openssl)
+
+    def refresh(self, now=2010):
+        return catalog.refresh(self.cache, self.directory, self.policy, now, self.openssl)
+
+    def view(self, now=2010, **kwargs):
+        return catalog.view(self.cache, self.policy, now, self.openssl, **kwargs)
+
+    def test_cli_commands_expose_only_signed_pages_and_report_the_last_observation_offline(self):
+        def run(name, *arguments, expected=0):
+            argv = [name, "--policy", str(self.policy_path), *map(str, arguments)]
+            with redirect_stdout(io.StringIO()) as output, patch.object(catalog.time, "time", return_value=2010):
+                self.assertEqual(catalog.main(argv, openssl=self.openssl), expected)
+            return json.loads(output.getvalue())
+
+        source = ("--directory", self.directory)
+        capture = (*source, "--capture", self.capture)
+        cache = ("--cache", self.cache)
+        candidate = run("scan", *capture)
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(candidate["status"], "candidate")
+        sig = self.root / "approval"
+        sig.write_bytes(self.authority.sign(candidate["statement"].encode()))
+        staged = run("stage", *capture, "--signature", sig)
+        refreshed = run("refresh", *source, *cache)
+        self.assertEqual(candidate["snapshot_sha256"], staged["snapshot_sha256"])
+        self.assertEqual(staged["entries"], refreshed["entries"])
+        self.assertEqual(run("show", *cache)["entries"], refreshed["entries"])
+        self.directory.rename(self.root / "offline")
+        offline = run("refresh", *source, *cache, expected=1)
+        self.assertEqual(offline["status"], "unverified")
+        self.assertEqual(offline["entries"], refreshed["entries"])
+        self.assertEqual(offline["observed_at"], 2000)
+
+    def test_incremental_failure_preserves_prior_release_and_requires_full_recheck_if_policy_changes(self):
+        self.stage()
+        broken = replace(self.first, signature=b"!" * 64)
+        self.record(2001, {1: broken}, incremental=True)
+        update = self.stage()
+        self.assertIn((1, "signature"), update.preview.findings)
+        self.assertEqual(len(update.preview.audit), 1)
+        self.record(2002, {}, incremental=True)
+        with patch.dict(self.policy, keys={}), self.assertRaisesRegex(topics.Incomplete, "full_refresh_required"):
+            self.scan()
+        policy = dict(self.settings, directory_key=self.author.public.hex())
+        self.policy_path.write_bytes(topics.encode(policy))
+        with self.assertRaisesRegex(topics.Incomplete, "invalid_binding"):
+            catalog.policy_file(self.policy_path)
+
+    def test_read_only_candidate_and_separate_publisher_recheck_input_and_bind_review_to_exact_bytes(self):
+        observation = self.scan()
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(self.view()["status"], "unavailable")
+        with self.assertRaisesRegex(topics.Incomplete, "unapproved_snapshot"):
+            self.stage(signature=self.author.sign(observation.statement))
+        self.assertFalse((self.directory / "current.json").exists())
+        approval = self.authority.sign(observation.statement)
+        self.record(2000, {1: self.author.capture(name="Different")})
+        with self.assertRaisesRegex(topics.Incomplete, "unapproved_snapshot"):
+            self.stage(signature=approval)
+        self.record(2000, {1: self.first})
+        self.stage(signature=approval)
+        self.refresh()
+        review = dict(id=PID, version="0.0.1", repository="author/reader-1", sha256=sha256(self.first.archive).hexdigest(),
+                      publisher=sha256(self.author.public).hexdigest(), featured=True)
+        before, = self.view(reviews=[review])["entries"]
+        self.assertTrue(before["reviewed"] and before["featured"])
+        self.assertFalse({"granted", "official", "permissions"} & before["entry"].keys())
+        for field, value in (("id", "another"), ("repository", "other/reader"), ("version", "0.0.2"),
+                             ("sha256", "f" * 64), ("publisher", "f" * 64)):
+            with self.subTest(field=field):
+                row, = self.view(reviews=[dict(review, **{field: value})])["entries"]
+                self.assertFalse(row["reviewed"] or row["featured"])
+        with self.assertRaisesRegex(topics.Incomplete, "duplicate_review"):
+            self.view(reviews=[review, dict(review, featured=False)])
+        for number in (2, 3):
+            update = self.author.capture(version=f"0.0.{number}", permissions=["ui_theme", "read_state"])
+            self.record(2000 + number, {1: update})
+            changed = self.stage()
+            self.assertIn((1, "release_changed"), changed.preview.new_findings)
+            self.refresh()
+            after, = self.view(reviews=[review])["entries"]
+            self.assertFalse(after["reviewed"] or after["featured"])
+        self.record(2004, {1: update})
+        self.assertEqual(self.scan().preview.new_findings, ())
+
+    def test_real_files_interrupted_publication_retains_signed_pointer_and_unwritable_cache_is_not_replaced(self):
+        old = self.stage()
+        self.refresh()
+        self.record(2001, {1: self.author.capture(version="0.0.2")})
+        replace_file = catalog.os.replace
+
+        def refuse_pointer(source, target):
+            if target.name == "current.json":
+                raise PermissionError()
+            replace_file(source, target)
+
+        with patch.object(catalog.os, "replace", side_effect=refuse_pointer), self.assertRaises(PermissionError):
+            self.stage()
+        self.assertEqual(self.refresh().digest, old.digest)
+        updated = self.stage()
+        with patch.object(catalog.os, "replace", side_effect=refuse_pointer), self.assertRaises(PermissionError):
+            self.refresh()
+        self.assertEqual(self.view()["snapshot_sha256"], old.digest)
+        self.assertEqual(self.refresh().digest, updated.digest)
+        self.assertEqual(self.view()["snapshot_sha256"], updated.digest)
+
+    def test_signed_old_cdn_response_corrupt_page_and_incomplete_scan_never_erase_or_refresh_last_good_result(self):
+        old = self.stage()
+        pointer = self.directory / "current.json"
+        old_pointer = pointer.read_bytes()
+        self.refresh()
+        self.record(2001, {1: self.author.capture(version="0.0.3", name="New title")})
+        new = self.stage()
+        new_pointer = pointer.read_bytes()
+        self.refresh()
+        pointer.write_bytes(old_pointer)
+        with self.assertRaisesRegex(topics.Incomplete, "stale_snapshot"):
+            self.refresh()
+        pointer.write_bytes(new_pointer)
+        page = self.directory / new.header["pages"][0]
+        self.assertNotEqual(old.preview.pages, new.preview.pages)
+        page.write_bytes(old.preview.pages[0])
+        with self.assertRaisesRegex(topics.Incomplete, "object_mismatch"):
+            self.refresh()
+        self.assertEqual(self.view()["snapshot_sha256"], new.digest)
+        page.write_bytes(new.preview.pages[0])
+        self.record(2002, {1: self.first})
+        (self.capture / "releases/1/package.irisplugin").unlink()
+        with self.assertRaises(topics.Incomplete):
+            self.scan()
+        (self.capture / "pages/0-1024-1.json").write_bytes(b'{"message":"rate limited"}')
+        with self.assertRaisesRegex(topics.Incomplete, "incomplete_search"):
+            self.scan()
+        pointer.unlink()
+        with self.assertRaises(topics.Incomplete):
+            self.refresh()
+        retained = self.view(2310)
+        self.assertEqual((retained["status"], retained["observed_at"]), ("unverified", 2001))
+        self.assertEqual(retained["entries"][0]["version"], "0.0.3")
+        self.assertFalse(retained["complete"])
+
+    def test_offline_denial_outlives_a_restart_an_old_policy_and_an_interrupted_update(self):
+        second = self.author.capture(2, pid="second.reader")
+        self.record(2000, {1: self.first, 2: second})
+        self.stage()
+        self.refresh()
+        self.assertEqual(len(self.view()["entries"]), 2)
+        old_denials = self.policy["revocations"]
+        self.policy["revocations"] = dict(old_denials, versions={PID: ["0.0.1"]})
+        pointer = self.directory / "current.json"
+        old = pointer.read_bytes()
+        pointer.unlink()
+        with self.assertRaises(topics.Incomplete):
+            self.refresh()
+        self.policy["revocations"] = old_denials
+        pointer.write_bytes(old)
+        self.refresh()
+        self.assertEqual([row["entry"]["id"] for row in self.view()["entries"]], ["second.reader"])
+        self.policy["revocations"] = dict(old_denials, repositories=["author/reader-2"])
+        self.assertFalse(self.view()["entries"])
+        self.policy["revocations"] = old_denials
+        self.assertFalse(self.view()["entries"])
+        invalid = b'{"publishers":false,"repositories":[],"versions":{}}'
+        (self.cache / "denials.json").write_bytes(invalid)
+        with self.assertRaises(ValueError):
+            self.refresh()
+        self.assertEqual((self.cache / "denials.json").read_bytes(), invalid)
+
+    def test_history_survives_delisting_quarantine_incremental_overlap_and_missing_full_coverage(self):
+        with self.assertRaisesRegex(topics.Incomplete, "missing_baseline"):
+            self.record(2000, {1: self.first}, incremental=True)
+            self.scan()
+        self.record(2000, {1: self.first})
+        self.stage()
+        self.record(2001, {2: self.author.capture(2, pid="second.reader")}, first=2, stop=3, incremental=True)
+        incremental = self.stage()
+        self.assertEqual(len(incremental.preview.audit), 2)
+        self.assertEqual(incremental.header["valid_until"], 2300)
+        self.record(2002, {}, first=2, stop=3)
+        with self.assertRaisesRegex(topics.Incomplete, "shrinking_coverage"):
+            self.scan()
+        self.record(2002, {})
+        self.assertEqual(self.stage().preview.pages, ())
+        self.record(2003, {1: self.author.capture(name="Repacked"), 2: self.author.capture(2)})
+        quarantined = self.stage()
+        self.assertEqual(quarantined.preview.pages, ())
+        self.assertIn((1, "replaced_version"), quarantined.preview.findings)
+        self.assertIn((2, "source_changed"), quarantined.preview.findings)
+        self.record(2004, {1: self.author.capture(name="Repacked"), 2: self.author.capture(2)})
+        self.assertFalse(self.scan().preview.new_findings)
 
 
 if __name__ == "__main__":
