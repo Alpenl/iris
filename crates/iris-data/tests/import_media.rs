@@ -722,3 +722,71 @@ fn recent_and_progress_reject_unknown_columns_truncated_or_ambiguous_records_ato
     assert_eq!(plan.confirm(&mut db), Err(ImportError::Conflict));
     assert_eq!(db.revision(), Ok(before));
 }
+
+#[test]
+fn importing_old_progress_cannot_replace_a_rewatch_saved_before_the_folder_was_scanned() {
+    use iris_base::fs_util::FileStamp;
+    use iris_core::history::{Progress, encode_progress, progress_key};
+    use iris_data::{
+        db::{Change, Collection},
+        import::media::Selection,
+    };
+    use std::time::Duration;
+
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (known, uri, key) = local(&old, &mut db);
+    let path = known.with_file_name("rewatch.mp4");
+    fs::write(&path, b"rewatch").unwrap();
+    let name = path.to_str().unwrap();
+    let loose = MediaKey::loose(
+        key.profile,
+        name,
+        FileStamp::follow(&path).unwrap().revision_key(),
+    );
+    let bytes = encode_progress(&[Progress {
+        position: Duration::from_secs(12),
+        duration: Duration::from_secs(900),
+        watched: Default::default(),
+    }])
+    .unwrap();
+    let position = Change {
+        collection: Collection::Progress,
+        key: &progress_key(loose),
+        expected: None,
+        value: &bytes,
+    };
+    db.commit_progress(db.session_id(), position, Some((name, 1)), || Ok(()))
+        .unwrap();
+    let uri = uri.replace("clip%20%231.mp4", "rewatch.mp4");
+    let records = record(&uri)
+        .replace("42.500", "401.000")
+        .replace("120.000", "900.000");
+    fs::write(old.join("records.tsv"), &records).unwrap();
+    assert_eq!(
+        preview(&old, &db, Selection::Progress).unwrap().unmatched(),
+        1
+    );
+
+    let indexed = register(&mut db, &path);
+    assert_ne!(indexed, key);
+    drop(db);
+    let mut db = Database::open_current(&profile).unwrap();
+    let before = db.revision().unwrap();
+    let mut plan = preview(&old, &db, Selection::Progress).unwrap();
+    assert_eq!((plan.status(), plan.unmatched()), (Status::Conflict, 0));
+    assert_eq!(plan.confirm(&mut db), Err(ImportError::Conflict));
+    assert_eq!(db.revision(), Ok(before));
+    assert_eq!(db.get(Collection::Progress, position.key), Ok(None));
+    assert_eq!(
+        db.get(Collection::Progress, &progress_key(indexed))
+            .unwrap()
+            .unwrap()
+            .value,
+        bytes
+    );
+    assert_eq!(
+        fs::read(old.join("records.tsv")).unwrap(),
+        records.as_bytes()
+    );
+}
