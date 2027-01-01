@@ -16,11 +16,24 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import test_component_probe as sandbox
 else:
     import test_component_probe as sandbox
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID
+
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [("creation", ctypes.c_int64), ("access", ctypes.c_int64),
+                    ("write", ctypes.c_int64), ("change", ctypes.c_int64), ("attributes", DWORD)]
+
+    file_info = sandbox.windows.bind(sandbox.windows.KERNEL, "GetFileInformationByHandleEx",
+                                     BOOL, HANDLE, ctypes.c_int, LPVOID, DWORD)
 
 
 FIXTURES = sandbox.ROOT / "tests/probes/photo_tiles"
@@ -45,7 +58,18 @@ def resident(pid):
 
 def stamp(file):
     st = os.fstat(file.fileno())
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    if not os.path.samestat(st, os.stat(file.name, follow_symlinks=False)):
+        raise PermissionError("source object replaced")
+    if sys.platform == "win32":
+        # Windows st_ctime can be birth time. Use the same FileBasicInfo
+        # ChangeTime witness as iris-base on the already-open file.
+        info = BasicInfo()
+        if not file_info(msvcrt.get_osfhandle(file.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        changed = info.change
+    else:
+        changed = st.st_ctime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, changed
 
 
 @dataclass(frozen=True)
@@ -68,9 +92,10 @@ class Tile:
 
 class View:
     """The parent owns one open synthetic file and at most two unreturned tiles."""
-    def __init__(self, source, child, budget):
+    def __init__(self, source, child, budget, revision):
         self.source, self.child, self.budget = source, child, budget
-        self.revision = stamp(source)
+        self.revision = revision
+        self.check()
         self.serial = self.sent = self.dropped = self.peak = self.returned = self.reclaimed = 0
         self.device, self.available = 1, True
         self.pending, self.held = None, {}
@@ -90,7 +115,9 @@ class View:
         row = self.source.read(3 * t.w)
         if len(row) != 3 * t.w:
             raise EOFError("short source row")
+        self.check()
         self.child.stdin.write(row)
+        self.child.stdin.flush()
         self.sent += len(row)
 
     def expect(self, message):
@@ -196,12 +223,13 @@ class TileProbe(unittest.TestCase):
     @contextmanager
     def view(self, mode="tile", budget=2 * TILE_BYTES):
         with self.source.open("rb", buffering=0) as source:
+            revision = stamp(source)
             head = source.read(54)
             self.assertEqual(head[:2], b"BM")
-            self.assertEqual(stamp(source)[2], 54 + WIDTH * HEIGHT * 3)
+            self.assertEqual(revision[2], 54 + WIDTH * HEIGHT * 3)
             self.assertEqual(struct.unpack_from("<IIIIHHI", head, 10), (54, 40, WIDTH, HEIGHT, 1, 24, 0))
             with sandbox.admitted_worker(self.worker, mode, sid=self.sid) as (child, _):
-                view = View(source, child, budget)
+                view = View(source, child, budget, revision)
                 try:
                     yield view
                 finally:
@@ -328,6 +356,35 @@ class TileProbe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     view.fetch(0, 0)
                 self.assertFalse(view.held)
+
+    def test_same_size_rewrite_during_a_read_cannot_mix_revisions(self):
+        with self.view() as view:
+            view.begin(0, 0)
+            original = self.source.stat()
+            read = view.source.read
+
+            def rewrite_then_read(n):
+                # Match the next row's length, file object and mtime.
+                offset = view.source.tell()
+                with self.source.open("r+b", buffering=0) as f:
+                    f.seek(offset)
+                    old = f.read(3)
+                    f.seek(offset)
+                    f.write(b"new")
+                os.utime(self.source, ns=(original.st_atime_ns, original.st_mtime_ns))
+                try:
+                    return read(n)
+                finally:
+                    with self.source.open("r+b", buffering=0) as f:
+                        f.seek(offset)
+                        f.write(old)
+                    os.utime(self.source, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+            with patch.object(view.source, "read", side_effect=rewrite_then_read):
+                with self.assertRaises(PermissionError):
+                    view.row(1)
+            self.assertEqual(view.sent, 768)
+            self.assertFalse(view.held)
 
 
 if __name__ == "__main__":
