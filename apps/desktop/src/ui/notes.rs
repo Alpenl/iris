@@ -1,8 +1,7 @@
 //! Notes tied to what is being watched, heard or looked at.
 //!
-//! One `NotesView` serves the whole profile. It is shown either in its own
-//! window or beside the player, so a note never has two competing editors.
-//! It never touches a player directly: it asks its host through `NotesEvent`.
+//! One `NotesView` serves the whole profile, either in its own window or beside
+//! the player, talking to its host solely through `NotesEvent`.
 mod host;
 mod preview;
 mod store;
@@ -11,10 +10,9 @@ mod view;
 pub(in crate::ui) use host::{Capture, Piece};
 pub(in crate::ui) use view::{NotesView, NotesWindow};
 
-use iris_app::resume::{MediaKey, PointLink, TimeLink};
+use iris_app::resume::{MediaKey, PointLink};
 use std::{path::PathBuf, time::Duration};
 
-/// What the player in charge is showing. Positions are read when needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum Kind {
     Video,
@@ -24,18 +22,15 @@ pub(in crate::ui) enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct Media {
-    /// `None` until something of the user's points at this file.
     pub key: Option<MediaKey>,
     pub title: String,
     pub kind: Kind,
 }
 
-/// A library file a note points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct Place {
     pub key: MediaKey,
     pub title: String,
-    /// `None` for a remote entry or a file that is currently missing.
     pub path: Option<PathBuf>,
     pub kind: Kind,
 }
@@ -44,7 +39,6 @@ pub(in crate::ui) struct Place {
 pub(in crate::ui) enum Spot {
     Start,
     Time(Duration),
-    /// Fractions of the photo's width and height, 0..=1.
     Point(f32, f32),
 }
 
@@ -58,42 +52,77 @@ pub(in crate::ui) enum Insert {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum NotesEvent {
-    /// Seek in this file, opening it first when another one is showing.
     Jump(Place, Spot),
-    /// Ask the player for something to put at the caret.
     Insert(Insert),
-    /// Begin a note about the file on show.
     Begin,
     Dock,
     PopOut,
     Close,
 }
 
-/// Where a link written in a note leads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Destination {
-    Time(TimeLink),
-    Point(PointLink),
-    /// Digest of an attached picture.
-    Picture(String),
-    Web(String),
-    Note(String),
+/// Zero-allocation parsed destination of a link written in a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination<'a> {
+    Time {
+        position_ms: u64,
+        media: Option<&'a str>,
+    },
+    Point {
+        x: u16,
+        y: u16,
+        media: &'a str,
+    },
+    Picture(&'a str),
+    Web(&'a str),
+    Note(&'a str),
 }
 
-impl Destination {
-    fn parse(target: &str) -> Option<Self> {
-        if let Some(time) = TimeLink::parse(target) {
-            return Some(Self::Time(time));
+impl<'a> Destination<'a> {
+    fn parse(target: &'a str) -> Option<Self> {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some(raw) = target.strip_prefix("#t=") {
+            let (t, media) = raw
+                .split_once("&media=")
+                .map_or((raw, None), |(t, m)| (t, Some(m)));
+            if digits(t) && media.is_none_or(valid_digest) {
+                return t
+                    .parse()
+                    .ok()
+                    .map(|position_ms| Self::Time { position_ms, media });
+            }
         }
-        if let Some(point) = PointLink::parse(target) {
-            return Some(Self::Point(point));
+        if let Some(raw) = target.strip_prefix("#p=")
+            && let Some((at, media)) = raw.split_once("&media=")
+            && valid_digest(media)
+            && let Some((xs, ys)) = at.split_once(',')
+            && digits(xs)
+            && digits(ys)
+            && let (Ok(x), Ok(y)) = (xs.parse::<u16>(), ys.parse::<u16>())
+            && x <= PointLink::UNIT
+            && y <= PointLink::UNIT
+        {
+            return Some(Self::Point { x, y, media });
         }
-        if let Some(digest) = target.strip_prefix("attachment:") {
-            return Some(Self::Picture(digest.to_owned()));
+        if let Some(d) = target.strip_prefix("attachment:") {
+            Some(Self::Picture(d))
+        } else if target.starts_with("https://") || target.starts_with("http://") {
+            Some(Self::Web(target))
+        } else {
+            (!target.is_empty() && !target.starts_with('#')).then_some(Self::Note(target))
         }
-        if target.starts_with("https://") || target.starts_with("http://") {
-            return Some(Self::Web(target.to_owned()));
-        }
-        (!target.is_empty() && !target.starts_with('#')).then(|| Self::Note(target.to_owned()))
     }
+}
+
+fn is_own(target: &str) -> bool {
+    matches!(
+        Destination::parse(target),
+        Some(Destination::Time { .. } | Destination::Point { .. } | Destination::Picture(_))
+    )
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

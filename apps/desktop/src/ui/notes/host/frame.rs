@@ -7,7 +7,6 @@ const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 1000;
 const BYTES: usize = 4 * 1024 * 1024;
 
-/// Reads back and encodes the picture. Run it in the background.
 pub(super) fn jpeg(shot: Snapshot) -> Option<Vec<u8>> {
     let shot = shot
         .prepare(false, Some(Format::Jpeg), None, &CancelToken::new())
@@ -29,11 +28,18 @@ fn shrink(image: &DynamicImage, limit: usize) -> Option<Vec<u8>> {
     } else {
         image
     };
-    let image = image.to_rgb8();
+    let converted;
+    let rgb = match image.as_rgb8() {
+        Some(rgb) => rgb,
+        None => {
+            converted = image.to_rgb8();
+            &converted
+        }
+    };
     [88, 72, 50].into_iter().find_map(|quality| {
         let mut bytes = Vec::new();
         JpegEncoder::new_with_quality(&mut bytes, quality)
-            .encode_image(&image)
+            .encode_image(rgb)
             .ok()?;
         (bytes.len() <= limit).then_some(bytes)
     })

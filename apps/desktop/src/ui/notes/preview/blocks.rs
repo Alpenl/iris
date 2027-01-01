@@ -1,88 +1,116 @@
 //! Splits a note into blocks. Inline marks are left to `inline`.
-//!
-//! Follows CommonMark with two choices that suit notes: a list ends at the
-//! first line that is not indented, and so does a quote at the first line
-//! without its mark.
+use std::borrow::Cow;
 
-/// Wider tables are shown as text, so a short row cannot stand for many cells.
 const COLUMNS: usize = 32;
-/// Quotes and lists nested deeper are shown as text.
 pub(super) const DEPTH: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line<'a> {
     pub text: &'a str,
-    /// Where the line starts in the note, or where its text does once a list
-    /// or quote mark was cut off.
     pub offset: usize,
 }
 
 #[derive(Debug)]
-pub(super) struct Item<'a> {
-    pub task: Option<bool>,
-    pub lines: Vec<Line<'a>>,
-}
-
-#[derive(Debug)]
 pub(super) enum Block<'a> {
-    Heading {
-        level: u8,
-        text: String,
-        offset: usize,
-    },
-    Text(String),
+    Heading(u8, Cow<'a, str>, usize),
+    Text(Cow<'a, str>),
     Code(String),
     Quote(Vec<Line<'a>>),
-    List {
-        /// First number of an ordered list.
-        start: Option<u32>,
-        items: Vec<Item<'a>>,
-    },
-    /// The first row is the header.
-    Table(Vec<Vec<String>>),
+    List(Option<u32>, Vec<(Option<bool>, Vec<Line<'a>>)>),
+    Table(usize, Vec<&'a str>),
     Rule,
 }
 
-pub(super) fn lines(source: &str) -> Vec<Line<'_>> {
-    let mut found = Vec::new();
-    let mut offset = 0;
-    while let Some(len) = source[offset..].find(['\n', '\r']) {
-        let end = offset + len;
-        found.push(Line {
-            text: &source[offset..end],
-            offset,
-        });
-        offset = end
-            + if source[end..].starts_with("\r\n") {
-                2
-            } else {
-                1
-            };
-    }
-    found.push(Line {
-        text: &source[offset..],
-        offset,
-    });
-    found
+pub(super) struct LineIter<'a> {
+    source: &'a str,
+    offset: usize,
+    done: bool,
 }
 
-/// Top-level blocks, read one at a time so a title costs only its first lines.
-pub(super) struct Blocks<'a> {
-    lines: Vec<Line<'a>>,
-    at: usize,
+impl<'a> Iterator for LineIter<'a> {
+    type Item = Line<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Line<'a>> {
+        if self.done {
+            return None;
+        }
+        let (bytes, start) = (self.source.as_bytes(), self.offset);
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' || b == b'\r' {
+                self.offset = i + 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
+                return Some(Line {
+                    text: &self.source[start..i],
+                    offset: start,
+                });
+            }
+            i += 1;
+        }
+        self.done = true;
+        self.offset = bytes.len();
+        Some(Line {
+            text: &self.source[start..],
+            offset: start,
+        })
+    }
 }
 
-impl<'a> Blocks<'a> {
-    pub fn new(lines: Vec<Line<'a>>) -> Self {
-        Self { lines, at: 0 }
+pub(super) fn iter_lines(source: &str) -> LineIter<'_> {
+    LineIter {
+        source,
+        offset: 0,
+        done: false,
+    }
+}
+
+/// Streaming 2-line lookahead block parser.
+pub(super) struct Blocks<'a, I> {
+    source: I,
+    raw: Option<&'a str>,
+    look: [Option<Line<'a>>; 2],
+    headings_only: bool,
+}
+
+impl<'a, I: Iterator<Item = Line<'a>>> Blocks<'a, I> {
+    pub fn of(mut source: I, raw: Option<&'a str>, headings_only: bool) -> Self {
+        let look = [source.next(), source.next()];
+        Self {
+            source,
+            raw,
+            look,
+            headings_only,
+        }
     }
 
+    #[inline]
     fn peek(&self) -> Option<Line<'a>> {
-        self.lines.get(self.at).copied()
+        self.look[0]
     }
 
-    /// Consume lines for as long as `keep` returns text for them.
-    fn take(&mut self, keep: impl Fn(&'a str) -> Option<&'a str>) -> Vec<Line<'a>> {
+    #[inline]
+    fn bump(&mut self) -> Option<Line<'a>> {
+        let cur = self.look[0];
+        self.look = [self.look[1], self.source.next()];
+        cur
+    }
+
+    #[inline]
+    fn skip_while(&mut self, mut keep: impl FnMut(&'a str) -> bool) {
+        while self.peek().is_some_and(|l| keep(l.text)) {
+            self.bump();
+        }
+    }
+
+    fn take_block(
+        &mut self,
+        mut keep: impl FnMut(&'a str) -> Option<&'a str>,
+    ) -> Option<Vec<Line<'a>>> {
+        if self.headings_only {
+            self.skip_while(|l| keep(l).is_some());
+            return None;
+        }
         let mut taken = Vec::new();
         while let Some(line) = self.peek()
             && let Some(text) = keep(line.text)
@@ -91,173 +119,187 @@ impl<'a> Blocks<'a> {
                 text,
                 offset: line.offset + (line.text.len() - text.len()),
             });
-            self.at += 1;
+            self.bump();
         }
-        taken
+        Some(taken)
     }
 
-    fn fenced(&mut self, mark: u8, width: usize, indent: usize) -> Block<'a> {
-        self.at += 1;
-        let body = self.take(|line| {
-            let text = line.trim();
-            let closes = text.len() >= width && text.bytes().all(|b| b == mark);
-            (!closes).then(|| outdent(line, indent))
-        });
-        self.at += 1;
-        Block::Code(join(&body))
-    }
-
-    fn list(&mut self, first: Marker) -> Block<'a> {
-        let base = indent(self.lines[self.at].text);
-        let mut items = Vec::new();
+    fn list(&mut self, first: Marker) -> Option<Block<'a>> {
+        let (base, mut items) = (indent(self.peek()?.text), Vec::new());
         while let Some(line) = self.peek() {
             let body = line.text.trim_start();
-            let Some(marker) = Marker::of(body)
+            let Some(m) = Marker::of(body)
                 .filter(|m| m.kind == first.kind && indent(line.text) < base + 2 && !is_rule(body))
             else {
                 break;
             };
-            self.at += 1;
-            let rest = &body[marker.len..];
+            self.bump();
+            if self.headings_only {
+                self.skip_while(|l| is_blank(l) || indent(l) >= base + 2);
+                continue;
+            }
+            let rest = &body[m.len..];
             let gap = rest.len() - rest.trim_start().len();
-            let content = indent(line.text) + marker.len + if gap > 4 { 1 } else { gap.max(1) };
+            let content = indent(line.text) + m.len + if gap > 4 { 1 } else { gap.max(1) };
             let mut text = rest.trim_start();
             let task = [("[ ]", false), ("[x]", true), ("[X]", true)]
                 .into_iter()
-                .find_map(|(mark, done)| {
-                    let rest = text.strip_prefix(mark)?;
-                    (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some((done, rest))
-                })
-                .map(|(done, rest)| {
-                    text = rest.trim_start();
-                    done
+                .find_map(|(k, done)| {
+                    text = text
+                        .strip_prefix(k)
+                        .filter(|r| r.is_empty() || r.starts_with([' ', '\t']))?
+                        .trim_start();
+                    Some(done)
                 });
             let mut lines = vec![Line {
                 text,
                 offset: line.offset + (line.text.len() - text.len()),
             }];
-            lines.extend(self.take(|line| {
-                (is_blank(line) || indent(line) >= base + 2).then(|| outdent(line, content))
-            }));
-            while lines.len() > 1 && lines.last().is_some_and(|l| is_blank(l.text)) {
-                lines.pop();
-            }
-            items.push(Item { task, lines });
-        }
-        Block::List {
-            start: first.number,
-            items,
-        }
-    }
-
-    fn is_table(&self) -> bool {
-        let [head, rule, ..] = &self.lines[self.at..] else {
-            return false;
-        };
-        head.text.contains('|') && rule.text.contains('-') && {
-            let columns = cells(rule.text);
-            columns.len() <= COLUMNS
-                && columns.iter().all(|cell| {
-                    let cell = cell.strip_prefix(':').unwrap_or(cell);
-                    let cell = cell.strip_suffix(':').unwrap_or(cell);
-                    !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+            lines.extend(
+                self.take_block(|l| {
+                    (is_blank(l) || indent(l) >= base + 2).then(|| outdent(l, content))
                 })
-                && cells(head.text).len() == columns.len()
+                .into_iter()
+                .flatten(),
+            );
+            pop_blank_tail(&mut lines, 1);
+            items.push((task, lines));
         }
+        (!self.headings_only).then_some(Block::List(first.number, items))
     }
 
-    fn table(&mut self) -> Block<'a> {
-        let head = cells(self.lines[self.at].text);
-        self.at += 2;
-        let columns = head.len();
-        let mut rows = vec![head];
-        for line in self.take(|line| line.contains('|').then_some(line)) {
-            let mut row = cells(line.text);
-            row.truncate(columns);
-            rows.push(row);
-        }
-        Block::Table(rows)
-    }
-
-    fn paragraph(&mut self) -> Block<'a> {
-        let first = self.lines[self.at];
-        let mut text = first.text.trim().to_owned();
-        self.at += 1;
+    fn paragraph(&mut self) -> Option<Block<'a>> {
+        let first = self.bump()?;
+        let (first_trimmed, first_end) = (trim_fast(first.text), first.offset + first.text.len());
+        let (mut end, mut owned) = (first_end, None::<String>);
         while let Some(line) = self.peek() {
-            let body = line.text.trim();
+            let body = trim_fast(line.text);
             if body.is_empty() {
                 break;
             }
             if indent(line.text) < 4 {
                 if let Some(level) = underline(body) {
-                    self.at += 1;
-                    return Block::Heading {
-                        level,
-                        text: text.replace('\n', " "),
-                        offset: first.offset,
+                    self.bump();
+                    let text = match owned {
+                        Some(s) => Cow::Owned(s.replace('\n', " ")),
+                        None if self.headings_only && end > first_end => Cow::Owned(
+                            iter_lines(&self.raw.unwrap_or_default()[first.offset..end])
+                                .map(|l| trim_fast(l.text))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        ),
+                        None => Cow::Borrowed(first_trimmed),
                     };
+                    return Some(Block::Heading(level, text, first.offset));
                 }
-                // "2026. " at the start of a wrapped line is not a list.
-                let item = Marker::of(body)
-                    .is_some_and(|m| body.len() > m.len && m.number.is_none_or(|n| n == 1));
-                if item
-                    || is_rule(body)
-                    || body.starts_with('>')
-                    || heading(body).is_some()
-                    || fence(body).is_some()
-                    || self.is_table()
-                {
+                if self.interrupts(body) {
                     break;
                 }
             }
-            text.push('\n');
-            text.push_str(body);
-            self.at += 1;
+            if self.headings_only {
+                end = line.offset + line.text.len();
+            } else {
+                let s = owned.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(first_trimmed.len() + 1 + body.len());
+                    s.push_str(first_trimmed);
+                    s
+                });
+                s.push('\n');
+                s.push_str(body);
+            }
+            self.bump();
         }
-        Block::Text(text)
+        (!self.headings_only)
+            .then(|| Block::Text(owned.map_or(Cow::Borrowed(first_trimmed), Cow::Owned)))
+    }
+
+    #[inline]
+    fn table_here(&self) -> Option<usize> {
+        self.look[0]
+            .zip(self.look[1])
+            .and_then(|(a, b)| table_columns(a.text, b.text))
+    }
+
+    #[inline]
+    fn interrupts(&self, body: &str) -> bool {
+        let f = body.as_bytes()[0];
+        (matches!(
+            f,
+            b'-' | b'*' | b'+' | b'_' | b'>' | b'#' | b'`' | b'~' | b'0'..=b'9'
+        ) && (f == b'>'
+            || is_rule(body)
+            || heading(body).is_some()
+            || fence(body).is_some()
+            || Marker::of(body)
+                .is_some_and(|m| body.len() > m.len && m.number.is_none_or(|n| n == 1))))
+            || (body.as_bytes().contains(&b'|') && self.table_here().is_some())
     }
 }
 
-impl<'a> Iterator for Blocks<'a> {
+impl<'a, I: Iterator<Item = Line<'a>>> Iterator for Blocks<'a, I> {
     type Item = Block<'a>;
 
     fn next(&mut self) -> Option<Block<'a>> {
-        self.take(|line| is_blank(line).then_some(line));
-        let line = self.peek()?;
-        let indent = indent(line.text);
-        if indent >= 4 {
-            let mut body = self
-                .take(|line| (is_blank(line) || self::indent(line) >= 4).then(|| outdent(line, 4)));
-            while body.last().is_some_and(|l| is_blank(l.text)) {
-                body.pop();
+        loop {
+            self.skip_while(is_blank);
+            let line = self.peek()?;
+            let ind = indent(line.text);
+            let block = if ind >= 4 {
+                self.take_block(|l| (is_blank(l) || indent(l) >= 4).then(|| outdent(l, 4)))
+                    .map(|mut body| {
+                        pop_blank_tail(&mut body, 0);
+                        Block::Code(join(&body))
+                    })
+            } else {
+                let body = trim_fast(line.text);
+                if let Some((mark, width)) = fence(body) {
+                    self.bump();
+                    let code = self.take_block(|l| {
+                        let t = trim_fast(l);
+                        (!(t.len() >= width && t.bytes().all(|b| b == mark)))
+                            .then(|| outdent(l, ind))
+                    });
+                    self.bump();
+                    code.map(|lines| Block::Code(join(&lines)))
+                } else if let Some((level, text)) = heading(body) {
+                    self.bump();
+                    Some(Block::Heading(level, Cow::Borrowed(text), line.offset))
+                } else if is_rule(body) {
+                    self.bump();
+                    (!self.headings_only).then_some(Block::Rule)
+                } else if body.starts_with('>') {
+                    self.take_block(|l| {
+                        l.trim_start()
+                            .strip_prefix('>')
+                            .map(|r| r.strip_prefix(' ').unwrap_or(r))
+                    })
+                    .map(Block::Quote)
+                } else if let Some(marker) = Marker::of(body) {
+                    self.list(marker)
+                } else if let Some(columns) = self.table_here() {
+                    let head = self.bump()?.text;
+                    self.bump();
+                    if self.headings_only {
+                        self.skip_while(|l| l.as_bytes().contains(&b'|'));
+                        None
+                    } else {
+                        let mut rows = vec![head];
+                        while let Some(l) = self.peek()
+                            && l.text.as_bytes().contains(&b'|')
+                        {
+                            rows.push(l.text);
+                            self.bump();
+                        }
+                        Some(Block::Table(columns, rows))
+                    }
+                } else {
+                    self.paragraph()
+                }
+            };
+            if let Some(block) = block {
+                return Some(block);
             }
-            return Some(Block::Code(join(&body)));
         }
-        let body = line.text.trim();
-        Some(if let Some((mark, width)) = fence(body) {
-            self.fenced(mark, width, indent)
-        } else if let Some((level, text)) = heading(body) {
-            self.at += 1;
-            Block::Heading {
-                level,
-                text: text.to_owned(),
-                offset: line.offset,
-            }
-        } else if is_rule(body) {
-            self.at += 1;
-            Block::Rule
-        } else if body.starts_with('>') {
-            Block::Quote(self.take(|line| {
-                let rest = line.trim_start().strip_prefix('>')?;
-                Some(rest.strip_prefix(' ').unwrap_or(rest))
-            }))
-        } else if let Some(marker) = Marker::of(body) {
-            self.list(marker)
-        } else if self.is_table() {
-            self.table()
-        } else {
-            self.paragraph()
-        })
     }
 }
 
@@ -269,25 +311,30 @@ struct Marker {
 
 impl Marker {
     fn of(body: &str) -> Option<Self> {
-        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
-        let kind = *body.as_bytes().get(digits)?;
-        let known = match digits {
-            0 => matches!(kind, b'-' | b'*' | b'+'),
-            1..=9 => matches!(kind, b'.' | b')'),
-            _ => false,
-        };
-        let len = digits + 1;
-        (known && matches!(body.as_bytes().get(len), None | Some(b' ' | b'\t'))).then(|| Self {
+        let b = body.as_bytes();
+        let &first = b.first()?;
+        let sep = |at: usize| matches!(b.get(at), None | Some(b' ' | b'\t'));
+        if matches!(first, b'-' | b'*' | b'+') {
+            return sep(1).then_some(Self {
+                kind: first,
+                number: None,
+                len: 1,
+            });
+        }
+        let d = first
+            .is_ascii_digit()
+            .then(|| b.iter().take_while(|c| c.is_ascii_digit()).count())?;
+        let &kind = (d <= 9).then(|| b.get(d)).flatten()?;
+        (matches!(kind, b'.' | b')') && sep(d + 1)).then(|| Self {
             kind,
-            number: body[..digits].parse().ok(),
-            len,
+            number: body[..d].parse().ok(),
+            len: d + 1,
         })
     }
 }
 
-/// The first text of a note without a heading, with block marks removed.
 pub(super) fn bare(line: &str) -> Option<&str> {
-    let mut body = line.trim();
+    let mut body = trim_fast(line);
     for _ in 0..DEPTH {
         if is_rule(body) || fence(body).is_some() || underline(body).is_some() {
             return None;
@@ -296,12 +343,12 @@ pub(super) fn bare(line: &str) -> Option<&str> {
             return Some(text);
         } else if let Some(rest) = body.strip_prefix('>') {
             rest.trim_start()
-        } else if let Some(marker) = Marker::of(body) {
-            let rest = body[marker.len..].trim_start();
+        } else if let Some(m) = Marker::of(body) {
+            let r = body[m.len..].trim_start();
             ["[ ] ", "[x] ", "[X] "]
                 .iter()
-                .find_map(|mark| rest.strip_prefix(mark))
-                .unwrap_or(rest)
+                .find_map(|k| r.strip_prefix(k))
+                .unwrap_or(r)
         } else {
             break;
         };
@@ -309,108 +356,183 @@ pub(super) fn bare(line: &str) -> Option<&str> {
     Some(body.trim_matches(['|', ' ']))
 }
 
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let b = s.as_bytes();
+    if let (Some(&f), Some(&l)) = (b.first(), b.last())
+        && (0x21..0x80).contains(&f)
+        && (0x21..0x80).contains(&l)
+    {
+        return s;
+    }
+    s.trim()
+}
+
+#[inline]
 fn is_blank(line: &str) -> bool {
-    line.trim().is_empty()
+    let b = line.as_bytes();
+    b.is_empty() || (!(0x21..0x80).contains(&b[0]) && line.trim().is_empty())
 }
 
-/// Columns of leading white space, a tab reaching the next multiple of four.
+#[inline]
+fn ws_advance(line: &str, max_cols: usize) -> (usize, usize) {
+    let mut cols = 0;
+    for (at, b) in line.bytes().enumerate() {
+        if cols >= max_cols || !matches!(b, b' ' | b'\t') {
+            return (cols, at);
+        }
+        cols += if b == b' ' { 1 } else { 4 - cols % 4 };
+    }
+    (cols, line.len())
+}
+
+#[inline]
 fn indent(line: &str) -> usize {
-    let mut columns = 0;
-    for byte in line.bytes() {
-        match byte {
-            b' ' => columns += 1,
-            b'\t' => columns += 4 - columns % 4,
-            _ => break,
-        }
+    if !matches!(line.as_bytes().first(), Some(b' ' | b'\t')) {
+        0
+    } else {
+        ws_advance(line, usize::MAX).0
     }
-    columns
 }
 
-/// Remove up to `columns` of leading white space.
-fn outdent(line: &str, columns: usize) -> &str {
-    let mut seen = 0;
-    for (at, byte) in line.bytes().enumerate() {
-        if seen >= columns || !matches!(byte, b' ' | b'\t') {
-            return &line[at..];
-        }
-        seen += if byte == b' ' { 1 } else { 4 - seen % 4 };
+fn pop_blank_tail(lines: &mut Vec<Line<'_>>, min: usize) {
+    while lines.len() > min && lines.last().is_some_and(|l| is_blank(l.text)) {
+        lines.pop();
     }
-    ""
+}
+
+fn outdent(line: &str, cols: usize) -> &str {
+    &line[ws_advance(line, cols).1..]
 }
 
 fn join(lines: &[Line<'_>]) -> String {
-    let mut text = String::new();
-    for (at, line) in lines.iter().enumerate() {
+    let mut text = String::with_capacity(lines.iter().map(|l| l.text.len() + 1).sum());
+    for (at, l) in lines.iter().enumerate() {
         if at > 0 {
             text.push('\n');
         }
-        text.push_str(line.text);
+        text.push_str(l.text);
     }
     text
 }
 
+#[inline]
 fn fence(body: &str) -> Option<(u8, usize)> {
-    let mark = body.bytes().next().filter(|b| matches!(b, b'`' | b'~'))?;
-    let width = body.bytes().take_while(|b| *b == mark).count();
-    (width >= 3 && (mark == b'~' || !body[width..].contains('`'))).then_some((mark, width))
+    let &mark = body
+        .as_bytes()
+        .first()
+        .filter(|b| matches!(b, b'`' | b'~'))?;
+    let w = body.bytes().take_while(|b| *b == mark).count();
+    (w >= 3 && (mark == b'~' || !body.as_bytes()[w..].contains(&b'`'))).then_some((mark, w))
 }
 
+#[inline]
 fn heading(body: &str) -> Option<(u8, &str)> {
-    let level = body.bytes().take_while(|b| *b == b'#').count();
+    if !body.starts_with('#') {
+        return None;
+    }
+    let level = body.bytes().take_while(|&b| b == b'#').count();
     let rest = &body[level..];
     if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return None;
     }
     let text = rest.trim();
     let open = text.trim_end_matches('#');
-    let closed = open.is_empty() || open.ends_with([' ', '\t']);
-    Some((level as u8, if closed { open.trim_end() } else { text }))
+    let clean = if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.trim_end()
+    } else {
+        text
+    };
+    Some((level as u8, clean))
 }
 
-/// One mark alone is more likely a list item being typed.
+#[inline]
 fn underline(body: &str) -> Option<u8> {
-    let all = |mark| body.len() >= 2 && body.bytes().all(|b| b == mark);
-    if all(b'=') {
-        Some(1)
-    } else {
-        all(b'-').then_some(2)
+    let b = body.as_bytes();
+    match *b.first().filter(|_| b.len() >= 2)? {
+        b'=' if b.iter().all(|&c| c == b'=') => Some(1),
+        b'-' if b.iter().all(|&c| c == b'-') => Some(2),
+        _ => None,
     }
 }
 
+#[inline]
 fn is_rule(body: &str) -> bool {
-    let mark = body.bytes().next();
-    matches!(mark, Some(b'-' | b'*' | b'_'))
-        && body
-            .bytes()
-            .all(|b| Some(b) == mark || matches!(b, b' ' | b'\t'))
-        && body.bytes().filter(|b| Some(*b) == mark).count() >= 3
+    let Some(&mark) = body
+        .as_bytes()
+        .first()
+        .filter(|b| matches!(b, b'-' | b'*' | b'_'))
+    else {
+        return false;
+    };
+    body.bytes().all(|b| b == mark || matches!(b, b' ' | b'\t'))
+        && body.bytes().filter(|&b| b == mark).count() >= 3
 }
 
-fn cells(line: &str) -> Vec<String> {
-    let line = line.trim();
-    let line = line.strip_prefix('|').unwrap_or(line);
-    let mut cells = vec![String::new()];
-    let mut chars = line.chars().peekable();
-    while let Some(char) = chars.next() {
-        let cell = match (char, chars.peek()) {
-            ('\\', Some('|')) => {
-                chars.next();
-                '|'
-            }
-            // A closing bar does not open another cell.
-            ('|', None) => break,
-            ('|', _) => {
-                cells.push(String::new());
-                continue;
-            }
-            _ => char,
-        };
-        if let Some(last) = cells.last_mut() {
-            last.push(cell);
+#[inline]
+fn next_pipe(bytes: &[u8], mut i: usize) -> (usize, bool) {
+    let mut esc = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') {
+            (esc, i) = (true, i + 2);
+        } else if bytes[i] == b'|' {
+            return (i, esc);
+        } else {
+            i += 1;
         }
     }
-    for cell in &mut cells {
-        *cell = cell.trim().to_owned();
+    (bytes.len(), esc)
+}
+
+pub(super) fn visit_cells<'a>(line: &'a str, mut visit: impl FnMut(Cow<'a, str>) -> bool) {
+    let line = trim_fast(line);
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let (bytes, mut start) = (line.as_bytes(), 0);
+    loop {
+        let (end, esc) = next_pipe(bytes, start);
+        let raw = trim_fast(&line[start..end]);
+        let cell = if esc {
+            Cow::Owned(raw.replace("\\|", "|"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        if !visit(cell) || end + 1 >= bytes.len() {
+            return;
+        }
+        start = end + 1;
     }
-    cells
+}
+
+#[inline]
+fn strip_ends(s: &str, ch: char) -> &str {
+    let s = s.strip_prefix(ch).unwrap_or(s);
+    s.strip_suffix(ch).unwrap_or(s)
+}
+
+fn table_columns(head: &str, rule: &str) -> Option<usize> {
+    if !head.as_bytes().contains(&b'|') || !rule.as_bytes().contains(&b'-') {
+        return None;
+    }
+    let mut cols = 0usize;
+    for raw in strip_ends(trim_fast(rule), '|').split('|') {
+        cols += 1;
+        let c = strip_ends(trim_fast(raw), ':');
+        if cols > COLUMNS || c.is_empty() || !c.bytes().all(|b| b == b'-') {
+            return None;
+        }
+    }
+    let line = trim_fast(head);
+    let (bytes, mut head_cols, mut i) = (line.strip_prefix('|').unwrap_or(line).as_bytes(), 0, 0);
+    loop {
+        let (end, _) = next_pipe(bytes, i);
+        head_cols += 1;
+        if head_cols > cols {
+            return None;
+        }
+        if end + 1 >= bytes.len() {
+            break;
+        }
+        i = end + 1;
+    }
+    (head_cols == cols).then_some(cols)
 }

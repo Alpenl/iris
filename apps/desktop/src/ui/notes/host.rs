@@ -1,6 +1,4 @@
-//! The player's side of notes: where they are shown, jumping to what they
-//! point at, and handing them the current time, frame, caption or point.
-//! Which window holds the notes is decided for the whole process elsewhere.
+//! The player's side of notes: panel seating, jumping, and capturing media pieces.
 use super::{Insert, Kind, Media, NotesView, Place, Spot};
 use crate::{
     startup::{Mode, Selection},
@@ -8,7 +6,6 @@ use crate::{
 };
 use gpui::{Context, Entity, Subscription, Task, Window};
 use iris_app::{Action, LoadId, Phase, Receipt, resume::MediaKey};
-use iris_base::rt::CancelToken;
 use std::time::Duration;
 
 mod enroll;
@@ -17,7 +14,6 @@ mod jump;
 mod panel;
 use jump::Landing;
 
-/// Something from the player for the open note.
 pub(in crate::ui) enum Piece {
     Page(MediaKey),
     Time(MediaKey, Duration),
@@ -27,44 +23,22 @@ pub(in crate::ui) enum Piece {
     Excerpt(String),
 }
 
-impl Piece {
-    pub(in crate::ui) fn put(
-        self,
-        view: &mut NotesView,
-        window: &mut Window,
-        cx: &mut Context<NotesView>,
-    ) {
-        match self {
-            Self::Page(media) => view.begin(media, cx),
-            Self::Time(media, at) => view.insert_time(media, at, window, cx),
-            Self::Frame(media, at, jpeg) => view.insert_frame(media, at, jpeg, window, cx),
-            Self::Caption(media, at, text) => view.insert_caption(media, at, text, window, cx),
-            Self::Point(media, x, y) => view.insert_point(media, x, y, window, cx),
-            Self::Excerpt(text) => view.annotate(text, window, cx),
-        }
-    }
-}
-
-/// Notes follow this window, whether they are beside it or on their own.
 struct Link {
     view: Entity<NotesView>,
     media: Option<Media>,
     second: Option<u64>,
+    marks_rev: Option<u64>,
     moments: Vec<Duration>,
     points: Vec<(f32, f32)>,
     _changes: Subscription,
 }
 
-/// Held by each player window.
 #[derive(Default)]
 pub(in crate::ui) struct Capture {
-    /// Present while notes sit beside this player.
     panel: Option<panel::Panel>,
     width: panel::Width,
-    /// Whether the keyboard was in the panel at the last frame.
     typing: bool,
     link: Option<Link>,
-    /// Last look given to docked notes.
     look: Option<Appearance>,
     jump: jump::Jump,
     flash: Option<((f32, f32), Task<()>)>,
@@ -85,15 +59,23 @@ impl Capture {
     }
 
     pub(in crate::ui) fn moments(&self) -> &[Duration] {
-        self.link.as_ref().map_or(&[], |link| &link.moments)
+        self.link.as_ref().map_or(&[], |l| &l.moments)
     }
 
     pub(in crate::ui) fn points(&self) -> &[(f32, f32)] {
-        self.link.as_ref().map_or(&[], |link| &link.points)
+        self.link.as_ref().map_or(&[], |l| &l.points)
     }
 
     pub(in crate::ui) fn flash(&self) -> Option<(f32, f32)> {
-        self.flash.as_ref().map(|(point, _)| *point)
+        self.flash.as_ref().map(|(p, _)| *p)
+    }
+}
+
+fn to_media((key, title, kind): (Option<MediaKey>, &str, Kind)) -> Media {
+    Media {
+        key,
+        title: title.to_owned(),
+        kind,
     }
 }
 
@@ -104,7 +86,6 @@ impl Desktop {
         }
     }
 
-    /// The viewer has handed over a selected passage. Nothing is stored until saved.
     pub(in crate::ui) fn open_note_excerpt(
         &mut self,
         owner: (u64, u64),
@@ -122,8 +103,6 @@ impl Desktop {
         }
     }
 
-    /// A plugin lost its rights while the user still had a draft in it. The
-    /// text is kept as written, without opening notes or moving the focus.
     pub(in crate::ui) fn keep_note_text(
         &mut self,
         owner: (u64, u64),
@@ -134,32 +113,39 @@ impl Desktop {
         let Some(kept) = Self::store_note_text(owner, text, cx) else {
             return;
         };
-        let message = if kept {
-            self.appearance.label(
+        let (zh, en) = if kept {
+            (
                 "未提交的文字已留在笔记里",
                 "Your unsent text is kept in notes",
             )
         } else {
-            self.appearance.label(
+            (
                 "未提交的文字属于另一份资料，没有保存",
                 "Your unsent text belongs to another profile and was not saved",
             )
         };
-        // Whatever revoked the plugin may clear the message right after this.
-        let view = cx.weak_entity();
+        let (message, view) = (self.appearance.label(zh, en), cx.weak_entity());
         cx.defer(move |cx| {
-            let _ = view.update(cx, |view, cx| {
-                view.message = Some(message);
+            _ = view.update(cx, |v, cx| {
+                v.message = Some(message);
                 cx.notify();
             });
         });
+    }
+
+    pub(in crate::ui) fn notes_available(&self) -> bool {
+        self.notes_eligible() && self.player.phase() != Phase::Closed
+    }
+
+    fn notes_eligible(&self) -> bool {
+        self.mode == Mode::Normal && self.profile.is_some() && self.reference.is_none()
     }
 
     fn takes_notes(&mut self, cx: &mut Context<Self>) -> bool {
         if self.player.phase() == Phase::Closed {
             return false;
         }
-        let ready = self.mode == Mode::Normal && self.profile.is_some() && self.reference.is_none();
+        let ready = self.notes_eligible();
         if !ready {
             self.message = Some(self.appearance.label(
                 "这个窗口不保存资料，不能记笔记",
@@ -170,8 +156,6 @@ impl Desktop {
         ready
     }
 
-    /// Room and a reason to sit beside this player: something is showing, and
-    /// no document covers the place where the panel would stand.
     pub(in crate::ui) fn notes_fit(&self, window: &Window) -> bool {
         self.takes_media()
             && self.document.is_none()
@@ -190,10 +174,7 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn notes_showing(&self) -> bool {
-        self.mode == Mode::Normal
-            && self.profile.is_some()
-            && self.reference.is_none()
-            && self.takes_media()
+        self.notes_eligible() && self.takes_media()
     }
 
     pub(in crate::ui) fn notes_covered(&self) -> bool {
@@ -209,21 +190,22 @@ impl Desktop {
     pub(in crate::ui) fn unseat_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.notes_focused(window, cx);
         self.notes.panel = None;
+        self.notes.width.cancel_drag();
         if focused {
             window.focus(&self.focus, cx);
         }
         cx.notify();
     }
 
-    /// From here on notes hear about this window's file and clock.
     pub(in crate::ui) fn link_notes(&mut self, view: Entity<NotesView>, cx: &mut Context<Self>) {
-        let changes = cx.observe(&view, |view, _, cx| view.refresh_note_marks(cx));
-        let media = self.media_for_notes();
-        view.update(cx, |view, cx| view.set_media(media.clone(), cx));
+        let changes = cx.observe(&view, |v, _, cx| v.refresh_note_marks(cx));
+        let media = self.media_parts().map(to_media);
+        view.update(cx, |v, cx| v.set_media(media.clone(), cx));
         self.notes.link = Some(Link {
             view,
             media,
             second: None,
+            marks_rev: None,
             moments: Vec::new(),
             points: Vec::new(),
             _changes: changes,
@@ -238,46 +220,44 @@ impl Desktop {
         cx.notify();
     }
 
-    fn media_for_notes(&self) -> Option<Media> {
-        let key = self.current_media().map(|target| target.media);
+    fn media_parts(&self) -> Option<(Option<MediaKey>, &str, Kind)> {
+        let key = self.current_media().map(|t| t.media);
         if key.is_none() {
             self.unlisted_file()?;
         }
         let state = self.player.state();
-        Some(Media {
-            key,
-            title: self.title.clone(),
-            kind: if state.still_image {
-                Kind::Photo
-            } else if state.can_step_frames || self.video.layout().is_some() {
-                Kind::Video
-            } else {
-                Kind::Audio
-            },
-        })
+        let kind = if state.still_image {
+            Kind::Photo
+        } else if state.can_step_frames || self.video.layout().is_some() {
+            Kind::Video
+        } else {
+            Kind::Audio
+        };
+        Some((key, self.title.as_str(), kind))
     }
 
-    /// Pass on a changed file at once and the clock once a second.
     pub(in crate::ui) fn follow_notes(&mut self, cx: &mut Context<Self>) {
-        // The previous file stays in charge until the next one is known.
         if self.notes.link.is_none() || self.player.phase() == Phase::Opening {
             return;
         }
-        let media = self.media_for_notes();
-        let state = self.player.state();
-        let at = (media.is_some() && !state.still_image).then_some(state.position);
+        let (parts, state) = (self.media_parts(), self.player.state());
+        let at = (parts.is_some() && !state.still_image).then_some(state.position);
+        let changed =
+            self.notes.link.as_ref().is_some_and(|l| {
+                l.media.as_ref().map(|m| (m.key, m.title.as_str(), m.kind)) != parts
+            });
+        let media = changed.then(|| parts.map(to_media));
         let Some(link) = &mut self.notes.link else {
             return;
         };
-        let changed = link.media != media;
-        if changed {
-            link.media = media.clone();
-            link.view.update(cx, |view, cx| view.set_media(media, cx));
+        if let Some(media) = media {
+            (link.media, link.marks_rev) = (media.clone(), None);
+            link.view.update(cx, |v, cx| v.set_media(media, cx));
         }
-        let second = at.map(|at| at.as_secs());
+        let second = at.map(|d| d.as_secs());
         if changed || link.second != second {
             link.second = second;
-            link.view.update(cx, |view, cx| view.set_position(at, cx));
+            link.view.update(cx, |v, cx| v.set_position(at, cx));
         }
         if changed {
             self.refresh_note_marks(cx);
@@ -288,44 +268,44 @@ impl Desktop {
         let Some(link) = &mut self.notes.link else {
             return;
         };
-        let (moments, points) = match &link.media {
-            Some(Media {
-                key: Some(key),
-                kind,
-                ..
-            }) => {
-                let view = link.view.read(cx);
-                match kind {
-                    Kind::Photo => (Vec::new(), view.points(*key)),
-                    Kind::Video | Kind::Audio => (view.moments(*key), Vec::new()),
-                }
-            }
-            _ => Default::default(),
+        let rev = link.view.read(cx).marks_rev;
+        if link.marks_rev == Some(rev) {
+            return;
+        }
+        link.marks_rev = Some(rev);
+        let (moments, points) = match link.media.as_ref().and_then(|m| Some((m.key?, m.kind))) {
+            Some((k, Kind::Photo)) => (Vec::new(), link.view.read(cx).points(k)),
+            Some((k, _)) => (link.view.read(cx).moments(k), Vec::new()),
+            None => Default::default(),
         };
         if link.moments != moments || link.points != points {
-            link.moments = moments;
-            link.points = points;
+            (link.moments, link.points) = (moments, points);
             cx.notify();
         }
     }
 
-    /// Docked notes wear this window's colors, including those of a plugin.
     pub(in crate::ui) fn dress_notes(&mut self, a: Appearance, cx: &mut Context<Self>) {
-        let Some(panel) = &self.notes.panel else {
-            return;
-        };
-        if self.notes.look != Some(a) {
+        if let Some(panel) = &self.notes.panel
+            && self.notes.look != Some(a)
+        {
             self.notes.look = Some(a);
             let view = panel.view.clone();
-            cx.defer(move |cx| view.update(cx, |view, cx| view.set_appearance(a, cx)));
+            cx.defer(move |cx| view.update(cx, |v, cx| v.set_appearance(a, cx)));
         }
     }
 
     fn tell_notes(&self, zh: &'static str, en: &'static str, cx: &mut Context<Self>) {
-        self.report_to_notes(self.appearance.label(zh, en), cx);
+        self.notify_notes(self.appearance.label(zh, en), true, cx);
     }
 
-    /// Gather what the note asked for from what is showing right now.
+    pub(super) fn tell_local_only(&self, cx: &mut Context<Self>) {
+        self.tell_notes(
+            "只有本机上的文件才能记进笔记",
+            "Only files on this computer can go into a note",
+            cx,
+        );
+    }
+
     pub(in crate::ui) fn capture_note(
         &mut self,
         kind: Insert,
@@ -345,7 +325,6 @@ impl Desktop {
         let state = self.player.state();
         let at = state.position;
         if state.still_image {
-            // A photo has no clock, so its shortcut and button mean a point.
             if matches!(kind, Insert::Frame | Insert::Point) {
                 self.pick_note_point(window, cx);
             } else {
@@ -354,17 +333,11 @@ impl Desktop {
             return;
         }
         match kind {
-            Insert::Time => self.attach_to_notes(load, move |media| Piece::Time(media, at), cx),
-            Insert::Caption => {
-                let text = self.subtitles.shown_text().map(str::to_owned);
-                match text {
-                    Some(text) => {
-                        let piece = move |media| Piece::Caption(media, at, text);
-                        self.attach_to_notes(load, piece, cx);
-                    }
-                    None => self.tell_notes("现在没有字幕", "No subtitle is showing", cx),
-                }
-            }
+            Insert::Time => self.attach_to_notes(load, move |m| Piece::Time(m, at), cx),
+            Insert::Caption => match self.subtitles.shown_text().map(str::to_owned) {
+                Some(text) => self.attach_to_notes(load, move |m| Piece::Caption(m, at, text), cx),
+                None => self.tell_notes("现在没有字幕", "No subtitle is showing", cx),
+            },
             Insert::Frame => self.capture_note_frame(load, at, window, cx),
             Insert::Point => self.tell_notes("只有图片能标位置", "Only photos can be marked", cx),
         }
@@ -380,6 +353,9 @@ impl Desktop {
         if !self.player.state().can_step_frames && self.video.layout().is_none() {
             return self.tell_notes("现在没有画面", "There is no picture", cx);
         }
+        let Some(file) = self.note_file(load) else {
+            return self.tell_local_only(cx);
+        };
         let Some(shot) = self.video.screenshot(load) else {
             return self.tell_notes(
                 "暂时取不到这一帧，请再试一次",
@@ -387,19 +363,16 @@ impl Desktop {
                 cx,
             );
         };
-        // Asked now, since another file may be open once the picture is ready.
-        let file = self.note_file(load);
         let work = cx
             .background_executor()
             .spawn(async move { frame::jpeg(shot) });
         cx.spawn_in(window, async move |view, cx| {
             let jpeg = work.await;
-            let _ = view.update_in(cx, |view, _, cx| match jpeg {
+            let _ = view.update_in(cx, |v, _, cx| match jpeg {
                 Some(jpeg) => {
-                    let piece = move |media| Piece::Frame(media, at, jpeg);
-                    view.attach_file_to_notes(file, load, piece, cx);
+                    v.attach_file_to_notes(Some(file), load, move |m| Piece::Frame(m, at, jpeg), cx)
                 }
-                None => view.tell_notes(
+                None => v.tell_notes(
                     "这一帧没能存成图片",
                     "This frame could not be saved as a picture",
                     cx,
@@ -409,10 +382,9 @@ impl Desktop {
         .detach();
     }
 
-    /// The user clicked the photo at these fractions of the file.
     pub(in crate::ui) fn note_point(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         if let Some(load) = self.command_owner() {
-            self.attach_to_notes(load, move |media| Piece::Point(media, x, y), cx);
+            self.attach_to_notes(load, move |m| Piece::Point(m, x, y), cx);
         }
     }
 
@@ -422,7 +394,6 @@ impl Desktop {
         }
     }
 
-    /// Go to a place named by a note, opening its file when needed.
     pub(in crate::ui) fn jump_from_notes(
         &mut self,
         place: Place,
@@ -430,67 +401,69 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        const BLOCKED: (&str, &str) = (
+            "先关掉播放窗口里的面板",
+            "Close the panel in the player first",
+        );
+        const MISSING: (&str, &str) = ("找不到这个文件", "This file is missing");
         self.notes.jump.cancel();
         let state = self.player.state();
-        if self
-            .current_media()
-            .is_some_and(|target| target.media == place.key)
+        if self.current_media().is_some_and(|t| t.media == place.key)
             && self.takes_media()
             && self.player.phase() != Phase::Opening
         {
-            let landing = jump::landing(spot, state.duration, state.still_image);
-            self.land(landing, false, cx);
-            return;
-        }
-        let Some((path, client)) = place.path.clone().zip(self.profile.clone()) else {
-            return self.tell_notes("找不到这个文件", "This file is missing", cx);
-        };
-        if self.modal_open() || self.choosing {
-            return self.tell_notes(
-                "先关掉播放窗口里的面板",
-                "Close the panel in the player first",
+            return self.land(
+                jump::landing(spot, state.duration, state.still_image),
+                false,
                 cx,
             );
         }
-        let key = place.key;
-        let paused = self.player.phase() == Phase::Paused && !state.still_image;
-        let ticket = self.notes.jump.start(
+        let Some((path, client)) = place.path.clone().zip(self.profile.clone()) else {
+            return self.tell_notes(MISSING.0, MISSING.1, cx);
+        };
+        if self.modal_open() || self.choosing {
+            return self.tell_notes(BLOCKED.0, BLOCKED.1, cx);
+        }
+        let (key, paused) = (
+            place.key,
+            self.player.phase() == Phase::Paused && !state.still_image,
+        );
+        let (ticket, token) = self.notes.jump.start(
             place,
             spot,
             paused,
             self.inputs.slide_revision(),
             self.command_owner(),
         );
-        let token = CancelToken::new();
         let work = cx.background_executor().spawn({
             let path = path.clone();
             async move {
-                if !path.is_file() {
-                    return None;
-                }
-                Some(crate::library::resolve(&client, path, token).await == Ok(Some(key)))
+                path.is_file()
+                    .then_some(crate::library::resolve(&client, path, token).await == Ok(Some(key)))
             }
         });
         cx.spawn_in(window, async move |view, cx| {
             let found = work.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                let (inputs, showing) = (view.inputs.slide_revision(), view.command_owner());
-                if !view.notes.jump.checked(ticket, inputs, showing) {
+            _ = view.update_in(cx, |v, window, cx| {
+                if !v
+                    .notes
+                    .jump
+                    .checked(ticket, v.inputs.slide_revision(), v.command_owner())
+                {
                     return;
                 }
+                if v.modal_open() || v.choosing {
+                    v.notes.jump.cancel();
+                    return v.tell_notes(BLOCKED.0, BLOCKED.1, cx);
+                }
+                if found == Some(true) {
+                    v.prepare_inputs(Selection::Paths(vec![path]), window, cx);
+                    return v.notes.jump.opening(v.inputs.slide_revision());
+                }
+                v.notes.jump.cancel();
                 match found {
-                    Some(true) => {
-                        view.prepare_inputs(Selection::Paths(vec![path]), window, cx);
-                        view.notes.jump.opening(view.inputs.slide_revision());
-                    }
-                    Some(false) => {
-                        view.notes.jump.cancel();
-                        view.land(Landing::Changed, false, cx);
-                    }
-                    None => {
-                        view.notes.jump.cancel();
-                        view.tell_notes("找不到这个文件", "This file is missing", cx);
-                    }
+                    Some(false) => v.land(Landing::Changed, false, cx),
+                    _ => v.tell_notes(MISSING.0, MISSING.1, cx),
                 }
             });
         })
@@ -506,16 +479,12 @@ impl Desktop {
         self.follow_notes(cx);
     }
 
-    /// Called before progress is observed, so that this seek counts as the
-    /// user's own and the saved position is not restored over it.
     pub(in crate::ui) fn arrive_from_notes(&mut self, load: LoadId, cx: &mut Context<Self>) {
         if !self.notes.jump.awaits(load) || self.player.phase() == Phase::Opening {
             return;
         }
-        let state = self.player.state();
-        let recorded = self.history.is_some();
-        let key = self.current_media().map(|target| target.media);
-        if recorded && key.is_none() {
+        let (state, key) = (self.player.state(), self.current_media().map(|t| t.media));
+        if self.history.is_some() && key.is_none() {
             self.notes.jump.cancel();
             return self.land(Landing::Changed, false, cx);
         }
@@ -527,8 +496,6 @@ impl Desktop {
             return;
         };
         if key.is_none() && there.landing != Landing::Changed {
-            // Without watch history nothing looks the file up while opening.
-            // The jump has done so, which lets notes stay attached to it.
             self.know_media(there.place.key, load);
         }
         self.land(there.landing, there.paused, cx);
@@ -543,15 +510,18 @@ impl Desktop {
                 }
             }
             Landing::Mark(x, y) => {
-                let fade = cx.background_executor().timer(Duration::from_millis(1200));
-                let task = cx.spawn(async move |view, cx| {
-                    fade.await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.notes.flash = None;
-                        cx.notify();
-                    });
-                });
-                self.notes.flash = Some(((x, y), task));
+                self.notes.flash = Some((
+                    (x, y),
+                    cx.spawn(async move |view, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1200))
+                            .await;
+                        _ = view.update(cx, |v, cx| {
+                            v.notes.flash = None;
+                            cx.notify();
+                        });
+                    }),
+                ));
                 self.photo.show([x, y]);
                 cx.notify();
             }
@@ -571,8 +541,8 @@ impl Desktop {
 
     pub(in crate::ui) fn track_note_photo(&mut self, receipts: &[Receipt]) {
         for receipt in receipts {
-            if let Receipt::Applied(command) = receipt
-                && let Action::Video(action) = command.action()
+            if let Receipt::Applied(cmd) = receipt
+                && let Action::Video(action) = cmd.action()
             {
                 self.photo.turned(action);
             }

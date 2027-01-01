@@ -1,5 +1,4 @@
-//! Shortcuts that work anywhere in notes. They run before the editor sees
-//! the key, and none of them is a key the editor uses.
+//! Shortcuts that work anywhere in notes.
 use super::super::{Insert, Kind, NotesEvent};
 use super::{NotesView, progress::Job};
 use crate::platform::IS_MACOS;
@@ -16,35 +15,27 @@ pub(super) enum Command {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Held {
-    /// Command on a Mac, Control elsewhere.
     pub main: bool,
     pub control: bool,
     pub alt: bool,
     pub shift: bool,
 }
 
-pub(super) fn command(key: &str, held: Held) -> Option<Command> {
-    let Held {
-        main,
-        control,
-        alt,
-        shift,
-    } = held;
+pub(super) fn command(key: &str, h: Held) -> Option<Command> {
     Some(match key {
-        "tab" if control && !alt => Command::Step { back: shift },
-        "[" | "{" if main && shift && !alt => Command::Step { back: true },
-        "]" | "}" if main && shift && !alt => Command::Step { back: false },
-        "n" if main && !alt && !shift => Command::New,
-        "s" if main && !alt && !shift => Command::Save,
-        "w" if main && !alt && !shift => Command::Close,
-        "t" if alt && !main && !control && !shift => Command::Insert(Insert::Time),
-        "f" if alt && !main && !control && !shift => Command::Insert(Insert::Frame),
-        "c" if alt && !main && !control && !shift => Command::Insert(Insert::Caption),
+        "tab" if h.control && !h.alt => Command::Step { back: h.shift },
+        "[" | "{" if h.main && h.shift && !h.alt => Command::Step { back: true },
+        "]" | "}" if h.main && h.shift && !h.alt => Command::Step { back: false },
+        "n" if h.main && !h.alt && !h.shift => Command::New,
+        "s" if h.main && !h.alt && !h.shift => Command::Save,
+        "w" if h.main && !h.alt && !h.shift => Command::Close,
+        "t" if h.alt && !h.main && !h.control && !h.shift => Command::Insert(Insert::Time),
+        "f" if h.alt && !h.main && !h.control && !h.shift => Command::Insert(Insert::Frame),
+        "c" if h.alt && !h.main && !h.control && !h.shift => Command::Insert(Insert::Caption),
         _ => return None,
     })
 }
 
-/// What can be put into a note from each kind of file.
 pub(super) fn inserts(kind: Kind) -> &'static [Insert] {
     match kind {
         Kind::Video => &[Insert::Time, Insert::Frame, Insert::Caption],
@@ -73,19 +64,14 @@ impl NotesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
+        let (mods, key) = (event.keystroke.modifiers, event.keystroke.key.as_str());
         let held = Held {
             main: mods.secondary(cx),
             control: mods.control,
             alt: mods.alt,
             shift: mods.shift,
         };
-        let taken = self.popup_key(key, held, cx)
-            || command(key, held)
-                .map(|command| self.run(command, cx))
-                .is_some();
-        if taken {
+        if self.popup_key(key, held, cx) || command(key, held).map(|c| self.run(c, cx)).is_some() {
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -105,14 +91,10 @@ impl NotesView {
             },
             Command::Step { back } => self.step_tab(back, cx),
             Command::Insert(insert) => {
-                let kind = self.media.as_ref().map(|media| media.kind);
-                // The same key marks a place in a photo, as in the player.
-                let insert = match (insert, kind) {
+                let insert = match (insert, self.media.as_ref().map(|m| m.kind)) {
                     (Insert::Frame, Some(Kind::Photo)) => Insert::Point,
                     _ => insert,
                 };
-                // The player says what is missing. Typing a stray character
-                // instead would leave the user guessing.
                 cx.emit(NotesEvent::Insert(insert));
             }
         }
@@ -135,7 +117,6 @@ mod tests {
         };
         assert_eq!(command("w", main), Some(Command::Close));
         assert_eq!(command("t", alt), Some(Command::Insert(Insert::Time)));
-        // Indent, Tab, AltGr characters and plain letters belong to the text.
         assert_eq!(command("]", main), None);
         assert_eq!(command("tab", Held::default()), None);
         assert_eq!(command("t", Held::default()), None);

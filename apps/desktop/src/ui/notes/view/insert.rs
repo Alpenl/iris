@@ -1,19 +1,13 @@
 //! Times, pictures, captions and photo points handed over by the player.
 use super::super::store;
-use super::{
-    NotesView, ask,
-    follow::unlocated,
-    tabs::Frame,
-    text::{Piece, Reading},
-};
+use super::{NotesView, follow::unlocated, tabs::Frame, text::Piece};
 use gpui::{Context, Window};
 use iris_app::resume::MediaKey;
 use iris_editor::Selection;
 use std::sync::Arc;
 
 pub(super) struct Insertion {
-    /// The note that was open when the player answered.
-    tab: Option<u64>,
+    pub(super) tab: Option<u64>,
     media: MediaKey,
     piece: Piece,
 }
@@ -28,21 +22,23 @@ impl NotesView {
         self.pump(None, cx);
     }
 
-    /// Learn how links name this file.
     pub(super) fn read_digest(&mut self, media: MediaKey, cx: &mut Context<Self>) {
-        let profile = self.profile.clone();
-        self.digest_task = Some(cx.spawn(async move |this, cx| {
-            let digest = ask(&profile, cx, move |db| store::digest(db, media)).await;
-            let _ = this.update(cx, |view, cx| {
+        self.digest_task = Some(self.run_db(
+            cx,
+            move |db| store::digest(db, media),
+            move |view, digest, cx| {
                 view.digest_task = None;
                 match digest {
                     Ok(digest) => {
                         view.digests.insert(media, digest);
+                        view.bump_marks();
                     }
                     Err(error) => {
-                        view.digests.remove(&media);
+                        if view.digests.remove(&media).is_some() {
+                            view.bump_marks();
+                        }
                         let before = view.insertions.len();
-                        view.insertions.retain(|insertion| insertion.media != media);
+                        view.insertions.retain(|i| i.media != media);
                         if view.insertions.len() < before {
                             view.warn(unlocated(view.appearance.english(), error), cx);
                         }
@@ -50,18 +46,16 @@ impl NotesView {
                 }
                 view.pump(None, cx);
                 cx.notify();
-            });
-        }));
+            },
+        ));
     }
 
-    /// Insert whatever is ready, in order, and fetch what the next one needs.
-    /// `made` is the note that was just created for them.
     pub(super) fn pump(&mut self, made: Option<u64>, cx: &mut Context<Self>) {
         if let Some(id) = made {
             self.creating = false;
-            for insertion in &mut self.insertions {
-                insertion.tab.get_or_insert(id);
-            }
+            self.insertions
+                .iter_mut()
+                .for_each(|i| _ = i.tab.get_or_insert(id));
         }
         while let Some(next) = self.insertions.front() {
             let media = next.media;
@@ -74,47 +68,43 @@ impl NotesView {
             if next.tab.is_none() {
                 if !self.creating {
                     self.creating = true;
-                    self.begin(media, cx);
+                    self.begin_note(media, true, cx);
                 }
                 return;
             }
             if let Some(insertion) = self.insertions.pop_front() {
-                self.later(cx, move |view, window, cx| {
-                    view.put(insertion, window, cx);
-                });
+                self.later(cx, move |v, w, cx| v.put(insertion, w, cx));
             }
         }
     }
 
-    /// The caret may have moved since; the note must still be the same one.
-    fn put(&mut self, insertion: Insertion, window: &mut Window, cx: &mut Context<Self>) {
-        let a = self.appearance;
-        let Insertion { tab, media, piece } = insertion;
-        let digest = self.digests.get(&media).cloned();
-        let Some((tab, digest)) = tab.and_then(|id| self.tab_mut(id)).zip(digest) else {
-            self.warn(
-                a.label(
-                    "原来那篇笔记已经关闭，没有插入。",
-                    "That note was closed, so nothing was inserted.",
-                ),
+    fn put(
+        &mut self,
+        Insertion { tab, media, piece }: Insertion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let english = self.appearance.english();
+        let Some(digest) = self.digests.get(&media).cloned() else {
+            return self.warn(unlocated(english, iris_data::db::DbError::Stale), cx);
+        };
+        let Some(tab) = tab.and_then(|id| self.tab_mut(id)) else {
+            return self.warn_l(
+                "原来那篇笔记已经关闭，没有插入。",
+                "That note was closed, so nothing was inserted.",
                 cx,
             );
-            return;
         };
+        tab.closing = false;
         let editor = tab.editor.clone();
-        let reading = Reading::of(editor.read(cx).text());
-        let Some(text) = piece.text(media, &digest, &reading, a.english()) else {
-            let message = a.label("这段内容插不进来。", "This could not be inserted.");
-            self.warn(message, cx);
-            return;
+        let Some(text) = piece.text(media, &digest, editor.read(cx).text(), english) else {
+            return self.warn_l("这段内容插不进来。", "This could not be inserted.", cx);
         };
-        let fits = editor.update(cx, |editor, cx| {
-            // Once, at one caret, and never in place of selected words.
-            let caret = Selection::caret(editor.caret());
-            editor.select(caret, window, cx);
-            let before = editor.revision();
-            editor.insert(&text, window, cx);
-            editor.revision() != before
+        let fits = editor.update(cx, |e, cx| {
+            e.select(Selection::caret(e.caret()), window, cx);
+            let before = e.revision();
+            e.insert(&text, window, cx);
+            e.revision() != before
         });
         let id = tab.id;
         if let (true, Piece::Frame { jpeg, sha, .. }) = (fits, piece) {

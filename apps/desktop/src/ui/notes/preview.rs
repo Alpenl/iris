@@ -8,7 +8,7 @@ mod tests;
 use crate::ui::kit::ThemeTokens;
 use blocks::Blocks;
 use gpui::{AnyElement, App, RenderImage, SharedString, Window};
-use inline::{Piece, Rich};
+use inline::{Ahead, Piece, Rich};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -16,16 +16,13 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Receives the target of the link that was followed.
 type Open = Rc<dyn Fn(&str, &mut Window, &mut App)>;
-
 const TITLE_CHARS: usize = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Heading {
     pub level: u8,
     pub text: String,
-    /// Byte offset of the line in the source.
     pub offset: usize,
 }
 
@@ -36,60 +33,71 @@ pub(super) enum Picture {
     Ready(Arc<RenderImage>),
 }
 
-/// Headings inside quotes and lists belong to those, not to the note.
 fn headings(markdown: &str) -> impl Iterator<Item = Heading> + '_ {
-    Blocks::new(blocks::lines(markdown)).filter_map(|block| match block {
-        blocks::Block::Heading {
+    Blocks::of(blocks::iter_lines(markdown), Some(markdown), true).filter_map(|block| {
+        let blocks::Block::Heading(level, text, offset) = block else {
+            return None;
+        };
+        let text = inline::plain(&text);
+        (!text.is_empty()).then_some(Heading {
             level,
             text,
             offset,
-        } => {
-            let text = inline::plain(&text);
-            (!text.is_empty()).then_some(Heading {
-                level,
-                text,
-                offset,
-            })
-        }
-        _ => None,
+        })
     })
 }
 
-/// The first heading, else the first line with words, else the first line with
-/// anything. Empty for an empty note.
-pub(super) fn title(markdown: &str) -> String {
-    let full = headings(markdown).next().map(|h| h.text).or_else(|| {
-        let lines = blocks::lines(markdown);
-        let first = |read: fn(&str) -> String| {
-            lines
-                .iter()
-                .filter_map(|line| blocks::bare(line.text))
-                .map(read)
-                .find(|text| !text.is_empty())
-        };
-        first(inline::words).or_else(|| first(inline::plain))
-    });
-    clip(&full.unwrap_or_default())
+fn bare_lines(markdown: &str) -> impl Iterator<Item = &str> {
+    blocks::iter_lines(markdown).filter_map(|l| blocks::bare(l.text).filter(|b| !b.is_empty()))
 }
 
-/// What follows the title on one line, to tell notes of the same name apart.
+fn fallback_title(markdown: &str) -> String {
+    let mut fallback = None;
+    for bare in bare_lines(markdown) {
+        let (words, plain) = inline::words_and_plain(bare);
+        if !words.is_empty() {
+            return clip(&words);
+        }
+        if fallback.is_none() && !plain.is_empty() {
+            fallback = Some(plain);
+        }
+    }
+    clip(&fallback.unwrap_or_default())
+}
+
+pub(super) fn title(markdown: &str) -> String {
+    headings(markdown)
+        .next()
+        .map_or_else(|| fallback_title(markdown), |h| clip(&h.text))
+}
+
+pub(super) fn title_and_outline(markdown: &str) -> (String, Vec<Heading>) {
+    let outline = outline(markdown);
+    let title = outline
+        .first()
+        .map_or_else(|| fallback_title(markdown), |h| clip(&h.text));
+    (title, outline)
+}
+
 pub(super) fn excerpt(markdown: &str, title: &str) -> String {
-    let mut text = String::new();
-    let mut named = false;
-    for line in blocks::lines(markdown) {
-        let line = blocks::bare(line.text).map(inline::plain);
-        let Some(line) = line.filter(|line| !line.is_empty()) else {
-            continue;
-        };
-        if !named && clip(&line) == title {
-            named = true;
+    let (mut text, mut chars, mut named) = (String::new(), 0usize, false);
+    for bare in bare_lines(markdown) {
+        let line = inline::plain(bare);
+        if line.is_empty()
+            || (!named && clip(&line) == title && {
+                named = true;
+                true
+            })
+        {
             continue;
         }
         if !text.is_empty() {
             text.push(' ');
+            chars += 1;
         }
         text.push_str(&line);
-        if text.chars().count() > TITLE_CHARS {
+        chars += line.chars().count();
+        if chars > TITLE_CHARS {
             break;
         }
     }
@@ -97,15 +105,13 @@ pub(super) fn excerpt(markdown: &str, title: &str) -> String {
 }
 
 fn clip(full: &str) -> String {
-    let mut title = String::new();
-    let mut chars = 0;
-    // Whole graphemes, so an emoji is never cut in half.
-    for grapheme in full.graphemes(true) {
-        chars += grapheme.chars().count();
+    let (mut title, mut chars) = (String::new(), 0);
+    for g in full.graphemes(true) {
+        chars += g.chars().count();
         if chars > TITLE_CHARS {
             break;
         }
-        title.push_str(grapheme);
+        title.push_str(g);
     }
     title.truncate(title.trim_end().len());
     title
@@ -115,23 +121,75 @@ pub(super) fn outline(markdown: &str) -> Vec<Heading> {
     headings(markdown).collect()
 }
 
-/// Characters other than white space, without the targets nobody sees.
+/// Non-whitespace characters excluding concealed link targets (O(N), zero alloc).
 pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
-    let hidden = |line: &str| -> usize {
-        iris_editor::links(line)
-            .iter()
-            .filter(|link| own(&link.target))
-            .map(|link| link.target.chars().count() + 2)
-            .sum()
+    let (bytes, mut shown, mut i) = (markdown.as_bytes(), 0usize, 0);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            shown += usize::from(b != b' ' && !(0x09..=0x0D).contains(&b));
+            i += 1;
+        } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+            let Some(c) = markdown[i..].chars().next() else {
+                break;
+            };
+            shown += usize::from(!c.is_whitespace());
+            i += c.len_utf8();
+        } else {
+            shown += usize::from(b >= 0xC0);
+            i += 1;
+        }
+    }
+    if !bytes.contains(&b'[') {
+        return shown;
+    }
+    let mut hidden = 0usize;
+    let mut hide = |t: &str| {
+        if own(t) {
+            hidden += t.chars().count() + 2;
+        }
     };
-    let shown = markdown.chars().filter(|c| !c.is_whitespace()).count();
-    shown.saturating_sub(markdown.lines().map(hidden).sum())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Item {
-    task: Option<bool>,
-    body: Vec<Block>,
+    for line in markdown.lines().filter(|l| l.as_bytes().contains(&b'[')) {
+        let (mut double, mut mid, mut paren, mut at) = (
+            Ahead::new(line, "]]"),
+            Ahead::new(line, "]("),
+            Ahead::new(line, ")"),
+            0,
+        );
+        while let Some(rel) = line[at..].find('[') {
+            let open = at + rel;
+            at = open + 1;
+            if line[open..].starts_with("[[") {
+                let end = double.from(open + 2);
+                if end < line.len() && end > open + 2 {
+                    hide(&line[open + 2..end]);
+                    at = end + 2;
+                } else if end == line.len() && mid.from(at) == line.len() {
+                    break;
+                }
+            } else {
+                let m = mid.from(at);
+                let end = if m < line.len() {
+                    paren.from(m + 2)
+                } else {
+                    line.len()
+                };
+                if end == line.len() {
+                    match (double.from(at) < line.len())
+                        .then(|| line[at..].find("[["))
+                        .flatten()
+                    {
+                        Some(wiki) => at += wiki,
+                        None => break,
+                    }
+                } else if !line.as_bytes()[at..m].contains(&b'[') && end > m + 2 {
+                    hide(&line[m + 2..end]);
+                    at = end + 1;
+                }
+            }
+        }
+    }
+    shown.saturating_sub(hidden)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,50 +198,56 @@ enum Block {
     Text(Rich),
     Code(SharedString),
     Quote(Vec<Block>),
-    List {
-        start: Option<u32>,
-        items: Vec<Item>,
-    },
+    List(Option<u32>, Vec<(Option<bool>, Vec<Block>)>),
     Table(Vec<Vec<Rich>>),
     Rule,
-    Picture {
-        digest: Option<String>,
-        caption: SharedString,
-    },
+    Picture(Option<String>, SharedString),
 }
 
-fn read(lines: Vec<blocks::Line<'_>>, depth: usize) -> Vec<Block> {
+fn read<'a>(
+    blocks: Blocks<'a, impl Iterator<Item = blocks::Line<'a>>>,
+    depth: usize,
+) -> Vec<Block> {
     let mut found = Vec::new();
-    if depth > blocks::DEPTH {
-        for line in lines {
-            found.extend(text(line.text));
+    let push_text = |out: &mut Vec<Block>, s: &str| {
+        out.extend(inline::pieces(s).into_iter().map(|p| match p {
+            Piece::Text(t) => Block::Text(t),
+            Piece::Picture(d, c) => Block::Picture(d, c),
+        }));
+    };
+    let sub = |lines: &[blocks::Line<'_>]| {
+        if depth < blocks::DEPTH {
+            return read(Blocks::of(lines.iter().copied(), None, false), depth + 1);
         }
-        return found;
-    }
-    for block in Blocks::new(lines) {
+        let mut out = Vec::new();
+        lines.iter().for_each(|l| push_text(&mut out, l.text));
+        out
+    };
+    for block in blocks {
         match block {
-            blocks::Block::Heading { level, text, .. } => {
+            blocks::Block::Heading(level, text, _) => {
                 let text = inline::rich(&text);
                 if !text.text.is_empty() {
                     found.push(Block::Heading(level, text));
                 }
             }
-            blocks::Block::Text(source) => found.extend(text(&source)),
-            blocks::Block::Code(text) => found.push(Block::Code(text.into())),
-            blocks::Block::Quote(lines) => found.push(Block::Quote(read(lines, depth + 1))),
-            blocks::Block::List { start, items } => found.push(Block::List {
+            blocks::Block::Text(s) => push_text(&mut found, &s),
+            blocks::Block::Code(t) => found.push(Block::Code(t.into())),
+            blocks::Block::Quote(lines) => found.push(Block::Quote(sub(&lines))),
+            blocks::Block::List(start, items) => found.push(Block::List(
                 start,
-                items: items
-                    .into_iter()
-                    .map(|item| Item {
-                        task: item.task,
-                        body: read(item.lines, depth + 1),
+                items.into_iter().map(|(t, l)| (t, sub(&l))).collect(),
+            )),
+            blocks::Block::Table(columns, rows) => found.push(Block::Table(
+                rows.into_iter()
+                    .map(|row| {
+                        let mut cells = Vec::with_capacity(columns.min(8));
+                        blocks::visit_cells(row, |c| {
+                            cells.push(inline::rich(&c));
+                            cells.len() < columns
+                        });
+                        cells
                     })
-                    .collect(),
-            }),
-            blocks::Block::Table(rows) => found.push(Block::Table(
-                rows.iter()
-                    .map(|row| row.iter().map(|cell| inline::rich(cell)).collect())
                     .collect(),
             )),
             blocks::Block::Rule => found.push(Block::Rule),
@@ -192,32 +256,17 @@ fn read(lines: Vec<blocks::Line<'_>>, depth: usize) -> Vec<Block> {
     found
 }
 
-fn text(source: &str) -> impl Iterator<Item = Block> {
-    inline::pieces(source).into_iter().map(|piece| match piece {
-        Piece::Text(text) => Block::Text(text),
-        Piece::Picture { digest, caption } => Block::Picture { digest, caption },
-    })
-}
-
 fn collect(blocks: &[Block], seen: &mut HashSet<String>, found: &mut Vec<String>) {
     for block in blocks {
         match block {
-            Block::Picture {
-                digest: Some(digest),
-                ..
-            } if seen.insert(digest.clone()) => found.push(digest.clone()),
+            Block::Picture(Some(d), _) if seen.insert(d.clone()) => found.push(d.clone()),
             Block::Quote(inner) => collect(inner, seen, found),
-            Block::List { items, .. } => {
-                for item in items {
-                    collect(&item.body, seen, found);
-                }
-            }
+            Block::List(_, items) => items.iter().for_each(|(_, b)| collect(b, seen, found)),
             _ => {}
         }
     }
 }
 
-/// Parsed once per revision and kept by the view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Page {
     blocks: Vec<Block>,
@@ -226,11 +275,13 @@ pub(super) struct Page {
 impl Page {
     pub fn parse(markdown: &str) -> Self {
         Self {
-            blocks: read(blocks::lines(markdown), 0),
+            blocks: read(
+                Blocks::of(blocks::iter_lines(markdown), Some(markdown), false),
+                0,
+            ),
         }
     }
 
-    /// Digests of attached pictures, in order.
     pub fn pictures(&self) -> Vec<String> {
         let mut found = Vec::new();
         collect(&self.blocks, &mut HashSet::new(), &mut found);

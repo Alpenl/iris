@@ -2,78 +2,57 @@
 use super::super::store::{self, Opened};
 use super::{BUSY_PAUSE, NotesView, ask, tabs::LIMIT};
 use gpui::Context;
-use iris_data::db::{Database, DbError};
+use iris_data::db::DbError;
 use iris_plugin_host::highlights::NoteTarget;
+use std::collections::HashMap;
 
-struct Entry {
-    id: u64,
-    text: String,
-    /// The last try did not reach the profile. Another one follows.
-    failed: bool,
-}
-
-/// Texts that are only in memory so far.
 #[derive(Default)]
 pub(super) struct Waiting {
     next: u64,
-    entries: Vec<Entry>,
+    entries: HashMap<u64, (String, bool)>,
 }
 
 impl Waiting {
     pub fn push(&mut self, text: String) -> u64 {
         self.next += 1;
-        self.entries.push(Entry {
-            id: self.next,
-            text,
-            failed: false,
-        });
+        self.entries.insert(self.next, (text, false));
         self.next
     }
 
     pub fn text(&self, id: u64) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.text.as_str())
+        self.entries.get(&id).map(|e| e.0.as_str())
     }
 
-    /// Whether this is the first failure since the last flush.
     pub fn failed(&mut self, id: u64) -> bool {
         self.entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .is_some_and(|entry| !std::mem::replace(&mut entry.failed, true))
+            .get_mut(&id)
+            .is_some_and(|e| !std::mem::replace(&mut e.1, true))
     }
 
     pub fn stored(&mut self, id: u64) {
-        self.entries.retain(|entry| entry.id != id);
+        self.entries.remove(&id);
     }
 
-    /// A flush judges by a try that ends after it was asked for.
     pub fn ask_again(&mut self) {
-        for entry in &mut self.entries {
-            entry.failed = false;
-        }
+        self.entries.values_mut().for_each(|e| e.1 = false);
     }
 
-    /// `None` while a try is still open, then whether everything is stored.
     pub fn verdict(&self) -> Option<bool> {
         if self.entries.is_empty() {
             Some(true)
         } else {
-            self.entries
-                .iter()
-                .all(|entry| entry.failed)
-                .then_some(false)
+            self.entries.values().all(|e| e.1).then_some(false)
         }
     }
 }
 
-/// Pieces the profile accepts. Joined together they are the text again.
 pub(super) fn pieces(mut text: &str, limit: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
     while text.len() > limit {
-        let (piece, rest) = text.split_at(text.floor_char_boundary(limit));
+        let cut = text
+            .floor_char_boundary(limit)
+            .max(text.chars().next().map_or(text.len(), char::len_utf8));
+        let (piece, rest) = text.split_at(cut);
         pieces.push(piece);
         text = rest;
     }
@@ -83,18 +62,7 @@ pub(super) fn pieces(mut text: &str, limit: usize) -> Vec<&str> {
     pieces
 }
 
-/// The draft and its checkpoint in one job, so no empty note is left over.
-fn draft(db: &mut Database<'_>, text: &str) -> store::Result<Opened> {
-    let mut opened = store::create(db, NoteTarget::General)?;
-    store::checkpoint(db, &opened.work, text.to_owned())?;
-    opened.text = text.to_owned();
-    Ok(opened)
-}
-
 impl NotesView {
-    /// Take in text that would otherwise be lost, word for word, as a new
-    /// unsaved note. It neither takes the focus nor replaces the open note.
-    /// Until the profile has it, `flush` answers `false`.
     pub fn keep(&mut self, text: String, cx: &mut Context<Self>) {
         for piece in pieces(&text, LIMIT) {
             let id = self.waiting.push(piece.to_owned());
@@ -106,11 +74,20 @@ impl NotesView {
         let profile = self.profile.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let text = this.read_with(cx, |view, _| view.waiting.text(id).map(str::to_owned));
-                let Ok(Some(text)) = text else { return };
-                let opened = ask(&profile, cx, move |db| draft(db, &text)).await;
+                let Ok(Some(text)) =
+                    this.read_with(cx, |v, _| v.waiting.text(id).map(str::to_owned))
+                else {
+                    return;
+                };
+                let opened = ask(&profile, cx, move |db| {
+                    let mut opened = store::create(db, NoteTarget::General)?;
+                    store::checkpoint(db, &opened.work, text.clone())?;
+                    opened.text = text.clone();
+                    Ok(opened)
+                })
+                .await;
                 let stored = opened.is_ok();
-                let alive = this.update(cx, |view, cx| view.waited(id, opened, cx));
+                let alive = this.update(cx, |v, cx| v.waited(id, opened, cx));
                 if stored || alive.is_err() {
                     return;
                 }
@@ -130,17 +107,12 @@ impl NotesView {
                 }
                 self.refresh_list(std::time::Duration::ZERO, cx);
             }
-            Err(_) => {
-                if self.waiting.failed(id) {
-                    self.warn(
-                        self.appearance.label(
-                            "有一段文字还没存进笔记，正在重试。请先不要退出。",
-                            "Some text is not in your notes yet. Iris is trying again. Please do not quit.",
-                        ),
-                        cx,
-                    );
-                }
-            }
+            Err(_) if self.waiting.failed(id) => self.warn_l(
+                "有一段文字还没存进笔记，正在重试。请先不要退出。",
+                "Some text is not in your notes yet. Iris is trying again. Please do not quit.",
+                cx,
+            ),
+            Err(_) => {}
         }
         self.answer_flushes(cx);
         cx.notify();

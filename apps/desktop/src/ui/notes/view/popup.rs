@@ -1,8 +1,8 @@
 //! Menus and short lists that lie over the view.
-use super::{NotesView, keys, progress::Job, strip::focus};
+use super::{NotesView, keys, progress::Job, strip::section_head};
 use crate::ui::{
     context_menu::{ContextMenuKey, ContextMenuState, MenuEntry, render_context_menu},
-    kit::{self, Button, ListRowStyle, RowDensity},
+    kit,
 };
 use gpui::{
     AnyElement, Context, Pixels, Point, Role, SharedString, Window, anchored, deferred, div, point,
@@ -16,7 +16,6 @@ const LIST_W: f32 = 260.;
 const LIST_H: f32 = 340.;
 
 pub(super) enum Popup {
-    /// For one tab, or for the view as a whole.
     Menu(ContextMenuState<Option<u64>>),
     Outline {
         selected: usize,
@@ -34,37 +33,32 @@ impl NotesView {
         tab: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let a = self.appearance;
-        let mut entries = Vec::new();
+        let (a, mut entries) = (self.appearance, Vec::new());
+        let item = |id, zh, en| MenuEntry::action(id, a.label(zh, en).to_owned());
         if let Some(tab) = tab.and_then(|id| self.tab(id)) {
             let changed = tab
                 .saved_text
                 .as_deref()
-                .is_some_and(|saved| saved != tab.editor.read(cx).text());
+                .is_some_and(|s| s != tab.editor.read(cx).text());
             entries.extend([
-                MenuEntry::action("note-save", a.label("保存", "Save").to_owned())
+                item("note-save", "保存", "Save")
                     .shortcut(keys::main_hint("S"))
                     .enabled(tab.progress.dirty()),
-                MenuEntry::action(
+                item(
                     "note-revert",
-                    a.label("恢复到上次保存的内容", "Go back to the saved text")
-                        .to_owned(),
+                    "恢复到上次保存的内容",
+                    "Go back to the saved text",
                 )
                 .enabled(changed),
-                MenuEntry::action("note-export", a.label("导出 ZIP", "Export ZIP").to_owned())
+                item("note-export", "导出 ZIP", "Export ZIP")
                     .enabled(!tab.reading.title.is_empty()),
-                MenuEntry::action("note-close", a.label("关闭", "Close").to_owned())
-                    .shortcut(keys::main_hint("W")),
+                item("note-close", "关闭", "Close").shortcut(keys::main_hint("W")),
                 MenuEntry::Separator,
             ]);
         }
         entries.extend([
-            MenuEntry::action("note-new", a.label("新建笔记", "New note").to_owned())
-                .shortcut(keys::main_hint("N")),
-            MenuEntry::action(
-                "note-originals",
-                a.label("找回原文", "Recover lost text").to_owned(),
-            ),
+            item("note-new", "新建笔记", "New note").shortcut(keys::main_hint("N")),
+            item("note-originals", "找回原文", "Recover lost text"),
         ]);
         self.popup = Some(Popup::Menu(ContextMenuState::new(
             [at.x.into(), at.y.into()],
@@ -94,9 +88,9 @@ impl NotesView {
     pub(super) fn go_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.later(cx, move |view, window, cx| {
             if let Some(tab) = view.active() {
-                tab.editor.clone().update(cx, |editor, cx| {
-                    editor.select(Selection::caret(offset), window, cx);
-                });
+                tab.editor
+                    .clone()
+                    .update(cx, |e, cx| e.select(Selection::caret(offset), window, cx));
             }
         });
         self.focus_editor(cx);
@@ -105,23 +99,22 @@ impl NotesView {
     fn pick(&mut self, at: usize, cx: &mut Context<Self>) {
         match self.popup.take() {
             Some(Popup::Outline { .. }) => {
-                let offset = self
+                if let Some(offset) = self
                     .active()
-                    .and_then(|tab| tab.reading.outline.get(at))
-                    .map(|heading| heading.offset);
-                if let Some(offset) = offset {
+                    .and_then(|t| t.reading.outline.get(at))
+                    .map(|h| h.offset)
+                {
                     self.go_to(offset, cx);
                 }
             }
             Some(Popup::Originals { mut rows, .. }) if at < rows.len() => {
-                self.recover(rows.swap_remove(at).1, cx);
+                self.recover(rows.swap_remove(at).1, cx)
             }
             _ => {}
         }
         cx.notify();
     }
 
-    /// An open popup keeps every key away from the text below it.
     pub(super) fn popup_key(
         &mut self,
         key: &str,
@@ -152,11 +145,11 @@ impl NotesView {
         };
         match key {
             "escape" => self.popup = None,
-            "enter" | "space" => {
-                let at = *selected;
+            "enter" | "space" if count > 0 => {
+                let at = (*selected).min(count - 1);
                 self.pick(at, cx);
             }
-            "up" => *selected = selected.saturating_sub(1),
+            "up" => *selected = (*selected).min(count.saturating_sub(1)).saturating_sub(1),
             "down" => *selected = (*selected + 1).min(count.saturating_sub(1)),
             _ => {}
         }
@@ -170,15 +163,13 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let popup = self.popup.as_ref()?;
-        let a = self.appearance;
+        let (a, viewport, weak) = (self.appearance, window.viewport_size(), cx.weak_entity());
         let t = a.tokens();
-        let viewport = window.viewport_size();
-        let weak = cx.weak_entity();
         let dismiss = {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut gpui::App| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.popup = None;
+                _ = weak.update(cx, |v, cx| {
+                    v.popup = None;
                     cx.notify();
                 });
             }
@@ -191,19 +182,14 @@ impl NotesView {
                 menu.selected,
                 a,
                 [viewport.width.into(), viewport.height.into()],
-                move |id, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.choose(id, cx));
-                },
+                move |id, _, cx| _ = weak.update(cx, |v, cx| v.choose(id, cx)),
                 dismiss,
             ),
-            Popup::Outline { .. } | Popup::Originals { .. } => {
-                let (name, rows, selected): (_, Vec<(SharedString, u8)>, _) = match popup {
-                    Popup::Originals { rows, selected } => (
+            Popup::Outline { selected } | Popup::Originals { selected, .. } => {
+                let (name, rows): (_, Vec<(SharedString, u8)>) = match popup {
+                    Popup::Originals { rows, .. } => (
                         a.label("找回原文", "Recover lost text"),
-                        rows.iter()
-                            .map(|(title, _)| (self.named(title), 1))
-                            .collect(),
-                        *selected,
+                        rows.iter().map(|(t, _)| (self.named(t), 1)).collect(),
                     ),
                     _ => (
                         a.label("大纲", "Outline"),
@@ -211,33 +197,11 @@ impl NotesView {
                             tab.reading
                                 .outline
                                 .iter()
-                                .map(|heading| (heading.text.clone().into(), heading.level))
+                                .map(|h| (h.text.clone().into(), h.level))
                                 .collect()
                         }),
-                        match popup {
-                            Popup::Outline { selected } => *selected,
-                            _ => 0,
-                        },
                     ),
                 };
-                let rows = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, (label, level))| {
-                        let id = ("notes-popup-row", at);
-                        let row = Button::surface(id, label.clone(), None, None, t)
-                            .accessibility_id(format!("notes-popup-row-{at}"))
-                            .focus_handle(&focus(window, id, cx))
-                            .on_activate(cx, move |view, _, cx| view.pick(at, cx));
-                        kit::style_list_row(
-                            row,
-                            ListRowStyle::new(RowDensity::Standard).selected(at == selected),
-                            t,
-                        )
-                        .pl(indent(level))
-                        .child(kit::ellipsis_text(label).flex_1())
-                    })
-                    .collect::<Vec<_>>();
                 div()
                     .absolute()
                     .inset_0()
@@ -257,13 +221,23 @@ impl NotesView {
                             .flex()
                             .flex_col()
                             .p(px(4.))
-                            .child(kit::section_label(name, t).px(px(10.)).py(t.sp_1))
-                            .children(rows),
+                            .child(section_head(name, t))
+                            .children(rows.into_iter().enumerate().map(|(at, (label, level))| {
+                                self.list_row(
+                                    ("notes-popup-row", Some(at)),
+                                    label.clone(),
+                                    at == *selected,
+                                    window,
+                                    cx,
+                                    move |v, _, cx| v.pick(at, cx),
+                                )
+                                .pl(indent(level))
+                                .child(kit::ellipsis_text(label).flex_1())
+                            })),
                     )
                     .into_any_element()
             }
         };
-        // Window coordinates, wherever the view itself is placed.
         Some(
             deferred(
                 anchored().position(point(px(0.), px(0.))).child(
@@ -282,17 +256,13 @@ impl NotesView {
 
     pub(super) fn named(&self, title: &str) -> SharedString {
         if title.is_empty() {
-            self.appearance
-                .label("未命名", "Untitled")
-                .to_owned()
-                .into()
+            self.appearance.label("未命名", "Untitled").into()
         } else {
             title.to_owned().into()
         }
     }
 }
 
-/// Deeper headings stand further in.
 pub(super) fn indent(level: u8) -> Pixels {
     px(10. + 14. * f32::from(level.saturating_sub(1).min(5)))
 }
