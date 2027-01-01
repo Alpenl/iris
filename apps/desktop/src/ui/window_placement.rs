@@ -262,8 +262,8 @@ impl Placement {
         cx.defer_in(window, move |view, window, cx| {
             view.capture_placement(window, cx);
             view.settle_placement(window, cx);
-            if let Err(message) = result {
-                view.message = Some(message);
+            if let Err(reason) = result {
+                view.message = Some(reason.message(view.appearance.english()));
                 cx.notify();
             }
         });
@@ -389,7 +389,10 @@ impl Desktop {
             self.placement.idle = None;
             self.placement.chrome = idle::Idle::default();
             window.toggle_fullscreen();
-            self.message = Some("全屏显示器已断开，已请求恢复窗口");
+            self.message = Some(self.appearance.label(
+                "全屏显示器已断开，已请求恢复窗口",
+                "Fullscreen display disconnected. Restoring the window.",
+            ));
             cx.notify();
             return;
         }
@@ -494,12 +497,12 @@ impl Desktop {
         let timed = self.player.phase() == Phase::Playing && !self.player.state().still_image;
         if self.placement.timed != timed {
             self.placement.timed = timed;
-            if let Err(message) = self
+            if let Err(reason) = self
                 .placement
                 .pin
                 .set(window, self.placement.policy.pin.wanted(timed))
             {
-                self.message = Some(message);
+                self.message = Some(reason.message(self.appearance.english()));
             }
             self.window_activity(window, cx);
         }

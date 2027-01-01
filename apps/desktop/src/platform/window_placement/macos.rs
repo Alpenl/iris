@@ -1,4 +1,4 @@
-use super::{Apply, FAILED, WindowLight};
+use super::{Apply, Failure, WindowLight};
 use gpui::{Bounds, Pixels, Window, point, px};
 use objc::{
     class,
@@ -22,10 +22,10 @@ struct Rect {
 
 pub(super) type View = StrongPtr;
 
-pub(super) fn view(window: &Window) -> Result<View, &'static str> {
-    let handle = HasWindowHandle::window_handle(window).map_err(|_| FAILED)?;
+pub(super) fn view(window: &Window) -> Result<View, Failure> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|_| Failure::AdjustmentFailed)?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return Err(FAILED);
+        return Err(Failure::AdjustmentFailed);
     };
     // SAFETY: GPUI's foreground AppKit handle is a live NSView. Keep it
     // retained until this single non-yielding operation finishes.
@@ -38,16 +38,16 @@ unsafe fn live_window(view: &View) -> Option<*mut Object> {
     (!win.is_null()).then_some(win)
 }
 
-pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, &'static str> {
+pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, Failure> {
     let view = view(window)?;
     Ok(Box::new(move || {
         // SAFETY: On the main thread the retained view is queried again for
         // its current window. A detached view cannot target another window.
         unsafe {
-            let win = live_window(&view).ok_or(FAILED)?;
+            let win = live_window(&view).ok_or(Failure::AdjustmentFailed)?;
             let screen: *mut Object = msg_send![win, screen];
             if screen.is_null() {
-                return Err(FAILED);
+                return Err(Failure::AdjustmentFailed);
             }
             let frame: Rect = msg_send![screen, frame];
             let height = f64::from(f32::from(bounds.size.height));
@@ -103,20 +103,20 @@ pub(super) fn show(view: &View) {
     }
 }
 
-pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, &'static str> {
+pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, Failure> {
     const FLOATING: isize = 3;
     let view = view(window)?;
     // SAFETY: NSWindow level is NSInteger. Only change stacking order on
     // this Space: joining every Space would alter fullscreen behavior.
     unsafe {
-        let win = live_window(&view).ok_or(FAILED)?;
+        let win = live_window(&view).ok_or(Failure::AdjustmentFailed)?;
         let old: isize = msg_send![win, level];
         let desired = previous.unwrap_or_else(|| old.max(FLOATING));
         let _: () = msg_send![win,setLevel:desired];
         let actual: isize = msg_send![win, level];
         (actual == desired)
             .then(|| previous.is_none().then_some(old))
-            .ok_or(FAILED)
+            .ok_or(Failure::AdjustmentFailed)
     }
 }
 

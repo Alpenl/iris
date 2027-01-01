@@ -148,9 +148,11 @@ impl From<&Preferences> for Policy {
             },
             fit: prefs.fit_window_to_video,
             frameless: prefs.frameless_window,
-            pin: match prefs.always_on_top_mode.as_str() {
-                "always" => Pin::Always,
-                "while_playing" => Pin::WhilePlaying,
+            // A portable profile may have been configured on a different
+            // platform. Do not try to pin or rewrite that saved preference.
+            pin: match (super::native::CAN_PIN, prefs.always_on_top_mode.as_str()) {
+                (true, "always") => Pin::Always,
+                (true, "while_playing") => Pin::WhilePlaying,
                 _ => Pin::Never,
             },
             hide: Duration::from_millis(u64::from(prefs.fullscreen_hide_ms.clamp(1000, 10000))),
@@ -338,6 +340,28 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
         (root, profile)
+    }
+
+    #[test]
+    fn a_portable_pin_choice_stays_intact_even_if_unavailable() {
+        for (setting, pin) in [
+            ("always", Pin::Always),
+            ("while_playing", Pin::WhilePlaying),
+        ] {
+            let prefs = Preferences {
+                always_on_top_mode: setting.to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                Policy::from(&prefs).pin,
+                if crate::platform::window_placement::CAN_PIN {
+                    pin
+                } else {
+                    Pin::Never
+                }
+            );
+            assert_eq!(prefs.always_on_top_mode, setting);
+        }
     }
 
     #[test]

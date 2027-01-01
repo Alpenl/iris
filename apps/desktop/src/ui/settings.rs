@@ -35,6 +35,7 @@ use super::{
     },
     titlebar::plain_titlebar,
 };
+use crate::platform::window_placement as native;
 use catalog::{ControlKind, SearchHit, SearchTarget, SettingId, SettingSpec, SubpageLink};
 use gpui::{
     AccessibleAction, AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
@@ -53,6 +54,11 @@ const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" view
 
 const SIDEBAR_WIDTH: f32 = 184.;
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
+
+fn unavailable_setting(id: SettingId, can_pin: bool, english: bool) -> Option<&'static str> {
+    (id == SettingId::AlwaysOnTopMode && !can_pin)
+        .then(|| native::Failure::PinUnsupported.message(english))
+}
 
 /// Projects persisted [`Preferences`] into the kit [`Appearance`] token model.
 pub(crate) fn appearance_from_preferences(
@@ -914,7 +920,8 @@ impl SettingsWindow {
         let prefs = &self.state.preferences;
         let highlighted = self.nav.highlighted(spec.id);
         let title = spec.title.get(english);
-        let desc = spec.desc.map(|d| d.get(english));
+        let unavailable = unavailable_setting(spec.id, native::CAN_PIN, english);
+        let desc = unavailable.or_else(|| spec.desc.map(|d| d.get(english)));
         let control: AnyElement = match spec.kind {
             ControlKind::OutputChannels => cmd_button(
                 "settings-output-channels",
@@ -957,19 +964,18 @@ impl SettingsWindow {
                     title,
                     t,
                     options.iter().enumerate().map(|(i, opt)| {
-                        let disabled = no_alt_mono && i == 1;
-                        let disabled_desc = disabled.then_some(tr(
+                        let disabled_desc = unavailable.or((no_alt_mono && i == 1).then_some(tr(
                             english,
                             "系统未检测到替代等宽字体",
                             "No alternate system monospace font detected",
-                        ));
+                        )));
                         self.save_segment(
                             id,
                             i,
                             format!("settings-{}-{i}", id.id()),
                             opt.get(english),
-                            i == current,
-                            disabled,
+                            i == current && unavailable.is_none(),
+                            disabled_desc.is_some(),
                             disabled_desc,
                             11.,
                             t,

@@ -4,6 +4,7 @@ use super::geometry::{Next, Pin};
 use super::{
     Desktop, Mode, Rect, Saved, Scale, bounds, displays, mode, native, output, rect, screen,
 };
+use crate::platform::window_placement::Failure;
 use crate::ui::{
     side::Seat,
     window_drag::{PULLED, grip_window, pull_window},
@@ -43,6 +44,8 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return Ok(Step::Done);
         }
+        let a = self.appearance;
+        let describe = |reason: Failure| reason.message(a.english());
         let motion = if let Goal::Audience(id) = goal {
             if !window.is_fullscreen() {
                 return Ok(Step::Wait);
@@ -55,7 +58,7 @@ impl Desktop {
                     self.placement.audience = Some(id);
                     self.settle_placement(window, cx);
                 }
-                return Err("目标显示器已断开");
+                return Err(describe(Failure::Disconnected));
             }
             self.placement.audience = Some(id);
             if window.display(cx).is_some_and(|d| d.id() == id) {
@@ -79,9 +82,12 @@ impl Desktop {
                 return Ok(Step::Done);
             }
             if mode(window) != Mode::Windowed {
-                return Err("请先还原窗口再调整尺寸");
+                return Err(a.label(
+                    "请先还原窗口再调整尺寸",
+                    "Restore the window before resizing.",
+                ));
             }
-            let now = output(window, cx).ok_or(native::FAILED)?;
+            let now = output(window, cx).ok_or_else(|| describe(Failure::AdjustmentFailed))?;
             let current = rect(window.bounds());
             let min = self.placement.min;
             let planned = match goal {
@@ -116,14 +122,19 @@ impl Desktop {
                         // when the movie changed or the controls no longer fit.
                         None if matches!(goal, Goal::Recover(..)) => normal,
                         None if !current_video => return Ok(Step::Done),
-                        None => return Err("没有可用于缩放的视频画面"),
+                        None => {
+                            return Err(a.label(
+                                "没有可用于缩放的视频画面",
+                                "No video is available to scale.",
+                            ));
+                        }
                     }
                 }
-                Goal::Audience(_) => return Err(native::NO_DISPLAY),
+                Goal::Audience(_) => return Err(describe(Failure::DisplaySelectionUnsupported)),
             }
             .constrain(now.work, min);
             if !planned.valid() {
-                return Err(native::FAILED);
+                return Err(describe(Failure::AdjustmentFailed));
             }
             if matches!(goal, Goal::Scale(..) | Goal::Recover(..)) {
                 self.placement
@@ -136,14 +147,17 @@ impl Desktop {
             self.placement.requested = Some(planned);
             native::Move::Windowed(bounds(planned))
         };
-        Ok(native::prepare(window, motion)?.map_or(Step::Done, Step::Apply))
+        Ok(native::prepare(window, motion)
+            .map_err(describe)?
+            .map_or(Step::Done, Step::Apply))
     }
 
     pub(super) fn place(&mut self, goal: Goal, window: &mut Window, cx: &mut Context<Self>) {
+        let a = self.appearance;
         if let Goal::Audience(id) = goal
             && cx.find_display(id).is_none()
         {
-            self.message = Some("目标显示器已断开");
+            self.message = Some(Failure::Disconnected.message(a.english()));
             cx.notify();
             return;
         }
@@ -166,10 +180,14 @@ impl Desktop {
                     Ok(Ok(Step::Done)) => break Ok(()),
                     // No yield between checking the live target and applying
                     // the operation outside the reentrant GPUI borrow.
-                    Ok(Ok(Step::Apply(apply))) => break apply(),
+                    Ok(Ok(Step::Apply(apply))) => {
+                        break apply().map_err(|problem| problem.message(a.english()));
+                    }
                     Ok(Ok(Step::Wait)) => {
                         if start.elapsed() >= Duration::from_secs(2) {
-                            break Err("系统未完成全屏切换");
+                            break Err(
+                                a.label("系统未完成全屏切换", "The fullscreen switch timed out.")
+                            );
                         }
                         cx.background_executor()
                             .timer(Duration::from_millis(32))
@@ -318,12 +336,12 @@ impl Desktop {
         let prev = self.placement.policy;
         self.placement.policy = policy;
         if prev.pin != policy.pin
-            && let Err(message) = self
+            && let Err(reason) = self
                 .placement
                 .pin
                 .set(window, policy.pin.wanted(self.placement.timed))
         {
-            self.message = Some(message);
+            self.message = Some(reason.message(self.appearance.english()));
         }
         if prev.frameless != policy.frameless {
             self.resize_for_frameless(policy.frameless, window, cx);
@@ -353,13 +371,15 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<&'static str, &'static str> {
+        let a = self.appearance;
         if !native::CAN_PIN {
-            return Err(native::NO_PIN);
+            return Err(Failure::PinUnsupported.message(a.english()));
         }
         let next = self.placement.policy.pin.toggle();
         self.placement
             .pin
-            .set(window, next.wanted(self.placement.timed))?;
+            .set(window, next.wanted(self.placement.timed))
+            .map_err(|problem| problem.message(a.english()))?;
         self.placement.policy.pin = next;
         let value = match next {
             Pin::Always => "always",
@@ -371,9 +391,9 @@ impl Desktop {
             cx,
         );
         Ok(if next == Pin::Always {
-            "此窗口已置顶"
+            a.label("此窗口已置顶", "Window pinned on top.")
         } else {
-            "已取消此窗口置顶"
+            a.label("已取消此窗口置顶", "Window unpinned.")
         })
     }
 
@@ -502,7 +522,10 @@ impl Desktop {
                     self.placement.zoom = Some(scale);
                     self.place(Goal::Scale(scale, id), window, cx);
                 } else {
-                    self.message = Some("请先还原窗口再调整尺寸");
+                    self.message = Some(self.appearance.label(
+                        "请先还原窗口再调整尺寸",
+                        "Restore the window before resizing.",
+                    ));
                     cx.notify();
                 }
             }
@@ -524,12 +547,12 @@ impl Desktop {
             "t" => {
                 self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|reason| reason));
             }
-            "f11" | "f12" if native::CAN_PRESENT => {
+            "f11" | "f12" => {
                 let index = usize::from(name == "f12");
                 self.fullscreen_on_display(index, window, cx);
                 return true;
             }
-            _ => self.message = Some(native::NO_DISPLAY),
+            _ => return false,
         }
         cx.notify();
         true
@@ -542,7 +565,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if !native::CAN_PRESENT {
-            self.message = Some(native::NO_DISPLAY);
+            self.message =
+                Some(Failure::DisplaySelectionUnsupported.message(self.appearance.english()));
             cx.notify();
             return;
         }
@@ -551,7 +575,10 @@ impl Desktop {
             self.cancel_speed(cx);
             self.place(Goal::Audience(display.id()), window, cx);
         } else {
-            self.message = Some("目标显示器不可用");
+            self.message = Some(
+                self.appearance
+                    .label("目标显示器不可用", "The selected display is unavailable."),
+            );
         }
         cx.notify();
     }

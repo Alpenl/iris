@@ -9,20 +9,48 @@ mod windows;
 
 pub(crate) const CAN_PRESENT: bool = cfg!(target_os = "windows");
 pub(crate) const CAN_PIN: bool = cfg!(any(target_os = "macos", target_os = "windows"));
-pub(crate) const NO_DISPLAY: &str = "当前平台不支持指定全屏显示器，请先移动窗口再全屏";
-pub(crate) const NO_PIN: &str = "当前窗口系统不支持由应用置顶";
-pub(crate) const FAILED: &str = "系统未能调整窗口，请重试";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    DisplaySelectionUnsupported,
+    PinUnsupported,
+    Disconnected,
+    AdjustmentFailed,
+}
+
+impl Failure {
+    /// The same reason is available beside a disabled setting and when
+    /// an action is reached directly from a keyboard shortcut.
+    pub(crate) fn message(self, english: bool) -> &'static str {
+        let (zh, en) = match self {
+            Self::DisplaySelectionUnsupported => (
+                "Iris 在当前系统上无法指定全屏显示器，请先移动窗口再全屏",
+                "Iris cannot select a fullscreen display here. Move the window first.",
+            ),
+            Self::PinUnsupported => (
+                "Iris 在当前窗口系统上无法置顶窗口",
+                "Iris cannot pin windows on this system.",
+            ),
+            Self::Disconnected => ("目标显示器已断开", "The selected display was disconnected."),
+            Self::AdjustmentFailed => (
+                "系统未能调整窗口，请重试",
+                "The system could not adjust the window. Try again.",
+            ),
+        };
+        if english { en } else { zh }
+    }
+}
 
 /// SetWindowPos and setFrame can synchronously invoke GPUI. Call the prepared
 /// function immediately after releasing the App borrow, without awaiting.
-pub(crate) type Apply = Box<dyn FnOnce() -> Result<(), &'static str>>;
+pub(crate) type Apply = Box<dyn FnOnce() -> Result<(), Failure>>;
 
 pub(crate) enum Move {
     Windowed(Bounds<Pixels>),
     Fullscreen(DisplayId),
 }
 
-pub(crate) fn prepare(window: &mut Window, request: Move) -> Result<Option<Apply>, &'static str> {
+pub(crate) fn prepare(window: &mut Window, request: Move) -> Result<Option<Apply>, Failure> {
     match request {
         Move::Windowed(bounds) => {
             #[cfg(target_os = "macos")]
@@ -51,7 +79,7 @@ pub(crate) fn prepare(window: &mut Window, request: Move) -> Result<Option<Apply
             #[cfg(not(target_os = "windows"))]
             {
                 let _ = id;
-                Err(NO_DISPLAY)
+                Err(Failure::DisplaySelectionUnsupported)
             }
         }
     }
@@ -204,7 +232,7 @@ pub(crate) struct Topmost {
 }
 
 impl Topmost {
-    pub(crate) fn set(&mut self, window: &Window, on: bool) -> Result<(), &'static str> {
+    pub(crate) fn set(&mut self, window: &Window, on: bool) -> Result<(), Failure> {
         if on == self.prior.is_some() {
             return Ok(());
         }
@@ -219,7 +247,7 @@ impl Topmost {
         #[cfg(target_os = "linux")]
         {
             let _ = window;
-            Err(NO_PIN)
+            Err(Failure::PinUnsupported)
         }
         #[cfg(not(target_os = "linux"))]
         Ok(())

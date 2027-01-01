@@ -15,6 +15,29 @@ use super::{
 use crate::ui::kit::UiSize;
 use iris_data::config::{Change, Preferences};
 
+#[test]
+fn pinning_is_unavailable_only_on_unsupported_window_systems() {
+    use crate::platform::window_placement::Failure;
+    for english in [false, true] {
+        let reason =
+            super::unavailable_setting(SettingId::AlwaysOnTopMode, false, english).unwrap();
+        assert_eq!(reason, Failure::PinUnsupported.message(english));
+        assert!(reason.contains(if english {
+            "cannot pin"
+        } else {
+            "无法置顶"
+        }));
+        assert_eq!(
+            super::unavailable_setting(SettingId::AlwaysOnTopMode, true, english),
+            None
+        );
+        assert_eq!(
+            super::unavailable_setting(SettingId::FramelessWindow, false, english),
+            None
+        );
+    }
+}
+
 fn make_shortcut_row(
     id: &str,
     zh: String,

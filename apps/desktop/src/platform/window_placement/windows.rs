@@ -1,4 +1,4 @@
-use super::{Apply, FAILED};
+use super::{Apply, Failure};
 use gpui::{Bounds, DisplayId, Pixels, Window, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
@@ -15,10 +15,10 @@ use windows_sys::Win32::{
 
 pub(super) type Handle = HWND;
 
-pub(super) fn handle(window: &Window) -> Result<Handle, &'static str> {
-    let handle = HasWindowHandle::window_handle(window).map_err(|_| FAILED)?;
+pub(super) fn handle(window: &Window) -> Result<Handle, Failure> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|_| Failure::AdjustmentFailed)?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err(FAILED);
+        return Err(Failure::AdjustmentFailed);
     };
     Ok(handle.hwnd.get() as HWND)
 }
@@ -92,30 +92,36 @@ fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Apply {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 ) != 0
         };
-        if ok { Ok(()) } else { Err(FAILED) }
+        if ok {
+            Ok(())
+        } else {
+            Err(Failure::AdjustmentFailed)
+        }
     })
 }
 
-pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, &'static str> {
+pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, Failure> {
     let hwnd = handle(window)?;
-    let b = borders(hwnd).ok_or(FAILED)?;
+    let b = borders(hwnd).ok_or(Failure::AdjustmentFailed)?;
     let physical = |p: Pixels| (f32::from(p) * window.scale_factor()).round() as i32;
     Ok(place(
         hwnd,
         physical(bounds.origin.x)
             .checked_sub(b.left)
-            .ok_or(FAILED)?,
-        physical(bounds.origin.y).checked_sub(b.top).ok_or(FAILED)?,
+            .ok_or(Failure::AdjustmentFailed)?,
+        physical(bounds.origin.y)
+            .checked_sub(b.top)
+            .ok_or(Failure::AdjustmentFailed)?,
         physical(bounds.size.width)
             .checked_add(b.left + b.right)
-            .ok_or(FAILED)?,
+            .ok_or(Failure::AdjustmentFailed)?,
         physical(bounds.size.height)
             .checked_add(b.top + b.bottom)
-            .ok_or(FAILED)?,
+            .ok_or(Failure::AdjustmentFailed)?,
     ))
 }
 
-pub(super) fn present(window: &Window, display: DisplayId) -> Result<Apply, &'static str> {
+pub(super) fn present(window: &Window, display: DisplayId) -> Result<Apply, Failure> {
     let hwnd = handle(window)?;
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -124,7 +130,7 @@ pub(super) fn present(window: &Window, display: DisplayId) -> Result<Apply, &'st
     // SAFETY: GPUI 0.3 WindowsDisplay uses the HMONITOR as DisplayId. This
     // comes from a fresh display enumeration, never from stored layout data.
     if unsafe { GetMonitorInfoW(u64::from(display) as _, &mut info) } == 0 {
-        return Err("目标显示器已断开");
+        return Err(Failure::Disconnected);
     }
     let r = info.rcMonitor;
     Ok(place(
@@ -173,7 +179,7 @@ pub(super) fn show(hwnd: Handle, visible: bool) {
     }
 }
 
-pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, &'static str> {
+pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, Failure> {
     let hwnd = handle(window)?;
     // SAFETY: This window is live and owned by this thread. Only change
     // the topmost band. Keep focus, geometry and any previous pin intact.
@@ -193,7 +199,7 @@ pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isi
         ) == 0
             || pinned() != on
         {
-            return Err(FAILED);
+            return Err(Failure::AdjustmentFailed);
         }
         Ok(previous.is_none().then_some(old as isize))
     }
