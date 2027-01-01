@@ -9,7 +9,7 @@ use iris_base::{
     fs_util::{self, FileStamp},
     text::hex_encode,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{env::consts::OS, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +83,7 @@ pub struct Installation {
     pub install_type: String,
     pub version: String,
     pub build: u16,
+    pub commit: String,
     pub policy: Policy,
 }
 
@@ -115,12 +116,19 @@ const CHANNELS: [(&str, &str); 3] = [
     ("preview", "Iris Next Preview"),
     ("dev", "Iris Next Dev"),
 ];
+const OPEN_WITH: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "mp3", "wav", "jpg", "jpeg", "png", "gif",
+];
 
-fn root_name(channel: &str, layout: &Layout) -> Result<String> {
+fn channel_name(channel: &str) -> Result<&'static str> {
     CHANNELS
         .iter()
-        .find_map(|&(scope, name)| (scope == channel).then(|| format!("{name}{}", layout.suffix)))
+        .find_map(|&(scope, name)| (scope == channel).then_some(name))
         .ok_or(Failure::Trust)
+}
+
+fn root_name(channel: &str, layout: &Layout) -> Result<String> {
+    Ok(format!("{}{}", channel_name(channel)?, layout.suffix))
 }
 
 fn hex(s: &str, len: usize) -> bool {
@@ -134,35 +142,70 @@ fn validate(document: &Value, layout: &Layout, arch: &str) -> Result<Installatio
     let channel = item["channel"].as_str().ok_or(Failure::Trust)?;
     let install_type = item["install_type"].as_str().ok_or(Failure::Trust)?;
     let app = format!("io.github.alpenl.iris-next.{channel}");
-    let owner = match (OS, install_type) {
-        ("linux", "linux-extracted") => "manual",
-        ("windows", "windows-setup" | "windows-zip")
-        | ("linux", "linux-appimage")
-        | ("macos", "macos-app") => "unbound",
+    let name = channel_name(channel)?;
+    let root = root_name(channel, layout)?;
+    // Mirror the channel isolation contract of next_install_layout.identity.
+    // All paths here are model identifiers, never host paths to open.
+    let (install, profile, registration) = match (OS, install_type) {
+        ("windows", "windows-setup" | "windows-zip") => (
+            if install_type == "windows-setup" {
+                format!("LOCALAPPDATA/Programs/{root}")
+            } else {
+                format!("EXTRACT/{root}")
+            },
+            format!("APPDATA/{name}"),
+            format!("Iris.Next.{channel}.Media"),
+        ),
+        ("macos", "macos-app") => (
+            format!("Applications/{root}"),
+            format!("HOME/Library/Application Support/{name}"),
+            app.clone(),
+        ),
+        ("linux", "linux-appimage" | "linux-extracted") => (
+            if install_type == "linux-appimage" {
+                format!("APPIMAGE_DIR/{name}.AppImage")
+            } else {
+                format!("EXTRACT/{root}")
+            },
+            format!("XDG_CONFIG_HOME/{app}"),
+            format!("{app}.desktop"),
+        ),
         _ => return Err(Failure::Trust),
     };
-    if item["platform"] != OS
-        || item["arch"] != arch
-        || item["app_id"] != app
-        || item["update_namespace"] != format!("{app}.updates")
-        || item["root"] != root_name(channel, layout)?
-        || item["executable"] != layout.executable
-        || item["compliance"] != layout.compliance
-        || item["update_owner"] != owner
-        || item["migration"] != "explicit-separate-copy"
-        || ["manifest_url", "trusted_origin", "signing_identity"]
-            .into_iter()
-            .any(|key| !item.get(key).is_some_and(Value::is_null))
-        || [
-            "auto_update",
-            "legacy_notice",
-            "replace_legacy",
-            "inherit_credentials",
-            "inherit_permissions",
-        ]
-        .into_iter()
-        .any(|key| item[key] != false)
-    {
+    let owner = if install_type == "linux-extracted" {
+        "manual"
+    } else {
+        "unbound"
+    };
+    let mut expected = json!({
+        "app_id":app, "channel":channel, "platform":OS, "arch":arch, "install_type":install_type,
+        "name":name, "root":root, "executable":layout.executable, "compliance":layout.compliance,
+        "install":install, "profile":profile, "registration":registration,
+        "portable_profile":format!("BESIDE/iris-next-{channel}-data"),
+        "portable_default":false, "portable_unwritable":"stop",
+        "credential_prefix":format!("{app}.vault:"), "instance_lock":format!(".iris-next-{channel}.lock"),
+        "ipc":format!("{app}.player"), "plugin_activation":format!("PROFILE/{app}/activations"),
+        "update_namespace":format!("{app}.updates"),
+        "system_integration":{"associations":false,"thumbnails":false,"login":false},
+        "update_owner":owner, "auto_update":false, "manifest_url":null, "trusted_origin":null,
+        "signing_identity":null, "legacy_notice":false, "replace_legacy":false,
+        "migration":"explicit-separate-copy", "inherit_credentials":false, "inherit_permissions":false,
+        "uninstall":"owned-program-files-only"
+    });
+    if let Some(types) = item.get("open_with") {
+        let types = types.as_array().ok_or(Failure::Trust)?;
+        if install_type == "windows-zip"
+            || types.is_empty()
+            || !types
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| OPEN_WITH.contains(&s)))
+            || types.windows(2).any(|w| w[0].as_str() >= w[1].as_str())
+        {
+            return Err(Failure::Trust);
+        }
+        expected["open_with"] = Value::Array(types.clone());
+    }
+    if item != &expected {
         return Err(Failure::Trust);
     }
     let version = document["version"].as_str().ok_or(Failure::InvalidRecord)?;
@@ -174,12 +217,12 @@ fn validate(document: &Value, layout: &Layout, arch: &str) -> Result<Installatio
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .ok_or(Failure::InvalidRecord)?;
+    let commit = document["commit"].as_str().ok_or(Failure::InvalidRecord)?;
     if document["schema"] != 1
         || version != format!("0.0.{patch}")
         || build == 0
-        || !document["commit"]
-            .as_str()
-            .is_some_and(|s| hex(s, 40) && s.bytes().any(|b| b != b'0'))
+        || !hex(commit, 40)
+        || commit.bytes().all(|b| b == b'0')
     {
         return Err(Failure::InvalidRecord);
     }
@@ -188,6 +231,7 @@ fn validate(document: &Value, layout: &Layout, arch: &str) -> Result<Installatio
         install_type: install_type.into(),
         version: version.into(),
         build,
+        commit: commit.into(),
         policy: Policy::Disabled,
     })
 }
@@ -208,12 +252,25 @@ fn binding(
     let (bytes, stamp) = read(&path, POLICY_LIMIT)?;
     let data: Value =
         bounded_json::decode(&bytes, POLICY_LIMIT).map_err(|_| Failure::InvalidRecord)?;
-    let info = validate(&data, layout, arch)?;
+    let mut info = validate(&data, layout, arch)?;
+    let runtime = linux_runtime_root(root);
+    if expected.is_none()
+        && let Some(kind) = runtime
+    {
+        // AppImage mounts the image under .mount_* and --appimage-extract
+        // copies the same embedded policy into squashfs-root. A loose copy
+        // never acquires an AppImage update owner by retaining this record.
+        if kind == "linux-appimage" && info.install_type != kind {
+            return Err(Failure::Trust);
+        }
+        info.install_type = kind.to_owned();
+    } else if root.file_name() != Some(std::ffi::OsStr::new(&root_name(&info.channel, layout)?)) {
+        return Err(Failure::Trust);
+    }
     if data.as_object().is_none_or(|o| o.len() != 8)
         || data["stage"] != "offline-unsigned"
         || data["release_eligible"] != false
         || !data["input_sha256"].as_str().is_some_and(|s| hex(s, 64))
-        || root.file_name() != Some(std::ffi::OsStr::new(&root_name(&info.channel, layout)?))
         || expected.is_some_and(|(build, pin)| {
             data["input_sha256"] != pin
                 || ["identity", "version", "build", "commit"]
@@ -228,6 +285,22 @@ fn binding(
     Ok(info)
 }
 
+fn linux_runtime_root(root: &Path) -> Option<&'static str> {
+    if OS != "linux" {
+        return None;
+    }
+    match root.file_name()?.to_str()? {
+        "squashfs-root" => Some("linux-extracted"),
+        s if s
+            .strip_prefix(".mount_")
+            .is_some_and(|suffix| !suffix.is_empty()) =>
+        {
+            Some("linux-appimage")
+        }
+        _ => None,
+    }
+}
+
 /// Read the policy only in a recognized Next layout. Development binaries
 /// never search the profile, legacy settings or nearby release manifests.
 pub fn installed(executable: &Path, mode: Mode) -> Result<Option<Installation>> {
@@ -240,12 +313,18 @@ pub fn installed(executable: &Path, mode: Mode) -> Result<Option<Installation>> 
         .ancestors()
         .nth(Path::new(layout.executable).components().count())
         .ok_or(Failure::InvalidRecord)?;
-    if !CHANNELS.iter().any(|(_, name)| {
-        root.file_name() == Some(std::ffi::OsStr::new(&format!("{name}{}", layout.suffix)))
-    }) {
+    if linux_runtime_root(root).is_none()
+        && !CHANNELS.iter().any(|(_, name)| {
+            root.file_name() == Some(std::ffi::OsStr::new(&format!("{name}{}", layout.suffix)))
+        })
+    {
         return Ok(None);
     }
-    binding(root, &layout, arch, None).map(Some)
+    checked_root(executable.parent().ok_or(Failure::InvalidRecord)?)?;
+    let stamp = FileStamp::read(executable)?.ok_or(Failure::DamagedPackage)?;
+    let info = binding(root, &layout, arch, None)?;
+    FileStamp::verify(executable, Some(&stamp))?;
+    Ok(Some(info))
 }
 
 /// Check the host player and policy against a separately pinned next-build.json

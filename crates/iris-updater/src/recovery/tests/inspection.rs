@@ -116,6 +116,24 @@ impl Assembly {
         let root = path.join("payload").join(name);
         let player = root.join(exe);
         let policy = root.join(compliance).join("next-install.json");
+        let (install, profile, registration) = match t.platform.as_str() {
+            "macos" => (
+                "Applications/Iris Next Dev.app",
+                "HOME/Library/Application Support/Iris Next Dev",
+                "io.github.alpenl.iris-next.dev",
+            ),
+            "windows" => (
+                "EXTRACT/Iris Next Dev",
+                "APPDATA/Iris Next Dev",
+                "Iris.Next.dev.Media",
+            ),
+            "linux" => (
+                "APPIMAGE_DIR/Iris Next Dev.AppImage",
+                "XDG_CONFIG_HOME/io.github.alpenl.iris-next.dev",
+                "io.github.alpenl.iris-next.dev.desktop",
+            ),
+            _ => panic!("unsupported target"),
+        };
         fs::create_dir_all(player.parent().unwrap()).unwrap();
         fs::create_dir_all(policy.parent().unwrap()).unwrap();
         fs::write(&player, FULL).unwrap();
@@ -124,6 +142,13 @@ impl Assembly {
             "identity": {
                 "channel":"dev", "platform":t.platform, "arch":t.arch, "install_type":t.install_type,
                 "app_id":"io.github.alpenl.iris-next.dev", "root":name, "executable":exe, "compliance":compliance,
+                "name":"Iris Next Dev", "install":install, "profile":profile, "registration":registration,
+                "portable_profile":"BESIDE/iris-next-dev-data", "portable_default":false, "portable_unwritable":"stop",
+                "credential_prefix":"io.github.alpenl.iris-next.dev.vault:", "instance_lock":".iris-next-dev.lock",
+                "ipc":"io.github.alpenl.iris-next.dev.player",
+                "plugin_activation":"PROFILE/io.github.alpenl.iris-next.dev/activations",
+                "system_integration":{"associations":false,"thumbnails":false,"login":false},
+                "uninstall":"owned-program-files-only",
                 "update_namespace":"io.github.alpenl.iris-next.dev.updates", "update_owner":"unbound",
                 "auto_update":false, "manifest_url":null, "trusted_origin":null, "signing_identity":null,
                 "legacy_notice":false, "replace_legacy":false, "migration":"explicit-separate-copy",
@@ -158,6 +183,7 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
     let temp = tempfile::tempdir().unwrap();
     let a = Assembly::create(temp.path());
     let info = a.read().unwrap();
+    assert_eq!(info.commit, "5".repeat(40));
     assert_eq!(
         (info.version.as_str(), info.policy),
         ("0.0.71", Policy::Disabled)
@@ -193,6 +219,28 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
 }
 
 #[test]
+fn explicit_open_with_choices_never_enable_system_integration_or_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    for choices in [
+        json!(["mp4", "png"]),
+        json!(["png", "mp4"]),
+        json!(["mp4", "mp4"]),
+        json!([]),
+    ] {
+        let mut data = a.embedded.clone();
+        data["identity"]["open_with"] = choices.clone();
+        fs::write(&a.policy, serde_json::to_vec(&data).unwrap()).unwrap();
+        let result = status::installed(&a.player, Mode::Offline);
+        if !cfg!(windows) && choices == json!(["mp4", "png"]) {
+            assert_eq!(result.unwrap().unwrap().policy, Policy::Disabled);
+        } else {
+            assert_eq!(result, Err(Failure::Trust));
+        }
+    }
+}
+
+#[test]
 fn local_metadata_cannot_enable_a_feed_claim_trust_or_inherit_permissions() {
     let temp = tempfile::tempdir().unwrap();
     let a = Assembly::create(temp.path());
@@ -209,6 +257,26 @@ fn local_metadata_cannot_enable_a_feed_claim_trust_or_inherit_permissions() {
         ("update_owner", json!("self")),
         ("arch", json!("other")),
         ("channel", json!("stable")),
+        ("install", json!("EXTRACT/Iris")),
+        ("profile", json!("APPDATA/Iris")),
+        ("portable_profile", json!("BESIDE/portable_data")),
+        ("portable_default", json!(true)),
+        ("portable_unwritable", json!("fallback")),
+        (
+            "credential_prefix",
+            json!("io.github.alpenl.iris-next.preview.vault:"),
+        ),
+        ("instance_lock", json!(".iris-next-stable.lock")),
+        ("ipc", json!("io.github.alpenl.iris-next.stable.player")),
+        ("plugin_activation", json!("PROFILE/legacy/activations")),
+        ("registration", json!("Iris.Media")),
+        ("uninstall", json!("everything")),
+        (
+            "system_integration",
+            json!({"associations":true, "thumbnails":false, "login":false}),
+        ),
+        ("open_with", json!(["unknown"])),
+        ("alternative_feed", json!("legacy")),
     ] {
         let mut input = a.embedded.clone();
         input["identity"][key] = replacement;
@@ -234,6 +302,27 @@ fn local_metadata_cannot_enable_a_feed_claim_trust_or_inherit_permissions() {
         status::installed(&a.player, Mode::Offline),
         Err(Failure::InvalidRecord)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn appimage_runtime_roots_are_not_build_roots_and_extraction_is_manual_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let original = a.path.join("payload/Iris Next Dev.AppDir");
+    for (name, kind) in [
+        (".mount_IrisNex123", "linux-appimage"),
+        ("squashfs-root", "linux-extracted"),
+    ] {
+        let runtime = a.path.join("payload").join(name);
+        fs::rename(&original, &runtime).unwrap();
+        let player = runtime.join("usr/bin/iris");
+        let info = status::installed(&player, Mode::Offline).unwrap().unwrap();
+        assert_eq!(info.install_type, kind);
+        assert_eq!(info.policy, Policy::Disabled);
+        assert!(a.read().is_err());
+        fs::rename(&runtime, &original).unwrap();
+    }
 }
 
 #[cfg(unix)]
