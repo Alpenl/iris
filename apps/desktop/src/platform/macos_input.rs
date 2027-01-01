@@ -82,6 +82,47 @@ struct Rect {
     height: f64,
 }
 
+/// Translate this window's native slider frame into GPUI logical coordinates.
+/// Never move the system pointer or send events to a different application.
+pub(crate) fn slider_point(
+    window: &Window,
+    id: &str,
+    label: &str,
+    ratio: f64,
+) -> Result<gpui::Point<gpui::Pixels>, &'static str> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|_| "missing window")?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return Err("expected an AppKit window");
+    };
+    let mut at = None;
+    // SAFETY: with_control borrows the control on the AppKit thread and this
+    // window keeps its view alive. All coordinates use AppKit points.
+    super::macos_probe::with_control(window, id, "AXSlider", Some(label), |control| unsafe {
+        let view = appkit.ns_view.as_ptr().cast::<Object>();
+        let win: *mut Object = msg_send![view, window];
+        if win.is_null() {
+            return Err("detached slider probe");
+        }
+        let screen: Rect = msg_send![control, accessibilityFrame];
+        let frame: Rect = msg_send![win, convertRectFromScreen: screen];
+        let rect: Rect = msg_send![view, convertRect:frame fromView:std::ptr::null_mut::<Object>()];
+        let flipped: BOOL = msg_send![view, isFlipped];
+        let x = rect.x + ratio * rect.width;
+        let y = rect.y + rect.height / 2.;
+        let size = window.viewport_size();
+        let w = f64::from(f32::from(size.width));
+        let h = f64::from(f32::from(size.height));
+        let y = if flipped == NO { h - y } else { y };
+        if rect.width < 10. || rect.height <= 0. || !(0.0..w).contains(&x) || !(0.0..h).contains(&y)
+        {
+            return Err("slider outside the measured window");
+        }
+        at = Some(gpui::point(gpui::px(x as f32), gpui::px(y as f32)));
+        Ok(true)
+    })?;
+    at.ok_or("missing native slider")
+}
+
 fn apply(view: StrongPtr, step: Step) -> Result<(), &'static str> {
     // SAFETY: Only the retained GPUIView of this AppKit window receives
     // NSTextInputClient messages. Its selectors use NSRange by value and

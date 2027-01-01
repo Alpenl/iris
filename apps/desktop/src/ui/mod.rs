@@ -257,6 +257,7 @@ impl Desktop {
         });
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
+                view.audio_controls.volume_press = None;
                 view.shortcut_keys.clear();
                 view.stop_slideshow(window, cx);
                 view.gallery.cancel_drag(cx);
@@ -292,6 +293,7 @@ impl Desktop {
         })
         .detach();
         cx.observe_window_bounds(window, |view, window, cx| {
+            view.audio_controls.volume_press = None;
             view.gallery.cancel_drag(cx);
             view.sync_picture(window, cx);
         })

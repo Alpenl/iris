@@ -776,17 +776,29 @@ impl Desktop {
                 };
                 let down_bounds = bounds.clone();
                 let drag_bounds = bounds.clone();
+                let press = owner.map(|id| (id, volume_limit));
+                let release = |view: &mut Self,
+                               _: &gpui::MouseUpEvent,
+                               _: &mut Window,
+                               _: &mut Context<Self>| {
+                    view.audio_controls.volume_press = None;
+                };
                 element
                     .tooltip(kit::tooltip_view(t, vol_tip, None))
+                    .on_mouse_down_out(cx.listener(|view, _, _, _| {
+                        view.audio_controls.volume_press = None;
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                             crate::ui::window_drag::keep_press();
-                            if available(view)
+                            if window.is_window_active()
+                                && available(view)
                                 && let Some(progress) =
                                     fraction(event.position.x, down_bounds.get())
                             {
                                 window.focus(&focus, cx);
+                                view.audio_controls.volume_press = press;
                                 view.perform(
                                     Action::Volume(audio::volume_at(progress, volume_limit)),
                                     cx,
@@ -795,17 +807,27 @@ impl Desktop {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
-                        if event.pressed_button == Some(MouseButton::Left)
-                            && available(view)
-                            && let Some(progress) = fraction(event.position.x, drag_bounds.get())
-                        {
-                            let next = audio::volume_at(progress, volume_limit);
-                            if view.player.state().volume != next || view.player.state().muted {
-                                view.perform(Action::Volume(next), cx);
+                    .on_mouse_up(MouseButton::Left, cx.listener(release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+                    .on_mouse_move(
+                        cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                            if event.pressed_button != Some(MouseButton::Left)
+                                || !window.is_window_active()
+                                || !view.volume_focus.is_focused(window)
+                                || view.audio_controls.volume_press != press
+                                || !available(view)
+                            {
+                                view.audio_controls.volume_press = None;
+                                return;
                             }
-                        }
-                    }))
+                            if let Some(progress) = fraction(event.position.x, drag_bounds.get()) {
+                                let next = audio::volume_at(progress, volume_limit);
+                                if view.player.state().volume != next || view.player.state().muted {
+                                    view.perform(Action::Volume(next), cx);
+                                }
+                            }
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |view, _, _, cx| {

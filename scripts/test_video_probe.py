@@ -58,10 +58,25 @@ class PhotoProbeTests(unittest.TestCase):
 
 
 class VideoProbeTests(unittest.TestCase):
+    def test_timeout_reports_the_last_fixed_milestone_without_driver_or_profile_data(self):
+        self.assertEqual(probe_video.last_milestone(None), "no milestone")
+        with patch.object(probe_video.sys, "platform", "darwin"), \
+             patch.object(probe_video, "make_clip"), \
+             patch.object(probe_video.subprocess, "run") as run:
+            run.side_effect = probe_video.subprocess.TimeoutExpired(
+                ["iris", "/private/clip"], 35,
+                output=sample("created", "injected surface loss", "output software /private/path").encode()
+                + b"\xff\n", stderr=b"driver details",
+            )
+            with self.assertRaises(RuntimeError) as error:
+                probe_video.run(Path(__file__), "loss")
+            self.assertEqual(str(error.exception), "video probe timed out after 35s (injected surface loss)")
+
     def test_evidence_is_ordered_complete_and_checks_real_colors_and_teardown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = "orientation 2 253 0 253 244 0"
-        rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
+        rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37",
+                "slider drag isolated", "AX position 3 to 1.5",
                 "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
                 marker, "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
@@ -99,7 +114,8 @@ class VideoProbeTests(unittest.TestCase):
                               ("hold right 300 restored 100", "hold right 300 restored 300"),
                               ("ended progress 100", "ended progress 79"), ("AX replayed once", "AX replayed twice"),
                               ("reopened 253 46 0", "reopened 2 0 255"), ("AX volume 37", "volume 37"),
-                              ("AX position 3 to 1.5", "AX position 8"), ("paused once", "paused twice")]:
+                              ("AX position 3 to 1.5", "AX position 8"), ("paused once", "paused twice"),
+                              ("slider drag isolated", "drag received")]:
             with self.subTest(after=after), self.assertRaises(RuntimeError):
                 probe_video.validate(0, good.replace(before, after), "", root)
         for code, diagnostics in [(101, ""), (0, "iris-probe failed: mismatch"), (0, "iris-next-dev: cleanup failed")]:

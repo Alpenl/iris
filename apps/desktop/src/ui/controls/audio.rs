@@ -9,6 +9,8 @@ use std::rc::Rc;
 pub(in crate::ui) struct AudioControls {
     pub(super) mute: FocusHandle,
     pub(super) volume_hover: bool,
+    /// Only the track that received the initial press may adjust this load.
+    pub(in crate::ui) volume_press: Option<(LoadId, u8)>,
     pub(super) settings: FocusHandle,
     pub(in crate::ui) names: std::sync::Arc<[iris_media::TrackName]>,
     panel: Option<Rc<Panel>>,
@@ -29,6 +31,7 @@ impl AudioControls {
             settings: cx.focus_handle().tab_index(5).tab_stop(true),
             mute: cx.focus_handle().tab_index(4).tab_stop(true),
             volume_hover: false,
+            volume_press: None,
             names: Default::default(),
             panel: None,
         }

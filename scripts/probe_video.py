@@ -45,7 +45,8 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
             raise RuntimeError("missing native-to-software recovery")
     elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
         raise RuntimeError("wrong video backend")
-    expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
+    expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "AX volume 37",
+                "slider drag isolated", "AX position 3 to 1.5",
                 "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay", "native composition committed and AX text verified", "blue", "orientation",
                 "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once"]
@@ -82,6 +83,24 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
             raise RuntimeError(f"expected {name}")
 
 
+def last_milestone(output: bytes | None) -> str:
+    # Report a fixed label only. TimeoutExpired includes the full command and
+    # raw streams, which may also contain absolute paths and driver diagnostics.
+    milestones = (
+        "created", "AXButton pressed", "paused once", "AX volume 37",
+        "slider drag isolated", "AX position 3 to 1.5", "default speed 120 reset 100",
+        "AX modal", "native composition committed and AX text verified",
+        "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected",
+        "cancel restored focus", "ended progress 100", "AX replayed once",
+        "injected surface loss", "injected release failure", "output iosurface",
+        "output software", "AX release pending", "delayed release", "shutdown finished",
+    )
+    for line in reversed((output or b"").decode("utf-8", errors="replace").splitlines()):
+        if line.startswith("iris-probe: ") and line[12:] in milestones:
+            return line[12:]
+    return "no milestone"
+
+
 def run(binary: Path, mode: str | None = None) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("the native window probe currently requires macOS 14.4+ and a visible desktop")
@@ -95,8 +114,11 @@ def run(binary: Path, mode: str | None = None) -> None:
         if mode in ("software", "loss", "release"):
             env["IRIS_PROBE_OUTPUT"] = mode
         started = time.monotonic()
-        result = subprocess.run([binary, "--probe-video", clip], cwd=home, env=env, capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=35)
+        try:
+            result = subprocess.run([binary, "--probe-video", clip], cwd=home, env=env, capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=35)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"video probe timed out after 35s ({last_milestone(error.stdout)})") from None
         elapsed = time.monotonic() - started
         for line in (result.stdout + "\n" + result.stderr).splitlines():
             if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):

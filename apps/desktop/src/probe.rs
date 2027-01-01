@@ -45,6 +45,46 @@ fn record_output(view: &Desktop) {
     );
 }
 
+fn drag_to_volume(window: &mut Window, cx: &mut App, from_time: bool) -> Result<()> {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let start = if from_time {
+        macos_input::slider_point(window, "position", "播放进度", 0.63)?
+    } else {
+        macos_input::slider_point(window, "volume", "音量", 0.18)?
+    };
+    let end = macos_input::slider_point(window, "volume", "音量", 0.75)?;
+    let press = window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            position: start,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    if press.propagate {
+        return Err("slider did not accept the press");
+    }
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            position: end,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    Ok(())
+}
+
 pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, file: PathBuf) {
     if simulate("photo") {
         return photo::start(root, window, file);
@@ -68,8 +108,10 @@ enum Stage {
     NativeButton,
     Pausing,
     Paused(Duration, Instant),
+    VolumeDrag,
     Volume,
     Seed,
+    CrossedSliders(Instant),
     Seek,
     DefaultStep,
     ResetStep,
@@ -266,6 +308,10 @@ impl Probe {
                     return Err("pause moved or was invoked twice");
                 }
                 println!("iris-probe: paused once");
+                drag_to_volume(window, cx, false)?;
+                self.stage = Stage::VolumeDrag;
+            }
+            Stage::VolumeDrag if (72..=78).contains(&state.volume) => {
                 if !macos_input::slider(window, "volume", "音量", Slider::Set(37.))? {
                     return Err("native volume slider unavailable");
                 }
@@ -297,6 +343,19 @@ impl Probe {
                     return Ok(false);
                 }
                 println!("iris-probe: AX volume 37");
+                drag_to_volume(window, cx, true)?;
+                self.stage = Stage::CrossedSliders(Instant::now());
+            }
+            Stage::CrossedSliders(start) if start.elapsed() >= Duration::from_millis(200) => {
+                if state.volume != 37
+                    || phase != Phase::Paused
+                    || state.position.abs_diff(Duration::from_secs(3)) > Duration::from_millis(45)
+                {
+                    return Err(
+                        "timeline drag changed another control or committed outside the slider",
+                    );
+                }
+                println!("iris-probe: slider drag isolated");
                 if !macos_input::slider(window, "position", "播放进度", Slider::Set(1.5))? {
                     return Err("native position slider unavailable");
                 }
