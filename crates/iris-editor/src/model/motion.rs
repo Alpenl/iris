@@ -60,6 +60,7 @@ impl Model {
 
     /// Step out of a concealed link, to its start with `back`.
     pub fn clear(&self, at: usize, back: bool) -> usize {
+        let at = self.boundary(at);
         self.atoms(self.line_of(at))
             .into_iter()
             .find(|a| a.range.start < at && at < a.range.end)
@@ -67,8 +68,9 @@ impl Model {
     }
 
     pub fn previous_grapheme(&self, at: usize) -> usize {
+        let at = self.boundary(at);
         let line = self.line_range(self.line_of(at));
-        if at == line.start {
+        if at <= line.start {
             return at.saturating_sub(1);
         }
         let s = &self.text[line.start..at];
@@ -81,6 +83,7 @@ impl Model {
     }
 
     pub fn next_grapheme(&self, at: usize) -> usize {
+        let at = self.boundary(at);
         let line = self.line_range(self.line_of(at));
         if at >= line.end {
             return (at + 1).min(self.text.len());
@@ -95,6 +98,7 @@ impl Model {
 
     /// Start of the grapheme that holds `at`.
     pub fn snap(&self, at: usize) -> usize {
+        let at = self.boundary(at);
         let line = self.line_range(self.line_of(at));
         if at <= line.start || at >= line.end {
             return at;
@@ -112,8 +116,9 @@ impl Model {
     }
 
     fn previous_word(&self, at: usize) -> usize {
+        let at = self.boundary(at);
         let line = self.line_range(self.line_of(at));
-        if at == line.start {
+        if at <= line.start {
             return at.saturating_sub(1);
         }
         let prefix = self.text[line.start..at].trim_end();
@@ -132,38 +137,35 @@ impl Model {
     }
 
     fn next_word(&self, at: usize) -> usize {
+        let at = self.boundary(at);
         let line = self.line_range(self.line_of(at));
-        if at == line.end {
+        if at >= line.end {
             return (at + 1).min(self.text.len());
         }
         let rest = &self.text[at..line.end];
-        let trimmed = rest.trim_start();
-        if trimmed.is_empty() {
+        let trim = rest.trim_start();
+        if trim.is_empty() {
             return line.end;
         }
-        let end = trimmed
-            .as_bytes()
-            .iter()
-            .position(is_ws)
-            .unwrap_or(trimmed.len());
-        let hit = words(&trimmed[..end]).find(|(_, w)| !w.trim().is_empty());
+        let end = trim.as_bytes().iter().position(is_ws).unwrap_or(trim.len());
+        let hit = words(&trim[..end]).find(|(_, w)| !w.trim().is_empty());
         hit.map_or(line.end, |(i, w)| {
-            at + rest.len() - trimmed.len() + i + w.len()
+            at + rest.len() - trim.len() + i + w.len()
         })
     }
 
     /// The word around an offset. Concealed links stay whole; punctuation counts as fallback.
     pub fn word_at(&self, at: usize) -> Range<usize> {
+        let at = self.boundary(at);
         let line_ix = self.line_of(at);
         let next_w = self.text[at..]
             .chars()
             .next()
             .is_some_and(char::is_alphanumeric);
-        if let Some(a) = self
-            .atoms(line_ix)
-            .into_iter()
-            .find(|a| (a.range.start <= at && at < a.range.end) || (a.range.end == at && !next_w))
-        {
+        let in_atom = |a: &super::Atom| {
+            (a.range.start <= at && at < a.range.end) || (a.range.end == at && !next_w)
+        };
+        if let Some(a) = self.atoms(line_ix).into_iter().find(in_atom) {
             return a.range;
         }
         let line = self.line_range(line_ix);

@@ -149,10 +149,8 @@ impl Editor {
             "g" if mods.secondary(cx) => self.step_find(mods.shift, window, cx),
             "f" if mods.secondary(cx) => self.open_find(window, cx),
             "tab" => {
-                let (q, w) = (
-                    bar.query.read(cx).focus.clone(),
-                    bar.with.read(cx).focus.clone(),
-                );
+                let q = bar.query.read(cx).focus.clone();
+                let w = bar.with.read(cx).focus.clone();
                 window.focus(if q.is_focused(window) { &w } else { &q }, cx);
             }
             _ => return,
@@ -162,9 +160,7 @@ impl Editor {
     }
 
     pub(super) fn step_find(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.step(window, cx, |m| {
-            m.find_step(back, false);
-        });
+        self.step(window, cx, |m| _ = m.find_step(back, false));
     }
 
     fn replace_found(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {

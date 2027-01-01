@@ -45,11 +45,16 @@ fn displace(profile: &Profile, elsewhere: &Path) {
     fs::rename(root.join("works"), elsewhere.join("prior")).unwrap();
 }
 
-#[test]
-fn joint_snapshot_reopens_conflicts_unsaved_text_original_jpegs_and_prior_versions() {
+fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
     let tmp = tempfile::tempdir().unwrap();
     let archive = folder(tmp.path(), "snapshot");
     let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    (tmp, archive, profile)
+}
+
+#[test]
+fn joint_snapshot_reopens_conflicts_unsaved_text_original_jpegs_and_prior_versions() {
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     let mut image = Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(8, 8)
@@ -90,10 +95,10 @@ fn joint_snapshot_reopens_conflicts_unsaved_text_original_jpegs_and_prior_versio
     assert_eq!(archive.read_dir().unwrap().count(), 2);
     assert_eq!(originals, documents(&archive.join("works")));
     assert_eq!(create(&db, &archive), Err(DbError::Conflict));
-    assert!(matches!(
-        preview_restore(&profile, &archive),
-        Err(DbError::Conflict)
-    ));
+    assert_eq!(
+        preview_restore(&profile, &archive).err(),
+        Some(DbError::Conflict)
+    );
     drop(db);
     displace(&profile, tmp.path());
     let stale = preview_restore(&profile, &archive).unwrap();
@@ -101,7 +106,7 @@ fn joint_snapshot_reopens_conflicts_unsaved_text_original_jpegs_and_prior_versio
     drop(profile);
 
     let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
-    assert!(matches!(stale.restore(&profile), Err(DbError::Stale)));
+    assert_eq!(stale.restore(&profile).err(), Some(DbError::Stale));
     preview_restore(&profile, &archive).unwrap().cancel();
     assert!(!profile.root().unwrap().join("works").exists());
     let plan = preview_restore(&profile, &archive).unwrap();
@@ -116,25 +121,18 @@ fn joint_snapshot_reopens_conflicts_unsaved_text_original_jpegs_and_prior_versio
     let copy = db.note(right.id()).unwrap();
     assert_eq!(copy.conflict_of(), Some(left.id()));
     assert_eq!(copy.frame(&db, &digest).unwrap(), Some(bytes));
-    assert!(
-        copy.export(&db, &tmp.path().join("offline.zip"))
-            .unwrap()
-            .is_empty()
-    );
+    let zip = tmp.path().join("offline.zip");
+    assert!(copy.export(&db, &zip).unwrap().is_empty());
     drop(db);
     let db = Database::open_current(&profile).unwrap();
     assert_eq!(db.search_notes("字幕").unwrap().matches.len(), 2);
-    assert_eq!(
-        fs::read(profile.root().unwrap().join("settings.toml")).unwrap(),
-        secret
-    );
+    let cfg = profile.root().unwrap().join("settings.toml");
+    assert_eq!(fs::read(cfg).unwrap(), secret);
 }
 
 #[test]
 fn repair_only_replenishes_current_identical_rows_and_never_rolls_back_an_edit() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     let edited = save(&mut db, "original");
     let kept = save(&mut db, "unchanged");
@@ -182,9 +180,7 @@ fn repair_only_replenishes_current_identical_rows_and_never_rolls_back_an_edit()
 
 #[test]
 fn conflicting_late_file_stops_the_whole_preflight_and_retry_reuses_identical_copies() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "first");
     save(&mut db, "second");
@@ -199,11 +195,11 @@ fn conflicting_late_file_stops_the_whole_preflight_and_retry_reuses_identical_co
     let late = preview_restore(&profile, &archive).unwrap();
     let destination = profile.works_dir().unwrap().join(last);
     fs::write(&destination, "edited outside the player").unwrap();
-    assert!(matches!(late.restore(&profile), Err(DbError::Stale)));
-    assert!(matches!(
-        preview_restore(&profile, &archive),
-        Err(DbError::Conflict)
-    ));
+    assert_eq!(late.restore(&profile).err(), Some(DbError::Stale));
+    assert_eq!(
+        preview_restore(&profile, &archive).err(),
+        Some(DbError::Conflict)
+    );
     assert!(!profile.root().unwrap().join("library.sqlite3").exists());
     assert_eq!(documents(&root).len(), 1);
     assert_eq!(
@@ -224,9 +220,7 @@ fn conflicting_late_file_stops_the_whole_preflight_and_retry_reuses_identical_co
 
 #[test]
 fn replaced_backup_database_or_original_and_late_journal_stop_before_any_copy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "protected");
     create(&db, &archive).unwrap();
@@ -240,50 +234,49 @@ fn replaced_backup_database_or_original_and_late_journal_stop_before_any_copy() 
         let detached = tmp.path().join(path.file_name().unwrap());
         fs::rename(path, &detached).unwrap();
         fs::copy(&detached, path).unwrap();
-        assert!(matches!(plan.restore(&profile), Err(DbError::Stale)));
+        assert_eq!(plan.restore(&profile).err(), Some(DbError::Stale));
         assert!(!profile.root().unwrap().join("works").exists());
     }
     let plan = preview_restore(&profile, &archive).unwrap();
     let journal = archive.join("library.sqlite3-journal");
     fs::write(&journal, "unfinished").unwrap();
-    assert!(matches!(plan.restore(&profile), Err(DbError::ReadOnly)));
+    assert_eq!(plan.restore(&profile).err(), Some(DbError::ReadOnly));
     assert_eq!(fs::read_to_string(&journal).unwrap(), "unfinished");
     assert!(!profile.root().unwrap().join("works").exists());
     fs::rename(journal, tmp.path().join("journal")).unwrap();
     fs::write(body, "truncated").unwrap();
-    assert!(matches!(
-        preview_restore(&profile, &archive),
-        Err(DbError::Corrupt)
-    ));
+    assert_eq!(
+        preview_restore(&profile, &archive).err(),
+        Some(DbError::Corrupt)
+    );
     assert!(!profile.root().unwrap().join("library.sqlite3").exists());
 }
 
 #[test]
 fn foreign_or_future_schema_never_supplies_files_to_a_new_profile() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "fixture");
     create(&db, &archive).unwrap();
     drop(db);
     displace(&profile, tmp.path());
     let other = Profile::open(&folder(tmp.path(), "other"), ProfileMode::Normal).unwrap();
-    assert!(matches!(
-        preview_restore(&other, &archive),
-        Err(DbError::Stale)
-    ));
+    assert_eq!(
+        preview_restore(&other, &archive).err(),
+        Some(DbError::Stale)
+    );
     assert!(!other.root().unwrap().join("works").exists());
     let sqlite = archive.join("library.sqlite3");
+    let sql = "ALTER TABLE records ADD COLUMN future INTEGER";
     rusqlite::Connection::open(&sqlite)
         .unwrap()
-        .execute_batch("ALTER TABLE records ADD COLUMN future INTEGER")
+        .execute_batch(sql)
         .unwrap();
     let before = fs::read(&sqlite).unwrap();
-    assert!(matches!(
-        preview_restore(&profile, &archive),
-        Err(DbError::Unsupported)
-    ));
+    assert_eq!(
+        preview_restore(&profile, &archive).err(),
+        Some(DbError::Unsupported)
+    );
     assert_eq!(fs::read(sqlite).unwrap(), before);
     assert!(!profile.root().unwrap().join("works").exists());
 }
@@ -292,9 +285,7 @@ fn foreign_or_future_schema_never_supplies_files_to_a_new_profile() {
 #[test]
 fn linked_or_replaced_work_directories_never_supply_an_original() {
     use std::os::unix::fs::symlink;
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "fixture");
     let original = profile
@@ -323,9 +314,7 @@ fn linked_or_replaced_work_directories_never_supply_an_original() {
 
 #[test]
 fn replacing_an_empty_repair_directory_invalidates_the_review() {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "still indexed");
     create(&db, &archive).unwrap();
@@ -337,14 +326,6 @@ fn replacing_an_empty_repair_directory_invalidates_the_review() {
     profile.works_dir().unwrap();
     assert_eq!(plan.repair(&db), Err(DbError::Stale));
     assert!(documents(&works).is_empty());
-}
-
-#[cfg(unix)]
-fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
-    let tmp = tempfile::tempdir().unwrap();
-    let archive = folder(tmp.path(), "snapshot");
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
-    (tmp, archive, profile)
 }
 
 #[cfg(unix)]
@@ -408,52 +389,46 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         export_selective(&src_db, &archive, none),
         Err(DbError::Invalid)
     );
-    let exported = export_selective(&src_db, &archive, BackupSections::default()).unwrap();
+    let all = BackupSections::default();
+    let exported = export_selective(&src_db, &archive, all).unwrap();
     assert!(exported.settings && exported.shortcuts && exported.bytes > 0);
     assert_eq!((exported.presets, exported.bookmarks), (1, 2));
-    assert!(export_selective(&src_db, &archive, BackupSections::default()).is_err());
-    assert_eq!(
-        preview_selective_sections(&archive).unwrap(),
-        BackupSections::default()
-    );
+    assert!(export_selective(&src_db, &archive, all).is_err());
+    assert_eq!(preview_selective_sections(&archive).unwrap(), all);
 
     let dst = Profile::open(&folder(tmp.path(), "dst"), ProfileMode::Normal).unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
-    let subset = BackupSections {
+    let pick = BackupSections {
         shortcuts: true,
         bookmarks: true,
         ..none
     };
-    let restored = restore_selective(&mut dst_db, &archive, subset).unwrap();
+    let restored = restore_selective(&mut dst_db, &archive, pick).unwrap();
     assert!(!restored.settings && restored.shortcuts);
     assert_eq!((restored.presets, restored.bookmarks), (0, 2));
     assert_eq!(
         Config::open(&dst).unwrap().preferences().secondary_sub_pos,
         0
     );
-    assert_eq!(
-        DeviceFile::keymap(&dst)
-            .unwrap()
-            .read::<SavedKeymap>()
-            .unwrap(),
-        Some(km)
-    );
+    let got_km = DeviceFile::keymap(&dst)
+        .unwrap()
+        .read::<SavedKeymap>()
+        .unwrap();
+    assert_eq!(got_km, Some(km));
     assert_eq!(
         dst_db.list_favorites().unwrap(),
-        vec!["file:///film/a.mkv", "file:///film/b.mkv"]
+        ["file:///film/a.mkv", "file:///film/b.mkv"]
     );
-    assert_eq!(
-        DeviceFile::presets(&dst)
-            .unwrap()
-            .read::<SavedPresets>()
-            .unwrap(),
-        None
-    );
+    let got_pr = DeviceFile::presets(&dst)
+        .unwrap()
+        .read::<SavedPresets>()
+        .unwrap();
+    assert_eq!(got_pr, None);
 
     drop(dst_db);
     let mut ro = Database::open_read_only(&dst).unwrap();
     assert_eq!(
-        restore_selective(&mut ro, &archive, BackupSections::default()),
+        restore_selective(&mut ro, &archive, all),
         Err(DbError::ReadOnly)
     );
     drop(ro);
@@ -464,7 +439,7 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
     fs::write(&tampered, serde_json::to_vec(&json).unwrap()).unwrap();
     let mut dst_db = Database::open_current(&dst).unwrap();
     assert_eq!(
-        restore_selective(&mut dst_db, &tampered, BackupSections::default()),
+        restore_selective(&mut dst_db, &tampered, all),
         Err(DbError::Corrupt)
     );
     assert_eq!(
@@ -477,12 +452,7 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
 fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
     use iris_data::backup::{BackupSections, export_selective, restore_selective};
     let tmp = tempfile::tempdir().unwrap();
-    let (src_dir, dst_dir, out_dir) = (
-        folder(tmp.path(), "s"),
-        folder(tmp.path(), "d"),
-        folder(tmp.path(), "o"),
-    );
-    let src = Profile::open(&src_dir, ProfileMode::Normal).unwrap();
+    let src = Profile::open(&folder(tmp.path(), "s"), ProfileMode::Normal).unwrap();
     let mut src_db = Database::open(&src).unwrap();
     let s = src_db.session_id();
     for i in 0..25 {
@@ -490,16 +460,19 @@ fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
             .set_favorite(s, &format!("file:///library/item_{i:02}.mkv"), true)
             .unwrap();
     }
-    let archive = out_dir.canonicalize().unwrap().join("favs.json");
-    let only_bookmarks = BackupSections {
+    let archive = folder(tmp.path(), "o")
+        .canonicalize()
+        .unwrap()
+        .join("favs.json");
+    let only_bm = BackupSections {
         settings: false,
         shortcuts: false,
         presets: false,
         bookmarks: true,
     };
-    export_selective(&src_db, &archive, only_bookmarks).unwrap();
+    export_selective(&src_db, &archive, only_bm).unwrap();
 
-    let dst = Profile::open(&dst_dir, ProfileMode::Normal).unwrap();
+    let dst = Profile::open(&folder(tmp.path(), "d"), ProfileMode::Normal).unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
     let ds = dst_db.session_id();
     for i in 0..5 {
@@ -509,23 +482,68 @@ fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
     }
     let rev_before = dst_db.revision().unwrap();
     assert_eq!(
-        restore_selective(&mut dst_db, &archive, only_bookmarks)
+        restore_selective(&mut dst_db, &archive, only_bm)
             .unwrap()
             .bookmarks,
         20
     );
+    assert_eq!(dst_db.revision().unwrap(), rev_before + 1);
+    assert_eq!(dst_db.list_favorites().unwrap().len(), 25);
     assert_eq!(
-        (
-            dst_db.revision().unwrap(),
-            dst_db.list_favorites().unwrap().len()
-        ),
-        (rev_before + 1, 25)
-    );
-    assert_eq!(
-        restore_selective(&mut dst_db, &archive, only_bookmarks)
+        restore_selective(&mut dst_db, &archive, only_bm)
             .unwrap()
             .bookmarks,
         0
     );
     assert_eq!(dst_db.revision().unwrap(), rev_before + 1);
+}
+
+#[test]
+fn selective_restore_fails_closed_before_writing_when_target_device_file_is_damaged() {
+    use iris_data::{
+        backup::{BackupSections, export_selective, restore_selective},
+        config::{Change, Config, DeviceFile, SavedKeymap, SavedPresets},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = Profile::open(&folder(tmp.path(), "src_fc"), ProfileMode::Normal).unwrap();
+    let mut cfg = Config::open(&src).unwrap();
+    cfg.commit(cfg.revision(), &[Change::SeekStep(12.0)])
+        .unwrap();
+    let mut km = DeviceFile::keymap(&src).unwrap();
+    let _ = km.read::<SavedKeymap>().unwrap();
+    km.commit(&SavedKeymap {
+        scheme: "mpv".into(),
+        payload: "{}".into(),
+    })
+    .unwrap();
+    let mut pr = DeviceFile::presets(&src).unwrap();
+    let _ = pr.read::<SavedPresets>().unwrap();
+    pr.commit(&SavedPresets {
+        payload: "{}".into(),
+    })
+    .unwrap();
+    let mut src_db = Database::open(&src).unwrap();
+    src_db
+        .set_favorite(src_db.session_id(), "file:///ok.mkv", true)
+        .unwrap();
+    let archive = folder(tmp.path(), "out_fc")
+        .canonicalize()
+        .unwrap()
+        .join("bundle.json");
+    let all = BackupSections::default();
+    export_selective(&src_db, &archive, all).unwrap();
+
+    let dst = Profile::open(&folder(tmp.path(), "dst_fc"), ProfileMode::Normal).unwrap();
+    let root = dst.root().unwrap().to_owned();
+    fs::write(root.join("presets.json"), b"{corrupt").unwrap();
+    let mut dst_db = Database::open(&dst).unwrap();
+    let rev0 = dst_db.revision().unwrap();
+    assert_eq!(
+        restore_selective(&mut dst_db, &archive, all),
+        Err(DbError::Corrupt)
+    );
+    assert!(!root.join("settings.toml").exists() && !root.join("keymap.json").exists());
+    assert_eq!(fs::read(root.join("presets.json")).unwrap(), b"{corrupt");
+    assert_eq!(dst_db.revision().unwrap(), rev0);
+    assert!(dst_db.list_favorites().unwrap().is_empty());
 }

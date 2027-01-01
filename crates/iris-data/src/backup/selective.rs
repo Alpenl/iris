@@ -37,8 +37,10 @@ impl Default for BackupSections {
 }
 
 impl BackupSections {
-    pub fn any(self) -> bool {
-        self.settings || self.shortcuts || self.presets || self.bookmarks
+    crate::getters! {
+        pub fn any(self) -> bool {
+            self.settings || self.shortcuts || self.presets || self.bookmarks
+        }
     }
 }
 
@@ -100,28 +102,26 @@ fn read_archive(path: &Path) -> Result<(Bundle, u64), DbError> {
     if fs_util::is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(DbError::Invalid);
     }
-    let bytes = fs_util::read_stamped_file_bounded(path, SELECTIVE_BACKUP_LIMIT)?
-        .ok_or(DbError::Invalid)?
-        .0;
+    let (bytes, _) = fs_util::read_stamped_file_bounded(path, SELECTIVE_BACKUP_LIMIT)?
+        .ok_or(DbError::Invalid)?;
     let size = bytes.len() as u64;
-    let archive: Archive =
+    let arch: Archive =
         bounded_json::decode_exact(&bytes, SELECTIVE_BACKUP_LIMIT).map_err(|_| DbError::Corrupt)?;
-    if archive.payload.version != BUNDLE_VERSION || archive.payload.digest()? != archive.digest {
-        return Err(DbError::Corrupt);
-    }
-    Ok((archive.payload, size))
+    (arch.payload.version == BUNDLE_VERSION && arch.payload.digest()? == arch.digest)
+        .then_some((arch.payload, size))
+        .ok_or(DbError::Corrupt)
 }
 
 fn validate_bookmarks(items: &[String]) -> Result<(), DbError> {
-    if items.len() > MAX_BOOKMARKS {
-        return Err(DbError::Limit);
-    }
+    (items.len() <= MAX_BOOKMARKS)
+        .then_some(())
+        .ok_or(DbError::Limit)?;
     let mut seen = BTreeSet::new();
     for uri in items {
-        let _ = favorite_key(uri)?;
-        if !seen.insert(uri.as_str()) {
-            return Err(DbError::Corrupt);
-        }
+        favorite_key(uri)?;
+        seen.insert(uri.as_str())
+            .then_some(())
+            .ok_or(DbError::Corrupt)?;
     }
     Ok(())
 }
@@ -131,25 +131,24 @@ fn read_validated<T: serde::de::DeserializeOwned + Serialize + 'static>(
     validate: impl FnOnce(&T) -> std::io::Result<()>,
 ) -> Result<Option<T>, DbError> {
     let saved = file.read::<T>()?;
-    if let Some(ref value) = saved {
-        validate(value)?;
+    if let Some(ref v) = saved {
+        validate(v)?;
     }
     Ok(saved)
 }
 
-fn commit_device_file<T: serde::de::DeserializeOwned + Serialize + 'static>(
+fn prepare_device_file<T: serde::de::DeserializeOwned + Serialize + 'static>(
     mut file: DeviceFile<'_>,
-    value: &T,
-) -> Result<(), DbError> {
+) -> Result<DeviceFile<'_>, DbError> {
     let _ = file.read::<T>()?;
-    file.commit(value)?;
-    Ok(())
+    Ok(file)
 }
 
-/// Inspect which sections are stored in a verified selective backup file.
-pub fn preview_selective_sections(source: &Path) -> Result<BackupSections, DbError> {
-    let (bundle, _) = read_archive(source)?;
-    Ok(bundle.sections())
+crate::getters! {
+    /// Inspect which sections are stored in a verified selective backup file.
+    pub fn preview_selective_sections(source: &Path) -> Result<BackupSections, DbError> {
+        Ok(read_archive(source)?.0.sections())
+    }
 }
 
 /// Export only the requested real sections into a brand-new external file.
@@ -217,23 +216,19 @@ pub fn export_selective(
 
 /// Restore only the intersection of `sections` and sections present in the
 /// verified archive. Fails closed before any write if any selected section
-/// is malformed or exceeds bounds.
+/// or destination file is malformed or exceeds bounds.
 pub fn restore_selective(
     db: &mut Database<'_>,
     source: &Path,
     sections: BackupSections,
 ) -> Result<SelectiveBackupReport, DbError> {
-    if !sections.any() {
-        return Err(DbError::Invalid);
-    }
-    let _ = db.writable_stamp()?;
+    sections.any().then_some(()).ok_or(DbError::Invalid)?;
+    db.writable_stamp()?;
     let (bundle, bytes) = read_archive(source)?;
-    let (settings, shortcuts, presets, bookmarks) = (
-        bundle.settings.filter(|_| sections.settings),
-        bundle.shortcuts.filter(|_| sections.shortcuts),
-        bundle.presets.filter(|_| sections.presets),
-        bundle.bookmarks.filter(|_| sections.bookmarks),
-    );
+    let settings = bundle.settings.filter(|_| sections.settings);
+    let shortcuts = bundle.shortcuts.filter(|_| sections.shortcuts);
+    let presets = bundle.presets.filter(|_| sections.presets);
+    let bookmarks = bundle.bookmarks.filter(|_| sections.bookmarks);
     if settings.is_none() && shortcuts.is_none() && presets.is_none() && bookmarks.is_none() {
         return Err(DbError::Invalid);
     }
@@ -243,21 +238,31 @@ pub fn restore_selective(
     check(presets.as_ref().map(SavedPresets::validate))?;
     bookmarks.as_deref().map(validate_bookmarks).transpose()?;
 
-    let (profile, session) = (db.profile(), db.session_id());
+    let (p, session) = (db.profile(), db.session_id());
+    let mut cfg = settings.as_ref().map(|_| Config::open(p)).transpose()?;
+    let mut km_file = shortcuts
+        .as_ref()
+        .map(|_| prepare_device_file::<SavedKeymap>(DeviceFile::keymap(p)?))
+        .transpose()?;
+    let mut pr_file = presets
+        .as_ref()
+        .map(|_| prepare_device_file::<SavedPresets>(DeviceFile::presets(p)?))
+        .transpose()?;
+
     let mut report = SelectiveBackupReport {
         bytes,
         ..Default::default()
     };
-    if let Some(ref prefs) = settings {
-        Config::open(profile)?.replace_all(prefs)?;
+    if let (Some(prefs), Some(c)) = (&settings, &mut cfg) {
+        c.replace_all(prefs)?;
         report.settings = true;
     }
-    if let Some(ref map) = shortcuts {
-        commit_device_file(DeviceFile::keymap(profile)?, map)?;
+    if let (Some(map), Some(f)) = (&shortcuts, &mut km_file) {
+        f.commit(map)?;
         report.shortcuts = true;
     }
-    if let Some(ref list) = presets {
-        commit_device_file(DeviceFile::presets(profile)?, list)?;
+    if let (Some(list), Some(f)) = (&presets, &mut pr_file) {
+        f.commit(list)?;
         report.presets = 1;
     }
     if let Some(ref items) = bookmarks {

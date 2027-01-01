@@ -49,7 +49,7 @@ impl Editor {
                 self.step(w, cx, |d| d.go(m, shift));
             }
             "up" | "down" if lines => {
-                let down = key == "down";
+                let (down, rows) = (key == "down", if key == "down" { 1 } else { -1 });
                 if main && alt {
                     self.add_caret(down, w, cx);
                 } else if alt && shift {
@@ -57,10 +57,9 @@ impl Editor {
                 } else if alt {
                     self.edit(w, cx, |m| m.move_lines(down));
                 } else if main && mac {
-                    let m = if down { Motion::End } else { Motion::Start };
-                    self.step(w, cx, |d| d.go(m, shift));
+                    let mv = if down { Motion::End } else { Motion::Start };
+                    self.step(w, cx, |d| d.go(mv, shift));
                 } else {
-                    let rows = if down { 1 } else { -1 };
                     self.put(shift, w, cx, |e, s, w| e.vertical(s, rows, w));
                 }
             }
@@ -69,19 +68,15 @@ impl Editor {
                 let p = self
                     .frame
                     .as_ref()
-                    .map_or(1, |f| (f.bounds.size.height / lh) as isize - 2);
-                let rows = if key == "pagedown" {
-                    p.max(1)
-                } else {
-                    -p.max(1)
-                };
+                    .map_or(1, |f| (f.bounds.size.height / lh) as isize - 2)
+                    .max(1);
+                let rows = if key == "pagedown" { p } else { -p };
                 self.put(shift, w, cx, |e, s, w| e.vertical(s, rows, w));
             }
             "backspace" | "delete" if mac && main => {
                 let end = key == "delete";
-                let ts: Vec<_> = self
-                    .model
-                    .selections
+                let sels = &self.model.selections;
+                let ts: Vec<_> = sels
                     .iter()
                     .map(|s| (s.head, self.row_edge(s.head, end, w)))
                     .collect();

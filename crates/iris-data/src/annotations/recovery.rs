@@ -55,12 +55,9 @@ impl Original {
         })
     }
 
-    pub fn markdown(&self) -> &str {
-        &self.text
-    }
-
-    pub fn available(&self) -> bool {
-        self.available
+    crate::getters! {
+        pub fn markdown(&self) -> &str { &self.text }
+        pub fn available(&self) -> bool { self.available }
     }
 
     /// A concurrent confirmation must fail closed, even when the other draft

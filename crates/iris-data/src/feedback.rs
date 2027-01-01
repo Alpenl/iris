@@ -38,10 +38,9 @@ pub struct Revision {
 }
 
 impl Revision {
-    /// Order notifications within this profile session only. A generation
-    /// alone is not a comparison token for a replace or a restore.
-    pub fn generation(self) -> u64 {
-        self.generation
+    crate::getters! {
+        /// Order notifications within this profile session only.
+        pub fn generation(self) -> u64 { self.generation }
     }
 }
 
@@ -51,11 +50,9 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn text(&self) -> Option<&str> {
-        self.author.as_deref()
-    }
-    pub fn revision(&self) -> Revision {
-        self.revision
+    crate::getters! {
+        pub fn text(&self) -> Option<&str> { self.author.as_deref() }
+        pub fn revision(&self) -> Revision { self.revision }
     }
 }
 
@@ -93,15 +90,13 @@ pub fn load(db: &Database<'_>, profile: u64, session: u64) -> Result<Draft, DbEr
         }
     };
     FileStamp::verify(&db.profile().checked_file(FILE)?, stamp.as_ref())?;
-    Ok(Draft {
-        revision: Revision {
-            profile,
-            session,
-            generation,
-            stamp,
-        },
-        author,
-    })
+    let revision = Revision {
+        profile,
+        session,
+        generation,
+        stamp,
+    };
+    Ok(Draft { revision, author })
 }
 
 /// A deletion publishes a new revision without any text, preventing a
@@ -204,10 +199,19 @@ fn archive(text: &str, screenshot: &[u8]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::{Profile, ProfileMode};
+    use std::{fs, io::Read};
     use tempfile::TempDir;
 
     fn read(db: &Database<'_>) -> Draft {
         load(db, db.profile_id(), db.session_id()).unwrap()
+    }
+
+    fn load_err(db: &Database<'_>) -> Option<DbError> {
+        load(db, db.profile_id(), db.session_id()).err()
+    }
+
+    fn rep_err(db: &mut Database<'_>, rev: Revision, text: Option<&str>) -> Option<DbError> {
+        replace(db, rev, text, || true).err()
     }
 
     #[test]
@@ -218,28 +222,22 @@ mod tests {
         let first = read(&db).revision();
         let saved = replace(&mut db, first, Some("用户选择保存的草稿"), || true).unwrap();
         assert_eq!(read(&db).text(), saved.text());
-        assert!(matches!(
-            replace(&mut db, first, None, || true),
-            Err(DbError::Conflict)
-        ));
+        assert_eq!(rep_err(&mut db, first, None), Some(DbError::Conflict));
         let prior = saved.revision();
         drop(db);
         drop(profile);
         let profile = Profile::open(dir.path(), ProfileMode::Normal).unwrap();
         let mut db = Database::open(&profile).unwrap();
-        assert!(matches!(
-            replace(&mut db, prior, None, || true),
-            Err(DbError::Stale)
-        ));
+        assert_eq!(rep_err(&mut db, prior, None), Some(DbError::Stale));
         let current = read(&db);
         assert_eq!(current.text(), Some("用户选择保存的草稿"));
         let empty = replace(&mut db, current.revision(), None, || true).unwrap();
-        assert!(empty.text().is_none());
-        assert!(read(&db).text().is_none());
-        assert!(matches!(
-            replace(&mut db, current.revision(), Some("过期"), || true),
-            Err(DbError::Conflict)
-        ));
+        assert!(empty.text().is_none() && read(&db).text().is_none());
+        let old_rev = current.revision();
+        assert_eq!(
+            rep_err(&mut db, old_rev, Some("过期")),
+            Some(DbError::Conflict)
+        );
     }
 
     #[test]
@@ -252,16 +250,14 @@ mod tests {
             .unwrap()
             .revision();
         let mut calls = 0;
-        assert!(
-            replace(&mut db, old, Some("替换"), || {
-                calls += 1;
-                calls < 2
-            })
-            .is_err()
-        );
+        let step = || {
+            calls += 1;
+            calls < 2
+        };
+        assert!(replace(&mut db, old, Some("替换"), step).is_err());
         assert!(calls >= 2);
         for text in ["", "内容\n含摘要", &"字".repeat(4001)] {
-            assert!(replace(&mut db, old, Some(text), || true).is_err());
+            assert!(rep_err(&mut db, old, Some(text)).is_some());
         }
         assert_eq!(read(&db).text(), Some("原文"));
         assert!(load(&db, db.profile_id(), db.session_id() + 1).is_err());
@@ -269,12 +265,11 @@ mod tests {
 
     #[test]
     fn a_foreign_or_malformed_draft_never_becomes_an_overwrite_baseline() {
-        use std::fs;
         let dir = TempDir::new().unwrap();
         let profile = Profile::open(dir.path(), ProfileMode::Normal).unwrap();
         let mut db = Database::open(&profile).unwrap();
         let empty = read(&db).revision();
-        let revision = replace(&mut db, empty, Some("原文"), || true)
+        let rev = replace(&mut db, empty, Some("原文"), || true)
             .unwrap()
             .revision();
         let path = profile.checked_file(FILE).unwrap();
@@ -286,18 +281,12 @@ mod tests {
         };
         let bytes = bounded_json::encode(&foreign, MAX_DRAFT_BYTES).unwrap();
         fs::write(&path, &bytes).unwrap();
-        assert!(matches!(
-            load(&db, db.profile_id(), db.session_id()),
-            Err(DbError::Stale)
-        ));
-        assert!(replace(&mut db, revision, None, || true).is_err());
+        assert_eq!(load_err(&db), Some(DbError::Stale));
+        assert!(rep_err(&mut db, rev, None).is_some());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::write(&path, b"{invalid").unwrap();
-        assert!(matches!(
-            load(&db, db.profile_id(), db.session_id()),
-            Err(DbError::Corrupt)
-        ));
-        assert!(replace(&mut db, revision, Some("过期写入"), || true).is_err());
+        assert_eq!(load_err(&db), Some(DbError::Corrupt));
+        assert!(rep_err(&mut db, rev, Some("过期写入")).is_some());
         assert_eq!(fs::read(path).unwrap(), b"{invalid");
     }
 
@@ -310,31 +299,30 @@ mod tests {
 
     #[test]
     fn a_published_zip_contains_exactly_the_reviewed_files_and_no_source_names() {
-        use std::{fs, io::Read};
         let destination = TempDir::new().unwrap();
         let text = "  测试内容 🎬  \n\n本机错误摘要\nplayer open 1\n";
         export(destination.path(), text, Some(PIXEL), || true).unwrap();
         let target = destination.path().join("iris-feedback.zip");
         let mut zip = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
         assert_eq!(zip.len(), 2);
-        for (name, expected) in [
+        for (name, exp) in [
             ("iris-feedback.txt", text.as_bytes()),
             ("screenshot.png", PIXEL),
         ] {
             let entry = zip.by_name(name).unwrap();
             assert_eq!(entry.compression(), CompressionMethod::Stored);
-            assert_eq!(entry.size(), expected.len() as u64);
+            assert_eq!(entry.size(), exp.len() as u64);
             let mut body = Vec::new();
             entry
-                .take((expected.len() + 1) as u64)
+                .take((exp.len() + 1) as u64)
                 .read_to_end(&mut body)
                 .unwrap();
-            assert_eq!(body, expected);
+            assert_eq!(body, exp);
         }
         drop(zip);
         let before = fs::read(&target).unwrap();
-        let error = export(destination.path(), "其他窗口", Some(PIXEL), || true).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        let err = export(destination.path(), "其他窗口", Some(PIXEL), || true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(before, fs::read(target).unwrap());
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
     }
@@ -344,28 +332,26 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut excess = PIXEL.to_vec();
         excess.resize(SCREENSHOT_BYTES + 1, 0);
-        for picture in [excess.as_slice(), b"synthetic", b""] {
-            let error =
-                export(dir.path(), "仅随确认的截图导出", Some(picture), || true).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        for pic in [excess.as_slice(), b"synthetic", b""] {
+            let err = export(dir.path(), "仅随确认的截图导出", Some(pic), || {
+                true
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn cancel_or_a_new_owner_after_staging_never_publishes_our_bytes() {
-        use std::fs;
-        for screenshot in [None, Some(PIXEL)] {
-            let file = if screenshot.is_some() {
-                "iris-feedback.zip"
-            } else {
-                "iris-feedback.txt"
-            };
+        for (shot, file) in [
+            (None, "iris-feedback.txt"),
+            (Some(PIXEL), "iris-feedback.zip"),
+        ] {
             for cancel in [true, false] {
                 let dir = TempDir::new().unwrap();
-                let target = dir.path().join(file);
-                let mut staged = false;
-                let error = export(dir.path(), "等待发布的文字", screenshot, || {
+                let (target, mut staged) = (dir.path().join(file), false);
+                let err = export(dir.path(), "等待发布的文字", shot, || {
                     if !staged && fs::read_dir(dir.path()).unwrap().next().is_some() {
                         staged = true;
                         assert!(!target.exists());
@@ -379,10 +365,10 @@ mod tests {
                 .unwrap_err();
                 assert!(staged);
                 if cancel {
-                    assert_eq!(error.kind(), ErrorKind::Interrupted);
+                    assert_eq!(err.kind(), ErrorKind::Interrupted);
                     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
                 } else {
-                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
                     assert_eq!(fs::read(target).unwrap(), b"other publisher");
                     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
                 }

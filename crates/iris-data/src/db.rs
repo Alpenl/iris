@@ -116,27 +116,55 @@ pub struct Database<'p> {
 }
 
 impl<'p> Database<'p> {
-    /// Existing data must pass a read-only inspection before any write.
-    pub fn open(profile: &'p Profile) -> Result<Self, DbError> {
-        files::open(profile, None, || Ok(()))
-    }
-
-    /// Reopen a known current profile. Neither recreate a missing database
-    /// nor migrate a different schema while resuming an explicit session.
-    pub fn open_current(profile: &'p Profile) -> Result<Self, DbError> {
-        files::existing(profile, false)
-    }
-
-    /// Hold the same exclusive lease as a writer but deny SQLite writes,
-    /// file creation and schema migration. Useful for offline diagnostics.
-    pub fn open_read_only(profile: &'p Profile) -> Result<Self, DbError> {
-        files::existing(profile, true)
-    }
-
-    /// Restore only into an absent database of the same profile. Never
-    /// overwrite an edited database, even when its contents are unreadable.
-    pub fn restore(profile: &'p Profile, source: &Path) -> Result<Self, DbError> {
-        Self::restore_checked(profile, source, || Ok(()))
+    crate::getters! {
+        /// Existing data must pass a read-only inspection before any write.
+        pub fn open(profile: &'p Profile) -> Result<Self, DbError> { files::open(profile, None, || Ok(())) }
+        /// Reopen a known current profile. Neither recreate a missing database
+        /// nor migrate a different schema while resuming an explicit session.
+        pub fn open_current(profile: &'p Profile) -> Result<Self, DbError> { files::existing(profile, false) }
+        /// Hold the same exclusive lease as a writer but deny SQLite writes,
+        /// file creation and schema migration. Useful for offline diagnostics.
+        pub fn open_read_only(profile: &'p Profile) -> Result<Self, DbError> { files::existing(profile, true) }
+        /// Restore only into an absent database of the same profile. Never
+        /// overwrite an edited database, even when its contents are unreadable.
+        pub fn restore(profile: &'p Profile, source: &Path) -> Result<Self, DbError> {
+            Self::restore_checked(profile, source, || Ok(()))
+        }
+        /// Publish a verified SQLite-only backup to a new absolute path outside
+        /// the active profile. Returns the revision captured in the snapshot.
+        pub fn backup(&self, destination: &Path) -> Result<u64, DbError> {
+            self.backup_checked(destination, || Ok(()))
+        }
+        pub fn profile(&self) -> &'p Profile { self.lease.profile }
+        pub fn profile_id(&self) -> u64 { self.profile().id() }
+        pub fn session_id(&self) -> u64 { self.profile().session_id() }
+        pub(crate) fn conn_for_read(&self) -> &Connection { &self.conn }
+        fn check(&self) -> Result<(), DbError> { self.lease.check(self.stamp.as_ref().ok_or(DbError::Stale)?) }
+        pub(crate) fn check_live(&self) -> Result<(), DbError> { self.check() }
+        /// A literal case-sensitive prefix. A complete list exceeding the
+        /// batch budget fails explicitly so it cannot be mistaken for EOF.
+        pub fn list(&self, collection: Collection, prefix: &str) -> Result<Vec<(String, Record)>, DbError> {
+            self.scan(collection, prefix, None, None)
+        }
+        /// Each touched record gets the returned revision. A previous session
+        /// cannot update a reopened profile, even when key revisions still match.
+        pub fn commit(&mut self, session: u64, changes: &[Change<'_>]) -> Result<u64, DbError> {
+            self.commit_checked(session, changes, || Ok(()))
+        }
+        /// Delete saved playback progress (`progress/`), preserving folder skips
+        /// and viewer reading bookmarks in `Collection::Progress`.
+        pub fn clear_progress(&mut self, session: u64) -> Result<usize, DbError> {
+            self.delete_prefix(session, Collection::Progress, "progress/")
+        }
+        /// Delete saved recent items (`recent/`) in `Collection::Queue`,
+        /// preserving playlists, downloads, and selection state.
+        pub fn clear_recent(&mut self, session: u64) -> Result<usize, DbError> {
+            self.delete_prefix(session, Collection::Queue, "recent/")
+        }
+        /// Check whether a media URI or absolute path is bookmarked as a favorite.
+        pub fn is_favorite(&self, uri: &str) -> Result<bool, DbError> {
+            Ok(self.get(Collection::Library, &favorite_key(uri)?)?.is_some())
+        }
     }
 
     pub(crate) fn restore_checked(
@@ -145,12 +173,6 @@ impl<'p> Database<'p> {
         validate: impl Fn() -> Result<(), DbError>,
     ) -> Result<Self, DbError> {
         files::open(profile, Some(source), validate)
-    }
-
-    /// Publish a verified SQLite-only backup to a new absolute path outside
-    /// the active profile. Returns the revision captured in the snapshot.
-    pub fn backup(&self, destination: &Path) -> Result<u64, DbError> {
-        self.backup_checked(destination, || Ok(()))
     }
 
     pub(crate) fn backup_checked(
@@ -175,35 +197,9 @@ impl<'p> Database<'p> {
         self.check()
     }
 
-    pub fn profile(&self) -> &'p Profile {
-        self.lease.profile
-    }
-
-    pub fn profile_id(&self) -> u64 {
-        self.profile().id()
-    }
-
-    pub fn session_id(&self) -> u64 {
-        self.profile().session_id()
-    }
-
-    fn check(&self) -> Result<(), DbError> {
-        self.lease.check(self.stamp.as_ref().ok_or(DbError::Stale)?)
-    }
-
-    pub(crate) fn check_live(&self) -> Result<(), DbError> {
-        self.check()
-    }
-
-    pub(crate) fn conn_for_read(&self) -> &Connection {
-        &self.conn
-    }
-
     pub(crate) fn writable_stamp(&self) -> Result<FileStamp, DbError> {
         self.check()?;
-        if self.read_only {
-            return Err(DbError::ReadOnly);
-        }
+        (!self.read_only).then_some(()).ok_or(DbError::ReadOnly)?;
         self.stamp.ok_or(DbError::Stale)
     }
 
@@ -215,9 +211,9 @@ impl<'p> Database<'p> {
     pub fn get(&self, collection: Collection, key: &str) -> Result<Option<Record>, DbError> {
         check_key(key)?;
         self.check()?;
-        let row: Option<(i64, Vec<u8>)> = self
-            .conn
-            .prepare_cached("SELECT revision, value FROM records WHERE collection=?1 AND key=?2")?
+        let sql = "SELECT revision, value FROM records WHERE collection=?1 AND key=?2";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let row = stmt
             .query_row(params![collection as i64, key], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
@@ -231,16 +227,6 @@ impl<'p> Database<'p> {
         .transpose()
     }
 
-    /// A literal case-sensitive prefix. A complete list exceeding the
-    /// batch budget fails explicitly so it cannot be mistaken for EOF.
-    pub fn list(
-        &self,
-        collection: Collection,
-        prefix: &str,
-    ) -> Result<Vec<(String, Record)>, DbError> {
-        self.scan(collection, prefix, None, None)
-    }
-
     /// Continue after the last key until the page is empty. A byte-limited
     /// page can be shorter than the requested number of rows.
     pub fn list_page(
@@ -250,9 +236,10 @@ impl<'p> Database<'p> {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, Record)>, DbError> {
-        if !(1..=PAGE_ROWS).contains(&limit) {
-            return Err(DbError::Limit);
-        }
+        (1..=PAGE_ROWS)
+            .contains(&limit)
+            .then_some(())
+            .ok_or(DbError::Limit)?;
         self.scan(collection, prefix, after, Some(limit))
     }
 
@@ -341,13 +328,10 @@ impl<'p> Database<'p> {
     }
 
     fn check_writable(&self, session: u64) -> Result<(), DbError> {
-        if session != self.session_id() {
-            return Err(DbError::Stale);
-        }
-        if self.read_only {
-            return Err(DbError::ReadOnly);
-        }
-        Ok(())
+        (session == self.session_id())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        (!self.read_only).then_some(()).ok_or(DbError::ReadOnly)
     }
 
     /// Execute one write transaction under the profile publisher guard and
@@ -381,12 +365,6 @@ impl<'p> Database<'p> {
         result.map(|(value, _)| value)
     }
 
-    /// Each touched record gets the returned revision. A previous session
-    /// cannot update a reopened profile, even when key revisions still match.
-    pub fn commit(&mut self, session: u64, changes: &[Change<'_>]) -> Result<u64, DbError> {
-        self.commit_checked(session, changes, || Ok(()))
-    }
-
     /// Same session and compare-and-swap checks as [`Self::commit`].
     /// Run a final, nonblocking authorization check inside the SQLite
     /// transaction immediately before commit. Failure rolls back every
@@ -397,18 +375,15 @@ impl<'p> Database<'p> {
         changes: &[Change<'_>],
         preflight: impl FnOnce() -> Result<(), DbError>,
     ) -> Result<u64, DbError> {
-        if session != self.session_id() {
-            return Err(DbError::Stale);
-        }
+        (session == self.session_id())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
         validate(changes)?;
         self.mutate_tx(session, |conn, profile, check| {
-            Ok((
-                schema::commit(conn, profile, changes, || {
-                    preflight()?;
-                    check()
-                })?,
-                true,
-            ))
+            let rev = schema::commit(conn, profile, changes, || {
+                preflight().and_then(|()| check())
+            })?;
+            Ok((rev, true))
         })
     }
 
@@ -449,18 +424,6 @@ impl<'p> Database<'p> {
         })
     }
 
-    /// Delete saved playback progress (`progress/`), preserving folder skips
-    /// and viewer reading bookmarks in `Collection::Progress`.
-    pub fn clear_progress(&mut self, session: u64) -> Result<usize, DbError> {
-        self.delete_prefix(session, Collection::Progress, "progress/")
-    }
-
-    /// Delete saved recent items (`recent/`) in `Collection::Queue`,
-    /// preserving playlists, downloads, and selection state.
-    pub fn clear_recent(&mut self, session: u64) -> Result<usize, DbError> {
-        self.delete_prefix(session, Collection::Queue, "recent/")
-    }
-
     /// Put a local file at the head of the recent list. The key orders by time
     /// and ends in the media identity, which finds its `progress/` record.
     pub fn touch_recent(
@@ -470,15 +433,15 @@ impl<'p> Database<'p> {
         path: &str,
         now_ms: u64,
     ) -> Result<(), DbError> {
-        self.mutate_tx(session, |conn, profile, check_identity| {
-            schema::touch_recent_tx(
-                conn,
-                profile,
-                media,
-                path.as_bytes(),
-                now_ms,
-                check_identity,
-            )?;
+        self.check_writable(session)?;
+        if media.is_empty() || path.is_empty() || media.contains('\0') || path.contains('\0') {
+            return Err(DbError::Invalid);
+        }
+        if 28 + media.len() > 4096 || path.len() > RECORD_BYTES {
+            return Err(DbError::Limit);
+        }
+        self.mutate_tx(session, |conn, profile, check| {
+            schema::touch_recent_tx(conn, profile, media, path.as_bytes(), now_ms, check)?;
             Ok(((), true))
         })
     }
@@ -564,12 +527,6 @@ impl<'p> Database<'p> {
         })
     }
 
-    /// Check whether a media URI or absolute path is bookmarked as a favorite.
-    pub fn is_favorite(&self, uri: &str) -> Result<bool, DbError> {
-        let key = favorite_key(uri)?;
-        Ok(self.get(Collection::Library, &key)?.is_some())
-    }
-
     /// List all bookmarked favorite URIs/paths in ascending key order.
     pub fn list_favorites(&self) -> Result<Vec<String>, DbError> {
         let mut out = Vec::new();
@@ -615,18 +572,11 @@ impl<'p> Database<'p> {
             .map(|u| favorite_key(u))
             .collect::<Result<_, _>>()?;
         if keys.is_empty() {
-            self.check()?;
-            return Ok(0);
+            return self.check().map(|()| 0);
         }
+        let col = Collection::Library as i64;
         self.mutate_tx(session, |conn, profile, check| {
-            let n = schema::insert_absent_tx(
-                conn,
-                profile,
-                Collection::Library as i64,
-                &keys,
-                b"1",
-                check,
-            )?;
+            let n = schema::insert_absent_tx(conn, profile, col, &keys, b"1", check)?;
             Ok((n, n > 0))
         })
     }
@@ -637,22 +587,29 @@ pub(crate) fn favorite_key(uri: &str) -> Result<String, DbError> {
         return Err(DbError::Invalid);
     }
     let key = format!("{FAVORITE_PREFIX}{uri}");
-    check_key(&key)?;
-    Ok(key)
+    check_key(&key).map(|()| key)
 }
 
-pub(crate) fn check_snapshot(path: &Path, stamp: FileStamp) -> Result<(), DbError> {
-    files::reject_sidecars(path)?;
-    FileStamp::verify(path, Some(&stamp)).map_err(|_| DbError::Stale)
+crate::getters! {
+    pub(crate) fn sql_int(value: u64) -> Result<i64, DbError> {
+        i64::try_from(value).map_err(|_| DbError::Limit)
+    }
+    pub(crate) fn from_sql_int(value: i64) -> Result<u64, DbError> {
+        u64::try_from(value).map_err(|_| DbError::Corrupt)
+    }
+    pub(crate) fn check_snapshot(path: &Path, stamp: FileStamp) -> Result<(), DbError> {
+        files::reject_sidecars(path)?;
+        FileStamp::verify(path, Some(&stamp)).map_err(|_| DbError::Stale)
+    }
 }
 
 pub(crate) fn require_absent(profile: &Profile) -> Result<(), DbError> {
     let path = profile.checked_file(FILE)?;
     files::reject_sidecars(&path)?;
-    if FileStamp::read(&path)?.is_some() {
-        return Err(DbError::Conflict);
-    }
-    Ok(())
+    FileStamp::read(&path)?
+        .is_none()
+        .then_some(())
+        .ok_or(DbError::Conflict)
 }
 
 // A backup is never opened as a second writable profile. Apply the same
@@ -673,28 +630,21 @@ fn visit_works(
     conn: &Connection,
     mut visit: impl FnMut(Collection, &str, Record) -> Result<(), DbError>,
 ) -> Result<(), DbError> {
-    let mut query =
-        conn.prepare("SELECT key,revision,value FROM records WHERE collection=?1 ORDER BY key")?;
+    let mut query = conn.prepare_cached(
+        "SELECT key,revision,value FROM records WHERE collection=?1 ORDER BY key",
+    )?;
     for collection in [Collection::Notes, Collection::NoteDrafts] {
         let mut rows = query.query([collection as i64])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0).map_err(|_| DbError::Corrupt)?;
+            let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
             let record = Record {
                 revision: from_sql_int(row.get(1)?)?,
                 value: row.get(2)?,
             };
-            visit(collection, &key, record)?;
+            visit(collection, key, record)?;
         }
     }
     Ok(())
-}
-
-fn sql_int(value: u64) -> Result<i64, DbError> {
-    i64::try_from(value).map_err(|_| DbError::Limit)
-}
-
-pub(crate) fn from_sql_int(value: i64) -> Result<u64, DbError> {
-    u64::try_from(value).map_err(|_| DbError::Corrupt)
 }
 
 fn check_key(key: &str) -> Result<(), DbError> {
@@ -705,6 +655,51 @@ fn check_key(key: &str) -> Result<(), DbError> {
         return Err(DbError::Limit);
     }
     Ok(())
+}
+
+pub(crate) fn json_u64(b: &[u8]) -> Option<(u64, &[u8])> {
+    let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if n == 0 || (n > 1 && b[0] == b'0') {
+        return None;
+    }
+    let mut v = 0u64;
+    for &d in &b[..n] {
+        v = v.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    Some((v, &b[n..]))
+}
+
+pub(crate) fn json_plain_str(b: &[u8]) -> Option<(&str, &[u8])> {
+    let rest = b.strip_prefix(b"\"")?;
+    let q = rest.iter().position(|&c| c == b'"')?;
+    (!rest[..q].iter().any(|&c| c == b'\\' || c < 0x20))
+        .then(|| std::str::from_utf8(&rest[..q]).ok())
+        .flatten()
+        .map(|s| (s, &rest[q + 1..]))
+}
+
+pub(crate) fn json_bool(b: &[u8]) -> Option<(bool, &[u8])> {
+    b.strip_prefix(b"true")
+        .map(|r| (true, r))
+        .or_else(|| b.strip_prefix(b"false").map(|r| (false, r)))
+}
+
+pub(crate) fn json_u8_array<const N: usize>(mut b: &[u8]) -> Option<([u8; N], &[u8])> {
+    b = b.strip_prefix(b"[")?;
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let (mut v, mut n) = (0u16, 0usize);
+        while let Some(&c @ b'0'..=b'9') = b.get(n) {
+            v = v * 10 + u16::from(c - b'0');
+            n += 1;
+        }
+        if n == 0 || (n > 1 && b[0] == b'0') || v > 255 {
+            return None;
+        }
+        *slot = v as u8;
+        b = b[n..].strip_prefix(if i + 1 < N { b"," } else { b"]" })?;
+    }
+    Some((out, b))
 }
 
 fn validate(changes: &[Change<'_>]) -> Result<(), DbError> {

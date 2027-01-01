@@ -35,23 +35,39 @@ const JSON_LIMIT: usize = 2 << 20; // 256 KiB Markdown, including worst-case JSO
 pub(crate) const IMAGE_LIMIT: usize = 4 << 20;
 pub(crate) const FRAME_BUDGET: usize = 128 << 20;
 
-fn has_frame_ref(markdown: &str, digest: &str) -> bool {
-    References::read(markdown)
-        .frames()
-        .any(|name| name == digest)
+crate::getters! {
+    fn has_frame_ref(markdown: &str, digest: &str) -> bool {
+        References::read(markdown).frames().any(|n| n == digest)
+    }
+    fn change<'a>(collection: Collection, key: &'a str, expected: Option<u64>, value: &'a [u8]) -> Change<'a> {
+        Change { collection, key, expected, value }
+    }
+    fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+        bounded_json::encode(value, JSON_LIMIT).map_err(|_| DbError::Limit)
+    }
+    pub(crate) fn mark_key(media: MediaKey) -> String {
+        format!("{}.{}", media.content.0, media.revision.0)
+    }
+    pub(crate) fn sha(bytes: &[u8]) -> String {
+        hex_encode(digest::digest(&digest::SHA256, bytes).as_ref())
+    }
+    pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
+        decode_frame(expected, bytes).map(drop)
+    }
+    fn valid_caret(body: &str, pos: usize) -> bool {
+        body.is_char_boundary(pos) && !(body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
+    }
 }
 
-fn change<'a>(
-    collection: Collection,
-    key: &'a str,
-    expected: Option<u64>,
-    value: &'a [u8],
-) -> Change<'a> {
-    Change {
-        collection,
-        key,
-        expected,
-        value,
+fn decode_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+    bounded_json::decode_exact(bytes, JSON_LIMIT).map_err(|_| DbError::Corrupt)
+}
+
+fn write_hex_bytes(src: &[u8], out: &mut [u8]) {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in src.iter().enumerate() {
+        out[2 * i] = LUT[(b >> 4) as usize];
+        out[2 * i + 1] = LUT[(b & 0x0f) as usize];
     }
 }
 
@@ -70,7 +86,7 @@ fn decode_picture(
     card: &Card,
     digest: &str,
 ) -> Result<Option<image::RgbaImage>> {
-    Ok(read_frame(&works(db)?, card, digest)?.map(|frame| frame.pixels.into_rgba8()))
+    Ok(read_frame(&db.profile().works_dir()?, card, digest)?.map(|(_, p)| p.into_rgba8()))
 }
 
 fn load_open_checkpoint(
@@ -83,7 +99,7 @@ fn load_open_checkpoint(
         .get(Collection::NoteDrafts, &key)?
         .filter(|r| r.revision == expected_rev)
         .ok_or(DbError::Conflict)?;
-    match Checkpoint::read(db, &key, &row)? {
+    match Checkpoint::checked_bytes(db.profile_id(), &key, &row.value)? {
         Checkpoint::Open {
             card, base, text, ..
         } => Ok((card, base, text)),
@@ -92,7 +108,7 @@ fn load_open_checkpoint(
 }
 
 fn verify_note_card(db: &Database<'_>, key: &str, card: &Card, row: &Record) -> Result<Document> {
-    let doc = Document::read(db, key, row)?;
+    let doc = Document::checked_bytes(db.profile_id(), key, &row.value)?;
     if doc.card != *card {
         return Err(DbError::Conflict);
     }
@@ -100,11 +116,30 @@ fn verify_note_card(db: &Database<'_>, key: &str, card: &Card, row: &Record) -> 
     Ok(doc)
 }
 
-fn decode_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
-    bounded_json::decode_exact(bytes, JSON_LIMIT).map_err(|_| DbError::Corrupt)
+fn fast_decode_marks(revision: u64, bytes: &[u8]) -> Option<(PhotoMarks, [u64; 3])> {
+    use crate::db::{json_bool, json_plain_str, json_u64};
+    let (r, rest) = json_u64(bytes.strip_prefix(b"{\"rating\":")?)?;
+    let rest = rest.strip_prefix(b",\"color\":")?;
+    let (color, rest) = if let Some(after) = rest.strip_prefix(b"null") {
+        (None, after)
+    } else {
+        let (label, after) = json_plain_str(rest)?;
+        (Some(ColorLabel::parse(label)?), after)
+    };
+    let (rejected, rest) = json_bool(rest.strip_prefix(b",\"rejected\":")?)?;
+    let (v0, rest) = json_u64(rest.strip_prefix(b",\"versions\":[")?)?;
+    let (v1, rest) = json_u64(rest.strip_prefix(b",")?)?;
+    let (v2, rest) = json_u64(rest.strip_prefix(b",")?)?;
+    (rest == b"]}" && v0 <= revision && v1 <= revision && v2 <= revision)
+        .then(|| PhotoMarks::new(u8::try_from(r).ok()?, color, rejected))
+        .flatten()
+        .map(|m| (m, [v0, v1, v2]))
 }
 
-fn decode_marks_bytes(revision: u64, bytes: &[u8]) -> Result<(PhotoMarks, [u64; 3])> {
+pub(crate) fn decode_marks_row(revision: u64, bytes: &[u8]) -> Result<(PhotoMarks, [u64; 3])> {
+    if let Some(parsed) = fast_decode_marks(revision, bytes) {
+        return Ok(parsed);
+    }
     let data: StoredMarks = decode_bytes(bytes)?;
     if data.versions.iter().any(|&v| v > revision) {
         return Err(DbError::Corrupt);
@@ -118,10 +153,6 @@ fn decode_marks_bytes(revision: u64, bytes: &[u8]) -> Result<(PhotoMarks, [u64; 
         PhotoMarks::new(data.rating, color, data.rejected).ok_or(DbError::Corrupt)?,
         data.versions,
     ))
-}
-
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    bounded_json::encode(value, JSON_LIMIT).map_err(|_| DbError::Limit)
 }
 
 fn check_media(db: &Database<'_>, key: MediaKey) -> Result<()> {
@@ -169,11 +200,9 @@ pub struct MarkSnapshot {
 }
 
 impl MarkSnapshot {
-    pub fn value(self) -> PhotoMarks {
-        self.marks
-    }
-    pub fn media(self) -> MediaKey {
-        self.media
+    crate::getters! {
+        pub fn value(self) -> PhotoMarks { self.marks }
+        pub fn media(self) -> MediaKey { self.media }
     }
 
     fn commit(self, db: &mut Database<'_>, change: MarkChange) -> Result<Self> {
@@ -181,39 +210,28 @@ impl MarkSnapshot {
             .apply(self.media, self.marks)
             .ok_or(DbError::Conflict)?;
         let mut versions = self.versions;
-        let version = &mut versions[field(change.target())];
-        *version = version.checked_add(1).ok_or(DbError::Limit)?;
-        let bytes = encode_marks(marks, versions)?;
-        let key = mark_key(self.media);
-        let revision = db.commit(
-            self.session,
-            &[self::change(
-                Collection::PhotoMarks,
-                &key,
-                self.revision,
-                &bytes,
-            )],
-        )?;
+        let v = &mut versions[field(change.target())];
+        *v = v.checked_add(1).ok_or(DbError::Limit)?;
+        let (key, bytes) = (mark_key(self.media), encode_marks(marks, versions)?);
+        let op = self::change(Collection::PhotoMarks, &key, self.revision, &bytes);
+        let revision = Some(db.commit(self.session, &[op])?);
         Ok(Self {
             marks,
             versions,
-            revision: Some(revision),
+            revision,
             ..self
         })
     }
 }
 
 pub(crate) fn encode_marks(marks: PhotoMarks, versions: [u64; 3]) -> Result<Vec<u8>> {
+    let color = marks.color().map(|c| c.as_str().to_owned());
     encode(&StoredMarks {
         rating: marks.rating(),
-        color: marks.color().map(|c| c.as_str().to_owned()),
+        color,
         rejected: marks.rejected(),
         versions,
     })
-}
-
-pub(crate) fn mark_key(media: MediaKey) -> String {
-    format!("{}.{}", media.content.0, media.revision.0)
 }
 
 impl Database<'_> {
@@ -223,8 +241,8 @@ impl Database<'_> {
             match self.get(Collection::PhotoMarks, &mark_key(media))? {
                 None => (None, PhotoMarks::default(), [0; 3]),
                 Some(row) => {
-                    let (value, versions) = decode_marks_bytes(row.revision, &row.value)?;
-                    (Some(row.revision), value, versions)
+                    let (v, vers) = decode_marks_row(row.revision, &row.value)?;
+                    (Some(row.revision), v, vers)
                 }
             };
         Ok(MarkSnapshot {
@@ -241,9 +259,7 @@ impl Database<'_> {
         candidates: &[MediaKey],
         filter: PhotoFilter,
     ) -> Result<Vec<MediaKey>> {
-        if !filter.valid() {
-            return Err(DbError::Invalid);
-        }
+        filter.valid().then_some(()).ok_or(DbError::Invalid)?;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -253,47 +269,80 @@ impl Database<'_> {
         let mut by_key = None;
         if candidates.len() >= 64 {
             let cap = i64::try_from(candidates.len()).unwrap_or(i64::MAX - 1) + 1;
-            let rows: i64 = self
-                .conn_for_read()
-                .prepare_cached(
-                    "SELECT count(*) FROM (SELECT 1 FROM records WHERE collection=?1 LIMIT ?2)",
-                )?
-                .query_row(rusqlite::params![Collection::PhotoMarks as i64, cap], |r| {
-                    r.get(0)
-                })?;
-            if rows < cap {
-                let mut map = HashMap::with_capacity(rows as usize);
-                if rows > 0 {
-                    self.for_each_prefix(Collection::PhotoMarks, "", |key, rev, blob| {
-                        if let Some((c, r)) = key.split_once('.')
-                            && let (Some(c), Some(r)) = (
-                                iris_base::text::parse_canonical_u64(c),
-                                iris_base::text::parse_canonical_u64(r),
-                            )
-                        {
-                            map.insert((c, r), decode_marks_bytes(rev, blob).map(|v| v.0));
-                        }
-                        Ok(())
-                    })?;
+            let dense_cap = (candidates.len() * 2 + 1).min(262_145);
+            let mut stmt = self.conn_for_read().prepare_cached(
+                "SELECT key, revision, value FROM records WHERE collection=?1 LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![Collection::PhotoMarks as i64, cap])?;
+            let (mut dense, mut overflow, mut count) = (Vec::new(), HashMap::new(), 0i64);
+            while let Some(row) = rows.next()? {
+                if count == 0 {
+                    dense.resize(dense_cap, 0u8);
                 }
-                by_key = Some(map);
+                count += 1;
+                if count >= cap {
+                    break;
+                }
+                let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
+                if let Some((c, rest)) = crate::db::json_u64(key.as_bytes()).filter(|&(c, _)| c > 0)
+                    && let Some(rest) = rest.strip_prefix(b".")
+                    && let Some((r, b"")) = crate::db::json_u64(rest).filter(|&(r, _)| r > 0)
+                {
+                    let raw_rev = row.get_ref(1)?.as_i64().map_err(|_| DbError::Corrupt)?;
+                    let rev = crate::db::from_sql_int(raw_rev)?;
+                    let blob = row.get_ref(2)?.as_blob().map_err(|_| DbError::Corrupt)?;
+                    let res = decode_marks_row(rev, blob).map(|v| filter.matches(v.0));
+                    if r == 1 && (c as usize) < dense_cap {
+                        dense[c as usize] = res.as_ref().map_or(3, |&hit| 1 + u8::from(hit));
+                        if res.is_err() {
+                            overflow.insert((c, 1), res);
+                        }
+                    } else {
+                        overflow.insert((c, r), res);
+                    }
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            if count == 0 {
+                for &m in candidates {
+                    check_media(self, m)?;
+                }
+                self.check_live()?;
+                return Ok(if default_matches {
+                    candidates.to_vec()
+                } else {
+                    Vec::new()
+                });
+            }
+            if count < cap {
+                by_key = Some((dense, overflow));
             }
         }
+        let p_sql = "SELECT revision, value FROM records WHERE collection=?1 AND key=?2";
         let mut stmt = by_key
             .is_none()
-            .then(|| {
-                self.conn_for_read().prepare_cached(
-                    "SELECT revision, value FROM records WHERE collection=?1 AND key=?2",
-                )
-            })
+            .then(|| self.conn_for_read().prepare_cached(p_sql))
             .transpose()?;
         let (mut matches, mut key) = (Vec::new(), String::with_capacity(44));
         for &media in candidates {
             check_media(self, media)?;
-            let marks = if let Some(map) = &by_key {
-                map.get(&(media.content.0, media.revision.0))
-                    .copied()
-                    .transpose()?
+            let hit = if let Some((dense, overflow)) = &by_key {
+                let (c, r) = (media.content.0, media.revision.0);
+                if r == 1 && (c as usize) < dense.len() {
+                    match dense[c as usize] {
+                        0 => default_matches,
+                        1 => false,
+                        2 => true,
+                        _ => overflow[&(c, 1)]?,
+                    }
+                } else {
+                    overflow
+                        .get(&(c, r))
+                        .copied()
+                        .transpose()?
+                        .unwrap_or(default_matches)
+                }
             } else {
                 key.clear();
                 let _ = write!(&mut key, "{}.{}", media.content.0, media.revision.0);
@@ -301,19 +350,16 @@ impl Database<'_> {
                     .as_mut()
                     .unwrap()
                     .query(rusqlite::params![Collection::PhotoMarks as i64, &key])?;
-                rows.next()?
-                    .map(|r| {
-                        Ok::<_, DbError>(
-                            decode_marks_bytes(
-                                crate::db::from_sql_int(r.get(0).map_err(|_| DbError::Corrupt)?)?,
-                                r.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?,
-                            )?
-                            .0,
-                        )
-                    })
-                    .transpose()?
+                match rows.next()? {
+                    None => default_matches,
+                    Some(r) => {
+                        let rev = crate::db::from_sql_int(r.get(0).map_err(|_| DbError::Corrupt)?)?;
+                        let blob = r.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
+                        filter.matches(decode_marks_row(rev, blob)?.0)
+                    }
+                }
             };
-            if marks.map_or(default_matches, |m| filter.matches(m)) {
+            if hit {
                 matches.push(media);
             }
         }
@@ -424,13 +470,13 @@ impl MarkHistory {
         Ok(saved)
     }
 
-    pub fn undo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
-        let index = self.cursor.checked_sub(1).ok_or(DbError::Invalid)?;
-        self.replay(db, index, true)
-    }
-
-    pub fn redo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
-        self.replay(db, self.cursor, false)
+    crate::getters! {
+        pub fn undo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
+            self.replay(db, self.cursor.checked_sub(1).ok_or(DbError::Invalid)?, true)
+        }
+        pub fn redo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
+            self.replay(db, self.cursor, false)
+        }
     }
 }
 
@@ -446,13 +492,26 @@ impl NoteId {
         Ok(Self(bytes))
     }
 
-    fn key(self) -> String {
-        hex_encode(&self.0)
+    crate::getters! {
+        fn key(self) -> String { hex_encode(&self.0) }
+        fn write_hex(self, out: &mut [u8; 32]) { write_hex_bytes(&self.0, out); }
+    }
+
+    fn eq_hex(self, key: &str) -> bool {
+        let mut buf = [0u8; 32];
+        key.len() == 32 && {
+            self.write_hex(&mut buf);
+            buf == key.as_bytes()
+        }
     }
 }
 
-pub(crate) fn sha(bytes: &[u8]) -> String {
-    hex_encode(digest::digest(&digest::SHA256, bytes).as_ref())
+pub(crate) fn sha_eq(bytes: &[u8], expected_hex: &str) -> bool {
+    let mut hex = [0u8; 64];
+    expected_hex.len() == 64 && {
+        write_hex_bytes(digest::digest(&digest::SHA256, bytes).as_ref(), &mut hex);
+        hex == expected_hex.as_bytes()
+    }
 }
 
 /// Stable identifiers only. An old URI is compared in memory and never
@@ -491,38 +550,31 @@ impl Card {
     }
 
     fn validate(&self, profile: u64) -> Result<()> {
-        if self.profile != profile
-            || self
-                .media
-                .is_some_and(|(content, revision)| content == 0 || revision == 0)
+        let bad = self.profile != profile
+            || self.media.is_some_and(|(c, r)| c == 0 || r == 0)
             || self
                 .legacy_digest
                 .as_deref()
                 .is_some_and(|v| !valid_digest(v))
             || self.conflict_of == Some(self.id)
-            || (self.conflict_of.is_none() && self.assets != self.id)
-        {
-            return Err(DbError::Corrupt);
-        }
-        Ok(())
+            || (self.conflict_of.is_none() && self.assets != self.id);
+        (!bad).then_some(()).ok_or(DbError::Corrupt)
     }
 
     fn target(&self) -> NoteTarget {
-        if let Some((content, revision)) = self.media {
-            NoteTarget::Media(MediaKey {
+        match (self.media, &self.legacy_digest) {
+            (Some((c, r)), _) => NoteTarget::Media(MediaKey {
                 profile: ProfileId(self.profile),
-                content: ContentId(content),
-                revision: ContentRevision(revision),
-            })
-        } else if let Some(key) = &self.legacy_digest {
-            NoteTarget::Unmatched(key.clone())
-        } else {
-            NoteTarget::General
+                content: ContentId(c),
+                revision: ContentRevision(r),
+            }),
+            (None, Some(k)) => NoteTarget::Unmatched(k.clone()),
+            (None, None) => NoteTarget::General,
         }
     }
 
-    fn frame_name(&self, digest: &str) -> String {
-        format!("{}-{digest}.jpg", self.assets.key())
+    crate::getters! {
+        fn frame_name(&self, digest: &str) -> String { format!("{}-{digest}.jpg", self.assets.key()) }
     }
 }
 
@@ -533,53 +585,103 @@ struct Document {
     digest: String,
 }
 
+fn fast_decode_doc(profile: u64, key: &str, bytes: &[u8]) -> Option<Document> {
+    use crate::db::{json_u8_array, json_u64};
+    let (p, rest) = json_u64(bytes.strip_prefix(b"{\"card\":{\"profile\":")?)?;
+    let (id, rest) = json_u8_array::<16>(rest.strip_prefix(b",\"id\":")?)?;
+    if p != profile || !NoteId(id).eq_hex(key) {
+        return None;
+    }
+    let (assets, rest) = json_u8_array::<16>(rest.strip_prefix(b",\"assets\":")?)?;
+    let rest = rest.strip_prefix(b",\"conflict_of\":")?;
+    let (conflict_of, rest) = if let Some(r) = rest.strip_prefix(b"null") {
+        (None, r)
+    } else {
+        let (cid, r) = json_u8_array::<16>(rest)?;
+        (Some(NoteId(cid)), r)
+    };
+    let rest = rest.strip_prefix(b",\"media\":")?;
+    let (media, rest) = if let Some(r) = rest.strip_prefix(b"null") {
+        (None, r)
+    } else {
+        let (c, r) = json_u64(rest.strip_prefix(b"[")?)?;
+        let (v, r) = json_u64(r.strip_prefix(b",")?)?;
+        (Some((c, v)), r.strip_prefix(b"]")?)
+    };
+    let rest = rest.strip_prefix(b",\"legacy_digest\":null},\"digest\":\"")?;
+    let digest = (rest.len() == 66 && &rest[64..] == b"\"}")
+        .then(|| std::str::from_utf8(&rest[..64]).ok())
+        .flatten()
+        .filter(|d| valid_digest(d))?;
+    let card = Card {
+        profile: p,
+        id: NoteId(id),
+        assets: NoteId(assets),
+        conflict_of,
+        media,
+        legacy_digest: None,
+    };
+    card.validate(profile).ok().map(|()| Document {
+        card,
+        digest: digest.to_owned(),
+    })
+}
+
 impl Document {
-    fn read(db: &Database<'_>, key: &str, record: &Record) -> Result<Self> {
-        Self::checked_bytes(db.profile_id(), key, &record.value)
+    crate::getters! {
+        fn file_name(&self) -> String {
+            let mut buf = [0u8; 100];
+            self.file_name_stack(&mut buf).to_owned()
+        }
+        fn contents(&self, db: &Database<'_>) -> Result<String> {
+            self.contents_in(&existing_works_for_read(db)?)
+        }
     }
 
     fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
+        if let Some(doc) = fast_decode_doc(profile, key, bytes) {
+            return Ok(doc);
+        }
         let doc: Self = decode_bytes(bytes)?;
         doc.card.validate(profile)?;
-        if key != doc.card.id.key() || !valid_digest(&doc.digest) {
-            return Err(DbError::Corrupt);
-        }
-        Ok(doc)
+        (doc.card.id.eq_hex(key) && valid_digest(&doc.digest))
+            .then_some(doc)
+            .ok_or(DbError::Corrupt)
     }
 
-    fn file_name(&self) -> String {
-        format!("{}-{}.md", self.card.id.key(), self.digest)
-    }
-
-    fn contents(&self, db: &Database<'_>) -> Result<String> {
-        let root = existing_works_for_read(db)?;
-        self.contents_in(&root)
+    fn file_name_stack<'a>(&self, buf: &'a mut [u8; 100]) -> &'a str {
+        self.card.id.write_hex((&mut buf[..32]).try_into().unwrap());
+        buf[32] = b'-';
+        buf[33..97].copy_from_slice(self.digest.as_bytes());
+        buf[97..100].copy_from_slice(b".md");
+        std::str::from_utf8(buf).expect("ASCII filename")
     }
 
     fn contents_in(&self, works_root: &Path) -> Result<String> {
-        let path = works_root.join(self.file_name());
-        crate::profile::single_file(&path)
-            .map_err(|_| DbError::Corrupt)?
+        let mut name_buf = [0u8; 100];
+        let path = works_root.join(self.file_name_stack(&mut name_buf));
+        let file = fs_util::open_regular_file(&path)
+            .ok()
+            .flatten()
             .ok_or(DbError::Corrupt)?;
-        let text = fs_util::read_regular_utf8_bounded(&path, NOTE_BYTES)
-            .map_err(|_| DbError::Corrupt)?
-            .ok_or(DbError::Corrupt)?;
-        if sha(text.as_bytes()) != self.digest {
+        if !fs_util::has_single_link(&file).unwrap_or(false) {
             return Err(DbError::Corrupt);
         }
-        Ok(text)
+        let bytes = fs_util::read_file_bounded(&file, NOTE_BYTES).map_err(|_| DbError::Corrupt)?;
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|t| sha_eq(t.as_bytes(), &self.digest))
+            .ok_or(DbError::Corrupt)
     }
 }
 
 fn existing_works_for_read(db: &Database<'_>) -> Result<PathBuf> {
     // A preview of a damaged index must not recreate a missing directory.
-    let root = db.profile().root()?.join("works");
-    let meta = root.symlink_metadata().map_err(|_| DbError::Corrupt)?;
-    if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
-        return Err(DbError::Corrupt);
-    }
-    crate::profile::validate_private_dir_meta(&root, &meta)?;
-    Ok(root)
+    db.profile().root()?;
+    db.profile()
+        .validated_works_dir()
+        .map_err(|_| DbError::Corrupt)?
+        .ok_or(DbError::Corrupt)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -595,10 +697,6 @@ enum Checkpoint {
 }
 
 impl Checkpoint {
-    fn read(db: &Database<'_>, key: &str, row: &Record) -> Result<Self> {
-        Self::checked_bytes(db.profile_id(), key, &row.value)
-    }
-
     fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
         let value: Self = decode_bytes(bytes)?;
         if let Self::Open {
@@ -637,7 +735,7 @@ pub(crate) fn work_files(
             let doc = Document::checked_bytes(profile, key, &record.value)?;
             let name = doc.file_name();
             let text = read_text(&name)?;
-            if text.len() > NOTE_BYTES || sha(text.as_bytes()) != doc.digest {
+            if text.len() > NOTE_BYTES || !sha_eq(text.as_bytes(), &doc.digest) {
                 return Err(DbError::Corrupt);
             }
             (doc.card, Some(name), text)
@@ -668,20 +766,40 @@ pub struct Note {
 }
 
 impl Note {
-    pub fn id(&self) -> NoteId {
-        self.doc.card.id
+    crate::getters! {
+        pub fn id(&self) -> NoteId { self.doc.card.id }
+        pub fn revision(&self) -> u64 { self.revision }
+        pub fn target(&self) -> NoteTarget { self.doc.card.target() }
+        pub fn conflict_of(&self) -> Option<NoteId> { self.doc.card.conflict_of }
+        pub fn markdown(&self) -> &str { &self.markdown }
+        pub fn append_target(&self) -> Option<AppendTarget> {
+            self.doc.card.selection(self.session, self.revision, None)
+        }
+        pub fn export(&self, db: &Database<'_>, path: &Path) -> Result<Vec<FrameIssue>> {
+            self.export_checked(db, path, || true)
+        }
     }
-    pub fn revision(&self) -> u64 {
-        self.revision
+
+    /// A read-only preview can request only an image referenced in this
+    /// verified revision. Missing and damaged files are distinct outcomes.
+    pub fn frame(&self, db: &Database<'_>, digest: &str) -> Result<Option<Vec<u8>>> {
+        self.verify(db)?;
+        has_frame_ref(&self.markdown, digest)
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
+        Ok(read_frame(&db.profile().works_dir()?, &self.doc.card, digest)?.map(|(b, _)| b))
     }
-    pub fn target(&self) -> NoteTarget {
-        self.doc.card.target()
-    }
-    pub fn conflict_of(&self) -> Option<NoteId> {
-        self.doc.card.conflict_of
-    }
-    pub fn markdown(&self) -> &str {
-        &self.markdown
+
+    /// Decode one saved occurrence. No caller-supplied path or digest can
+    /// select another note's attachment. Verify the same revision as export.
+    pub fn frame_image(&self, db: &Database<'_>, index: usize) -> Result<Option<image::RgbaImage>> {
+        self.verify(db)?;
+        let lines = References::lines(&self.markdown);
+        decode_picture(
+            db,
+            &self.doc.card,
+            lines.frames.get(index).ok_or(DbError::Invalid)?.2,
+        )
     }
 
     pub fn edit(&self) -> Result<Draft> {
@@ -698,13 +816,11 @@ impl Note {
     fn verify(&self, db: &Database<'_>) -> Result<()> {
         check_session(db, self.session)?;
         let cur = db.note(self.id())?;
-        if cur.revision != self.revision
-            || cur.doc.card != self.doc.card
-            || cur.doc.digest != self.doc.digest
-        {
-            return Err(DbError::Conflict);
-        }
-        Ok(())
+        (cur.revision == self.revision
+            && cur.doc.card == self.doc.card
+            && cur.doc.digest == self.doc.digest)
+            .then_some(())
+            .ok_or(DbError::Conflict)
     }
 }
 
@@ -737,19 +853,14 @@ impl Draft {
         markdown: String,
         source: Option<(MediaKey, &str)>,
     ) -> Result<Self> {
-        if markdown.len() > NOTE_BYTES {
-            return Err(DbError::Limit);
-        }
+        (markdown.len() <= NOTE_BYTES)
+            .then_some(())
+            .ok_or(DbError::Limit)?;
         let verified = source
             .filter(|(_, uri)| !uri.trim().is_empty() && !has_control_or_bidi(uri))
             .map(|(key, uri)| (key, sha(uri.as_bytes())));
-        let target = NoteTarget::imported(
-            stem,
-            verified
-                .as_ref()
-                .map(|(key, digest)| (*key, digest.as_str())),
-        )
-        .ok_or(DbError::Invalid)?;
+        let target = NoteTarget::imported(stem, verified.as_ref().map(|(k, d)| (*k, d.as_str())))
+            .ok_or(DbError::Invalid)?;
         let mut draft = Self::new(db, target)?;
         if draft.card.media.is_some() {
             draft.card.legacy_digest = Some(stem.to_owned());
@@ -758,18 +869,12 @@ impl Draft {
         Ok(draft)
     }
 
-    pub fn target(&self) -> NoteTarget {
-        self.card.target()
-    }
-    pub fn id(&self) -> NoteId {
-        self.card.id
-    }
-    pub fn conflict_of(&self) -> Option<NoteId> {
-        self.card.conflict_of
-    }
-    /// Identifies the stored checkpoint. `None` before the first one.
-    pub fn revision(&self) -> Option<u64> {
-        self.checkpoint_revision
+    crate::getters! {
+        pub fn target(&self) -> NoteTarget { self.card.target() }
+        pub fn id(&self) -> NoteId { self.card.id }
+        pub fn conflict_of(&self) -> Option<NoteId> { self.card.conflict_of }
+        /// Identifies the stored checkpoint. `None` before the first one.
+        pub fn revision(&self) -> Option<u64> { self.checkpoint_revision }
     }
 
     // The frozen client has exactly one document per stem. Reuse that
@@ -799,7 +904,7 @@ impl Draft {
         let Some(row) = db.get(Collection::Notes, &key)? else {
             return Ok(false);
         };
-        let doc = Document::read(db, &key, &row)?;
+        let doc = Document::checked_bytes(db.profile_id(), &key, &row.value)?;
         if doc.card != self.card || doc.contents(db)? != self.markdown {
             return Err(DbError::Conflict);
         }
@@ -816,12 +921,12 @@ impl Draft {
     ) -> Result<()> {
         check_session(db, self.session)?;
         let (doc, index) = publish_doc(db, self.card.clone(), &self.markdown)?;
-        let root = works(db)?;
+        let root = db.profile().works_dir()?;
         let mut files = Vec::new();
         for digest in frames {
             let path = root.join(doc.card.frame_name(digest));
             let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
-            frame_bytes(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
+            read_frame(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
             files.push((path, stamp));
         }
         let path = root.join(doc.file_name());
@@ -847,18 +952,16 @@ impl Draft {
     /// editor's newer checkpoint. Keep the caller's text on every error.
     pub fn checkpoint(&mut self, db: &mut Database<'_>) -> Result<()> {
         check_session(db, self.session)?;
-        if self.markdown.len() > NOTE_BYTES {
-            return Err(DbError::Limit);
-        }
-        let mut id = self.checkpoint;
-        let mut expected = self.checkpoint_revision;
+        (self.markdown.len() <= NOTE_BYTES)
+            .then_some(())
+            .ok_or(DbError::Limit)?;
+        let (mut id, mut expected) = (self.checkpoint, self.checkpoint_revision);
         let key = id.key();
-        let current = db.get(Collection::NoteDrafts, &key)?;
-        if current.as_ref().map(|r| r.revision) != expected
-            || current
-                .as_ref()
-                .is_some_and(|r| Checkpoint::read(db, &key, r).is_err())
-        {
+        let cur = db.get(Collection::NoteDrafts, &key)?;
+        let bad = cur
+            .as_ref()
+            .is_some_and(|r| Checkpoint::checked_bytes(db.profile_id(), &key, &r.value).is_err());
+        if cur.as_ref().map(|r| r.revision) != expected || bad {
             (id, expected) = (NoteId::fresh()?, None);
         }
         self.write_checkpoint(db, id, expected, || Ok(()))
@@ -871,20 +974,19 @@ impl Draft {
         expected: Option<u64>,
         preflight: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let bytes = encode(&Checkpoint::Open {
+        let cp = Checkpoint::Open {
             id,
             card: self.card.clone(),
             base: self.base,
             text: self.markdown.clone(),
-        })?;
-        let key = id.key();
-        let revision = db.commit_checked(
+        };
+        let (key, bytes) = (id.key(), encode(&cp)?);
+        let rev = db.commit_checked(
             self.session,
             &[change(Collection::NoteDrafts, &key, expected, &bytes)],
             preflight,
         )?;
-        self.checkpoint = id;
-        self.checkpoint_revision = Some(revision);
+        (self.checkpoint, self.checkpoint_revision) = (id, Some(rev));
         Ok(())
     }
 
@@ -922,22 +1024,19 @@ impl Draft {
             old.contents(db)?;
         }
         doc.contents(db)?;
-        let (doc_key, cp_key) = (doc.card.id.key(), self.checkpoint.key());
-        let revision = db.commit(
-            self.session,
-            &[
-                change(Collection::Notes, &doc_key, expected, &index),
-                change(
-                    Collection::NoteDrafts,
-                    &cp_key,
-                    self.checkpoint_revision,
-                    &receipt,
-                ),
-            ],
-        )?;
-        self.base = Some(revision);
+        let (dk, ck) = (doc.card.id.key(), self.checkpoint.key());
+        let ops = [
+            change(Collection::Notes, &dk, expected, &index),
+            change(
+                Collection::NoteDrafts,
+                &ck,
+                self.checkpoint_revision,
+                &receipt,
+            ),
+        ];
+        let revision = db.commit(self.session, &ops)?;
         self.card = doc.card.clone();
-        self.checkpoint_revision = Some(revision);
+        (self.base, self.checkpoint_revision) = (Some(revision), Some(revision));
         Ok(Note {
             session: self.session,
             revision,
@@ -953,9 +1052,9 @@ impl Draft {
         if self.markdown.len() > NOTE_BYTES || bytes.len() > IMAGE_LIMIT {
             return Err(DbError::Limit);
         }
-        if !has_frame_ref(&self.markdown, digest) {
-            return Err(DbError::Invalid);
-        }
+        has_frame_ref(&self.markdown, digest)
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
         verify_jpeg(digest, bytes)?;
         publish_immutable(
             db,
@@ -969,9 +1068,7 @@ impl Draft {
     /// not be referenced here. Only this note's own pictures can be selected.
     pub fn picture(&self, db: &Database<'_>, digest: &str) -> Result<Option<image::RgbaImage>> {
         check_session(db, self.session)?;
-        if !valid_digest(digest) {
-            return Err(DbError::Invalid);
-        }
+        valid_digest(digest).then_some(()).ok_or(DbError::Invalid)?;
         decode_picture(db, &self.card, digest)
     }
 }
@@ -1006,7 +1103,7 @@ impl Database<'_> {
     pub fn note(&self, id: NoteId) -> Result<Note> {
         let key = id.key();
         let record = self.get(Collection::Notes, &key)?.ok_or(DbError::Invalid)?;
-        let doc = Document::read(self, &key, &record)?;
+        let doc = Document::checked_bytes(self.profile_id(), &key, &record.value)?;
         let markdown = doc.contents(self)?;
         Ok(Note {
             session: self.session_id(),
@@ -1123,30 +1220,32 @@ impl Database<'_> {
     }
 
     pub fn drafts(&self) -> Result<DraftRecovery> {
-        let mut recovery = DraftRecovery::default();
-        let profile = self.profile_id();
-        let session = self.session_id();
-        self.for_each_prefix(Collection::NoteDrafts, "", |key, revision, bytes| {
+        let (mut rec, profile, session) = (
+            DraftRecovery::default(),
+            self.profile_id(),
+            self.session_id(),
+        );
+        self.for_each_prefix(Collection::NoteDrafts, "", |key, rev, bytes| {
             match Checkpoint::checked_bytes(profile, key, bytes) {
                 Ok(Checkpoint::Open {
                     id,
                     card,
                     base,
                     text,
-                }) => recovery.open.push(Draft {
+                }) => rec.open.push(Draft {
                     session,
                     checkpoint: id,
-                    checkpoint_revision: Some(revision),
+                    checkpoint_revision: Some(rev),
                     card,
                     base,
                     markdown: text,
                 }),
                 Ok(Checkpoint::Saved(_)) => {}
-                Err(_) => recovery.damaged_rows += 1,
+                Err(_) => rec.damaged_rows += 1,
             }
             Ok(())
         })?;
-        Ok(recovery)
+        Ok(rec)
     }
 
     /// Includes older revisions, interrupted publications and external edits.
@@ -1207,7 +1306,7 @@ impl Database<'_> {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             && valid_digest(digest_hex)
             && let Some(row) = self.get(Collection::Notes, id_hex)?
-            && let Ok(doc) = Document::read(self, id_hex, &row)
+            && let Ok(doc) = Document::checked_bytes(self.profile_id(), id_hex, &row.value)
             && doc.file_name() == name
             && doc.contents_in(&root).is_ok()
         {
@@ -1221,10 +1320,6 @@ impl Database<'_> {
             ..Draft::new(self, NoteTarget::General)?
         })
     }
-}
-
-fn works(db: &Database<'_>) -> Result<PathBuf> {
-    Ok(db.profile().works_dir()?)
 }
 
 fn persist_new(
@@ -1250,20 +1345,20 @@ fn publish_immutable(
 ) -> Result<()> {
     let _guard = db.profile().publish_guard()?;
     db.writable_stamp()?;
-    let root = works(db)?;
+    let root = db.profile().works_dir()?;
     let destination = root.join(name);
     if crate::profile::single_file(&destination)
         .map_err(|_| DbError::Corrupt)?
         .is_some()
     {
         let file = fs_util::open_regular_file(&destination)?.ok_or(DbError::Stale)?;
-        return if file.metadata()?.len() == bytes.len() as u64
-            && fs_util::file_matches_bytes(file, bytes)?
-        {
-            Ok(())
-        } else {
-            Err(DbError::Corrupt)
-        };
+        if !fs_util::has_single_link(&file).map_err(|_| DbError::Corrupt)? {
+            return Err(DbError::Corrupt);
+        }
+        return (file.metadata()?.len() == bytes.len() as u64
+            && fs_util::file_matches_bytes(file, bytes)?)
+        .then_some(())
+        .ok_or(DbError::Corrupt);
     }
     if let Some(owner) = frames {
         let prefix = format!("{}-", owner.key());
@@ -1288,23 +1383,18 @@ fn publish_immutable(
     let mut staged = NamedTempFile::new_in(&root)?;
     staged.write_all(bytes)?;
     persist_new(staged, &destination, || {
-        if works(db)? != root {
+        if db.profile().works_dir()? != root {
             return Err(DbError::Stale);
         }
-        db.revision()?;
-        Ok(())
+        db.revision().map(drop)
     })
-}
-
-pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
-    decode_frame(expected, bytes).map(drop)
 }
 
 fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
     if bytes.len() > IMAGE_LIMIT {
         return Err(DbError::Limit);
     }
-    if sha(bytes) != expected {
+    if !sha_eq(bytes, expected) {
         return Err(DbError::Corrupt);
     }
     // Do not accept a plausible header in place of a decodable image.
@@ -1323,16 +1413,11 @@ pub enum FrameIssue {
     Damaged(String),
 }
 
-struct VerifiedFrame {
-    bytes: Vec<u8>,
-    pixels: image::DynamicImage,
-}
-
-fn frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>> {
-    Ok(read_frame(root, card, digest)?.map(|frame| frame.bytes))
-}
-
-fn read_frame(root: &Path, card: &Card, digest: &str) -> Result<Option<VerifiedFrame>> {
+fn read_frame(
+    root: &Path,
+    card: &Card,
+    digest: &str,
+) -> Result<Option<(Vec<u8>, image::DynamicImage)>> {
     let path = root.join(card.frame_name(digest));
     if crate::profile::single_file(&path)
         .map_err(|_| DbError::Corrupt)?
@@ -1349,7 +1434,7 @@ fn read_frame(root: &Path, card: &Card, digest: &str) -> Result<Option<VerifiedF
         return Ok(None);
     };
     let pixels = decode_frame(digest, &bytes)?;
-    Ok(Some(VerifiedFrame { bytes, pixels }))
+    Ok(Some((bytes, pixels)))
 }
 
 fn export_destination(db: &Database<'_>, path: &Path) -> Result<PathBuf> {
@@ -1379,31 +1464,6 @@ fn export_destination(db: &Database<'_>, path: &Path) -> Result<PathBuf> {
 }
 
 impl Note {
-    /// A read-only preview can request only an image referenced in this
-    /// verified revision. Missing and damaged files are distinct outcomes.
-    pub fn frame(&self, db: &Database<'_>, digest: &str) -> Result<Option<Vec<u8>>> {
-        self.verify(db)?;
-        if !has_frame_ref(&self.markdown, digest) {
-            return Err(DbError::Invalid);
-        }
-        frame_bytes(&works(db)?, &self.doc.card, digest)
-    }
-
-    /// Decode one saved occurrence. No caller-supplied path or digest can
-    /// select another note's attachment. Verify the same revision as export.
-    pub fn frame_image(&self, db: &Database<'_>, index: usize) -> Result<Option<image::RgbaImage>> {
-        self.verify(db)?;
-        let lines = References::lines(&self.markdown);
-        let (_, _, digest) = lines.frames.get(index).ok_or(DbError::Invalid)?;
-        decode_picture(db, &self.doc.card, digest)
-    }
-
-    /// Called only for an explicit destination. The portable Markdown uses
-    /// relative links. The original is always included byte-for-byte.
-    pub fn export(&self, db: &Database<'_>, path: &Path) -> Result<Vec<FrameIssue>> {
-        self.export_checked(db, path, || true)
-    }
-
     /// The owning desktop window can lose its selection while the archive
     /// is being assembled. Revocation drops the staging file. Recheck the
     /// exact note, destination and caller after syncing, before publication.
@@ -1413,15 +1473,10 @@ impl Note {
         path: &Path,
         mut active: impl FnMut() -> bool,
     ) -> Result<Vec<FrameIssue>> {
-        if !active() {
-            return Err(DbError::Stale);
-        }
+        active().then_some(()).ok_or(DbError::Stale)?;
         self.verify(db)?;
-        let target = export_destination(db, path)?;
-        let root = works(db)?;
-        if !active() {
-            return Err(DbError::Stale);
-        }
+        let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
+        active().then_some(()).ok_or(DbError::Stale)?;
         let mut staged = NamedTempFile::new_in(target.parent().ok_or(DbError::Invalid)?)?;
         let mut zip = ZipWriter::new(staged.as_file_mut());
         let options = SimpleFileOptions::default()
@@ -1430,23 +1485,20 @@ impl Note {
         let mut add = |name: &str, bytes: &[u8]| -> Result<()> {
             zip.start_file(name, options)
                 .map_err(|_| DbError::Storage)?;
-            zip.write_all(bytes)?;
-            Ok(())
+            Ok(zip.write_all(bytes)?)
         };
         let refs = References::read(&self.markdown);
         add("original.md", self.markdown.as_bytes())?;
         add("note.md", refs.portable().as_bytes())?;
-        let (mut issues, mut available) = (Vec::new(), FRAME_BUDGET);
-        let frames: Vec<_> = refs.frames().collect();
+        let (mut issues, mut available, frames) =
+            (Vec::new(), FRAME_BUDGET, refs.frames().collect::<Vec<_>>());
         for &digest in &frames {
-            if !active() {
-                return Err(DbError::Stale);
-            }
-            match frame_bytes(&root, &self.doc.card, digest) {
+            active().then_some(()).ok_or(DbError::Stale)?;
+            match read_frame(&root, &self.doc.card, digest) {
                 Ok(None) => issues.push(FrameIssue::Missing(digest.to_owned())),
                 Err(DbError::Corrupt) => issues.push(FrameIssue::Damaged(digest.to_owned())),
                 Err(err) => return Err(err),
-                Ok(Some(bytes)) => {
+                Ok(Some((bytes, _))) => {
                     available = available.checked_sub(bytes.len()).ok_or(DbError::Limit)?;
                     add(&format!("attachments/{digest}.jpg"), &bytes)?;
                 }
@@ -1472,17 +1524,14 @@ impl Note {
         let _guard = db.profile().publish_guard()?;
         persist_new(staged, &target, || {
             self.verify(db)?;
-            if works(db)? != root || export_destination(db, path)? != target || !active() {
-                return Err(DbError::Stale);
-            }
-            Ok(())
+            (db.profile().works_dir()? == root
+                && export_destination(db, path)? == target
+                && active())
+            .then_some(())
+            .ok_or(DbError::Stale)
         })?;
         Ok(issues)
     }
-}
-
-fn valid_caret(body: &str, pos: usize) -> bool {
-    body.is_char_boundary(pos) && !(body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
 }
 
 impl Card {
@@ -1524,21 +1573,21 @@ impl Card {
             .fragment(target, attachment.as_deref())
             .ok_or(DbError::Invalid)?;
         let pos = target.caret.unwrap_or(body.len());
-        if !valid_caret(&body, pos) {
-            return Err(DbError::Invalid);
-        }
-        let (prefix, suffix) = (
+        valid_caret(&body, pos)
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
+        let (pre, suf) = (
             if pos == 0 { "" } else { "\n\n" },
             if pos == body.len() { "" } else { "\n\n" },
         );
-        if body.len() + prefix.len() + fragment.len() + suffix.len() > NOTE_BYTES {
+        if body.len() + pre.len() + fragment.len() + suf.len() > NOTE_BYTES {
             return Err(DbError::Limit);
         }
-        body.insert_str(pos, &format!("{prefix}{fragment}{suffix}"));
+        body.insert_str(pos, &format!("{pre}{fragment}{suf}"));
         if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
-            if !has_frame_ref(&body, &digest) {
-                return Err(DbError::Invalid);
-            }
+            has_frame_ref(&body, &digest)
+                .then_some(())
+                .ok_or(DbError::Invalid)?;
             verify_jpeg(&digest, &jpeg)?;
             publish_immutable(db, &self.frame_name(&digest), &jpeg, Some(self.assets))?;
         }
@@ -1546,37 +1595,30 @@ impl Card {
     }
 }
 
-impl Note {
-    pub fn append_target(&self) -> Option<AppendTarget> {
-        self.doc.card.selection(self.session, self.revision, None)
-    }
-}
-
 impl Draft {
     /// Only a checkpoint that still matches the editor can receive an insertion.
     pub fn append_target(&self, db: &Database<'_>) -> Result<AppendTarget> {
         check_session(db, self.session)?;
-        let revision = self.checkpoint_revision.ok_or(DbError::Conflict)?;
-        let (card, base, text) = load_open_checkpoint(db, self.checkpoint, revision)?;
+        let rev = self.checkpoint_revision.ok_or(DbError::Conflict)?;
+        let (card, base, text) = load_open_checkpoint(db, self.checkpoint, rev)?;
         if card != self.card || base != self.base || text != self.markdown {
             return Err(DbError::Conflict);
         }
         self.card
-            .selection(self.session, revision, Some(self.checkpoint))
+            .selection(self.session, rev, Some(self.checkpoint))
             .ok_or(DbError::Invalid)
     }
 
     /// Capture a collapsed selection after composition has finished. Moving
     /// it while the player captures a frame invalidates this choice.
     pub fn insertion_target(&self, db: &Database<'_>, caret: usize) -> Result<AppendTarget> {
-        let target = self.append_target(db)?;
-        if target.media.is_none() || !valid_caret(&self.markdown, caret) {
-            return Err(DbError::Invalid);
-        }
-        Ok(AppendTarget {
-            caret: Some(caret),
-            ..target
-        })
+        let t = self.append_target(db)?;
+        (t.media.is_some() && valid_caret(&self.markdown, caret))
+            .then_some(AppendTarget {
+                caret: Some(caret),
+                ..t
+            })
+            .ok_or(DbError::Invalid)
     }
 
     /// Update this editor only after its exact recovery checkpoint has been
@@ -1591,10 +1633,9 @@ impl Draft {
         if self.insertion_target(db, caret)? != target {
             return Err(DbError::Conflict);
         }
-        let (revision, body) = db.apply_addition(target, item)?;
-        self.markdown = body;
-        self.checkpoint_revision = Some(revision);
-        Ok(revision)
+        let (rev, body) = db.apply_addition(target, item)?;
+        (self.markdown, self.checkpoint_revision) = (body, Some(rev));
+        Ok(rev)
     }
 }
 
@@ -1603,11 +1644,12 @@ impl Database<'_> {
     /// silently choose another document or fork a copy. Returning only a
     /// revision prevents the sending plugin from seeing any existing text.
     pub fn append_note(&mut self, target: AppendTarget, item: Addition) -> Result<u64> {
-        if target.caret.is_some() {
-            return Err(DbError::Invalid);
-        }
-        self.apply_addition(target, item)
-            .map(|(revision, _)| revision)
+        target
+            .caret
+            .is_none()
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
+        self.apply_addition(target, item).map(|(rev, _)| rev)
     }
 
     fn apply_addition(&mut self, target: AppendTarget, item: Addition) -> Result<(u64, String)> {

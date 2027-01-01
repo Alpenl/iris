@@ -29,8 +29,8 @@ pub(super) struct Top {
 }
 
 impl Top {
-    pub fn new(line: usize, offset: Pixels) -> Self {
-        Self { line, offset }
+    crate::getters! {
+        pub fn new(line: usize, offset: Pixels) -> Self { Self { line, offset } }
     }
 }
 
@@ -103,20 +103,18 @@ pub(super) struct Frame {
 }
 
 impl Line {
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-    fn row_end(&self, row: usize) -> usize {
-        self.rows.get(row + 1).copied().unwrap_or(self.len())
-    }
-    fn shown(&self, col: usize) -> usize {
-        visible(0..col, &self.hidden)
-    }
-    pub fn row_of(&self, col: usize) -> usize {
-        self.rows.partition_point(|s| *s <= col) - 1
-    }
-    pub fn height(&self, lh: Pixels) -> Pixels {
-        self.row_height(lh) * self.rows.len()
+    crate::getters! {
+        pub fn len(&self) -> usize { self.text.len() }
+        fn row_end(&self, row: usize) -> usize { self.rows.get(row + 1).copied().unwrap_or(self.len()) }
+        fn shown(&self, col: usize) -> usize { visible(0..col, &self.hidden) }
+        pub fn row_of(&self, col: usize) -> usize { self.rows.partition_point(|s| *s <= col) - 1 }
+        pub fn height(&self, lh: Pixels) -> Pixels { self.row_height(lh) * self.rows.len() }
+        pub fn row_height(&self, lh: Pixels) -> Pixels {
+            self.picture.as_ref().map_or(lh, |(_, s)| lh.max(s.height + PICTURE_GAP * 2.))
+        }
+        pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
+            self.picture.as_ref().map(|(_, s)| Bounds::new(point(origin.x, origin.y + PICTURE_GAP), *s))
+        }
     }
 
     pub fn x(&self, row: usize, col: usize) -> Pixels {
@@ -125,18 +123,6 @@ impl Line {
         }
         let l = &self.shaped.unwrapped_layout;
         l.x_for_index(self.shown(col)) - l.x_for_index(self.shown(self.rows[row]))
-    }
-
-    pub fn row_height(&self, lh: Pixels) -> Pixels {
-        self.picture
-            .as_ref()
-            .map_or(lh, |(_, s)| lh.max(s.height + PICTURE_GAP * 2.))
-    }
-
-    pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
-        self.picture
-            .as_ref()
-            .map(|(_, s)| Bounds::new(point(origin.x, origin.y + PICTURE_GAP), *s))
     }
 
     /// Rectangles behind part of the line. `past_end` marks the line break.
@@ -155,10 +141,8 @@ impl Line {
             if from < to || (from == to && tail) {
                 let x = self.x(row, from);
                 let w = self.x(row, to) - x + if tail { px(6.) } else { px(0.) };
-                found.push(Bounds::new(
-                    point(origin.x + x, origin.y + lh * row),
-                    size(w, lh),
-                ));
+                let pt = point(origin.x + x, origin.y + lh * row);
+                found.push(Bounds::new(pt, size(w, lh)));
             }
         }
         found
@@ -200,8 +184,12 @@ impl Editor {
         let range = self.model.line_range(index);
         let (text, kind) = (&self.model.text[range.clone()], self.model.kinds[index]);
         let mut marks = Vec::new();
-        for m in &self.model.marks {
-            if m.start <= range.end && range.start <= m.end {
+        if !self.model.marks.is_empty() {
+            let lo = self.model.marks.partition_point(|m| m.end < range.start);
+            for m in &self.model.marks[lo..] {
+                if m.start > range.end {
+                    break;
+                }
                 marks.push(m.start.saturating_sub(range.start)..m.end.min(range.end) - range.start);
             }
         }
@@ -440,8 +428,8 @@ impl Editor {
         let lh = self.style.line_height;
         let mut top = self.top;
         top.line = top.line.min(self.model.last_line());
-        while self.model.is_hidden(top.line) {
-            top.line -= 1;
+        if let Some(r) = self.model.hidden_at(top.line) {
+            top.line = r.start - 1;
         }
         while top.offset < px(0.) {
             let Some(prev) = self.model.previous_line(top.line) else {

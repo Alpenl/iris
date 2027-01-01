@@ -18,6 +18,7 @@ impl DeviceFile<'_> {
         valid: impl FnOnce(T) -> bool,
     ) -> io::Result<Option<DamagedFile>> {
         match self.read::<T>() {
+            Ok(None) => Ok(None),
             Ok(Some(v)) => {
                 if valid(v) {
                     Ok(None)
@@ -25,7 +26,6 @@ impl DeviceFile<'_> {
                     DamagedFile::review(self.file)
                 }
             }
-            Ok(None) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => DamagedFile::review(self.file),
             Err(e) => Err(e),
         }
@@ -33,6 +33,9 @@ impl DeviceFile<'_> {
 }
 
 impl DamagedFile {
+    crate::getters! {
+        pub fn name(&self) -> &'static str { self.name }
+    }
     pub fn settings(profile: &Profile) -> io::Result<Option<Self>> {
         let file = Slot::open(profile, SETTINGS)?;
         match Config::open(profile) {
@@ -60,10 +63,6 @@ impl DamagedFile {
             session: file.profile.session_id(),
             original: file.baseline.ok_or_else(conflict)?,
         }))
-    }
-
-    pub fn name(&self) -> &'static str {
-        self.name
     }
 
     pub fn preserve(self, profile: &Profile) -> io::Result<PathBuf> {

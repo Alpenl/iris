@@ -68,33 +68,31 @@ pub(super) fn listen(editor: &Entity<Editor>, hitbox: &Hitbox, w: &mut Window) {
 }
 
 impl Editor {
-    fn line_at_y(&self, y_pos: Pixels) -> Option<(&Rc<Line>, Pixels)> {
+    fn near_line(&self, y_pos: Pixels) -> Option<(&Rc<Line>, Pixels)> {
         let f = self.frame.as_ref()?;
         let i = f
             .lines
             .partition_point(|(_, y)| *y <= y_pos)
-            .checked_sub(1)?;
-        let (l, y) = &f.lines[i];
-        (y_pos >= *y && y_pos < *y + l.height(self.style.line_height)).then_some((l, *y))
+            .saturating_sub(1);
+        f.lines.get(i).map(|(l, y)| (l, *y))
+    }
+
+    fn line_at_y(&self, y_pos: Pixels) -> Option<(&Rc<Line>, Pixels)> {
+        self.near_line(y_pos)
+            .filter(|(l, y)| y_pos >= *y && y_pos < *y + l.height(self.style.line_height))
     }
 
     /// Nearest offset to a point, also outside the text.
     pub(super) fn offset_at(&self, at: Point<Pixels>, back: bool) -> Option<usize> {
-        let f = self.frame.as_ref()?;
-        let i = f
-            .lines
-            .partition_point(|(_, y)| *y <= at.y)
-            .saturating_sub(1);
-        let (l, y) = f.lines.get(i)?;
+        let (f, (l, y)) = (self.frame.as_ref()?, self.near_line(at.y)?);
         let rh = l.row_height(self.style.line_height);
-        let row = (((at.y - *y).max(px(0.)) / rh) as usize).min(l.rows.len() - 1);
+        let row = (((at.y - y).max(px(0.)) / rh) as usize).min(l.rows.len() - 1);
         Some(self.hit(l, row, at.x - f.text.left() + self.left, back))
     }
 
     /// The link whose own text is under the point, not merely the nearest one.
     pub(super) fn link_at(&self, at: Point<Pixels>) -> Option<String> {
-        let frame = self.frame.as_ref()?;
-        let (line, y) = self.line_at_y(at.y)?;
+        let (frame, (line, y)) = (self.frame.as_ref()?, self.line_at_y(at.y)?);
         if line.picture.is_some() {
             return None;
         }
@@ -156,8 +154,9 @@ impl Editor {
         } else {
             Vec::new()
         };
-        let plain = !m.modified() || m.secondary(cx);
-        let link = (plain && n == 1).then(|| self.link_at(at)).flatten();
+        let link = ((!m.modified() || m.secondary(cx)) && n == 1)
+            .then(|| self.link_at(at))
+            .flatten();
         self.drag = Some(Drag::Text {
             origin,
             unit,

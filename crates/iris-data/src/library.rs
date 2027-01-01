@@ -16,7 +16,7 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -39,19 +39,13 @@ impl std::fmt::Display for IndexError {
 impl std::error::Error for IndexError {}
 
 impl From<DbError> for IndexError {
-    fn from(error: DbError) -> Self {
-        Self::Database(error)
-    }
+    crate::getters! { fn from(e: DbError) -> Self { Self::Database(e) } }
 }
 impl From<LibraryError> for IndexError {
-    fn from(error: LibraryError) -> Self {
-        Self::Library(error)
-    }
+    crate::getters! { fn from(e: LibraryError) -> Self { Self::Library(e) } }
 }
 impl From<io::Error> for IndexError {
-    fn from(error: io::Error) -> Self {
-        Self::File(error.kind())
-    }
+    crate::getters! { fn from(e: io::Error) -> Self { Self::File(e.kind()) } }
 }
 
 /// The profile session is ephemeral. Only the SQLite collection revision
@@ -88,7 +82,7 @@ impl Scan {
     pub fn file_stamps(&self) -> impl Iterator<Item = (&Path, FileStamp)> {
         self.observations
             .iter()
-            .map(|entry| (entry.file.path.as_path(), entry.stamp))
+            .map(|e| (e.file.path.as_path(), e.stamp))
     }
 }
 
@@ -139,13 +133,12 @@ pub struct Relink {
 pub struct VerifiedRelink(Relink);
 
 impl Relink {
-    pub fn target(&self) -> (MediaKey, &Path) {
-        (self.key, &self.candidate.file.path)
-    }
-
-    /// Check the origin before re-opening a picker grant on a reader thread.
-    pub fn belongs_to(&self, profile: u64, session: u64) -> bool {
-        self.base.profile.0 == profile && self.base.session == session
+    crate::getters! {
+        pub fn target(&self) -> (MediaKey, &Path) { (self.key, &self.candidate.file.path) }
+        /// Check the origin before re-opening a picker grant on a reader thread.
+        pub fn belongs_to(&self, profile: u64, session: u64) -> bool {
+            self.base.profile.0 == profile && self.base.session == session
+        }
     }
 
     /// Re-read the approved candidate on a background reader, never while
@@ -155,13 +148,11 @@ impl Relink {
         let old = &self.candidate;
         check_directory(old.file.path.parent().ok_or(LibraryError::Invalid)?)?;
         FileStamp::verify(&old.file.path, Some(&old.stamp))?;
-        let current = inspect(
-            AuthorizedFile {
-                path: old.file.path.clone(),
-                captured: old.file.captured,
-            },
-            Some(cancel),
-        )?;
+        let auth = AuthorizedFile {
+            path: old.file.path.clone(),
+            captured: old.file.captured,
+        };
+        let current = inspect(auth, Some(cancel))?;
         if current.stamp != old.stamp || current.file.digest != old.file.digest {
             return Err(LibraryError::Mismatch.into());
         }
@@ -181,7 +172,6 @@ fn check_directory(directory: &Path) -> io::Result<SystemTime> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Check parents first, including junctions along a selected directory.
     let mut path = PathBuf::new();
     for part in directory.components() {
         path.push(part);
@@ -196,20 +186,19 @@ fn check_directory(directory: &Path) -> io::Result<SystemTime> {
 }
 
 fn active(cancel: Option<&CancelToken>) -> io::Result<()> {
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(())
+    (!cancel.is_some_and(CancelToken::is_cancelled))
+        .then_some(())
+        .ok_or_else(|| io::ErrorKind::Interrupted.into())
 }
 
-fn inspect(input: AuthorizedFile, cancel: Option<&CancelToken>) -> io::Result<Observation> {
+fn inspect(
+    AuthorizedFile { path, captured }: AuthorizedFile,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Observation> {
     active(cancel)?;
-    let AuthorizedFile { path, captured } = input;
     let (file, stamp) = open_stamped_file(&path)?.ok_or(io::ErrorKind::NotFound)?;
     let mut reader = (&file).take(stamp.len().saturating_add(1));
-    let mut digest = Context::new(&SHA256);
-    let mut buffer = [0; 64 * 1024];
-    let mut length = 0_u64;
+    let (mut digest, mut buffer, mut length) = (Context::new(&SHA256), [0; 64 * 1024], 0u64);
     loop {
         active(cancel)?;
         let bytes = reader.read(&mut buffer)?;
@@ -223,13 +212,16 @@ fn inspect(input: AuthorizedFile, cancel: Option<&CancelToken>) -> io::Result<Ob
         return Err(io::ErrorKind::InvalidData.into());
     }
     FileStamp::verify(&path, Some(&stamp))?;
-    let hash = digest.finish();
-    let bytes: &[u8] = hash.as_ref();
+    let digest = digest
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes");
     Ok(Observation {
         file: LocalFile {
             path,
             captured,
-            digest: bytes.try_into().expect("SHA-256 is 32 bytes"),
+            digest,
             object: stamp.object_id(),
         },
         stamp,
@@ -238,16 +230,12 @@ fn inspect(input: AuthorizedFile, cancel: Option<&CancelToken>) -> io::Result<Ob
 
 impl LibraryRevision {
     fn check(self, db: &Database<'_>) -> Result<(), IndexError> {
-        if db.session_id() != self.session
-            || db.profile_id() != self.profile.0
-            || db
-                .get(Collection::Library, HEADER)?
-                .map(|record| record.revision)
-                != self.version
-        {
-            return Err(DbError::Stale.into());
-        }
-        Ok(())
+        let head_rev = db.get(Collection::Library, HEADER)?.map(|r| r.revision);
+        (db.session_id() == self.session
+            && db.profile_id() == self.profile.0
+            && head_rev == self.version)
+            .then_some(())
+            .ok_or_else(|| DbError::Stale.into())
     }
 
     /// Off the playback path. Any enumeration or read error discards
@@ -267,16 +255,15 @@ impl LibraryRevision {
         cancel: &CancelToken,
     ) -> Result<Scan, IndexError> {
         active(Some(cancel))?;
-        let modified = check_directory(directory)?;
-        let mut observations = Vec::new();
+        let (modified, mut observations) = (check_directory(directory)?, Vec::new());
         for entry in entries {
             let input = entry?;
-            if input.path.parent() != Some(directory) {
-                return Err(LibraryError::Invalid.into());
-            }
-            if check_directory(directory)? != modified {
-                return Err(LibraryError::Stale.into());
-            }
+            (input.path.parent() == Some(directory))
+                .then_some(())
+                .ok_or(LibraryError::Invalid)?;
+            (check_directory(directory)? == modified)
+                .then_some(())
+                .ok_or(LibraryError::Stale)?;
             observations.push(inspect(input, Some(cancel))?);
         }
         active(Some(cancel))?;
@@ -365,9 +352,7 @@ impl StoredEntry<'_> {
                 digest,
                 captured,
             } => {
-                if !path.is_absolute() {
-                    return Err(DbError::Corrupt);
-                }
+                path.is_absolute().then_some(()).ok_or(DbError::Corrupt)?;
                 Location::Local(LocalFile {
                     path: path.into_owned(),
                     object,
@@ -412,7 +397,52 @@ const ITEMS: &str = "entry/";
 pub struct LibraryIndex {
     library: Library,
     base: LibraryRevision,
-    versions: BTreeMap<ContentId, u64>,
+    versions: Versions,
+}
+
+struct Versions {
+    dense: Vec<u64>,
+    extra: HashMap<ContentId, u64>,
+}
+
+impl Versions {
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            dense: vec![0; count.min(131_072).saturating_add(2)],
+            extra: HashMap::new(),
+        }
+    }
+
+    fn insert_unique(&mut self, id: ContentId, rev: u64) -> bool {
+        if rev != 0
+            && let Some(slot) = self.dense.get_mut(id.0 as usize)
+        {
+            return (*slot == 0).then(|| *slot = rev).is_some();
+        }
+        self.extra.insert(id, rev).is_none()
+    }
+
+    fn set(&mut self, id: ContentId, rev: u64) {
+        if rev != 0
+            && let Some(slot) = self.dense.get_mut(id.0 as usize)
+        {
+            *slot = rev;
+            self.extra.remove(&id);
+        } else {
+            if let Some(slot) = self.dense.get_mut(id.0 as usize) {
+                *slot = 0;
+            }
+            self.extra.insert(id, rev);
+        }
+    }
+
+    fn get(&self, id: ContentId) -> Option<u64> {
+        self.dense
+            .get(id.0 as usize)
+            .copied()
+            .filter(|&v| v != 0)
+            .or_else(|| self.extra.get(&id).copied())
+    }
 }
 
 /// What a link in a note needs to know about a file. Not a grant to open it:
@@ -431,8 +461,8 @@ impl LibraryFile {
     fn new(entry: Entry) -> Self {
         let (digest, path) = match entry.location {
             Location::Local(file) => {
-                let present = entry.available
-                    && fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.is_file());
+                let present =
+                    entry.available && fs::symlink_metadata(&file.path).is_ok_and(|m| m.is_file());
                 (Some(hex_encode(&file.digest)), present.then_some(file.path))
             }
             Location::Remote { .. } => (None, None),
@@ -448,10 +478,9 @@ impl LibraryFile {
 
 fn parse_header(bytes: &[u8], profile: u64) -> Result<Header, DbError> {
     let header: Header = serde_json::from_slice(bytes).map_err(|_| DbError::Corrupt)?;
-    if header.profile != profile {
-        return Err(DbError::Corrupt);
-    }
-    Ok(header)
+    (header.profile == profile)
+        .then_some(header)
+        .ok_or(DbError::Corrupt)
 }
 
 /// The revision of a nonempty index, or `None` before the first scan.
@@ -460,10 +489,9 @@ fn head(db: &Database<'_>) -> Result<Option<u64>, IndexError> {
         return Ok(None);
     };
     let header = parse_header(&head.value, db.profile_id())?;
-    if header.count == 0 || head.revision == 0 || head.revision > db.revision()? {
-        return Err(DbError::Corrupt.into());
-    }
-    Ok(Some(head.revision))
+    (header.count > 0 && (1..=db.revision()?).contains(&head.revision))
+        .then_some(Some(head.revision))
+        .ok_or_else(|| DbError::Corrupt.into())
 }
 
 fn decode_hex_digest(s: &str) -> Option<[u8; 32]> {
@@ -483,49 +511,133 @@ fn decode_hex_digest(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+fn first_byte_mask(wanted: &HashSet<[u8; 32]>) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    for d in wanted {
+        mask[(d[0] >> 6) as usize] |= 1u64 << (d[0] & 63);
+    }
+    mask
+}
+
 /// Fast zero-alloc check whether a serialized `StoredEntry` JSON payload may
 /// contain a local digest in `wanted`. Returns `true` on match, malformed
 /// `"digest":[` syntax, or `\u` escapes so strict `serde_json` decode handles
 /// every unusual valid JSON representation with zero false negatives.
-fn raw_entry_may_match_digest(value: &[u8], wanted: &HashSet<[u8; 32]>) -> bool {
-    let Ok(text) = std::str::from_utf8(value) else {
-        return false;
-    };
-    let mut rest = text;
-    while let Some(pos) = rest.find("\"digest\"") {
+fn raw_entry_may_match_digest(value: &[u8], wanted: &HashSet<[u8; 32]>, mask: &[u64; 4]) -> bool {
+    fn parse_u8_ws(mut b: &[u8]) -> Option<(u8, &[u8])> {
+        b = b.trim_ascii_start();
+        let (mut v, mut n) = (0u16, 0usize);
+        while let Some(&c @ b'0'..=b'9') = b.get(n) {
+            v = v * 10 + u16::from(c - b'0');
+            if v > 255 {
+                return None;
+            }
+            n += 1;
+        }
+        (n > 0).then_some((v as u8, &b[n..]))
+    }
+    let mut rest = value;
+    while let Some(pos) = rest.windows(8).position(|w| w == b"\"digest\"") {
         rest = &rest[pos + 8..];
         let Some(after) = rest
-            .trim_start()
-            .strip_prefix(':')
-            .and_then(|s| s.trim_start().strip_prefix('['))
+            .trim_ascii_start()
+            .strip_prefix(b":")
+            .and_then(|s| s.trim_ascii_start().strip_prefix(b"["))
         else {
             continue;
         };
-        let (mut b, mut digest) = (after.as_bytes(), [0u8; 32]);
-        for (idx, slot) in digest.iter_mut().enumerate() {
-            b = b.trim_ascii_start();
-            let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-            let Some(val) = (digits > 0)
-                .then(|| std::str::from_utf8(&b[..digits]).ok()?.parse::<u8>().ok())
-                .flatten()
-            else {
+        let Some((b0, tail0)) = parse_u8_ws(after) else {
+            return true;
+        };
+        let Some(mut b) = tail0.trim_ascii_start().strip_prefix(b",") else {
+            return true;
+        };
+        if (mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+            continue;
+        }
+        let mut digest = [0u8; 32];
+        digest[0] = b0;
+        for (idx, slot) in digest.iter_mut().enumerate().skip(1) {
+            let Some((val, tail)) = parse_u8_ws(b) else {
                 return true;
             };
             *slot = val;
-            let Some(tail) =
-                b[digits..]
-                    .trim_ascii_start()
-                    .strip_prefix(if idx < 31 { b"," } else { b"]" })
-            else {
+            let sep = if idx < 31 { b"," } else { b"]" };
+            let Some(next) = tail.trim_ascii_start().strip_prefix(sep) else {
                 return true;
             };
-            b = tail;
+            b = next;
         }
         if wanted.contains(&digest) {
             return true;
         }
     }
-    text.contains("\\u")
+    value.contains(&b'\\') && value.windows(2).any(|w| w == b"\\u")
+}
+
+fn fast_decode_local_entry(profile: ProfileId, content: ContentId, value: &[u8]) -> Option<Entry> {
+    use crate::db::{json_bool, json_plain_str, json_u8_array, json_u64};
+    let (revision, rest) = json_u64(value.strip_prefix(b"{\"revision\":")?)?;
+    let (path_str, rest) =
+        json_plain_str(rest.strip_prefix(b",\"location\":{\"Local\":{\"path\":")?)?;
+    #[cfg(unix)]
+    let abs = path_str.starts_with('/');
+    #[cfg(not(unix))]
+    let abs = Path::new(path_str).is_absolute();
+    if !abs {
+        return None;
+    }
+    let rest = rest.strip_prefix(b",\"object\":")?;
+    let (object, rest) = if let Some(r) = rest.strip_prefix(b"null") {
+        (None, r)
+    } else {
+        let (a, r) = json_u64(rest.strip_prefix(b"[")?)?;
+        let (b, r) = json_u64(r.strip_prefix(b",")?)?;
+        (Some((a, b)), r.strip_prefix(b"]")?)
+    };
+    let (digest, rest) = json_u8_array::<32>(rest.strip_prefix(b",\"digest\":")?)?;
+    let (title, rest) = json_plain_str(rest.strip_prefix(b",\"captured\":null}},\"title\":")?)?;
+    let (available, rest) = json_bool(rest.strip_prefix(b",\"available\":")?)?;
+    let (favorite, rest) = json_bool(rest.strip_prefix(b",\"favorite\":")?)?;
+    let (bookmarked, rest) = json_bool(rest.strip_prefix(b",\"bookmarked\":")?)?;
+    let rest = rest.strip_prefix(b",\"last_opened\":")?;
+    let (last_opened, rest) = if let Some(r) = rest.strip_prefix(b"null") {
+        (None, r)
+    } else {
+        let (v, r) = json_u64(rest)?;
+        (Some(v), r)
+    };
+    (rest == b"}").then(|| Entry {
+        key: MediaKey {
+            profile,
+            content,
+            revision: ContentRevision(revision),
+        },
+        location: Location::Local(LocalFile {
+            path: PathBuf::from(path_str),
+            object,
+            digest,
+            captured: None,
+        }),
+        title: title.to_owned(),
+        available,
+        favorite,
+        bookmarked,
+        last_opened,
+    })
+}
+
+fn decode_stored_entry(
+    profile: ProfileId,
+    content: ContentId,
+    value: &[u8],
+) -> Result<Entry, DbError> {
+    if let Some(entry) = fast_decode_local_entry(profile, content, value) {
+        return Ok(entry);
+    }
+    serde_json::from_slice::<StoredEntry>(value)
+        .map_err(|_| DbError::Corrupt)?
+        .into_entry(profile, content)
 }
 
 fn read_entry_bytes(
@@ -535,15 +647,14 @@ fn read_entry_bytes(
     revision: u64,
     value: &[u8],
 ) -> Result<Entry, DbError> {
-    if revision == 0 || revision > head {
-        return Err(DbError::Corrupt);
-    }
-    let stored: StoredEntry = serde_json::from_slice(value).map_err(|_| DbError::Corrupt)?;
-    let entry = stored.into_entry(profile, content)?;
-    if !Library::is_valid_entry(profile, &entry) {
-        return Err(DbError::Corrupt);
-    }
-    Ok(entry)
+    (1..=head)
+        .contains(&revision)
+        .then_some(())
+        .ok_or(DbError::Corrupt)?;
+    let entry = decode_stored_entry(profile, content, value)?;
+    Library::is_valid_entry(profile, &entry)
+        .then_some(entry)
+        .ok_or(DbError::Corrupt)
 }
 
 impl LibraryIndex {
@@ -565,10 +676,6 @@ impl LibraryIndex {
         Ok(entry)
     }
 
-    pub fn file(db: &Database<'_>, key: MediaKey) -> Result<LibraryFile, IndexError> {
-        Ok(LibraryFile::new(Self::entry(db, key)?))
-    }
-
     /// Every local file with one of these SHA-256 digests. Copies share a
     /// digest. A damaged row is skipped and never hides another.
     pub fn copies(
@@ -582,11 +689,12 @@ impl LibraryIndex {
         let (Some(head), false) = (head(db)?, wanted.is_empty()) else {
             return Ok(Vec::new());
         };
+        let mask = first_byte_mask(&wanted);
         let (profile, mut found) = (ProfileId(db.profile_id()), Vec::new());
         db.for_each_prefix(Collection::Library, ITEMS, |key, revision, value| {
             if let Some(id) = parse_entry_id(key)
                 && (1..=head).contains(&revision)
-                && raw_entry_may_match_digest(value, &wanted)
+                && raw_entry_may_match_digest(value, &wanted, &mask)
                 && let Ok(entry) = read_entry_bytes(profile, ContentId(id), head, revision, value)
                 && matches!(&entry.location, Location::Local(f) if wanted.contains(&f.digest))
             {
@@ -610,18 +718,17 @@ impl LibraryIndex {
             .map(|r| parse_header(&r.value, profile.0))
             .transpose()?
             .map_or(0, |h| h.count);
-        let mut versions = BTreeMap::new();
+        let mut versions = Versions::with_capacity(count);
         let mut rows = Vec::with_capacity(count.min(65_536));
         db.for_each_prefix(Collection::Library, ITEMS, |key, revision, value| {
             let content = ContentId(parse_entry_id(key).ok_or(DbError::Corrupt)?);
             if Some(revision) > base.version
-                || versions.insert(content, revision).is_some()
+                || !versions.insert_unique(content, revision)
                 || rows.len() >= count
             {
                 return Err(DbError::Corrupt);
             }
-            let entry: StoredEntry = serde_json::from_slice(value).map_err(|_| DbError::Corrupt)?;
-            rows.push(entry.into_entry(profile, content)?);
+            rows.push(decode_stored_entry(profile, content, value)?);
             Ok(())
         })?;
         if rows.len() != count {
@@ -635,30 +742,48 @@ impl LibraryIndex {
         })
     }
 
-    pub fn view(&self) -> &Library {
-        &self.library
+    crate::getters! {
+        pub fn view(&self) -> &Library { &self.library }
+        pub fn revision(&self) -> LibraryRevision { self.base }
+        pub fn file(db: &Database<'_>, key: MediaKey) -> Result<LibraryFile, IndexError> {
+            Ok(LibraryFile::new(Self::entry(db, key)?))
+        }
+        pub fn publish(&mut self, db: &mut Database<'_>, scan: Scan) -> Result<(), IndexError> {
+            self.publish_scans(db, vec![scan])
+        }
+        pub fn publish_scans(&mut self, db: &mut Database<'_>, s: Vec<Scan>) -> Result<(), IndexError> {
+            self.publish_cancellable(db, s, &CancelToken::new())
+        }
+        /// Only an explicit offline notification can disconnect an inaccessible
+        /// directory. A failed iterator never generates this transition.
+        pub fn disconnect(&mut self, db: &mut Database<'_>, b: LibraryRevision, dir: &Path) -> Result<(), IndexError> {
+            self.disconnect_cancellable(db, b, dir, &CancelToken::new())
+        }
+        pub fn preview_relink(&self, key: MediaKey, file: AuthorizedFile) -> Result<Relink, IndexError> {
+            self.preview_relink_cancellable(key, file, &CancelToken::new())
+        }
+        pub fn mark(&mut self, db: &mut Database<'_>, b: LibraryRevision, k: MediaKey, m: Mark) -> Result<(), IndexError> {
+            self.mark_cancellable(db, b, k, m, &CancelToken::new())
+        }
+        pub fn observe_remote(&mut self, db: &mut Database<'_>, b: LibraryRevision, id: ResourceId, title: String) -> Result<MediaKey, IndexError> {
+            self.update(db, b, None, None, |lib| Ok(lib.observe_remote(id, title)?))
+        }
     }
 
     /// For joining a committed scan to the caller's selected rows. Registered
     /// paths are metadata only and never grant permission to read a file.
-    pub fn local_files(&self, directory: &Path) -> impl Iterator<Item = (MediaKey, &Path)> {
-        self.library
-            .search(
-                Scope::Directory(directory),
-                "",
-                Filter::Available,
-                Sort::Name,
-                false,
-            )
-            .into_iter()
-            .filter_map(|row| match &row.location {
-                Location::Local(file) => Some((row.key, file.path.as_path())),
-                _ => None,
-            })
-    }
-
-    pub fn revision(&self) -> LibraryRevision {
-        self.base
+    pub fn local_files(&self, dir: &Path) -> impl Iterator<Item = (MediaKey, &Path)> {
+        let rows = self.library.search(
+            Scope::Directory(dir),
+            "",
+            Filter::Available,
+            Sort::Name,
+            false,
+        );
+        rows.into_iter().filter_map(|row| match &row.location {
+            Location::Local(f) => Some((row.key, f.path.as_path())),
+            _ => None,
+        })
     }
 
     /// Look up the caller's authorized file only. Don't enumerate its siblings,
@@ -669,33 +794,29 @@ impl LibraryIndex {
         cancel: &CancelToken,
     ) -> Result<Option<LocalMatch>, IndexError> {
         active(Some(cancel))?;
-        let Some((key, registered)) =
-            self.library
-                .local_by_path(path)
-                .and_then(|row| match &row.location {
-                    Location::Local(file) => Some((row.key, file)),
-                    Location::Remote { .. } => None,
-                })
+        let Some((key, Location::Local(reg))) = self
+            .library
+            .local_by_path(path)
+            .map(|r| (r.key, &r.location))
         else {
             return Ok(None);
         };
         check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
-        let verified = inspect(
+        let v = inspect(
             AuthorizedFile {
                 path: path.into(),
                 captured: None,
             },
             Some(cancel),
         )?;
-        if verified.file.object != registered.object || verified.file.digest != registered.digest {
-            return Ok(None);
-        }
-        Ok(Some(LocalMatch {
-            base: self.base,
-            key,
-            path: verified.file.path,
-            stamp: verified.stamp,
-        }))
+        Ok(
+            (v.file.object == reg.object && v.file.digest == reg.digest).then_some(LocalMatch {
+                base: self.base,
+                key,
+                path: v.file.path,
+                stamp: v.stamp,
+            }),
+        )
     }
 
     // Publish the complete scan in one transaction. The header also
@@ -714,8 +835,7 @@ impl LibraryIndex {
         }
         base.check(db)?;
         let observation = self.base.observation.checked_add(1).ok_or(DbError::Limit)?;
-        let versions = &self.versions;
-        let mut committed_rows: Option<(u64, Vec<ContentId>)> = None;
+        let (versions, mut committed_rows) = (&self.versions, None);
         let result = self.library.try_update(edit, |next, changed| {
             if changed.is_empty() {
                 return Ok(());
@@ -728,11 +848,11 @@ impl LibraryIndex {
                     Ok((id, format!("{ITEMS}{}", id.0), StoredEntry::encode(row)?))
                 })
                 .collect::<Result<Vec<_>, IndexError>>()?;
-            let header = serde_json::to_vec(&Header {
+            let hdr = Header {
                 profile: base.profile.0,
                 count: next.len(),
-            })
-            .map_err(|_| DbError::Invalid)?;
+            };
+            let header = serde_json::to_vec(&hdr).map_err(|_| DbError::Invalid)?;
             let mut changes = Vec::with_capacity(1 + pending.len());
             changes.push(Change {
                 collection: Collection::Library,
@@ -744,10 +864,8 @@ impl LibraryIndex {
                 collection: Collection::Library,
                 key,
                 value,
-                expected: versions.get(id).copied(),
+                expected: versions.get(*id),
             }));
-            // Large indexes can take time to serialize. Check the approved
-            // object after assembling the batch, just before publication.
             if let Some((path, stamp)) = approved {
                 active(cancel)?;
                 check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
@@ -756,30 +874,18 @@ impl LibraryIndex {
             active(cancel)?;
             committed_rows = Some((
                 db.commit(base.session, &changes)?,
-                pending.into_iter().map(|(id, _, _)| id).collect(),
+                pending.into_iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
             ));
             Ok(())
         })?;
         if let Some((committed, ids)) = committed_rows {
             for id in ids {
-                self.versions.insert(id, committed);
+                self.versions.set(id, committed);
             }
             self.base.version = Some(committed);
         }
         self.base.observation = observation;
         Ok(result)
-    }
-
-    pub fn publish(&mut self, db: &mut Database<'_>, scan: Scan) -> Result<(), IndexError> {
-        self.publish_scans(db, vec![scan])
-    }
-
-    pub fn publish_scans(
-        &mut self,
-        db: &mut Database<'_>,
-        scans: Vec<Scan>,
-    ) -> Result<(), IndexError> {
-        self.publish_cancellable(db, scans, &CancelToken::new())
     }
 
     pub fn publish_cancellable(
@@ -796,15 +902,14 @@ impl LibraryIndex {
                     return Err(LibraryError::Stale.into());
                 }
                 let mut files = Vec::with_capacity(scan.observations.len());
-                for observation in scan.observations {
+                for obs in scan.observations {
                     active(Some(cancel))?;
-                    FileStamp::verify(&observation.file.path, Some(&observation.stamp))?;
-                    files.push(observation.file);
+                    FileStamp::verify(&obs.file.path, Some(&obs.stamp))?;
+                    files.push(obs.file);
                 }
                 listings.push((scan.directory, files));
             }
-            library.rescan_directories(listings)?;
-            Ok(())
+            Ok(library.rescan_directories(listings)?)
         })
     }
 
@@ -812,30 +917,14 @@ impl LibraryIndex {
     pub fn add(
         &mut self,
         db: &mut Database<'_>,
-        file: VerifiedFile,
+        VerifiedFile(Observation { file, stamp }): VerifiedFile,
         cancel: &CancelToken,
     ) -> Result<MediaKey, IndexError> {
-        let VerifiedFile(Observation { file, stamp }) = file;
         let path = file.path.clone();
         FileStamp::verify(&path, Some(&stamp))?;
-        self.update(
-            db,
-            self.base,
-            Some(cancel),
-            Some((&path, &stamp)),
-            |library| Ok(library.add(file)?),
-        )
-    }
-
-    /// Only an explicit offline notification can disconnect an inaccessible
-    /// directory. A failed iterator never generates this transition.
-    pub fn disconnect(
-        &mut self,
-        db: &mut Database<'_>,
-        base: LibraryRevision,
-        directory: &Path,
-    ) -> Result<(), IndexError> {
-        self.disconnect_cancellable(db, base, directory, &CancelToken::new())
+        self.update(db, self.base, Some(cancel), Some((&path, &stamp)), |lib| {
+            Ok(lib.add(file)?)
+        })
     }
 
     pub fn disconnect_cancellable(
@@ -845,18 +934,9 @@ impl LibraryIndex {
         directory: &Path,
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
-        self.update(db, base, Some(cancel), None, |library| {
-            library.rescan(directory, Vec::new())?;
-            Ok(())
+        self.update(db, base, Some(cancel), None, |lib| {
+            Ok(lib.rescan(directory, Vec::new())?)
         })
-    }
-
-    pub fn preview_relink(
-        &self,
-        key: MediaKey,
-        file: AuthorizedFile,
-    ) -> Result<Relink, IndexError> {
-        self.preview_relink_cancellable(key, file, &CancelToken::new())
     }
 
     pub fn preview_relink_cancellable(
@@ -866,8 +946,7 @@ impl LibraryIndex {
         cancel: &CancelToken,
     ) -> Result<Relink, IndexError> {
         active(Some(cancel))?;
-        let entry = self.library.get(key).ok_or(LibraryError::Stale)?;
-        if entry.available {
+        if self.library.get(key).ok_or(LibraryError::Stale)?.available {
             return Err(LibraryError::NotMissing.into());
         }
         check_directory(file.path.parent().ok_or(LibraryError::Invalid)?)?;
@@ -888,9 +967,9 @@ impl LibraryIndex {
         db: &mut Database<'_>,
         choice: Relink,
     ) -> Result<(), IndexError> {
-        if self.base != choice.base {
-            return Err(DbError::Stale.into());
-        }
+        (self.base == choice.base)
+            .then_some(())
+            .ok_or(DbError::Stale)?;
         choice.base.check(db)?;
         let cancel = CancelToken::new();
         self.confirm_verified_relink(db, choice.recheck(&cancel)?, &cancel)
@@ -901,10 +980,9 @@ impl LibraryIndex {
     pub fn confirm_verified_relink(
         &mut self,
         db: &mut Database<'_>,
-        verified: VerifiedRelink,
+        VerifiedRelink(choice): VerifiedRelink,
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
-        let choice = verified.0;
         let Observation { file, stamp } = choice.candidate;
         let path = file.path.clone();
         self.update(
@@ -912,23 +990,8 @@ impl LibraryIndex {
             choice.base,
             Some(cancel),
             Some((&path, &stamp)),
-            |library| {
-                library.relink(choice.key, file)?;
-                Ok(())
-            },
+            |lib| Ok(lib.relink(choice.key, file)?),
         )
-    }
-
-    pub fn observe_remote(
-        &mut self,
-        db: &mut Database<'_>,
-        base: LibraryRevision,
-        id: ResourceId,
-        title: String,
-    ) -> Result<MediaKey, IndexError> {
-        self.update(db, base, None, None, |library| {
-            Ok(library.observe_remote(id, title)?)
-        })
     }
 
     /// Prepare only changed favorites, keeping the current header and row
@@ -950,7 +1013,7 @@ impl LibraryIndex {
             changes.push((
                 format!("{ITEMS}{}", key.content.0),
                 Record {
-                    revision: *self.versions.get(&key.content).ok_or(DbError::Stale)?,
+                    revision: self.versions.get(key.content).ok_or(DbError::Stale)?,
                     value: StoredEntry::encode(entry)?,
                 },
             ));
@@ -963,16 +1026,6 @@ impl LibraryIndex {
             changes.push((HEADER.to_owned(), header));
         }
         Ok(changes)
-    }
-
-    pub fn mark(
-        &mut self,
-        db: &mut Database<'_>,
-        base: LibraryRevision,
-        key: MediaKey,
-        mark: Mark,
-    ) -> Result<(), IndexError> {
-        self.mark_cancellable(db, base, key, mark, &CancelToken::new())
     }
 
     pub fn mark_cancellable(
@@ -1011,7 +1064,7 @@ mod entry_tests {
     use super::*;
     use crate::{Profile, ProfileMode};
 
-    fn lib_change<'a>(key: &'a str, value: &'a [u8], expected: Option<u64>) -> Change<'a> {
+    fn ch<'a>(key: &'a str, value: &'a [u8], expected: Option<u64>) -> Change<'a> {
         Change {
             collection: Collection::Library,
             key,
@@ -1021,15 +1074,16 @@ mod entry_tests {
     }
 
     fn stored_local(path: PathBuf, digest: [u8; 32]) -> StoredEntry<'static> {
+        let location = StoredLocation::Local {
+            path: path.into(),
+            object: None,
+            digest,
+            captured: None,
+        };
         StoredEntry {
             revision: 1,
             title: "track.mkv".into(),
-            location: StoredLocation::Local {
-                path: path.into(),
-                object: None,
-                digest,
-                captured: None,
-            },
+            location,
             available: true,
             favorite: false,
             bookmarked: false,
@@ -1042,86 +1096,54 @@ mod entry_tests {
         let temp = tempfile::tempdir().unwrap();
         let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
         let mut db = Database::open(&profile).unwrap();
-        let key = MediaKey {
-            profile: ProfileId(db.profile_id()),
-            content: ContentId(1),
-            revision: ContentRevision(1),
+        let mk = |p, c, r| MediaKey {
+            profile: ProfileId(p),
+            content: ContentId(c),
+            revision: ContentRevision(r),
         };
+        let (pid, session, name) = (db.profile_id(), db.session_id(), "entry/1");
+        let key = mk(pid, 1, 1);
         let header = serde_json::to_vec(&Header {
-            profile: key.profile.0,
+            profile: pid,
             count: 1,
         })
         .unwrap();
         let mut entry = stored_local(temp.path().join("track.mkv"), [5; 32]);
-        let (session, name, original) = (
-            db.session_id(),
-            "entry/1",
-            serde_json::to_vec(&entry).unwrap(),
-        );
-        let first = db
-            .commit(
-                session,
-                &[
-                    lib_change(HEADER, &header, None),
-                    lib_change(name, &original, None),
-                ],
-            )
-            .unwrap();
+        let orig = serde_json::to_vec(&entry).unwrap();
+        let init = [ch(HEADER, &header, None), ch(name, &orig, None)];
+        let first = db.commit(session, &init).unwrap();
         assert_eq!(LibraryIndex::entry(&db, key).unwrap().key, key);
-        for stale in [
-            MediaKey {
-                profile: ProfileId(key.profile.0 ^ 1),
-                ..key
-            },
-            MediaKey {
-                revision: ContentRevision(2),
-                ..key
-            },
-            MediaKey {
-                content: ContentId(2),
-                ..key
-            },
-        ] {
-            assert!(matches!(
-                LibraryIndex::entry(&db, stale),
-                Err(IndexError::Library(LibraryError::Stale))
-            ));
+        let stale_err = IndexError::Library(LibraryError::Stale);
+        for stale in [mk(pid ^ 1, 1, 1), mk(pid, 1, 2), mk(pid, 2, 1)] {
+            assert_eq!(LibraryIndex::entry(&db, stale).err(), Some(stale_err));
         }
         let digest = hex_encode(&[5; 32]);
         let find = |db: &Database<'_>| {
-            LibraryIndex::copies(db, &HashSet::from([digest.as_str()]))
-                .unwrap()
-                .into_iter()
-                .map(|file| (file.key, file.path))
+            let rows = LibraryIndex::copies(db, &HashSet::from([digest.as_str()])).unwrap();
+            rows.into_iter()
+                .map(|f| (f.key, f.path))
                 .collect::<Vec<_>>()
         };
         assert_eq!(find(&db), [(key, None)]);
         fs::write(temp.path().join("track.mkv"), b"x").unwrap();
         assert_eq!(find(&db), [(key, Some(temp.path().join("track.mkv")))]);
-        db.commit(session, &[lib_change("entry/0broken", b"{", None)])
+        db.commit(session, &[ch("entry/0broken", b"{", None)])
             .unwrap();
         assert_eq!(find(&db).len(), 1);
-        let orphan = db
-            .commit(session, &[lib_change(name, &original, Some(first))])
-            .unwrap();
-        let broken = |db: &Database<'_>| {
-            matches!(
-                LibraryIndex::entry(db, key),
-                Err(IndexError::Database(DbError::Corrupt))
-            )
-        };
-        assert!(broken(&db));
+        let orphan = db.commit(session, &[ch(name, &orig, Some(first))]).unwrap();
+        let corrupt = Some(IndexError::Database(DbError::Corrupt));
+        assert_eq!(LibraryIndex::entry(&db, key).err(), corrupt);
         entry.title = "wrong.mkv".into();
         let bad = serde_json::to_vec(&entry).unwrap();
         db.commit(
             session,
             &[
-                lib_change(HEADER, &header, Some(first)),
-                lib_change(name, &bad, Some(orphan)),
+                ch(HEADER, &header, Some(first)),
+                ch(name, &bad, Some(orphan)),
             ],
         )
         .unwrap();
-        assert!(broken(&db));
+        assert_eq!(LibraryIndex::entry(&db, key).err(), corrupt);
     }
 
     #[test]
@@ -1129,47 +1151,44 @@ mod entry_tests {
         let temp = tempfile::tempdir().unwrap();
         let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
         let mut db = Database::open(&profile).unwrap();
-        let header = serde_json::to_vec(&Header {
+        let hdr = Header {
             profile: db.profile_id(),
             count: 1,
-        })
-        .unwrap();
+        };
+        let header = serde_json::to_vec(&hdr).unwrap();
         let raw =
             serde_json::to_vec(&stored_local(temp.path().join("track.mkv"), [6; 32])).unwrap();
-        db.commit(
-            db.session_id(),
-            &[
-                lib_change(HEADER, &header, None),
-                lib_change("entry/1", &raw, None),
-                lib_change("entry/+1", &raw, None),
-                lib_change("entry/01", &raw, None),
-            ],
-        )
-        .unwrap();
+        let ops = [
+            ch(HEADER, &header, None),
+            ch("entry/1", &raw, None),
+            ch("entry/+1", &raw, None),
+            ch("entry/01", &raw, None),
+        ];
+        db.commit(db.session_id(), &ops).unwrap();
         let digest = hex_encode(&[6; 32]);
         let found = LibraryIndex::copies(&db, &HashSet::from([digest.as_str()])).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].key.content, ContentId(1));
+        assert_eq!((found.len(), found[0].key.content), (1, ContentId(1)));
     }
 
     #[test]
     fn copies_prefilter_never_misses_decoy_digest_in_filename_or_escaped_keys() {
         let (d7, d9) = ([7u8; 32], [9u8; 32]);
         let wanted = HashSet::from([d7]);
+        let mask = first_byte_mask(&wanted);
+        let decoy_name =
+            "\"digest\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0].mkv";
         let decoy = serde_json::to_vec(&serde_json::json!({
-            "revision": 1u64,
-            "location": { "Local": { "path": "/tmp/\"digest\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0].mkv", "object": null, "digest": d7, "captured": null } },
-            "title": "\"digest\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0].mkv",
-            "available": true, "favorite": false, "bookmarked": false, "last_opened": null
+            "revision": 1u64, "title": decoy_name, "available": true, "favorite": false, "bookmarked": false, "last_opened": null,
+            "location": { "Local": { "path": format!("/tmp/{decoy_name}"), "object": null, "digest": d7, "captured": null } }
         }))
         .unwrap();
-        assert!(raw_entry_may_match_digest(&decoy, &wanted));
+        assert!(raw_entry_may_match_digest(&decoy, &wanted, &mask));
         let escaped = br#"{"title":"\"digest\":[bad","location":{"Local":{"\u0064igest":[7,7]}}}"#;
-        assert!(raw_entry_may_match_digest(escaped, &wanted));
+        assert!(raw_entry_may_match_digest(escaped, &wanted, &mask));
         let other =
             serde_json::to_vec(&serde_json::json!({ "location": { "Local": { "digest": d9 } } }))
                 .unwrap();
-        assert!(!raw_entry_may_match_digest(&other, &wanted));
+        assert!(!raw_entry_may_match_digest(&other, &wanted, &mask));
     }
 }
 
@@ -1202,70 +1221,45 @@ mod relink_tests {
         fs::write(&original, b"original").unwrap();
         fs::write(&candidate, b"new take").unwrap();
         let mut db = Database::open(&profile).unwrap();
-        let mut index = LibraryIndex::open(&db).unwrap();
-        let scan = index.revision().scan(&home, [Ok(file(&original))]).unwrap();
-        index.publish(&mut db, scan).unwrap();
-        let key = index.view().entries().next().unwrap().key;
-        index
-            .mark(&mut db, index.revision(), key, Mark::Favorite(true))
+        let mut idx = LibraryIndex::open(&db).unwrap();
+        let scan = idx.revision().scan(&home, [Ok(file(&original))]).unwrap();
+        idx.publish(&mut db, scan).unwrap();
+        let key = idx.view().entries().next().unwrap().key;
+        idx.mark(&mut db, idx.revision(), key, Mark::Favorite(true))
             .unwrap();
-        let (live, revoked) = (CancelToken::new(), CancelToken::new());
-        revoked.cancel();
+        let (live, dead) = (CancelToken::new(), CancelToken::new());
+        dead.cancel();
+        let rev = idx.revision();
         assert!(
-            index
-                .disconnect_cancellable(&mut db, index.revision(), &home, &revoked)
+            idx.disconnect_cancellable(&mut db, rev, &home, &dead)
                 .is_err()
         );
         assert!(
-            index
-                .mark_cancellable(
-                    &mut db,
-                    index.revision(),
-                    key,
-                    Mark::Favorite(false),
-                    &revoked
-                )
+            idx.mark_cancellable(&mut db, rev, key, Mark::Favorite(false), &dead)
                 .is_err()
         );
-        assert!(index.view().get(key).unwrap().available);
-        index.disconnect(&mut db, index.revision(), &home).unwrap();
-        assert!(index.preview_relink(key, file(&candidate)).is_err());
+        assert!(idx.view().get(key).unwrap().available);
+        idx.disconnect(&mut db, rev, &home).unwrap();
+        assert!(idx.preview_relink(key, file(&candidate)).is_err());
         fs::write(&candidate, b"original").unwrap();
-        let pick = |index: &LibraryIndex| index.preview_relink(key, file(&candidate)).unwrap();
         assert!(
-            index
-                .preview_relink_cancellable(key, file(&candidate), &revoked)
+            idx.preview_relink_cancellable(key, file(&candidate), &dead)
                 .is_err()
         );
-        assert!(pick(&index).recheck(&revoked).is_err());
-        let verified = pick(&index).recheck(&live).unwrap();
-        assert!(
-            index
-                .confirm_verified_relink(&mut db, verified, &revoked)
-                .is_err()
-        );
-        let verified = pick(&index).recheck(&live).unwrap();
+        let pick = |i: &LibraryIndex| i.preview_relink(key, file(&candidate)).unwrap();
+        assert!(pick(&idx).recheck(&dead).is_err());
+        let v = pick(&idx).recheck(&live).unwrap();
+        assert!(idx.confirm_verified_relink(&mut db, v, &dead).is_err());
+        let v = pick(&idx).recheck(&live).unwrap();
         fs::rename(&candidate, other.join("new.mp4")).unwrap();
         fs::write(&candidate, b"original").unwrap();
-        assert!(
-            index
-                .confirm_verified_relink(&mut db, verified, &live)
-                .is_err()
-        );
-        let verified = pick(&index).recheck(&live).unwrap();
-        let scan = index.revision().scan(&home, [Ok(file(&original))]).unwrap();
-        index.publish(&mut db, scan).unwrap();
-        assert!(
-            index
-                .confirm_verified_relink(&mut db, verified, &live)
-                .is_err()
-        );
-        let row = LibraryIndex::open(&db)
-            .unwrap()
-            .view()
-            .get(key)
-            .unwrap()
-            .clone();
+        assert!(idx.confirm_verified_relink(&mut db, v, &live).is_err());
+        let v = pick(&idx).recheck(&live).unwrap();
+        let scan = idx.revision().scan(&home, [Ok(file(&original))]).unwrap();
+        idx.publish(&mut db, scan).unwrap();
+        assert!(idx.confirm_verified_relink(&mut db, v, &live).is_err());
+        let reopened = LibraryIndex::open(&db).unwrap();
+        let row = reopened.view().get(key).unwrap();
         assert!(row.available && row.favorite);
         assert!(matches!(&row.location, Location::Local(local) if local.path == original));
     }
@@ -1279,22 +1273,21 @@ mod relink_tests {
         fs::write(&known, b"known").unwrap();
         fs::write(&opened, b"opened").unwrap();
         let mut db = Database::open(&profile).unwrap();
-        let mut index = LibraryIndex::open(&db).unwrap();
+        let mut idx = LibraryIndex::open(&db).unwrap();
         let (live, revoked) = (CancelToken::new(), CancelToken::new());
         revoked.cancel();
         let read = |path: &Path| VerifiedFile::read(path.to_owned(), &live).unwrap();
-        let first = index.add(&mut db, read(&known), &live).unwrap();
+        let first = idx.add(&mut db, read(&known), &live).unwrap();
         let waiting = read(&opened);
-        index
-            .mark(&mut db, index.revision(), first, Mark::Favorite(true))
+        idx.mark(&mut db, idx.revision(), first, Mark::Favorite(true))
             .unwrap();
-        let second = index.add(&mut db, waiting, &live).unwrap();
+        let second = idx.add(&mut db, waiting, &live).unwrap();
         assert_ne!(first, second);
-        assert_eq!(index.add(&mut db, read(&opened), &live).unwrap(), second);
-        assert!(index.add(&mut db, read(&opened), &revoked).is_err());
+        assert_eq!(idx.add(&mut db, read(&opened), &live).unwrap(), second);
+        assert!(idx.add(&mut db, read(&opened), &revoked).is_err());
         let changed = read(&opened);
         fs::write(&opened, b"another film").unwrap();
-        assert!(index.add(&mut db, changed, &live).is_err());
+        assert!(idx.add(&mut db, changed, &live).is_err());
         let stored = LibraryIndex::open(&db).unwrap();
         assert!(
             stored.view().get(first).unwrap().favorite
@@ -1308,121 +1301,62 @@ mod relink_tests {
     fn remote_relink_preserves_marks_isolates_revision_and_blocks_cross_account_merge() {
         let (_temp, _root, profile) = setup();
         let mut db = Database::open(&profile).unwrap();
-        let mut index = LibraryIndex::open(&db).unwrap();
-        let live = CancelToken::new();
-        let original_id = ResourceId {
-            profile: db.profile_id(),
-            account: 7,
-            source: 3,
-            object: 100,
-            revision: 1,
+        let mut idx = LibraryIndex::open(&db).unwrap();
+        let (live, pid) = (CancelToken::new(), db.profile_id());
+        let rid = move |account, source, object, revision| ResourceId {
+            profile: pid,
+            account,
+            source,
+            object,
+            revision,
             representation: 0,
         };
-        let key_a = index
-            .observe_remote(&mut db, index.revision(), original_id, "Episode 1".into())
+        let r1 = rid(7, 3, 100, 1);
+        let key_a = idx
+            .observe_remote(&mut db, idx.revision(), r1, "Ep 1".into())
             .unwrap();
-        let _key_b = index
-            .observe_remote(
-                &mut db,
-                index.revision(),
-                ResourceId {
-                    object: 200,
-                    ..original_id
-                },
-                "Episode 2".into(),
-            )
+        let r2 = rid(7, 3, 200, 1);
+        idx.observe_remote(&mut db, idx.revision(), r2, "Ep 2".into())
             .unwrap();
-        index
-            .mark(&mut db, index.revision(), key_a, Mark::Favorite(true))
+        idx.mark(&mut db, idx.revision(), key_a, Mark::Favorite(true))
             .unwrap();
-        index
-            .mark(&mut db, index.revision(), key_a, Mark::Bookmarked(true))
+        idx.mark(&mut db, idx.revision(), key_a, Mark::Bookmarked(true))
             .unwrap();
-        for (bad, expected) in [
-            (
-                ResourceId {
-                    account: 8,
-                    object: 300,
-                    revision: 2,
-                    ..original_id
-                },
-                LibraryError::Invalid,
-            ),
-            (
-                ResourceId {
-                    source: 9,
-                    object: 300,
-                    revision: 2,
-                    ..original_id
-                },
-                LibraryError::Invalid,
-            ),
-            (
-                ResourceId {
-                    object: 200,
-                    revision: 2,
-                    ..original_id
-                },
-                LibraryError::Occupied,
-            ),
+        for (bad, exp) in [
+            (rid(8, 3, 300, 2), LibraryError::Invalid),
+            (rid(7, 9, 300, 2), LibraryError::Invalid),
+            (rid(7, 3, 200, 2), LibraryError::Occupied),
         ] {
-            assert_eq!(
-                index.relink_remote(&mut db, index.revision(), key_a, bad, None, &live),
-                Err(IndexError::Library(expected))
-            );
+            let res = idx.relink_remote(&mut db, idx.revision(), key_a, bad, None, &live);
+            assert_eq!(res, Err(IndexError::Library(exp)));
         }
-        let updated = index
+        let rev = idx.revision();
+        let updated = idx
             .relink_remote(
                 &mut db,
-                index.revision(),
+                rev,
                 key_a,
-                ResourceId {
-                    object: 305,
-                    revision: 1,
-                    ..original_id
-                },
-                Some("Episode 1 (Remastered)".into()),
+                rid(7, 3, 305, 1),
+                Some("Ep 1 HD".into()),
                 &live,
             )
             .unwrap();
         assert_eq!((updated.content, updated.revision.0), (key_a.content, 2));
-        assert!(index.view().get(key_a).is_none());
-        let third = index
-            .relink_remote(
-                &mut db,
-                index.revision(),
-                updated,
-                ResourceId {
-                    object: 306,
-                    revision: 1,
-                    ..original_id
-                },
-                None,
-                &live,
-            )
+        assert!(idx.view().get(key_a).is_none());
+        let rev = idx.revision();
+        let third = idx
+            .relink_remote(&mut db, rev, updated, rid(7, 3, 306, 1), None, &live)
             .unwrap();
         assert_eq!((third.content, third.revision.0), (key_a.content, 3));
-        assert!(
-            third != key_a
-                && third != updated
-                && index.view().get(key_a).is_none()
-                && index.view().get(updated).is_none()
-        );
+        assert!(third != key_a && third != updated && idx.view().get(updated).is_none());
         let reopened = LibraryIndex::open(&db).unwrap();
         let entry = reopened.view().get(third).unwrap();
-        assert!(
-            entry.favorite
-                && entry.bookmarked
-                && entry.available
-                && entry.title == "Episode 1 (Remastered)"
-        );
-        assert!(matches!(
-            entry.location,
-            Location::Remote {
-                source: 3,
-                account: 7,
-                object: 306
-            }
-        ));
+        assert!(entry.favorite && entry.bookmarked && entry.available && entry.title == "Ep 1 HD");
+        let exp_loc = Location::Remote {
+            source: 3,
+            account: 7,
+            object: 306,
+        };
+        assert!(entry.location == exp_loc);
     }
 }

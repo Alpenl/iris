@@ -13,62 +13,70 @@ fn item(path: &Path) -> io::Result<AuthorizedFile> {
     })
 }
 
-#[test]
-fn rescan_after_interruption_and_reopen_preserves_one_owner() {
+fn open_root() -> (tempfile::TempDir, std::path::PathBuf, Profile) {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
+    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
+    (temp, base, profile)
+}
+
+fn scan_pub(
+    index: &mut LibraryIndex,
+    db: &mut Database<'_>,
+    dir: &Path,
+    items: impl IntoIterator<Item = io::Result<AuthorizedFile>>,
+) {
+    let s = index.revision().scan(dir, items).unwrap();
+    index.publish(db, s).unwrap();
+}
+
+#[test]
+fn rescan_after_interruption_and_reopen_preserves_one_owner() {
+    let (_temp, base, profile) = open_root();
     let dir = base.join("selected");
     fs::create_dir(&dir).unwrap();
-    let path = dir.join("a.mkv");
-    let moved = dir.join("b.mkv");
-    let other = base.join("untouched.mkv");
+    let (path, moved, other) = (
+        dir.join("a.mkv"),
+        dir.join("b.mkv"),
+        base.join("untouched.mkv"),
+    );
     fs::write(&path, b"take A").unwrap();
     fs::write(&other, b"take A").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
     let fresh = index.revision();
     assert!(fresh.scan(&dir, [item(&other)]).is_err());
-    // The media file reached disk, but the first indexing pass never committed.
     drop(fresh.scan(&dir, [item(&path)]).unwrap());
     assert_eq!(LibraryIndex::open(&db).unwrap().view().entries().count(), 0);
-    index
-        .publish(&mut db, fresh.scan(&dir, [item(&path)]).unwrap())
-        .unwrap();
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
     let key = index.view().entries().next().unwrap().key;
-    let at = index.revision();
-    let stored_revision = db.revision().unwrap();
-    index
-        .publish(&mut db, at.scan(&dir, [item(&path)]).unwrap())
-        .unwrap();
+    let (at, stored_revision) = (index.revision(), db.revision().unwrap());
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
     assert_eq!(db.revision().unwrap(), stored_revision);
     assert_ne!(index.revision(), at);
     let at = index.revision();
     let stale = at.scan(&dir, [item(&path)]).unwrap();
     index.mark(&mut db, at, key, Mark::Favorite(true)).unwrap();
-    assert!(matches!(
+    assert_eq!(
         index.publish(&mut db, stale),
         Err(IndexError::Database(DbError::Stale))
-    ));
+    );
     fs::rename(&path, &moved).unwrap();
     fs::write(&path, b"take B").unwrap();
-    let scan = index
-        .revision()
-        .scan(&dir, [item(&path), item(&moved)])
-        .unwrap();
-    index.publish(&mut db, scan).unwrap();
+    scan_pub(&mut index, &mut db, &dir, [item(&path), item(&moved)]);
     let old_session = index.revision();
     drop(db);
     drop(profile);
     let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
-    let favorites = index
+    let favs = index
         .view()
         .search(Scope::Local, "", Filter::Favorites, Sort::Name, false);
-    assert_eq!(favorites.len(), 1);
-    assert_eq!(favorites[0].key, key);
-    assert_eq!(favorites[0].title, "b.mkv");
+    assert_eq!(
+        (favs.len(), favs[0].key, favs[0].title.as_str()),
+        (1, key, "b.mkv")
+    );
     assert_eq!(index.view().entries().count(), 2);
     assert!(
         index
@@ -80,19 +88,15 @@ fn rescan_after_interruption_and_reopen_preserves_one_owner() {
 
 #[test]
 fn changed_files_cannot_publish_partial_results_or_retarget_a_relink() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let (_temp, base, profile) = open_root();
     let dir = base.join("media");
     fs::create_dir(&dir).unwrap();
     let path = dir.join("a.mkv");
     fs::write(&path, b"take A").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
-    let scan = index.revision().scan(&dir, [item(&path)]).unwrap();
-    index.publish(&mut db, scan).unwrap();
-    let key = index.view().entries().next().unwrap().key;
-    let at = index.revision();
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
+    let (key, at) = (index.view().entries().next().unwrap().key, index.revision());
     assert!(
         at.scan(&dir, [item(&path), Err(io::ErrorKind::Interrupted.into())])
             .is_err()
@@ -117,18 +121,16 @@ fn changed_files_cannot_publish_partial_results_or_retarget_a_relink() {
         .preview_relink(key, item(&candidate).unwrap())
         .unwrap();
     index.confirm_relink(&mut db, choice).unwrap();
-    let restored = LibraryIndex::open(&db).unwrap();
-    assert_eq!(restored.view().get(key).unwrap().title, "copy.mkv");
+    let reopened = LibraryIndex::open(&db).unwrap();
+    assert_eq!(reopened.view().get(key).unwrap().title, "copy.mkv");
     assert_eq!(fs::read(path).unwrap(), b"take B");
 }
 
 #[test]
 fn independent_views_compare_the_same_collection_revision_in_sqlite() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let (_temp, base, profile) = open_root();
     let path = base.join("a.mkv");
     fs::write(&path, b"first").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut one = LibraryIndex::open(&db).unwrap();
     let mut two = LibraryIndex::open(&db).unwrap();
@@ -142,23 +144,18 @@ fn independent_views_compare_the_same_collection_revision_in_sqlite() {
 
 #[test]
 fn directory_change_invalidates_an_empty_scan_before_it_disconnects_active_work() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let dir = base.join("media");
+    let (_temp, base, profile) = open_root();
+    let (dir, hidden) = (base.join("media"), base.join("a.mkv"));
     let path = dir.join("a.mkv");
     fs::create_dir(&dir).unwrap();
     fs::write(&path, b"first").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
-    let initial = index.revision().scan(&dir, [item(&path)]).unwrap();
-    index.publish(&mut db, initial).unwrap();
-    let hidden = base.join("a.mkv");
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
     fs::rename(&path, &hidden).unwrap();
     let late = index.revision().scan(&dir, []).unwrap();
     fs::rename(&hidden, &path).unwrap();
-    let current = index.revision().scan(&dir, [item(&path)]).unwrap();
-    index.publish(&mut db, current).unwrap();
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
     assert!(index.publish(&mut db, late).is_err());
     assert!(index.view().entries().next().unwrap().available);
 }
@@ -166,14 +163,11 @@ fn directory_change_invalidates_an_empty_scan_before_it_disconnects_active_work(
 #[cfg(unix)]
 #[test]
 fn a_redirect_during_enumeration_is_rejected_before_reading_the_next_item() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let dir = base.join("selected");
-    let other = base.join("not-selected");
+    let (_temp, base, profile) = open_root();
+    let (dir, other) = (base.join("selected"), base.join("not-selected"));
     fs::create_dir(&dir).unwrap();
     fs::create_dir(&other).unwrap();
     fs::write(other.join("clip.mkv"), b"unrelated").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let db = Database::open(&profile).unwrap();
     let index = LibraryIndex::open(&db).unwrap();
     let input = std::iter::once_with(|| {
@@ -188,12 +182,11 @@ fn a_redirect_during_enumeration_is_rejected_before_reading_the_next_item() {
 #[test]
 fn remote_rendition_and_cut_have_different_identity_rules_after_reload() {
     use iris_core::resource::ResourceId;
-
     let temp = tempfile::tempdir().unwrap();
     let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
-    let mut index = LibraryIndex::open(&db).unwrap();
-    let resource = ResourceId {
+    let mut idx = LibraryIndex::open(&db).unwrap();
+    let res = ResourceId {
         profile: profile.id(),
         account: 27,
         source: 3,
@@ -201,40 +194,33 @@ fn remote_rendition_and_cut_have_different_identity_rules_after_reload() {
         revision: 1,
         representation: 8,
     };
-    let original = index
-        .observe_remote(&mut db, index.revision(), resource, "Talk".into())
+    let orig = idx
+        .observe_remote(&mut db, idx.revision(), res, "Talk".into())
         .unwrap();
-    index
-        .mark(&mut db, index.revision(), original, Mark::Bookmarked(true))
+    idx.mark(&mut db, idx.revision(), orig, Mark::Bookmarked(true))
         .unwrap();
-    let mut index = LibraryIndex::open(&db).unwrap();
-    let new_rendition = ResourceId {
+    let mut idx = LibraryIndex::open(&db).unwrap();
+    let r_hd = ResourceId {
         representation: 11,
-        ..resource
+        ..res
     };
-    let refreshed = index
-        .observe_remote(&mut db, index.revision(), new_rendition, "Talk HD".into())
+    let refreshed = idx
+        .observe_remote(&mut db, idx.revision(), r_hd, "Talk HD".into())
         .unwrap();
-    assert_eq!(refreshed, original);
-    let other_account = ResourceId {
-        account: 1,
-        ..resource
-    };
-    let separate = index
-        .observe_remote(&mut db, index.revision(), other_account, "Talk".into())
+    assert_eq!(refreshed, orig);
+    let r_acc = ResourceId { account: 1, ..res };
+    let separate = idx
+        .observe_remote(&mut db, idx.revision(), r_acc, "Talk".into())
         .unwrap();
-    assert_ne!(separate.content, original.content);
-    let edit = ResourceId {
-        revision: 2,
-        ..resource
-    };
-    let revised = index
-        .observe_remote(&mut db, index.revision(), edit, "Talk".into())
+    assert_ne!(separate.content, orig.content);
+    let r_rev = ResourceId { revision: 2, ..res };
+    let revised = idx
+        .observe_remote(&mut db, idx.revision(), r_rev, "Talk".into())
         .unwrap();
-    assert_eq!(revised.content, original.content);
+    assert_eq!(revised.content, orig.content);
     let reloaded = LibraryIndex::open(&db).unwrap();
     assert_eq!(reloaded.view().entries().count(), 2);
-    assert!(reloaded.view().get(original).is_none());
+    assert!(reloaded.view().get(orig).is_none());
     assert!(reloaded.view().get(revised).unwrap().bookmarked);
     assert!(!reloaded.view().get(separate).unwrap().bookmarked);
 }
@@ -242,25 +228,21 @@ fn remote_rendition_and_cut_have_different_identity_rules_after_reload() {
 #[test]
 fn an_unreadable_index_can_never_be_reopened_as_an_empty_library() {
     use iris_data::db::{Change, Collection};
-
     let temp = tempfile::tempdir().unwrap();
     let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let broken = b"unreadable library";
-    db.commit(
-        profile.session_id(),
-        &[Change {
-            collection: Collection::Library,
-            key: "head",
-            expected: None,
-            value: broken,
-        }],
-    )
-    .unwrap();
-    assert!(matches!(
-        LibraryIndex::open(&db),
-        Err(IndexError::Database(DbError::Corrupt))
-    ));
+    let op = Change {
+        collection: Collection::Library,
+        key: "head",
+        expected: None,
+        value: broken,
+    };
+    db.commit(profile.session_id(), &[op]).unwrap();
+    assert_eq!(
+        LibraryIndex::open(&db).err(),
+        Some(IndexError::Database(DbError::Corrupt))
+    );
     assert_eq!(
         db.get(Collection::Library, "head").unwrap().unwrap().value,
         broken
@@ -269,20 +251,15 @@ fn an_unreadable_index_can_never_be_reopened_as_an_empty_library() {
 
 #[test]
 fn both_ends_of_a_move_publish_together_regardless_of_enumeration_order() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let src = base.join("a");
-    let dst = base.join("b");
+    let (_temp, base, profile) = open_root();
+    let (src, dst) = (base.join("a"), base.join("b"));
     fs::create_dir(&src).unwrap();
     fs::create_dir(&dst).unwrap();
-    let first = src.join("first.mkv");
-    let second = dst.join("second.mkv");
+    let (first, second) = (src.join("first.mkv"), dst.join("second.mkv"));
     fs::write(&first, b"clip").unwrap();
-    let profile = Profile::open(&base, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
-    let scan = index.revision().scan(&src, [item(&first)]).unwrap();
-    index.publish(&mut db, scan).unwrap();
+    scan_pub(&mut index, &mut db, &src, [item(&first)]);
     let key = index.view().entries().next().unwrap().key;
     fs::rename(&first, &second).unwrap();
     let at = index.revision();
@@ -299,35 +276,32 @@ fn both_ends_of_a_move_publish_together_regardless_of_enumeration_order() {
 #[test]
 fn a_matching_path_alone_cannot_restore_progress_or_add_an_unlisted_file() {
     use iris_base::rt::CancelToken;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let (_temp, root, profile) = open_root();
     let dir = root.join("media");
     fs::create_dir(&dir).unwrap();
     let path = dir.join("clip.mkv");
     fs::write(&path, b"take A").unwrap();
-    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
     let cancel = CancelToken::new();
     assert!(index.resolve_local(&path, &cancel).unwrap().is_none());
     assert_eq!(index.view().entries().count(), 0);
-    let scan = index.revision().scan(&dir, [item(&path)]).unwrap();
-    index.publish(&mut db, scan).unwrap();
+    scan_pub(&mut index, &mut db, &dir, [item(&path)]);
     let key = index.view().entries().next().unwrap().key;
     let found = index.resolve_local(&path, &cancel).unwrap().unwrap();
     assert_eq!(
         index.local_files(&dir).collect::<Vec<_>>(),
-        vec![(key, path.as_path())]
+        [(key, path.as_path())]
     );
     assert_eq!(found.confirm(&db).unwrap(), key);
     let stale = index.resolve_local(&path, &cancel).unwrap().unwrap();
     index
         .mark(&mut db, index.revision(), key, Mark::Favorite(true))
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         stale.confirm(&db),
         Err(IndexError::Database(DbError::Stale))
-    ));
+    );
     let stale = index.resolve_local(&path, &cancel).unwrap().unwrap();
     fs::write(&path, b"take B").unwrap();
     assert!(stale.confirm(&db).is_err());
@@ -342,30 +316,27 @@ fn a_matching_path_alone_cannot_restore_progress_or_add_an_unlisted_file() {
 #[test]
 fn cancelled_enumeration_and_superseded_publication_preserve_the_library() {
     use iris_base::rt::CancelToken;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let (_temp, root, profile) = open_root();
     let dir = root.join("media");
     fs::create_dir(&dir).unwrap();
     let path = dir.join("first.mkv");
     fs::write(&path, b"first").unwrap();
-    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
-    let base = index.revision();
-    let token = CancelToken::new();
+    let (base, token) = (index.revision(), CancelToken::new());
     let files = std::iter::once_with(|| {
         token.cancel();
         item(&path)
     });
-    assert!(matches!(
-        base.scan_cancellable(&dir, files, &token),
-        Err(IndexError::File(io::ErrorKind::Interrupted))
-    ));
+    assert_eq!(
+        base.scan_cancellable(&dir, files, &token).err(),
+        Some(IndexError::File(io::ErrorKind::Interrupted))
+    );
     let scan = base.scan(&dir, [item(&path)]).unwrap();
-    assert!(matches!(
+    assert_eq!(
         index.publish_cancellable(&mut db, vec![scan], &token),
         Err(IndexError::File(io::ErrorKind::Interrupted))
-    ));
+    );
     assert!(index.resolve_local(&path, &token).is_err());
     assert_eq!(index.revision(), base);
     assert_eq!(LibraryIndex::open(&db).unwrap().view().entries().count(), 0);

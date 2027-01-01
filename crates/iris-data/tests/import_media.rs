@@ -37,17 +37,17 @@ fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
 }
 
 fn register(db: &mut Database<'_>, path: &Path) -> MediaKey {
-    let mut library = LibraryIndex::open(db).unwrap();
+    let mut lib = LibraryIndex::open(db).unwrap();
     let file = AuthorizedFile {
         path: path.into(),
         captured: None,
     };
-    let scan = library
+    let scan = lib
         .revision()
         .scan(path.parent().unwrap(), [Ok(file)])
         .unwrap();
-    library.publish(db, scan).unwrap();
-    library.view().entries().find(|e| e.available).unwrap().key
+    lib.publish(db, scan).unwrap();
+    lib.view().entries().find(|e| e.available).unwrap().key
 }
 
 fn record(uri: &str) -> String {
@@ -115,10 +115,8 @@ fn independent_selections_preserve_disconnected_rows_and_repeat_occurrences_afte
     assert_eq!(db.revision().unwrap(), before + 1);
     assert!(PlaylistStore::catalog(&db).unwrap().is_empty());
     let mut selected = preview(&old, &db, Queue).unwrap();
-    assert_eq!(
-        (selected.items(), selected.offline(), selected.duplicates()),
-        (2, 2, 1)
-    );
+    assert_eq!(selected.items(), 2);
+    assert_eq!((selected.offline(), selected.duplicates()), (2, 1));
     assert_eq!(selected.confirm(&mut db), Ok(Outcome::Imported));
     drop(db);
     let mut db = Database::open_current(&profile).unwrap();
@@ -139,13 +137,8 @@ fn independent_selections_preserve_disconnected_rows_and_repeat_occurrences_afte
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].id, rows[1].id);
     assert!(rows.iter().all(|row| row.track.media == key));
-    assert_eq!(
-        (
-            rows[0].track.title.as_deref(),
-            rows[1].track.title.as_deref()
-        ),
-        (Some("First"), Some("再看"))
-    );
+    assert_eq!(rows[0].track.title.as_deref(), Some("First"));
+    assert_eq!(rows[1].track.title.as_deref(), Some("再看"));
     assert!(store.checkpoint().is_none());
     assert_eq!(
         fs::read(old.join("records.tsv")).unwrap(),
@@ -158,6 +151,7 @@ fn independent_selections_preserve_disconnected_rows_and_repeat_occurrences_afte
 fn unknown_columns_duplicates_truncation_and_invalid_queue_never_write() {
     let (_temp, old, profile) = setup();
     let db = Database::open(&profile).unwrap();
+    let err = |s| preview(&old, &db, s).err();
     let row = record("file:///example.mp4");
     for invalid in [
         row.trim_end().to_owned(),
@@ -167,10 +161,7 @@ fn unknown_columns_duplicates_truncation_and_invalid_queue_never_write() {
         row.replace('\n', "\twatched=0a\n"),
     ] {
         fs::write(old.join("records.tsv"), invalid).unwrap();
-        assert_eq!(
-            preview(&old, &db, Favorites).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(err(Favorites), Some(ImportError::InvalidSource));
     }
     for invalid in [
         r#"{"version":1,"order":"sequential","items":["#,
@@ -182,10 +173,7 @@ fn unknown_columns_duplicates_truncation_and_invalid_queue_never_write() {
         r#"{"version":1,"order":"shuffle","items":[{"uri":"x","title":"","kind":"new"}]}"#,
     ] {
         fs::write(old.join("queue.json"), invalid).unwrap();
-        assert_eq!(
-            preview(&old, &db, Queue).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(err(Queue), Some(ImportError::InvalidSource));
     }
     assert_eq!(db.revision().unwrap(), 0);
 }
@@ -240,12 +228,9 @@ fn replacement_and_never_indexed_paths_cannot_attach_to_a_different_cut() {
     fs::write(old.join("queue.json"), queue(missing)).unwrap();
     let before = db.revision().unwrap();
     for input in [Favorites, Queue] {
-        let mut selection = preview(&old, &db, input).unwrap();
-        assert_eq!(
-            (selection.status(), selection.unmatched()),
-            (Status::Conflict, 2)
-        );
-        assert_eq!(selection.confirm(&mut db), Err(ImportError::Conflict));
+        let mut sel = preview(&old, &db, input).unwrap();
+        assert_eq!((sel.status(), sel.unmatched()), (Status::Conflict, 2));
+        assert_eq!(sel.confirm(&mut db), Err(ImportError::Conflict));
     }
     assert_eq!(db.revision().unwrap(), before);
     assert!(!LibraryIndex::entry(&db, second).unwrap().favorite);
@@ -255,40 +240,37 @@ fn replacement_and_never_indexed_paths_cannot_attach_to_a_different_cut() {
 fn no_op_retries_still_require_the_original_document_and_all_writer_locks() {
     let (_temp, old, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
-    fs::write(
-        old.join("records.tsv"),
-        record("file:///clip").replace("\t1\t", "\t0\t"),
-    )
-    .unwrap();
+    let rec = record("file:///clip").replace("\t1\t", "\t0\t");
+    fs::write(old.join("records.tsv"), rec).unwrap();
     fs::write(
         old.join("queue.json"),
         br#"{"version":1,"order":"shuffle","items":[]}"#,
     )
     .unwrap();
-    for (selection, name, lock) in [
+    for (sel, name, lock) in [
         (Favorites, "records.tsv", "records.lock"),
         (Queue, "queue.json", "queue.lock"),
     ] {
-        let mut empty = preview(&old, &db, selection).unwrap();
+        let mut empty = preview(&old, &db, sel).unwrap();
         assert_eq!(empty.items(), 0);
         assert_eq!(empty.confirm(&mut db), Ok(Outcome::AlreadyMatches));
-        let active = fs::File::options()
+        let active = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(old.join(lock))
             .unwrap();
         active.try_lock().unwrap();
-        assert_eq!(preview(&old, &db, selection).err(), Some(ImportError::Busy));
+        assert_eq!(preview(&old, &db, sel).err(), Some(ImportError::Busy));
         assert_eq!(empty.confirm(&mut db), Err(ImportError::Busy));
         drop(active);
         assert_eq!(empty.confirm(&mut db), Err(ImportError::Expired));
         for file in [name, lock] {
-            let mut selected = preview(&old, &db, selection).unwrap();
+            let mut selected = preview(&old, &db, sel).unwrap();
             let path = old.join(file);
             let saved = path.with_extension("saved");
             fs::rename(&path, &saved).unwrap();
             assert_eq!(
-                preview(&old, &db, selection).err(),
+                preview(&old, &db, sel).err(),
                 Some(ImportError::Unavailable)
             );
             assert!(!path.exists());
@@ -351,17 +333,10 @@ fn same_named_user_list_is_never_adopted() {
     fs::write(old.join("queue.json"), queue(&uri)).unwrap();
     PlaylistStore::create(&mut db, "Iris 0.0.67".into(), vec![key.into()]).unwrap();
     let before = db.revision().unwrap();
-    assert_eq!(
-        preview(&old, &db, Queue).unwrap().confirm(&mut db),
-        Err(ImportError::Conflict)
-    );
-    assert_eq!(
-        (
-            db.revision().unwrap(),
-            PlaylistStore::catalog(&db).unwrap()[0].rows
-        ),
-        (before, 1)
-    );
+    let res = preview(&old, &db, Queue).unwrap().confirm(&mut db);
+    assert_eq!(res, Err(ImportError::Conflict));
+    assert_eq!(db.revision().unwrap(), before);
+    assert_eq!(PlaylistStore::catalog(&db).unwrap()[0].rows, 1);
 }
 
 fn original_marks(uri: &str) -> Vec<u8> {
@@ -401,15 +376,10 @@ fn import_old_annotations_and_folder_rules_once_and_preserve_originals() {
         assert_eq!((plan.status(), plan.items()), (Status::Ready, 1));
         plan.cancel();
         assert_eq!(db.revision().unwrap(), before);
-        assert_eq!(
-            preview(&old, &db, selection).unwrap().confirm(&mut db),
-            Ok(Outcome::Imported)
-        );
+        let run = |d: &mut Database<'_>| preview(&old, d, selection).unwrap().confirm(d);
+        assert_eq!(run(&mut db), Ok(Outcome::Imported));
         assert_eq!(db.revision().unwrap(), before + 1);
-        assert_eq!(
-            preview(&old, &db, selection).unwrap().confirm(&mut db),
-            Ok(Outcome::AlreadyMatches)
-        );
+        assert_eq!(run(&mut db), Ok(Outcome::AlreadyMatches));
         assert_eq!(
             (db.revision().unwrap(), &fs::read(p).unwrap()),
             (before + 1, data)
@@ -421,16 +391,11 @@ fn import_old_annotations_and_folder_rules_once_and_preserve_originals() {
         db.photo_marks(key).unwrap().value(),
         PhotoMarks::new(4, Some(ColorLabel::Green), true).unwrap()
     );
-    let markers = db
-        .get(
-            Collection::TimeMarkers,
-            &format!(
-                "markers/{}/{}/{}",
-                key.profile.0, key.content.0, key.revision.0
-            ),
-        )
-        .unwrap()
-        .unwrap();
+    let mkey = format!(
+        "markers/{}/{}/{}",
+        key.profile.0, key.content.0, key.revision.0
+    );
+    let markers = db.get(Collection::TimeMarkers, &mkey).unwrap().unwrap();
     let mut expected = vec![1];
     let hash = ring::digest::digest(&ring::digest::SHA256, b"first cut");
     expected.extend(iris_base::text::hex_encode(hash.as_ref()).as_bytes());
@@ -477,8 +442,10 @@ fn metadata_preview_cannot_overwrite_a_changed_target_or_partially_publish() {
     fs::write(file.with_extension("lock"), []).unwrap();
     let original = original_marks(&uri);
     fs::write(&file, &original).unwrap();
-    let mut plan = preview(&old, &db, Annotations).unwrap();
-    let rev = db.revision().unwrap();
+    let (mut plan, rev) = (
+        preview(&old, &db, Annotations).unwrap(),
+        db.revision().unwrap(),
+    );
     fs::write(&file, b"{}").unwrap();
     assert_eq!(plan.confirm(&mut db), Err(ImportError::SourceChanged));
     for invalid in [
@@ -495,10 +462,8 @@ fn metadata_preview_cannot_overwrite_a_changed_target_or_partially_publish() {
     mixed["file:///never-granted/no.mp4"] = mixed[&uri].clone();
     fs::write(&file, mixed.to_string()).unwrap();
     let mut plan = preview(&old, &db, Annotations).unwrap();
-    assert_eq!(
-        (plan.unmatched(), plan.confirm(&mut db)),
-        (1, Err(ImportError::Conflict))
-    );
+    assert_eq!(plan.unmatched(), 1);
+    assert_eq!(plan.confirm(&mut db), Err(ImportError::Conflict));
     assert_eq!(db.revision().unwrap(), rev);
     fs::write(&file, &original).unwrap();
     let mut stale = preview(&old, &db, Annotations).unwrap();
@@ -506,28 +471,22 @@ fn metadata_preview_cannot_overwrite_a_changed_target_or_partially_publish() {
         "markers/{}/{}/{}",
         key.profile.0, key.content.0, key.revision.0
     );
-    db.commit(
-        db.session_id(),
-        &[Change {
-            collection: Collection::TimeMarkers,
-            key: &mkey,
-            expected: None,
-            value: b"future data",
-        }],
-    )
-    .unwrap();
+    let op = Change {
+        collection: Collection::TimeMarkers,
+        key: &mkey,
+        expected: None,
+        value: b"future data",
+    };
+    db.commit(db.session_id(), &[op]).unwrap();
     assert_eq!(stale.confirm(&mut db), Err(ImportError::TargetChanged));
-    assert_eq!(
-        preview(&old, &db, Annotations).unwrap().confirm(&mut db),
-        Err(ImportError::Conflict)
-    );
-    assert_eq!(
-        db.get(Collection::TimeMarkers, &mkey)
-            .unwrap()
-            .unwrap()
-            .value,
-        b"future data"
-    );
+    let res = preview(&old, &db, Annotations).unwrap().confirm(&mut db);
+    assert_eq!(res, Err(ImportError::Conflict));
+    let val = db
+        .get(Collection::TimeMarkers, &mkey)
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(val, b"future data");
     assert_eq!(db.photo_marks(key).unwrap().value().rating(), 0);
 }
 

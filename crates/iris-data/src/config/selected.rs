@@ -63,47 +63,41 @@ struct Snapshot {
 impl Snapshot {
     fn open(profile: &Profile, directory: &Path) -> Result<Self> {
         let folder = external(profile, directory)?;
-        if folder != directory {
-            return Err(DbError::Invalid);
-        }
-        // Don't extend a library archive or an interrupted originals copy.
-        reject_present(
-            std::iter::once(folder.join("works"))
-                .chain(folder.ancestors().map(|parent| parent.join(db::FILE))),
-            DbError::Conflict,
-        )?;
+        (folder == directory)
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
+        let checks = std::iter::once(folder.join("works"))
+            .chain(folder.ancestors().map(|p| p.join(db::FILE)));
+        reject_present(checks, DbError::Conflict)?;
         let path = folder.join(BACKUP);
-        let present = single_file(&path)?.is_some();
-        let file = fs_util::read_stamped_file_bounded(&path, LIMIT)?;
-        if present != file.is_some() {
-            return Err(DbError::Stale);
-        }
-        Ok(Self { folder, file })
+        let (present, file) = (
+            single_file(&path)?.is_some(),
+            fs_util::read_stamped_file_bounded(&path, LIMIT)?,
+        );
+        (present == file.is_some())
+            .then_some(Self { folder, file })
+            .ok_or(DbError::Stale)
     }
 
     fn verify(&self, profile: &Profile) -> Result<()> {
         let actual = Self::open(profile, &self.folder).map_err(|_| DbError::Stale)?;
-        if actual.file != self.file {
-            return Err(DbError::Stale);
-        }
-        Ok(())
+        (actual.file == self.file)
+            .then_some(())
+            .ok_or(DbError::Stale)
     }
 }
 
 fn backup_scope(config: &Config<'_>) -> Result<(u64, usize)> {
     let raw = config.file.bytes().ok_or(DbError::Invalid)?;
-    let source_bytes = raw.len() as u64;
-    let document = ImDocument::parse(std::str::from_utf8(raw).map_err(|_| DbError::Corrupt)?)
+    let doc = ImDocument::parse(std::str::from_utf8(raw).map_err(|_| DbError::Corrupt)?)
         .map_err(|_| DbError::Corrupt)?;
     let known = Preferences::KEYS
         .iter()
-        .filter(|key| document.as_table().contains_key(key))
+        .filter(|k| doc.as_table().contains_key(k))
         .count();
-    if known == 0 {
-        return Err(DbError::Unsupported);
-    }
-    let omitted = document.as_table().len() - known;
-    Ok((source_bytes, omitted))
+    (known > 0)
+        .then_some((raw.len() as u64, doc.as_table().len() - known))
+        .ok_or(DbError::Unsupported)
 }
 
 /// Metadata only. The source bytes, profile borrow and destination handles
@@ -134,12 +128,9 @@ impl PreferenceBackup {
         })
     }
 
-    pub fn write_bytes(&self) -> u64 {
-        self.write_bytes
-    }
-
-    pub fn omitted(&self) -> usize {
-        self.omitted
+    crate::getters! {
+        pub fn write_bytes(&self) -> u64 { self.write_bytes }
+        pub fn omitted(&self) -> usize { self.omitted }
     }
 
     /// Only the original live session can complete the reviewed backup.
@@ -200,17 +191,19 @@ impl<'p> PreferenceCopy<'p> {
     /// unrecognized configuration must not turn into a backup of defaults.
     pub fn backup(profile: &'p Profile, directory: &Path) -> Result<Self> {
         let config = Config::open(profile)?;
-        let (source_bytes, omitted) = backup_scope(&config)?;
-        let selected = Snapshot::open(profile, directory)?;
+        let ((source_bytes, omitted), selected) =
+            (backup_scope(&config)?, Snapshot::open(profile, directory)?);
         let (step, write_bytes) = if let Some((bytes, _)) = &selected.file {
-            if decode_backup(bytes, profile.id())? != config.preferences {
-                return Err(DbError::Conflict);
-            }
+            (decode_backup(bytes, profile.id())? == config.preferences)
+                .then_some(())
+                .ok_or(DbError::Conflict)?;
             (Step::AlreadyMatches, 0)
         } else {
             let bytes = config.backup_bytes()?;
-            let size = bytes.len() as u64;
-            let target = NewFile::selected(&selected.folder.join(BACKUP))?;
+            let (size, target) = (
+                bytes.len() as u64,
+                NewFile::selected(&selected.folder.join(BACKUP))?,
+            );
             target.check_space(size)?;
             (Step::WriteBackup(target, bytes), size)
         };
@@ -227,11 +220,9 @@ impl<'p> PreferenceCopy<'p> {
     /// Restore only an absent settings file. A different existing document
     /// (including data we cannot read losslessly) always stays in place.
     pub fn restore(profile: &'p Profile, directory: &Path) -> Result<Self> {
-        let config = Config::open(profile)?;
-        let selected = Snapshot::open(profile, directory)?;
+        let (config, selected) = (Config::open(profile)?, Snapshot::open(profile, directory)?);
         let (bytes, _) = selected.file.as_ref().ok_or(DbError::Invalid)?;
-        let source_bytes = bytes.len() as u64;
-        let preferences = decode_backup(bytes, profile.id())?;
+        let (source_bytes, preferences) = (bytes.len() as u64, decode_backup(bytes, profile.id())?);
         let (step, write_bytes) = if config.file.bytes().is_none() {
             let size = config.preview_bytes(&preferences.changes())? as u64;
             (Step::RestoreMissing(Box::new(preferences)), size)
@@ -250,25 +241,13 @@ impl<'p> PreferenceCopy<'p> {
         })
     }
 
-    pub fn transaction_id(&self) -> u64 {
-        self.config.revision.opening
-    }
-
-    pub fn source_bytes(&self) -> u64 {
-        self.source_bytes
-    }
-
-    pub fn write_bytes(&self) -> u64 {
-        self.write_bytes
-    }
-
-    /// Unknown top-level keys or tables never leave the source document.
-    pub fn omitted(&self) -> usize {
-        self.omitted
-    }
-
-    pub fn already_matches(&self) -> bool {
-        matches!(self.step, Step::AlreadyMatches)
+    crate::getters! {
+        pub fn transaction_id(&self) -> u64 { self.config.revision.opening }
+        pub fn source_bytes(&self) -> u64 { self.source_bytes }
+        pub fn write_bytes(&self) -> u64 { self.write_bytes }
+        /// Unknown top-level keys or tables never leave the source document.
+        pub fn omitted(&self) -> usize { self.omitted }
+        pub fn already_matches(&self) -> bool { matches!(self.step, Step::AlreadyMatches) }
     }
 
     pub fn confirm(self) -> Result<()> {

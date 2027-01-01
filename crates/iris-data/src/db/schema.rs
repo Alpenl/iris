@@ -68,11 +68,8 @@ pub(super) fn upgrade(
 
 pub(super) fn revision(conn: &Connection, profile: u64) -> Result<u64, DbError> {
     let (id, revision): (i64, i64) = conn
-        .query_row(
-            "SELECT profile, revision FROM state WHERE slot=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT profile, revision FROM state WHERE slot=1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?
         .ok_or(DbError::Corrupt)?;
     if from_sql_int(id)? != profile {
@@ -87,13 +84,11 @@ pub(super) fn inspect(conn: &Connection, profile: u64) -> Result<(i64, u64), DbE
     if app != APP || !(1..=VERSION).contains(&version) {
         return Err(DbError::Unsupported);
     }
-    let mut objects = conn.prepare("SELECT sql FROM sqlite_schema ORDER BY name LIMIT 4")?;
+    let mut objects = conn.prepare_cached("SELECT sql FROM sqlite_schema ORDER BY name LIMIT 4")?;
     let mut rows = objects.query([])?;
     let expected = [CHANGES, RECORDS, STATE];
     for sql in &expected[usize::from(version == 1)..] {
-        let Some(row) = rows.next()? else {
-            return Err(DbError::Corrupt);
-        };
+        let row = rows.next()?.ok_or(DbError::Corrupt)?;
         if row.get_ref(0)?.as_str().ok() != Some(*sql) {
             return Err(DbError::Unsupported);
         }
@@ -101,27 +96,25 @@ pub(super) fn inspect(conn: &Connection, profile: u64) -> Result<(i64, u64), DbE
     if rows.next()?.is_some() {
         return Err(DbError::Unsupported);
     }
-    let check: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
-    if check != "ok" {
+    drop(rows);
+    drop(objects);
+    if conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
         return Err(DbError::Corrupt);
     }
     let revision = revision(conn, profile)?;
-    let highest: i64 =
-        conn.query_row("SELECT coalesce(max(revision),0) FROM records", [], |row| {
-            row.get(0)
-        })?;
+    let max_sql = if version == VERSION {
+        "SELECT coalesce(max(revision),0) FROM changes"
+    } else {
+        "SELECT coalesce(max(revision),0) FROM records"
+    };
+    let highest: i64 = conn.prepare_cached(max_sql)?.query_row([], |r| r.get(0))?;
     if from_sql_int(highest)? != revision {
         return Err(DbError::Corrupt);
     }
-    if version == VERSION {
-        let inconsistent: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM records r LEFT JOIN changes c USING(collection,key)
-                 WHERE c.revision IS NOT r.revision) OR EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [], |row| row.get(0)
-        )?;
-        if inconsistent {
-            return Err(DbError::Corrupt);
-        }
+    let bad_sql = "SELECT EXISTS(SELECT 1 FROM records r LEFT JOIN changes c USING(collection,key)
+        WHERE c.revision IS NOT r.revision) OR EXISTS(SELECT 1 FROM pragma_foreign_key_check)";
+    if version == VERSION && conn.prepare_cached(bad_sql)?.query_row([], |r| r.get(0))? {
+        return Err(DbError::Corrupt);
     }
     Ok((version, revision))
 }
@@ -148,11 +141,8 @@ fn advance_tx<T>(
     if !dirty {
         return Ok(value);
     }
-    if tx
-        .prepare_cached("UPDATE state SET revision=?1 WHERE slot=1 AND revision=?2")?
-        .execute([next, previous])?
-        != 1
-    {
+    let set_rev = "UPDATE state SET revision=?1 WHERE slot=1 AND revision=?2";
+    if tx.prepare_cached(set_rev)?.execute([next, previous])? != 1 {
         return Err(DbError::Conflict);
     }
     before_commit()?;
@@ -167,22 +157,19 @@ pub(super) fn commit(
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
     advance_tx(conn, profile, before_commit, |tx, next| {
-        let mut insert = tx.prepare_cached(INSERT)?;
-        let mut update = tx.prepare_cached(UPDATE)?;
-        let mut mark = tx.prepare_cached(MARK)?;
-        for change in changes {
-            let collection = change.collection as i64;
-            let expected = change.expected.map(sql_int).transpose()?;
-            let changed = match expected {
-                None => insert.execute(params![collection, change.key, next, change.value])?,
-                Some(old) => {
-                    update.execute(params![collection, change.key, next, change.value, old])?
-                }
+        let mut ins = tx.prepare_cached(INSERT)?;
+        let mut upd = tx.prepare_cached(UPDATE)?;
+        let mut mrk = tx.prepare_cached(MARK)?;
+        for c in changes {
+            let (col, exp) = (c.collection as i64, c.expected.map(sql_int).transpose()?);
+            let n = match exp {
+                None => ins.execute(params![col, c.key, next, c.value])?,
+                Some(old) => upd.execute(params![col, c.key, next, c.value, old])?,
             };
-            if changed != 1 {
+            if n != 1 {
                 return Err(DbError::Conflict);
             }
-            if mark.execute(params![collection, change.key, next, expected])? != 1 {
+            if mrk.execute(params![col, c.key, next, exp])? != 1 {
                 return Err(DbError::Corrupt);
             }
         }
@@ -224,11 +211,10 @@ fn delete_tx(
     }
     if hit_max {
         // `changes` mirrors every `(collection, key, revision)` without multi-MB blobs.
-        let highest: i64 = tx
-            .prepare_cached("SELECT coalesce(max(revision),0) FROM changes")?
-            .query_row([], |row| row.get(0))?;
-        tx.prepare_cached("UPDATE state SET revision=?1 WHERE slot=1")?
-            .execute([highest])?;
+        let max_sql = "SELECT coalesce(max(revision),0) FROM changes";
+        let highest: i64 = tx.prepare_cached(max_sql)?.query_row([], |r| r.get(0))?;
+        let set_sql = "UPDATE state SET revision=?1 WHERE slot=1";
+        tx.prepare_cached(set_sql)?.execute([highest])?;
     }
     before_commit()?;
     tx.commit()?;
@@ -244,23 +230,25 @@ pub(super) fn delete_prefix(
 ) -> Result<usize, DbError> {
     delete_tx(conn, profile, before_commit, |tx, current| {
         let upper = prefix_upper_bound(prefix);
-        let (mut chg, mut rec, mut rows);
-        if let Some(end) = upper.as_deref() {
-            chg = tx
-                .prepare_cached("DELETE FROM changes WHERE collection=?1 AND key>=?2 AND key<?3")?;
-            rec = tx.prepare_cached(
+        let (c_sql, r_sql) = if upper.is_some() {
+            (
+                "DELETE FROM changes WHERE collection=?1 AND key>=?2 AND key<?3",
                 "DELETE FROM records WHERE collection=?1 AND key>=?2 AND key<?3 RETURNING revision",
-            )?;
-            chg.execute(params![collection, prefix, end])?;
-            rows = rec.query(params![collection, prefix, end])?;
+            )
         } else {
-            chg = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key>=?2")?;
-            rec = tx.prepare_cached(
+            (
+                "DELETE FROM changes WHERE collection=?1 AND key>=?2",
                 "DELETE FROM records WHERE collection=?1 AND key>=?2 RETURNING revision",
-            )?;
+            )
+        };
+        let (mut chg, mut rec) = (tx.prepare_cached(c_sql)?, tx.prepare_cached(r_sql)?);
+        let mut rows = if let Some(end) = upper.as_deref() {
+            chg.execute(params![collection, prefix, end])?;
+            rec.query(params![collection, prefix, end])?
+        } else {
             chg.execute(params![collection, prefix])?;
-            rows = rec.query(params![collection, prefix])?;
-        }
+            rec.query(params![collection, prefix])?
+        };
         let (mut count, mut hit_max) = (0usize, false);
         while let Some(row) = rows.next()? {
             count += 1;
@@ -280,18 +268,14 @@ pub(super) fn delete_keys(
         return Ok(0);
     }
     delete_tx(conn, profile, before_commit, |tx, current| {
-        let mut del_change =
-            tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
-        let mut del_record = tx.prepare_cached(
-            "DELETE FROM records WHERE collection=?1 AND key=?2 RETURNING revision",
-        )?;
+        let mut dc = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
+        let r_sql = "DELETE FROM records WHERE collection=?1 AND key=?2 RETURNING revision";
+        let mut dr = tx.prepare_cached(r_sql)?;
         let (mut deleted, mut hit_max) = (0usize, false);
-        for (collection, key) in targets {
-            del_change.execute(params![collection, key])?;
-            if let Some(rev) = del_record
-                .query_row(params![collection, key], |row| row.get::<_, i64>(0))
-                .optional()?
-            {
+        for (col, key) in targets {
+            dc.execute(params![col, key])?;
+            let q = dr.query_row(params![col, key], |r| r.get::<_, i64>(0));
+            if let Some(rev) = q.optional()? {
                 deleted += 1;
                 hit_max |= rev == current;
             }

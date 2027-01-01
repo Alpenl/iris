@@ -34,9 +34,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) fn directory(selected: &Path) -> Result<PathBuf, ImportError> {
-    if !selected.is_absolute() {
-        return Err(Unavailable);
-    }
+    selected.is_absolute().then_some(()).ok_or(Unavailable)?;
     let meta = selected.symlink_metadata().map_err(|_| Unavailable)?;
     if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
         return Err(Unavailable);
@@ -55,32 +53,25 @@ fn check_journals(root: &Path) -> Result<(), ImportError> {
     Ok(())
 }
 
-fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
-    single_file(path)
-        .map_err(|_| Unavailable)?
-        .ok_or(Unavailable)?;
-    fs_util::open_stamped_file(path)
-        .map_err(|_| Unavailable)?
-        .ok_or(Unavailable)
+crate::getters! {
+    fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
+        single_file(path).map_err(|_| Unavailable)?.ok_or(Unavailable)?;
+        fs_util::open_stamped_file(path).map_err(|_| Unavailable)?.ok_or(Unavailable)
+    }
+    fn verify_lock(path: &Path, stamp: &FileStamp) -> Result<(), ImportError> {
+        single_file(path).map_err(|_| SourceChanged)?.ok_or(SourceChanged)?;
+        FileStamp::verify(path, Some(stamp)).map_err(|_| SourceChanged)
+    }
 }
 
 pub(super) fn share(path: &Path) -> Result<(ProfileLock, FileStamp), ImportError> {
     let (file, stamp) = open(path)?;
-    if !stamp.is_empty() {
-        return Err(Unavailable);
-    }
+    stamp.is_empty().then_some(()).ok_or(Unavailable)?;
     file.try_lock_shared().map_err(|err| match err {
         TryLockError::WouldBlock => Busy,
         TryLockError::Error(_) => Unavailable,
     })?;
     Ok((ProfileLock(file), stamp))
-}
-
-fn verify_lock(path: &Path, stamp: &FileStamp) -> Result<(), ImportError> {
-    single_file(path)
-        .map_err(|_| SourceChanged)?
-        .ok_or(SourceChanged)?;
-    FileStamp::verify(path, Some(stamp)).map_err(|_| SourceChanged)
 }
 
 impl Identity {
@@ -98,14 +89,13 @@ impl Identity {
             root,
             locks: [first, second],
         };
-        source.verify()?;
-        Ok((source, [instance, restore]))
+        source.verify().map(|()| (source, [instance, restore]))
     }
 
     pub fn verify(&self) -> Result<(), ImportError> {
-        if directory(&self.root)? != self.root {
-            return Err(SourceChanged);
-        }
+        (directory(&self.root)? == self.root)
+            .then_some(())
+            .ok_or(SourceChanged)?;
         check_journals(&self.root)?;
         for (name, stamp) in LEGACY_LOCKS.iter().zip(&self.locks) {
             verify_lock(&self.root.join(name), stamp)?;
@@ -115,8 +105,10 @@ impl Identity {
 }
 
 impl Snapshot {
-    pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
-        Self::read_file(selected, target, LEGACY_SETTINGS, None, MAX_BYTES)
+    crate::getters! {
+        pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
+            Self::read_file(selected, target, LEGACY_SETTINGS, None, MAX_BYTES)
+        }
     }
 
     pub(super) fn read_file(
@@ -141,19 +133,19 @@ impl Snapshot {
                 Unavailable
             }
         })?;
+        let version = Version {
+            identity: source,
+            file: stamp,
+            name,
+            store_lock,
+        };
         let snapshot = Self {
-            version: Version {
-                identity: source,
-                file: stamp,
-                name,
-                store_lock,
-            },
+            version,
             bytes,
             _locks: locks,
             _store: guard,
         };
-        snapshot.verify()?;
-        Ok(snapshot)
+        snapshot.verify().map(|()| snapshot)
     }
 
     pub fn verify(&self) -> Result<(), ImportError> {

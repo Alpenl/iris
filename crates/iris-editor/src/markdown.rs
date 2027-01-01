@@ -10,8 +10,8 @@ pub(crate) enum LineKind {
 }
 
 impl LineKind {
-    pub fn is_code(self) -> bool {
-        matches!(self, Self::Fence | Self::Code)
+    crate::getters! {
+        pub fn is_code(self) -> bool { matches!(self, Self::Fence | Self::Code) }
     }
 }
 
@@ -22,9 +22,22 @@ pub struct Link {
     pub target: String,
 }
 
-pub(crate) fn is_fence_like(line: &str) -> bool {
-    let b = line.trim_start().as_bytes();
-    b.starts_with(b"```") || b.starts_with(b"~~~")
+crate::getters! {
+    pub(crate) fn is_fence_like(line: &str) -> bool {
+        let b = line.trim_start().as_bytes();
+        b.starts_with(b"```") || b.starts_with(b"~~~")
+    }
+    pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
+        let mut fence = None;
+        text.split('\n').map(|l| classify_line(l, &mut fence)).collect()
+    }
+    /// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
+    pub fn links(line: &str) -> Vec<Link> {
+        let mut found = Vec::new();
+        scan_links(line, |range, t, _| found.push(Link { range, target: t.to_owned() }));
+        found
+    }
+    fn tone(tone: Tone) -> Class { Class { tone, ..Class::default() } }
 }
 
 pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> LineKind {
@@ -55,13 +68,6 @@ pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> Line
             }
         }
     }
-}
-
-pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
-    let mut fence = None;
-    text.split('\n')
-        .map(|l| classify_line(l, &mut fence))
-        .collect()
 }
 
 /// What a line starts with, and what the line after it should start with.
@@ -137,6 +143,7 @@ pub(crate) struct Class {
 
 /// Scans every Markdown link in `line` in strictly O(L) time.
 fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, bool)) {
+    let bytes = line.as_bytes();
     let (mut at, mut wiki, mut mid, mut close) = (0, Some(0), Some(0), Some(0));
     let next = |slot: &mut Option<usize>, from: usize, pat: &str| {
         if (*slot)? < from {
@@ -145,10 +152,10 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
         *slot
     };
     while (wiki.is_some() || mid.is_some())
-        && let Some(open) = line[at..].find('[').map(|i| at + i)
+        && let Some(open) = bytes[at..].iter().position(|&b| b == b'[').map(|i| at + i)
     {
         at = open + 1;
-        if line[open..].starts_with("[[") {
+        if bytes[open..].starts_with(b"[[") {
             if let Some(end) = next(&mut wiki, open + 2, "]]")
                 && end > open + 2
             {
@@ -160,22 +167,14 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
                 mid = None;
                 continue;
             };
-            if end > m + 2 && !line[open + 1..m].contains('[') {
+            if let Some(inner_open) = bytes[open + 1..m].iter().rposition(|&b| b == b'[') {
+                at = open + 1 + inner_open;
+            } else if end > m + 2 {
                 emit(open..end + 1, &line[m + 2..end], false);
                 at = end + 1;
             }
         }
     }
-}
-
-/// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
-pub fn links(line: &str) -> Vec<Link> {
-    let mut found = Vec::new();
-    scan_links(line, |range, t, _| {
-        let target = t.to_owned();
-        found.push(Link { range, target });
-    });
-    found
 }
 
 /// A link that reads as its label and moves as one character.
@@ -192,12 +191,42 @@ pub(crate) fn scan_concealed<'a>(
     conceal: &dyn Fn(&str) -> bool,
     mut emit: impl FnMut(Range<usize>, Range<usize>, &'a str),
 ) {
-    if line.contains("](") {
-        scan_links(line, |r, t, wiki| {
-            if !wiki && conceal(t) {
-                emit(r.clone(), r.end - t.len() - 2..r.end, t);
+    let bytes = line.as_bytes();
+    let mut at = 0usize;
+    while let Some(rel_m) = line[at..].find("](") {
+        let m = at + rel_m;
+        let Some(open) = bytes[at..m]
+            .iter()
+            .rposition(|&b| b == b'[')
+            .map(|i| at + i)
+        else {
+            at = m + 2;
+            continue;
+        };
+        if open > at
+            && bytes[open - 1] == b'['
+            && let Some(w_end) = line[open + 1..].find("]]").map(|i| open + 1 + i)
+            && (open + 2..m).contains(&w_end)
+        {
+            at = w_end + 2;
+            continue;
+        }
+        let Some(end) = bytes[m + 2..]
+            .iter()
+            .position(|&b| b == b')')
+            .map(|i| m + 2 + i)
+        else {
+            break;
+        };
+        if end > m + 2 {
+            let t = &line[m + 2..end];
+            if conceal(t) {
+                emit(open..end + 1, m + 1..end + 1, t);
             }
-        });
+            at = end + 1;
+        } else {
+            at = m + 3;
+        }
     }
 }
 
@@ -205,22 +234,15 @@ pub(crate) fn atoms(line: &str, conceal: &dyn Fn(&str) -> bool) -> Vec<Atom> {
     let mut found = Vec::new();
     scan_concealed(line, conceal, |r, hidden, t| {
         let is_picture = line[..r.start].ends_with('!');
-        let (range, target) = (r.start - usize::from(is_picture)..r.end, t.to_owned());
+        let range = r.start - usize::from(is_picture)..r.end;
         found.push(Atom {
             range,
             hidden,
-            target,
+            target: t.to_owned(),
             is_picture,
         });
     });
     found
-}
-
-fn tone(tone: Tone) -> Class {
-    Class {
-        tone,
-        ..Class::default()
-    }
 }
 
 /// Color runs that cover the whole line. `tags` are drawn without brackets.
@@ -233,21 +255,22 @@ pub(crate) fn runs(
     if line.is_empty() {
         return Vec::new();
     }
+    let has_marks = line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~'));
     match kind {
         LineKind::Fence => return vec![(line.len(), tone(Tone::Dim))],
         LineKind::Code => return vec![(line.len(), tone(Tone::Code))],
         LineKind::Text
-            if links.is_empty()
+            if !has_marks
+                && links.is_empty()
                 && tags.is_empty()
-                && Prefix::item_len(line).is_none()
-                && !line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~')) =>
+                && Prefix::item_len(line).is_none() =>
         {
             return vec![(line.len(), Class::default())];
         }
         _ => {}
     }
 
-    let (mut stack, mut heap) = ([Class::default(); 128], Vec::new());
+    let (mut stack, mut heap) = ([Class::default(); 512], Vec::new());
     let cls: &mut [Class] = if line.len() <= stack.len() {
         &mut stack[..line.len()]
     } else {
@@ -255,12 +278,17 @@ pub(crate) fn runs(
         &mut heap
     };
     if let LineKind::Heading(lvl) = kind {
-        cls.iter_mut().for_each(|c| c.bold = true);
+        cls.fill(Class {
+            bold: true,
+            ..Class::default()
+        });
         cls[..lvl as usize].fill(tone(Tone::Dim));
     } else if let Some(len) = Prefix::item_len(line) {
-        cls[..len].iter_mut().for_each(|c| c.tone = Tone::Dim);
+        cls[..len].fill(tone(Tone::Dim));
     }
-    inline(line, cls);
+    if has_marks {
+        inline(line, cls);
+    }
     for l in links {
         cls[l.range.clone()]
             .iter_mut()
@@ -270,12 +298,10 @@ pub(crate) fn runs(
         cls[t.start].tone = Tone::Clear;
         cls[t.end - 1].tone = Tone::Clear;
     }
-    let (mut out, mut i) = (Vec::new(), 0);
+    let (mut out, mut i) = (Vec::with_capacity(16), 0);
     while i < cls.len() {
         let (c, start) = (cls[i], i);
-        while i < cls.len() && cls[i] == c {
-            i += 1;
-        }
+        i += 1 + cls[i + 1..].iter().take_while(|&&x| x == c).count();
         out.push((i - start, c));
     }
     out
@@ -283,9 +309,16 @@ pub(crate) fn runs(
 
 fn inline(line: &str, cls: &mut [Class]) {
     let (bytes, mut at, mut missing) = (line.as_bytes(), 0, 0u8);
-    while at < bytes.len() {
+    while let Some(off) = bytes[at..]
+        .iter()
+        .position(|&b| matches!(b, b'\\' | b'`' | b'*' | b'~'))
+    {
+        at += off;
         if bytes[at] == b'\\' {
             at += 2;
+            if at >= bytes.len() {
+                break;
+            }
             continue;
         }
         let rest = &bytes[at..];
