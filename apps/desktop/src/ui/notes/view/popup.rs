@@ -43,7 +43,7 @@ impl NotesView {
             let changed = tab
                 .saved_text
                 .as_deref()
-                .is_some_and(|s| s != tab.editor.read(cx).text());
+                .is_some_and(|s| s != tab.editor.read(cx).committed_text());
             entries.extend([
                 item("note-save", "保存", "Save")
                     .shortcut(keys::main_hint("S"))

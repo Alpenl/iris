@@ -14,11 +14,6 @@ impl Editor {
         let s = self.model.byte_at_utf16(r.start);
         s..self.model.byte_at_utf16(r.end).max(s)
     }
-    fn aim(&mut self, range: Option<Range<usize>>) {
-        if let Some(r) = range {
-            self.model.retarget(self.bytes(r));
-        }
-    }
 }
 
 impl EntityInputHandler for Editor {
@@ -33,8 +28,8 @@ impl EntityInputHandler for Editor {
         self.model.primary_mark().map(|m| self.units(m))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.model.commit() {
-            self.moved(w, cx);
+        if !self.model.marks.is_empty() {
+            self.step(w, cx, |m| _ = m.commit());
         }
     }
     fn character_index_for_point(
@@ -88,14 +83,18 @@ impl EntityInputHandler for Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delete = text.is_empty()
-            && range.is_some()
-            && range != self.model.primary_mark().map(|mark| self.units(mark));
-        if !text.is_empty() || delete {
-            self.aim(range);
-        }
-        let kind = if delete { Kind::Other } else { Kind::Type };
-        self.edit(w, cx, |m| m.insert(text, kind));
+        let range = range.map(|r| self.bytes(r));
+        self.edit(w, cx, |m| {
+            // X11 and Wayland cancel by replacing the marked range with "".
+            // Keep a concrete delete outside the mark distinct.
+            let delete = text.is_empty() && range.is_some() && range != m.primary_mark();
+            if (!text.is_empty() || delete)
+                && let Some(range) = range
+            {
+                m.retarget(range);
+            }
+            m.insert(text, if delete { Kind::Other } else { Kind::Type })
+        });
     }
 
     fn replace_and_mark_text_in_range(
@@ -106,10 +105,15 @@ impl EntityInputHandler for Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !text.is_empty() {
-            self.aim(range);
-        }
-        self.edit(w, cx, |m| m.compose(text, selected));
+        let range = range.map(|r| self.bytes(r));
+        self.edit(w, cx, |m| {
+            if !text.is_empty()
+                && let Some(range) = range
+            {
+                m.retarget(range);
+            }
+            m.compose(text, selected)
+        });
     }
 
     fn bounds_for_range(

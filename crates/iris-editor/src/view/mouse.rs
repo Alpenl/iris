@@ -110,6 +110,9 @@ impl Editor {
 
     fn press(&mut self, ev: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus, cx);
+        if !self.model.marks.is_empty() {
+            self.step(w, cx, |m| _ = m.commit());
+        }
         let (at, m, n) = (ev.position, ev.modifiers, ev.click_count);
         let Some(frame) = &self.frame else { return };
         if at.x >= frame.bounds.right() - SCROLLBAR

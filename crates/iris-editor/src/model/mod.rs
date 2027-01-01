@@ -6,7 +6,7 @@ mod motion;
 mod tests;
 
 use crate::markdown::{self, Atom, LineKind};
-use std::{collections::VecDeque, ops::Range, rc::Rc};
+use std::{borrow::Cow, collections::VecDeque, ops::Range, rc::Rc};
 
 pub use find::Find;
 pub(crate) use motion::Motion;
@@ -148,6 +148,21 @@ impl Model {
     }
     pub fn primary(&self) -> Selection {
         self.selections[self.primary]
+    }
+    /// A save can arrive while an input method is replacing a selection.
+    /// Recover the last committed bytes from that pending undo step only.
+    pub fn committed_text(&self) -> Cow<'_, str> {
+        if self.marks.is_empty() {
+            return Cow::Borrowed(&self.text);
+        }
+        let mut text = self.text.clone();
+        let step = self.undo.back().expect("marked input owns one step");
+        for batch in step.batches.iter().rev() {
+            for Change(at, old, new) in batch.iter().rev() {
+                text.replace_range(*at..*at + new.len(), old);
+            }
+        }
+        Cow::Owned(text)
     }
     pub fn line_of(&self, at: usize) -> usize {
         self.starts.partition_point(|s| *s <= at) - 1
@@ -448,7 +463,6 @@ impl Model {
         self.rebuild_headings();
         self.refold();
         self.search();
-        self.revision += 1;
     }
 
     fn splice_text(&mut self, edits: &[(Range<usize>, &str)]) {
@@ -540,7 +554,6 @@ impl Model {
         } else {
             self.search_region(first, new_last, bd)
         }
-        self.revision += 1;
     }
 
     fn shift_folds(&mut self, edits: &[(Range<usize>, &str)]) {
@@ -630,7 +643,6 @@ impl Model {
                 }
             }
         }
-        self.revision += 1;
     }
 
     pub(crate) fn apply(
@@ -713,6 +725,7 @@ impl Model {
     }
 
     fn record_edit(&mut self) {
+        self.revision += 1;
         self.redo.clear();
         let mut held: usize = self.undo.iter().map(|s| s.bytes).sum();
         while held > UNDO_BYTES && self.undo.len() > 1 {
@@ -728,6 +741,7 @@ impl Model {
         };
         let Some(step) = step else { return false };
         self.replay(&step, back);
+        self.revision += 1;
         if back {
             self.redo.push(step);
         } else {

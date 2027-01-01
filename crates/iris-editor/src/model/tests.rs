@@ -146,6 +146,32 @@ fn cancelling_input_keeps_reversed_selections_and_the_previous_redo() {
 }
 
 #[test]
+fn a_pending_candidate_never_becomes_a_durable_revision() {
+    let mut m = model("原<文本>/👩/<文本>");
+    let revision = m.revision;
+    for candidate in ["临", "临时", "临时\n多行"] {
+        assert!(m.compose(candidate, None));
+        assert_eq!(m.revision, revision);
+        assert_eq!(m.committed_text(), "原文本/👩/文本");
+        assert_eq!(m.text, format!("原{candidate}/👩/{candidate}"));
+    }
+    assert!(m.compose("", None));
+    assert_eq!(m.revision, revision);
+    assert_eq!(m.text, "原文本/👩/文本");
+    assert!(m.compose("正文", None));
+    assert!(m.insert("正文", Kind::Type));
+    assert_eq!(m.revision, revision + 1);
+    assert_eq!(m.text, "原正文/👩/正文");
+    assert!(m.undo() && m.revision == revision + 2);
+    assert!(m.redo() && m.revision == revision + 3);
+    assert_eq!(m.committed_text(), "原正文/👩/正文");
+    assert!(m.compose("!", None));
+    m.select_one(Selection::caret(0));
+    assert_eq!(m.revision, revision + 4);
+    assert_eq!(m.committed_text(), "原正文!/👩/正文!");
+}
+
+#[test]
 fn cancelling_input_is_distinct_from_committing_or_deleting_the_marked_text() {
     let mut m = model("山<水>");
     assert!(m.compose("shui", None));

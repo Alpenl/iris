@@ -101,6 +101,13 @@ impl NotesView {
         tab.closing = false;
         let pts = Some(tab.reading.point_count(&digest));
         let editor = tab.editor.clone();
+        if editor.read(cx).is_composing() {
+            return self.warn_l(
+                "请先完成输入，再插入这段内容。",
+                "Finish composing text before inserting this item.",
+                cx,
+            );
+        }
         let Some(text) =
             piece.text_with_points(media, &digest, pts, editor.read(cx).text(), english)
         else {

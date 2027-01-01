@@ -63,11 +63,11 @@ impl NotesView {
     pub(super) fn sync_page(&mut self, cx: &mut Context<Self>) {
         let next = self.active().filter(|_| self.split).map(|tab| {
             let e = tab.editor.read(cx);
-            ((tab.id, e.revision()), e.text())
+            ((tab.id, e.revision()), e)
         });
         match next {
-            Some((key, text)) if self.pictures.page_rev != Some(key) => {
-                self.pictures.page = Page::parse(text);
+            Some((key, editor)) if self.pictures.page_rev != Some(key) => {
+                self.pictures.page = Page::parse(&editor.committed_text());
                 self.pictures.page_rev = Some(key);
             }
             Some(_) => {}

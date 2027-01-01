@@ -259,7 +259,7 @@ impl NotesView {
         tab.closing = false;
         let editor = tab.editor.read(cx);
         tab.progress.edited(editor.revision());
-        tab.reading = Reading::of(editor.text());
+        tab.reading = Reading::of(&editor.committed_text());
         tab.pause = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
             _ = this.update(cx, |v, cx| {
@@ -363,8 +363,9 @@ impl NotesView {
         if !tab.progress.idle() {
             return;
         }
+        let committed = tab.editor.read(cx).committed_text();
         tab.frames
-            .retain(|f| text::reference(tab.editor.read(cx).text(), &f.sha).is_some());
+            .retain(|f| text::reference(&committed, &f.sha).is_some());
         let frame = tab.frames.front().cloned();
         let attaching = frame.as_ref().map(|f| f.sha.clone());
         let job = if frame.is_some() {
@@ -375,7 +376,7 @@ impl NotesView {
         } else {
             return self.settled(id, cx);
         };
-        let text: Arc<str> = tab.editor.read(cx).text().into();
+        let text: Arc<str> = committed.into();
         let copy = job == Job::Save && std::mem::take(&mut tab.copy);
         let work = tab.work.clone();
         self.run_db(
@@ -484,7 +485,10 @@ impl NotesView {
         if let Some(tab) = self.tab_mut(id)
             && tab.closing
         {
-            match leave(&tab.progress, tab.editor.read(cx).text().trim().is_empty()) {
+            match leave(
+                &tab.progress,
+                tab.editor.read(cx).committed_text().trim().is_empty(),
+            ) {
                 Leave::Remove => self.remove(id, cx),
                 Leave::Save => self.want(id, Job::Save, cx),
                 Leave::Stay => tab.closing = false,

@@ -30,7 +30,7 @@ pub type FindLinks = Rc<dyn Fn(&str) -> Vec<Link>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
-    /// The text changed. Read it with [`Editor::text`].
+    /// Text was committed. Read it with [`Editor::committed_text`].
     Changed,
     /// The reader clicked a link.
     Link(String),
@@ -80,6 +80,13 @@ impl Editor {
     }
     pub fn text(&self) -> &str {
         &self.model.text
+    }
+    /// Match the durable revision even during native input composition.
+    pub fn committed_text(&self) -> std::borrow::Cow<'_, str> {
+        self.model.committed_text()
+    }
+    pub fn is_composing(&self) -> bool {
+        !self.model.marks.is_empty()
     }
     pub fn revision(&self) -> u64 {
         self.model.revision
@@ -208,17 +215,22 @@ impl Editor {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Model),
     ) {
-        f(&mut self.model);
-        self.moved(w, cx);
+        self.edit(w, cx, |m| {
+            f(m);
+            true
+        });
     }
 
     fn edit(&mut self, w: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Model) -> bool) {
         let rev = self.model.revision;
+        let marked = !self.model.marks.is_empty();
         if !f(&mut self.model) {
             cx.emit(EditorEvent::Full);
         }
-        if self.model.revision != rev {
+        if marked || !self.model.marks.is_empty() || self.model.revision != rev {
             w.notify_text_input_changed(&self.focus);
+        }
+        if self.model.revision != rev {
             cx.emit(EditorEvent::Changed);
         }
         self.moved(w, cx);
