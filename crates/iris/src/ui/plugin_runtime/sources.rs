@@ -19,12 +19,8 @@ pub(in crate::ui) fn render_source_filters(
     let filters = m.plugins().source_filters().to_vec();
     div()
         .id("source-filter-options")
-        // Plugin filter groups wrap on narrow sidebars; reserve enough height for
-        // category, personal, and action filters while keeping a scroll fallback
-        // for unusually short windows.
-        // Allow the category, personal, and action groups to fully expand even
-        // when their chips wrap into several rows in a narrow sidebar. Retain a
-        // scroll fallback for small windows and sources with unusually many filters.
+        // Expand wrapped category, personal, and action groups in narrow sidebars;
+        // retain vertical scrolling as a fallback for unusually short windows.
         .max_h(px(320.))
         .overflow_y_scroll()
         .flex()
