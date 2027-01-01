@@ -12,6 +12,8 @@
 
 [交付回读脚本](../scripts/release/redelivery.py)在本地比较已取得的两种语言的快照、固定摘要、支持清单和交付物。运行 `python3 -B scripts/release/redelivery.py --help` 查看必需参数。独立保管原始回执与公钥摘要。该脚本不访问线上服务。实际重取、验证安装和授权发布仍按 [M5-2c](ACCEPTANCE.md#m5-2c) 分别记录。
 
+复核随附包变更时，保留原索引与对应审批，在 `--support` 清单旁提供 `<id>.irisplugin`，另传 `--publishers` 和独立取得的 `--publishers-sha256`。冻结旧包与当次候选各自核对，不能从待验归档生成预期摘要。
+
 ### 复核随附包的冻结来源
 
 两个随附原包继续使用 `0.0.9` 的[输入清单](../Resources/OfficialSource/0.0.9/inputs.json)。[构建入口](../scripts/build-official-plugins.py)交给[来源核对工具](../scripts/official_source.py)，用逐项校验的历史文件和当前仍相同的输入重建隔离工作区，核对原锁、编译参数及供应依赖。当前宿主、候选 SDK 和示例另外编译。版本或内容漂移仍须单独处理，禁止把新构建的不同字节标成同一件原包。
@@ -29,6 +31,8 @@ cargo run --locked --offline -p iris-plugin-host --example distribution -- rehea
 ```
 
 这一组包含冻结的构图辅助线、[新版来源脚本](../plugins/bundled/webdav/plugin.json)和四个按需项目。旧 WebDAV 归档留在冻结证据中。按需项目仍使用待登记的作者 ID，走独立作者校验。演练使用临时目录和当次内存密钥，检查无批准时拒绝、查看后取消、安装、重新打开、撤销和卸载。它不执行插件、不授予权限，不会登记正式发行身份。Checks 之外的[分支测试包](AUTOMATION.md#取回分支测试包)附带本次联调归档，不附密钥。
+
+候选清单中的 `guest_inputs_sha256` 绑定构建使用的访客代码、清单与锁定的 SDK 输入。独立保留整份清单的摘要，并在换包、改源码或换锁文件后验证验包会拒绝旧清单。
 
 独立取得播放器发行公钥、清单原文、分离签名及归档后，可运行下列只读检查。公钥为 32 字节原始 Ed25519 公钥，签名为 64 字节。签名覆盖完整的 `iris-plugin-release/v1` 清单，详见[宿主验证](../crates/iris-plugin-host/src/catalog/trust/distribution.rs)。此命令只核对给定签发者和实物，来源审批、最新撤销、安装选择和启用权限各自复核。
 
@@ -56,6 +60,8 @@ cargo run --locked --offline -p iris-plugin-host --example distribution -- \
 隔离演练以 `scripts/release/next_install.py identity` 固定目标、渠道和安装形式。添加“打开方式”须显式传入扩展名，可重复指定 `--open-with mp4 --open-with png`。默认不注册。核对标记、路径和命令后才能清理该渠道仍持有的入口。用户改变的关联和同名第三方入口必须保留。
 
 `iris --update-status` 只读本机随包策略。对照外部取得的构建摘要可用 `iris --update-status --assembly "$assembly" --build-sha256 "$digest"`。核对恢复记录时应从受审安装身份提供 `--control "$control" --channel "$channel" --install-type "$kind" --repository "$repository"`。这些查询不下载、不切换版本，也不提供正式签名证明。
+
+已暂存的程序须核对 `next-build.json` 的完整原始输入、PDF 辅助程序、权限和目录布局。由装配步骤生成的图标和启动文件另查位置与权限。资料切换后需要取出作品时，先关闭实例，再按[本地恢复步骤](DEVELOPMENT.md#维护已选资料)运行 `--export-update-work`。撤销记录另与 `security/withdrawal-head` 核对。整份本地状态一同回退时，须从可信外部记录核实新鲜度。
 
 每个目标提供一个标准功能组合。下载页按系统与架构首推一个包，保留全部下载入口。
 
@@ -91,6 +97,10 @@ cargo run --locked --offline -p iris-plugin-host --example distribution -- \
 ### 社区包核对
 
 在含冻结提交与旧发行标签的检出目录，运行 `python3 -B tests/probes/community/replay.py` 核对随附与社区目录的历史来源。标签缺失单列缺证，不能据此撤包。另用 `python3 -B scripts/test_community_topics.py` 在本地重放分页、改名、换源、签名、撤下和缓存恢复。合成主题及签名不会触发收录或发布。历史回放仅使用本地 Git 对象，远端归档、签名、作者身份、运行兼容与迁移授权分别复核。
+
+用 `python3 -B scripts/release/community_audit.py --help` 检查交付所需的捕获输入，用 `python3 -B scripts/release/community_recovery.py --help` 和 `python3 -B tests/probes/community/recovery.py` 演练保留或恢复历史记录。按[离线目录](PLUGINS.md#社区发现与静态索引)独立固定校验工具。演练不访问个人资料或注册表，不安装包或授予权限。
+
+用 `python3 -B scripts/release/next_candidate.py build --help` 查看七件候选的输入要求。存在真实增量时追加 `--deltas` 和对应 JSON 文件，单独保管 `manifest_sha256`。`verify` 除原清单、运行和作业快照外，必须提供 `--manifest-sha256`、`--commit`、`--coverage-sha256`。有独立资格和发布记录时追加 `--qualification` 与 `--publication`。核对程序树、原始构建输入、来源、增量与真实作业不会签署或发布文件。
 
 - [社区包检查脚本](../scripts/release/community_plugins.py)逐项比对[候选目录](../examples/registry.json)和在线目录，再按[冻结记录](../scripts/fixtures/iris-legacy-release.json)核对六个社区包 ID。两份目录同时漏掉已冻结的包也会阻断。脚本核对目录声明的最低宿主，逐包下载最新发行的 `SHA256SUMS` 和归档，验证摘要并调用受测宿主的 `--check-plugin-archive`。同一 ID 的版本命中冻结标签时，归档摘要还须匹配冻结值。重复 JSON 键、目录与包内声明的 API 或依赖不一致（含类型差异）均会阻断。
 - 最新包通过检查不能证明历史原件仍可取得或兼容。按 [M0-1c](ACCEPTANCE.md#m0-1c) 留存原件、来源、版本和摘要，按[首次切换的旧包交接](PLUGINS.md#首次切换的旧包交接)逐包登记原样兼容、协同迁移或尚未解决。日常更新复验已发原包。[M5-1e](ACCEPTANCE.md#m5-1e) 在最低宿主与候选宿主上实测安装、授权和实际操作，另验已安装包原地升级与用户固定版本。协同迁移需一起验证 SDK、主题、模板、官方与社区包、目录、资料和文档，保留原包失败记录。

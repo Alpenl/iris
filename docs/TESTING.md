@@ -8,12 +8,20 @@
 
 1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
-3. 在有 `sandbox-exec` 的 macOS、支持隔离的 Linux 或 Windows 桌面直接运行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，核实相邻读写和网络隔离后才交付载荷。Windows 使用独占临时 AppContainer 和单进程 Job，核对实际令牌、零能力和无回环豁免。用受限与普通进程分别连接同一组本机端点，分列连接结果、数据是否到达及对照可达性。单独一次超时不能证明隔离。复验中断、超时、超限、进程及临时身份回收。直接运行缺环境时失败，普通单测只计实际运行项。这个试验不证明 Office 解析、正式组件宿主或 PPTX 首发资格。
+3. 在有 `sandbox-exec` 的 macOS、支持隔离的 Linux 或 Windows 桌面直接运行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，核实相邻读写和网络隔离后才交付载荷。Windows 使用独占临时 AppContainer 和单进程 Job，核对实际令牌、零能力和无回环豁免。用受限与普通进程分别连接同一组本机端点，分列连接结果、数据是否到达及对照可达性。单独一次超时不能证明隔离。握手后、发送分块前、等待中和接收结果前分别撤权，验证子进程和临时身份被回收，撤权后不再投递输入或显示返回内容。另查中断、超时和超限。直接运行缺环境时失败，普通单测只计实际运行项。这个试验不证明 Office 解析、正式组件宿主或 PPTX 首发资格。
+
+[M3-2f](ACCEPTANCE.md#m3-2f) 的合成 PPTX 演练只接收无宏的固定文本和色块。下列步骤使用本次 Cargo 输出中锁定的库。核对页序、撤权、中断、超时回收、拒绝不支持的变换和保留上次 PDF。macOS 另经独立 PDFKit 进程核对页内文字与像素。普通程序没有通用 PPTX 入口。
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo test --locked --offline -p iris-plugin-host --lib --message-format=json-render-diagnostics -- runner::tests::changing_the_bytes_after_review_does_not_execute_a_same_version_archive | python3 -B tests/probes/component/slides.py -v
+```
+
 4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 13 个目标共选 94 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
    - `iris-core --lib`（5 项）与 `iris-app --test playback_headless`（9 项）核对代次、重复打开、跨窗和关窗后的迟到结果、连续输入及静图切回视频。临时加速覆盖暂停、恢复请求被拒、主动改速和换片。
    - `iris-app --test chapters`（1 项）验证重开同一文件后，旧章节与区间循环命令失效。
    - `iris-app --test queue`（8 项）覆盖目录与显式输入隔离、乱序和重复项。 `iris-mpv --test software`（3 项）核对真实像素、隐藏取消与重建时的回调释放。
-   - `iris-media --lib`（32 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
+   - `iris-media --lib` 用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。检查播放诊断中的丢帧计数。音频设备收到有效样本且有视频时才能显示音画偏差。切轨、定位、结束或收到无效值时不得沿用上次偏差。用实际音频输出和拍摄材料另测物理音画差。
    - `iris-media --test playback`（4 项）用合成 Y4M 核对红蓝像素、时钟、暂停、定位、音量、显隐恢复和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。`iris-media --test video_geometry`（1 项）在暂停时旋转、镜像和改变宽高比，核对像素更新而时钟不动。
    - `iris-media --test video_decoding`（2 项）在同一暂停会话中请求自动和软件解码、切换去隔行并用已知明暗帧复查定位。实际硬件解码和去隔行画质仍须分别核实。
    - `iris-media --test video_color`（1 项）核对解码流声明的颜色标签和未标记视频。媒体库测试另查相同大小的两条轨道切换、停止后旧颜色信息失效。
@@ -103,6 +111,10 @@ python3 -B scripts/probe_native_window.py --bin "${CARGO_TARGET_DIR:-target}/deb
 1. 第一窗播放时先按 `Tab` 聚焦播放按钮，再用快捷键新建空窗。核对原窗保留按钮焦点，新窗有独立焦点。给第二窗加载同一文件，确认两条播放时钟均前进，有两个媒体事件线程。只暂停第二窗，第一窗仍前进。
 2. 恢复第二窗后暂缓第一窗回收。关闭第一窗，确认第二窗在等待期间和回收后均继续播放。此时只余一个媒体事件线程。向旧窗发送空格须失败，第二窗切换次数不变。
 3. 在第二窗用 `Shift+Tab` 到右栏开关，空格打开右栏并聚焦列表，按 `Escape` 收起并确认焦点回到开关。再用快捷键新建空窗，播放不受影响。从空窗退出应用，两窗均关闭并完成清理。后端或会话不符、事件乱序、缺失、重复、超时或临时资料残留均失败。
+
+macOS 可用 `cargo build --locked --offline -p iris --features iris/leak-check` 构建排查版本，然后执行 `python3 -B scripts/probe_native_window.py --bin "$PWD/target/debug/iris" --session macos --two-windows --check-faults`。先核实两窗各自加载、单窗暂停、关窗后另一窗仍在播放、退出释放。再按种子 2530 复现保留引用、缺失控件名称和旧面板的迟到点击。单独另跑无故障注入的普通构建。
+
+在 macOS 的可见桌面，先用 `cargo build --locked --offline -p iris --features iris/devtools` 构建，再执行 `python3 -B scripts/probe_settings.py --bin "$PWD/target/debug/iris"`。核对选择第二个字体结果、滚动与输入焦点、区域往返和空格切换一次。探针仅取自身窗口图像，导航不修改偏好修订。
 
 `python3 -B scripts/check-project.py --python-unit-suite scripts/test_video_probe.py` 离线复验两个驱动的判定和失败样例，不开实窗。双窗检查不采样合成颜色，也不能证明硬解、第二进程转发、互斥播放、参考会话、系统媒体键归属或续播写入正确，双窗联验见 [M1-2b](ACCEPTANCE.md#m1-2b)。
 
@@ -233,7 +245,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - JSON 中 `zoom_ack_ms` 记录发出动作到 UIA 报告比例的时间。`observed_peak` 是各轮缩放采样最大值，`idle` 是至少 1.6 秒恢复观察后的线程、句柄、工作集和私有内存。`rising_after_idle` 指连续三轮递增的项目，需按[性能判定](PERFORMANCE.md)复测。此命令无法证明声音、丢帧、内部积压、任务取消、调度优先级和纹理释放。离线反例用 `python3 -B tests/probes/media_pressure/test_run.py`。
 - Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设。用 Tab 聚焦主题，分别用回车和辅助功能从跟随本窗切到石墨、OLED。另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、名称、旧控件失效和播放进度。配色及恢复后的画面另做目视复核。来源和参考窗只检查入口，跳过系统文件选择器。
 - Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。分别用显式资料和隔离 APPDATA 下不带资料参数的默认首启，只用自启进程的目录选择器将两张合成静图加入测试资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。另用 `--legacy` 在登记图片后执行旧标记和目录规则导入，核对重复导入无写入、原件不变，再在窗口回读两张图片。未覆盖笔记窗口、旧笔记导入、附件导出或写入时强制中断。
-- Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
+- Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。另用合成的配对切换记录，在提交前后分别运行 `--export-update-work`，检查撤销表损坏、目标不匹配、取消、重复导出、仅向空目录交付所选代次的作品和源目录不变。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
 - Windows 的 `--local-accessibility` 使用自建窗口核对隐私隔离、离线安装入口、本机诊断和反馈返回，并复用草稿重启演练。Linux 普通程序先跑两次 AT-SPI 和两次 MPRIS，再切换开发构建。每次创建单独的 D-Bus 和 Xvfb 会话，Wayland 还需要 Weston。验证系统树控件、焦点、滑块数值和旧控件失效。截图探针分别核对原生与软件输出，Windows 使用软件输出。
@@ -268,7 +280,7 @@ python -B scripts/probe_diagnostics_uia.py --bin "$dev"
 ```
 
 - **[信息流](ACCEPTANCE.md#m0-6f)用普通构建。** 暂停后从命令面板打开“浏览合成信息流”。核对翻到第 64 条再返回，首帖、第 8 条转帖和另一分屏的草稿互不覆盖。波形到达后只撑高本行，邻行衔接和顶部插入后的定位误差不超过 2 像素。删掉转帖后选中第 9 条，旧定位须提示失效，退出后仍暂停。另按 [M3-2e](ACCEPTANCE.md#m3-2e) 在两窗依次播放 A、B，第三窗只读 PDF。从信息流试听后返回，待 B 恢复且时钟推进，系统媒体键仍应控制 B。若手动暂停附件或更换 B 的队列，不得自动恢复原会话。
-- **[账号](ACCEPTANCE.md#m4-1a)用开发构建和隔离资料。** 在主窗口从“账号与同步”进入“离线账号演练”。初始访客的模拟请求为零。让 A 留下一条待确认的收藏，切换到 B 后拒收 A 的旧登录和收藏回执，同邮箱不自动合并。分别撤销私库和来源授权，切回 A 手动重试，待确认数从 1 变为 0。退出演练再进应回到访客。应用层另用四个模拟客户端重放离线冲突。主动保留五分钟重看位置后仍有一项待确认，不能把一小时的旧回执用在新修改上。四个真实客户端和服务之间的收发见 [M4-1b](ACCEPTANCE.md#m4-1b)。
+- **[账号](ACCEPTANCE.md#m4-1a)用开发构建和隔离资料。** 在主窗口从“账号与同步”进入“离线账号演练”。访客模拟请求为零。让 A 新建模拟空间并加入四类记录，只选收藏预览并确认。回执到达前退出，取消一次 A 的登录，再切换到 B。送回两个旧回执，同邮箱绑定仍应被拒。分别撤销私库和来源授权。切回 A 后用模拟恢复码解锁，确认第一次收藏提交已经到达，再选择全部四类提交剩余三条。切换模拟设备，由已解锁设备批准，对比一小时和五分钟的重看进度，检查撤销、换钥和快照重放。退出时清空两台设备。运行 `cargo test --locked -p iris --features devtools --bin iris ui::account::`。密钥交接仅在内存模拟，四个真实客户端和服务之间的收发见 [M4-1b](ACCEPTANCE.md#m4-1b)。
 - **[诊断](ACCEPTANCE.md#m4-2a)用开发构建和隔离资料。** 驱动仅为演练子进程设置 `IRIS_DEV_DIAGNOSTICS=memory`。从“本机诊断 → 自动上报与隐私”核对使用统计与自动错误摘要的四种组合。显式生成样本并交给本机模拟接收方，逐项比对预览与接收内容。关闭一项只清该项待发内容，再开不补报，离页即清空演练。撤去模拟接收方后，两项开关都应禁用。
 
 普通构建不提供这两项开发演练，账号页显示访客，自动上报不可用。隐私窗口不开放演练。两项模拟均在内存中完成，不验证真实登录、系统凭据、在线同步或上报服务。UIA 观测与实际读屏、其他桌面平台的证据分列。
@@ -295,11 +307,19 @@ cargo test --locked --offline -p iris --bin iris -- ui::gallery:: ui::skip:: ui:
 3. 隔离回环服务按区间返回数据，先暂停再复用相同授权。复核接管者读回的整包摘要。加入旧窗口丢弃、目标抢占、相同长度内容替换、过期、错误区间和拒绝重用等反例，逐一核对文件和断点归属。临时资料仅试会话内继续。双读者共享一次请求时，长授权已撤销则在短授权到期后停止，长授权仍有效则沿原连接继续。两窗换源另测同名、同长度和同 ETag 的两份音频不能串用。
 4. 在“离线反馈”暂停和恢复本机诊断，用第二个窗口确认互不影响。检查清空后已附加的预览失效，两个外发开关仍不可用，隐私窗口不记本机诊断且不能附加会话记录。读屏、实窗和远端服务分别记录证据。
 
-普通版的 `probe_profile_maintenance.py` 与 `tests/probes/legacy_profile/verify_import.py` 另查旧收藏、队列、标记（含同目录/异目录同名文件、同刻双标记、超长范围标记与评分/色标/淘汰）及目录规则的导入预览、重复幂等、目标冲突与原件 SHA-256 校验。手工复验时关闭使用该测试资料的窗口，指定已初始化的普通资料父目录 `$parent` 和合成旧资料目录 `$legacy`，两者都用绝对路径。
+另从图库打开缺失文件，用 `Enter` 从失败提示进入空白离线反馈。检查没有预选截图和错误摘要，用 `Esc` 返回。重试后原入口失效。
+
+从设置的“关于”预览离线诊断包。切换窗口时，原窗口的清除和导出动作不得移至其他窗口。预览后新增错误、清空或关窗应阻止原操作。重新预览并导出，核对 UTF-8 文本一致且原有同名文件不被覆盖。
+
+反馈接收演练仅限 `devtools` 和 `--dev-profile` 隔离资料。临时设置 `IRIS_DEV_FEEDBACK=memory` 核对仅文字模式，再用 `memory-png` 手选合成截图，确认模拟交付后中断回执。只能先查询回执。试读私密回复、删图、结案与删除，返回编辑或关闭应清空模拟收件箱。撤去变量与普通版均没有接收操作。运行 `cargo test --locked --offline -p iris --bin iris --features devtools ui::feedback::trial::` 核对到期清理和失效操作。
+
+普通版的 `probe_profile_maintenance.py` 与 `tests/probes/legacy_profile/verify_import.py` 另查旧收藏、播放进度和已看区间、独立最近列表、队列、笔记时间链接的唯一与歧义匹配、帧图、标记（含同目录/异目录同名文件、同刻双标记、超长范围标记与评分/色标/淘汰）及目录规则的导入预览、重复幂等、目标冲突与原件 SHA-256 校验。手工复验时关闭使用该测试资料的窗口，指定已初始化的普通资料父目录 `$parent` 和合成旧资料目录 `$legacy`，两者都用绝对路径。
 
 ```sh
 "$ordinary" --profile-dir "$parent" --import-favorites "$legacy" --explain
 "$ordinary" --profile-dir "$parent" --import-queue "$legacy" --explain
+"$ordinary" --profile-dir "$parent" --import-progress "$legacy" --explain
+"$ordinary" --profile-dir "$parent" --import-recent "$legacy" --explain
 "$ordinary" --profile-dir "$parent" --import-annotations "$legacy" --explain
 "$ordinary" --profile-dir "$parent" --import-folder-skips "$legacy" --explain
 ```
@@ -346,16 +366,18 @@ cargo test --locked --offline -p iris-media --test device_restart -- --ignored -
 - `controlled_stream` 实测两项：其一验证单视频 MP4 配对含空格、逗号与方括号路径的独立 M4A 音频共用时钟、音画偏差小于 100 毫秒且精确定位至 8 秒后仍同步；其二验证 `irislive://media` 只读管道跨过初始两段窗口继续推进至 4 段与 5.5 秒以上，关闭在 3 秒内中断等待读取并关闭写端。
 - `device_restart` 非忽略用例核对自动输出在下次加载前清除直通偏好；忽略用例核对选定具名设备与直通（在 48 kHz 静音 WAV 上进入 `PcmFallback`）跨两次独立加载保持一致，以及记住的设备失联时以静音、关闭直通与可重选菜单启动。
 
-Windows 空闲交互桌面用普通构建 `$ordinary` 运行以下六项 UIA 探针，自建临时资料与本地回环 WebDAV，不触碰真实资料、剪贴板或公网地址：
+Windows 空闲交互桌面用普通构建 `$ordinary` 运行以下六项 UIA 探针，使用临时资料和本机回环 WebDAV。后三个来源场景需持有来源包与有效签批，未获签批应明确拒绝。
 
 ```powershell
 python -B scripts/probe_sources_uia.py --bin "$ordinary" pointer
-python -B scripts/probe_sources_uia.py --bin "$ordinary" photos
-python -B scripts/probe_sources_uia.py --bin "$ordinary" split
-python -B scripts/probe_sources_uia.py --bin "$ordinary" live
+python -B scripts/probe_sources_uia.py --bin "$ordinary" --webdav-package "$webdav_package" photos
+python -B scripts/probe_sources_uia.py --bin "$ordinary" --webdav-package "$webdav_package" split
+python -B scripts/probe_sources_uia.py --bin "$ordinary" --webdav-package "$webdav_package" live
 python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcuts
 python -B scripts/probe_windows_uia.py --bin "$ordinary" --shortcut-import
 ```
+
+仅做开发联调时，在 `photos`、`split`、`live` 三条命令将 `--bin` 指向开发程序并加 `--dev-source`。`python3 -B scripts/probe_source_install.py --desktop-test "$dev_desktop_test" --webdav-package "$webdav_package"` 可独立实装临时第三方包，核对安装后未启用、另行审核、真实脚本和撤销。此类结果单独记录，不作为普通版正式审批。
 
 - `pointer` 核对默认单击暂停、滚轮调音量、双击全屏且不额外触发单击暂停、退出全屏，以及通过命令面板执行视频 `zoom_in` / `zoom_out`（“更多”里的 `video-geometry` 呈现 `119%` 并在缩小后清除）；`--shortcuts` 与 `--shortcut-import` 另核对清除与重绑单击、保留双击并预览冲突及单类别键位/手势导入。
 - `photos` 在 96 张合成 PNG 的回环 WebDAV 目录中授权按需图库，核对首项缩略图就绪、回车打开完整图片、跳至末项 `photo-95.png` 时未预取中段 `photo-48.png` 或全目录，随后在来源页执行“停止点播并断开”（验证完整图片清除、远端图库条目归零并拒绝后续请求），最后收起图库并清理会话目录。
@@ -476,6 +498,8 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
 
 仅用于 [M3-2a](ACCEPTANCE.md#m3-2a) 开发演练。准备 `studio.notebook` 和 `studio.highlights` 两份 `0.0.1` 候选原包。分别从独立复核记录取得归档和打包前 Wasm 的 SHA-256，不能从待验包临时计算预期值。用同一受测源码在断网环境生成两个测试程序，取本次 Cargo 输出的路径分别赋给 `host_test` 和 `desktop_test`。Windows 用 `python -B`，将受测 DLL 目录加入当前进程 `PATH`，PowerShell 可将回放命令写成一行。
 
+开发资料按审批身份和两套完整学习声明核验。示例包名只用于独立回放输入比对，安装时仍须查验审批和包的声明。
+
 ```sh
 cargo test --locked --offline -p iris-plugin-host --test wasm_fixture --no-run
 cargo test --locked --offline -p iris --bin iris --features devtools --no-run
@@ -489,6 +513,8 @@ python3 -B tests/probes/learning/replay.py \
 
 在空闲且解锁的 Windows 测试桌面，使用同一源码构建带 `devtools` 的 Iris。先运行 `python -B tests/probes/learning/windows.py --bin "$player"`，确认缺包时拒绝调用。再加上上文的 `--host-test` 和三个 `--notebook-*` 参数，使用独立核验的开发样包检查选择本地 SRT、授权摘录和定位。笔记在重启后能否读回不在此探针内，需在笔记窗口另行验收。任一输入缺失都不能把拒绝路径记作成功摘录。测试只用临时资料，本地 SRT 由探针生成，不验证语音识别。
 
+用 `cargo test --locked -p iris --bin iris -- ui::study:: ui::input::` 核对本地字幕的搜索、跳转、摘录和另存匹配句。用合成 SRT 另验重叠字幕和多行时间范围不变。
+
 临时材料不进入普通版信任源。真实来源、普通版安装与授权、三端实窗操作、跨插件追加和卸载后作品恢复仍按验收表另测。
 
 #### 两个签名测试包共用本地模型
@@ -499,14 +525,14 @@ python3 -B tests/probes/learning/replay.py \
 (
   set -e
   cargo test --locked --offline -p iris-plugin-host --test jobs
-  cargo test --locked --offline -p iris --features devtools --bin iris ui::plugins::offline::installation::jobs::
+  cargo test --locked --offline -p iris --features devtools --bin iris ui::plugins::jobs::devtools_exercise::
   IRIS_JOBS_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-jobs.XXXXXXXX")"
   export IRIS_JOBS_FIXTURE_DIR
   cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_jobs_pair
   cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --test-threads=1 --exact \
-    ui::plugins::offline::installation::jobs::signed_model_pair_yields_to_playback_and_reclaims_on_cancel
+    ui::plugins::jobs::devtools_exercise::signed_model_pair_yields_to_playback_and_reclaims_on_cancel
   cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --test-threads=1 --exact \
-    ui::plugins::offline::installation::jobs::restart::signed_model_jobs_restart_with_fresh_grants_and_terminal_cancellation
+    ui::plugins::jobs::devtools_exercise::restart::signed_model_jobs_restart_with_fresh_grants_and_terminal_cancellation
 )
 ```
 
@@ -578,13 +604,13 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_probe_batch
 
 1. **V02 认证只读 WebDAV 与 M3-2j / V04 冻结交接（`scripts/probe_batch4_webdav_v02.py`）**：
    - 内置真实本机回环 WebDAV 服务（`LoopbackWebDavServer`，也可通过 `serve` 子命令独立启动），覆盖 RFC 7617 Basic 与 RFC 7616 Digest（`SHA-256`、`MD5`、`multi`、单调 `nc` 防重放与 `stale=true` nonce 轮换），匿名或错密一律返回 `401` + `WWW-Authenticate`；`PROPFIND Depth: 1` 零后缀预筛返回 80 页合成 PDF（`manual.pdf`）、无后缀 `%PDF-`（`opaque-pdf`）与未知格式（默认 `deck.cards` 或 `--extra-file`/`--external-file`）；`GET` 校验 `Range` + `If-Match` + 强 `ETag` + `Cache-Control: no-store`，并审计零密码泄露与断开/撤权后零后续请求。
-   - `freeze-handoff`（拒绝仓库内 `--out`）在仓外准备 M3-2j / V04 规定的五项冻结输入（`host`、`sdk`、`webdav`、`author_tools`、`public_reference`），静态拦截一切宿主内部源码路径并写出 `FROZEN-INPUTS.json`；`verify-frozen` 挑战前后重新计算全部五项输入摘要并校验逐字节一致。
+   - `freeze-handoff`（拒绝仓库内 `--out`）在仓外准备 M3-2j / V04 规定的五项冻结输入（`host`、`sdk`、`webdav`、`author_tools`、`public_reference`），静态拦截一切宿主内部源码路径并写出 `FROZEN-INPUTS.json`。另存输出的 `manifest_sha256`，交给独立复核者。作者从 `public_reference/CLI-README.md` 开始。在空缓存、无法访问源码树的环境用 `viewer` 模板和锁定的离线依赖验证示例。`verify-frozen` 挑战前后重新计算全部五项输入摘要并校验逐字节一致。
    - `verify-webdav` 以真实 Basic + Digest 回环服务驱动普通 `iris`、`ui::plugins::viewers::execution::tests::probe_batch4_external_webdav_v02` 与真实 `iris-pdf-worker`（可选叠加 `--external-package`/`--external-file`/`--external-expect` 验证独立外部作者交付包，Windows 可加 `--windows-uia` 实窗核对 `source-auth-password` 的 UIA `IsPassword=true` 掩码与 `PROPFIND`/撤权审计）。
 2. **V03 单控件变更与 V10 联合场景（`scripts/probe_batch4_v03_v10.py`）**：
    - `v03`（拒绝仓库内 `--work-dir`）在仓外一次性副本中对 `apps/desktop/src/ui/controls.rs` 做单行纯间距调整（底栏分组间距 12 → 14）并离线重编，核对全部公开契约、SDK 源码、参考文档与已签名包摘要 100% 逐字节不变、`api_version`/`min_iris_version`/权限未变（不重复索权）、变更前后行为与签名包执行一致，同时用 3 项破坏性语义反例确认被 `IRIS-PLUGIN-003` 拒收。
    - `v10` 核对普通构建启动与二进制零 WebView 动态库链接（`otool -L` / `ldd` / 二进制扫描），运行全部 13 项精确 V10 用例（覆盖 `ui::study::transcription::tests::*` 音轨代次与 `StaleHandle` 迟到回调拒收、`ui::feed::clip::tests::*` 离线信息流定位与附件交接、`ui::media_keys::route::tests::*` 后台音乐媒体键归属与自动暂停/恢复及手动暂停保留），并支持叠加 `--pdf-worker` + `--packages-dir` 联跑认证 WebDAV PDF 与 `--windows-uia` 实窗核对原生信息流。
 
-**macOS 端到端命令**（先按上节编译普通 `iris`、`iris-pdf-worker`、`iris-cli`、`DESKTOP_TEST` 并准备 `$packages_dir`，`--out` 与 `--work-dir` 必须位于仓库外）：
+**macOS 端到端命令**（先按上节编译普通 `iris`、`iris-pdf-worker`、`iris-cli`、`DESKTOP_TEST` 并准备 `$packages_dir`，从[官方候选构建](RELEASE.md)取得 `$candidate_dir` 的 WebDAV 包，`--out` 与 `--work-dir` 必须位于仓库外）：
 
 ```sh
 cargo build --offline --locked -p iris --bin iris -p iris-pdf-worker -p iris-cli
@@ -594,13 +620,16 @@ python3 -B scripts/probe_batch4_webdav_v02.py freeze-handoff \
   --iris-cli "$CARGO_TARGET_DIR/debug/iris-cli" \
   --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
   --deno "$(command -v deno)" \
+  --vendor-cargo "$(command -v cargo)" \
+  --webdav-package "$candidate_dir/iris.webdav-v0.0.14.irisplugin" \
   --cargo-target-dir "$CARGO_TARGET_DIR"
-python3 -B scripts/probe_batch4_webdav_v02.py verify-frozen --manifest "$handoff_dir/FROZEN-INPUTS.json"
+python3 -B scripts/probe_batch4_webdav_v02.py verify-frozen --manifest "$handoff_dir/FROZEN-INPUTS.json" \
+  --manifest-sha256 "$manifest_sha256"
 python3 -B scripts/probe_batch4_webdav_v02.py verify-webdav \
   --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
   --desktop-test "$DESKTOP_TEST" \
   --pdf-worker "$CARGO_TARGET_DIR/debug/iris-pdf-worker" \
-  --packages-dir "$packages_dir"
+  --packages-dir "$packages_dir" --webdav-package "$candidate_dir/iris.webdav-v0.0.14.irisplugin"
 python3 -B scripts/probe_batch4_v03_v10.py v03 \
   --work-dir "$v03_work_dir" \
   --iris-bin "$CARGO_TARGET_DIR/debug/iris" \
@@ -624,6 +653,7 @@ python -B scripts/probe_batch4_webdav_v02.py verify-webdav `
   --pdf-worker <iris-pdf-worker.exe> `
   --packages-dir <COPIED_DIR> `
   --mpv-lib-dir <MPV_LIB_DIR> `
+  --webdav-package <iris.webdav-v0.0.14.irisplugin> `
   --windows-uia
 python -B scripts/probe_batch4_v03_v10.py v10 `
   --iris-bin <iris.exe> `
@@ -633,6 +663,8 @@ python -B scripts/probe_batch4_v03_v10.py v10 `
   --mpv-lib-dir <MPV_LIB_DIR> `
   --windows-uia
 ```
+
+Windows 的 `verify-webdav --windows-uia` 可另传 `--dev-source-bin <开发版路径>` 检查开发资料的第三方来源安装。`--iris-bin` 仍传普通版。无界面回环通过隔离的第三方测试命名空间安装、启用和授权脚本，原候选保持不变。人工 NAS、来源签批与 UIA 另测。
 
 **验证边界与未覆盖项说明**：
 - **独立 Agent 外部作者净室挑战 ≠ 真实第三方社区作者独立交付**：使用 `freeze-handoff` / `verify-frozen` 仅向隔离 Agent 提供五项冻结公开输入（零宿主内部源码），可尽早检验公开 SDK、CLI、参考文档与冻结宿主的自洽性，但不能替代由真实独立第三方社区作者在仓外独立完成的 [M3-2j](ACCEPTANCE.md#m3-2j) 正式签收。
@@ -709,6 +741,10 @@ M0-6a/b/c/f/g/h 在通用环境验证协议和状态，按风险增加真机、�
 [M3-2e](ACCEPTANCE.md#m3-2e) 使用原生合成信息流验证附件、媒体键和会话恢复。无网页环境时也要通过独立作者挑战。[M3-2m](ACCEPTANCE.md#m3-2m) 先复核 M0-6d 的证据，解决已知阻碍后再验正式网页能力。三端实测 GLB 旋转、键盘和读屏、外部纹理拒绝、导航回收、撤权与缺环境降级，Linux 两种会话分开取证。
 
 **其他独立启用项。** [M3-2k](ACCEPTANCE.md#m3-2k) 用大图分块或大型模型验证受信组件、缓冲回收、低配回退、跨屏和设备丢失，对照 GPUI 及已启用的其他呈现路径。[M3-2l](ACCEPTANCE.md#m3-2l) 实测双路视频及带已知时间标记的 C3D 动作捕捉序列与 RGB 视频。注入偏移、漂移、暂停、跳转、跟随端断段与退出，检查主播放独立、对齐误差可测、失配明确。两项分别按[性能规范](PERFORMANCE.md#扩展场景的观测)取证，未启用时保持待验。
+
+先执行 `cargo test --locked -p iris-media --test photo_tiles -- --nocapture --test-threads=1`，再运行 `python3 -B scripts/probe_photo_tiles.py -v`。用同一 16384×256 BMP 比较普通预览与受限进程的原尺寸分块。核对每行交付、换件、撤权、回收和模拟的跨屏与设备丢失。实屏与 GPU 性能另测。
+
+[双路同步](../tests/probes/sync_group/README.md)用 `python3 -B tests/probes/sync_group/generate.py` 复核两路视频和骨架采样，再用 `cargo test --locked --offline -p iris-media --lib -- timeline::sync_group:: --nocapture` 读取实际画面时间，检验起始偏移、独立倍速、重对齐、缺口和提前结束。测试进程不接管普通桌面的媒体键和历史。
 
 ### 从用户操作到确定性回放
 

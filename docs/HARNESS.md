@@ -85,6 +85,8 @@ python3 -B scripts/dev.py evidence prepare "$BATCH_JSON" --out "$NEW_DIR_OUTSIDE
 python3 -B scripts/dev.py evidence audit
 ```
 
+M5-1e、M5-2a、M5-2b、M5-2c 在批次的 `results` 条目另带私有 `delivery` 对象。路径相对批次。填写 `support`、`next_keys`、`next_keys_sha256`、`build`，随附包变化时另填 `publishers` 与 `publishers_sha256`。版本取自 `Cargo.toml`。前三项另需 `files`（完整投递目录）、`runs` 和 `jobs`（快照）。私有 `artifact` 顶层保留 `redelivery` 及 `next_checks`，后者对应 `next-candidate.json` 的 `checks`，含完整 `job_ids`、`run_id`、`run_attempt`、`head_sha` 和 `snapshot_consistent`。M5-2b 另需 `qualification` 和 `publication`。两份独立记录中的 `candidate_sha256` 绑定完整原始 `artifact` 文件。M5-2c 改给 `captures`，从 M5-2b 读取首链。私有字段不进入公开回执。身份、平台签名和线上事实仍须外部复核。
+
 `summary` 指向本节上方的单项摘要，按需包含 `inputs` 或 `packages`。在相应的 `results` 条目另填 `baseline_sha256`、`pptx` 或 `enabled` 与 `support_sha256`。工具从清单文件计算实物摘要，按表填范围，计算覆盖摘要，核对同批次及已生效前置。不会自动填成功状态、命中数或审批人。任一不满足都不生成可登记批次。
 
 `prepare` 只向新建的仓外目录写入两份拟议表格及新增的 `docs/records` 文件。人工复核逐项差异和受控原件，确认基准未移动后，在单独的登记提交应用这些文件。M5 四个候选阶段依次单独登记。用 `--registration` 检查这次登记，`audit` 在干净完整历史上复核全部生效登记。两者均不提交、不发布。

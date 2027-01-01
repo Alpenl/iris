@@ -124,7 +124,7 @@ iris --profile-dir "$parent" --verify-profile
 iris --profile-dir "$parent" -- "$movie"
 ```
 
-普通资料保存在父目录的 `iris-next` 下。便携模式将整组 `--profile-dir "$parent"` 换为 `--portable`，资料在可执行文件旁的 `iris-next-portable`，macOS 应用包放在包外同级。两种选择互斥。初始化不接管已有资料。打不开或格式错误时保留原件并报告失败。退出仅清理本次临时目录，保留选定资料。开发探针的 `--dev-profile` 和 `--probe-profile` 由 `devtools` 单独提供。
+普通资料保存在父目录的 `iris-next` 下。便携模式将整组 `--profile-dir "$parent"` 换为 `--portable`，未装配时资料在可执行文件旁的 `iris-next-portable`。绑定身份的 Dev 包用程序目录外同级的 `iris-next-dev-data/iris-next-portable`。用 `--portable --init-profile` 初始化。Windows 安装演练使用隔离的 `LOCALAPPDATA/Programs`。Linux 先解包成 AppDir，挂载的 AppImage 无法核实外部程序路径时拒绝便携写入。详见[离线复建](../scripts/release/REBUILD.md)。两种选择互斥。初始化不接管已有资料。打不开或格式错误时保留原件并报告失败。退出仅清理本次临时目录，保留选定资料。开发探针的 `--dev-profile` 和 `--probe-profile` 由 `devtools` 单独提供。
 
 普通版指定同一份已打开的资料后，可用 `iris --profile-dir "$parent" -- "$movie"` 或 `iris --portable -- "$movie"` 再开本地媒体。第二个进程确认持锁实例与自己属于同一用户、同一应用和同一资料，才尝试交付至多 32 个本地文件。收到确认表示原进程的新窗已接收请求，首帧仍须另查。没有收到确认时先检查已有窗口，避免重复打开。不能核实身份、没有文件或在维护资料时仍报告占用。默认资料也按相同条件转发。隐私窗口、安全模式和开发版不参与转发。
 
@@ -134,9 +134,13 @@ iris --profile-dir "$parent" -- "$movie"
 
 ### 维护已选资料
 
-在设置的“帮助与入门 → 资料导入与恢复”中可查看和复制操作说明。也可在命令面板搜索“备份偏好”或“资料位置”。普通资料的主窗口能查看当前目录，按需复制传给 `--profile-dir` 的父目录。其他应用可能读取剪贴板。选择“备份已保存的偏好”后先核对范围和大小，再选独立的本地空目录。在系统选择器中确认即创建偏好副本，可在确认前取消。副本不含资料库、作品和未保存的更改。导入、修补、恢复和资料库备份仍需退出后执行下列命令。
+在设置的“帮助与入门 → 资料导入与恢复”中可查看和复制操作说明。也可在命令面板搜索“备份偏好”或“资料位置”。普通资料的主窗口能查看当前目录，按需复制传给 `--profile-dir` 的父目录。其他应用可能读取剪贴板。选择“备份已保存的偏好”后先核对范围和大小，再选独立的本地空目录。在系统选择器中确认即创建偏好副本，可在确认前取消。副本不含资料库、作品和未保存的更改。
 
-只在普通程序使用 `iris --profile-dir "$parent"`，再追加下表中的一条操作。传入已经存在且独立的本地绝对目录。关闭使用该资料的窗口后操作。目标须为已初始化的普通资料，不适用于便携资料、临时资料、隐私窗口或开发夹具。旧版来源 `$legacy` 可指向普通或便携资料的根目录。先退出旧版，保留原有的 `.iris-instance.lock` 和 `.iris-profile-restore.lock`。
+普通资料的主窗口还可从命令面板打开“如何导入旧资料”，分项选择偏好、收藏、进度、最近打开、队列、笔记和引用帧、标记或目录规则。先退出旧版。选择旧资料目录，笔记则直接选择其中的原名 Markdown 文件。核对预览再确认，按 `Esc` 取消。导入的队列和最近打开可在图库的“保存的列表”查看。已改动的列表或笔记可在窗口核对差异和写入范围后另存副本。账号、凭据和授权不迁入。
+
+在命令面板选择“备份资料库和作品”可向独立空目录备份已保存的数据库和原件。核对来源、目标和内容后才能确认。也可从同一资料的备份补回当前记录仍匹配的缺失原件。恢复数据库或设置须先退出，再用下列命令。已有文件不会被替换。
+
+若从终端操作，只在普通程序使用 `iris --profile-dir "$parent"`，再追加下表中的一条操作。传入已经存在且独立的本地绝对目录。关闭使用该资料的窗口后操作。目标须为已初始化的普通资料，不适用于便携资料、临时资料、隐私窗口或开发夹具。旧版来源 `$legacy` 可指向普通或便携资料的根目录。先退出旧版，保留原有的 `.iris-instance.lock` 和 `.iris-profile-restore.lock`。
 
 | 操作 | 写入范围 |
 | --- | --- |
@@ -146,24 +150,28 @@ iris --profile-dir "$parent" -- "$movie"
 | `--backup-preferences "$prefs"` | 另选独立目录，按现有格式新建 `preferences.backup.json`。只备份已保存配置中的受支持偏好和资料标识。未知顶层项计入 `omitted`，原件保持不变。账号、授权、更新策略和设备状态不随副本转移。 |
 | `--restore-preferences "$prefs"` | 仅在原资料缺少设置时补回偏好，不处理资料库和作品。已有相同内容时不重写，遇到差异、损坏或其他资料的副本时停止。切勿为恢复而删除现有设置。 |
 | `--import-preferences "$legacy"` | 只读旧目录，按白名单导入偏好。现有内容冲突时拒绝。 |
-| `--import-note "$legacy" notes` | 只读指定旧笔记和引用帧。可将 `notes` 换成媒体笔记的 64 位小写十六进制名称，不自动定位原媒体。预览分别统计缺失帧和损坏帧的数量。 |
+| `--import-note "$legacy" notes` | 只读指定旧笔记和引用帧。可将 `notes` 换成媒体笔记的 64 位小写十六进制名称，只有在资料库中可唯一核实对应版本时才重联原媒体。无法核实时保留原文和未关联状态。预览分别统计缺失帧和损坏帧的数量。 |
 | `--import-favorites "$legacy"` | 从 `records.tsv` 读取收藏，保留已有收藏。需有 `records.lock`。不迁入播放进度或已看区间。 |
+| `--import-progress "$legacy"` | 从 `records.tsv` 迁入播放进度和已看区间。需有 `records.lock`。不同的已有进度会阻止写入。 |
+| `--import-recent "$legacy"` | 从 `recent.tsv` 新建独立列表 `Iris 0.0.67 · 最近打开`，保持新到旧的顺序和原有效标题。需有 `records.lock`。当前历史不变。 |
 | `--import-annotations "$legacy"` | 从 `annotations.json` 读取评分、色标、淘汰和时间标记。同一时刻可有多个标记。超出本次播放时长的标记保留并可导出，不能跳转。需有 `annotations.lock`。 |
 | `--import-folder-skips "$legacy"` | 从 `folder-skips.json` 版本 1 导入已登记媒体的直接父目录规则。需有 `folder-skips.lock`。 |
 | `--import-queue "$legacy"` | 从 `queue.json` 版本 1 新建独立列表 `Iris 0.0.67`，保留顺序、重复项和有效标题。需有 `queue.lock`。播放模式保持不变。 |
 
-导入收藏、队列、标记或目录规则前，先用同一份 Next 资料从侧栏“更多”选“添加目录到资料库”，等媒体登记完成再关闭窗口。[导入器](../crates/iris-data/src/import/media.rs)用已登记的本地路径生成旧版 URI，逐项精确匹配。它不打开旧记录里的路径或网址，也不授予访问权限。已登记但失联的条目只要能唯一匹配，就保留原媒体键。未登记、非本地或同一路径对应多个版本时，整批停止，不进入确认。
+导入收藏、进度、最近打开、队列、标记或目录规则前，先用同一份 Next 资料从侧栏“更多”选“添加目录到资料库”，等媒体登记完成。改用命令行时先关闭窗口。[导入器](../crates/iris-data/src/import/media.rs)用已登记的本地路径生成旧版 URI，逐项精确匹配。它不打开旧记录里的路径或网址，也不授予访问权限。已登记但失联的条目只要能唯一匹配，就保留原媒体键。未登记、非本地或同一路径对应多个版本时，整批停止，不进入确认。
 
-四种选择分别确认。一个目录中已登记的媒体全部失联时，预览将该目录计为失联一项。标记或规则遇到已有不同内容时整份停止，相同内容不重复写入。预览中的 `items`、`offline` 和 `duplicates` 分别表示总条数、失联条数和同一媒体首次出现之后的重复条数。`already-matches` 表示无需写入。首次导入队列遇到同名列表会停止。收藏和队列各限一次实际写入，结果未变时重试不会重复写入。若取消了迁入的收藏，改动了迁入列表的名称或条目，或删除了该列表，重试会报告冲突，保留本地修改。
+以上六类媒体记录分别确认。终端可在对应导入命令末尾加 `--explain` 只看核对结果。无法无损保留的扩展列会阻止整组导入，旧文件不变。一个目录中已登记的媒体全部失联时，预览将该目录计为失联一项。标记或规则遇到已有不同内容时整份停止，相同内容不重复写入。预览中的 `items`、`offline` 和 `duplicates` 分别表示总条数、失联条数和同一媒体首次出现之后的重复条数。`already-matches` 表示无需写入。首次导入队列遇到同名列表会停止。终端遇到冲突不写入，结果未变时重试不会重复写入。若取消了迁入的收藏，改动了迁入列表的名称或条目，或删除了该列表，重试会报告冲突，保留本地修改。
 
 先核对程序输出的预览。要应用本次变更，在同一进程输入 `confirm`、一个空格和预览末尾的完整确认码，再回车。`cancel`、空行或结束输入均取消。Windows 发行构建是窗口程序，终端不会等它结束，会与它争抢输入。需要确认的命令（含下文的 `--update-policy`）请把开头的 `iris` 换成 `cmd /c start /wait iris`，命令提示符和 PowerShell 均适用。调试构建和重定向输入输出的脚本不受影响。换码、重放、来源或目标被替换都应拒绝。恢复演练仅使用[隔离探针](../scripts/probe_profile_maintenance.py)自动构造的临时资料，不要为试验移走真实资料文件。
 
 ### 媒体与列表
 
 - 原生静图直接解码 JPEG、PNG 和 WebP，文件上限 64 MiB，单边最多 8192 像素，像素总数最多 16 × 1024²。原图、对照图和缩略图共用[内嵌 ICC 转换](../crates/iris-media/src/worker/still/icc.rs)。在应用 EXIF 方向和缩放前，按支持的 RGB 矩阵或灰阶曲线转到 sRGB，保留透明度。ICC 上限 1 MiB、128 个标签。没有 ICC 时跳过转换。此处不涵盖动图、超大图细节预览或显示器校准。
+
+图库和胶片条从 BMP 按行取样，缩略图最长边 160。接收前将输入和临时缓冲计入同一内存预算。JPEG XL 仅支持有界的完整单幅图像，具体上限见[静图规范](UI-CONTROLS.md)。
 - [DNG 预览](../crates/iris-media/src/worker/still/dng.rs)仅适用于部分经典 TIFF 结构的 DNG 1.x。需能识别单条带、未压缩的 16 位 Bayer 数据和独立的单条带 JPEG 预览。打开图片和生成缩略图都只解码 JPEG，沿用静图上限，另限 JPEG 为 16 MiB、12 × 1024² 像素。预览不用于原图对照或原件操作。普通打开时，未匹配该结构的变体仍交给通用播放器尝试。
 - 在普通窗口的图库添加本地目录后，可导入同目录的 UTF-8 M3U 或 M3U8 相对列表。导出时另选同目录新文件并确认，禁止覆盖。断开目录后重新核对读取权限。
-- 在普通窗口的“浏览 WebDAV 来源”中支持只读匿名或认证浏览：认证层由 [`iris_base::net::http_auth`](../crates/iris-base/src/net/http_auth.rs) 实现 `HttpAuth::{Anonymous, Basic, Digest, Auto}`（RFC 7617 Basic 与 RFC 7616 Digest，优先 `SHA-256`/`SHA-256-sess` 并兼容 `MD5`/`MD5-sess` 回退，拒绝 `qop=auth-int` 与注入头）。公网地址强制 `https://`，仅显式确认的本地直连地址（`ConfirmedLocal`）允许明文 `http://` 认证；目录 `PROPFIND` 与分段 `GET` 在同一 `NetworkScope` 上最多执行一次 `401` 质询重试（自动刷新 `stale=true` nonce、不重发已被拒的 Basic），禁止任何 `3xx` 重定向，且不按扩展名预筛（`.pdf`、无后缀文件及 `.cards` 等未知格式均送入宿主查看器核对）。凭据仅通过 `CredentialVault`/`SystemVault` 保存（系统凭据库不可用时仅存本会话内存，损坏或被篡改时 fail-closed），绝不写入明文磁盘、URL、日志、ARIA 节点、书签或 M3U8 导出；断开、切换账号、关闭浏览或 30 分钟会话到期立即撤销句柄、清零内存凭据并按槽位比对删除凭据库条目。查看器读取已授权 WebDAV 条目时经 `RenewingReader` 在总有效期内有界续租，插件拿不到网址或凭据；支持通过 `Session::open_related`（“选择关联依赖…”）按单个 SHA-256 命名同级文件显式授权依赖。认证来源对本地直连 HLS/分轨点播与跨重启下载断点保持 fail-closed 拒绝。
+- 在普通窗口的“浏览来源”中选择已核验、已启用的来源插件，再确认要浏览的目录和授权。WebDAV 支持只读匿名或认证浏览。认证层由 [`iris_base::net::http_auth`](../crates/iris-base/src/net/http_auth.rs) 实现 `HttpAuth::{Anonymous, Basic, Digest, Auto}`（RFC 7617 Basic 与 RFC 7616 Digest，优先 `SHA-256`/`SHA-256-sess` 并兼容 `MD5`/`MD5-sess` 回退，拒绝 `qop=auth-int` 与注入头）。公网地址强制 `https://`，仅显式确认的本地直连地址（`ConfirmedLocal`）允许明文 `http://` 认证；目录 `PROPFIND` 与分段 `GET` 在同一 `NetworkScope` 上最多执行一次 `401` 质询重试（自动刷新 `stale=true` nonce、不重发已被拒的 Basic），禁止任何 `3xx` 重定向，且不按扩展名预筛（`.pdf`、无后缀文件及 `.cards` 等未知格式均送入宿主查看器核对）。凭据仅通过 `CredentialVault`/`SystemVault` 保存（系统凭据库不可用时仅存本会话内存，损坏或被篡改时 fail-closed），绝不写入明文磁盘、URL、日志、ARIA 节点、书签或 M3U8 导出；断开、切换账号、关闭浏览或 30 分钟会话到期立即撤销句柄、清零内存凭据并按槽位比对删除凭据库条目。查看器读取已授权 WebDAV 条目时经 `RenewingReader` 在总有效期内有界续租，插件拿不到网址或凭据；支持通过 `Session::open_related`（“选择关联依赖…”）按单个 SHA-256 命名同级文件显式授权依赖。认证来源对本地直连 HLS/分轨点播与跨重启下载断点保持 fail-closed 拒绝。
 - 在 WebDAV 来源中，受控的 HLS 先读取清单，再由用户确认分片列表。当前限已同意的匿名局域网直连来源，清单最多 64 KiB，同一目录仅接受按 SHA-256 命名的 TS 分片，单段最多 8 MiB，每批或每窗总计最多 16 MiB。点播（含 `#EXT-X-ENDLIST`）最多 32 段、30 分钟，全部通过版本、摘要与结构复核后写入会话私有临时目录播放。直播（无 `#EXT-X-ENDLIST`，需含 `#EXT-X-MEDIA-SEQUENCE` 且目标分片时长不超过 30 秒）每窗最多 6 段、120 秒；确认后仅将首窗写入临时目录，后续按周期重读同一目录与清单并仅校验连续的新分片，通过只读管道送入解码器且不录制，会话上限 30 分钟、512 个对象，序列断档、连续三次空刷新、到期、撤权或断开即停止并清理。仍拒绝公网流、加密清单、变体主清单、范围分片与外部地址。
 - 在已同意的匿名局域网直连 WebDAV 目录中，选中按 SHA-256 命名的单视频 MP4 后，可选择同目录按 SHA-256 命名的单音轨 M4A 或 16 位 PCM WAV 进行分轨播放（均需强 ETag，两轨合计最多 16 MiB）。两轨经显式确认后校验摘要并写入会话私有临时目录，通过结构化 `audio-files` 节点数组附加音轨；任一轨撤权或到期即一起停止并清理临时文件。
 - 在普通窗口的 WebDAV 目录中，若包含带强 ETag 且单张不超过 4 MiB 的 JPEG、PNG 或 WebP 图片，可显式授权“允许图库按需读取本目录图片”。图库仅按当前可见视口在内存中拉取并解码缩略图（跨窗最多 3 个并发缓冲，不预取屏外行，不写盘），滚动离开即取消在途读取；按回车读取完整图片至会话临时目录显示；关闭图库、断开来源、切换目录或 30 分钟会话到期后立即撤权并清理。
@@ -182,11 +190,13 @@ iris --profile-dir "$parent" -- "$movie"
 
 关闭占用资料的实例后，`iris --profile-dir "$parent" --update-status` 查看标准资料的设备偏好。使用 `--update-policy disabled`、`--update-policy notify` 或 `--update-policy pre-download` 代替 `--update-status` 可预览修改。按提示输入 `confirm`、空格和本次确认码，或输入 `cancel` 或空行放弃。无记录时默认通知。当前没有启用线上检查、下载或安装。单独运行 `iris --update-status` 只读随包状态。
 
+已经建立 Next 配对切换记录时，关闭占用实例，按核验过的安装身份运行 `iris --export-update-work "$empty" --control "$control" --channel "$channel" --install-type "$kind" --repository "$repository"`。目标须为独立本地空目录。核对程序序号、资料格式、阶段、撤销状态和文件数，再按提示确认。导出只复制当前选中代次的 `work` 到新建的 `Iris-recovered-work`。未提交的试用取原代次，提交后取包含新编辑的代次。程序撤销或丢失后仍可取回作品，不启动程序、不恢复授权。普通资料库备份另用 `--backup-profile`。
+
 ### 离线插件与作者工具
 
 独立工具通过 `cargo build --locked -p iris-cli` 构建。按[作者工具示例](../tools/cli/README.md)可在空目录使用 `create` 生成 `config`、单文件 `js` 或 `counter`（零外部工具；`counter` 传目录时生成 `plugin.json` + `plugin.js`，传 `.js` 时生成单文件），以及借助锁定版本 Deno 2.9.9（TypeScript 6.0.3）仅在构建/转译期使用的 `ts`、`jsx`、`tsx` 模板。`lint` 与 `check` 严格保持只读（`runtime_executed=false`），`fmt` 默认只查不写；`build` 与 `pack` 为 `config`、`plugin.wasm`、`js`、`counter` 及离线转译后的 `ts`/`jsx`/`tsx` 产出可复现的 `.irisplugin` 与 `SHA256SUMS`（脚本包使用 `"entry": "plugin.js"`，成品归档及宿主运行期均零 Deno 依赖）。`dev` 在真实 [`iris-script`](../crates/iris-script/src/lib.rs) 沙箱中执行脚本（`runtime_executed=true`），支持 `--invoke` 交互触发与 `--watch` 热重载（编译错误或权限扩张均拒绝重载并保留上一版合法实例）；`test` 运行双窗隔离、关窗迟到回调拒绝与燃料/堆/禁用全局沙箱陷阱测试。CLI 不依赖桌面、播放器、`wasmtime` 或资料服务。
 
-[插件宿主](../crates/iris-plugin-host/src/lib.rs)覆盖静态登记、授权、会话、离线安装、目录、Wasmtime 51 Pulley 以及基于纯 Rust 虚拟机 `crates/iris-script` 的 `PackageEntry::Script` 沙箱执行（与 Wasm 包共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验，纯 JS 包运行在既有 `Lane` 上且不初始化 Wasmtime、不新增 OS 线程）。权限提示不能代替授权。普通窗口可选择离线包，核对来源、版本和权限。安装不启用或授权。固定版本、解除固定、卸载与永久撤销本版本各自确认。卸载保留归档与用户作品。桌面没有默认信任来源。应用启动默认仅初始化空的 `PdfEngine::default()`（零启动期 `iris-pdf-worker` 探测或拉起）；本地与 WebDAV 的 `.pdf` 及无后缀 `%PDF-` 文件均经统一查看器核对流程匹配（无宿主硬编码 PDF 旁路），仅在经核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）交接后才按需探测 `iris-pdf-worker` 并以 `PluginLease` 绑定生命周期，停用、卸载或撤权立即中止在途渲染并关闭视图；`.pptx` 保持 `PPTX_DISABLED` 拒绝且不触碰 `PdfEngine` 或插件。
+[插件宿主](../crates/iris-plugin-host/src/lib.rs)覆盖静态登记、授权、会话、离线安装、目录、Wasmtime 51 Pulley 以及基于纯 Rust 虚拟机 `crates/iris-script` 的 `PackageEntry::Script` 沙箱执行（与 Wasm 包共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验，纯 JS 包运行在既有 `Lane` 上且不初始化 Wasmtime、不新增 OS 线程）。权限提示不能代替授权。普通窗口可以选择离线包，混合打开时从文件栏选择“核验插件包”。随附包先整组核验，逐件核对独立签批，再由用户复核来源、版本、声明和摘要。未内置可信审批时显示拒绝原因。安装不启用或授权。固定版本、解除固定、卸载与永久撤销本版本各自确认。卸载保留归档与用户作品。桌面没有默认信任来源。应用启动默认仅初始化空的 `PdfEngine::default()`（零启动期 `iris-pdf-worker` 探测或拉起）；本地与 WebDAV 的 `.pdf` 及无后缀 `%PDF-` 文件均经统一查看器核对流程匹配（无宿主硬编码 PDF 旁路），仅在经核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）交接后才按需探测 `iris-pdf-worker` 并以 `PluginLease` 绑定生命周期，停用、卸载或撤权立即中止在途渲染并关闭视图；`.pptx` 保持 `PPTX_DISABLED` 拒绝且不触碰 `PdfEngine` 或插件。
 
 在隔离环境验证[原生挑片示例](TESTING.md#离线挑片与撤权)、[普通构建实包探针](TESTING.md#脚本插件与抽离-pdf-查看器实包复验)与[认证 WebDAV / V03 / V10 探针](TESTING.md#认证-webdavv03-单控件变更与-v10-联合场景探针)时，需要真实产物、独立临时签名和显式授权。样本批准仅适用于本次离线演练，不能自动提升为随附包或社区可信发行。对已安装、经过核验且显式声明[只读查看器](PLUGINS.md#单份资源的实验查看器)的包，选择本地文件或已授权的 WebDAV 条目（匿名或认证会话，零后缀预筛并经 `RenewingReader` 有界续租）后仍需单独确认。
 

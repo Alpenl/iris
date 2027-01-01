@@ -136,16 +136,20 @@ M0 用最小组件在三个桌面系统验证受限输入、输出、取消、�
 独立作者工具 `iris-cli` 已提供以下离线命令（详见 [tools/cli/README.md](../tools/cli/README.md)；`publish` 与播放器启动器转发仍为拟议入口，已有路径优先，`--` 后始终按文件处理）：
 
 ```text
-iris-cli create    选择模板（config / js / counter / ts / jsx / tsx）并生成独立工程
+iris-cli create    选择模板（config / js / counter / viewer / ts / jsx / tsx）并生成独立工程
 iris-cli dev       在真实 iris-script 沙箱运行脚本（runtime_executed=true，支持 --invoke / --grant / --no-grants / --watch 热重载）；纯配置保持离线预览
-iris-cli fmt       格式化源文件与声明，默认只查差异（--write 显式写回）
+iris-cli fmt       先静态校验，再格式化源文件与声明，默认只查差异（--write 显式写回）
 iris-cli lint      静态诊断清单、可访问性与脚本规则（runtime_executed=false）
 iris-cli check     静态校验清单、类型、权限、引用、最低能力与归档摘要（runtime_executed=false）
 iris-cli build     输出未压缩 V2 构建目录与 SHA256SUMS（ts/jsx/tsx 经 --deno 离线转译为 plugin.js，runtime_executed=false）
 iris-cli test      运行真实沙箱行为测试（双窗独立计数、关窗迟到回调拒绝、燃料/堆/全局陷阱）或声明式定位预期
-iris-cli pack      为 config / wasm / js / counter / 离线转译 ts/jsx/tsx 生成可复现的 .irisplugin 包与 SHA256SUMS
+iris-cli pack      为 config / wasm / js / counter / viewer / 离线转译 ts/jsx/tsx 生成可复现的 .irisplugin 包与 SHA256SUMS
 iris publish       拟议：预览待发布内容，确认后发布已验证的同一份包
 ```
+
+用 `iris-cli create --template viewer pages.js` 创建单文件查看器。`dev`、`preview` 与 `test` 均可传入 `--sample-file sample.srt pages.js`。样本最多 4 MiB，监视期间固定读取最初内容。输出可包含页面原文，请用合成材料。单一查看器可改用 `magic_hex` 声明文件头，宿主优先核对文件头。需要 Rust 示例时运行 `python3 -B tools/cli/sdk_reference.py --export-viewer viewer-starter --vendor-cargo "$(command -v cargo)"`。在独立目录使用交付的 `.cargo/config.toml`、`rust-vendor`、锁文件和 `MockHost`，执行 `cargo test --offline --locked --lib --tests`。
+
+给单文件检查传入 `--deno` 时，临时工作目录（`TMPDIR`，Windows 用 `TMP` 或 `TEMP`）须已存在、可写并在源文件的父目录之外。`fmt` 先校验再比较格式。静态规则错误可查看 `source.lint.<规则>` 和位置。
 
 `iris-cli dev --watch` 对 `js` 与 `counter` 零外部工具可用，对 `ts`/`jsx`/`tsx` 传入 `--deno` 离线转译；遇到编译/语法/转译失败、缺少无障碍名称或权限扩张时发出 `rejected` 并**保持上一版合法的 `ScriptInstance` 存活**。已打包的 `.irisplugin` 脚本归档在 `check`、`dev`、`test` 与桌面宿主中均无需 Deno。
 
@@ -172,6 +176,8 @@ iris publish       拟议：预览待发布内容，确认后发布已验证的�
 
 显式运行上述桌面测试时，[WebDAV 用例](../apps/desktop/src/ui/plugins/viewers/tests/webdav.rs)会同时覆盖匿名与认证两类回环来源：匿名用例从[本机回环服务](../tests/probes/webdav_viewer/source.rs)选取合成文件 `item.future`，要求核对候选时不读取正文，打开和翻页分别发起带 `If-Match` 的精确范围请求，版本变化、范围错位或返回 `200 OK` 即失效，取消单页仅中断阻塞中的连接，断开来源后不可复用原选择；认证用例（`authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecycle` 与普通构建探针钩子 `probe_batch4_external_webdav_v02`）另在真实回环 HTTP Basic（RFC 7617）与 RFC 7616 Digest（优先 SHA-256、兼容 MD5 回退与 `stale=true` nonce 轮换）服务上验证匿名 `401` 拒绝、零后缀预筛列举（`.pdf`、`.cards` 与无后缀文件）、双窗分别阅读第 3 与第 80 页，以及断开、切换账号、到期、服务端 `401` 或撤权/卸载后的即时终止。宿主只读 WebDAV 适配器在 [`iris-plugin-host/src/webdav.rs`](../crates/iris-plugin-host/src/webdav.rs) 中实现，未运行旧版随附 `iris.webdav`。
 
+使用普通界面时，先在插件中心核验、安装并启用提供浏览能力的来源插件。选定提供者后，由 `Folder::list_with_query` 在受控会话内接收目录查询。安装或启用不能代替来源授权。撤销来源、相关凭据或插件权限后，不得继续使用旧选择和读取句柄。回环用例只证明各自经过的宿主路径。
+
 **按需抽离的离线 PDF 查看器生命周期与受控续租。** 启动阶段宿主仅初始化 `PdfEngine::default()`，不探测也不预拉起 `iris-pdf-worker`（V01）。本地与 WebDAV（含认证只读会话）打开均已移除宿主硬编码 PDF 旁路与包 ID 特判：`.pdf`、无后缀 `%PDF-` 与 `.cards` 等未知格式统一进入查看器核对流程（零后缀预筛），`.pptx` 继续按 `PPTX_DISABLED` 拒绝且不触碰 `PdfEngine` 或插件。宿主仅按经 `InstallStore` + Ed25519 `LocalTrust` 核验、已启用且获用户授权的查看器能力（如 `ViewerSpec::matches(None, b"%PDF-")`）经 `Runner::submit_viewer` 校验后，将 `(PluginLease, ReadSource)` 交接给 `Desktop::open_plugin_pdf(...)`；后者仅在此时按需调用 `platform::pdf::discover_installed()` 并拉起隔离的 `iris-pdf-worker` 按页渲染。对已授权的远端 WebDAV 条目，[查看器读取器](../apps/desktop/src/ui/plugins/viewers/input.rs)通过 `iris_app::resources::related::RenewingReader` 在总有效期内有界续租（默认单次切片 120 秒、提前 15 秒续租、最多续租 16 次，全流程核对 `!source.is_revoked()`），插件始终无法访问网址或凭据；同级关联依赖通过 `Session::open_related` 逐项显式勾选授权（未勾选条目无读取权）。断开来源、切换账号、会话到期、服务端返回 `401`、停用、暂停、卸载、撤销 `read_selected_resource` 权限或撤销版本信任时，宿主立即取消 `PluginLease` 与双向绑定的 `ReadSource`，终止在途 `iris-pdf-worker`、释放渲染图像并关闭视图，重新启用或安装有效版本前阻止再次打开。候选示例 [`studio.document-viewer`](../tests/fixtures/learning/document-viewer/plugin.json)（`0.0.1`、`api_version: "0.0.10"`、`permissions: ["read_selected_resource"]`）声明 `"extensions": ["pdf"]` 与 `%PDF-` 文件头 `"magic_hex": "255044462d"`，校验 `%PDF-1.` / `%PDF-2.` 头与 64 MiB 上限。独立外部作者挑战、真实第三方社区作者交付、物理 NAS 实测与 Linux 实窗仍按[测试说明](TESTING.md#认证-webdavv03-单控件变更与-v10-联合场景探针)与[验收表](ACCEPTANCE.md)分别验收。
 
 ## Next 社区、安装和兼容
@@ -184,6 +190,8 @@ iris publish       拟议：预览待发布内容，确认后发布已验证的�
 4. **下架与撤销。** 移出目录不删除安装与数据。明确撤销某个版本、发布者或来源时停止受影响实例。只能回退到依然受信、可运行且数据兼容的版本。回退不能恢复已撤销的权限。离线时显示信任信息的更新时间。
 
 ### 社区发现与静态索引
+
+当前的[离线工具](../scripts/release/community_catalog.py)使用已捕获的分页结果和发行文件。`scan` 核对策略并生成候选，`stage` 核验独立签名后写入指定目录，`refresh` 复查来源和撤销后更新私有缓存，`show` 只读展示。涉及新 JS 或 Wasm 时，给 `scan`、`stage`、`community_audit.py` 和 `community_recovery.py` 传入 `--cli <本机受信 iris-cli 绝对路径>` 与 `--cli-sha256 <独立核验的工具摘要>`。签名包只执行静态 `check --sha256`，不运行作者代码。缺少校验器或结果不一致时保留上次目录。用[签名样本](../tests/probes/community/signed_matrix.py)复验多页覆盖。以下网络发现、CDN 和自动调度仍需分别启用和实测。
 
 [M3-3d](ACCEPTANCE.md#m3-3d) 独立启用后，作者自行发布开源项目，向 GitHub 仓库添加 Topic `iris-plugin`，等待下一轮[自动发现](AUTOMATION.md#自动维护任务)。无需向主仓或目录仓提交收录 PR。Git 版本标签、Issue 标签和名称前缀均不能触发收录。以下为待实施的公开目录规则。
 
@@ -198,7 +206,13 @@ iris publish       拟议：预览待发布内容，确认后发布已验证的�
 
 ### 离线安装与撤销
 
-当前候选在插件中心提供只读的“核验随附包”。[宿主](../crates/iris-plugin-host/src/catalog/bundled.rs)只核对构建时嵌入的 `iris.guides` 和 `iris.webdav`。任一包的标识、版本、包摘要或内容摘要与[随附索引](../Resources/Plugins/index.json)不符，整组停止核验。发行核验另查与该版本和摘要匹配的官方签名审批，缺少审批时拒绝安装。界面另列声明权限和本资料中该包的安装、授权与运行状态。
+普通窗口在插件中心选择“核验随附包”。[宿主](../crates/iris-plugin-host/src/catalog/bundled.rs)只核对构建时嵌入的 `iris.guides` 和 `iris.webdav`。任一包的标识、版本、包摘要或内容摘要与[随附索引](../Resources/Plugins/index.json)不符，整组停止核验。发行核验另查与该版本和摘要匹配的官方签名审批，缺少审批时拒绝安装。界面另列声明权限和本资料中该包的安装、授权与运行状态。整组核验且独立审批通过后，用户可逐件复核来源、版本、权限、摘要并确认安装。混合文件列表中的“核验插件包”需重新核对当前行。临时开发资料允许只读脚本查看器。安装不会自动启用或授予权限。
+
+从插件中心核对上一版本时，该版的有效审批必须明确允许回退，且当前版本没有固定。取消审核不改变现有选择。回退后仍需另行启用和授权。启动修复中的停用状态在更新、回退和卸载重装后保留。
+
+已核验并启用的 Wasm 命令可明确请求 `ui_overlay`，只在本窗当前视频或图片上绘制有界静态图文。同一授权内可逐次切换，不能借此读取画面、保存设置或注册按钮。撤权、换片或恢复默认外观时清除。
+
+选择声明式色卡会重新核对同一注册版本，再由当前播放窗审批一小时的 `UiTheme`。只使用获准的配色，不运行脚本或应用包中的其他工作区预设。改回内置配色、撤权、卸载或到期时恢复。图标、可执行主题和浮动外壳另行验证。
 
 发现快照只解决检索问题。安装前先检查本机已知的发布者、来源、版本撤销记录，再按下表的发行要求核对所选文件与依赖。离线界面显示信任记录的时间和适用范围，不声称已检查最新撤销状态。
 
@@ -236,7 +250,7 @@ iris publish       拟议：预览待发布内容，确认后发布已验证的�
 | 协同迁移 | 原包失败记录保留。作者发布可核验的适配版本，复核安装身份、作品与附件、设置、禁用状态、权限重审、失败恢复及拒绝迁移后原资料可用。交接独立验收通过后方可签收此包的切换。 |
 | 尚未解决 | 缺包、承诺功能缺失、需要交接却失联或遭拒、不能安全恢复等，阻断该包及相关发行验收。不得删条目、改报不适用或跳过失败样本。 |
 
-六个官方包逐一实装，四个新增按需包核对旧行为交接。两份原随附包及已承诺社区包分别留存旧实物与结果。允许作者用锁定的候选 SDK、工具和适配包提前联调，无需等待本体首发。正式交接仍验作者发布的实物并保留原包失败记录。旧 WebDAV 按[媒体分类](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-plugin-webdav/src/protocol.rs#L633-L662)筛选资源，无法直接承担未知格式的扩展验证。M0 使用受控来源。当前宿主侧 Next 认证只读 WebDAV（`iris_base::net::http_auth::HttpAuth` + `iris-plugin-host::webdav::Folder::list_authenticated` + `RenewingReader`）已实现 RFC 7617 Basic / RFC 7616 Digest / Auto 认证、零后缀预筛、关联依赖显式授权与查看器有界续租；M3-2d 与 M3-2j 仍须分别按[测试说明](TESTING.md#组合验证与独立作者挑战)区分独立 Agent 净室挑战、真实第三方社区作者交付、物理 NAS 实测与三端实窗验收。
+六个官方包逐一实装，四个新增按需包核对旧行为交接。两份原随附包及已承诺社区包分别留存旧实物与结果。允许作者用锁定的候选 SDK、工具和适配包提前联调，无需等待本体首发。正式交接仍验作者发布的实物并保留原包失败记录。旧 WebDAV 按[媒体分类](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-plugin-webdav/src/protocol.rs#L633-L662)筛选资源，无法直接承担未知格式的扩展验证。M0 使用受控来源。当前宿主侧 Next 认证只读 WebDAV（`iris_base::net::http_auth::HttpAuth` + `iris-plugin-host::webdav::Folder::list_with_query` + `RenewingReader`）已实现 RFC 7617 Basic / RFC 7616 Digest / Auto 认证、零后缀预筛、关联依赖显式授权与查看器有界续租；M3-2d 与 M3-2j 仍须分别按[测试说明](TESTING.md#组合验证与独立作者挑战)区分独立 Agent 净室挑战、真实第三方社区作者交付、物理 NAS 实测与三端实窗验收。
 
 用户固定的旧版本未经确认不替换。不兼容时在新版暂停对应贡献，保留原安装和资料并告知可选路径。以 WebDAV 为例，旧连接可以帮助找回目录，登录须重新核验。适配版只接收宿主管理的账号引用，不继承旧凭据读取权限。首次协同迁移不引入常驻旧运行时或按包名放行。此后日常发版恢复原样验证，见[发行规范](RELEASE.md#独立版本与发行归属)。
 

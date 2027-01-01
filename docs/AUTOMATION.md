@@ -78,6 +78,8 @@ Windows、macOS 的打包输入由 `fetch-media-sdk.py consume-pinned` 对已下
 
 [本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。按[决定 0006](decisions/0006-scope-and-verification.md)，Next 从同一目标清单生成构建、SDK、验包和必需作业矩阵。保留独立最低预期，删除 Linux x86_64、任一 macOS 架构或 Windows x64 必须报错。Linux 原生实窗、输入法、读屏、GPU 回退及 AppImage 另验 Wayland 与 X11，不能用 Ubuntu 工具任务代签。
 
+用 `python3 -B scripts/preview-next-checks.py --sha "$COMMIT" --run-id "$RUN" --run-attempt "$ATTEMPT" --runs "$RUNS" --jobs "$JOBS"` 离线核对 Next 目标。两份文件分别包含同仓运行记录和最新尝试的完整作业。仅接受目标提交在 `main` 的可信推送，全项成功且身份和尝试一致。该命令不发布，也不替换现有发行门禁。
+
 本分支的应用、媒体 SDK、插件 SDK 只在 `workflow_dispatch`、准确的发行标签和 `publish_release=true` 同时成立时请求交付。默认关闭。应用还需 `mode=release`、签名与公证材料齐全、受信主线检查成功。审批前核对本次生成的实际文件清单与摘要。另一次手动运行会重新构建，不能沿用之前的批准。
 
 发布作业从本次候选下载原件并重算摘要，重查标签和[环境审批历史](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)。目前要求首次尝试、对应环境、唯一明确通过记录，审批人为不同于发起人的用户。缺记录、身份不符、重新运行或文件变化均阻断。审批人另查产品授权、实际作者与操作人分离、实装、撤销和退回路径。脚本不能证明上述业务事实。远端环境限制、审批人配置、令牌权限和真实写入效果仍待核实。按 [M5-1g](ACCEPTANCE.md#m5-1g) 在隔离环境演练。
@@ -113,6 +115,8 @@ python3 -B scripts/release/fetch-media-sdk.py consume-candidate \
 - 复用实际[缓存摘要脚本](../scripts/ci-deps-hash.py)与锁。缓存区分信任来源、系统、运行架构、目标、特性、工具链、外部依赖、补丁、媒体和生成输入。命中也要验证。缓存损坏或缺失时重新构建，不用缓存补齐缺失证据。PR 清理只能影响对应引用。
 - 每个任务声明超时与并发策略。按等待时间、构建时长、命中率、占用和失败重试决定是否拆分或预热。长任务保留可复现的最小输入，重复故障进入维护清单。测试不稳定时保留原失败、责任范围和恢复条件，禁止长期静默忽略。
 - 临时产物、脱敏失败样本、发行证据分开保留。短期附件可过期，正式清单、许可、来源证明和回退文件随对应版本保留。清理先列范围，保护当前和回退所需资料。结果不明时先核实，不能自动重复公开操作。
+
+复核周检查时，为上文 `preview-next-checks.py` 的运行和作业参数加上 `--run-attempt N --schedule-review weekly.json --review-sha256 PIN`，尝试号只传一次。私有审查文件给出 `runs_sha256`、`jobs_sha256`、含 `default_branch` 的 `repository`、按尝试顺序记录 1 至 N−1 次 `{run, jobs}` 原响应的 `previous`、本次附件响应 `artifacts` 及缓存观察 `cache`。按“作业 ID.步骤号”为成功的缓存恢复步骤记录 `hit` 或 `miss`。`retained` 的每项给出 `role`（`evidence` 或 `rollback`）、`size`、`sha256`，从附件复制时加 `artifact_id`。副本置于同级 `retained/<sha256>`。离线诊断保留此前失败、耗时、排队和过期附件信息。来源和实物另行核实，定时运行不能用作发布资格。
 
 ## 仓库协作与维护
 
