@@ -133,7 +133,7 @@ impl Browser {
 }
 
 pub(super) struct Grant {
-    slot: Slot,
+    slot: Rc<Slot>,
     expires: Instant,
     fingerprint: Digest,
 }
@@ -231,11 +231,11 @@ impl Service {
         self.grants.insert(
             credential,
             Grant {
-                slot: Slot {
+                slot: Rc::new(Slot {
                     local: request.local(),
                     authority,
                     credential,
-                },
+                }),
                 expires: expires_at,
                 fingerprint: digest(&SHA256, token.expose().as_bytes()),
             },
@@ -251,7 +251,18 @@ impl Service {
     pub(super) fn authorized(&self, slot: Slot, now: Instant) -> bool {
         self.grants
             .get(&slot.credential)
-            .is_some_and(|grant| grant.slot == slot && now < grant.expires)
+            .is_some_and(|grant| *grant.slot == slot && now < grant.expires)
+    }
+
+    pub(super) fn withdraw(&mut self, ticket: &Rc<Slot>) -> Result<(), Error> {
+        self.calls += 1;
+        if let Some(grant) = self.grants.get(&ticket.credential) {
+            if !Rc::ptr_eq(&grant.slot, ticket) {
+                return Err(Error::WrongTarget);
+            }
+            self.grants.remove(&ticket.credential);
+        }
+        Ok(())
     }
 
     pub(super) fn revoke_in(&mut self, space: Space, device: Option<Id>) {
@@ -270,6 +281,9 @@ impl Device {
         subject: Subject,
         now: Instant,
     ) -> Result<Exchange, Error> {
+        if self.offline {
+            return Err(Error::Unavailable);
+        }
         let token = random()?;
         let request = self.account.begin(action, now, now + LIFETIME)?;
         let prior = if let Some(space) = request.origin() {
@@ -321,8 +335,19 @@ impl Device {
             now,
         );
         match result {
-            Ok(Retention::System) => Ok(Outcome::SystemStored),
-            Ok(Retention::SessionOnly) => Ok(Outcome::SessionOnly),
+            Ok(retention) => {
+                let grant = service
+                    .grants
+                    .get(&exchange.credential)
+                    .ok_or(Error::Stale)?;
+                self.tickets
+                    .retain(|slot| slot.authority != grant.slot.authority);
+                self.tickets.push(grant.slot.clone());
+                Ok(match retention {
+                    Retention::System => Outcome::SystemStored,
+                    Retention::SessionOnly => Outcome::SessionOnly,
+                })
+            }
             Err(error) => {
                 service.grants.remove(&exchange.credential);
                 Err(error)
@@ -337,6 +362,9 @@ impl Device {
         target: Authority,
         now: Instant,
     ) -> Result<Slot, Error> {
+        if self.offline {
+            return Err(Error::Unavailable);
+        }
         let slot = self
             .account
             .resolve(lease, target, now)

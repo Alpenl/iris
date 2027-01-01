@@ -17,13 +17,16 @@ macro_rules! choices {
     };
 }
 
-choices! { 47;
+choices! { 50;
     Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
     GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
     LinkedLogin => ("trial-linked-login", "用已绑定的另一 GitHub 身份登录", "Sign in with the linked GitHub identity"),
     LinkFree => ("trial-bind-new", "绑定未使用的 GitHub 身份", "Link an unused GitHub identity"),
     UnlinkFree => ("trial-unbind", "移除已绑定的 GitHub 身份", "Remove linked GitHub identity"),
     SwitchDevice => ("trial-switch", "切换模拟设备", "Switch simulated device"),
+    Disconnect => ("trial-offline", "模拟这台设备断网", "Disconnect this mock device"),
+    Reconnect => ("trial-reconnect", "重连并核对远端撤销", "Reconnect and verify revocations"),
+    ExportPreview => ("trial-export", "核对本机记录和冲突副本的导出内容", "Check local export with conflict copies"),
     CreateSpace => ("trial-create", "创建模拟空间并保管恢复码", "Create mock space and retain recovery code"),
     Recover => ("trial-recover", "使用模拟恢复码解锁并换码", "Unlock and rotate the mock recovery code"),
     SupplyCode => ("trial-supply-code", "模拟持有人另行提供恢复码...", "Have the holder provide a recovery code..."),
@@ -96,6 +99,11 @@ outcomes! {
     EditHeld => ("修改待确认。可先退出再送回回执。", "Change pending. You can sign out before delivering the reply."),
     Committed => ("已核对模拟回执并保存修订。", "Receipt verified and revision saved."),
     Switched => ("已切换模拟设备。", "Switched simulated device."),
+    Disconnected => ("设备已离线。本机可编辑，重连后请重新预览。", "Device offline. Edit locally and review again after reconnecting."),
+    WithdrawalPending => ("已撤本机授权。远端撤销待确认。", "Local access removed. Remote revocation pending."),
+    Reconnected => ("已重连并核对授权，未上传修改。", "Reconnected and checked access. No edits uploaded."),
+    AccessLost => ("此设备的远端授权已失效。本机副本保留。", "Remote access ended. Local copies remain."),
+    ExportReady => ("已核对本机导出内容，未写入文件。", "Local export verified in memory. No file was written."),
     Created => ("已保管模拟恢复码。请选择同步范围。", "Mock recovery code retained. Choose what to sync."),
     WarnCode => ("需要持有人提供当前恢复码。继续将信任这台设备并使旧码失效。", "The holder must supply the current code. This trusts the device and invalidates the old code."),
     Recovered => ("已解锁，原模拟恢复码失效。", "Unlocked. The previous recovery code has expired."),
@@ -165,9 +173,38 @@ impl Client {
                 "仅在本机模拟，离开演练即清空。\n{name}{pending} · 模拟请求 {calls}\n私库{repo} · 来源{source}\n设备 {device}"
             )
         };
+        if d.offline {
+            result.push_str(if english {
+                " · Disconnected"
+            } else {
+                " · 已离线"
+            });
+        }
+        if !d.withdrawals.is_empty() {
+            result.push_str(if english {
+                " · Remote revocation pending"
+            } else {
+                " · 远端撤销待确认"
+            });
+        }
         let Ok(space) = d.space(now) else {
             return result;
         };
+        if d.offline
+            && let Some(replica) = d.edits.replicas.get(&space)
+        {
+            let edits = replica
+                .items
+                .values()
+                .filter(|v| v.change.is_some())
+                .count();
+            let label = if english {
+                "Local edits"
+            } else {
+                "本机待合并"
+            };
+            result.push_str(&format!(" · {label} {edits}"));
+        }
         if d.key(now).is_err() {
             result.push_str(if english {
                 " · Locked"

@@ -79,11 +79,11 @@ class AccountUIATests(unittest.TestCase):
         self.assertIn("Write-IrisNode $note 'observed'", script)
         self.assertNotIn(probe.STALE, script)
         output = transcript("exercise")
-        self.assertEqual(output.count("trial B · GitHub · 待确认 0 · 模拟请求 6"), 3)
+        self.assertEqual(output.count("trial B · GitHub · 待确认 0 · 模拟请求 7"), 3)
         self.assertEqual(output.count("已拒收失效的回执或操作。"), 2)
-        self.assertIn("trial 访客 · 模拟请求 10 私库已授权 · 来源未授权", output)
-        self.assertIn("trial A · Google · 待确认 1 · 模拟请求 11", output)
-        self.assertIn("trial A · Google · 待确认 0 · 模拟请求 15", output)
+        self.assertIn("trial 访客 · 模拟请求 14 私库已授权 · 来源未授权", output)
+        self.assertIn("trial A · Google · 待确认 1 · 模拟请求 15", output)
+        self.assertIn("trial A · Google · 待确认 0 · 模拟请求 19", output)
 
     def test_each_trial_receipt_requires_a_named_nonfocusable_status_on_the_same_page(self):
         script = probe.helper("exercise")
@@ -104,18 +104,18 @@ class AccountUIATests(unittest.TestCase):
         for stage, before, after in [
             ("exercise", "42 trial-google", "99 trial-google"),
             ("exercise", "42 trial B · GitHub · 待确认 0", "42 trial A · Google · 待确认 1"),
-            ("exercise", "访客 · 模拟请求 4", "访客 · 待确认 1 · 模拟请求 4"),
-            ("exercise", "A · Google · 待确认 1 · 模拟请求 11", "A · Google · 待确认 0 · 模拟请求 11"),
+            ("exercise", "访客 · 模拟请求 5", "访客 · 待确认 1 · 模拟请求 5"),
+            ("exercise", "A · Google · 待确认 1 · 模拟请求 15", "A · Google · 待确认 0 · 模拟请求 15"),
             ("exercise", "已拒收失效的回执或操作。", "已核对模拟回执并保存修订。"),
             ("exercise", "设备 1 · 未解锁", "设备 1 · 已解锁"),
             ("exercise", "本机 4 · 远端 0 · 未选 3", "本机 4 · 远端 0 · 未选 0"),
             ("exercise", "本机 4 · 远端 1 · 未选 0", "本机 4 · 远端 0 · 未选 0"),
             ("exercise", "已合并，无需上传。", "已再次上传。"),
-            ("exercise", "待确认 3 · 模拟请求 15", "待确认 4 · 模拟请求 15"),
+            ("exercise", "待确认 3 · 模拟请求 19", "待确认 4 · 模拟请求 19"),
             ("exercise", "登录方式属于另一账号，未合并。", "已合并。"),
             ("exercise", "须保留一种登录方式。", "已移除。"),
             ("exercise", "私库未授权 · 来源已授权", "私库未授权 · 来源未授权"),
-            ("exercise", "模拟请求 10 私库已授权 · 来源未授权", "模拟请求 10 私库已授权 · 来源已授权"),
+            ("exercise", "模拟请求 14 私库已授权 · 来源未授权", "模拟请求 14 私库已授权 · 来源已授权"),
             ("exercise", "送回旧登录回执 focus=True", "送回旧登录回执 focus=False"),
             ("exercise", "42 retired google rejected\n", ""),
             ("private", "trial unavailable", "trial available"),

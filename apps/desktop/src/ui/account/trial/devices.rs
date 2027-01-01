@@ -43,6 +43,8 @@ impl Device {
     ) -> Result<(), Error> {
         let Ok(space) = self.space(now) else {
             self.lock();
+            self.tickets
+                .retain(|slot| !matches!(slot.authority, Authority::Iris(_)));
             self.vault
                 .logout(&mut self.account)
                 .map_err(|_| Error::VaultConflict)?;
@@ -57,6 +59,7 @@ impl Device {
         if !service.authorized(slot, now) {
             self.lock();
             if let Some(slot) = self.account.device_revoked(&lease, now) {
+                self.tickets.retain(|ticket| **ticket != slot);
                 self.vault
                     .remove_slot(slot)
                     .map_err(|_| Error::VaultConflict)?;

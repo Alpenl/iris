@@ -90,10 +90,10 @@ fn late_login_and_favorite_do_not_relabel_a_as_b_or_silently_retry() {
     assert!(!client.summary(false, now).contains("待确认"));
     assert_eq!(client.act(CancelLogin, now), LoginHeld);
     assert_eq!(client.act(GitHub, now), SessionOnly);
-    assert_eq!(client.service.calls, 6);
+    assert_eq!(client.service.calls, 7);
     assert_eq!(client.act(ReturnLogin, now), Rejected(Error::Stale));
     assert_eq!(client.act(ReturnEdit, now), Rejected(Error::Stale));
-    assert_eq!(client.service.calls, 6);
+    assert_eq!(client.service.calls, 7);
     assert!(client.active.account.identity(now).unwrap().space == subject(Provider::GitHub));
     assert!(client.summary(false, now).contains("B · GitHub · 待确认 0"));
     send_favorite(&mut client, now);
@@ -101,7 +101,7 @@ fn late_login_and_favorite_do_not_relabel_a_as_b_or_silently_retry() {
     assert_eq!(client.active.account.pending_count(now), Some(0));
     assert_eq!(client.act(SignOut, now), SignedOut);
     assert_eq!(client.act(Google, now), SessionOnly);
-    assert_eq!(client.service.calls, 10);
+    assert_eq!(client.service.calls, 12);
     assert!(client.summary(true, now).contains("A · Google · 1 pending"));
     assert_eq!(client.act(Recover, now), Recovered);
     assert_eq!(client.act(Favorites, now), Selected);
@@ -109,7 +109,7 @@ fn late_login_and_favorite_do_not_relabel_a_as_b_or_silently_retry() {
     assert_eq!(client.active.account.pending_count(now), Some(1));
     // A's original transfer was accepted. Reconcile without a second send.
     assert_eq!(client.act(Confirm, now), Merged);
-    assert_eq!(client.service.calls, 12);
+    assert_eq!(client.service.calls, 14);
     assert_eq!(
         client.service.spaces[&subject(Provider::Google)]
             .data
@@ -186,7 +186,7 @@ fn grants_have_separate_lifetimes_and_do_not_replace_a_sign_in_method() {
     assert!(!client.summary(false, now).contains(first_address));
     assert!(!client.summary(true, now).contains(first_address));
     assert_eq!(client.act(Remove, now), Rejected(Error::LastProvider));
-    assert_eq!(client.service.calls, 7);
+    assert_eq!(client.service.calls, 9);
     assert!(client.active.account.current(&iris, now));
     assert_eq!(client.act(SignOut, now), SignedOut);
     assert!(!client.active.account.current(&iris, now));
@@ -699,4 +699,177 @@ fn another_device_must_refresh_its_identity_after_a_provider_change() {
     assert_eq!(c.act(LinkedLogin, now), SessionOnly);
     assert!(c.allows(UnlinkFree, now));
     assert!(c.active.key(now).is_err());
+}
+
+#[test]
+fn offline_logout_is_local_first_and_reconnect_withdraws_only_the_requested_grants() {
+    let now = Instant::now();
+    let mut c = Client::new(1, 2).unwrap();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    send_favorite(&mut c, now);
+    assert_eq!(c.act(GrantRepo, now), SessionOnly);
+    assert_eq!(c.act(GrantSource, now), SessionOnly);
+    let space = c.active.space(now).unwrap();
+    let selected = c
+        .active
+        .access(&c.service, Authority::Iris(space), now)
+        .unwrap();
+    let repo = c
+        .active
+        .access(&c.service, Authority::External(repository()), now)
+        .unwrap();
+    let web = c
+        .active
+        .access(&c.service, Authority::External(source()), now)
+        .unwrap();
+    assert_eq!(
+        c.service.withdraw(&Rc::new(selected)),
+        Err(Error::WrongTarget)
+    );
+    let calls = c.service.calls;
+    assert_eq!(c.act(Disconnect, now), Disconnected);
+    assert_eq!(c.act(RevokeRepo, now), WithdrawalPending);
+    assert_eq!(c.act(SignOut, now), WithdrawalPending);
+    assert!(c.summary(false, now).contains("远端撤销待确认"));
+    assert!(c.summary(true, now).contains("Remote revocation pending"));
+    assert_eq!(c.active.vault.session.len(), 1);
+    assert!(c.active.account.identity(now).is_none());
+    assert!(!c.active.granted(repository(), now));
+    assert!(c.active.granted(source(), now));
+    for action in [
+        ReadSource,
+        ReadRepo,
+        ReturnEdit,
+        Google,
+        GitHub,
+        Recover,
+        ExportPreview,
+    ] {
+        assert_eq!(c.act(action, now), Rejected(Error::Stale));
+    }
+    assert_eq!(c.service.calls, calls);
+    assert!(c.service.authorized(selected, now));
+    assert!(c.service.authorized(repo, now));
+    assert_eq!(c.act(Reconnect, now), Reconnected);
+    assert_eq!(c.service.calls, calls + 2);
+    assert!(!c.service.authorized(selected, now));
+    assert!(!c.service.authorized(repo, now));
+    assert!(c.service.authorized(web, now));
+    assert!(!c.summary(false, now).contains("远端撤销待确认"));
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    assert_eq!(c.active.account.pending_count(now), Some(0));
+    assert_eq!(c.act(ExportPreview, now), Rejected(Error::Stale));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.active.account.pending_count(now), Some(1));
+    assert_eq!(c.act(Recover, now), Recovered);
+    assert_eq!(c.act(Favorites, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), Merged);
+    assert_eq!(c.active.account.pending_count(now), Some(0));
+    assert_eq!(c.service.spaces[&space].data.revision, id(2));
+}
+
+#[test]
+fn a_lost_device_keeps_readable_local_work_but_cannot_resume_after_revocation() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), Merged);
+    assert_eq!(c.act(Disconnect, now), Disconnected);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(RevokePeer, now), WarnRevoke);
+    assert_eq!(c.act(ConfirmRevoke, now), DeviceRevoked);
+    let calls = c.service.calls;
+    let head = c.service.spaces[&space].data.revision;
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert!(c.active.key(now).is_ok());
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert!(c.summary(false, now).contains("本机待合并 1"));
+    assert_eq!(c.act(ExportPreview, now), ExportReady);
+    for action in [
+        Preview,
+        Confirm,
+        Recover,
+        ApprovePeer,
+        Restore,
+        RevokePeer,
+        Clear,
+        Close,
+    ] {
+        assert_eq!(c.act(action, now), Rejected(Error::Stale));
+    }
+    assert_eq!(c.service.calls, calls);
+    assert_eq!(c.act(Reconnect, now), AccessLost);
+    assert!(c.active.account.identity(now).is_none());
+    assert!(c.active.key(now).is_err());
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.act(Recover, now), Rejected(Error::Stale));
+    assert_eq!(c.act(Preview, now), Rejected(Error::Stale));
+    assert_eq!(c.act(ExportPreview, now), ExportReady);
+    assert_eq!(c.service.spaces[&space].data.revision, head);
+    assert!(!c.service.spaces[&space].data.rows[&id(11)].deleted);
+    assert!(
+        c.active.edits.replicas[&space].items[&id(11)]
+            .doc
+            .record()
+            .value
+            .is_none()
+    );
+}
+
+#[test]
+fn an_offline_export_contains_both_rewatch_positions_and_no_service_state() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    assert_eq!(c.act(Samples, now), Edited);
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(KeepBoth, now), Preserved);
+    assert_eq!(c.act(Limit, now), AtLimit);
+    assert_eq!(c.act(Disconnect, now), Disconnected);
+    let calls = c.service.calls;
+    assert_eq!(c.act(ExportPreview, now), ExportReady);
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("synthetic-local.json");
+    c.active
+        .export(now, std::fs::File::create_new(&output).unwrap())
+        .unwrap();
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_eq!(row.as_object().unwrap().len(), 2);
+        assert_eq!(row["document"].as_object().unwrap().len(), 2);
+        assert!(row["document"]["object"].is_number());
+        assert!(row["document"]["body"].is_object());
+    }
+    assert_eq!(rows[3]["document"]["body"]["Progress"]["millis"], 300_000);
+    assert_eq!(
+        rows[3]["alternate"]["body"]["Progress"]["millis"],
+        3_600_000
+    );
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.service.calls, calls);
+    assert_eq!(c.act(Reconnect, now), Reconnected);
+    assert_eq!(c.act(Preview, now), Rejected(Error::Stale));
+    assert_eq!(c.act(Favorites, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    let space = c.active.space(now).unwrap();
+    assert!(c.service.spaces[&space].data.rows[&id(11)].deleted);
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    c.recovery.clear();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert!(c.active.key(now).is_err());
+    assert_eq!(c.act(ExportPreview, now), ExportReady);
+    assert!(!c.allows(SupplyCode, now));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    let mut empty = Vec::new();
+    assert_eq!(c.active.export(now, &mut empty), Err(Error::Disabled));
+    assert!(empty.is_empty());
 }

@@ -24,6 +24,7 @@ use pending::{Edits, Resolve};
 use records::{CATEGORIES, DeviceKey};
 use std::{
     collections::BTreeMap,
+    rc::Rc,
     time::{Duration, Instant},
 };
 use store::Store;
@@ -105,6 +106,11 @@ impl Service {
 
 struct Device {
     account: Account,
+    offline: bool,
+    // In-process cancellation capabilities never carry a login secret.
+    // Keep only the exact handle returned with each mock grant.
+    tickets: Vec<Rc<Slot>>,
+    withdrawals: Vec<Rc<Slot>>,
     local: Local,
     opening: Id,
     vault: VaultAdapter,
@@ -117,6 +123,9 @@ struct Device {
 impl Device {
     fn new(local: Local, opening: Id, vault: Box<dyn CredentialVault>) -> Self {
         Self {
+            offline: false,
+            tickets: Vec::new(),
+            withdrawals: Vec::new(),
             account: Account::for_profile(ProfileMode::Normal, local, opening, Some(id(5))),
             local,
             opening,
@@ -160,9 +169,41 @@ impl Device {
                 (self.vault.revoke(&mut self.account, key), Outcome::Revoked)
             }
         };
-        service.grants.remove(&slot.credential);
+        let index = self
+            .tickets
+            .iter()
+            .position(|issued| **issued == slot)
+            .ok_or(Error::Stale)?;
+        let ticket = self.tickets.swap_remove(index);
+        let outcome = if self.offline {
+            self.withdrawals.push(ticket);
+            Outcome::WithdrawalPending
+        } else {
+            service.withdraw(&ticket)?;
+            outcome
+        };
         result.map_err(|_| Error::VaultConflict)?;
         Ok(outcome)
+    }
+
+    fn reconnect(&mut self, service: &mut Service, now: Instant) -> Result<Outcome, Error> {
+        // Only the requested cancellations cross this boundary. Never
+        // retransmit parked user work on reconnect or switch owner.
+        while let Some(ticket) = self.withdrawals.last() {
+            service.withdraw(ticket)?;
+            self.withdrawals.pop();
+        }
+        self.offline = false;
+        let signed = self.space(now).is_ok();
+        if signed {
+            service.calls += 1;
+        }
+        self.clear_stale_access(service, now)?;
+        Ok(if signed && self.space(now).is_err() {
+            Outcome::AccessLost
+        } else {
+            Outcome::Reconnected
+        })
     }
 }
 
@@ -209,6 +250,21 @@ impl Client {
     pub(in crate::ui) fn allows(&self, choice: Choice, now: Instant) -> bool {
         use Choice::*;
         let d = &self.active;
+        if d.offline
+            && !matches!(
+                choice,
+                SwitchDevice
+                    | Reconnect
+                    | SignOut
+                    | RevokeRepo
+                    | RevokeSource
+                    | Samples
+                    | RemoveFavorite
+                    | ExportPreview
+            )
+        {
+            return false;
+        }
         let owner = d.space(now).ok();
         let signed = owner.is_some();
         let open = d.key(now).is_ok();
@@ -231,6 +287,11 @@ impl Client {
                 .identity(now)
                 .is_some_and(|i| i.methods == Methods::Both),
             SwitchDevice => true,
+            Disconnect => {
+                !d.offline && (signed || d.granted(repository(), now) || d.granted(source(), now))
+            }
+            Reconnect => d.offline,
+            ExportPreview => replica.is_some_and(|replica| !replica.items.is_empty()),
             SignOut => signed,
             Bind | Remove => d
                 .account
@@ -252,7 +313,9 @@ impl Client {
                         })
             }
             ApprovePeer => {
-                open && self.other.space(now).ok() == owner && self.other.key(now).is_err()
+                open && !self.other.offline
+                    && self.other.space(now).ok() == owner
+                    && self.other.key(now).is_err()
             }
             RevokePeer => {
                 open && store.is_some_and(|s| s.devices.contains(&self.other.local.device))
@@ -302,8 +365,22 @@ impl Client {
             UnlinkFree => Action::Unbind(Provider::GitHub),
             SwitchDevice => {
                 std::mem::swap(d, &mut self.other);
-                d.clear_stale_access(service, now)?;
+                if !d.offline {
+                    d.clear_stale_access(service, now)?;
+                }
                 return Ok(Outcome::Switched);
+            }
+            Disconnect => {
+                d.stop();
+                // The sender loses unconfirmed replies, never its outbox.
+                d.edits.waiting.clear();
+                d.offline = true;
+                return Ok(Outcome::Disconnected);
+            }
+            Reconnect => return d.reconnect(service, now),
+            ExportPreview => {
+                d.verify_export(now)?;
+                return Ok(Outcome::ExportReady);
             }
             CancelLogin => {
                 let login = d.exchange(

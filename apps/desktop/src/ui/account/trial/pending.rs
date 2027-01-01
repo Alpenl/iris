@@ -9,7 +9,17 @@ use iris_app::account::sync::{
     Category, Cost, Coverage, Decision, Delivery, LocalRow, Preview, PreviewError, Quota, Receipt,
     RemoteRow, Resolution, Snapshot, Stamp, Summary, preview,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Only the local projection goes into the copy, including unresolved edits.
+/// No service identity, credential, pending request or device key is serializable here.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ExportRow {
+    document: Document,
+    alternate: Option<Document>,
+}
 
 #[derive(Clone)]
 pub(super) struct Item {
@@ -100,6 +110,42 @@ impl Device {
             .filter(|(s, _)| *s == owner)
             .map(|(_, k)| k)
             .ok_or(Error::Disabled)
+    }
+
+    pub(super) fn export(&self, now: Instant, output: impl std::io::Write) -> Result<(), Error> {
+        // A readable local copy does not require a remote unlock, quota or
+        // connection. Never infer the owner from another device or snapshot.
+        let space = self.space(now)?;
+        let replica = self.edits.replicas.get(&space).ok_or(Error::Disabled)?;
+        if replica.items.is_empty() {
+            return Err(Error::Disabled);
+        }
+        let rows = replica
+            .items
+            .values()
+            .map(|item| ExportRow {
+                document: item.doc.clone(),
+                alternate: item.alternate.clone(),
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_writer(output, &rows).map_err(|_| Error::Unavailable)
+    }
+
+    pub(super) fn verify_export(&self, now: Instant) -> Result<(), Error> {
+        let mut stream = Vec::new();
+        self.export(now, &mut stream)?;
+        let rows: Vec<ExportRow> =
+            serde_json::from_slice(&stream).map_err(|_| Error::Unavailable)?;
+        let items = &self.edits.replicas[&self.space(now)?].items;
+        if rows.len() != items.len()
+            || !rows
+                .iter()
+                .zip(items.values())
+                .all(|(copy, item)| copy.document == item.doc && copy.alternate == item.alternate)
+        {
+            return Err(Error::WrongTarget);
+        }
+        Ok(())
     }
 
     pub(super) fn stop(&mut self) {
