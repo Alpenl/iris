@@ -2129,8 +2129,8 @@ fn custom_font_text(raw: &str) -> String {
 
 fn reset_line_text(input: &mut SingleLine, text: String, cx: &mut Context<SingleLine>) {
     input.draft.mark = None;
-    input.draft.set_selection(0..input.draft.text.len());
-    input.draft.edit(None, &text, false, None);
+    let end = input.draft.text.encode_utf16().count();
+    input.draft.edit(Some(0..end), &text, false, None);
     cx.notify();
 }
 

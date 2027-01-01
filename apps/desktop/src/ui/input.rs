@@ -316,7 +316,7 @@ impl SingleLine {
                         self.draft.text[selection].to_owned(),
                     ));
                     if key.key == "x" {
-                        self.draft.edit(None, "", false, None);
+                        self.draft.delete_selection();
                         edited = true;
                     }
                 }
@@ -336,7 +336,7 @@ impl SingleLine {
                 if self.draft.selection().is_empty() {
                     self.draft.navigate(key.key == "delete", true, command);
                 }
-                self.draft.edit(None, "", false, None);
+                self.draft.delete_selection();
                 edited = true;
             }
             _ => return,
@@ -741,6 +741,16 @@ mod tests {
         }
         assert_eq!(Purpose::Time { english: true }.meta()[1], "Jump time");
         assert!(ids.insert(Purpose::Search { english: true }.meta()[0]));
+    }
+
+    #[test]
+    fn a11y_clear_explicitly_deletes_the_whole_value_even_with_a_selection() {
+        let mut draft = Draft::default();
+        draft.edit(None, "1中文3", false, None);
+        draft.set_selection(1..7);
+        assert!(set_text(&mut draft, Some(&ActionData::Value("".into()))));
+        assert_eq!(draft.text, "");
+        assert_eq!(draft.selection(), 0..0);
     }
 
     #[test]

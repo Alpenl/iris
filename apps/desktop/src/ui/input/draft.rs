@@ -164,6 +164,12 @@ impl Draft {
         true
     }
 
+    /// Cut, Backspace and Delete always have an explicit target. A native
+    /// empty replacement without a range can be an IME cancellation.
+    pub fn delete_selection(&mut self) {
+        self.edit(Some(self.units(self.selection())), "", false, None);
+    }
+
     pub fn edit(
         &mut self,
         units: Option<Range<usize>>,
@@ -171,6 +177,7 @@ impl Draft {
         composing: bool,
         selected: Option<Range<usize>>,
     ) {
+        let implicit = units.is_none();
         let target = units
             .map(|r| self.bytes(r))
             .or_else(|| self.marked_range())
@@ -188,7 +195,9 @@ impl Draft {
                 }
                 return;
             }
-            if composing {
+            // GPUI forwards WM_IME_COMPOSITION(lParam=0) as (None, "").
+            // It may precede all preedit text or follow a prior cancellation.
+            if composing || implicit {
                 return;
             }
         }
@@ -389,8 +398,25 @@ mod tests {
         draft.edit(None, "15", false, None);
         draft.set_selection(0..2);
         draft.edit(None, "", true, None);
+        draft.edit(None, "", false, None);
         assert_eq!(draft.text, "15");
         assert_eq!(draft.selection(), 0..2);
+    }
+
+    #[test]
+    fn repeated_empty_ime_notifications_cannot_turn_cancel_into_delete() {
+        let mut draft = Draft::default();
+        draft.edit(None, "15", false, None);
+        draft.set_selection(Range { start: 2, end: 0 });
+        draft.edit(None, "s", true, None);
+        for _ in 0..2 {
+            draft.edit(None, "", false, None);
+            assert_eq!(draft.text, "15");
+            assert_eq!((draft.anchor, draft.caret), (2, 0));
+            assert!(draft.mark.is_none());
+        }
+        draft.edit(Some(0..2), "", false, None);
+        assert!(draft.text.is_empty());
     }
 
     #[test]
@@ -692,7 +718,7 @@ mod tests {
         draft.edit(None, "e", false, None);
         assert_eq!(draft.selection(), 3..3);
         draft.navigate(false, true, false);
-        draft.edit(None, "", false, None);
+        draft.delete_selection();
         assert_eq!(draft.text, "8");
     }
 
@@ -718,7 +744,7 @@ mod tests {
         input.edit(None, "1e\u{301}🕕", false, None);
         input.navigate(false, true, false);
         input.navigate(false, true, false);
-        input.edit(None, "", false, None);
+        input.delete_selection();
         assert_eq!(input.text, "1");
         for invalid in ["2\n3", "2\x003", "2\u{202e}3", &"0".repeat(64)] {
             input.edit(None, invalid, false, None);
