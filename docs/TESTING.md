@@ -769,6 +769,8 @@ M0-6a/b/c/f/g/h 在通用环境验证协议和状态，按风险增加真机、�
 
 [双路同步](../tests/probes/sync_group/README.md)用 `python3 -B tests/probes/sync_group/generate.py` 复核两路视频和骨架采样，再用 `cargo test --locked --offline -p iris-media --test sync_group -- --nocapture` 读取实际画面时间，检验起始偏移、独立倍速、重对齐、缺口和提前结束。独立测试进程隔开其他解码用例的并发负载，不接管普通桌面的媒体键和历史。
 
+在 macOS 上排查调度抖动时，可先用 `cargo test --locked --offline -p iris-media --test sync_group --no-run` 定位本次测试程序，在同一台设备上分别运行 `"$TEST_BIN" --nocapture` 与 `taskpolicy -c utility "$TEST_BIN" --nocapture`。只限制这次测试的子进程。对照单路画面标记、视频输出和解码丢帧数，再看双路每次实际输出与偏差。整进程暂停会同时停住两路时钟，不能代表两路各自调度。暂停逐帧、正常实时、受限调度三组结果分列，保留失败样本。
+
 ### 从用户操作到确定性回放
 
 使用临时资料、合成或获准的输入、隔离测试身份、可控时钟和模拟媒体、网络与存储。测试端单独保存期望值，不能调用被测逻辑重新算出预期。模拟用例记录随机种子、时钟推进、操作与回调次序、窗口、会话、任务及请求代次。只记录种子可能遗漏实际投递顺序。
@@ -1145,6 +1147,8 @@ cargo test --locked --workspace            # 单元、协议、默认启用纯 W
 python3 scripts/check-project.py           # 仓库约束：Python 单测、clippy.toml libmpv/Session 边界与禁止越权 allow、UI 无 target_os、分层依赖与零传递 gpui/gpui-macros/gpui_*、模块零环棘轮、锁中毒与受管线程登记、devtools/test-support 门禁、SVG 图标、嵌入/示例插件与工具链同步校验
 cargo deny --locked check         # RustSec、许可证、依赖选型和来源检查
 ```
+
+交叉检查 Windows 代码时，先核对目标为 `x86_64-pc-windows-msvc`，使用锁定的 Windows 媒体 SDK 中的 `mpv.lib`。区分 Rust 目标、原生依赖的 C 工具链与资源编译器。检查时保留应用资源和原生依赖构建。交叉 Clippy 不能证明 Windows 可执行文件能链接和启动，仍须核对原生 MSVC 链接器及相应工作流的退出状态。
 
 libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `target/deps/mpv/mpv.lib`；直接运行 `cargo test --locked --workspace` 时还须将 `target/deps/mpv`（或 `MPV_LIB_DIR`）前置加入 `PATH` 以加载 `libmpv-2.dll` / `mpv-2.dll`（否则会报 `0xc0000135` / `STATUS_DLL_NOT_FOUND`），或使用 `python -B scripts/dev.py check` / `python -B scripts/dev.py test ...` 自动注入 `PATH`。验证自建 SDK 时，把 `prefix/lib` 设为 `MPV_LIB_DIR`，并将 `prefix/bin` 加入 `PATH`。
 
