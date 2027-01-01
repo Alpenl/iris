@@ -16,6 +16,43 @@ fn playing() -> (Player, LoadId, State) {
 }
 
 #[test]
+fn a_slow_first_frame_must_not_take_the_media_keys_from_a_later_user_command() {
+    use crate::ui::CommandOrigin;
+    use iris_app::transport_target::TransportTargets;
+    let (slow, a, state) = playing();
+    let (recent, b, _) = playing();
+    let mut targets = TransportTargets::default();
+    targets.advance(None, a);
+    targets.advance(None, b);
+    let mut deliver = |origin: CommandOrigin<'_>, player: &Player, id, action| {
+        let command = player.command(action).unwrap();
+        if origin.claims_transport(action) {
+            targets.submitted(command);
+        }
+        targets.observe(id, player.phase(), &[Receipt::Applied(command)]);
+        targets.target()
+    };
+    let control = Action::Mute(true);
+    assert_eq!(deliver(CommandOrigin::User, &recent, b, control), Some(b));
+    let initial = Decoding::for_load(false).initial(state, true).unwrap();
+    assert_eq!(
+        deliver(CommandOrigin::Preferences, &slow, a, initial),
+        Some(b)
+    );
+    assert_eq!(
+        deliver(
+            CommandOrigin::Preferences,
+            &slow,
+            a,
+            Action::PitchCorrection(false)
+        ),
+        Some(b)
+    );
+    assert_eq!(deliver(CommandOrigin::User, &slow, a, initial), Some(a));
+    assert!(!CommandOrigin::User.claims_transport(Action::Replay));
+}
+
+#[test]
 fn software_recovery_does_not_repeat_the_hardware_request_when_observation_is_delayed() {
     let (_, id, mut state) = playing();
     state.paused = true;

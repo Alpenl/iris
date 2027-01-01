@@ -91,6 +91,20 @@ pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBu
 
 type Shutdown = Shared<Task<Result<(), Error>>>;
 
+enum CommandOrigin<'a> {
+    User,
+    Transcript(study::TranscriptLink<'a>),
+    Preferences,
+}
+
+impl CommandOrigin<'_> {
+    fn claims_transport(&self, action: Action) -> bool {
+        // Applying a default on a slow first frame or broadcasting settings
+        // is not a new user gesture in that window.
+        !matches!(self, Self::Preferences) && action != Action::Replay
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Stage,
@@ -527,7 +541,11 @@ impl Desktop {
             && !self.player.state().still_image
             && self.media.is_some()
         {
-            self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
+            self.perform_from(
+                Action::PitchCorrection(prefs.audio_pitch),
+                CommandOrigin::Preferences,
+                cx,
+            );
         }
         if !self.player.state().still_image
             && let Some(device) = self.audio_output.live_device()
@@ -540,8 +558,9 @@ impl Desktop {
                 receiver_edit,
             );
             if current != policy {
-                self.perform(
+                self.perform_from(
                     Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
+                    CommandOrigin::Preferences,
                     cx,
                 );
             }
@@ -550,7 +569,11 @@ impl Desktop {
                     prefs,
                     self.audio_output.snapshot().effects.equalizer,
                 );
-                self.perform(Action::AudioEffects { device, effects }, cx);
+                self.perform_from(
+                    Action::AudioEffects { device, effects },
+                    CommandOrigin::Preferences,
+                    cx,
+                );
             }
         } else if self.media.is_none() || self.player.state().still_image {
             // A downmix edit before opening media can set defaults. There
@@ -571,7 +594,7 @@ impl Desktop {
                 iris_app::Hwdec::Off
             };
             if self.player.state().hwdec != Some(desired) {
-                self.perform(Action::Hwdec(desired), cx);
+                self.perform_from(Action::Hwdec(desired), CommandOrigin::Preferences, cx);
             }
         }
         self.local_preferences = prefs.clone();
@@ -1081,12 +1104,20 @@ impl Desktop {
             self.audio_prefs_applied = Some(id);
             let prefs = self.local_preferences.clone();
             if update.state.pitch_correction != prefs.audio_pitch {
-                self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
+                self.perform_from(
+                    Action::PitchCorrection(prefs.audio_pitch),
+                    CommandOrigin::Preferences,
+                    cx,
+                );
             }
             let effects =
                 windows::audio_effects_from_preferences(&prefs, update.output.effects.equalizer);
             if effects != update.output.effects && self.audio_output.pcm() {
-                self.perform(Action::AudioEffects { device, effects }, cx);
+                self.perform_from(
+                    Action::AudioEffects { device, effects },
+                    CommandOrigin::Preferences,
+                    cx,
+                );
             }
         }
         if self.music_mode_fit
@@ -1102,7 +1133,7 @@ impl Desktop {
             .decoding
             .initial(update.state, self.local_preferences.hardware_decoding)
         {
-            self.perform(action, cx);
+            self.perform_from(action, CommandOrigin::Preferences, cx);
         }
         let promoted = self.confirm_reference(id, &update.receipts);
         self.arrive_from_notes(id, cx);
@@ -1217,13 +1248,13 @@ impl Desktop {
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
-        let _ = self.perform_with_link(action, None, cx);
+        let _ = self.perform_from(action, CommandOrigin::User, cx);
     }
 
-    fn perform_with_link(
+    fn perform_from(
         &mut self,
         action: Action,
-        link: Option<study::TranscriptLink<'_>>,
+        origin: CommandOrigin<'_>,
         cx: &mut Context<Self>,
     ) -> Option<iris_app::Command> {
         let action = windows::configured_action(self.mode, action, self.player.state(), cx);
@@ -1233,15 +1264,15 @@ impl Desktop {
                 && !(state.can_toggle_animation() && action == Action::Toggle)
                 && !matches!(action, Action::Video(v) if v.applies_to_still()))
             || (matches!(action, Action::VideoAdjust(_)) && !self.permits_color(action))
-            || link
-                .as_ref()
-                .is_some_and(|click| !click.permits(self, action, cx))
+            || matches!(&origin, CommandOrigin::Transcript(link) if !link.permits(self, action, cx))
         {
             return None;
         }
         if self.modal_open() || self.choosing {
             match action {
-                Action::Seek(_) if link.is_some() || self.subtitles.is_open() => {}
+                Action::Seek(_)
+                    if matches!(origin, CommandOrigin::Transcript(_))
+                        || self.subtitles.is_open() => {}
                 // The queue consumes EOF once. Keep its automatic loop running
                 // while a dialog owns input. The play button sends Toggle.
                 Action::Replay if self.player.phase() == Phase::Ended => {}
@@ -1310,7 +1341,8 @@ impl Desktop {
                 self.decoding.submitted(command);
                 self.colors.submitted(command);
                 self.submitted_progress(command, action);
-                if action != Action::Replay && self.reference_mode().claims(command.action()) {
+                if origin.claims_transport(action) && self.reference_mode().claims(command.action())
+                {
                     self.transport_submitted(command, cx);
                 }
             }

@@ -195,7 +195,11 @@ impl Desktop {
                     guard: &guard,
                     citation: &citation,
                 };
-                let sent = view.perform_with_link(Action::Seek(position), Some(link), cx);
+                let sent = view.perform_from(
+                    Action::Seek(position),
+                    crate::ui::CommandOrigin::Transcript(link),
+                    cx,
+                );
                 if let Some(doc) = view
                     .study
                     .panel
