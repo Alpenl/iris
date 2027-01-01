@@ -1,6 +1,6 @@
 //! Process media control is independent of keyboard focus and reading views.
 //! The adapter retains the owner of each LoadId, never a "current window".
-use crate::{Action, Command, LoadId, Phase, Receipt};
+use crate::{Action, Command, LoadId, OpenRequest, Phase, Receipt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseState {
@@ -75,12 +75,11 @@ impl TransportTargets {
         self.session_mut(id).expect("inserted session")
     }
 
-    /// Call for explicit opens only, never for a browser focus or preview.
-    pub fn selected(&mut self, id: LoadId) {
-        if let Some(next) = self.sequence.checked_add(1) {
-            self.sequence = next;
-            self.slot(id).opening = Some(next);
-        }
+    /// Bind the original gesture, not the completion time of a grant.
+    /// Browser focus, preview and automatic queue changes never call this.
+    pub fn selected(&mut self, request: &OpenRequest) {
+        self.sequence = self.sequence.saturating_add(1);
+        self.slot(request.id()).opening = Some(request.order);
     }
 
     /// Same queue, next load. Preserve an earned order without accepting
@@ -109,9 +108,9 @@ impl TransportTargets {
             };
             self.start_transition(command, dest);
         }
-        if let Some(next) = self.sequence.checked_add(1) {
-            self.sequence = next;
-            self.slot(id).user.push((command, next));
+        if let Some(order) = crate::playback_order() {
+            self.sequence = self.sequence.saturating_add(1);
+            self.slot(id).user.push((command, order));
         }
     }
 
@@ -339,12 +338,13 @@ impl TransportTargets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_core::{Session as Clock, State};
-    fn active(t: &mut TransportTargets) -> (Clock, LoadId) {
-        let mut c = Clock::default();
-        let id = c.begin().unwrap();
+    use crate::{Player, State};
+    fn active(t: &mut TransportTargets) -> (Player, LoadId) {
+        let mut c = Player::default();
+        let request = c.open("music.wav".into()).unwrap();
+        let id = request.id();
         assert!(c.observe(id, State::default()));
-        t.selected(id);
+        t.selected(&request);
         t.observe(id, Phase::Playing, &[]);
         (c, id)
     }
@@ -371,12 +371,12 @@ mod tests {
         let (mut a, first) = active(&mut t);
         let old = a.command(Action::Toggle).unwrap();
         t.submitted(old);
-        let next = a.begin().unwrap();
+        let next = a.open("next.wav".into()).unwrap().id();
         t.advance(Some(first), next);
         t.observe(next, Phase::Playing, &[]);
         assert_eq!(t.target(), Some(next));
         let (_, b) = active(&mut t);
-        let third = a.begin().unwrap();
+        let third = a.open("third.wav".into()).unwrap().id();
         t.advance(Some(next), third);
         t.observe(third, Phase::Playing, &[]);
         t.observe(first, Phase::Playing, &[Receipt::Applied(old)]);
@@ -388,8 +388,9 @@ mod tests {
     #[test]
     fn automatic_playback_needs_a_user_command_before_it_can_own_media_keys() {
         let mut t = TransportTargets::default();
-        let mut c = Clock::default();
-        let id = c.begin().unwrap();
+        let mut c = Player::default();
+        let request = c.open("music.wav".into()).unwrap();
+        let id = request.id();
         assert!(c.observe(id, State::default()));
         t.advance(None, id);
         t.observe(id, Phase::Playing, &[]);

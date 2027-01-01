@@ -3,7 +3,7 @@ use crate::profile::{Location, ProfileWorker};
 use futures::executor::block_on;
 use iris_app::{
     Action, Player, State,
-    resume::{Activity, ContentId, ContentRevision, MediaKey, OpenChoice, ProfileId},
+    resume::{Activity, ContentId, ContentRevision, MediaKey, ProfileId},
 };
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -261,13 +261,9 @@ fn directory_open_uses_the_later_valid_resume_point_and_never_seeks_back() {
                 .target(ProfileMode::Normal, media, request.id())
                 .unwrap();
             let mut track = history
-                .begin(
-                    &player,
-                    target,
-                    &request,
-                    OpenChoice::capture(&request),
-                    |parent| snapshot.lookup(parent),
-                )
+                .begin(&player, target, &request, true, |parent| {
+                    snapshot.lookup(parent)
+                })
                 .unwrap()
                 .await
                 .unwrap();

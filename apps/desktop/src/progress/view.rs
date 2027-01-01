@@ -8,7 +8,7 @@ use futures::FutureExt;
 use gpui::{Context, Window};
 use iris_app::{
     AbLoop, Action, Command, LoadId, OpenRequest, Phase, Receipt,
-    resume::{Activity, Control, MediaKey, OpenChoice, Target},
+    resume::{Activity, Control, MediaKey, Target},
 };
 use iris_base::rt::CancelToken;
 use iris_data::ProfileMode;
@@ -108,11 +108,6 @@ impl Desktop {
                 return;
             }
         }
-        let selection = if history_enabled && explicit_user {
-            OpenChoice::capture(&request)
-        } else {
-            None
-        };
         let session = client.session_id();
         let path = request.path().to_owned();
         let cancel = CancelToken::new();
@@ -160,7 +155,7 @@ impl Desktop {
                 let mut history = view.history.as_ref()?.borrow_mut();
                 let target = history.target(ProfileMode::Normal, media, id)?;
                 let opening =
-                    history.begin(&view.player, target, &request, selection, |parent| {
+                    history.begin(&view.player, target, &request, explicit_user, |parent| {
                         snapshot.and_then(|rule| rule.lookup(parent))
                     })?;
                 Some((target, opening))

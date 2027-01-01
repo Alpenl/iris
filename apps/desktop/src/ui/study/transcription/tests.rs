@@ -879,14 +879,15 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
         let batch =
             LocalBatch::route(["bgm-1.wav", "bgm-2.wav"].map(|p| LocalInput::File(p.into())));
         let mut music = Player::default();
-        let music_id = music.open_batch(&batch, 0).unwrap().id();
+        let music_id_open = music.open_batch(&batch, 0).unwrap();
+        let music_id = music_id_open.id();
         let assert_music_playing = |t: &TransportTargets| {
             assert_eq!(
                 (t.target(), t.playing_target()),
                 (Some(music_id), Some(music_id))
             );
         };
-        targets.selected(music_id);
+        targets.selected(&music_id_open);
         let mut music_state = State {
             position: Duration::from_secs(42),
             duration: Some(Duration::from_secs(180)),
@@ -986,8 +987,9 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
         );
         assert!(!clip_grant.cacheable());
         let mut clip = Player::default();
-        let clip_id = clip.open("pulse-v10.wav".into()).unwrap().id();
-        targets.selected(clip_id);
+        let clip_id_open = clip.open("pulse-v10.wav".into()).unwrap();
+        let clip_id = clip_id_open.id();
+        targets.selected(&clip_id_open);
         assert!(clip.observe(clip_id, State::default()));
         targets.observe(clip_id, clip.phase(), &[]);
         assert_eq!(targets.target(), Some(clip_id));

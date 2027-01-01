@@ -650,7 +650,7 @@ impl Desktop {
         if self.inputs.focused(window) && !self.needs_input_bar() {
             window.focus(self.entry_focus(), cx);
         }
-        self.transport_selected(id, explicit_user, cx);
+        self.transport_selected(&request, explicit_user, cx);
         if verified.is_some() {
             self.begin_progress(request, verified, explicit_user, window, cx);
             return;

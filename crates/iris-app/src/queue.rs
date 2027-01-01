@@ -275,7 +275,7 @@ impl Player {
         let sole_anchor = self.queue.entries.len() == 1 && self.queue.playback.interrupted();
         match self.queue.playback.step(step) {
             InterludeStep::Play(media) => {
-                return Some(QueueAction::Resolve(self.queue.playback.request(media)));
+                return Some(QueueAction::Resolve(self.queue.playback.request(media)?));
             }
             InterludeStep::Anchor => {}
             InterludeStep::Continue if sole_anchor => {}
@@ -288,7 +288,7 @@ impl Player {
                 Some(QueueAction::Open(request))
             }
             Destination::Registered { media, .. } => {
-                Some(QueueAction::Resolve(self.queue.playback.request(*media)))
+                Some(QueueAction::Resolve(self.queue.playback.request(*media)?))
             }
         }
     }

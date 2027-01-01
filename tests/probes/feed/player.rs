@@ -9,8 +9,9 @@ use std::time::Duration;
 
 fn playing(targets: &mut TransportTargets, file: &str) -> (Player, LoadId) {
     let mut window = Player::default();
-    let id = window.open(file.into()).unwrap().id();
-    targets.selected(id);
+    let request = window.open(file.into()).unwrap();
+    let id = request.id();
+    targets.selected(&request);
     assert!(window.observe(id, State::default()));
     targets.observe(id, window.phase(), &[]);
     (window, id)
@@ -21,8 +22,9 @@ fn returning_before_a_delayed_key_cannot_redirect_it_to_the_prior_binding() {
     let mut targets = TransportTargets::default();
     let (_peer, original) = playing(&mut targets, "music.wav");
     let mut clip = Player::default();
-    let attachment = clip.open("pulse.wav".into()).unwrap().id();
-    targets.selected(attachment);
+    let attachment_open = clip.open("pulse.wav".into()).unwrap();
+    let attachment = attachment_open.id();
+    targets.selected(&attachment_open);
     // A local key can arrive while the new player awaits its first frame.
     let captured = targets.selection();
     assert_eq!(targets.target(), Some(original));
@@ -45,8 +47,9 @@ fn media_key_follows_the_resumed_queue_unless_a_newer_window_won() {
                 ["music.wav", "next.wav"].map(|path| LocalInput::File(path.into())),
             );
             let mut music = Player::default();
-            let source = music.open_batch(&batch, 0).unwrap().id();
-            targets.selected(source);
+            let source_open = music.open_batch(&batch, 0).unwrap();
+            let source = source_open.id();
+            targets.selected(&source_open);
             let mut clock = State {
                 position: Duration::from_secs(35),
                 ..State::default()
@@ -143,10 +146,11 @@ fn opening_a_replacement_queue_during_a_sample_expires_the_old_return() {
     let replacement = LocalBatch::route(
         ["song.wav", "replacement.wav"].map(|path| LocalInput::File(path.into())),
     );
-    let current = music.open_batch(&replacement, 0).unwrap().id();
+    let current_open = music.open_batch(&replacement, 0).unwrap();
+    let current = current_open.id();
     assert_ne!(prior, current);
     targets.retire(prior);
-    targets.selected(current);
+    targets.selected(&current_open);
     assert!(music.observe(current, State::default()));
     targets.observe(current, music.phase(), &[]);
     let expected = targets.selection();
@@ -189,8 +193,9 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
             ["track-a.wav", "track-b.wav"].map(|name| LocalInput::File(name.into())),
         );
         let mut music = Player::default();
-        let original = music.open_batch(&batch, 0).unwrap().id();
-        targets.selected(original);
+        let original_open = music.open_batch(&batch, 0).unwrap();
+        let original = original_open.id();
+        targets.selected(&original_open);
         let mut clock = State {
             position: Duration::from_secs(28),
             duration: Some(Duration::from_secs(123)),
@@ -230,9 +235,10 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
         targets.observe(original, music.phase(), &[Receipt::Applied(pause)]);
         assert_eq!(targets.pause_state(pause), PauseState::Confirmed);
         let mut attachment = Player::default();
-        let clip = attachment.open("pulse.wav".into()).unwrap().id();
+        let clip_open = attachment.open("pulse.wav".into()).unwrap();
+        let clip = clip_open.id();
         assert_ne!(clip, original);
-        targets.selected(clip);
+        targets.selected(&clip_open);
         assert!(attachment.observe(clip, State::default()));
         targets.observe(clip, attachment.phase(), &[]);
         assert_eq!(targets.target(), Some(clip));

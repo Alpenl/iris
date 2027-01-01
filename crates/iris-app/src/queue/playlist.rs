@@ -63,7 +63,7 @@ impl Origin {
 /// The occurrence of a particular open intent. Do not clone or serialize a
 /// request. A retry, even on the same occurrence, invalidates the previous one.
 pub struct PlaylistRequest {
-    token: Arc<()>,
+    token: Arc<u64>,
     media: MediaKey,
 }
 
@@ -83,7 +83,7 @@ pub enum PlaylistGrant {
 #[derive(Default)]
 pub(super) struct Playback {
     origin: Option<Origin>,
-    pending: Option<Weak<()>>,
+    pending: Option<Weak<u64>>,
     // The queue cursor remains on the source occurrence during these inserts.
     inserts: Vec<MediaKey>,
     current: Option<usize>,
@@ -142,10 +142,10 @@ impl Playback {
         }
     }
 
-    pub(super) fn request(&mut self, media: MediaKey) -> PlaylistRequest {
-        let token = Arc::new(());
+    pub(super) fn request(&mut self, media: MediaKey) -> Option<PlaylistRequest> {
+        let token = Arc::new(crate::playback_order()?);
         self.pending = Some(Arc::downgrade(&token));
-        PlaylistRequest { token, media }
+        Some(PlaylistRequest { token, media })
     }
 }
 
@@ -225,7 +225,7 @@ impl Queue {
                 .ok_or(PlaylistError::Stale)?
                 .1
         };
-        Ok(self.playback.request(media))
+        self.playback.request(media).ok_or(PlaylistError::Limit)
     }
 }
 
@@ -435,7 +435,9 @@ impl Player {
         if !path.is_absolute() || (!staged_source && !file_intent(&path).can_play()) {
             return Err(PlaylistError::Unavailable);
         }
-        let open = self.begin(path).ok_or(PlaylistError::Stale)?;
+        let open = self
+            .begin_ordered(path, *request.token)
+            .ok_or(PlaylistError::Stale)?;
         self.queue.playback.clear_pending();
         Ok(open)
     }

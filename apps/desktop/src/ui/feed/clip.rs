@@ -221,7 +221,7 @@ impl Desktop {
             return false;
         };
         trip.media = Some((media, file));
-        self.claim_transport(id, true, cx);
+        self.claim_transport(&request, true, cx);
         cx.spawn(async move |host, cx| {
             while wake.recv().await.is_ok() {
                 if host
@@ -495,8 +495,9 @@ mod tests {
                 ["music-a.wav", "music-b.wav"].map(|p| LocalInput::File(p.into())),
             );
             let mut music = Player::default();
-            let music_id = music.open_batch(&queue, 0).unwrap().id();
-            targets.selected(music_id);
+            let music_id_open = music.open_batch(&queue, 0).unwrap();
+            let music_id = music_id_open.id();
+            targets.selected(&music_id_open);
             let mut music_state = State {
                 position: Duration::from_secs(19),
                 duration: Some(Duration::from_secs(240)),
@@ -567,8 +568,9 @@ mod tests {
             };
 
             let mut clip = Player::default();
-            let clip_id = clip.open(prepared.to_path_buf()).unwrap().id();
-            targets.selected(clip_id);
+            let clip_id_open = clip.open(prepared.to_path_buf()).unwrap();
+            let clip_id = clip_id_open.id();
+            targets.selected(&clip_id_open);
             assert!(clip.observe(clip_id, State::default()));
             targets.observe(clip_id, clip.phase(), &[]);
             assert_eq!(targets.target(), Some(clip_id));

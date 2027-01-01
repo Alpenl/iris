@@ -14,7 +14,10 @@ pub use iris_core::{
 };
 pub use markers::{Markers, TimeMarker};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     path::Path,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -136,27 +139,6 @@ pub enum Control {
     Play,
     Pause,
     Seek,
-}
-
-fn sequence() -> Option<u64> {
-    static NEXT: iris_base::rt::CheckedIdCounter = iris_base::rt::CheckedIdCounter::new(1);
-    NEXT.next()
-}
-
-/// Reserve the order of a user's open before looking up the content identity.
-/// A slow fingerprint must not outrank a newer play or seek in another window.
-pub struct OpenChoice {
-    load: LoadId,
-    order: u64,
-}
-
-impl OpenChoice {
-    pub fn capture(request: &OpenRequest) -> Option<Self> {
-        Some(Self {
-            load: request.id(),
-            order: sequence()?,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,7 +381,14 @@ pub fn local_parent(request: &OpenRequest) -> Option<&Path> {
     })
 }
 
+/// Session-local order of successful controls. A pending file check may
+/// outlive every window currently holding the row. Only an ordinal per
+/// played revision survives closing the last window, never a path or clock.
+#[derive(Default, Clone)]
+pub struct IntentHistory(Rc<RefCell<BTreeMap<MediaKey, u64>>>);
+
 pub struct Resume {
+    intents: IntentHistory,
     session: u64,
     generation: u64,
     media: MediaKey,
@@ -425,7 +414,8 @@ impl Resume {
         target: Target,
         read: impl FnOnce(&str) -> Result<Option<(u64, Vec<u8>)>, E>,
     ) -> Result<Self, RestoreError<E>> {
-        let mut resume = Self::pending(player, target).ok_or(RestoreError::Inactive)?;
+        let mut resume = Self::pending(player, target, IntentHistory::default())
+            .ok_or(RestoreError::Inactive)?;
         let rec = read(&resume.key).map_err(RestoreError::Read)?;
         resume
             .restore(rec)
@@ -434,12 +424,13 @@ impl Resume {
     }
 
     /// Reserve user intent order while another thread reads the profile.
-    pub fn pending(player: &Player, target: Target) -> Option<Self> {
+    pub fn pending(player: &Player, target: Target, intents: IntentHistory) -> Option<Self> {
         target
             .active(player)
-            .then(sequence)
+            .then(crate::playback_order)
             .flatten()
             .map(|generation| Self {
+                intents,
                 session: target.session,
                 generation,
                 media: target.media,
@@ -514,38 +505,20 @@ impl Resume {
     /// Capture only a user-selected open. The adapter supplies a rule solely
     /// for a seekable local video with permission to use this exact folder.
     pub fn opening(
-        &mut self,
-        player: &Player,
-        target: Target,
-        request: &OpenRequest,
-        lookup: impl FnOnce(&Path) -> Option<FolderSkip>,
-    ) -> Option<Intent> {
-        self.open_selected(
-            player,
-            target,
-            request,
-            OpenChoice::capture(request)?,
-            lookup,
-        )
-    }
-
-    pub fn open_selected(
         &self,
         player: &Player,
         target: Target,
         request: &OpenRequest,
-        choice: OpenChoice,
         lookup: impl FnOnce(&Path) -> Option<FolderSkip>,
     ) -> Option<Intent> {
         if !self.accepts(player, target)
             || request.id() != target.load
-            || choice.load != target.load
             || player.phase() != Phase::Opening
         {
             return None;
         }
         let rule = local_parent(request).and_then(lookup).unwrap_or_default();
-        Some(self.issue(target, None, rule, choice.order))
+        Some(self.issue(target, None, rule, request.order))
     }
 
     pub fn control(&mut self, player: &Player, target: Target, control: Control) -> Option<Intent> {
@@ -558,7 +531,7 @@ impl Resume {
         } else {
             FolderSkip::default()
         };
-        Some(self.issue(target, Some(control), rule, sequence()?))
+        Some(self.issue(target, Some(control), rule, crate::playback_order()?))
     }
 
     /// Call only for a successful user operation after Player::observe, never
@@ -570,9 +543,6 @@ impl Resume {
             || owner.target != target
             || self.generation != owner.generation
             || !self.accepts(player, target)
-            || self
-                .owner
-                .is_some_and(|current| current.order >= owner.order)
             || !matches!(
                 player.phase(),
                 Phase::Playing | Phase::Paused | Phase::Ended
@@ -584,6 +554,13 @@ impl Resume {
         {
             return None;
         }
+        let mut intents = self.intents.0.borrow_mut();
+        let last = intents.entry(self.media).or_default();
+        if *last >= owner.order {
+            return None;
+        }
+        *last = owner.order;
+        drop(intents);
         let same_load = self.owner.is_some_and(|o| o.target == target);
         self.clock = Clock {
             opening: intent.control.is_none(),

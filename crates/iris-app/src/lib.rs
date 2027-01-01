@@ -27,9 +27,17 @@ use iris_core::{AudioLevels, Session};
 pub use iris_core::{SubtitleAction, SubtitleSlot, audio_output, locale};
 use std::path::{Path, PathBuf};
 
+/// Reserve when a play request or control is issued. File verification and
+/// media delivery can finish in the opposite order in another window.
+fn playback_order() -> Option<u64> {
+    static NEXT: iris_base::rt::CheckedIdCounter = iris_base::rt::CheckedIdCounter::new(1);
+    NEXT.next()
+}
+
 /// The desktop adapter grants a single local input. No path is kept in the UI snapshot.
 pub struct OpenRequest {
     id: LoadId,
+    order: u64,
     path: PathBuf,
     levels: AudioLevels,
 }
@@ -80,12 +88,21 @@ impl Player {
     }
 
     fn begin(&mut self, path: PathBuf) -> Option<OpenRequest> {
+        self.begin_ordered(path, playback_order()?)
+    }
+
+    fn begin_ordered(&mut self, path: PathBuf, order: u64) -> Option<OpenRequest> {
         let (levels, id) = (
             self.audio.begin(self.session.state()),
             self.session.begin()?,
         );
         (self.requested_speed, self.eof_handled, self.boost) = (None, false, None);
-        Some(OpenRequest { id, path, levels })
+        Some(OpenRequest {
+            id,
+            order,
+            path,
+            levels,
+        })
     }
 
     pub fn is_current(&self, id: LoadId) -> bool {

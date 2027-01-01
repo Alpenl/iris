@@ -5,7 +5,7 @@ use crate::{platform::media_keys::Event, startup::Mode, ui::media_keys::Keys};
 use futures::channel::oneshot;
 use gpui::{App, Context, Global, KeyDownEvent, WeakEntity, Window};
 use iris_app::{
-    Action, Command, LoadId, Phase, Receipt,
+    Action, Command, LoadId, OpenRequest, Phase, Receipt,
     transport_target::{PauseState, Selection, TransportTargets},
 };
 
@@ -184,7 +184,13 @@ impl Desktop {
         }
     }
 
-    pub(super) fn claim_transport(&self, id: LoadId, attachment: bool, cx: &mut Context<Self>) {
+    pub(super) fn claim_transport(
+        &self,
+        request: &OpenRequest,
+        attachment: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let id = request.id();
         let owner = self.transport_owner(id, attachment, cx);
         let state = cx.default_global::<MediaTargets>();
         if state.stops {
@@ -192,19 +198,20 @@ impl Desktop {
         }
         state.retire(id);
         state.owners.push(owner);
-        state.targets.selected(id);
+        state.targets.selected(request);
         state.keys.update(&state.targets);
     }
 
     pub(in crate::ui) fn transport_selected(
         &self,
-        id: LoadId,
+        request: &OpenRequest,
         explicit: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.mode.reports_selection() {
             return;
         }
+        let id = request.id();
         let explicit = explicit && !self.reference_mode().preview();
         let view = cx.entity_id();
         let next_owner = self.transport_owner(id, false, cx);
@@ -231,7 +238,7 @@ impl Desktop {
             state.owners.push(next_owner);
             return;
         }
-        self.claim_transport(id, false, cx);
+        self.claim_transport(request, false, cx);
     }
 
     pub(in crate::ui) fn holds_transport(&self, id: LoadId, cx: &App) -> bool {

@@ -467,7 +467,7 @@ impl Desktop {
             window,
             cx,
         );
-        self.transport_selected(id, true, cx);
+        self.transport_selected(&request, true, cx);
         self.start_request(request, window, cx);
     }
 
@@ -511,7 +511,7 @@ impl Desktop {
             window,
             cx,
         );
-        self.transport_selected(id, explicit_user, cx);
+        self.transport_selected(&request, explicit_user, cx);
         self.begin_progress(request, Some(key), explicit_user, window, cx);
     }
 
@@ -926,7 +926,7 @@ impl Desktop {
             window,
             cx,
         );
-        self.transport_selected(id, true, cx);
+        self.transport_selected(&request, true, cx);
         self.start_request(request, window, cx);
     }
 

@@ -495,3 +495,88 @@ fn recover_source_restores_confirmed_library_row_without_resetting_queue_or_inse
     source.reorder(&[RowId(2), RowId(1), RowId(3)]).unwrap();
     assert!(player.recover_source(&source, 1, path(2)).is_none());
 }
+
+#[test]
+fn a_slow_grant_for_a_duplicate_never_outranks_a_later_rewatch_in_another_window() {
+    use crate::resume::{Control, Resume, Target};
+    use iris_core::ProfileMode;
+    use std::time::Duration;
+
+    let list = list();
+    let mut slow = Player::default();
+    let mut current = Player::default();
+    let first = slow.play_playlist(&list, list.select(2).unwrap()).unwrap();
+    let other = current
+        .play_playlist(&list, list.select(0).unwrap())
+        .unwrap();
+    let newer = resolve(&mut current, other, 1);
+    let b = Target {
+        mode: ProfileMode::Normal,
+        session: 7,
+        media: key(1),
+        load: newer,
+    };
+    let mut resume = Resume::open(&current, b, |_| Ok::<_, ()>(None)).unwrap();
+    let frame = |seconds| State {
+        duration: Some(Duration::from_secs(1024)),
+        position: Duration::from_secs(seconds),
+        ..State::default()
+    };
+    let seek = resume.control(&current, b, Control::Seek).unwrap();
+    assert!(current.observe(newer, frame(12)));
+    assert!(resume.confirm(&current, b, seek).is_some());
+
+    let late = slow
+        .resolve_playlist(first, &library(None), PlaylistGrant::Local(path(1)))
+        .unwrap();
+    let a = Target {
+        load: late.id(),
+        ..b
+    };
+    let opened = resume.opening(&slow, a, &late, |_| None).unwrap();
+    assert!(slow.observe(a.load, frame(700)));
+    assert_eq!(
+        slow.playlist_checkpoint().unwrap().selected,
+        list.select(2).unwrap()
+    );
+    assert!(resume.confirm(&slow, a, opened).is_none());
+    assert_eq!(
+        resume.preferred().unwrap().position,
+        Duration::from_secs(12)
+    );
+}
+
+#[test]
+fn a_late_playlist_grant_preserves_the_newer_windows_media_keys() {
+    use crate::{Action, Receipt, transport_target::TransportTargets};
+
+    let list = list();
+    let mut targets = TransportTargets::default();
+    let mut slow = Player::default();
+    let mut peer = Player::default();
+    let pending = slow.play_playlist(&list, list.select(2).unwrap()).unwrap();
+    let other = peer.open(path(1)).unwrap();
+    targets.selected(&other);
+    assert!(peer.observe(other.id(), State::default()));
+    targets.observe(other.id(), peer.phase(), &[]);
+    let pause = peer.command(Action::Toggle).unwrap();
+    targets.submitted(pause);
+    assert!(peer.observe(
+        other.id(),
+        State {
+            paused: true,
+            ..State::default()
+        }
+    ));
+    targets.observe(other.id(), peer.phase(), &[Receipt::Applied(pause)]);
+    let late = slow
+        .resolve_playlist(pending, &library(None), PlaylistGrant::Local(path(1)))
+        .unwrap();
+    targets.selected(&late);
+    assert!(slow.observe(late.id(), State::default()));
+    targets.observe(late.id(), slow.phase(), &[]);
+    assert_eq!(targets.target(), Some(other.id()));
+    assert_eq!(targets.playing_target(), None);
+    targets.retire(other.id());
+    assert_eq!(targets.playing_target(), Some(late.id()));
+}

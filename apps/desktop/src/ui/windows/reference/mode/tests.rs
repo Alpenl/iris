@@ -10,9 +10,10 @@ fn preview_and_its_next_row_are_never_a_fallback_or_the_main_queue() {
     let mut main = Player::default();
     let mut preview = Player::default();
     let mut targets = TransportTargets::default();
-    let a = main.open_batch(&batch, 0).unwrap().id();
+    let a_open = main.open_batch(&batch, 0).unwrap();
+    let a = a_open.id();
     assert!(main.observe(a, State::default()));
-    targets.selected(a);
+    targets.selected(&a_open);
     targets.observe(a, main.phase(), &[]);
     let selected = targets.selection();
     let mode = ReferenceMode::Preview;
@@ -26,7 +27,7 @@ fn preview_and_its_next_row_are_never_a_fallback_or_the_main_queue() {
         if mode.preview() {
             targets.advance(old, id);
         } else {
-            targets.selected(id);
+            targets.selected(&request);
         }
         assert!(preview.observe(
             id,
@@ -92,7 +93,8 @@ fn explicit_reference_control_can_pause_but_a_late_reply_cannot_retarget() {
     let mut main = Player::default();
     let mut reference = Player::default();
     let mut targets = TransportTargets::default();
-    let a = main.open("main.wav".into()).unwrap().id();
+    let a_open = main.open("main.wav".into()).unwrap();
+    let a = a_open.id();
     let b = reference.open("reference.wav".into()).unwrap().id();
     assert!(main.observe(a, State::default()));
     assert!(reference.observe(
@@ -102,7 +104,7 @@ fn explicit_reference_control_can_pause_but_a_late_reply_cannot_retarget() {
             ..State::default()
         }
     ));
-    targets.selected(a);
+    targets.selected(&a_open);
     targets.observe(a, Phase::Playing, &[]);
     targets.advance(None, b);
     targets.observe(b, Phase::Playing, &[]);

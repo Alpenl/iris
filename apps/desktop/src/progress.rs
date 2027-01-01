@@ -10,7 +10,7 @@ use futures::{future::LocalBoxFuture, lock::Mutex};
 use iris_app::{
     Command, LoadId, OpenRequest, Phase, Player,
     resume::{
-        Activity, Control, FolderSkip, Intent, MediaKey, OpenChoice, Owner, Resume, Save, Target,
+        Activity, Control, FolderSkip, Intent, IntentHistory, MediaKey, Owner, Resume, Save, Target,
     },
 };
 use iris_data::{
@@ -47,6 +47,7 @@ pub struct History {
     client: ProfileClient,
     active: Arc<AtomicBool>,
     rows: BTreeMap<MediaKey, Weak<Row>>,
+    intents: IntentHistory,
 }
 
 struct Row {
@@ -70,6 +71,7 @@ impl History {
             client,
             active: Arc::new(AtomicBool::new(true)),
             rows: BTreeMap::new(),
+            intents: IntentHistory::default(),
         }
     }
 
@@ -89,14 +91,14 @@ impl History {
         })
     }
 
-    /// Reserve intent order synchronously, even if the windows finish loading
-    /// in the opposite order. Automatic advancement does not take ownership.
+    /// An explicit request keeps its original order through authorization and
+    /// lookup. Automatic advancement does not take ownership.
     pub fn begin(
         &mut self,
         player: &Player,
         target: Target,
         request: &OpenRequest,
-        selection: Option<OpenChoice>,
+        explicit_user: bool,
         lookup: impl FnOnce(&Path) -> Option<FolderSkip>,
     ) -> Option<Opening> {
         if self.target(target.mode, target.media, request.id()) != Some(target)
@@ -112,20 +114,21 @@ impl History {
                 let row = Rc::new(Row {
                     client: self.client.clone(),
                     active: self.active.clone(),
-                    resume: RefCell::new(Resume::pending(player, target)?),
+                    resume: RefCell::new(Resume::pending(player, target, self.intents.clone())?),
                     serial: Mutex::new(()),
                 });
                 self.rows.insert(target.media, Rc::downgrade(&row));
                 row
             }
         };
-        let opening = match selection {
-            Some(c) => Some(
+        let opening = if explicit_user {
+            Some(
                 row.resume
                     .borrow()
-                    .open_selected(player, target, request, c, lookup)?,
-            ),
-            None => None,
+                    .opening(player, target, request, lookup)?,
+            )
+        } else {
+            None
         };
         Some(Box::pin(async move {
             row.load(target).await?;

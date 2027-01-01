@@ -215,15 +215,12 @@ fn coverage_requires_plausible_forward_motion_at_one_observed_speed() {
 #[test]
 fn late_identity_lookup_cannot_supersede_a_newer_control() {
     let (mut first, a, req) = window();
-    let old = OpenChoice::capture(&req).unwrap();
     let (mut second, b, _) = window();
     let mut resume = fresh(&second, b);
     second.observe(b.load, at(12));
     let seek = resume.control(&second, b, Control::Seek).unwrap();
     assert!(resume.confirm(&second, b, seek).is_some());
-    let delayed = resume
-        .open_selected(&first, a, &req, old, |_| None)
-        .unwrap();
+    let delayed = resume.opening(&first, a, &req, |_| None).unwrap();
     first.observe(a.load, at(700));
     assert!(resume.confirm(&first, a, delayed).is_none());
     assert_eq!(resume.preferred(), Some(saved(12)));
@@ -232,7 +229,7 @@ fn late_identity_lookup_cannot_supersede_a_newer_control() {
 #[test]
 fn pending_reads_never_initialize_from_a_failed_or_replaced_database() {
     let (mut player, t, req) = window();
-    let mut resume = Resume::pending(&player, t).unwrap();
+    let mut resume = Resume::pending(&player, t, IntentHistory::default()).unwrap();
     let open = resume.opening(&player, t, &req, |_| None).unwrap();
     assert_eq!(resume.pending_key(), Some("progress/1/2/3"));
     assert!(!resume.restore(Some((1, vec![1]))));
@@ -687,4 +684,24 @@ fn shorter_playback_keeps_all_saved_points_without_seeking_outside_the_file() {
     let md = export.markdown("title", &[]);
     assert!(md.contains("(outside playback duration) outside") && !md.contains("#t="));
     assert!(export.ffmetadata(&[]).unwrap().contains("START=11000"));
+}
+
+#[test]
+fn a_slow_local_file_preflight_never_outranks_a_later_pause() {
+    let (mut slow, a, request) = window();
+    let (mut recent, b, _) = window();
+    let mut resume = fresh(&recent, b);
+    let pause = resume.control(&recent, b, Control::Pause).unwrap();
+    assert!(recent.observe(
+        b.load,
+        State {
+            paused: true,
+            ..at(12)
+        }
+    ));
+    assert!(resume.confirm(&recent, b, pause).is_some());
+    let late = resume.opening(&slow, a, &request, |_| None).unwrap();
+    assert!(slow.observe(a.load, at(90)));
+    assert!(resume.confirm(&slow, a, late).is_none());
+    assert_eq!(resume.preferred(), Some(saved(12)));
 }

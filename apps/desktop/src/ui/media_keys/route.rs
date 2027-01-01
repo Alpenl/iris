@@ -86,9 +86,10 @@ mod tests {
     use iris_app::{Action, Phase, Player, Receipt, State};
     fn active(targets: &mut TransportTargets) -> Player {
         let mut c = Player::default();
-        let id = c.open("track.wav".into()).unwrap().id();
+        let request = c.open("track.wav".into()).unwrap();
+        let id = request.id();
         assert!(c.observe(id, State::default()));
-        targets.selected(id);
+        targets.selected(&request);
         targets.observe(id, Phase::Playing, &[]);
         c
     }

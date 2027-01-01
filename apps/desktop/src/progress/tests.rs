@@ -31,13 +31,7 @@ async fn open(history: &mut History) -> (Player, Target, Tracking) {
         .target(ProfileMode::Normal, key(&history.client), request.id())
         .unwrap();
     let tracking = history
-        .begin(
-            &player,
-            target,
-            &request,
-            OpenChoice::capture(&request),
-            |_| None,
-        )
+        .begin(&player, target, &request, true, |_| None)
         .unwrap()
         .await
         .unwrap();
@@ -89,11 +83,7 @@ fn open_delivery_order_cannot_reverse_two_explicit_user_opens() {
             let t = history
                 .target(ProfileMode::Normal, key(&history.client), request.id())
                 .unwrap();
-            let task = history
-                .begin(&player, t, &request, OpenChoice::capture(&request), |_| {
-                    None
-                })
-                .unwrap();
+            let task = history.begin(&player, t, &request, true, |_| None).unwrap();
             (player, t, task)
         };
         let (mut first, a, slow) = prepare();
@@ -546,6 +536,52 @@ fn unordered_positions_survive_reopen_and_only_an_acknowledged_choice_resolves_t
             read.progress(&p, t).unwrap().position,
             Duration::from_secs(13)
         );
+        worker.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_late_open_cannot_overwrite_a_rewatch_after_the_newer_window_closed() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = start_worker(&root).await;
+        let mut history = History::new(worker.client());
+        let mut slow = Player::default();
+        let first = slow.open("same.mkv".into()).unwrap();
+        let old = history
+            .target(ProfileMode::Normal, key(&history.client), first.id())
+            .unwrap();
+        let (mut newer, t, mut track) = open(&mut history).await;
+        let now = Instant::now();
+        assert!(newer.observe(t.load, clock(400)));
+        let seek = newer
+            .command(Action::Seek(Duration::from_secs(12)))
+            .unwrap();
+        track.submitted(&newer, t, seek, Some(Control::Seek));
+        assert!(newer.observe(t.load, clock(12)));
+        track.receipt(&newer, t, seek, true);
+        assert!(finish(observe(&mut track, &mut newer, t, now)).await);
+        assert!(!finish(track.finish(&newer, t)).await);
+        newer.close();
+
+        // The slow window was still checking its path. Its opening did not
+        // hold a live progress row while the new window was playing.
+        let mut delayed = history
+            .begin(&slow, old, &first, true, |_| None)
+            .unwrap()
+            .await
+            .unwrap();
+        for n in [0, 1] {
+            assert!(slow.observe(old.load, clock(400 + n)));
+            assert!(observe(&mut delayed, &mut slow, old, now + Duration::from_secs(n)).is_none());
+        }
+        assert_eq!(
+            delayed.progress(&slow, old).unwrap().position,
+            Duration::from_secs(12)
+        );
+        assert!(delayed.finish(&slow, old).is_none());
+        assert_eq!(db_revision(&worker).await, Ok(1));
+        drop(history);
         worker.shutdown().unwrap();
     });
 }
