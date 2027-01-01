@@ -147,81 +147,6 @@ def _source_inputs(directory, sources, version):
     _require(len(matched) == 2, "missing media recipe or source lock")
 
 
-def _delta_payloads(archive, doc, files):
-    """Check the files and stream sizes available locally. Applying a patch still requires its old tree."""
-    members = {"delta-manifest.json"}
-    paths = [entry["path"] for entry in doc["entries"]]
-    for name in paths + doc["deleted"]:
-        install._check_name(name)
-    install._unique(paths + doc["deleted"])
-    _require(set(paths) == files.keys(), "delta is missing a target file")
-    for row in doc["entries"]:
-        target = files[row["path"]]
-        mode = 0o755 if target["executable"] else 0o644
-        _require(install.encode(row.get("mode", mode)) == install.encode(mode), "wrong delta permissions")
-        expected = {"path", "op"} | ({"mode"} if "mode" in row else set())
-        op = row["op"]
-        if op in ("copy", "replace"):
-            expected |= {"size", "sha256"}
-            _require(type(row["size"]) is int and row["size"] == target["size"]
-                     and row["sha256"] == target["sha256"], "delta file differs from ZIP")
-            if op == "replace":
-                expected.add("blob_id")
-                _require(re.fullmatch(r"0|[1-9][0-9]*", row["blob_id"]), "invalid delta blob ID")
-                name = "blobs/" + row["blob_id"]
-                with archive.open(name) as data:
-                    install._stream(data, target)
-                members.add(name)
-        elif op == "patch":
-            expected |= {"patch_id", "base_sha256", "target_size", "target_sha256"}
-            _require(type(row["target_size"]) is int and row["target_size"] == target["size"]
-                     and row["target_sha256"] == target["sha256"] and iris_tasks.digest(row["base_sha256"])
-                     and re.fullmatch(r"0|[1-9][0-9]*", row["patch_id"]), "invalid delta patch")
-            prefix = "patches/" + row["patch_id"] + "."
-            members.update(prefix + suffix for suffix in ("ctrl", "diff", "extra"))
-            extra, diff = 0, 0
-            with archive.open(prefix + "ctrl") as controls:
-                while chunk := controls.read(1 << 20):
-                    _require(len(chunk) % 16 == 0, "truncated delta controls")
-                    for raw, add, _ in struct.iter_unpack("<IIq", chunk):
-                        extra += raw
-                        diff += add
-            _require(extra == archive.getinfo(prefix + "extra").file_size
-                     and diff == archive.getinfo(prefix + "diff").file_size
-                     and extra + diff == target["size"], "wrong delta patch sizes")
-        else:
-            raise ValueError("unexpected delta operation")
-        _require(row.keys() == expected, "unexpected delta fields")
-    _require(members == set(archive.namelist()), "unexpected delta payload")
-
-
-def _delta_target(path, row, version, trees, inputs):
-    role = row["platform"].replace("x86_64", "x64") + "-zip"
-    _require(row["target_tree_sha256"] == trees[role]["tree_sha256"], "delta targets another program tree")
-    with install._open(path, install.MAX_PACKAGE) as source, zipfile.ZipFile(source) as archive:
-        name = "delta-manifest.json"
-        members = archive.infolist()
-        _require(len(members) <= install.MAX_FILES and archive.namelist().count(name) == 1
-                 and all(m.orig_filename == m.filename and not m.flag_bits & 1
-                         and stat.S_IFMT(m.external_attr >> 16) in (0, stat.S_IFREG) for m in members)
-                 and archive.getinfo(name).file_size <= install.MAX_INPUT
-                 and sum(m.file_size for m in members) <= install.MAX_PACKAGE, "invalid delta ZIP")
-        install._unique(archive.namelist())
-        doc = redelivery._json(archive.read(name))
-        form = "windows-zip" if role.startswith("windows") else "macos-app"
-        target = install.identity(row["platform"], form, "stable")
-        _require(doc.keys() == {"schema", "platform", "from_version", "to_version", "root_dir", "entries", "deleted"}
-                 and type(doc.get("schema")) is int and doc["schema"] == 1
-                 and doc.get("from_version") == row["from_version"] and doc.get("to_version") == version
-                 and doc.get("root_dir") == target["root"] and doc.get("platform") == row["platform"]
-                 and isinstance(doc.get("entries"), list) and isinstance(doc.get("deleted"), list),
-                 "delta identity mismatch")
-        _delta_payloads(archive, doc, inputs[role])
-        canonical = runpy.run_path(str(RELEASE_DIR / "build-delta.py"))["canonical_tree_sha256"]
-        _require(canonical(doc["entries"]) == row["target_tree_sha256"], "wrong delta target digest")
-        _require(archive.testzip() is None, "invalid delta ZIP contents")
-
-
 def _manifest_bytes(doc):
     return (json.dumps(doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
 
@@ -270,7 +195,8 @@ def _assemble(directory, entries, *, version, build, commit, repository, tag, ru
                 trees[role], inputs[role] = record
         _source_inputs(directory, sources, version)
         for row in proposed:
-            _delta_target(directory / row["name"], row, version, trees, inputs)
+            role = row["platform"].replace("x86_64", "x64") + "-zip"
+            redelivery.check_delta_target(directory / row["name"], row, version, inputs[role])
     except (KeyError, TypeError, AttributeError, EOFError, RuntimeError, tarfile.TarError, zipfile.BadZipFile,
             plistlib.InvalidFileException, zlib.error) as error:
         raise ValueError("invalid candidate package or corresponding sources") from error
@@ -398,27 +324,9 @@ def to_redelivery_inventory(manifest_doc: dict) -> dict:
     _require(manifest_doc.get("schema") == SCHEMA and manifest_doc.get("release_authorized") is False,
              "expected verified Next candidate manifest")
     files = {}
-    for role, row in manifest_doc["artifacts"].items():
-        files[row["name"]] = {
-            "role": role,
-            "size": row["size"],
-            "sha256": row["sha256"],
-            "url": row["url"],
-        }
-    for role, row in manifest_doc["sources"].items():
-        files[row["name"]] = {
-            "role": role,
-            "size": row["size"],
-            "sha256": row["sha256"],
-            "url": row["url"],
-        }
-    for row in manifest_doc["deltas"]:
-        files[row["name"]] = {
-            "role": "delta",
-            "size": row["size"],
-            "sha256": row["sha256"],
-            "url": row["url"],
-        }
+    records = list((manifest_doc["artifacts"] | manifest_doc["sources"]).items())
+    for role, row in records + [("delta", row) for row in manifest_doc["deltas"]]:
+        files[row["name"]] = dict(role=role, **{k: v for k, v in row.items() if k != "name"})
     return {
         "redelivery": {
             "schema": 1,

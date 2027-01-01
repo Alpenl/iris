@@ -51,7 +51,7 @@ def _selection(source, packages):
     for name in names | deltas | {manifest}:
         row = files[name]
         install._check_name(name)
-        require(redelivery._segment(name) and row.keys() == {"role", "size", "sha256", "url"}
+        require(redelivery._segment(name) and redelivery.file_fields(row)
                 and row["url"] == prefix + name and redelivery._public(row["url"]), "wrong Next download address")
         size, _ = release.fingerprint(row["size"], row["sha256"])
         if name == manifest:
@@ -79,7 +79,7 @@ def package_files(inputs, legacy_revision, check_manifest=False):
     for name in names:
         install._transfer(folder / name, files[name], raw if name == manifest else None)
     if manifest:
-        redelivery.check_update_fields(raw.getvalue(), source)
+        redelivery.check_update_fields(raw.getvalue(), source, folder)
     require(redelivery._snapshot(folder, before.keys(), files) == before, "desktop files changed")
     redelivery._pinned(inventory, pin)
     return identity, packages, files[manifest]["sha256"] if manifest else None

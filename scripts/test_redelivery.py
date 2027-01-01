@@ -51,6 +51,27 @@ def plugin_archive(pid, version="0.0.1", minimum="0.0.68"):
     return result.getvalue()
 
 
+def delta_fixture(platform):
+    """An independently computed copy-only delta over a tiny, inert archive."""
+    windows = platform.startswith("windows")
+    root = "Iris Next" if windows else "Iris Next.app"
+    path = "iris.exe" if windows else "Contents/MacOS/iris"
+    data = platform.encode().ljust(2048, b".")
+    program = io.BytesIO()
+    with zipfile.ZipFile(program, "w") as archive:
+        info = zipfile.ZipInfo(root + "/" + path)
+        info.create_system = 3
+        info.external_attr = 0o100755 << 16
+        archive.writestr(info, data)
+    row = dict(op="copy", path=path, size=len(data), sha256=digest(data), mode=0o755)
+    tree = digest(f'F\t{path}\t{len(data)}\t{digest(data)}\n'.encode())
+    delta = io.BytesIO()
+    with zipfile.ZipFile(delta, "w") as archive:
+        archive.writestr("delta-manifest.json", encode(dict(schema=1, from_version="0.0.67", to_version="0.0.68",
+                         platform=platform, root_dir=root, entries=[row], deleted=[])))
+    return program.getvalue(), delta.getvalue(), tree
+
+
 def support_snapshot(revision, enabled, files):
     """Locally pinned fixtures. No official IDs or author approvals are inferred."""
     root = Path(__file__).resolve().parents[1]
@@ -610,18 +631,41 @@ class Redelivery(unittest.TestCase):
         self.reject("missing file")
 
     def test_approved_delta_must_use_the_next_channel(self):
-        name, raw = "Iris-Next-0.0.67-to-0.0.68-macos-arm64.delta.zip", b"dx"
-        self.files[name] = dict(role="delta", size=len(raw), sha256=digest(raw), url=self.site + name)
+        name = "Iris-Next-0.0.67-to-0.0.68-macos-arm64.delta.zip"
+        package, raw, tree = delta_fixture("macos-arm64")
+        target = self.packages["macos-arm64-zip"]
+        next(a for a in self.feed["assets"] if a["name"] == target).update(size=len(package), sha256=digest(package))
+        self.files[target].update(size=len(package), sha256=digest(package))
+        self.receipt["packages"]["macos-arm64-zip"] = digest(package)
+        self.files[name] = dict(role="delta", size=len(raw), sha256=digest(raw), url=self.site + name,
+                                platform="macos-arm64", from_version="0.0.67", target_kind="mac_app_zip",
+                                target_tree_sha256=tree)
         for lang, snapshot in self.snapshots.items():
+            (self.readback / lang / target).write_bytes(package)
             (self.readback / lang / name).write_bytes(raw)
             snapshot["files"][name] = self.site + name
             (self.readback / lang / "capture.json").write_bytes(encode(snapshot))
         delta = dict(name=name, size=len(raw), sha256=digest(raw), url=self.site + name, platform="macos-arm64",
-                     from_version="0.0.67", target_kind="mac_app_zip", target_tree_sha256="1" * 64)
+                     from_version="0.0.67", target_kind="mac_app_zip", target_tree_sha256=tree)
         self.resign(dict(self.feed, deltas=[delta]))
         self.assertEqual(self.invoke()[0], 0)
         self.resign(dict(self.feed, deltas=[dict(delta, from_version="0.0.68")]))
         self.reject("signed update")
+        changed = dict(delta, target_tree_sha256="f" * 64)
+        self.resign(dict(self.feed, deltas=[changed]))
+        self.reject("signed update")
+        self.files[name]["target_tree_sha256"] = "f" * 64
+        self.pin()
+        self.reject("signed update")
+        self.files[name]["target_tree_sha256"] = tree
+        for lang in self.snapshots:
+            (self.readback / lang / name).write_bytes(b"unrelated")
+        self.files[name].update(size=9, sha256=digest(b"unrelated"))
+        self.resign(dict(self.feed, deltas=[dict(delta, size=9, sha256=digest(b"unrelated"))]))
+        self.reject("signed update")
+        for lang in self.snapshots:
+            (self.readback / lang / name).write_bytes(raw)
+        self.files[name].update(size=len(raw), sha256=digest(raw))
         self.resign(dict(self.feed, deltas=[delta]))
         self.files[name]["url"] = "https://github.com/Alpenl/iris/releases/download/v0.0.68/" + name
         self.pin()

@@ -520,10 +520,16 @@ def main(argv=None):
     for name in controls:
         kind = Path if name in controls[:5] else int if name == "build" else str
         group.add_argument("--" + name.replace("_", "-"), type=kind)
+    group.add_argument("--publishers", type=Path)
+    group.add_argument("--publishers-sha256")
     args = parser.parse_args(argv)
     captures = {k: vars(args)[k] for k in controls if vars(args)[k] is not None}
     if captures and (len(captures) != len(controls) or args.packages or args.assembly or args.check_manifest):
         parser.error("use all signed capture controls together without --packages, --check-manifest or --assembly")
+    if args.publishers is not None or args.publishers_sha256 is not None:
+        if not captures or args.publishers is None or args.publishers_sha256 is None:
+            parser.error("use --publishers and --publishers-sha256 together with the signed captures")
+        captures.update(publishers=args.publishers, publishers_sha256=args.publishers_sha256)
     if args.check_manifest and not args.packages:
         parser.error("--check-manifest requires --packages")
     if args.offline is not None or args.check_site is not None:

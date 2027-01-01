@@ -17,6 +17,7 @@ import preview
 import site_delivery
 from scripts import test_next_install, test_user_docs as docs
 from scripts.test_package import _openssl_with_ed25519_rawin
+from scripts.test_redelivery import delta_fixture
 
 
 def signed_fixture(root, binary, notes):
@@ -630,23 +631,32 @@ class OfflineSiteTests(test_next_install._Fixture):
             preview.export_offline(self.out, packages=inputs, check_manifest=True)
         self.assertFalse(self.out.exists())
 
-    def _delta(self, source, prefix, platform, kind, full):
+    def _delta(self, source, feed, prefix, platform, kind, full=None):
         name = f"Iris-Next-0.0.67-to-0.0.68-{platform}.delta.zip"
-        item = dict(name=name, url=prefix + name, size=2, sha256=sha256(b"dx").hexdigest())
-        (self.payload / name).write_bytes(b"dx")
-        source["files"][name] = dict(role="delta", url=item["url"], size=item["size"], sha256=item["sha256"])
-        return dict(item, from_version="0.0.67", platform=platform, target_kind=kind,
-                    full_size=full, target_tree_sha256="b7" * 32)
+        program, raw, tree = delta_fixture(platform)
+        package = next(a for a in feed["assets"] if a["name"].endswith("-" + platform + ".zip"))
+        (self.payload / package["name"]).write_bytes(program)
+        for row in (package, source["files"][package["name"]]):
+            row.update(size=len(program), sha256=sha256(program).hexdigest())
+        (self.payload / name).write_bytes(raw)
+        item = dict(url=prefix + name, size=len(raw), sha256=sha256(raw).hexdigest(),
+                    from_version="0.0.67", platform=platform, target_kind=kind,
+                    full_size=full or len(program), target_tree_sha256=tree)
+        source["files"][name] = dict(role="delta", **item)
+        return dict(item, name=name)
 
     def test_windows_delta_uses_smaller_of_setup_and_zip_like_release_builder(self):
         source, feed, prefix = self._candidate()
         setup = next(a for a in feed["assets"] if a["name"].endswith("-setup.exe"))
-        raw = b"small test"
+        raw = b"small test" * 100
         (self.payload / setup["name"]).write_bytes(raw)
         for row in (setup, source["files"][setup["name"]]):
             row.update(size=len(raw), sha256=sha256(raw).hexdigest())
-        delta = self._delta(source, prefix, "windows-x86_64", "windows_dir", len(raw))
+        delta = self._delta(source, feed, prefix, "windows-x86_64", "windows_dir", len(raw))
         feed["deltas"] = [dict(delta, inno_compatible=True)]
+        with self.assertRaises(ValueError):
+            site_delivery.package_files(self._pin(source, feed, prefix), docs.BASELINE["source"], True)
+        source["files"][delta["name"]]["inno_compatible"] = True
         site_delivery.package_files(self._pin(source, feed, prefix), docs.BASELINE["source"], True)
         full = next(a["size"] for a in feed["assets"] if a["name"].endswith("-windows-x86_64.zip"))
         self.assertGreater(full, len(raw))
@@ -656,8 +666,8 @@ class OfflineSiteTests(test_next_install._Fixture):
 
     def test_delta_must_match_the_physical_file_and_the_correct_update_zip(self):
         source, feed, prefix = self._candidate()
-        full = next(a["size"] for a in feed["assets"] if a["name"].endswith("-macos-arm64.zip"))
-        delta = self._delta(source, prefix, "macos-arm64", "mac_app_zip", full)
+        delta = self._delta(source, feed, prefix, "macos-arm64", "mac_app_zip")
+        full = delta["full_size"]
 
         def check(deltas):
             inputs = self._pin(source, dict(feed, deltas=deltas), prefix)
@@ -666,9 +676,13 @@ class OfflineSiteTests(test_next_install._Fixture):
         self.assertEqual(check([delta])[0], ("0.0.68", 23, source["revision"], "stable"))
         for change in (dict(from_version="0.0.68"), dict(platform="macos-x86_64"), dict(platform="linux-x86_64"),
                        dict(inno_compatible=True), dict(full_size=full + 1), dict(target_kind="windows_dir"),
-                       dict(target_tree_sha256="0"), dict(size=3)):
+                       dict(target_tree_sha256="0"), dict(target_tree_sha256="f" * 64), dict(size=3)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check([dict(delta, **change)])
+        source["files"][delta["name"]]["target_tree_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "delta payload"):
+            check([dict(delta, target_tree_sha256="f" * 64)])
+        source["files"][delta["name"]]["target_tree_sha256"] = delta["target_tree_sha256"]
         with self.assertRaises(ValueError):
             check([])
         (self.payload / delta["name"]).unlink()
@@ -677,7 +691,8 @@ class OfflineSiteTests(test_next_install._Fixture):
 
     def test_no_incomplete_signed_or_local_review_can_fall_back_to_an_empty_site(self):
         missing = str(self.root / "missing")
-        for options, status in ((["--captures", missing], 2), (["--check-manifest"], 2), (
+        for options, status in ((["--captures", missing], 2), (["--check-manifest"], 2),
+                                (["--publishers", missing], 2), (["--publishers-sha256", "unknown"], 2), (
             ["--captures", str(self.payload), "--receipt", missing, "--artifact", missing, "--support", missing,
              "--next-keys", missing, "--receipt-sha256", "unknown", "--next-keys-sha256", "unknown",
              "--revision", "unknown", "--version", "unknown", "--build", "0"], 1)):

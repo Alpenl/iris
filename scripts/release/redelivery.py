@@ -13,6 +13,8 @@ signature, iris-source, rust-source, media-source, sdk, official-documents,
 official-highlights, official-culling, official-notes, entry-en, entry-zh-Hans,
 recovery-en and recovery-zh-Hans. Multiple sources and SDK artifacts, deltas
 (role "delta") and enabled downloads (role "component:<task>") are supported.
+For a delta include its exact schema-1 fields except name in that file's
+record, including the independently reviewed target_tree_sha256.
 The roles describe the local inventory, never a new feed or official plugin ID.
 
 --support is the original private snapshot, schema=1, revision, enabled,
@@ -40,11 +42,15 @@ The capture is evidence to inspect, not an authority for any digest or key.
 import argparse
 from collections import Counter
 from hashlib import sha256
+import hashlib
 import io
 import json
 from pathlib import Path
 import re
+import runpy
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -72,6 +78,8 @@ OFFICIAL = {"official-documents", "official-highlights", "official-culling", "of
 MATERIALS = {"iris-source", "rust-source", "media-source", "sdk"}
 PAIR = {"manifest": release.PAIR["latest.json"], "signature": release.PAIR["latest.json.sig"]}
 SINGLE = tasks.RELEASE_FILES | OFFICIAL | PAGES | PAIR.keys()
+DELTA = {"from_version", "platform", "target_kind", "target_tree_sha256"}
+DELTA_OPTIONAL = {"full_size", "inno_compatible"}
 
 
 class Mismatch(ValueError):
@@ -150,8 +158,7 @@ def check_delta(item, version, packages, seen):
         full = min(full, packages["windows-x64-installer"]["size"])
     compatible = item.get("inno_compatible", False)
     tree = item.get("target_tree_sha256")
-    require(item.keys() <= {"name", "url", "sha256", "size", "from_version", "platform", "target_kind",
-                            "target_tree_sha256", "full_size", "inno_compatible"}
+    require(item.keys() <= {"name", "url", "sha256", "size"} | DELTA | DELTA_OPTIONAL
             and item["name"].endswith(f"-{old}-to-{version}-{platform}.delta.zip")
             and item.get("target_kind") == ("windows_dir" if windows else "mac_app_zip")
             and isinstance(tree, str) and install.DIGEST.fullmatch(tree)
@@ -160,7 +167,119 @@ def check_delta(item, version, packages, seen):
             and item["size"] < full, "inconsistent delta metadata")
 
 
-def check_update_fields(raw, source):
+def file_fields(row):
+    fields = {"role", "url", "sha256", "size"}
+    if row.get("role") == "delta":
+        fields.update(DELTA, DELTA_OPTIONAL & row.keys())
+    return row.keys() == fields
+
+
+def _program_name(name):
+    # These may be signed application files, including _CodeSignature.
+    # No entry is extracted. Reject unsafe paths and protected update roots.
+    parts = name.split("/")
+    require(not any(p in {"", ".", ".."} or p.endswith((".", " ")) for p in parts)
+            and ":" not in name and "\\" not in name and not any(ord(c) < 32 for c in name)
+            and parts[0].lower() != "portable_data"
+            and not re.fullmatch(r"unins[0-9]{3}\.(exe|dat|msg)", name.lower()), "unsafe update path")
+
+
+def program_files(archive, prefix):
+    members = archive.infolist()
+    require(0 < len(members) <= install.MAX_FILES
+             and sum(m.file_size for m in members) <= install.MAX_PACKAGE,
+             "empty or oversized desktop ZIP")
+    files = {}
+    install._unique([m.filename for m in members])
+    for entry in members:
+        mode = entry.external_attr >> 16
+        require(entry.orig_filename == entry.filename and entry.filename.startswith(prefix)
+                 and mode in (0o100755, 0o100644) and not entry.flag_bits & 1,
+                 "wrong root or invalid ZIP member permissions")
+        path = entry.filename[len(prefix):]
+        _program_name(path)
+        with archive.open(entry) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        files[path] = dict(size=entry.file_size, sha256=digest, executable=bool(mode & 0o111))
+    return files
+
+
+def _delta_payloads(archive, doc, files):
+    """Check the files and stream sizes available locally. Applying a patch still requires its old tree."""
+    members = {"delta-manifest.json"}
+    paths = [entry["path"] for entry in doc["entries"]]
+    for name in paths + doc["deleted"]:
+        _program_name(name)
+    install._unique(paths + doc["deleted"])
+    require(set(paths) == files.keys(), "delta is missing a target file")
+    for row in doc["entries"]:
+        target = files[row["path"]]
+        mode = 0o755 if target["executable"] else 0o644
+        require(install.encode(row.get("mode", mode)) == install.encode(mode), "wrong delta permissions")
+        expected = {"path", "op"} | ({"mode"} if "mode" in row else set())
+        op = row["op"]
+        if op in ("copy", "replace"):
+            expected |= {"size", "sha256"}
+            require(type(row["size"]) is int and row["size"] == target["size"]
+                     and row["sha256"] == target["sha256"], "delta file differs from ZIP")
+            if op == "replace":
+                expected.add("blob_id")
+                require(re.fullmatch(r"0|[1-9][0-9]*", row["blob_id"]), "invalid delta blob ID")
+                name = "blobs/" + row["blob_id"]
+                with archive.open(name) as data:
+                    install._stream(data, target)
+                members.add(name)
+        elif op == "patch":
+            expected |= {"patch_id", "base_sha256", "target_size", "target_sha256"}
+            require(type(row["target_size"]) is int and row["target_size"] == target["size"]
+                     and row["target_sha256"] == target["sha256"] and tasks.digest(row["base_sha256"])
+                     and re.fullmatch(r"0|[1-9][0-9]*", row["patch_id"]), "invalid delta patch")
+            prefix = "patches/" + row["patch_id"] + "."
+            members.update(prefix + suffix for suffix in ("ctrl", "diff", "extra"))
+            extra, diff = 0, 0
+            with archive.open(prefix + "ctrl") as controls:
+                while chunk := controls.read(1 << 20):
+                    require(len(chunk) % 16 == 0, "truncated delta controls")
+                    for raw, add, _ in struct.iter_unpack("<IIq", chunk):
+                        extra += raw
+                        diff += add
+            require(extra == archive.getinfo(prefix + "extra").file_size
+                     and diff == archive.getinfo(prefix + "diff").file_size
+                     and extra + diff == target["size"], "wrong delta patch sizes")
+        else:
+            raise Mismatch("unexpected delta operation")
+        require(row.keys() == expected, "unexpected delta fields")
+    require(members == set(archive.namelist()), "unexpected delta payload")
+
+
+def check_delta_target(path, row, version, files):
+    role = row["platform"].replace("x86_64", "x64") + "-zip"
+    require(row["target_tree_sha256"] == install._tree(files), "delta targets another program tree")
+    with install._open(path, install.MAX_PACKAGE) as source, zipfile.ZipFile(source) as archive:
+        name = "delta-manifest.json"
+        members = archive.infolist()
+        require(len(members) <= install.MAX_FILES and archive.namelist().count(name) == 1
+                 and all(m.orig_filename == m.filename and not m.flag_bits & 1
+                         and stat.S_IFMT(m.external_attr >> 16) in (0, stat.S_IFREG) for m in members)
+                 and archive.getinfo(name).file_size <= install.MAX_INPUT
+                 and sum(m.file_size for m in members) <= install.MAX_PACKAGE, "invalid delta ZIP")
+        install._unique(archive.namelist())
+        doc = _json(archive.read(name))
+        form = "windows-zip" if role.startswith("windows") else "macos-app"
+        target = install.identity(row["platform"], form, "stable")
+        require(doc.keys() == {"schema", "platform", "from_version", "to_version", "root_dir", "entries", "deleted"}
+                 and type(doc.get("schema")) is int and doc["schema"] == 1
+                 and doc.get("from_version") == row["from_version"] and doc.get("to_version") == version
+                 and doc.get("root_dir") == target["root"] and doc.get("platform") == row["platform"]
+                 and isinstance(doc.get("entries"), list) and isinstance(doc.get("deleted"), list),
+                 "delta identity mismatch")
+        _delta_payloads(archive, doc, files)
+        canonical = runpy.run_path(str(Path(__file__).with_name("build-delta.py")))["canonical_tree_sha256"]
+        require(canonical(doc["entries"]) == row["target_tree_sha256"], "wrong delta target digest")
+        require(archive.testzip() is None, "invalid delta ZIP contents")
+
+
+def check_update_fields(raw, source, folder):
     """Compare the signed schema-1 assets to actual files. The host owns feed decoding."""
     doc = _json(raw)
     files = source["files"]
@@ -193,6 +312,21 @@ def check_update_fields(raw, source):
                 require(item.keys() == {"name", "url", "size", "sha256"}, "unexpected update asset field")
             else:
                 check_delta(item, source["version"], packages, seen)
+                expected = {key: value for key, value in row.items() if key != "role"}
+                require(install.encode(item) == install.encode(dict(expected, name=name)),
+                        "update delta differs from the independent inventory")
+                platform = item["platform"]
+                form = "windows-zip" if platform.startswith("windows") else "macos-app"
+                prefix = install.identity(platform, form, "stable")["root"] + "/"
+                role = platform.replace("x86_64", "x64") + "-zip"
+                try:
+                    with install._open(folder / packages[role]["name"], install.MAX_PACKAGE) as file:
+                        with zipfile.ZipFile(file) as archive:
+                            records = program_files(archive, prefix)
+                    check_delta_target(folder / name, item, source["version"], records)
+                except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError,
+                        EOFError, zipfile.BadZipFile, zlib.error) as error:
+                    raise Mismatch("delta payload or matching update ZIP is inconsistent") from error
 
 
 def _inventory(delivery, receipt, identity):
@@ -210,7 +344,7 @@ def _inventory(delivery, receipt, identity):
     for name, row in files.items():
         install._check_name(name)
         require("/" not in name and isinstance(row, dict)
-                and row.keys() == {"role", "url", "sha256", "size"}, "unexpected delivery file record")
+                and file_fields(row), "unexpected delivery file record")
         role, url = row["role"], row["url"]
         require(isinstance(role, str) and role in SINGLE | MATERIALS | components | {"delta"},
                 "unknown or disabled delivery role")
@@ -419,7 +553,7 @@ def _compare(folder, locale, identity, delivery, official, keys, openssl):
     require(release.sign.verify_manifest_signature(signed["manifest"], signed["signature"], keys, openssl),
             "Next manifest signature mismatch")
     try:
-        check_update_fields(signed["manifest"], delivery)
+        check_update_fields(signed["manifest"], delivery, folder)
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise Mismatch("signed update fields disagree with verified downloads") from error
     return before, sha256(raw).hexdigest()

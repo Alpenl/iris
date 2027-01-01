@@ -631,6 +631,13 @@ class NextCandidateGateTests(unittest.TestCase):
         # and verify through site_delivery.package_files (works on shallow checkouts too).
         packages_dir = candidate.export_desktop_packages(self.stage, doc, self.root / "seven-packages-standalone")
         inv_obj = candidate.to_redelivery_inventory(doc)
+        delivery = inv_obj["redelivery"]
+        feed = dict(schema=1, tag=TAG, html_url=f"https://github.com/{REPO}/releases/tag/{TAG}",
+                    version=VERSION, assets=list(doc["artifacts"].values()), deltas=doc["deltas"])
+        redelivery.check_update_fields(json.dumps(feed).encode(), delivery, self.stage)
+        feed["deltas"] = [dict(doc["deltas"][0], target_tree_sha256="f" * 64)]
+        with self.assertRaisesRegex(ValueError, "independent inventory"):
+            redelivery.check_update_fields(json.dumps(feed).encode(), delivery, self.stage)
         inv_path = self.root / "standalone-inventory.json"
         inv_bytes = (json.dumps(inv_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
         inv_path.write_bytes(inv_bytes)
