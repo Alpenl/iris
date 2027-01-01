@@ -330,6 +330,7 @@ class GitChangesTests(unittest.TestCase):
             ("scripts/release/next_install_layout.py", REBUILD),
             ("scripts/release/next_install.py", REBUILD),
             ("tests/probes/webdav_viewer/source.rs", REBUILD),
+            ("tests/probes/photo_tiles/panorama.rs", REBUILD),
             ("tests/fixtures/sdk/0.0.9/en.md", REBUILD),
         )
         for index, (path, expected) in enumerate(cases):

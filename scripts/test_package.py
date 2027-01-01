@@ -1558,6 +1558,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                          "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
                          "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                          "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
+                         "tests/probes/photo_tiles/panorama.rs",
                          "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/0.0.9/bindings.d.ts",
                          "tests/fixtures/sdk/0.0.10/viewer_read.json", "tests/fixtures/sdk/0.0.10/viewer_display.json",
                          "tests/fixtures/sdk/0.0.10/viewer_input.json", "tests/fixtures/sdk/0.0.10/bindings.d.ts",

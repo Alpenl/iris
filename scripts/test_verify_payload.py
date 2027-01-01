@@ -743,6 +743,7 @@ class VerifyPayload(unittest.TestCase):
             "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
             "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
             "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
+            "tests/probes/photo_tiles/panorama.rs",
             "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/probes/pdf_component/fixture.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
             "tests/fixtures/sdk/0.0.3/plugin.json",
             "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
