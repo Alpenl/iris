@@ -20,6 +20,16 @@ mod photo;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+fn read_slider(
+    window: &Window,
+    id: &'static str,
+    title: &'static str,
+    value: f64,
+    maximum: f64,
+) -> Result<bool> {
+    macos_input::slider(window, id, title, Slider::Read { value, maximum })
+}
+
 fn orientation([r, g, b]: [u8; 3], [r2, g2, b2]: [u8; 3]) {
     println!("iris-probe: orientation {r} {g} {b} {r2} {g2} {b2}");
 }
@@ -272,23 +282,15 @@ impl Probe {
                     && state.position.abs_diff(Duration::from_secs(3))
                         <= Duration::from_millis(45) =>
             {
-                if !macos_input::slider(
-                    window,
-                    "volume",
-                    "音量",
-                    Slider::Read {
-                        value: 37.,
-                        maximum: 100.,
-                    },
-                )? || !macos_input::slider(
-                    window,
-                    "position",
-                    "播放进度",
-                    Slider::Read {
-                        value: state.position.as_secs_f64(),
-                        maximum: 10.,
-                    },
-                )? {
+                if !read_slider(window, "volume", "音量", 37., 100.)?
+                    || !read_slider(
+                        window,
+                        "position",
+                        "播放进度",
+                        state.position.as_secs_f64(),
+                        10.,
+                    )?
+                {
                     window.refresh();
                     return Ok(false);
                 }
@@ -303,14 +305,12 @@ impl Probe {
                     <= Duration::from_millis(45)
                     && phase == Phase::Paused =>
             {
-                if !macos_input::slider(
+                if !read_slider(
                     window,
                     "position",
                     "播放进度",
-                    Slider::Read {
-                        value: state.position.as_secs_f64(),
-                        maximum: 10.,
-                    },
+                    state.position.as_secs_f64(),
+                    10.,
                 )? {
                     window.refresh();
                     return Ok(false);
@@ -400,15 +400,7 @@ impl Probe {
                 {
                     return Err("missing native transport status");
                 }
-                if !macos_input::slider(
-                    window,
-                    "volume",
-                    "音量",
-                    Slider::Read {
-                        value: 37.,
-                        maximum: 100.,
-                    },
-                )? {
+                if !read_slider(window, "volume", "音量", 37., 100.)? {
                     return Err("native volume missing");
                 }
                 println!("iris-probe: audio 2/2 speed 120 volume 37 seek +5");
@@ -604,15 +596,7 @@ impl Probe {
             }
             Stage::ReplayButton if macos_probe::inspect(window, "transport", Some("重新播放"))? =>
             {
-                if !macos_input::slider(
-                    window,
-                    "position",
-                    "播放进度",
-                    Slider::Read {
-                        value: 10.,
-                        maximum: 10.,
-                    },
-                )? {
+                if !read_slider(window, "position", "播放进度", 10., 10.)? {
                     return Err("native position missing");
                 }
                 println!("iris-probe: ended progress 100");

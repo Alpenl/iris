@@ -1,8 +1,8 @@
 //! macOS PDFKit + CoreGraphics offline renderer with strict resource limits
 //! and pre-READY sandbox self-verification. Never touches user files or network.
 use crate::protocol::{
-    FAILED, Frame, MAX_CHUNK, MAX_INPUT_BYTES, MAX_PAGES, PAGE_NUMBER, PASSWORD, SIZE,
-    scaled_dimensions, verify_sandbox_denials,
+    FAILED, Frame, MAX_CHUNK, MAX_INPUT_BYTES, PASSWORD, SIZE, bgra_stride_and_len,
+    check_page_bounds, scaled_dimensions, verify_sandbox_denials,
 };
 use std::{
     ffi::{c_char, c_void},
@@ -110,10 +110,12 @@ impl Drop for Owned {
     }
 }
 
+fn non_null(object: Object) -> Result<Object, u8> {
+    (!object.is_null()).then_some(object).ok_or(FAILED)
+}
+
 fn owned(object: Object, release: unsafe extern "C" fn(Object)) -> Result<Owned, u8> {
-    (!object.is_null())
-        .then_some(Owned(object, release))
-        .ok_or(FAILED)
+    non_null(object).map(|ptr| Owned(ptr, release))
 }
 
 pub struct Backend;
@@ -163,37 +165,26 @@ impl Backend {
                 CFRelease,
             )?;
             let class = (&raw const PDF_DOCUMENT).cast_mut().cast();
-            let raw = message!(class, c"alloc", Object);
-            if raw.is_null() {
-                return Err(FAILED);
-            }
+            let raw = non_null(message!(class, c"alloc", Object))?;
             let document = owned(
                 message!(raw, c"initWithData:", Object, Object => data.0),
                 objc_release,
             )?;
-            let reference = message!(document.0, c"documentRef", Object);
-            if reference.is_null() {
-                return Err(FAILED);
-            }
+            let reference = non_null(message!(document.0, c"documentRef", Object))?;
             if CGPDFDocumentIsEncrypted(reference) {
                 return Err(PASSWORD);
             }
             let count = CGPDFDocumentGetNumberOfPages(reference);
-            if !(1..=MAX_PAGES as usize).contains(&count) {
-                return Err(SIZE);
-            }
-            if number as usize > count {
-                return Err(PAGE_NUMBER);
-            }
-            let page =
-                message!(document.0, c"pageAtIndex:", Object, usize => (number - 1) as usize);
-            if page.is_null() {
-                return Err(FAILED);
-            }
-            let page_ref = message!(page, c"pageRef", Object);
-            if page_ref.is_null() {
-                return Err(FAILED);
-            }
+            let count_u32 = i64::try_from(count)
+                .map_err(|_| SIZE)
+                .and_then(|c| check_page_bounds(c, number))?;
+            let page = non_null(message!(
+                document.0,
+                c"pageAtIndex:",
+                Object,
+                usize => (number - 1) as usize
+            ))?;
+            let page_ref = non_null(message!(page, c"pageRef", Object))?;
             let (width, height, bgra) = raster(page_ref)?;
             let text = if CGPDFDocumentAllowsCopying(reference) {
                 text_layer(page)
@@ -201,7 +192,7 @@ impl Backend {
                 Vec::new()
             };
             Ok(Frame {
-                count: count as u32,
+                count: count_u32,
                 width,
                 height,
                 bgra,
@@ -283,8 +274,7 @@ unsafe fn raster(page: Object) -> Result<(u32, u32, Vec<u8>), u8> {
         {
             return Err(FAILED);
         }
-        let stride = (width as usize).checked_mul(4).ok_or(FAILED)?;
-        let len = stride.checked_mul(height as usize).ok_or(FAILED)?;
+        let (stride, len) = bgra_stride_and_len(width, height)?;
         let mut bgra = vec![255; len];
         let space = owned(CGColorSpaceCreateDeviceRGB(), CGColorSpaceRelease)?;
         let ctx = owned(

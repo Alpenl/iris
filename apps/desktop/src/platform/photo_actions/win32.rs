@@ -87,86 +87,77 @@ struct RecycleOnlySink {
     receipt: Recycle,
 }
 
+impl RecycleOnlySink {
+    fn abort(&self) -> Result<()> {
+        self.receipt.refuse();
+        Err(Error::from(E_ABORT))
+    }
+}
+
 #[allow(non_snake_case)]
 impl IFileOperationProgressSink_Impl for RecycleOnlySink_Impl {
     fn StartOperations(&self) -> Result<()> {
         Ok(())
     }
-
     fn FinishOperations(&self, result: HRESULT) -> Result<()> {
         if result.is_err() {
             self.receipt.refuse();
         }
         Ok(())
     }
-
-    fn PreRenameItem(
-        &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-    ) -> Result<()> {
-        self.receipt.refuse();
-        Err(Error::from(E_ABORT))
+    fn PreRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> {
+        self.abort()
     }
-
     fn PostRenameItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-        _hrrename: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
     ) -> Result<()> {
         Ok(())
     }
-
     fn PreMoveItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
     ) -> Result<()> {
-        self.receipt.refuse();
-        Err(Error::from(E_ABORT))
+        self.abort()
     }
-
     fn PostMoveItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-        _hrmove: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
     ) -> Result<()> {
         Ok(())
     }
-
     fn PreCopyItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
     ) -> Result<()> {
-        self.receipt.refuse();
-        Err(Error::from(E_ABORT))
+        self.abort()
     }
-
     fn PostCopyItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-        _hrcopy: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
     ) -> Result<()> {
         Ok(())
     }
-
     fn PreDeleteItem(&self, dwflags: u32, item: Ref<'_, IShellItem>) -> Result<()> {
         let recycle = dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
         if !self.receipt.begin(recycle, || {
@@ -177,11 +168,10 @@ impl IFileOperationProgressSink_Impl for RecycleOnlySink_Impl {
         }
         Ok(())
     }
-
     fn PostDeleteItem(
         &self,
-        _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        _: u32,
+        _: Ref<'_, IShellItem>,
         hrdelete: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
@@ -189,42 +179,30 @@ impl IFileOperationProgressSink_Impl for RecycleOnlySink_Impl {
             .result(hrdelete.is_ok(), psinewlycreated.is_some());
         Ok(())
     }
-
-    fn PreNewItem(
-        &self,
-        _dwflags: u32,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-    ) -> Result<()> {
-        self.receipt.refuse();
-        Err(Error::from(E_ABORT))
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> {
+        self.abort()
     }
-
     fn PostNewItem(
         &self,
-        _dwflags: u32,
-        _psidestinationfolder: Ref<'_, IShellItem>,
-        _psznewname: &PCWSTR,
-        _psztemplatename: &PCWSTR,
-        _dwfileattributes: u32,
-        _hrnew: HRESULT,
-        _psinewitem: Ref<'_, IShellItem>,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
     ) -> Result<()> {
         Ok(())
     }
-
-    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> Result<()> {
+    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
         Ok(())
     }
-
     fn ResetTimer(&self) -> Result<()> {
         Ok(())
     }
-
     fn PauseTimer(&self) -> Result<()> {
         Ok(())
     }
-
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }

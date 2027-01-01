@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use super::delta::{
     DeltaReconstructExpectation, apply_unix_mode, check_no_file_or_symlink_ancestors,
-    compute_dir_canonical_tree_sha256, ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode,
-    read_chunk_cancellable, reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path,
-    validate_symlink_chains,
+    compute_dir_canonical_tree_sha256, create_validated_symlink, ensure_no_symlink_ancestors,
+    fold_rel_path_key, hash_regular_file_bounded, hex_encode, read_chunk_cancellable,
+    reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
 };
 use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
 #[cfg(target_os = "windows")]
@@ -308,32 +308,23 @@ pub fn inspect_current_install_target() -> InstallTargetKind {
 }
 
 pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
+    let unsupported = |reason| InstallTargetKind::Unsupported { reason };
     if cfg!(target_os = "macos") {
         let Some(bundle) = iris_base::fs_util::enclosing_macos_app_bundle(exe) else {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::NotMacAppBundle,
-            };
+            return unsupported(FallbackReason::NotMacAppBundle);
         };
         let bundle_str = bundle.to_string_lossy();
         if bundle_str.starts_with("/Volumes/") {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::MacReadOnlyDiskImage,
-            };
+            return unsupported(FallbackReason::MacReadOnlyDiskImage);
         }
         if bundle_str.contains("/AppTranslocation/") {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::MacAppTranslocation,
-            };
+            return unsupported(FallbackReason::MacAppTranslocation);
         }
         let Some(parent) = bundle.parent() else {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::CannotResolveInstallDir,
-            };
+            return unsupported(FallbackReason::CannotResolveInstallDir);
         };
         if !probe_dir_writable(parent) {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::InstallDirNotWritable,
-            };
+            return unsupported(FallbackReason::InstallDirNotWritable);
         }
         return InstallTargetKind::MacAppBundle {
             app_bundle: bundle.to_path_buf(),
@@ -342,9 +333,7 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
 
     if cfg!(target_os = "windows") {
         let Some(app_dir) = exe.parent().map(Path::to_path_buf) else {
-            return InstallTargetKind::Unsupported {
-                reason: FallbackReason::CannotResolveInstallDir,
-            };
+            return unsupported(FallbackReason::CannotResolveInstallDir);
         };
         if app_dir.join("unins000.exe").is_file() || app_dir.join("unins001.exe").is_file() {
             return InstallTargetKind::WindowsInnoInstaller {
@@ -358,14 +347,10 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
                 exe_path: exe.to_path_buf(),
             };
         }
-        return InstallTargetKind::Unsupported {
-            reason: FallbackReason::InstallDirNotWritable,
-        };
+        return unsupported(FallbackReason::InstallDirNotWritable);
     }
 
-    InstallTargetKind::Unsupported {
-        reason: FallbackReason::UnsupportedPlatform,
-    }
+    unsupported(FallbackReason::UnsupportedPlatform)
 }
 
 fn remove_staged_helper_if_regular(path: &Path, name: &str) {
@@ -937,32 +922,30 @@ fn stream_download_verified_once(
     Ok(())
 }
 
-fn verify_pe_executable_magic(path: &Path) -> Result<()> {
-    let mut f = open_regular_nofollow(path).context("failed to open Windows installer")?;
-    let mut magic = [0u8; 2];
+fn read_regular_header<const N: usize>(path: &Path, label: &str) -> Result<(File, [u8; N])> {
+    let mut f = open_regular_nofollow(path).with_context(|| format!("failed to open {label}"))?;
+    let mut magic = [0u8; N];
     f.read_exact(&mut magic)
-        .context("failed to read Windows executable header")?;
-    if &magic != b"MZ" {
-        return Err(invalid_archive(
-            "downloaded Windows updater lacks valid PE (MZ) header",
-        ));
-    }
-    Ok(())
+        .with_context(|| format!("failed to read {label} header"))?;
+    Ok((f, magic))
+}
+
+fn verify_pe_executable_magic(path: &Path) -> Result<()> {
+    let (_, magic) = read_regular_header::<2>(path, "Windows executable")?;
+    (&magic == b"MZ")
+        .then_some(())
+        .ok_or_else(|| invalid_archive("downloaded Windows updater lacks valid PE (MZ) header"))
 }
 
 fn verify_macho_executable(path: &Path) -> Result<()> {
-    let mut f = open_regular_nofollow(path).context("failed to open macOS executable")?;
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic)
-        .context("failed to read macOS Mach-O header")?;
-    let valid = matches!(
+    let (f, magic) = read_regular_header::<4>(path, "macOS executable")?;
+    if !matches!(
         magic,
         [0xCF, 0xFA, 0xED, 0xFE]
             | [0xFE, 0xED, 0xFA, 0xCF]
             | [0xCA, 0xFE, 0xBA, 0xBE]
             | [0xBE, 0xBA, 0xFE, 0xCA]
-    );
-    if !valid {
+    ) {
         return Err(invalid_archive(
             "updated macOS binary is not a valid Mach-O executable",
         ));
@@ -970,11 +953,12 @@ fn verify_macho_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Check mode on the already-opened nofollow descriptor (zero TOCTOU).
         if f.metadata()?.permissions().mode() & 0o111 == 0 {
             return Err(invalid_archive("macOS update binary is not executable"));
         }
     }
+    #[cfg(not(unix))]
+    let _ = f;
     Ok(())
 }
 
@@ -1165,23 +1149,9 @@ fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
 }
 
 fn verify_file_sha256_bounded(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<()> {
-    let mut file = open_regular_nofollow(path).context("failed to open staged update file")?;
-    let mut hasher = ShaContext::new(&SHA256);
-    let mut total = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
-    let never = CancelToken::new();
-    loop {
-        let n = read_chunk_cancellable(&mut file, &mut buf, &never)?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > max_bytes {
-            return Err(StageError::ArchiveTooLarge.into());
-        }
-        hasher.update(&buf[..n]);
-    }
-    let actual = hex_encode(hasher.finish().as_ref());
+    let mut buf = [0u8; 64 * 1024];
+    let (_, actual) = hash_regular_file_bounded(path, max_bytes, &mut buf, &CancelToken::new())
+        .context("failed to verify staged update file")?;
     if actual != expected_sha256 {
         return Err(StageError::Sha256Mismatch {
             expected: expected_sha256.to_owned(),
@@ -1312,31 +1282,20 @@ impl StagedUpdate {
     /// Run on a background executor immediately before either a manual reveal
     /// or an automatic replacement. The swap helper still verifies its copy.
     pub fn verify_for_handoff(&self) -> Result<(), (UpdaterErrorKind, String)> {
-        let result = match self.kind {
-            TargetAssetKind::MacAppZip => {
-                verify_cached_macos_bundle(&self.staging_dir, &self.payload_path)
+        let result = (|| {
+            if self.kind == TargetAssetKind::MacAppZip {
+                return verify_cached_macos_bundle(&self.staging_dir, &self.payload_path);
             }
-            TargetAssetKind::WindowsSetupExe | TargetAssetKind::WindowsPortableZip => {
-                verify_cached_windows_payload(
-                    self.kind,
-                    &self.staging_dir,
-                    &self.payload_path,
-                    &self.payload_sha256,
-                )
+            if self.kind == TargetAssetKind::WindowsDirDelta {
+                verify_delta_delete_list_file(&self.staging_dir, &self.deleted_rel_paths)?;
             }
-            TargetAssetKind::WindowsDirDelta => {
-                verify_delta_delete_list_file(&self.staging_dir, &self.deleted_rel_paths).and_then(
-                    |()| {
-                        verify_cached_windows_payload(
-                            self.kind,
-                            &self.staging_dir,
-                            &self.payload_path,
-                            &self.payload_sha256,
-                        )
-                    },
-                )
-            }
-        };
+            verify_cached_windows_payload(
+                self.kind,
+                &self.staging_dir,
+                &self.payload_path,
+                &self.payload_sha256,
+            )
+        })();
         result.map_err(|err| (classify_download_error(&err), err.to_string()))
     }
 }
@@ -1359,21 +1318,7 @@ fn stage_windows_portable_zip(
 
 #[cfg(test)]
 pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
-    extract_zip_pure_rust_with_root(archive_path, extract_dir, false)
-}
-
-#[cfg(test)]
-fn extract_zip_pure_rust_with_root(
-    archive_path: &Path,
-    extract_dir: &Path,
-    require_mac_app_root: bool,
-) -> Result<()> {
-    extract_zip_pure_rust_with_root_cancel(
-        archive_path,
-        extract_dir,
-        require_mac_app_root,
-        &CancelToken::new(),
-    )
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, &CancelToken::new())
 }
 
 fn extract_zip_pure_rust_with_root_cancel(
@@ -1442,31 +1387,8 @@ fn extract_zip_pure_rust_with_root_cancel(
         if cancel.is_cancelled() {
             return Err(StageError::Cancelled.into());
         }
-        if rel.starts_with("__MACOSX") {
-            continue;
-        }
-        ensure_no_symlink_ancestors(extract_dir, &rel)?;
-        let dest = extract_dir.join(&rel);
-        if fs::symlink_metadata(&dest).is_ok() {
-            return Err(invalid_archive(format!(
-                "ZIP symlink destination already exists: {}",
-                rel.display()
-            )));
-        }
-        #[cfg(unix)]
-        {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            std::os::unix::fs::symlink(target_rel, &dest)?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = target_rel;
-            return Err(invalid_archive(format!(
-                "ZIP symlink entry not supported on this platform: {}",
-                rel.display()
-            )));
+        if !rel.starts_with("__MACOSX") {
+            create_validated_symlink(extract_dir, &rel, &target_rel, &rel.display().to_string())?;
         }
     }
     Ok(())
@@ -1646,12 +1568,10 @@ fn sweep_stale_staged_helpers(updates_root: &Path) {
 #[cfg(target_os = "windows")]
 fn stage_windows_swap_helper(app_dir: &Path, updates_root: &Path) -> Result<PathBuf> {
     let source = app_dir.join(WINDOWS_SWAP_HELPER_EXE);
-    let mut src_file = open_regular_nofollow(&source)
-        .with_context(|| format!("missing or unsafe Windows swap helper {}", source.display()))?;
-    let mut magic = [0u8; 2];
-    src_file
-        .read_exact(&mut magic)
-        .map_err(|_| StageError::InvalidArchive("Windows swap helper is truncated".into()))?;
+    let (mut src_file, magic) =
+        read_regular_header::<2>(&source, "Windows swap helper").map_err(|_| {
+            StageError::InvalidArchive("Windows swap helper is missing or truncated".into())
+        })?;
     if &magic != b"MZ" {
         return Err(invalid_archive(
             "Windows swap helper is not a valid PE executable",
@@ -1664,12 +1584,11 @@ fn stage_windows_swap_helper(app_dir: &Path, updates_root: &Path) -> Result<Path
         )
     })?;
     sweep_stale_staged_helpers(updates_root);
-    let staged_name = format!(
+    let dest = updates_root.join(format!(
         "{WINDOWS_HELPER_STAGE_PREFIX}{}-{}.exe",
         std::process::id(),
         random_nonce_hex()
-    );
-    let dest = updates_root.join(staged_name);
+    ));
     let mut dst_file = create_new_regular_file(&dest).with_context(|| {
         format!(
             "failed to create staged Windows swap helper {}",
@@ -2080,6 +1999,23 @@ mod tests {
         std::fs::write(dir.join("ready.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
     }
 
+    fn staged_update(
+        kind: super::TargetAssetKind,
+        staging_dir: &Path,
+        payload_path: &Path,
+        payload_sha256: &str,
+    ) -> super::StagedUpdate {
+        super::StagedUpdate {
+            version: "1.0.0".into(),
+            kind,
+            staging_dir: staging_dir.to_path_buf(),
+            payload_path: payload_path.to_path_buf(),
+            payload_sha256: payload_sha256.into(),
+            used_delta: false,
+            deleted_rel_paths: Vec::new(),
+        }
+    }
+
     #[test]
     fn ready_marker_rejects_traversal_payload_and_unsafe_delete_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2088,25 +2024,17 @@ mod tests {
         let sha = "a".repeat(64);
         std::fs::write(tmp.path().join("iris-outside-probe"), b"x").unwrap();
 
+        let mac_kind = super::TargetAssetKind::MacAppZip;
         write_marker(
             &dir,
             &sha,
             &sha,
-            super::TargetAssetKind::MacAppZip,
+            mac_kind,
             "../iris-outside-probe",
             false,
             &[],
         );
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &sha,
-                super::TargetAssetKind::MacAppZip,
-                false
-            )
-            .is_none()
-        );
+        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &sha, mac_kind, false).is_none());
 
         let payload_dir = dir.join("extracted/Iris");
         std::fs::create_dir_all(&payload_dir).unwrap();
@@ -2114,6 +2042,7 @@ mod tests {
         let tree_sha = super::compute_dir_canonical_tree_sha256(&payload_dir).unwrap();
 
         let kind = super::TargetAssetKind::WindowsDirDelta;
+        let check_delta = || super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true);
         write_marker(
             &dir,
             &tree_sha,
@@ -2123,7 +2052,7 @@ mod tests {
             true,
             &["../../etc/passwd"],
         );
-        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
+        assert!(check_delta().is_none());
 
         write_marker(
             &dir,
@@ -2134,18 +2063,16 @@ mod tests {
             true,
             &["old.dll"],
         );
-        // Missing delete-list.txt must invalidate the WindowsDirDelta cache hit.
-        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
+        assert!(check_delta().is_none());
         std::fs::write(dir.join("delete-list.txt"), "old.dll\n").unwrap();
-        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_some());
+        assert!(check_delta().is_some());
 
-        // Old schema missing payload_sha256 must fail closed as a cache miss.
         let legacy = serde_json::json!({
             "version": "1.0.0", "sha256": tree_sha, "kind": "windows_dir_delta",
             "payload_rel": "extracted/Iris", "used_delta": true, "deleted_rel_paths": ["old.dll"]
         });
         std::fs::write(dir.join("ready.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
+        assert!(check_delta().is_none());
     }
 
     #[test]
@@ -2153,7 +2080,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
 
-        // 1. WindowsSetupExe: valid PE + matching SHA-256 passes; tampered file fails both gates.
         let setup_bytes = b"MZ-installer-payload";
         let setup_name = "Iris-1.0.0-windows-x86_64-setup.exe";
         let setup_path = dir.join(setup_name);
@@ -2172,15 +2098,7 @@ mod tests {
         assert!(
             super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_some()
         );
-        let staged_setup = super::StagedUpdate {
-            version: "1.0.0".into(),
-            kind: setup_kind,
-            staging_dir: dir.to_path_buf(),
-            payload_path: setup_path.clone(),
-            payload_sha256: setup_sha.clone(),
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
+        let staged_setup = staged_update(setup_kind, dir, &setup_path, &setup_sha);
         assert!(staged_setup.verify_for_handoff().is_ok());
 
         std::fs::write(&setup_path, b"MZ-tampered-payload!").unwrap();
@@ -2192,7 +2110,6 @@ mod tests {
             super::UpdaterErrorKind::Sha256Mismatch
         );
 
-        // 2. WindowsPortableZip: valid extracted tree passes; tampered iris.exe fails both gates.
         let portable_dir = dir.join("extracted/Iris");
         std::fs::create_dir_all(&portable_dir).unwrap();
         std::fs::write(portable_dir.join("iris.exe"), b"MZ-portable").unwrap();
@@ -2210,15 +2127,7 @@ mod tests {
             &[],
         );
         assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_some());
-        let staged_portable = super::StagedUpdate {
-            version: "1.0.0".into(),
-            kind: pkind,
-            staging_dir: dir.to_path_buf(),
-            payload_path: portable_dir.clone(),
-            payload_sha256: tree_sha,
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
+        let staged_portable = staged_update(pkind, dir, &portable_dir, &tree_sha);
         assert!(staged_portable.verify_for_handoff().is_ok());
 
         std::fs::write(portable_dir.join("mpv-2.dll"), b"evil-dll!").unwrap();

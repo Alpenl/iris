@@ -75,24 +75,39 @@ impl Raster {
             if rotation == 0 && !mirrors.0 {
                 let y = if mirrors.1 { h - 1 - row } else { row };
                 let dest = &mut bgra[y * w * 4..(y + 1) * w * 4];
-                dest.copy_from_slice(line);
-                for pixel in dest.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
+                let (s8, s_rem) = line.as_chunks::<8>();
+                let (d8, d_rem) = dest.as_chunks_mut::<8>();
+                for (d, &s) in d8.iter_mut().zip(s8) {
+                    *d = (u64::from_le_bytes(s) | 0xFF00_0000_FF00_0000).to_le_bytes();
+                }
+                if let ([b0, b1, b2, _], [d0, d1, d2, d3]) = (s_rem, d_rem) {
+                    (*d0, *d1, *d2, *d3) = (*b0, *b1, *b2, 255);
                 }
                 continue;
             }
-            for (column, pixel) in line.as_chunks::<4>().0.iter().enumerate() {
+            let dst_px = bgra.as_chunks_mut::<4>().0;
+            // Hoist affine start index and stride step outside the per-column loop.
+            let map_pt = |col: usize| -> usize {
                 let (x, y) = match rotation {
-                    90 => (height - 1 - row, column),
-                    180 => (width - 1 - column, height - 1 - row),
-                    270 => (row, width - 1 - column),
-                    _ => (column, row),
+                    90 => (height - 1 - row, col),
+                    180 => (width - 1 - col, height - 1 - row),
+                    270 => (row, width - 1 - col),
+                    _ => (col, row),
                 };
                 let x = if mirrors.0 { w - 1 - x } else { x };
                 let y = if mirrors.1 { h - 1 - y } else { y };
-                let pos = (y * w + x) * 4;
-                bgra[pos..pos + 3].copy_from_slice(&pixel[..3]);
-                bgra[pos + 3] = 255;
+                y * w + x
+            };
+            let start = map_pt(0) as isize;
+            let step = if width > 1 {
+                map_pt(1) as isize - start
+            } else {
+                0
+            };
+            let mut idx = start;
+            for &pixel in line.as_chunks::<4>().0 {
+                dst_px[idx as usize] = [pixel[0], pixel[1], pixel[2], 255];
+                idx += step;
             }
         }
         Ok(Self {

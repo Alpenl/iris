@@ -2,7 +2,7 @@
 //! the process on every return path, including cancellation or bad output.
 use super::{
     ApprovedPdfHost,
-    channel::WorkerChannel,
+    channel::{StdoutPoll, WorkerChannel},
     process::WorkerProcess,
     record::{self, MAX_CHUNK, MAX_EDGE, MAX_PAGES, READY},
 };
@@ -163,13 +163,47 @@ impl Job<'_> {
         }
     }
 
+    fn finish_early_close(&mut self) -> Result<usize, Error> {
+        let _ = self.stream.shutdown_write();
+        self.wait()?;
+        Err(Error::InvalidResult)
+    }
+
     fn send(&mut self, mut data: &[u8]) -> Result<(), Error> {
         while !data.is_empty() {
-            let count = self.io(|stream| stream.write(data))?;
-            if count == 0 {
-                return Err(Error::Render);
+            self.check()?;
+            match self.stream.write(data) {
+                Ok(0) => {
+                    self.finish_early_close()?;
+                }
+                Ok(n) => data = &data[n..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    match self.stream.poll_stdout() {
+                        Ok(StdoutPoll::Empty) => continue,
+                        // Rogue output before request completion would deadlock both pipes.
+                        Ok(StdoutPoll::ReadyByte) => return Err(Error::InvalidResult),
+                        Ok(StdoutPoll::Eof) | Err(_) => {
+                            self.finish_early_close()?;
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) || matches!(error.raw_os_error(), Some(109 | 232 | 233)) =>
+                {
+                    self.finish_early_close()?;
+                }
+                Err(_) => return Err(Error::Render),
             }
-            data = &data[count..];
         }
         Ok(())
     }
@@ -348,28 +382,38 @@ mod tests {
             }
         }
 
-        let make_view = || {
-            let bytes = b"%PDF-1.7\nfault-test".to_vec();
+        fn assert_reaped(pid: u32) {
+            unsafe extern "C" {
+                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            }
+            assert_ne!(pid, 0);
+            let mut st = 0;
+            // WNOHANG = 1 -> already reaped -> -1 with ECHILD.
+            assert_eq!(unsafe { waitpid(pid as i32, &mut st, 1) }, -1);
+        }
+
+        let make_source = |profile: u64, bytes: Vec<u8>| {
             let size = bytes.len() as u64;
-            let src = ReadSource::from_bytes(
-                ResourceId {
-                    profile: 1,
-                    account: 0,
-                    source: 1,
-                    object: 1,
-                    revision: 1,
-                    representation: 0,
-                },
-                bytes.into(),
-            );
-            let grant = src
-                .grant(
-                    ReadPurpose::Open,
-                    0..size,
-                    Instant::now() + Duration::from_secs(60),
-                )
-                .unwrap();
-            (src, DocumentView::open(grant).unwrap())
+            let id = ResourceId {
+                profile,
+                account: 0,
+                source: 1,
+                object: 1,
+                revision: 1,
+                representation: 0,
+            };
+            (ReadSource::from_bytes(id, bytes.into()), size)
+        };
+        let open_view = |src: &ReadSource, size: u64| {
+            let exp = Instant::now() + Duration::from_secs(60);
+            DocumentView::open(src.grant(ReadPurpose::Open, 0..size, exp).unwrap()).unwrap()
+        };
+        let new_host = |script: &'static str| {
+            Arc::new(ShellFault {
+                script,
+                revoke: CancelToken::new(),
+                child_pid: AtomicU32::new(0),
+            })
         };
 
         for (script, expected) in [
@@ -389,24 +433,16 @@ mod tests {
                 Error::InvalidResult,
             ),
         ] {
-            let (_src, mut view) = make_view();
-            let host = Arc::new(ShellFault {
-                script,
-                revoke: CancelToken::new(),
-                child_pid: AtomicU32::new(0),
-            });
-            let backend = Backend::new(host.clone());
+            let (src, size) = make_source(1, b"%PDF-1.7\nfault-test".to_vec());
+            let mut view = open_view(&src, size);
+            let host = new_host(script);
             let req = view.request(PageTarget::First).unwrap();
-            let result = backend.render(&req);
-            assert_eq!(result.err(), Some(expected), "script: {script}");
-            let pid = host.child_pid.load(Ordering::Acquire);
-            assert_ne!(pid, 0);
-            unsafe extern "C" {
-                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-            }
-            let mut st = 0;
-            // WNOHANG = 1 -> already reaped -> -1 with ECHILD.
-            assert_eq!(unsafe { waitpid(pid as i32, &mut st, 1) }, -1);
+            assert_eq!(
+                Backend::new(host.clone()).render(&req).err(),
+                Some(expected),
+                "{script}"
+            );
+            assert_reaped(host.child_pid.load(Ordering::Acquire));
             assert!(view.page().is_none());
         }
 
@@ -415,13 +451,9 @@ mod tests {
             (true, Error::Read(ReadError::Revoked)),
             (false, Error::Render),
         ] {
-            let (src, mut view) = make_view();
-            let host = Arc::new(ShellFault {
-                script: "printf 'IRISPDF1'; cat >/dev/null; sleep 30",
-                revoke: CancelToken::new(),
-                child_pid: AtomicU32::new(0),
-            });
-            let backend = Backend::new(host.clone());
+            let (src, size) = make_source(1, b"%PDF-1.7\nfault-test".to_vec());
+            let mut view = open_view(&src, size);
+            let host = new_host("printf 'IRISPDF1'; cat >/dev/null; sleep 30");
             let req = view.request(PageTarget::First).unwrap();
             let started = Instant::now();
             std::thread::scope(|s| {
@@ -438,16 +470,43 @@ mod tests {
                         host.revoke.cancel();
                     }
                 });
-                assert_eq!(backend.render(&req).err(), Some(expected));
+                assert_eq!(
+                    Backend::new(host.clone()).render(&req).err(),
+                    Some(expected)
+                );
             });
             assert!(started.elapsed() < Duration::from_secs(3));
-            let pid = host.child_pid.load(Ordering::Acquire);
-            assert_ne!(pid, 0);
-            unsafe extern "C" {
-                fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-            }
-            let mut st = 0;
-            assert_eq!(unsafe { waitpid(pid as i32, &mut st, 1) }, -1);
+            assert_reaped(host.child_pid.load(Ordering::Acquire));
+        }
+
+        // Large request (> pipe buffer): early exit preserves exact exit classification
+        // despite BrokenPipe, and rogue stdout flood breaks pipe deadlock immediately.
+        let mut large_bytes = vec![b'%'; 2 * 1024 * 1024];
+        large_bytes[..9].copy_from_slice(b"%PDF-1.7\n");
+        let (large_src, large_len) = make_source(2, large_bytes);
+        for (script, expected) in [
+            ("printf 'IRISPDF1'; exit 4", Error::PageNumber),
+            ("printf 'IRISPDF1'; exit 3", Error::Password),
+            (
+                "printf 'IRISPDF1'; dd if=/dev/zero bs=65536 count=16 2>/dev/null",
+                Error::InvalidResult,
+            ),
+        ] {
+            let mut view = open_view(&large_src, large_len);
+            let host = new_host(script);
+            let req = view.request(PageTarget::First).unwrap();
+            let t0 = Instant::now();
+            assert_eq!(
+                Backend::new(host.clone()).render(&req).err(),
+                Some(expected),
+                "{script}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "deadlock: {:?}",
+                t0.elapsed()
+            );
+            assert_reaped(host.child_pid.load(Ordering::Acquire));
         }
     }
 }

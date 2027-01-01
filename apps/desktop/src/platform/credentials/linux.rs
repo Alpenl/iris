@@ -67,6 +67,20 @@ async fn proxy<'a>(
         .map_err(|_| VaultError::Unavailable)
 }
 
+async fn default_collection(conn: &Connection) -> Result<Proxy<'static>, VaultError> {
+    proxy(
+        conn,
+        SECRETS_BUS,
+        SECRETS_DEFAULT_COLLECTION,
+        SECRETS_COLLECTION_IFACE,
+    )
+    .await
+}
+
+async fn item_proxy<'a>(conn: &Connection, path: &'a str) -> Result<Proxy<'a>, VaultError> {
+    proxy(conn, SECRETS_BUS, path, SECRETS_ITEM_IFACE).await
+}
+
 async fn open_unlocked_session() -> Result<(Connection, OwnedObjectPath), VaultError> {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
         return Err(VaultError::Unavailable);
@@ -112,13 +126,7 @@ async fn open_unlocked_session() -> Result<(Connection, OwnedObjectPath), VaultE
         return Err(VaultError::Unavailable);
     }
 
-    let collection = proxy(
-        &conn,
-        SECRETS_BUS,
-        SECRETS_DEFAULT_COLLECTION,
-        SECRETS_COLLECTION_IFACE,
-    )
-    .await?;
+    let collection = default_collection(&conn).await?;
     let locked: bool = drive(&conn, collection.get_property("Locked"))
         .await
         .map_err(|_| VaultError::Unavailable)?;
@@ -177,100 +185,90 @@ async fn search_items(
         .map_err(|_| VaultError::Unavailable)
 }
 
-pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
+fn with_session<T, F, Fut>(op: F) -> Result<T, VaultError>
+where
+    F: FnOnce(Connection, OwnedObjectPath) -> Fut,
+    Fut: Future<Output = Result<T, VaultError>>,
+{
     block_on(async {
         let (conn, session_path) = open_unlocked_session().await?;
-        let outcome = async {
-            let collection = proxy(
-                &conn,
-                SECRETS_BUS,
-                SECRETS_DEFAULT_COLLECTION,
-                SECRETS_COLLECTION_IFACE,
-            )
-            .await?;
-            let mut attrs = Dict::new(&Signature::Str, &Signature::Str);
-            attrs
-                .append(Value::from("application"), Value::from(namespace))
-                .map_err(|_| VaultError::ChangedOrUnreadable)?;
-            attrs
-                .append(Value::from("slot"), Value::from(key))
-                .map_err(|_| VaultError::ChangedOrUnreadable)?;
-            let mut props: HashMap<&str, Value<'_>> = HashMap::new();
-            props.insert("org.freedesktop.Secret.Item.Label", Value::from(ITEM_LABEL));
-            props.insert("org.freedesktop.Secret.Item.Attributes", Value::Dict(attrs));
-            let secret: SecretTuple = (
-                session_path.clone(),
-                Vec::new(),
-                payload.to_vec(),
-                "application/octet-stream".to_owned(),
-            );
-            let (item_path, prompt_path): (OwnedObjectPath, OwnedObjectPath) =
-                drive(&conn, collection.call("CreateItem", &(props, secret, true)))
-                    .await
-                    .map_err(|_| VaultError::Unavailable)?;
-            if item_path.as_str() == "/" || prompt_path.as_str() != "/" {
-                return Err(VaultError::Unavailable);
-            }
-            Ok(())
-        }
-        .await;
+        let outcome = op(conn.clone(), session_path.clone()).await;
         close_session(&conn, &session_path).await;
         outcome
+    })
+}
+
+pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
+    with_session(|conn, session_path| async move {
+        let collection = default_collection(&conn).await?;
+        let mut attrs = Dict::new(&Signature::Str, &Signature::Str);
+        for (k, v) in [("application", namespace), ("slot", key)] {
+            attrs
+                .append(Value::from(k), Value::from(v))
+                .map_err(|_| VaultError::ChangedOrUnreadable)?;
+        }
+        let props = HashMap::from([
+            ("org.freedesktop.Secret.Item.Label", Value::from(ITEM_LABEL)),
+            ("org.freedesktop.Secret.Item.Attributes", Value::Dict(attrs)),
+        ]);
+        let secret: SecretTuple = (
+            session_path,
+            Vec::new(),
+            payload.to_vec(),
+            "application/octet-stream".to_owned(),
+        );
+        let (item_path, prompt_path): (OwnedObjectPath, OwnedObjectPath) =
+            drive(&conn, collection.call("CreateItem", &(props, secret, true)))
+                .await
+                .map_err(|_| VaultError::Unavailable)?;
+        if item_path.as_str() == "/" || prompt_path.as_str() != "/" {
+            return Err(VaultError::Unavailable);
+        }
+        Ok(())
     })
 }
 
 pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, VaultError> {
-    block_on(async {
-        let (conn, session_path) = open_unlocked_session().await?;
-        let outcome = async {
-            let items = search_items(&conn, namespace, key).await?;
-            let Some(item_path) = items.into_iter().next() else {
-                return Ok(None);
-            };
-            let item = proxy(&conn, SECRETS_BUS, item_path.as_str(), SECRETS_ITEM_IFACE).await?;
-            let locked: bool = drive(&conn, item.get_property("Locked"))
-                .await
-                .map_err(|_| VaultError::Unavailable)?;
-            if locked {
-                return Err(VaultError::Unavailable);
-            }
-            let (_sess, _params, value, _content_type): SecretTuple =
-                drive(&conn, item.call("GetSecret", &(&session_path,)))
-                    .await
-                    .map_err(|_| VaultError::Unavailable)?;
-            if value.is_empty() || value.len() > MAX_ENVELOPE_BYTES {
-                return Err(VaultError::ChangedOrUnreadable);
-            }
-            Ok(Some(value))
+    with_session(|conn, session_path| async move {
+        let Some(item_path) = search_items(&conn, namespace, key)
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let item = item_proxy(&conn, item_path.as_str()).await?;
+        let locked: bool = drive(&conn, item.get_property("Locked"))
+            .await
+            .map_err(|_| VaultError::Unavailable)?;
+        if locked {
+            return Err(VaultError::Unavailable);
         }
-        .await;
-        close_session(&conn, &session_path).await;
-        outcome
+        let (_, _, value, _): SecretTuple = drive(&conn, item.call("GetSecret", &(&session_path,)))
+            .await
+            .map_err(|_| VaultError::Unavailable)?;
+        if value.is_empty() || value.len() > MAX_ENVELOPE_BYTES {
+            return Err(VaultError::ChangedOrUnreadable);
+        }
+        Ok(Some(value))
     })
 }
 
 pub(super) fn delete_raw(namespace: &str, key: &str) -> Result<bool, VaultError> {
-    block_on(async {
-        let (conn, session_path) = open_unlocked_session().await?;
-        let outcome = async {
-            let items = search_items(&conn, namespace, key).await?;
-            if items.is_empty() {
-                return Ok(false);
-            }
-            for item_path in items {
-                let item =
-                    proxy(&conn, SECRETS_BUS, item_path.as_str(), SECRETS_ITEM_IFACE).await?;
-                let prompt: OwnedObjectPath = drive(&conn, item.call("Delete", &()))
-                    .await
-                    .map_err(|_| VaultError::Unavailable)?;
-                if prompt.as_str() != "/" {
-                    return Err(VaultError::Unavailable);
-                }
-            }
-            Ok(true)
+    with_session(|conn, _| async move {
+        let items = search_items(&conn, namespace, key).await?;
+        if items.is_empty() {
+            return Ok(false);
         }
-        .await;
-        close_session(&conn, &session_path).await;
-        outcome
+        for item_path in items {
+            let item = item_proxy(&conn, item_path.as_str()).await?;
+            let prompt: OwnedObjectPath = drive(&conn, item.call("Delete", &()))
+                .await
+                .map_err(|_| VaultError::Unavailable)?;
+            if prompt.as_str() != "/" {
+                return Err(VaultError::Unavailable);
+            }
+        }
+        Ok(true)
     })
 }

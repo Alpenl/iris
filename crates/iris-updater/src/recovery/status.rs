@@ -93,24 +93,21 @@ struct Layout {
 }
 
 fn layout() -> Result<Layout> {
-    match OS {
-        "windows" => Ok(Layout {
-            executable: "iris.exe",
-            compliance: "compliance",
-            suffix: "",
-        }),
-        "macos" => Ok(Layout {
-            executable: "Contents/MacOS/iris",
-            compliance: "Contents/Resources/compliance",
-            suffix: ".app",
-        }),
-        "linux" => Ok(Layout {
-            executable: "usr/bin/iris",
-            compliance: "usr/share/iris/compliance",
-            suffix: ".AppDir",
-        }),
-        _ => Err(Failure::Disabled),
-    }
+    let (executable, compliance, suffix) = match OS {
+        "windows" => ("iris.exe", "compliance", ""),
+        "macos" => (
+            "Contents/MacOS/iris",
+            "Contents/Resources/compliance",
+            ".app",
+        ),
+        "linux" => ("usr/bin/iris", "usr/share/iris/compliance", ".AppDir"),
+        _ => return Err(Failure::Disabled),
+    };
+    Ok(Layout {
+        executable,
+        compliance,
+        suffix,
+    })
 }
 
 const CHANNELS: [(&str, &str); 3] = [

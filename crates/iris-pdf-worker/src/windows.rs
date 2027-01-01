@@ -3,8 +3,8 @@
 //! `InMemoryRandomAccessStream` (zero temporary files) and verifies its own
 //! AppContainer kernel token BEFORE emitting READY or reading any PDF bytes.
 use crate::protocol::{
-    FAILED, Frame, MAX_EDGE, MAX_INPUT_BYTES, MAX_PAGES, PAGE_NUMBER, PASSWORD, SIZE,
-    scaled_dimensions,
+    FAILED, Frame, MAX_EDGE, MAX_INPUT_BYTES, PASSWORD, SIZE, bgra_stride_and_len,
+    check_page_bounds, scaled_dimensions,
 };
 use std::ffi::c_void;
 use windows::{
@@ -148,13 +148,7 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
     if doc.IsPasswordProtected().unwrap_or(false) {
         return Err(PASSWORD);
     }
-    let count = doc.PageCount().map_err(|_| 21)?;
-    if !(1..=MAX_PAGES).contains(&count) {
-        return Err(SIZE);
-    }
-    if number > count {
-        return Err(PAGE_NUMBER);
-    }
+    let count = check_page_bounds(i64::from(doc.PageCount().map_err(|_| 21)?), number)?;
     let page = doc.GetPage(number - 1).map_err(|_| 22)?;
     let size = page.Size().map_err(|_| 22)?;
     let (width, height) =
@@ -171,9 +165,9 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
             B: 255,
         })
         .map_err(|_| 23)?;
-    // Uncompressed BMP skips pointless zlib PNG encode+decode in memory.
-    let bmp_id = BitmapEncoder::BmpEncoderId().map_err(|_| 23)?;
-    options.SetBitmapEncoderId(bmp_id).map_err(|_| 23)?;
+    options
+        .SetBitmapEncoderId(BitmapEncoder::BmpEncoderId().map_err(|_| 23)?)
+        .map_err(|_| 23)?;
 
     let rendered = InMemoryRandomAccessStream::new().map_err(|_| 23)?;
     page.RenderWithOptionsToStreamAsync(&rendered, &options)
@@ -210,10 +204,7 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
         .map_err(|_| 24)?
         .as_slice()
         .to_vec();
-    let expected = (pixel_w as usize)
-        .checked_mul(pixel_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or(FAILED)?;
+    let (_, expected) = bgra_stride_and_len(pixel_w, pixel_h)?;
     if bgra.len() != expected {
         return Err(FAILED);
     }

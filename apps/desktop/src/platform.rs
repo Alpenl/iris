@@ -109,18 +109,8 @@ pub(crate) fn local_time() -> (u32, u32, u32) {
         unsafe extern "system" {
             fn GetLocalTime(lp_system_time: *mut SystemTime);
         }
-        let mut st = SystemTime {
-            year: 0,
-            month: 0,
-            day_of_week: 0,
-            day: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        };
-        // SAFETY: `GetLocalTime` is provided by kernel32 and writes a valid
-        // `SYSTEMTIME` value into the non-null stack buffer `st`.
+        // SAFETY: `SystemTime` is a plain integer `#[repr(C)]` struct populated by `GetLocalTime`.
+        let mut st: SystemTime = unsafe { std::mem::zeroed() };
         unsafe { GetLocalTime(&mut st) };
         (
             u32::from(st.hour).min(23),
@@ -150,21 +140,8 @@ pub(crate) fn local_time() -> (u32, u32, u32) {
             fn time(tloc: *mut i64) -> i64;
             fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
         }
-        let mut tm = Tm {
-            tm_sec: 0,
-            tm_min: 0,
-            tm_hour: 0,
-            tm_mday: 0,
-            tm_mon: 0,
-            tm_year: 0,
-            tm_wday: 0,
-            tm_yday: 0,
-            tm_isdst: 0,
-            tm_gmtoff: 0,
-            tm_zone: std::ptr::null(),
-        };
-        // SAFETY: `time` accepts a null pointer and returns epoch seconds;
-        // `localtime_r` writes into the stack-allocated `Tm` and returns null on error.
+        // SAFETY: `Tm` is a plain POD `#[repr(C)]` struct populated by `localtime_r`.
+        let mut tm: Tm = unsafe { std::mem::zeroed() };
         let ok = unsafe {
             let now = time(std::ptr::null_mut());
             !localtime_r(&now, &mut tm).is_null()

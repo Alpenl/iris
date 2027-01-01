@@ -148,20 +148,27 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
 mod tests {
     use super::*;
 
+    fn assert_has(text: &str, fields: &[&str]) {
+        for field in fields {
+            assert!(text.contains(field), "{field} not in {text}");
+        }
+    }
+
     #[test]
     fn ordinary_unbundled_binary_stays_offline_and_reports_why() {
         let text = report(Query::Current).unwrap();
-        for field in [
-            "offline read-only",
-            "default-policy=notify",
-            "automatic-check=stopped",
-            "check-now=stopped",
-            "download=stopped",
-            "install=blocked",
-            "reason=no-next-installation-record",
-        ] {
-            assert!(text.contains(field), "{field}");
-        }
+        assert_has(
+            &text,
+            &[
+                "offline read-only",
+                "default-policy=notify",
+                "automatic-check=stopped",
+                "check-now=stopped",
+                "download=stopped",
+                "install=blocked",
+                "reason=no-next-installation-record",
+            ],
+        );
         assert!(!text.contains("latest") && !text.contains("://"));
     }
 
@@ -170,10 +177,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let directory = root.join("sensitive-name");
+        let digest = "1".repeat(64);
         for query in [
             Query::Assembly {
                 directory: &directory,
-                digest: &"1".repeat(64),
+                digest: &digest,
             },
             Query::Control {
                 directory: &directory,
@@ -208,21 +216,25 @@ mod tests {
         for phase in [Phase::Trial(8), Phase::Prepared(8)] {
             record.phase = phase;
             let text = recovery(record);
-            assert!(text.contains("selected=7") && text.contains("uncommitted=8"));
-            assert!(text.contains("preserve=selected-pair") && text.contains("recovery=blocked"));
-            // The previous commit can already contain new work when a
-            // subsequent update is interrupted.
-            assert!(text.contains("no-downgrade"));
+            assert_has(
+                &text,
+                &[
+                    "selected=7",
+                    "uncommitted=8",
+                    "preserve=selected-pair",
+                    "recovery=blocked",
+                    "no-downgrade",
+                ],
+            );
             let first = recovery(Selection {
                 retained: false,
                 ..record
             });
-            assert!(first.contains("preserve=selected-pair"));
-            assert!(!first.contains("phase=committed"));
+            assert!(first.contains("preserve=selected-pair") && !first.contains("phase=committed"));
         }
         record.phase = Phase::Selected;
         let committed = recovery(record);
-        assert!(committed.contains("preserve=current-work") && committed.contains("no-downgrade"));
+        assert_has(&committed, &["preserve=current-work", "no-downgrade"]);
         assert!(!committed.contains("uncommitted"));
     }
 
@@ -234,7 +246,6 @@ mod tests {
         };
 
         // Disposable synthetic Ed25519 test vector for `iris-next-control-query-fixture-v1`.
-        // Never participates in any product feed or signing workflow.
         const TEST_PUBKEY: [u8; 32] = [
             244, 186, 49, 86, 191, 133, 48, 35, 235, 108, 162, 49, 93, 143, 48, 163, 237, 200, 185,
             53, 35, 168, 97, 8, 63, 200, 158, 106, 167, 233, 247, 162,
@@ -272,23 +283,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let mut local = LocalLauncher::new(&root).unwrap();
-        let p1 = local.seed_program(4, &[("iris", b"v1-player")]).unwrap();
-        let d1 = local
-            .seed_profile(10, 1, 1, &[("bookmarks.tsv", b"saved")])
-            .unwrap();
         let pair1 = Pair {
-            program: p1,
-            data: d1,
+            program: local.seed_program(4, &[("iris", b"v1-player")]).unwrap(),
+            data: local
+                .seed_profile(10, 1, 1, &[("bookmarks.tsv", b"saved")])
+                .unwrap(),
         };
 
         let v2_zip = root.join("v8-full.zip");
         LocalLauncher::build_full_zip(&v2_zip, &[("iris", b"v2-player")]).unwrap();
-        let v2_tree = {
-            let td = tempfile::tempdir().unwrap();
-            let dir = td.path().canonicalize().unwrap();
-            std::fs::write(dir.join("iris"), b"v2-player").unwrap();
-            LocalLauncher::measure_program_tree(&dir).unwrap()
-        };
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().canonicalize().unwrap();
+        std::fs::write(dir.join("iris"), b"v2-player").unwrap();
+        let v2_tree = LocalLauncher::measure_program_tree(&dir).unwrap();
         let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
         let full_pkg: Package = LocalLauncher::file_package(&full_url, &v2_zip).unwrap();
         local.register_package(&full_url, v2_zip);
@@ -317,21 +324,21 @@ mod tests {
         drop(coord);
 
         // 2. Selected state (initial clean pair, retained=false).
-        let selected = report(query()).unwrap();
-        for expected in [
-            "offline read-only",
-            "automatic-check=stopped",
-            "check-now=stopped",
-            "download=stopped",
-            "install=blocked",
-            "selected=4",
-            "data-format=1",
-            "retained=false",
-            "phase=selected",
-            "recovery=blocked",
-        ] {
-            assert!(selected.contains(expected), "{expected} not in {selected}");
-        }
+        assert_has(
+            &report(query()).unwrap(),
+            &[
+                "offline read-only",
+                "automatic-check=stopped",
+                "check-now=stopped",
+                "download=stopped",
+                "install=blocked",
+                "selected=4",
+                "data-format=1",
+                "retained=false",
+                "phase=selected",
+                "recovery=blocked",
+            ],
+        );
 
         // 3. Interrupted Trial state (probe fails before commit -> Trial(8) persisted).
         let feed = Feed {
@@ -339,36 +346,34 @@ mod tests {
             pinned_url: FEED_URL,
             next_keys: &[TEST_PUBKEY],
         };
-        let signed = || Signed {
-            source_url: FEED_URL,
-            bytes: TEST_BODY,
-            signature: TEST_SIG,
+        let stage_v8 = |coord: &mut Coordinator, local: &mut LocalLauncher| {
+            let signed = Signed {
+                source_url: FEED_URL,
+                bytes: TEST_BODY,
+                signature: TEST_SIG,
+            };
+            let rel = Release {
+                target: target.clone(),
+                program: Program {
+                    sequence: 8,
+                    tree: v2_tree,
+                },
+                data_format: 2,
+                full: Package {
+                    url: full_pkg.url.clone(),
+                    size: full_pkg.size,
+                    sha256: full_pkg.sha256,
+                },
+                delta: None,
+            };
+            let offer = coord
+                .check(&feed, Request::DownloadNow, signed, |_| Ok(rel), local)
+                .unwrap();
+            coord.stage(offer, local).unwrap()
         };
-        let make_release = || Release {
-            target: target.clone(),
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data_format: 2,
-            full: Package {
-                url: full_pkg.url.clone(),
-                size: full_pkg.size,
-                sha256: full_pkg.sha256,
-            },
-            delta: None,
-        };
+
         let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
-        let offer = coord
-            .check(
-                &feed,
-                Request::DownloadNow,
-                signed(),
-                |_| Ok(make_release()),
-                &mut local,
-            )
-            .unwrap();
-        let staged = coord.stage(offer, &mut local).unwrap();
+        let staged = stage_v8(&mut coord, &mut local);
         local.set_probe_failure(Some(Failure::Unhealthy));
         assert_eq!(
             coord.install(staged, READY, &mut local).err(),
@@ -376,50 +381,38 @@ mod tests {
         );
         drop(coord);
 
-        let trial = report(query()).unwrap();
-        for expected in [
-            "offline read-only",
-            "selected=4",
-            "data-format=1",
-            "retained=false",
-            "phase=trial uncommitted=8 preserve=selected-pair",
-            "recovery=blocked",
-        ] {
-            assert!(trial.contains(expected), "{expected} not in {trial}");
-        }
+        assert_has(
+            &report(query()).unwrap(),
+            &[
+                "offline read-only",
+                "selected=4",
+                "data-format=1",
+                "retained=false",
+                "phase=trial uncommitted=8 preserve=selected-pair",
+                "recovery=blocked",
+            ],
+        );
 
         // 4. Resume clears Trial, then healthy install commits (retained=true, no-downgrade).
         local.set_probe_failure(None);
         let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
         coord.resume(&mut local).unwrap();
-        let offer = coord
-            .check(
-                &feed,
-                Request::DownloadNow,
-                signed(),
-                |_| Ok(make_release()),
-                &mut local,
-            )
-            .unwrap();
-        let staged = coord.stage(offer, &mut local).unwrap();
+        let staged = stage_v8(&mut coord, &mut local);
         coord.install(staged, READY, &mut local).unwrap();
         drop(coord);
 
-        let committed = report(query()).unwrap();
-        for expected in [
-            "offline read-only",
-            "automatic-check=stopped",
-            "install=blocked",
-            "selected=8",
-            "data-format=2",
-            "retained=true",
-            "phase=committed preserve=current-work no-downgrade",
-            "recovery=blocked",
-        ] {
-            assert!(
-                committed.contains(expected),
-                "{expected} not in {committed}"
-            );
-        }
+        assert_has(
+            &report(query()).unwrap(),
+            &[
+                "offline read-only",
+                "automatic-check=stopped",
+                "install=blocked",
+                "selected=8",
+                "data-format=2",
+                "retained=true",
+                "phase=committed preserve=current-work no-downgrade",
+                "recovery=blocked",
+            ],
+        );
     }
 }

@@ -142,19 +142,20 @@ fn edit_then_exit(root: &Path, after_interruption: bool) -> ! {
     process::exit(INTERRUPTED)
 }
 
+fn assert_file(root: &Path, rel: &str, expected: &[u8]) {
+    assert_eq!(fs::read(root.join(rel)).unwrap(), expected, "{rel}");
+}
+
 fn check_work(data: &Path) {
-    assert_eq!(fs::read(data.join("work")).unwrap(), EDITED);
-    assert_eq!(fs::read(data.join("new-work")).unwrap(), NEW);
-    assert_eq!(
-        fs::read(data.join("attachment")).unwrap(),
-        [0, 0xff, 0x17, 0x44]
-    );
+    assert_file(data, "work", EDITED);
+    assert_file(data, "new-work", NEW);
+    assert_file(data, "attachment", &[0, 0xff, 0x17, 0x44]);
 }
 
 fn check_edits(root: &Path) {
     check_work(&root.join("d9"));
-    assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
-    assert_eq!(fs::read(root.join("d7/media")).unwrap(), b"original");
+    assert_file(root, "d7/work", b"existing work");
+    assert_file(root, "d7/media", b"original");
     for excluded in ["media", "cache", "model", "grants"] {
         assert!(!root.join("d9").join(excluded).exists());
     }
@@ -347,12 +348,15 @@ fn cross_process_recovery() {
         // must leave the pending step available for the real restart.
         let control = root.canonicalize().unwrap().join("control");
         let selected = inspection::inspect(&control).unwrap();
-        assert_eq!(selected.sequence, if observed == COMMITTED { 8 } else { 4 });
+        let committed = observed == COMMITTED;
         assert_eq!(
-            selected.data_format,
-            if observed == COMMITTED { 2 } else { 1 }
+            (selected.sequence, selected.data_format, selected.retained),
+            if committed {
+                (8, 2, true)
+            } else {
+                (4, 1, false)
+            }
         );
-        assert_eq!(selected.retained, observed == COMMITTED);
         assert_eq!(
             selected.phase,
             match observed {
@@ -365,21 +369,16 @@ fn cross_process_recovery() {
         run(
             root,
             "recover",
-            if observed == COMMITTED {
-                COMMITTED
-            } else {
-                UNCHANGED
-            },
+            if committed { COMMITTED } else { UNCHANGED },
         );
-        assert_eq!(fs::read(root.join("p4/program")).unwrap(), ORIGINAL);
-        assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
-        assert_eq!(fs::read(root.join("d7/media")).unwrap(), b"original");
+        assert_file(root, "p4/program", ORIGINAL);
+        assert_file(root, "d7/work", b"existing work");
+        assert_file(root, "d7/media", b"original");
         if writer == "no-space" {
-            assert!(!root.join("p8").exists());
-            assert!(!root.join("d9").exists());
+            assert!(!root.join("p8").exists() && !root.join("d9").exists());
         } else {
-            assert_eq!(fs::read(root.join("p8/program")).unwrap(), FULL);
-            assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+            assert_file(root, "p8/program", FULL);
+            assert_file(root, "d9/work", b"existing work");
         }
     }
 }
@@ -391,13 +390,15 @@ fn a_healthy_trial_does_not_commit_over_a_damaged_source() {
     run(root, "damaged-source", INTERRUPTED);
     let control = root.canonicalize().unwrap().join("control");
     let state = inspection::inspect(&control).unwrap();
-    assert_eq!((state.sequence, state.data_format), (4, 1));
-    assert_eq!(state.phase, status::Phase::Trial(8));
+    assert_eq!(
+        (state.sequence, state.data_format, state.phase),
+        (4, 1, status::Phase::Trial(8))
+    );
     run(root, "recover", BAD_DATA);
     assert_eq!(inspection::inspect(&control).unwrap(), state);
-    assert_eq!(fs::read(root.join("d7/format")).unwrap(), b"unknown");
-    assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
-    assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+    assert_file(root, "d7/format", b"unknown");
+    assert_file(root, "d7/work", b"existing work");
+    assert_file(root, "d9/work", b"existing work");
 }
 
 #[test]
@@ -406,23 +407,20 @@ fn first_write_after_interruption_belongs_only_to_the_recovered_pair() {
         let temp = sandbox();
         let root = temp.path();
         run(root, writer, INTERRUPTED);
-        // The first real resume both retires the pending selector and edits
-        // the selected work. Crash again without a graceful shutdown.
         run(root, "edit-on-recovery", INTERRUPTED);
         let control = root.canonicalize().unwrap().join("control");
         let selector = control.join("update-pair.json");
         let selected = fs::read(&selector).unwrap();
         let check = || {
             check_work(&root.join("d7"));
-            assert_eq!(fs::read(root.join("d7/media")).unwrap(), b"original");
-            assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+            assert_file(root, "d7/media", b"original");
+            assert_file(root, "d9/work", b"existing work");
             assert!(!root.join("d9/new-work").try_exists().unwrap());
             assert!(!root.join("d9/attachment").try_exists().unwrap());
             assert_eq!(fs::read(&selector).unwrap(), selected);
         };
         check();
-        let lock = control.join("update-pair.lock");
-        let saved = root.join("saved-lock");
+        let (lock, saved) = (control.join("update-pair.lock"), root.join("saved-lock"));
         fs::rename(&lock, &saved).unwrap();
         assert_eq!(inspection::inspect(&control), Err(Failure::InvalidRecord));
         run(root, "recover", INVALID_RECORD);
@@ -431,7 +429,6 @@ fn first_write_after_interruption_belongs_only_to_the_recovered_pair() {
         fs::rename(saved, lock).unwrap();
         run(root, "recover", UNCHANGED);
         check();
-        // Even a complete trial copy now predates the user's edits.
         fs::write(root.join("d7/format"), b"unknown").unwrap();
         run(root, "recover", BAD_DATA);
         check();
@@ -453,8 +450,8 @@ fn interrupted_trial_cannot_promote_itself_when_the_old_pair_is_damaged() {
         let before = fs::read(&selector).unwrap();
         run(root, "recover", observed);
         assert_eq!(fs::read(selector).unwrap(), before);
-        assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
-        assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+        assert_file(root, "d7/work", b"existing work");
+        assert_file(root, "d9/work", b"existing work");
     }
 }
 
@@ -462,16 +459,24 @@ fn interrupted_trial_cannot_promote_itself_when_the_old_pair_is_damaged() {
 fn withdrawn_after_edits_requires_confirmed_full_repair_even_after_another_crash() {
     let temp = sandbox();
     let root = temp.path();
-    run(root, "committed", INTERRUPTED);
-    run(root, "edit", INTERRUPTED);
-    run(root, "recover", COMMITTED);
+    for (role, code) in [
+        ("committed", INTERRUPTED),
+        ("edit", INTERRUPTED),
+        ("recover", COMMITTED),
+    ] {
+        run(root, role, code);
+    }
     check_edits(root);
     fs::write(root.join("withdrawn-8"), b"withdrawn").unwrap();
     fs::rename(root.join("p8"), root.join("quarantined")).unwrap();
-    run(root, "recover", WITHDRAWN);
-    run(root, "unconfirmed", INTERRUPTED);
-    run(root, "recover", WITHDRAWN);
-    run(root, "repair-trial", INTERRUPTED);
+    for (role, code) in [
+        ("recover", WITHDRAWN),
+        ("unconfirmed", INTERRUPTED),
+        ("recover", WITHDRAWN),
+        ("repair-trial", INTERRUPTED),
+    ] {
+        run(root, role, code);
+    }
     assert_eq!(
         inspection::inspect(&root.canonicalize().unwrap().join("control")).unwrap(),
         status::Selection {
@@ -482,17 +487,21 @@ fn withdrawn_after_edits_requires_confirmed_full_repair_even_after_another_crash
         }
     );
     check_edits(root);
-    run(root, "recover", REPAIR_TRIAL);
-    run(root, "recover", WITHDRAWN);
-    run(root, "repair", INTERRUPTED);
-    run(root, "recover", REPAIRED);
-    run(root, "recover", REPAIRED);
+    for (role, code) in [
+        ("recover", REPAIR_TRIAL),
+        ("recover", WITHDRAWN),
+        ("repair", INTERRUPTED),
+        ("recover", REPAIRED),
+        ("recover", REPAIRED),
+    ] {
+        run(root, role, code);
+    }
     fs::write(root.join("revoked"), b"device and grants").unwrap();
     run(root, "recover", DENIED);
-    assert_eq!(fs::read(root.join("withdrawn-8")).unwrap(), b"withdrawn");
-    assert_eq!(fs::read(root.join("quarantined/program")).unwrap(), FULL);
+    assert_file(root, "withdrawn-8", b"withdrawn");
+    assert_file(root, "quarantined/program", FULL);
     assert!(!root.join("p8").exists());
-    assert_eq!(fs::read(root.join("p12/program")).unwrap(), REPAIR);
+    assert_file(root, "p12/program", REPAIR);
     check_edits(root);
 }
 
@@ -506,6 +515,6 @@ fn revoked_program_does_not_authorize_an_incompatible_profile() {
     fs::write(root.join("d9/format"), b"999").unwrap();
     run(root, "bad-source", INTERRUPTED);
     run(root, "recover", WITHDRAWN);
-    assert_eq!(fs::read(root.join("d9/format")).unwrap(), b"999");
+    assert_file(root, "d9/format", b"999");
     check_edits(root);
 }

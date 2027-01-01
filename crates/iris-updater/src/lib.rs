@@ -104,6 +104,16 @@ pub(crate) fn is_protected_inno_uninstaller_name(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("unins001.dat")
 }
 
+/// Returns `true` when a normalized POSIX relative path targets a protected Inno Setup
+/// uninstaller file or the user's `portable_data/` profile directory.
+pub(crate) fn is_protected_update_rel_path(rel_posix: &str) -> bool {
+    is_protected_inno_uninstaller_name(rel_posix)
+        || rel_posix
+            .split('/')
+            .next()
+            .is_some_and(|top| top.eq_ignore_ascii_case(iris_base::fs_util::PORTABLE_DATA_DIR_NAME))
+}
+
 /// Kind of platform distribution archive selected for update staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -902,17 +912,55 @@ pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
     false
 }
 
+#[inline]
+pub(crate) fn is_windows_device_stem(stem: &str) -> bool {
+    let stem = stem.trim_end_matches(' ');
+    if !matches!(stem.len(), 3..=7) {
+        return false;
+    }
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|dev| stem.eq_ignore_ascii_case(dev))
+    {
+        return true;
+    }
+    stem.split_at_checked(3).is_some_and(|(port, n)| {
+        (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+    })
+}
+
+pub(crate) fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || matches!(seg, "." | "..") || seg.ends_with([' ', '.']) {
+        return false;
+    }
+    if seg.is_ascii() {
+        if seg
+            .bytes()
+            .any(|b| b < 0x20 || matches!(b, 0x7F | b'/' | b'\\' | b':'))
+        {
+            return false;
+        }
+    } else if seg.contains(['/', '\\', ':']) || iris_base::text::has_control_or_bidi(seg) {
+        return false;
+    }
+    let stem = seg.split('.').next().unwrap_or("");
+    !is_windows_device_stem(stem)
+}
+
 pub(crate) fn is_safe_single_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 160
-        && !name.contains("..")
-        && !name.contains(['/', '\\', ':'])
-        && !name.ends_with([' ', '.'])
-        && !iris_base::text::has_control_or_bidi(name)
+    name.len() <= 160 && !name.contains("..") && is_safe_path_segment(name)
 }
 
 pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw.is_empty() || raw.contains(['\\', '\0']) || raw.starts_with('/') {
+    if raw.is_empty()
+        || raw.contains(['\\', '\0'])
+        || raw.starts_with('/')
+        || iris_base::text::has_control_or_bidi(raw)
+    {
         return Err(invalid_archive(format!("unsafe ZIP entry path: {raw}")));
     }
     let mut clean = PathBuf::new();
@@ -922,7 +970,7 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
                 let seg_str = seg
                     .to_str()
                     .ok_or_else(|| invalid_archive(format!("non-UTF-8 ZIP path segment: {raw}")))?;
-                if seg_str.is_empty() || seg_str.ends_with(['.', ' ']) || seg_str.contains(':') {
+                if !is_safe_path_segment(seg_str) {
                     return Err(invalid_archive(format!("unsafe ZIP path segment: {raw}")));
                 }
                 clean.push(seg);
@@ -953,6 +1001,7 @@ pub(crate) fn validate_relative_symlink_target(
     if raw_target.is_empty()
         || raw_target.contains(['\0', '\\'])
         || raw_target.starts_with('/')
+        || iris_base::text::has_control_or_bidi(raw_target)
         || Path::new(raw_target).is_absolute()
     {
         return Err(invalid_archive(format!(

@@ -70,49 +70,41 @@ struct MemoryVault {
 }
 
 impl MemoryVault {
+    fn guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn put_raw(&self, slot: Slot, bytes: Vec<u8>) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(slot_key(slot), bytes);
+        self.guard().insert(slot_key(slot), bytes);
     }
 
     fn has_raw(&self, slot: Slot) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&slot_key(slot))
+        self.guard().contains_key(&slot_key(slot))
     }
 }
 
 impl CredentialVault for MemoryVault {
     fn store(&self, slot: Slot, secret: &[u8]) -> Result<(), VaultError> {
-        let encoded = encode_envelope(slot.credential, secret)?;
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(slot_key(slot), encoded);
+        self.guard()
+            .insert(slot_key(slot), encode_envelope(slot.credential, secret)?);
         Ok(())
     }
 
     fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-        let raw = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.guard()
             .get(&slot_key(slot))
-            .cloned();
-        raw.map(|bytes| decode_envelope(&bytes)).transpose()
+            .cloned()
+            .map(|b| decode_envelope(&b))
+            .transpose()
     }
 
     fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.guard();
         let key = slot_key(slot);
         let Some(raw) = guard.get(&key) else {
             return Ok(false);
         };
-        let (stored_id, _) = decode_envelope(raw)?;
-        if stored_id != slot.credential {
+        if decode_envelope(raw)?.0 != slot.credential {
             return Err(VaultError::ChangedOrUnreadable);
         }
         Ok(guard.remove(&key).is_some())
@@ -122,60 +114,49 @@ impl CredentialVault for MemoryVault {
 struct UnavailableVault;
 
 impl CredentialVault for UnavailableVault {
-    fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
+    fn store(&self, _: Slot, _: &[u8]) -> Result<(), VaultError> {
         Err(VaultError::Unavailable)
     }
+    fn load(&self, _: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+    fn remove_if_matches(&self, _: Slot) -> Result<bool, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+}
 
-    fn load(&self, _slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-        Err(VaultError::Unavailable)
-    }
-
-    fn remove_if_matches(&self, _slot: Slot) -> Result<bool, VaultError> {
-        Err(VaultError::Unavailable)
-    }
+fn ok_secret(rev: u64, bytes: &[u8]) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+    Ok(Some((id(rev), bytes.to_vec())))
 }
 
 #[test]
 fn slot_keys_are_deterministic_opaque_and_isolated_across_authorities_and_profiles() {
     let iris_a = iris_slot(1, 3, 10, 1);
-    let iris_a_newer = iris_slot(1, 3, 10, 99);
-    let iris_b = iris_slot(1, 3, 11, 1);
-    let iris_other_profile = iris_slot(2, 3, 10, 1);
-    let iris_other_device = iris_slot(1, 4, 10, 1);
-    let repo = repo_slot(1, 3, 11, 1);
-    let src = source_slot(1, 3, 11, 1);
+    assert_eq!(slot_key(iris_a), slot_key(iris_slot(1, 3, 10, 99)));
 
-    // Same slot with newer credential revision shares the exact same key.
-    assert_eq!(slot_key(iris_a), slot_key(iris_a_newer));
-
-    // Distinct authorities, profiles, accounts, and devices never collide.
     let keys = [
         slot_key(iris_a),
-        slot_key(iris_b),
-        slot_key(iris_other_profile),
-        slot_key(iris_other_device),
-        slot_key(repo),
-        slot_key(src),
+        slot_key(iris_slot(1, 3, 11, 1)),
+        slot_key(iris_slot(2, 3, 10, 1)),
+        slot_key(iris_slot(1, 4, 10, 1)),
+        slot_key(repo_slot(1, 3, 11, 1)),
+        slot_key(source_slot(1, 3, 11, 1)),
     ];
     let unique: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), keys.len());
     for key in &keys {
-        assert!(key.is_ascii());
+        assert!(key.is_ascii() && key.starts_with("v1:"));
         assert!(!key.contains('@') && !key.contains("://") && !key.contains(' '));
-        assert!(key.starts_with("v1:"));
     }
 }
 
 #[test]
 fn envelope_enforces_bounds_and_rejects_corruption() {
+    let bad = Err(VaultError::ChangedOrUnreadable);
+    assert_eq!(encode_envelope(id(1), b""), bad);
     assert_eq!(
-        encode_envelope(id(1), b""),
-        Err(VaultError::ChangedOrUnreadable)
-    );
-    let too_large = vec![0xAB; MAX_SECRET_BYTES + 1];
-    assert_eq!(
-        encode_envelope(id(1), &too_large),
-        Err(VaultError::ChangedOrUnreadable)
+        encode_envelope(id(1), &vec![0xAB; MAX_SECRET_BYTES + 1]),
+        bad
     );
 
     let max_secret = vec![0x5A; MAX_SECRET_BYTES];
@@ -183,18 +164,17 @@ fn envelope_enforces_bounds_and_rejects_corruption() {
     assert_eq!(encoded.len(), MAX_ENVELOPE_BYTES);
     assert_eq!(decode_envelope(&encoded), Ok((id(42), max_secret)));
 
-    // Corrupt variants must fail closed with ChangedOrUnreadable.
-    let mut bad_magic = encode_envelope(id(7), b"tok").unwrap();
+    let base = encode_envelope(id(7), b"tok").unwrap();
+    let mut bad_magic = base.clone();
     bad_magic[0] = b'X';
-    let mut zero_id = encode_envelope(id(7), b"tok").unwrap();
+    let mut zero_id = base.clone();
     zero_id[4..12].fill(0);
-    let mut wrong_len = encode_envelope(id(7), b"tok").unwrap();
+    let mut wrong_len = base.clone();
     wrong_len[15] = 9;
-    let mut trailing = encode_envelope(id(7), b"tok").unwrap();
+    let mut trailing = base.clone();
     trailing.push(0);
-    let mut zero_len = encode_envelope(id(7), b"tok").unwrap();
+    let mut zero_len = base[..ENVELOPE_HEADER_BYTES].to_vec();
     zero_len[12..16].fill(0);
-    zero_len.truncate(ENVELOPE_HEADER_BYTES);
 
     for corrupt in [
         &b""[..],
@@ -214,8 +194,7 @@ fn envelope_enforces_bounds_and_rejects_corruption() {
 
 #[test]
 fn namespace_validation_rejects_unsafe_values() {
-    let default_vault = SystemVault::default();
-    assert_eq!(default_vault.namespace(), DEFAULT_NAMESPACE);
+    assert_eq!(SystemVault::default().namespace(), DEFAULT_NAMESPACE);
     assert!(SystemVault::with_namespace("iris-next-test-1234-1").is_ok());
 
     let too_long = "a".repeat(MAX_NAMESPACE_BYTES + 1);
@@ -231,7 +210,7 @@ fn namespace_validation_rejects_unsafe_values() {
         assert_eq!(
             SystemVault::with_namespace(invalid),
             Err(VaultError::ChangedOrUnreadable),
-            "accepted invalid namespace {invalid:?}"
+            "{invalid:?}"
         );
     }
 }
@@ -239,36 +218,25 @@ fn namespace_validation_rejects_unsafe_values() {
 #[test]
 fn compare_and_delete_protects_newer_login_and_corrupt_entries() {
     let vault = MemoryVault::default();
-    let old_login = iris_slot(1, 3, 10, 1);
-    let new_login = iris_slot(1, 3, 10, 2);
+    let (old_login, new_login) = (iris_slot(1, 3, 10, 1), iris_slot(1, 3, 10, 2));
 
     assert_eq!(vault.load(old_login), Ok(None));
     assert_eq!(vault.remove_if_matches(old_login), Ok(false));
 
     vault.store(old_login, b"secret-rev-1").unwrap();
-    assert_eq!(
-        vault.load(old_login),
-        Ok(Some((id(1), b"secret-rev-1".to_vec())))
-    );
+    assert_eq!(vault.load(old_login), ok_secret(1, b"secret-rev-1"));
 
-    // Newer login replaces the same slot.
     vault.store(new_login, b"secret-rev-2").unwrap();
-    // Delayed cleanup using the old credential ID must fail without erasing the new login.
     assert_eq!(
         vault.remove_if_matches(old_login),
         Err(VaultError::ChangedOrUnreadable)
     );
-    assert_eq!(
-        vault.load(new_login),
-        Ok(Some((id(2), b"secret-rev-2".to_vec())))
-    );
+    assert_eq!(vault.load(new_login), ok_secret(2, b"secret-rev-2"));
 
-    // Matching revision deletes cleanly.
     assert_eq!(vault.remove_if_matches(new_login), Ok(true));
     assert_eq!(vault.load(new_login), Ok(None));
     assert_eq!(vault.remove_if_matches(new_login), Ok(false));
 
-    // Corrupt stored entry must not be silently deleted.
     vault.put_raw(new_login, b"corrupt-bytes".to_vec());
     assert_eq!(vault.load(new_login), Err(VaultError::ChangedOrUnreadable));
     assert_eq!(

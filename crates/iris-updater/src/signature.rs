@@ -63,22 +63,36 @@ pub fn verify_manifest_signature(
     if signature_file.len() > MAX_SIGNATURE_FILE_BYTES {
         bail!("latest.json.sig exceeds maximum size");
     }
-    let text = std::str::from_utf8(signature_file).context("latest.json.sig is not valid UTF-8")?;
-    let signature = STANDARD
-        .decode(text.trim())
-        .context("latest.json.sig is not valid base64")?;
-    if signature.len() != ED25519_SIGNATURE_LEN {
+    let trimmed = std::str::from_utf8(signature_file)
+        .context("latest.json.sig is not valid UTF-8")?
+        .trim();
+    let mut sig_buf = [0u8; 72];
+    let sig_len = if trimmed.len() <= 96
+        && let Ok(n) = STANDARD.decode_slice(trimmed, &mut sig_buf)
+    {
+        n
+    } else {
+        let decoded = STANDARD
+            .decode(trimmed)
+            .context("latest.json.sig is not valid base64")?;
+        if decoded.len() != ED25519_SIGNATURE_LEN {
+            bail!("latest.json.sig has invalid signature length");
+        }
+        sig_buf[..ED25519_SIGNATURE_LEN].copy_from_slice(&decoded);
+        ED25519_SIGNATURE_LEN
+    };
+    if sig_len != ED25519_SIGNATURE_LEN {
         bail!("latest.json.sig has invalid signature length");
     }
+    let signature = &sig_buf[..ED25519_SIGNATURE_LEN];
     let mut message = Vec::with_capacity(MANIFEST_SIGNATURE_CONTEXT.len() + manifest.len());
     message.extend_from_slice(MANIFEST_SIGNATURE_CONTEXT);
     message.extend_from_slice(manifest);
-    let trusted = keys.iter().any(|key| {
+    if !keys.iter().any(|key| {
         UnparsedPublicKey::new(&ED25519, key)
-            .verify(&message, &signature)
+            .verify(&message, signature)
             .is_ok()
-    });
-    if !trusted {
+    }) {
         bail!("latest.json signature verification failed");
     }
     Ok(())

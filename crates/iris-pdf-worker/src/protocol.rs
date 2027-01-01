@@ -36,6 +36,22 @@ pub fn scaled_dimensions(w: f64, h: f64) -> Option<(u32, u32)> {
     ((1..=MAX_EDGE).contains(&width) && (1..=MAX_EDGE).contains(&height)).then_some((width, height))
 }
 
+pub fn check_page_bounds(count: i64, number: u32) -> Result<u32, u8> {
+    if !(1..=i64::from(MAX_PAGES)).contains(&count) {
+        return Err(SIZE);
+    }
+    if i64::from(number) > count {
+        return Err(PAGE_NUMBER);
+    }
+    Ok(count as u32)
+}
+
+pub fn bgra_stride_and_len(width: u32, height: u32) -> Result<(usize, usize), u8> {
+    let stride = (width as usize).checked_mul(4).ok_or(FAILED)?;
+    let len = stride.checked_mul(height as usize).ok_or(FAILED)?;
+    Ok((stride, len))
+}
+
 /// Self-verifies filesystem and network isolation BEFORE emitting READY or reading untrusted bytes.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn verify_sandbox_denials() -> Result<(), u8> {

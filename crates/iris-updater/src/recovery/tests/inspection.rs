@@ -55,33 +55,35 @@ fn inspection_never_initializes_a_missing_control_or_recreates_its_lock() {
 fn inspection_rejects_a_wrong_scope_and_uses_the_writers_strict_decoder() {
     let temp = tempfile::tempdir().unwrap();
     let mut lab = Lab::fresh(temp.path());
-    let t = target();
-    let root = lab.control();
+    let (t, root) = (target(), lab.control());
     drop(lab.initialize());
-    let read = |channel, repo, mode| status::selector(&root, channel, &t.install_type, repo, mode);
-    assert_eq!(
-        read("dev", "fixture/next", Mode::Restricted),
-        Err(Failure::Disabled)
-    );
-    assert_eq!(
-        read("dev", "alpenl/IRIS", Mode::Offline),
-        Err(Failure::Trust)
-    );
-    assert_eq!(
-        read("dev", "fixture/other", Mode::Offline),
-        Err(Failure::InvalidRecord)
-    );
-    assert_eq!(
-        read("stable", "fixture/next", Mode::Offline),
-        Err(Failure::InvalidRecord)
-    );
+    for (channel, repo, mode, expected) in [
+        ("dev", "fixture/next", Mode::Restricted, Failure::Disabled),
+        ("dev", "alpenl/IRIS", Mode::Offline, Failure::Trust),
+        (
+            "dev",
+            "fixture/other",
+            Mode::Offline,
+            Failure::InvalidRecord,
+        ),
+        (
+            "stable",
+            "fixture/next",
+            Mode::Offline,
+            Failure::InvalidRecord,
+        ),
+    ] {
+        assert_eq!(
+            status::selector(&root, channel, &t.install_type, repo, mode),
+            Err(expected)
+        );
+    }
     let record = root.join("update-pair.json");
     let mut bytes = fs::read(&record).unwrap();
     bytes.push(b' ');
     for invalid in [bytes, b"{}".to_vec(), vec![0; 8193]] {
         fs::write(&record, &invalid).unwrap();
-        assert!(inspect(&root).is_err());
-        assert_eq!(fs::read(&record).unwrap(), invalid);
+        assert!(inspect(&root).is_err() && fs::read(&record).unwrap() == invalid);
     }
 }
 
@@ -156,8 +158,10 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
     let temp = tempfile::tempdir().unwrap();
     let a = Assembly::create(temp.path());
     let info = a.read().unwrap();
-    assert_eq!(info.version, "0.0.71");
-    assert_eq!(info.policy, Policy::Disabled);
+    assert_eq!(
+        (info.version.as_str(), info.policy),
+        ("0.0.71", Policy::Disabled)
+    );
     assert_eq!(
         status::installed(&a.player, Mode::Offline).unwrap(),
         Some(info)
@@ -179,9 +183,10 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
     fs::write(&a.policy, serde_json::to_vec(&changed).unwrap()).unwrap();
     assert_eq!(a.read(), Err(Failure::Trust));
     fs::write(&a.policy, serde_json::to_vec(&a.embedded).unwrap()).unwrap();
-    fs::write(&a.player, vec![b'x'; FULL.len()]).unwrap();
+    let bad = vec![b'x'; FULL.len()];
+    fs::write(&a.player, &bad).unwrap();
     assert_eq!(a.read(), Err(Failure::DamagedPackage));
-    assert_eq!(fs::read(&a.player).unwrap(), vec![b'x'; FULL.len()]);
+    assert_eq!(fs::read(&a.player).unwrap(), bad);
     fs::write(&a.player, FULL).unwrap();
     fs::write(a.path.join("next-build.json"), b"{}").unwrap();
     assert_eq!(a.read(), Err(Failure::Trust));

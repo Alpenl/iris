@@ -15,12 +15,7 @@ const SECOND: Program = Program {
     sequence: 8,
     tree: [8; 32],
 };
-const READY: Readiness = Readiness {
-    confirmed: true,
-    playback_stopped: true,
-    drafts_saved: true,
-    jobs_resolved: true,
-};
+use crate::recovery::TEST_READY as READY;
 
 #[derive(Default)]
 struct Site {
@@ -352,6 +347,12 @@ fn automatic_policy_and_offline_precedence() {
 fn not_ready_or_invalid_new_generation_never_enters_trial() {
     let state = State::initial(FIRST);
     let mut site = Site::default();
+    let check_err = |site: &mut Site, prog, fmt, rdy, err| {
+        assert_eq!(
+            state.install(prog, fmt, Source::Current, rdy, site, |_| unreachable!()),
+            Err(err)
+        );
+    };
     for ready in [
         Readiness {
             confirmed: false,
@@ -370,58 +371,18 @@ fn not_ready_or_invalid_new_generation_never_enters_trial() {
             ..READY
         },
     ] {
-        assert_eq!(
-            state.install(
-                SECOND,
-                2,
-                Source::Current,
-                ready,
-                &mut site,
-                |_| unreachable!()
-            ),
-            Err(Failure::NotReady)
-        );
+        check_err(&mut site, SECOND, 2, ready, Failure::NotReady);
     }
     for (program, format) in [(FIRST.program, 2), (SECOND, 0)] {
-        assert_eq!(
-            state.install(
-                program,
-                format,
-                Source::Current,
-                READY,
-                &mut site,
-                |_| unreachable!()
-            ),
-            Err(Failure::Replay)
-        );
+        check_err(&mut site, program, format, READY, Failure::Replay);
     }
     site.revoked = Some(SECOND);
-    assert_eq!(
-        state.install(
-            SECOND,
-            2,
-            Source::Current,
-            READY,
-            &mut site,
-            |_| unreachable!()
-        ),
-        Err(Failure::Trust)
-    );
+    check_err(&mut site, SECOND, 2, READY, Failure::Trust);
     assert_eq!(site.copied, 0);
     site.revoked = None;
     for generation in [0, FIRST.data.generation] {
         site.generation = Some(generation);
-        assert_eq!(
-            state.install(
-                SECOND,
-                2,
-                Source::Current,
-                READY,
-                &mut site,
-                |_| unreachable!()
-            ),
-            Err(Failure::BadProfile)
-        );
+        check_err(&mut site, SECOND, 2, READY, Failure::BadProfile);
     }
 }
 

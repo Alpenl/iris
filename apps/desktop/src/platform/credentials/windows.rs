@@ -12,9 +12,6 @@ const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_FOUND: u32 = 1168;
-const ERROR_SERVICE_DISABLED: u32 = 1058;
-const ERROR_NO_SUCH_LOGON_SESSION: u32 = 1312;
-const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
 
 #[repr(C)]
 struct FileTime {
@@ -139,12 +136,10 @@ impl Drop for CredGuard<'_> {
 }
 
 fn map_error(code: u32) -> VaultError {
-    match code {
-        ERROR_INVALID_PARAMETER => VaultError::ChangedOrUnreadable,
-        ERROR_NO_SUCH_LOGON_SESSION | ERROR_SERVICE_DISABLED | RPC_S_SERVER_UNAVAILABLE => {
-            VaultError::Unavailable
-        }
-        _ => VaultError::Unavailable,
+    if code == ERROR_INVALID_PARAMETER {
+        VaultError::ChangedOrUnreadable
+    } else {
+        VaultError::Unavailable
     }
 }
 
@@ -153,29 +148,17 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
     let mut target = target_name(namespace, key);
     let mut blob = payload.to_vec();
     let blob_size = u32::try_from(blob.len()).map_err(|_| VaultError::ChangedOrUnreadable)?;
-    let cred = CredentialW {
-        flags: 0,
-        type_: CRED_TYPE_GENERIC,
-        target_name: target.as_mut_ptr(),
-        comment: ptr::null_mut(),
-        last_written: FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        },
-        credential_blob_size: blob_size,
-        credential_blob: blob.as_mut_ptr(),
-        persist: CRED_PERSIST_LOCAL_MACHINE,
-        attribute_count: 0,
-        attributes: ptr::null_mut(),
-        target_alias: ptr::null_mut(),
-        user_name: ptr::null_mut(),
-    };
+    // SAFETY: `CredentialW` is a plain `#[repr(C)]` FFI struct; unused pointer/integer fields zero.
+    let mut cred: CredentialW = unsafe { std::mem::zeroed() };
+    cred.type_ = CRED_TYPE_GENERIC;
+    cred.target_name = target.as_mut_ptr();
+    cred.credential_blob_size = blob_size;
+    cred.credential_blob = blob.as_mut_ptr();
+    cred.persist = CRED_PERSIST_LOCAL_MACHINE;
     // SAFETY: `cred` and its pointed-to buffers stay alive for the duration of `CredWriteW`.
-    let ok = unsafe { (api.cred_write)(&raw const cred, 0) };
-    if ok != 0 {
+    if unsafe { (api.cred_write)(&raw const cred, 0) } != 0 {
         Ok(())
     } else {
-        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
         Err(map_error(unsafe { GetLastError() }))
     }
 }

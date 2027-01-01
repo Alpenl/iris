@@ -185,4 +185,33 @@ impl Coordinator {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_READY: Readiness = Readiness {
+    confirmed: true,
+    playback_stopped: true,
+    drafts_saved: true,
+    jobs_resolved: true,
+};
+
+#[cfg(test)]
+pub(crate) fn test_host_target() -> Target {
+    let (platform, arch, install_type) = if cfg!(windows) {
+        ("windows", "x86_64", "windows-zip")
+    } else if cfg!(target_os = "linux") {
+        ("linux", "x86_64", "linux-appimage")
+    } else if cfg!(target_arch = "x86_64") {
+        ("macos", "x86_64", "macos-app")
+    } else {
+        ("macos", "arm64", "macos-app")
+    };
+    Target {
+        app_id: "io.github.alpenl.iris-next.dev".into(),
+        channel: "dev".into(),
+        platform: platform.into(),
+        arch: arch.into(),
+        install_type: install_type.into(),
+        repository: "fixture/next".into(),
+    }
+}
+
+#[cfg(test)]
 mod tests;

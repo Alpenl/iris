@@ -452,6 +452,21 @@ mod win {
         }
     }
 
+    fn retry_io<T>(
+        attempts: usize,
+        delay_ms: u64,
+        mut op: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        for attempt in 0..attempts {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) if attempt + 1 == attempts => return Err(err),
+                Err(_) => thread::sleep(Duration::from_millis(delay_ms)),
+            }
+        }
+        unreachable!()
+    }
+
     fn move_or_copy_file(src: &Path, dst: &Path, use_move: bool) -> io::Result<()> {
         if let Some(parent) = dst.parent()
             && !parent.as_os_str().is_empty()
@@ -459,47 +474,36 @@ mod win {
         {
             fs::create_dir_all(parent)?;
         }
-        for attempt in 0..20 {
-            let res: io::Result<()> = (|| {
-                if let Ok(meta) = fs::symlink_metadata(dst)
-                    && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                {
-                    clear_readonly_attr(dst);
-                }
-                if use_move {
-                    match move_file_replace(src, dst) {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {
-                            fs::copy(src, dst)?;
-                            clear_readonly_attr(src);
-                            fs::remove_file(src)?;
-                            Ok(())
-                        }
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    fs::copy(src, dst)?;
-                    Ok(())
-                }
-            })();
-            match res {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt == 19 => return Err(err),
-                Err(_) => thread::sleep(Duration::from_millis(25)),
+        retry_io(20, 25, || {
+            if nofollow_meta(dst).is_some() {
+                clear_readonly_attr(dst);
             }
-        }
-        unreachable!()
+            let clean_partial = |p: &Path| {
+                if nofollow_meta(p).is_some() {
+                    clear_readonly_attr(p);
+                    let _ = fs::remove_file(p);
+                }
+            };
+            if use_move {
+                match move_file_replace(src, dst) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {
+                        fs::copy(src, dst).inspect_err(|_| clean_partial(dst))?;
+                        clear_readonly_attr(src);
+                        fs::remove_file(src)
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                fs::copy(src, dst)
+                    .inspect_err(|_| clean_partial(dst))
+                    .map(|_| ())
+            }
+        })
     }
 
     fn move_dir_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
-        for attempt in 0..20 {
-            match fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt == 19 => return Err(err),
-                Err(_) => thread::sleep(Duration::from_millis(25)),
-            }
-        }
-        unreachable!()
+        retry_io(20, 25, || fs::rename(src, dst))
     }
 
     fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
@@ -548,31 +552,16 @@ mod win {
         }
     }
 
-    fn restore_tree_literal(src: &Path, dst: &Path, use_move: bool, ok: &mut bool) {
-        if !is_real_dir_nofollow(src) {
-            return;
-        }
-        if !dst.is_dir()
-            && let Err(err) = fs::create_dir_all(dst)
-        {
-            *ok = false;
-            eprintln!(
-                "Rollback failed to create directory {}: {err}",
-                dst.display()
-            );
-            return;
-        }
-        let entries = match fs::read_dir(src) {
-            Ok(entries) => entries,
-            Err(err) => {
-                *ok = false;
-                eprintln!("Rollback failed to list directory {}: {err}", src.display());
-                return;
-            }
-        };
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for entry in entries.flatten() {
+    fn rb_fail(ok: &mut bool, msg: String) {
+        *ok = false;
+        eprintln!("{msg}");
+    }
+
+    fn split_dir_entries(
+        entries: impl Iterator<Item = fs::DirEntry>,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        for entry in entries {
             let path = entry.path();
             if is_real_dir_nofollow(&path) {
                 dirs.push(path);
@@ -580,6 +569,34 @@ mod win {
                 files.push(path);
             }
         }
+        (dirs, files)
+    }
+
+    fn restore_tree_literal(src: &Path, dst: &Path, use_move: bool, ok: &mut bool) {
+        if !is_real_dir_nofollow(src) {
+            return;
+        }
+        if !dst.is_dir()
+            && let Err(err) = fs::create_dir_all(dst)
+        {
+            return rb_fail(
+                ok,
+                format!(
+                    "Rollback failed to create directory {}: {err}",
+                    dst.display()
+                ),
+            );
+        }
+        let entries = match fs::read_dir(src) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return rb_fail(
+                    ok,
+                    format!("Rollback failed to list directory {}: {err}", src.display()),
+                );
+            }
+        };
+        let (dirs, files) = split_dir_entries(entries.flatten());
         for dir in dirs {
             if let Some(name) = dir.file_name() {
                 restore_tree_literal(&dir, &dst.join(name), use_move, ok);
@@ -589,10 +606,12 @@ mod win {
             if let Some(name) = file.file_name() {
                 let target = dst.join(name);
                 if let Err(err) = move_or_copy_file(&file, &target, use_move) {
-                    *ok = false;
-                    eprintln!(
-                        "Rollback failed to restore file {}: {err}",
-                        target.display()
+                    rb_fail(
+                        ok,
+                        format!(
+                            "Rollback failed to restore file {}: {err}",
+                            target.display()
+                        ),
                     );
                 }
             }
@@ -610,17 +629,8 @@ mod win {
         if !dst.is_dir() {
             fs::create_dir_all(dst)?;
         }
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            let path = entry.path();
-            if is_real_dir_nofollow(&path) {
-                dirs.push(path);
-            } else {
-                files.push(path);
-            }
-        }
+        let raw_entries: Vec<_> = fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+        let (dirs, files) = split_dir_entries(raw_entries.into_iter());
         for dir in dirs {
             let Some(name) = dir.file_name() else {
                 continue;
@@ -712,6 +722,17 @@ mod win {
         same_vol
     }
 
+    fn backup_and_delete_file(src: &Path, bak: &Path, same_vol: bool) -> Result<(), String> {
+        move_or_copy_file(src, bak, same_vol)
+            .map_err(|e| format!("failed to back up deleted file {}: {e}", src.display()))?;
+        if !same_vol {
+            clear_readonly_attr(src);
+            fs::remove_file(src)
+                .map_err(|e| format!("failed to delete obsolete file {}: {e}", src.display()))?;
+        }
+        Ok(())
+    }
+
     fn apply_dir_delta_deletions(
         env: &SwapEnv,
         dst_full_with_sep: &str,
@@ -735,46 +756,33 @@ mod win {
         if bytes.len() != env.delete_bytes {
             return Err("Delta delete list size changed".into());
         }
-        let actual = hex_encode(digest(&SHA256, &bytes).as_ref());
-        if !actual.eq_ignore_ascii_case(&env.delete_sha256) {
+        if !hex_encode(digest(&SHA256, &bytes).as_ref()).eq_ignore_ascii_case(&env.delete_sha256) {
             return Err("Delta delete list changed".into());
         }
         let text = String::from_utf8(bytes)
             .map_err(|_| "Delta delete list is not valid UTF-8".to_owned())?;
-        for rel in text.split('\n') {
-            if rel.is_empty() {
-                continue;
-            }
+        for rel in text.split('\n').filter(|r| !r.is_empty()) {
             if sanitize_delete_rel_path(rel).is_none() {
                 return Err(format!("Unsafe relative path in delta delete list: {rel}"));
             }
-            let norm = rel.replace('/', "\\");
-            if is_protected_inno_uninstaller_name(&norm) {
+            if crate::is_protected_update_rel_path(rel) {
                 continue;
             }
+            let norm = rel.replace('/', "\\");
             let cand = full_path(&env.dst.join(&norm));
-            if cand
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(is_protected_inno_uninstaller_name)
+            if is_protected_inno_uninstaller_name(&norm)
+                || cand
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_protected_inno_uninstaller_name)
             {
                 continue;
             }
-            let cand_str = cand.to_string_lossy();
-            if path_within_dir_ci(&cand_str, dst_full_with_sep)
+            if path_within_dir_ci(&cand.to_string_lossy(), dst_full_with_sep)
                 && ensure_no_symlink_ancestors(&env.dst, Path::new(&norm)).is_ok()
                 && is_regular_file_nofollow(&cand)
             {
-                let bak_path = file_backup_dir.join(&norm);
-                move_or_copy_file(&cand, &bak_path, same_vol).map_err(|e| {
-                    format!("failed to back up deleted file {}: {e}", cand.display())
-                })?;
-                if !same_vol {
-                    clear_readonly_attr(&cand);
-                    fs::remove_file(&cand).map_err(|e| {
-                        format!("failed to delete obsolete file {}: {e}", cand.display())
-                    })?;
-                }
+                backup_and_delete_file(&cand, &file_backup_dir.join(&norm), same_vol)?;
             }
         }
         Ok(())
@@ -790,26 +798,14 @@ mod win {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !is_regular_file_nofollow(&path) {
-                continue;
-            }
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            let is_dll = Path::new(name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-            if !is_dll {
-                continue;
-            }
-            let bak_path = file_backup_dir.join(name);
-            move_or_copy_file(&path, &bak_path, same_vol)
-                .map_err(|e| format!("failed to back up DLL {}: {e}", path.display()))?;
-            if !same_vol {
-                clear_readonly_attr(&path);
-                fs::remove_file(&path)
-                    .map_err(|e| format!("failed to remove old DLL {}: {e}", path.display()))?;
+            if is_regular_file_nofollow(&path)
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                && let Some(name) = path.file_name()
+            {
+                backup_and_delete_file(&path, &file_backup_dir.join(name), same_vol)?;
             }
         }
         Ok(())
@@ -1001,17 +997,9 @@ mod win {
                 // the relaunched Iris instance removes it on startup via `cleanup_stale_updates`.
                 continue;
             }
-            let mut removed = false;
-            for attempt in 0..5 {
-                if remove_entry_force(&path).is_ok() {
-                    removed = true;
-                    break;
-                }
-                if attempt < 4 {
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-            if !removed && fs::symlink_metadata(&path).is_ok() {
+            if retry_io(5, 100, || remove_entry_force(&path)).is_err()
+                && fs::symlink_metadata(&path).is_ok()
+            {
                 eprintln!(
                     "Update cache entry preserved after cleanup retries: {}",
                     path.display()
@@ -1095,27 +1083,17 @@ mod win {
         }
 
         let path_flags = SHCNF_PATHW | SHCNF_FLUSH;
-        let idlist_flags = SHCNF_IDLIST | SHCNF_FLUSH;
-        if exe.is_file() {
-            let exe_w = to_wide_null(exe.as_os_str());
+        for item in std::iter::once(exe)
+            .filter(|p| p.is_file())
+            .chain(existing_lnks.iter().map(PathBuf::as_path))
+        {
+            let w = to_wide_null(item.as_os_str());
             // SAFETY: NUL-terminated UTF-16 path with `SHCNF_PATHW`.
             unsafe {
                 SHChangeNotify(
                     SHCNE_UPDATEITEM as i32,
                     path_flags,
-                    exe_w.as_ptr().cast(),
-                    ptr::null(),
-                );
-            }
-        }
-        for lnk in &existing_lnks {
-            let lnk_w = to_wide_null(lnk.as_os_str());
-            // SAFETY: NUL-terminated UTF-16 path with `SHCNF_PATHW`.
-            unsafe {
-                SHChangeNotify(
-                    SHCNE_UPDATEITEM as i32,
-                    path_flags,
-                    lnk_w.as_ptr().cast(),
+                    w.as_ptr().cast(),
                     ptr::null(),
                 );
             }
@@ -1124,7 +1102,7 @@ mod win {
         unsafe {
             SHChangeNotify(
                 SHCNE_ASSOCCHANGED as i32,
-                idlist_flags,
+                SHCNF_IDLIST | SHCNF_FLUSH,
                 ptr::null(),
                 ptr::null(),
             );
@@ -1159,77 +1137,84 @@ mod win {
         same_vol: bool,
         backup_dir: &Path,
     ) {
-        let mut rollback_ok = true;
+        let mut ok = true;
         for op in swapped.iter().rev() {
             match op {
-                SwapOp::DirNew { source, target } => {
-                    if target.is_dir() {
-                        if !source.exists() {
-                            if let Err(err) = move_dir_with_retry(target, source) {
-                                rollback_ok = false;
-                                eprintln!(
-                                    "Rollback failed to move staged directory back {}: {err}",
+                SwapOp::DirNew { source, target } if target.is_dir() => {
+                    if !source.exists() {
+                        if let Err(e) = move_dir_with_retry(target, source) {
+                            rb_fail(
+                                &mut ok,
+                                format!(
+                                    "Rollback failed to move staged directory back {}: {e}",
                                     target.display()
-                                );
-                            }
-                        } else {
-                            rollback_ok = false;
-                            eprintln!(
+                                ),
+                            );
+                        }
+                    } else {
+                        rb_fail(
+                            &mut ok,
+                            format!(
                                 "Rollback skipped staged directory because source still exists: {}",
                                 source.display()
-                            );
-                        }
+                            ),
+                        );
                     }
                 }
-                SwapOp::DirBak { backup, target } => {
-                    if backup.is_dir() {
-                        if target.is_dir() {
-                            let _ = remove_empty_dirs(target);
-                        }
-                        if !target.exists() {
-                            if let Err(err) = move_dir_with_retry(backup, target) {
-                                rollback_ok = false;
-                                eprintln!(
-                                    "Rollback failed to restore backup directory {}: {err}",
+                SwapOp::DirBak { backup, target } if backup.is_dir() => {
+                    if target.is_dir() {
+                        let _ = remove_empty_dirs(target);
+                    }
+                    if !target.exists() {
+                        if let Err(e) = move_dir_with_retry(backup, target) {
+                            rb_fail(
+                                &mut ok,
+                                format!(
+                                    "Rollback failed to restore backup directory {}: {e}",
                                     target.display()
-                                );
-                            }
-                        } else {
-                            rollback_ok = false;
-                            eprintln!(
+                                ),
+                            );
+                        }
+                    } else {
+                        rb_fail(
+                            &mut ok,
+                            format!(
                                 "Rollback could not restore backup directory because destination is non-empty: {}",
                                 target.display()
-                            );
-                        }
+                            ),
+                        );
                     }
                 }
-                SwapOp::File { source, target } => {
+                SwapOp::File { source, target } if target.is_file() => {
                     if same_vol {
-                        if target.is_file()
-                            && let Err(err) = move_or_copy_file(target, source, true)
-                        {
-                            rollback_ok = false;
-                            eprintln!(
-                                "Rollback failed to move staged file back {}: {err}",
-                                target.display()
+                        if let Err(e) = move_or_copy_file(target, source, true) {
+                            rb_fail(
+                                &mut ok,
+                                format!(
+                                    "Rollback failed to move staged file back {}: {e}",
+                                    target.display()
+                                ),
                             );
                         }
-                    } else if target.is_file() {
+                    } else {
                         clear_readonly_attr(target);
-                        if let Err(err) = fs::remove_file(target) {
-                            rollback_ok = false;
-                            eprintln!(
-                                "Rollback failed to remove copied file {}: {err}",
-                                target.display()
+                        if let Err(e) = fs::remove_file(target) {
+                            rb_fail(
+                                &mut ok,
+                                format!(
+                                    "Rollback failed to remove copied file {}: {e}",
+                                    target.display()
+                                ),
                             );
                         }
                     }
                 }
+                _ => {}
             }
         }
-        restore_tree_literal(file_backup_dir, dst, same_vol, &mut rollback_ok);
+        restore_tree_literal(file_backup_dir, dst, same_vol, &mut ok);
         if backup_dir.exists() {
-            if rollback_ok {
+            if ok {
                 let _ = remove_entry_force(backup_dir);
             } else {
                 eprintln!(
@@ -1294,9 +1279,7 @@ mod win {
             println!("Running Inno installer: {}", env.src.display());
             let _ = io::stdout().flush();
             match shell_execute(&env.src, Some(&params), None, SW_HIDE, true) {
-                Ok(Some(0)) => {
-                    println!("Inno installer exited with code: 0");
-                }
+                Ok(Some(0)) => println!("Inno installer exited with code: 0"),
                 Ok(Some(code)) => {
                     println!("Inno installer exited with code: {code}");
                     eprintln!(
@@ -1305,16 +1288,10 @@ mod win {
                     );
                     return 3;
                 }
-                Ok(None) => {
+                other => {
+                    let msg = other.err().unwrap_or_else(|| "no process handle".into());
                     eprintln!(
-                        "Inno installer failed to start (no process handle); staging directory preserved: {}",
-                        env.stage.display()
-                    );
-                    return 3;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Inno installer failed to start ({err}); staging directory preserved: {}",
+                        "Inno installer failed to start ({msg}); staging directory preserved: {}",
                         env.stage.display()
                     );
                     return 3;
@@ -1329,20 +1306,12 @@ mod win {
                         bak.display()
                     ));
                 }
-                let file_backup_dir = bak.join("f");
-                let dir_backup_dir = bak.join("d");
-                fs::create_dir_all(&file_backup_dir).map_err(|e| {
-                    format!(
-                        "failed to create backup directory {}: {e}",
-                        file_backup_dir.display()
-                    )
-                })?;
-                fs::create_dir_all(&dir_backup_dir).map_err(|e| {
-                    format!(
-                        "failed to create backup directory {}: {e}",
-                        dir_backup_dir.display()
-                    )
-                })?;
+                let (file_backup_dir, dir_backup_dir) = (bak.join("f"), bak.join("d"));
+                for sub in [&file_backup_dir, &dir_backup_dir] {
+                    fs::create_dir_all(sub).map_err(|e| {
+                        format!("failed to create backup directory {}: {e}", sub.display())
+                    })?;
+                }
                 let mut dst_full_with_sep = full_path_string(&env.dst)
                     .trim_end_matches(['\\', '/'])
                     .to_owned();
@@ -1438,15 +1407,7 @@ mod win {
             let _ = remove_entry_force(bak);
         }
         if let Some(ref stage_to_clean) = cleanup_stage {
-            for attempt in 0..5 {
-                if !stage_to_clean.exists() {
-                    break;
-                }
-                let _ = remove_entry_force(stage_to_clean);
-                if stage_to_clean.exists() && attempt < 4 {
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
+            let _ = retry_io(5, 100, || remove_entry_force(stage_to_clean));
         }
         clear_update_cache(&backup_root);
 

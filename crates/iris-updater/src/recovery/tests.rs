@@ -14,32 +14,7 @@ const REPAIR: &[u8] = b"synthetic repaired version twelve";
 const EDITED: &[u8] = b"edited after upgrade";
 const NEW: &[u8] = b"created after upgrade";
 const BROKEN: &[u8] = b"broken ctrl";
-const READY: Readiness = Readiness {
-    confirmed: true,
-    playback_stopped: true,
-    drafts_saved: true,
-    jobs_resolved: true,
-};
-
-fn target() -> Target {
-    let (platform, arch, install_type) = if cfg!(windows) {
-        ("windows", "x86_64", "windows-zip")
-    } else if cfg!(target_os = "linux") {
-        ("linux", "x86_64", "linux-appimage")
-    } else if cfg!(target_arch = "x86_64") {
-        ("macos", "x86_64", "macos-app")
-    } else {
-        ("macos", "arm64", "macos-app")
-    };
-    Target {
-        app_id: "io.github.alpenl.iris-next.dev".into(),
-        channel: "dev".into(),
-        platform: platform.into(),
-        arch: arch.into(),
-        install_type: install_type.into(),
-        repository: "fixture/next".into(),
-    }
-}
+use super::{TEST_READY as READY, test_host_target as target};
 
 // Derive the expected digest from fixed signed inputs, never from whichever
 // program directory happens to be present after an interruption.
@@ -443,30 +418,28 @@ fn failed_trust_or_policy_never_exposes_an_offer() {
         ));
     }
     for change in 0..10 {
-        let mut release = lab.release();
+        let mut r = lab.release();
         match change {
-            0 => release.target.app_id = "io.github.alpenl.iris".into(),
-            1 => release.target.channel = "stable".into(),
-            2 => release.target.platform = if cfg!(windows) { "macos" } else { "windows" }.into(),
+            0 => r.target.app_id = "io.github.alpenl.iris".into(),
+            1 => r.target.channel = "stable".into(),
+            2 => r.target.platform = if cfg!(windows) { "macos" } else { "windows" }.into(),
             3 => {
-                release.target.arch = if release.target.arch == "x86_64" {
+                r.target.arch = if r.target.arch == "x86_64" {
                     "arm64"
                 } else {
                     "x86_64"
                 }
                 .into()
             }
-            4 => release.target.install_type = "windows-setup".into(),
-            5 => release.target.repository = "other/next".into(),
-            6 => release.full.url = MANIFEST.replace("feed.json", "%2E%2E/other"),
-            7 => release.full.size = crate::apply::MAX_ARCHIVE_BYTES + 1,
-            8 => release.full.url = MANIFEST.to_owned(),
-            _ => {
-                release.delta.as_mut().unwrap().package.url = crate::DEFAULT_LATEST_JSON_URL.into()
-            }
+            4 => r.target.install_type = "windows-setup".into(),
+            5 => r.target.repository = "other/next".into(),
+            6 => r.full.url = MANIFEST.replace("feed.json", "%2E%2E/other"),
+            7 => r.full.size = crate::apply::MAX_ARCHIVE_BYTES + 1,
+            8 => r.full.url = MANIFEST.to_owned(),
+            _ => r.delta.as_mut().unwrap().package.url = crate::DEFAULT_LATEST_JSON_URL.into(),
         }
         assert!(matches!(
-            lab.check(&mut c, Policy::Notify, release),
+            lab.check(&mut c, Policy::Notify, r),
             Err(Failure::Trust)
         ));
     }
@@ -498,8 +471,10 @@ fn first_launch_failure_reopens_both_old_slots_without_replaying_older_feeds() {
     );
     for sequence in [4, 6, 8] {
         let mut other = lab.release();
-        other.program.sequence = sequence;
-        other.program.tree = [3; 32];
+        other.program = Program {
+            sequence,
+            tree: [3; 32],
+        };
         assert!(matches!(
             lab.check(&mut reopened, Policy::Notify, other),
             Err(Failure::Replay)
@@ -524,8 +499,9 @@ fn commit_protects_new_records_and_honors_live_revocations() {
     let next = c.install(staged, READY, &mut lab).unwrap();
     assert_eq!(next.program.sequence, 8);
     for name in ["media", "cache", "model", "grants"] {
-        assert!(lab.root.join("d7").join(name).is_file());
-        assert!(!lab.root.join("d9").join(name).exists());
+        assert!(
+            lab.root.join("d7").join(name).is_file() && !lab.root.join("d9").join(name).exists()
+        );
     }
     fs::write(lab.root.join("d9/after-commit"), b"new work").unwrap();
     fs::write(lab.root.join("d9/work"), b"revised work").unwrap();

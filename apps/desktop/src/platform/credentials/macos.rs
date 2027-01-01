@@ -21,12 +21,6 @@ const ERR_SEC_SUCCESS: OSStatus = 0;
 const ERR_SEC_PARAM: OSStatus = -50;
 const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
 const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
-const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
-const ERR_SEC_NO_SUCH_KEYCHAIN: OSStatus = -25294;
-const ERR_SEC_NOT_AVAILABLE: OSStatus = -25291;
-const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
-const ERR_SEC_USER_CANCELED: OSStatus = -128;
-const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -155,30 +149,29 @@ fn base_query(namespace: &str, key: &str, capacity: CFIndex) -> Result<CfOwned, 
 }
 
 fn map_status(status: OSStatus) -> VaultError {
-    match status {
-        ERR_SEC_PARAM => VaultError::ChangedOrUnreadable,
-        ERR_SEC_INTERACTION_NOT_ALLOWED
-        | ERR_SEC_NO_SUCH_KEYCHAIN
-        | ERR_SEC_NOT_AVAILABLE
-        | ERR_SEC_AUTH_FAILED
-        | ERR_SEC_USER_CANCELED
-        | ERR_SEC_MISSING_ENTITLEMENT => VaultError::Unavailable,
-        _ => VaultError::Unavailable,
+    if status == ERR_SEC_PARAM {
+        VaultError::ChangedOrUnreadable
+    } else {
+        VaultError::Unavailable
+    }
+}
+
+fn set_secret_fields(dict: &CfOwned, data: &CfOwned) {
+    // SAFETY: Security framework constants are valid CFStringRefs; `data` is a valid CFDataRef.
+    unsafe {
+        dict_set(
+            dict,
+            kSecAttrAccessible,
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        );
+        dict_set(dict, kSecValueData, data.as_ptr());
     }
 }
 
 pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
     let add_dict = base_query(namespace, key, 5)?;
     let data = cf_data(payload)?;
-    // SAFETY: Security framework constants are valid CFStringRefs; `data` is a valid CFDataRef.
-    unsafe {
-        dict_set(
-            &add_dict,
-            kSecAttrAccessible,
-            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        );
-        dict_set(&add_dict, kSecValueData, data.as_ptr());
-    }
+    set_secret_fields(&add_dict, &data);
     // SAFETY: `add_dict` is a valid CFDictionaryRef for SecItemAdd.
     let status = unsafe { SecItemAdd(add_dict.as_ptr(), ptr::null_mut()) };
     if status == ERR_SEC_SUCCESS {
@@ -187,24 +180,13 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
     if status != ERR_SEC_DUPLICATE_ITEM {
         return Err(map_status(status));
     }
-
     let query = base_query(namespace, key, 3)?;
     let updates = cf_dict(2)?;
-    // SAFETY: Updating an existing generic password entry with new data and accessibility.
-    unsafe {
-        dict_set(
-            &updates,
-            kSecAttrAccessible,
-            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        );
-        dict_set(&updates, kSecValueData, data.as_ptr());
-    }
+    set_secret_fields(&updates, &data);
     // SAFETY: Both `query` and `updates` are valid CFDictionaryRefs.
-    let update_status = unsafe { SecItemUpdate(query.as_ptr(), updates.as_ptr()) };
-    if update_status == ERR_SEC_SUCCESS {
-        Ok(())
-    } else {
-        Err(map_status(update_status))
+    match unsafe { SecItemUpdate(query.as_ptr(), updates.as_ptr()) } {
+        ERR_SEC_SUCCESS => Ok(()),
+        other => Err(map_status(other)),
     }
 }
 

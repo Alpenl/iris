@@ -9,6 +9,13 @@
 use std::io;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::platform::pdf) enum StdoutPoll {
+    Empty,
+    ReadyByte,
+    Eof,
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -74,6 +81,30 @@ mod imp {
         pub(in crate::platform::pdf) fn shutdown_both(&mut self) {
             self.stdin_write = None;
             self.stdout_read = None;
+        }
+
+        pub(in crate::platform::pdf) fn poll_stdout(&mut self) -> io::Result<StdoutPoll> {
+            let Some(stream) = self.stdout_read.as_mut() else {
+                return Ok(StdoutPoll::Eof);
+            };
+            stream.set_nonblocking(true)?;
+            let res = stream.read(&mut [0u8; 1]);
+            let restore = stream.set_nonblocking(false);
+            let poll = match res {
+                Ok(0) => Ok(StdoutPoll::Eof),
+                Ok(_) => Ok(StdoutPoll::ReadyByte),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(StdoutPoll::Empty)
+                }
+                Err(e) => Err(e),
+            };
+            restore?;
+            poll
         }
     }
 }
@@ -392,6 +423,36 @@ mod imp {
         pub(in crate::platform::pdf) fn shutdown_both(&mut self) {
             self.stdin_write = None;
             self.stdout_read = None;
+        }
+
+        pub(in crate::platform::pdf) fn poll_stdout(&mut self) -> io::Result<StdoutPoll> {
+            let Some(handle) = self.stdout_read.as_ref() else {
+                return Ok(StdoutPoll::Eof);
+            };
+            let mut avail: u32 = 0;
+            // SAFETY: PeekNamedPipe never blocks and reports buffered bytes or broken pipe.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle.raw(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut avail,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    return Ok(StdoutPoll::Eof);
+                }
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            Ok(if avail > 0 {
+                StdoutPoll::ReadyByte
+            } else {
+                StdoutPoll::Empty
+            })
         }
     }
 }
