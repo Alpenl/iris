@@ -37,6 +37,10 @@ def package_version():
 
 
 def verify_consumer(packages, version, published=None, *, api_version=None):
+    def requires(row, name):
+        dependencies = row.get("dependencies")
+        return isinstance(dependencies, list) and dependencies.count(name) == 1
+
     for name, version in release_versions(version, api_version).items():
         rows = [p for p in packages if p["name"] == name]
         if len(rows) != 1 or rows[0]["version"] != version:
@@ -48,9 +52,10 @@ def verify_consumer(packages, version, published=None, *, api_version=None):
         elif (row.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
               or row.get("checksum") != published[name]):
             raise ValueError(f"Published {name} differs from the reviewed package")
-        dependencies = row.get("dependencies")
-        if name == "iris-plugin-sdk" and (not isinstance(dependencies, list) or dependencies.count("iris-api") != 1):
+        if name == "iris-plugin-sdk" and not requires(row, "iris-api"):
             raise ValueError("SDK did not resolve the candidate API")
+    if not any(p["name"] not in CRATES and "source" not in p and requires(p, "iris-plugin-sdk") for p in packages):
+        raise ValueError("No local consumer resolved the candidate SDK")
 
 
 def read_index(name):

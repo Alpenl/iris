@@ -4044,18 +4044,23 @@ class ReleaseGateScriptTests(unittest.TestCase):
     def test_plugin_sdk_consumer_rejects_unused_patch_or_another_registry_version(self):
         api = dict(name="iris-api", version="0.0.9")
         sdk = dict(name="iris-plugin-sdk", version="0.0.9", dependencies=["iris-api"])
+        guest = dict(name="iris-consumer", version="0.0.0", dependencies=["iris-plugin-sdk"])
         remote = dict(api, source="registry+https://github.com/rust-lang/crates.io-index", checksum="a" * 64)
-        plugin_sdk.verify_consumer([api, sdk], "0.0.9")
+        plugin_sdk.verify_consumer([guest, api, sdk], "0.0.9")
+        with self.assertRaisesRegex(ValueError, "consumer"):
+            plugin_sdk.verify_consumer([api, sdk], "0.0.9")
         for packages in ([remote, sdk], [api, sdk, remote], [api, dict(sdk, dependencies=[])],
                          [dict(api, version="0.0.8"), sdk]):
             with self.assertRaises(ValueError):
-                plugin_sdk.verify_consumer(packages, "0.0.9")
+                plugin_sdk.verify_consumer([guest, *packages], "0.0.9")
         remote_sdk = dict(sdk, source=remote["source"], checksum="b" * 64)
         expected = {row["name"]: row["checksum"] for row in (remote, remote_sdk)}
-        plugin_sdk.verify_consumer([remote, remote_sdk], "0.0.9", expected)
+        plugin_sdk.verify_consumer([guest, remote, remote_sdk], "0.0.9", expected)
+        with self.assertRaisesRegex(ValueError, "consumer"):
+            plugin_sdk.verify_consumer([remote, remote_sdk], "0.0.9", expected)
         for changed in (api, dict(remote, checksum="c" * 64), dict(remote, source="other")):
             with self.assertRaises(ValueError):
-                plugin_sdk.verify_consumer([changed, remote_sdk], "0.0.9", expected)
+                plugin_sdk.verify_consumer([guest, changed, remote_sdk], "0.0.9", expected)
 
     def run_data(self, **changes):
         return dict({"id": 46398733205, "run_attempt": 2, "event": "push",

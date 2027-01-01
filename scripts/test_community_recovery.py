@@ -233,6 +233,11 @@ class CommunityRecoveryTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(sdk_lock, change), self.assertRaises(ValueError):
                 plugin_sdk.verify_consumer(consumer, version, digests)
         plugin_sdk.verify_consumer(consumer, version, digests)
+        guest, = [row for row in consumer if "source" not in row]
+        for change in ({"dependencies": []}, {"dependencies": api + sdk}, {"dependencies": [sdk, sdk]},
+                       {"dependencies": [api]}, {"source": origin}):
+            with self.subTest(change=change), patch.dict(guest, change), self.assertRaisesRegex(ValueError, "consumer"):
+                plugin_sdk.verify_consumer(consumer, version, digests)
 
     def test_sdk_and_api_are_checked_at_their_actual_patch_versions(self):
         api, sdk = plugin_sdk.CRATES
@@ -240,7 +245,8 @@ class CommunityRecoveryTests(unittest.TestCase):
         rows = {api: [dict(name=api, vers="0.0.9", yanked=False, cksum=digests[api])],
                 sdk: [dict(name=sdk, vers="0.0.11", yanked=False, cksum=digests[sdk],
                            deps=[dict(name=api, req="^0.0.9", kind="normal", optional=False)])]}
-        consumer = [dict(name=api, version="0.0.9"), dict(name=sdk, version="0.0.11", dependencies=[api])]
+        consumer = [dict(name=api, version="0.0.9"), dict(name=sdk, version="0.0.11", dependencies=[api]),
+                    dict(name="guest", version="0.0.0", dependencies=[sdk])]
         self.assertEqual(plugin_sdk.pending("0.0.11", digests, rows.__getitem__, api_version="0.0.9"), [])
         plugin_sdk.verify_consumer(consumer, "0.0.11", api_version="0.0.9")
         for version in ("0.1.0", "0.0.011", "0.0.11-dev"):

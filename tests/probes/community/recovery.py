@@ -53,8 +53,6 @@ def sdk_trial():
         lock = read(tag, "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock")
         consumer = tomllib.loads(lock.decode())["package"]
         plugin_sdk.verify_consumer(consumer, version)
-        if not any(sdk in row.get("dependencies", []) for row in consumer if row["name"] not in index):
-            raise ValueError("missing real guest dependency")
         sums = {name: record["cksum"] for name, record in records.items()}
 
         def missing():
