@@ -130,6 +130,92 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_rescan_retires_the_matching_audio_but_not_another_timeline_source() {
+        use crate::ui::study::{
+            Study,
+            tests::{expires, with_library},
+        };
+        use iris_app::AudioTrack;
+        use iris_plugin_host::{
+            grants::{Access, Requester, Scope},
+            highlights::{Capability, Generation, Highlights, Host, Id, Invocation, Scene},
+            manifest::ManifestIndex,
+            session::Session,
+        };
+
+        with_library(|_, target| {
+            let mut index = ManifestIndex::default();
+            let owner = index
+                .register(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/fixtures/learning/highlights/plugin.json"
+                )))
+                .unwrap();
+            let scope = Scope::normal(target.media.profile.0, 1, 2, 3);
+            let access = Access::local(Capability::ReadMediaAudio, Requester::User, 3, 1);
+            let mut session = Session::enabled(owner.clone(), scope);
+            session
+                .grant(&index, Requester::User, access, expires())
+                .unwrap();
+            let scene = Scene {
+                key: target.media,
+                generation: Generation {
+                    media: Id(3),
+                    seek: Id(1),
+                    context: Id(2),
+                },
+                duration_ms: 17_000,
+                live: false,
+            };
+            let source = wav();
+            let mut scan = |start| {
+                let samples =
+                    levels(&mut Cursor::new(&source), start, scene.duration_ms, || true).unwrap();
+                let binding = session.bind(&index, access).unwrap();
+                let mut host = Host {
+                    index: &index,
+                    registration: &owner,
+                    instance: 1,
+                    session: &mut session,
+                    scope,
+                    access,
+                    source: None,
+                };
+                let event = Invocation::begin(&mut host, &binding, expires()).unwrap();
+                let mut result = Highlights::default();
+                result.levels(&mut host, event, scene, &samples).unwrap();
+                result
+            };
+            let track = AudioTrack {
+                revision: 1,
+                ordinal: 1,
+                count: 1,
+            };
+            let mut study = Study::default();
+            let mut timeline = None;
+            let mut publish = |study: &mut Study, timeline: &mut _, track, ms| {
+                study.publish_audio(timeline, target.load, scene, track, scan(ms))
+            };
+            assert_eq!(publish(&mut study, &mut timeline, track, 0), Some(true));
+            assert!(timeline.as_ref().unwrap().2.has_peaks());
+            assert_eq!(
+                publish(&mut study, &mut timeline, track, 16_000),
+                Some(false)
+            );
+            assert!(timeline.is_none() && study.audio_track.is_none());
+            assert_eq!(publish(&mut study, &mut timeline, track, 0), Some(true));
+            let old = AudioTrack {
+                revision: 2,
+                ..track
+            };
+            assert_eq!(publish(&mut study, &mut timeline, old, 16_000), None);
+            let mut other = Study::default();
+            assert_eq!(publish(&mut other, &mut timeline, track, 16_000), None);
+            assert!(timeline.as_ref().unwrap().2.has_peaks());
+        });
+    }
+
+    #[test]
     fn unknown_format_truncation_and_cancellation_have_no_output() {
         let mut sample = wav();
         assert!(levels(&mut Cursor::new(&sample), 0, 100, || false).is_none());

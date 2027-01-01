@@ -18,6 +18,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+impl super::Study {
+    pub(super) fn publish_audio(
+        &mut self,
+        current: &mut Option<(iris_app::LoadId, Scene, Highlights)>,
+        load: iris_app::LoadId,
+        scene: Scene,
+        track: AudioTrack,
+        next: Highlights,
+    ) -> Option<bool> {
+        // An explicit scan can replace only this track's own timeline.
+        // Audience heat and analysis installed by another view stay intact.
+        if current.as_ref().is_some_and(|(prior, previous, _)| {
+            *prior != load || previous.key != scene.key || self.audio_track != Some(track)
+        }) {
+            return None;
+        }
+        let found = next.has_peaks();
+        self.pending_seek = None;
+        self.audio_track = found.then_some(track);
+        *current = found.then_some((load, scene, next));
+        Some(found)
+    }
+}
+
 impl Desktop {
     pub(super) fn study_scene(&self, entry: &Contribution) -> Option<Scene> {
         let target = self.current_media()?;
@@ -312,31 +336,39 @@ impl Desktop {
                 if !view.study_current(&guard, window, cx) {
                     return;
                 }
-                let valid = view.study_scene(&entry) == Some(scene)
-                    && view.player.state().audio == Some(track);
-                let success = valid
-                    && result.is_some_and(|levels| {
-                        let mut h = Highlights::default();
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let ok = entry
-                            .call(view, Capability::ReadMediaAudio, cx, |host, b| {
-                                let ev = Invocation::begin(host, b, deadline)?;
-                                h.levels(host, ev, scene, &levels)
-                            })
-                            .is_ok()
-                            && h.has_peaks();
-                        if ok {
-                            view.study.audio_track = Some(track);
-                            view.timeline.highlights = Some((target.load, scene, h));
-                        }
-                        ok
-                    });
-                let msg = if success {
-                    "已找到高能片段，可以定位或记入笔记。"
-                } else if valid {
-                    "这段声音没有明显峰值，或不支持此文件。仅分析本地 16 位 PCM WAV。"
-                } else {
-                    "定位、音轨或授权已更改，未使用分析结果。"
+                if view.study_scene(&entry) != Some(scene)
+                    || view.player.state().audio != Some(track)
+                {
+                    return view.study_done("定位或音轨已更改，未使用分析结果。", window, cx);
+                }
+                let Some(levels) = result else {
+                    return view.study_done(
+                        "无法读取这段声音。仅分析本地 16 位 PCM WAV。",
+                        window,
+                        cx,
+                    );
+                };
+                let mut h = Highlights::default();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if entry
+                    .call(view, Capability::ReadMediaAudio, cx, |host, b| {
+                        let ev = Invocation::begin(host, b, deadline)?;
+                        h.levels(host, ev, scene, &levels)
+                    })
+                    .is_err()
+                {
+                    return view.study_done("分析结果或授权无效，未使用。", window, cx);
+                }
+                let msg = match view.study.publish_audio(
+                    &mut view.timeline.highlights,
+                    target.load,
+                    scene,
+                    track,
+                    h,
+                ) {
+                    Some(true) => "已找到高能片段，可以定位或记入笔记。",
+                    Some(false) => "这段声音没有明显峰值。",
+                    None => "已保留当前时间轴上的其他分析结果。",
                 };
                 view.study_done(msg, window, cx);
             });
