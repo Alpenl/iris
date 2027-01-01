@@ -61,7 +61,8 @@ from package_manifest import (
 )
 from plugin_runtime import verify_runtime_receipt
 from rebuild import (
-    VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, checked_sdk, source_tree_sha256, verify_notices, verify_vendor_archive,
+    VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, cargo_metadata, checked_sdk, remap_dev_paths, source_tree_sha256,
+    verify_notices, verify_vendor_archive,
 )
 from run_evidence import COMMIT, source_state
 from importlib.util import spec_from_file_location, module_from_spec
@@ -1458,6 +1459,8 @@ def _next_dev(args, parser):
         raise RuntimeError("Unexpected host toolchain architecture")
     command = release_build_command(triple, sdk / "prefix" if sdk else None, env,
                                     native=native, next_dev=f"{args.build}:{args.commit}")
+    graph = cargo_metadata(ROOT, env, "--filter-platform", triple)
+    remap_dev_paths(ROOT, graph["packages"], env)
     run([*command, "--offline"], ROOT, env)
     binaries = (cargo_dir if native else cargo_dir / triple) / "release"
     if source_state(ROOT) != (args.commit, False):

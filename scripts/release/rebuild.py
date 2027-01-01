@@ -337,15 +337,21 @@ def _build_environment(output):
     return env
 
 
+def cargo_metadata(source, env, *options):
+    # A successful Cargo invocation can still report lock waits and warnings
+    # on stderr. Only stdout belongs to the resolution document.
+    command = ["cargo", "metadata", "--offline", "--locked", "--format-version", "1", *options]
+    data = subprocess.run(command, check=True, cwd=source, env=env, stdout=subprocess.PIPE)
+    return parse_evidence_json(data.stdout)
+
+
 def verify_metadata(source, lock, env):
     for tool in ("cargo", "rustc"):
         version = subprocess.run([tool, "--version"], check=True, cwd=source, env=env,
                                  stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout
         if version.split()[:2] != [tool, env["RUSTUP_TOOLCHAIN"]]:
             raise ValueError(f"Installed {tool} does not match rust-toolchain.toml")
-    command = ["cargo", "metadata", "--offline", "--locked", "--all-features", "--format-version", "1"]
-    data = subprocess.run(command, check=True, cwd=source, env=env, stdout=subprocess.PIPE)
-    graph = parse_evidence_json(data.stdout)
+    graph = cargo_metadata(source, env, "--all-features")
     if not graph.get("resolve") or Path(graph["workspace_root"]).resolve() != source:
         raise ValueError("Expected a complete Cargo resolution in the restored workspace")
     root = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
@@ -382,6 +388,31 @@ def verify_metadata(source, lock, env):
             or (source / "Cargo.lock").read_bytes() != lock):
         raise ValueError("Resolved Cargo metadata differs from the restored workspace or lock")
     print(f"Resolved {len(members)} workspace members and {len(registry)} local registry packages offline")
+    return graph["packages"]
+
+
+def remap_dev_paths(source, packages, env):
+    """Keep file!() and generated source locations identical across Dev builds."""
+    paths = {source: "/iris", Path(env["CARGO_TARGET_DIR"]): "/iris/target"}
+    for crate in packages:
+        if crate["source"] is None:
+            continue
+        folder = Path(crate["manifest_path"]).parent
+        paths[folder.parent] = "/cargo/deps"
+        # A vendored directory may have a different name from its registry
+        # source, e.g. the gpui sibling required by the Apple shader builder.
+        slug = f"{crate['name']}-{crate['version']}"
+        if folder.name != slug:
+            paths[folder] = f"/cargo/deps/{slug}"
+    # rustc takes the last matching prefix. Keep the target linker options
+    # as separate arguments even when build directories contain spaces.
+    flags = env.pop("RUSTFLAGS", "").split()
+    for path in sorted(paths, key=lambda p: (len(p.parts), str(p))):
+        for prefix in dict.fromkeys((str(path), path.as_posix())):
+            if "\x1f" in prefix:
+                raise ValueError("Invalid separator in build path")
+            flags.append(f"--remap-path-prefix={prefix}={paths[path]}")
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
 
 
 def _verify_linux_sdk_inputs(sdk: Path, target: str, manifest: dict) -> None:
@@ -438,7 +469,7 @@ def checked_sdk(source, target, sdk, digest):
         return manifest
 
 
-def build_unsigned(source, lock, env, target, sdk=None, digest=None, *, dev=None):
+def build_unsigned(source, lock, env, target, sdk=None, digest=None, *, dev=None, packages=()):
     import package
 
     if target not in RUST_TARGETS:
@@ -466,6 +497,8 @@ def build_unsigned(source, lock, env, target, sdk=None, digest=None, *, dev=None
         native = dev["rust_host"] == triple
         binding = f"{dev['build']}:{dev['commit']}"
     command = package.release_build_command(triple, prefix, env, native=native, next_dev=binding)
+    if dev is not None:
+        remap_dev_paths(source, packages, env)
     subprocess.run([*command, "--offline"], check=True, cwd=source, env=env)
     if (source / "Cargo.lock").read_bytes() != lock:
         raise ValueError("Cargo.lock changed during rebuild")
@@ -548,10 +581,11 @@ def main(argv=None):
     lock = restore_sources(args.iris_source, args.iris_sha256, args.rust_source, args.rust_sha256, output, dev=dev)
     if args.metadata or args.build:
         env = _build_environment(output)
-        verify_metadata(output / "source", lock, env)
+        packages = verify_metadata(output / "source", lock, env)
         if args.build:
             sdk = args.sdk.resolve() if args.sdk is not None else None
-            build_unsigned(output / "source", lock, env, args.target, sdk, args.sdk_manifest_sha256, dev=dev)
+            build_unsigned(output / "source", lock, env, args.target, sdk, args.sdk_manifest_sha256,
+                           dev=dev, packages=packages)
 
 
 if __name__ == "__main__":

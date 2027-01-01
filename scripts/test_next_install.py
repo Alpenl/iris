@@ -939,6 +939,17 @@ class DevPackageTests(_Fixture):
         return receipt
 
     def check_launch(self, command, *, cwd, env, **kwargs):
+        if command[:2] == ["cargo", "metadata"]:
+            self.assertIs(kwargs["stdout"], subprocess.PIPE)
+            self.assertNotEqual(kwargs.get("stderr"), subprocess.STDOUT)
+            self.assertIn("--offline", command)
+            self.assertIn("--locked", command)
+            self.assertEqual(command[command.index("--filter-platform") + 1], package.RUST_TARGETS[self.target])
+            manifest = self.root / "cache with spaces/gpui/Cargo.toml"
+            graph = dict(packages=[dict(name="gpui", version="0.3.0", source="registry+fixture",
+                                        manifest_path=str(manifest))])
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(graph).encode(),
+                                               stderr=b"Blocking waiting for file lock on package cache")
         executable, option, *arguments = command
         self.assertTrue(executable.is_file())
         self.assertEqual(env["HOME"], str(cwd))
@@ -992,6 +1003,17 @@ class DevPackageTests(_Fixture):
         if command == ["cargo", "--version"]:
             return f"cargo {self.toolchain} (fixture)"
         if command[:2] == ["cargo", "build"]:
+            flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+            self.assertNotIn("RUSTFLAGS", env)
+            vendor = self.root / "cache with spaces"
+            for directory, stable in ((self.cargo, "/iris/target"), (vendor, "/cargo/deps"),
+                                      (vendor / "gpui", "/cargo/deps/gpui-0.3.0")):
+                self.assertIn(f"--remap-path-prefix={directory}={stable}", flags)
+            if self.target.startswith("macos-"):
+                self.assertIn("link-arg=-Wl,-headerpad_max_install_names", flags)
+            if self.target.startswith("windows-"):
+                self.assertIn("target-feature=+crt-static", flags)
+                self.assertIn("link-arg=/PDBALTPATH:%_PDB%", flags)
             self.assertEqual(env["IRIS_NEXT_DEV_PACKAGE"], f"7:{self.commit}")
             self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "off")
             self.assertEqual(env["CARGO_PROFILE_RELEASE_DEBUG"], "0")
