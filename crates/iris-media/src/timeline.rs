@@ -49,12 +49,33 @@ fn frame_at(u: &Update, millis: u64, luma: u8) -> bool {
     if u.state.position.abs_diff(Duration::from_millis(millis)) > Duration::from_millis(10) {
         return false;
     }
+    frame_luma(u, luma)
+}
+
+fn frame_during(u: &Update, start: u64, end: u64, luma: u8) -> bool {
+    position_during(u.state.position, start, end) && frame_luma(u, luma)
+}
+
+fn position_during(position: Duration, start: u64, end: u64) -> bool {
+    (Duration::from_millis(start)..=Duration::from_millis(end)).contains(&position)
+}
+
+fn frame_luma(u: &Update, luma: u8) -> bool {
     // Sample away from the subtitle. Limited-range YUV is converted to BGRA.
     let Some(super::Frame::Bgra { bgra, .. }) = &u.frame else {
         return false;
     };
     bgra.get(..3)
         .is_some_and(|rgb| rgb.iter().all(|&v| v.abs_diff(luma) < 10))
+}
+
+#[test]
+fn end_clock_window_covers_the_final_frame_duration() {
+    for position in [5950, 5951, 5976, 6000] {
+        assert!(position_during(Duration::from_millis(position), 5950, 6000));
+    }
+    assert!(!position_during(Duration::from_millis(5949), 5950, 6000));
+    assert!(!position_during(Duration::from_millis(6001), 5950, 6000));
 }
 
 #[test]
@@ -256,6 +277,18 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
             u.state.paused && frame_at(u, millis, luma)
         });
     };
+    let at_last_frame = |action| {
+        send(action);
+        wait(&player, &rx, |u| {
+            !u.state.ended && u.state.paused && frame_during(u, 5950, 6000, 232)
+        });
+    };
+    let settle_last_frame = |action| {
+        send(action);
+        wait(&player, &rx, |u| {
+            !u.state.ended && u.state.paused && position_during(u.state.position, 5950, 6000)
+        });
+    };
     let seek = |ms| Action::Seek(Duration::from_millis(ms));
     send(Action::Toggle);
     wait(&player, &rx, |u| u.state.paused);
@@ -315,13 +348,18 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
     at(Action::SeekBy(-30), 0, 30);
     send(Action::FrameBack);
     at(Action::FrameForward, 50, 30);
-    at(Action::SeekBy(30), 5950, 232);
+    // Clamping to the end and leaving EOF may expose the audio clock anywhere
+    // inside the final 50 ms video frame. The following exact step proves the
+    // player is not stuck on that frame.
+    at_last_frame(Action::SeekBy(30));
     at(seek(5400), 5400, 232);
     send(Action::Toggle);
     wait(&player, &rx, |u| u.state.ended);
 
-    // Natural EOF is after the last decoded picture on this sample.
-    at(Action::FrameBack, 5950, 232);
+    // The last picture is already displayed at natural EOF, so mpv need not
+    // publish another copy while leaving EOF. The following step must render
+    // the previous frame.
+    settle_last_frame(Action::FrameBack);
     at(Action::FrameBack, 5900, 232);
     at(seek(3200), 3200, 133);
     send(Action::Toggle);
