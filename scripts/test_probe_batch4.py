@@ -452,12 +452,28 @@ class Batch4FreezeAndExternalPackageTests(unittest.TestCase):
             fake_cli.write_bytes(b"fake-iris-cli-binary")
             fake_deno.write_bytes(b"fake-deno-binary")
 
+            if __package__:
+                from .official_packages import legacy
+            else:
+                from official_packages import legacy
+            source = webdav.REPO_ROOT / "plugins/bundled/webdav"
+            candidate = root / "iris.webdav-v0.0.14.irisplugin"
+            archive = legacy.packed({name: (source / name).read_bytes() for name in ("plugin.js", "plugin.json")})
+            candidate.write_bytes(archive + b"unexpected")
+            with self.assertRaisesRegex(ValueError, "exact source candidate"):
+                webdav.freeze_handoff(
+                    root / "tampered", iris_bin=fake_iris, iris_cli=fake_cli, webdav_package=candidate,
+                )
+            self.assertFalse((root / "tampered").exists())
+            candidate.write_bytes(archive)
+
             # Must refuse staging inside the repository checkout!
             with self.assertRaisesRegex(ValueError, "OUTSIDE"):
                 webdav.freeze_handoff(
                     webdav.REPO_ROOT / "tmp-illegal-freeze",
                     iris_bin=fake_iris,
                     iris_cli=fake_cli,
+                    webdav_package=candidate,
                 )
 
             out_dir = root / "handoff-frozen"
@@ -465,6 +481,7 @@ class Batch4FreezeAndExternalPackageTests(unittest.TestCase):
                 out_dir,
                 iris_bin=fake_iris,
                 iris_cli=fake_cli,
+                webdav_package=candidate,
                 deno_bin=fake_deno,
                 pdf_worker=fake_worker,
             )
@@ -479,7 +496,12 @@ class Batch4FreezeAndExternalPackageTests(unittest.TestCase):
             self.assertTrue((out_dir / "sdk" / "crates/iris-api/Cargo.toml").is_file())
             self.assertTrue((out_dir / "sdk" / "crates/iris-plugin-sdk/Cargo.toml").is_file())
             self.assertTrue((out_dir / "sdk" / "templates/counter.js").is_file())
-            self.assertTrue((out_dir / "webdav" / "webdav-handoff.json").is_file())
+            handoff = json.loads((out_dir / "webdav" / "webdav-handoff.json").read_bytes())
+            self.assertEqual(handoff["archive"], candidate.name)
+            self.assertEqual(handoff["archive_sha256"], b3.sha256_file(candidate))
+            self.assertFalse(handoff["distribution_approval_included"])
+            self.assertEqual((out_dir / "webdav" / candidate.name).read_bytes(), archive)
+            self.assertTrue((out_dir / "webdav" / "README.md").is_file())
             self.assertTrue((out_dir / "author_tools" / "iris-cli").is_file())
             self.assertTrue((out_dir / "public_reference" / "sdk/0.0.10/en.md").is_file())
             self.assertTrue((out_dir / "public_reference" / "CLI-README.md").is_file())

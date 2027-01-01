@@ -19,7 +19,7 @@ Features:
 
 Subcommands:
   freeze-handoff  Stage the 5 prescribed M3-2j/V04 frozen inputs outside the
-                  repo (zero host internal source code) and write
+                  repo, including --webdav-package, and write
                   `FROZEN-INPUTS.json` with exact SHA-256 digests.
   verify-frozen   Re-hash all 5 frozen inputs against `FROZEN-INPUTS.json`
                   to prove byte-identity before & after the external challenge.
@@ -895,11 +895,32 @@ def _git_head_commit(repo_root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def checked_webdav_candidate(path: Path, repo_root: Path = REPO_ROOT) -> tuple[dict, bytes]:
+    """Pin the exact two-file public candidate, including archive metadata."""
+    # Only staging needs the repository's deterministic official archive writer.
+    if __package__:
+        from .official_packages import legacy
+        from .release.next_install import _small
+    else:
+        from official_packages import legacy
+        from release.next_install import _small
+
+    project = repo_root / "plugins/bundled/webdav"
+    parts = {name: _small(project / name) for name in ("plugin.json", "plugin.js")}
+    manifest = legacy.parse_evidence_json(parts["plugin.json"])
+    expected = legacy.packed(parts)
+    filename = f"{manifest['id']}-v{manifest['version']}.irisplugin"
+    if path.name != filename or _small(path) != expected:
+        raise ValueError(f"--webdav-package must match the exact source candidate {filename}")
+    return manifest, expected
+
+
 def freeze_handoff(
     out_dir: Path,
     *,
     iris_bin: Path,
     iris_cli: Path,
+    webdav_package: Path,
     deno_bin: Path | None = None,
     cargo_target_dir: Path | None = None,
     pdf_worker: Path | None = None,
@@ -913,6 +934,7 @@ def freeze_handoff(
     if out_dir.exists() and any(out_dir.iterdir()):
         raise ValueError(f"--out must be a new or empty directory: {out_dir}")
 
+    provider, candidate = checked_webdav_candidate(webdav_package, repo_root)
     iris_bin = iris_bin.resolve(strict=True)
     iris_cli = iris_cli.resolve(strict=True)
     if deno_bin is not None:
@@ -968,23 +990,26 @@ def freeze_handoff(
         newline="\n",
     )
 
-    # 3. `webdav`: handoff summary & binary digests (host-controlled authenticated WebDAV +
-    #    frozen legacy `Resources/Plugins/iris.webdav.irisplugin` digest; zero host internals!)
+    # 3. Freeze the actual source package; no official installation approval is implied.
     webdav_dir = out_dir / "webdav"
     webdav_dir.mkdir()
+    (webdav_dir / webdav_package.name).write_bytes(candidate)
+    shutil.copyfile(repo_root / "plugins/bundled/webdav/README.md", webdav_dir / "README.md")
     legacy_webdav = repo_root / "Resources/Plugins/iris.webdav.irisplugin"
     legacy_index = repo_root / "Resources/Plugins/index.json"
     webdav_summary = {
-        "schema_version": 1,
-        "model": "host-controlled-authenticated-webdav",
-        "auth_protocols": ["anonymous", "rfc7617-basic", "rfc7616-digest-sha256", "rfc7616-digest-md5"],
-        "suffix_filtering": False,
-        "two_step_authorization": True,
-        "credential_leakage_to_viewers": False,
+        "schema_version": 2,
+        "model": "installed-source-provider",
+        "id": provider["id"],
+        "version": provider["version"],
+        "api_version": provider["api_version"],
+        "archive": webdav_package.name,
+        "archive_sha256": hashlib.sha256(candidate).hexdigest(),
+        "distribution_approval_included": False,
         "host_binary_name": iris_bin.name,
         "host_binary_sha256": b3.sha256_file(iris_bin),
-        "legacy_frozen_webdav_archive_sha256": b3.sha256_file(legacy_webdav) if legacy_webdav.is_file() else None,
-        "legacy_frozen_plugins_index_sha256": b3.sha256_file(legacy_index) if legacy_index.is_file() else None,
+        "legacy_frozen_webdav_archive_sha256": b3.sha256_file(legacy_webdav),
+        "legacy_frozen_plugins_index_sha256": b3.sha256_file(legacy_index),
         "cargo_target_dir_provided": cargo_target_dir is not None,
     }
     (webdav_dir / "webdav-handoff.json").write_text(
@@ -1113,6 +1138,19 @@ def verify_frozen(manifest_path: Path) -> dict:
         )
     if mismatches:
         raise ValueError("frozen input verification failed:\n  " + "\n  ".join(mismatches))
+
+    source_files = expected_inputs["webdav"]["files"]
+    handoff = json.loads((staged_root / "webdav/webdav-handoff.json").read_text(encoding="utf-8"))
+    archive = handoff.get("archive")
+    if (
+        handoff.get("schema_version") != 2
+        or handoff.get("model") != "installed-source-provider"
+        or not isinstance(archive, str)
+        or set(source_files) != {"webdav-handoff.json", "README.md", archive}
+        or not archive.endswith(".irisplugin")
+        or handoff.get("archive_sha256") != source_files[archive]
+    ):
+        raise ValueError("frozen WebDAV handoff lacks the installed source package")
 
     return {
         "command": "verify-frozen",
@@ -1692,6 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
     frz.add_argument("--out", type=Path, required=True)
     frz.add_argument("--iris-bin", type=Path, required=True)
     frz.add_argument("--iris-cli", type=Path, required=True)
+    frz.add_argument("--webdav-package", type=Path, required=True)
     frz.add_argument("--deno", type=Path, default=None)
     frz.add_argument("--cargo-target-dir", type=Path, default=None)
     frz.add_argument("--pdf-worker", type=Path, default=None)
@@ -1726,6 +1765,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.out,
                 iris_bin=args.iris_bin,
                 iris_cli=args.iris_cli,
+                webdav_package=args.webdav_package,
                 deno_bin=args.deno,
                 cargo_target_dir=args.cargo_target_dir,
                 pdf_worker=args.pdf_worker,
