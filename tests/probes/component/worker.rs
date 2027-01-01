@@ -26,6 +26,16 @@ fn main() -> io::Result<ExitCode> {
             out.write_all(b"P5\n")?;
             return Ok(ExitCode::from(17));
         }
+        "stall" => {
+            out.write_all(b"P5\n")?;
+            out.flush()?;
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(ExitCode::from(18));
+        }
+        "flood" => loop {
+            out.write_all(&[0; 4096])?;
+            out.flush()?;
+        },
         "overrun" => out.write_all(&[0; 16])?,
         "short" => out.write_all(b"P5\n")?,
         "malformed" => out.write_all(&[0; 15])?,

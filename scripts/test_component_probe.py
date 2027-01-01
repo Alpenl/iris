@@ -103,10 +103,30 @@ def linux_supported():
     return platform.machine() in LINUX_ARCH and linux_landlock_abi() >= 1
 
 
-def linux_preexec(worker):
-    """Apply Landlock (allow only worker + system loader RO/EX), seccomp-bpf, and rlimits."""
+def process_limits():
+    """Cap the tested POSIX child before exec, without changing the parent."""
     import resource
 
+    bounds = [
+        (resource.RLIMIT_CPU, 6), (resource.RLIMIT_FSIZE, 0),
+        (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 64),
+    ]
+    # Darwin's address space includes the shared cache. RLIMIT_AS is not a
+    # portable resident memory bound. This fixture has its own byte budgets.
+    if sys.platform.startswith("linux"):
+        bounds.append((resource.RLIMIT_AS, 64 << 20))
+    for res, value in bounds:
+        soft, hard = resource.getrlimit(res)
+        limit = min(soft, value) if soft != resource.RLIM_INFINITY else value
+        ceiling = min(hard, value) if hard != resource.RLIM_INFINITY else value
+        resource.setrlimit(res, (limit, ceiling))
+        actual = resource.getrlimit(res)
+        if any(n == resource.RLIM_INFINITY or n > value for n in actual):
+            raise PermissionError("child resource limits unavailable")
+
+
+def linux_preexec(worker):
+    """Apply Landlock (allow only worker + system loader RO/EX), seccomp-bpf, and rlimits."""
     machine = platform.machine()
     _, sys_seccomp, _ = LINUX_ARCH[machine]
     bpf_bytes, bpf_len = linux_bpf_program(machine)
@@ -119,17 +139,7 @@ def linux_preexec(worker):
             allow_paths.append(sys_dir)
 
     def _seal():
-        for res, val in (
-            (resource.RLIMIT_CPU, 6),
-            (resource.RLIMIT_FSIZE, 0),
-            (resource.RLIMIT_CORE, 0),
-            (resource.RLIMIT_NOFILE, 64),
-        ):
-            soft, hard = resource.getrlimit(res)
-            limit = min(soft, val) if soft != resource.RLIM_INFINITY else val
-            hlimit = min(hard, val) if hard != resource.RLIM_INFINITY else val
-            resource.setrlimit(res, (limit, hlimit))
-
+        process_limits()
         libc = ctypes.CDLL(None, use_errno=True)
         libc.syscall.restype = ctypes.c_long
         libc.prctl.restype = ctypes.c_int
@@ -204,11 +214,13 @@ def command(worker):
     return [SANDBOX, "-D", f"WORKER={worker}", "-p", profile, worker]
 
 
-def read_pipe(pipe, limit, timeout=3, phase="pipe read"):
+def read_pipe(pipe, limit, timeout=3, phase="pipe read", *, check=None):
     """Read at most limit bytes, even if the worker writes forever or never closes stdout."""
     deadline = time.monotonic() + timeout
     data = bytearray()
     while len(data) < limit:
+        if check is not None:
+            check()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"{phase} overdue")
@@ -222,8 +234,8 @@ def read_pipe(pipe, limit, timeout=3, phase="pipe read"):
                 time.sleep(min(0.005, remaining))
                 continue
             size = min(size, available)
-        elif not select.select([pipe], [], [], remaining)[0]:
-            raise TimeoutError(f"{phase} overdue")
+        elif not select.select([pipe], [], [], min(remaining, 0.02) if check else remaining)[0]:
+            continue
         part = os.read(pipe.fileno(), size)
         if not part:
             break
@@ -246,15 +258,33 @@ def start_worker(worker, args, *, control, sid=None):
                                 stderr=subprocess.DEVNULL)
     argv = [worker] if control else command(worker)
     return subprocess.Popen([*argv, *args], cwd=home, env=env, close_fds=True,
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                            preexec_fn=None if control else process_limits, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def check_loopback(listener):
+    """Confirm this very listener is reachable and received no unapproved connection."""
+    if select.select([listener], [], [], 0)[0]:
+        raise PermissionError("isolated worker reached a loopback endpoint")
+    with socket.socket() as client:
+        client.settimeout(1)
+        client.connect(listener.getsockname())
+        accepted, peer = listener.accept()
+        with accepted:
+            if peer != client.getsockname():
+                raise PermissionError("unexpected loopback peer")
+    if select.select([listener], [], [], 0)[0]:
+        raise PermissionError("unexpected late network delivery")
 
 
 @contextmanager
-def admitted_worker(worker, mode, *, sid=None, report=False):
+def admitted_worker(worker, mode, *, sid=None, report=False, check=None):
     """Yield one verified fixture worker, then close its pipes and reap on every exit."""
     control = mode == "control"
     if not supported():
         raise PermissionError("no tested isolation backend")
+    if check is not None:
+        check()
     win = sys.platform == "win32"
     with socket.socket() as listener, ExitStack() as endpoints:
         listener.bind(("127.0.0.1", 0))
@@ -263,15 +293,18 @@ def admitted_worker(worker, mode, *, sid=None, report=False):
         if win:
             receiver = endpoints.enter_context(windows.endpoints(listener))
             args.append(str(receiver.getsockname()[1]))
+        else:
+            listener.settimeout(1)
+            check_loopback(listener)
         with start_worker(worker, args, control=control, sid=sid) as child:
             try:
-                permissions = read_pipe(child.stdout, 4 if win else 3)
+                permissions = read_pipe(child.stdout, 4 if win else 3, check=check)
                 if control:
                     if child.wait(timeout=3):
                         raise RuntimeError("failed control process")
+                    accepted, _ = listener.accept()
+                    accepted.close()
                     if win:
-                        accepted, _ = listener.accept()
-                        accepted.close()
                         if receiver.recvfrom(2)[0] != b"W":
                             raise RuntimeError("control datagram missing")
                     yield child, permissions
@@ -290,6 +323,10 @@ def admitted_worker(worker, mode, *, sid=None, report=False):
                         udp = "denied" if permissions[3:] == b"D" else "locally queued"
                         print(f"M0-6e AppContainer SID verified, no capabilities or loopback exemption, "
                               f"TCP {tcp}, UDP {udp}, neither delivered, both controls reached", flush=True)
+                else:
+                    check_loopback(listener)
+                if check is not None:
+                    check()
                 yield child, permissions
             finally:
                 if child.poll() is None:
@@ -297,28 +334,33 @@ def admitted_worker(worker, mode, *, sid=None, report=False):
                 child.wait(timeout=3)
 
 
-def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
+def convert(worker, mode, pixels=RGB, *, sid=None, report=False, check=None):
     if len(pixels) != 12:
         raise ValueError("invalid input size")
+    if mode not in ("control", "convert", "cancel", "timeout", "partial", "overrun",
+                    "short", "malformed", "flood", "stall"):
+        raise ValueError("unreviewed operation")
     case = "wait" if mode in ("cancel", "timeout") else mode
-    with admitted_worker(worker, case, sid=sid, report=report) as (child, permissions):
+    with admitted_worker(worker, case, sid=sid, report=report, check=check) as (child, permissions):
         if mode == "control":
             return permissions
         child.stdin.write(pixels)
         child.stdin.close()
         if mode in ("cancel", "timeout"):
-            if read_pipe(child.stdout, 1) != b"W":
+            if read_pipe(child.stdout, 1, check=check) != b"W":
                 raise RuntimeError("worker did not acknowledge the input")
             if mode == "cancel":
                 child.terminate()
                 return child.wait(timeout=3)
-            read_pipe(child.stdout, 1, timeout=0.05, phase="conversion")
+            read_pipe(child.stdout, 1, timeout=0.05, phase="conversion", check=check)
             raise RuntimeError("expected a deadline overrun")
-        output = read_pipe(child.stdout, len(GRAYMAP) + 1)
+        output = read_pipe(child.stdout, len(GRAYMAP) + 1, check=check)
         if len(output) > len(GRAYMAP):
             raise ValueError("excess output")
         if child.wait(timeout=3):
             raise ChildProcessError(f"worker exit {child.returncode}")
+        if check is not None:
+            check()
         if len(output) != len(GRAYMAP):
             raise ValueError("short output")
         if not output.startswith(HEADER):
@@ -327,6 +369,17 @@ def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_denied_or_unknown_job_cannot_start_a_worker(self):
+        def revoked():
+            raise PermissionError("job withdrawn")
+
+        with patch(f"{__name__}.supported", return_value=True), patch(f"{__name__}.start_worker") as start:
+            with self.assertRaisesRegex(PermissionError, "job withdrawn"):
+                convert(Path("unused"), "convert", check=revoked)
+            with self.assertRaisesRegex(ValueError, "unreviewed operation"):
+                convert(Path("unused"), "unknown")
+            start.assert_not_called()
+
     def test_no_backend_or_wrong_size_refused_before_start(self):
         with patch.object(subprocess, "Popen") as start, patch.object(sys, "platform", "unknown"):
             with self.assertRaisesRegex(PermissionError, "no tested isolation"):
@@ -460,6 +513,74 @@ class NativeTests(unittest.TestCase):
             print(f"M0-6e {sys.platform} synthetic worker {self.worker.stat().st_size} bytes, "
                   f"adjacent read/write denied, launch through cleanup {elapsed:.1f} ms", flush=True)
 
+    def test_endpoint_delivery_beats_a_false_denial_receipt(self):
+        original, read = start_worker, read_pipe
+
+        def false_denial(*args, **kw):
+            self.assertEqual(read(*args, **kw), b"AAAA" if sys.platform == "win32" else b"AAA")
+            return b"DDDD" if sys.platform == "win32" else b"DDD"
+
+        with (patch(f"{__name__}.start_worker", side_effect=lambda worker, args, **kw:
+                    original(worker, args, control=True)),
+              patch(f"{__name__}.read_pipe", side_effect=false_denial)):
+            with self.assertRaisesRegex(PermissionError, "reached a loopback endpoint"):
+                self.convert("convert")
+
+    def test_withdrawal_after_handshake_before_input_during_wait_and_before_delivery(self):
+        original, read = start_worker, read_pipe
+        children, writes = [], []
+
+        @contextmanager
+        def observe(*args, **kw):
+            with original(*args, **kw) as child:
+                children.append(child)
+                write = child.stdin.write
+
+                def record(data):
+                    writes.append(bytes(data))
+                    return write(data)
+
+                with patch.object(child.stdin, "write", side_effect=record):
+                    yield child
+
+        def exercise(when):
+            admitted = False
+            waiting = 0
+
+            def observed_read(*args, **kw):
+                nonlocal admitted
+                result = read(*args, **kw)
+                admitted = True
+                return result
+
+            def check():
+                nonlocal waiting
+                if not admitted:
+                    return
+                if children[-1].stdin.closed:
+                    waiting += 1
+                if (when == "handshake" or (when == "waiting" and waiting >= 2)
+                        or (when == "finished" and children[-1].returncode == 0)):
+                    raise PermissionError("job withdrawn")
+
+            writes.clear()
+            mode = "stall" if when == "waiting" else "convert"
+            with (patch(f"{__name__}.read_pipe", side_effect=observed_read),
+                  self.assertRaisesRegex(PermissionError, "job withdrawn")):
+                convert(self.worker, mode, sid=self.sid, check=check)
+            self.assertEqual(writes, [] if when == "handshake" else [RGB])
+            self.assertIsNotNone(children[-1].returncode)
+            self.assertTrue(children[-1].stdin.closed and children[-1].stdout.closed)
+
+        with patch(f"{__name__}.start_worker", new=observe):
+            for when in ("handshake", "waiting", "finished"):
+                with self.subTest(when=when):
+                    exercise(when)
+        self.assertEqual(len(children), 3)
+        self.assertEqual(children[1].returncode, windows.ABORTED if sys.platform == "win32" else -signal.SIGKILL)
+        self.assertEqual(children[2].returncode, 0)
+        self.assertEqual(self.convert("convert"), GRAYMAP)
+
     def test_cleanup_after_abort_timeout_and_output_faults(self):
         original = start_worker
         children = []
@@ -481,12 +602,15 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(children[-1].returncode, windows.ABORTED if win else -signal.SIGKILL)
             with self.assertRaisesRegex(ChildProcessError, "exit 17"):
                 self.convert("partial")
+            with self.assertRaisesRegex(ValueError, "excess output"):
+                self.convert("flood")
+            self.assertEqual(children[-1].returncode, windows.ABORTED if win else -signal.SIGKILL)
             for mode, error in (("overrun", "excess output"), ("short", "short output"),
                                 ("malformed", "wrong graymap header")):
                 with self.assertRaisesRegex(ValueError, error):
                     self.convert(mode)
             self.assertEqual(self.convert("convert"), GRAYMAP)
-        self.assertEqual(len(children), 7)
+        self.assertEqual(len(children), 8)
         for child in children:
             self.assertTrue(child.stdin.closed and child.stdout.closed)
             self.assertIsNotNone(child.returncode)
