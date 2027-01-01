@@ -144,6 +144,48 @@ impl DirectReview {
         self.redirected_from.as_deref()
     }
 
+    #[cfg(feature = "devtools")]
+    pub(super) fn allows_archive(&self) -> bool {
+        matches!(self.destination, HttpDestination::ConfirmedLocal(_))
+            && self.redirected_from.is_none()
+            && self.url.query().is_none()
+    }
+
+    /// Review metadata only. No range, redirected object, directory listing
+    /// or temporary playback file is authorized by this first gesture.
+    #[cfg(feature = "devtools")]
+    pub(super) fn archive(
+        self,
+        profile: u64,
+        cancel: CancelToken,
+        expires: Instant,
+    ) -> Result<super::session::Selection, ReadError> {
+        if !self.allows_archive() || Instant::now() >= expires {
+            return Err(ReadError::Denied);
+        }
+        let title = self.canonical_origin_path();
+        let outcome = probe_with_headers(self, profile, cancel, BTreeMap::new(), Probe::Archive)
+            .map_err(|error| match error {
+                DirectError::Oversize => ReadError::LimitExceeded,
+                DirectError::Transport => ReadError::Transport,
+                DirectError::Cancelled => ReadError::Revoked,
+                DirectError::Response => ReadError::InvalidResponse,
+                _ => ReadError::Denied,
+            })?;
+        let ProbeOutcome::Ready(media) = outcome else {
+            return Err(ReadError::Denied);
+        };
+        if media.cancel.is_cancelled() || Instant::now() >= expires || expires > media.expires {
+            return Err(ReadError::Revoked);
+        }
+        Ok(super::session::Selection {
+            source: media.source,
+            title,
+            size: media.size,
+            expires,
+        })
+    }
+
     pub(super) fn warning(&self, english: bool) -> &'static str {
         let (zh, en) = match (self.destination, self.url.scheme() == "http") {
             (HttpDestination::Public, _) => (
@@ -244,7 +286,16 @@ pub(super) fn probe(
     profile: u64,
     cancel: CancelToken,
 ) -> Result<ProbeOutcome, DirectError> {
-    probe_with_headers(review, profile, cancel, BTreeMap::new(), false)
+    probe_with_headers(review, profile, cancel, BTreeMap::new(), Probe::Playback)
+}
+
+#[derive(Clone, Copy)]
+enum Probe {
+    Playback,
+    #[cfg(feature = "devtools")]
+    Archive,
+    #[cfg(test)]
+    FollowCrossOrigin,
 }
 
 fn probe_with_headers(
@@ -252,8 +303,15 @@ fn probe_with_headers(
     profile: u64,
     cancel: CancelToken,
     mut headers: BTreeMap<String, String>,
-    allow_cross_origin_follow_for_test: bool,
+    purpose: Probe,
 ) -> Result<ProbeOutcome, DirectError> {
+    let (head_only, limit, allow_cross_origin) = match purpose {
+        Probe::Playback => (false, MAX_BYTES, false),
+        #[cfg(feature = "devtools")]
+        Probe::Archive => (true, u64::from(u32::MAX), false),
+        #[cfg(test)]
+        Probe::FollowCrossOrigin => (false, MAX_BYTES, true),
+    };
     if cancel.is_cancelled() {
         return Err(DirectError::Cancelled);
     }
@@ -297,6 +355,9 @@ fn probe_with_headers(
         })?;
 
         if matches!(stream.status, 301 | 302 | 303 | 307 | 308) {
+            if head_only {
+                return Err(DirectError::RedirectBlocked);
+            }
             let Some(loc) = stream.headers.get("location").filter(|s| !s.is_empty()) else {
                 return Err(DirectError::Response);
             };
@@ -307,7 +368,7 @@ fn probe_with_headers(
             let origin_changed = next_url.origin() != cur_url.origin();
             if origin_changed {
                 strip_cross_origin_headers(&mut headers, &initial_origin, &next_url.origin());
-                if !allow_cross_origin_follow_for_test {
+                if !allow_cross_origin {
                     return Ok(ProbeOutcome::NeedsApproval(DirectReview {
                         url: next_url,
                         destination: next_dest,
@@ -335,7 +396,7 @@ fn probe_with_headers(
                     .ok_or(DirectError::Response)?;
                 (size, etag)
             }
-            405 | 501 => {
+            405 | 501 if !head_only => {
                 // Server disallows HEAD: fall back to a strictly bounded 1-byte
                 // range probe and refuse any non-206 full-body response.
                 let range_stream = open_stream_once(
@@ -371,7 +432,7 @@ fn probe_with_headers(
             _ => return Err(DirectError::Response),
         };
 
-        if size == 0 || size > MAX_BYTES {
+        if size == 0 || size > limit {
             return Err(DirectError::Oversize);
         }
         let source_id = NEXT_DIRECT_SOURCE
@@ -412,7 +473,7 @@ fn probe_with_headers(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{startup::Mode, ui::sources::media};
     use std::{
@@ -427,7 +488,9 @@ mod tests {
         (server, addr)
     }
 
-    fn read_http_request(server: &TcpListener) -> (std::net::TcpStream, String) {
+    pub(in crate::ui::sources) fn read_http_request(
+        server: &TcpListener,
+    ) -> (std::net::TcpStream, String) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
             match server.accept() {
@@ -466,6 +529,75 @@ mod tests {
         pcm.extend_from_slice(&8u32.to_le_bytes());
         pcm.extend_from_slice(&[0u8; 8]);
         pcm
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn archive_head_uses_the_zip32_limit_without_starting_a_download() {
+        let (server, addr) = bind_loopback();
+        let size = 512u64 << 20;
+        let review = DirectReview::new(&format!("http://{addr}/book.cbz")).unwrap();
+        let cancel = CancelToken::new();
+        let media = std::thread::scope(|s| {
+            let probe = s.spawn(|| {
+                review.archive(7, cancel.clone(), Instant::now() + Duration::from_secs(60))
+            });
+            let (mut socket, request) = read_http_request(&server);
+            assert!(request.starts_with("HEAD /book.cbz HTTP/1.1\r\n"));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"book\"\r\n\r\n"
+            )
+            .unwrap();
+            probe.join().unwrap().unwrap()
+        });
+        assert_eq!(media.size, size);
+        let grant = media
+            .source
+            .grant(ReadPurpose::Open, 0..size, media.expires)
+            .unwrap();
+        assert!(!grant.cacheable());
+        cancel.cancel();
+        assert_eq!(grant.check(), Err(ReadError::Revoked));
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn archive_never_follows_redirects_or_falls_back_when_head_or_revision_is_missing() {
+        let (server, addr) = bind_loopback();
+        let expires = Instant::now() + Duration::from_secs(60);
+        let review = DirectReview::new(&format!("http://{addr}/book.cbz")).unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(review.clone().archive(7, cancelled, expires).is_err());
+        for url in [
+            "https://cdn.example.invalid/book.cbz".to_owned(),
+            format!("http://{addr}/book.cbz?token=private"),
+        ] {
+            let review = DirectReview::new(&url).unwrap();
+            assert!(!review.allows_archive());
+            assert_eq!(
+                review.archive(7, CancelToken::new(), expires).err(),
+                Some(ReadError::Denied)
+            );
+        }
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        for response in [
+            "302 Found\r\nLocation: /different.cbz\r\nContent-Length: 0",
+            "405 Method Not Allowed\r\nContent-Length: 0",
+            "200 OK\r\nETag: W/\"weak\"\r\nContent-Length: 409",
+            "200 OK\r\nETag: \"v1\"\r\nContent-Length: 4294967296",
+        ] {
+            std::thread::scope(|s| {
+                let check = s.spawn(|| review.clone().archive(7, CancelToken::new(), expires));
+                let (mut socket, request) = read_http_request(&server);
+                assert!(request.starts_with("HEAD /book.cbz HTTP/1.1\r\n"));
+                write!(socket, "HTTP/1.1 {response}\r\n\r\n").unwrap();
+                assert!(check.join().unwrap().is_err());
+            });
+            assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
     }
 
     #[test]
@@ -542,7 +674,7 @@ mod tests {
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
             });
-            let result = probe_with_headers(review.clone(), 7, CancelToken::new(), auth.clone(), false);
+            let result = probe_with_headers(review.clone(), 7, CancelToken::new(), auth.clone(), Probe::Playback);
             server.join().unwrap();
             result
         })
@@ -584,7 +716,7 @@ mod tests {
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
             });
-            let result = probe_with_headers(review, 7, CancelToken::new(), auth, true);
+            let result = probe_with_headers(review, 7, CancelToken::new(), auth, Probe::FollowCrossOrigin);
             sa.join().unwrap();
             sb.join().unwrap();
             result

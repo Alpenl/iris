@@ -162,6 +162,8 @@ impl Browser {
     pub(in crate::ui::sources) fn heading(&self, en: bool) -> &'static str {
         let (zh, english) = match &self.stage {
             Stage::Picking => ("选择 ZIP / CBZ", "Choose ZIP / CBZ"),
+            #[cfg(feature = "devtools")]
+            Stage::Probing => ("核对 ZIP / CBZ 地址", "Check ZIP / CBZ address"),
             Stage::Review(_) if self.work.is_some() => {
                 ("正在查看压缩包目录", "Reading archive index")
             }
@@ -195,6 +197,11 @@ impl Browser {
         }
         if self.work.is_some() {
             let notice = match self.stage {
+                #[cfg(feature = "devtools")]
+                Stage::Probing => a.label(
+                    "正在核对文件大小和版本，未读取压缩包内容。",
+                    "Checking file size and version without reading the archive body.",
+                ),
                 Stage::Picking => a.label(
                     "请选择单个本地文件。正在核对所选文件…",
                     "Choose a single local file. Checking selection…",

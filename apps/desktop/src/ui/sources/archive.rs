@@ -39,6 +39,8 @@ pub(super) struct Browser {
 
 enum Stage {
     Picking,
+    #[cfg(feature = "devtools")]
+    Probing,
     Review(session::Selection),
     Book(Book),
 }
@@ -279,6 +281,8 @@ impl Browser {
                     }
                 }
                 Stage::Picking => {}
+                #[cfg(feature = "devtools")]
+                Stage::Probing => {}
             }
         }
         add(Action::Exit);
@@ -311,6 +315,31 @@ impl Browser {
                 Ok(Ok(None)) => Ok(Reply::Cancelled),
                 _ => Err(ReadError::Denied),
             };
+            let _ = weak.update_in(cx, |host, window, cx| {
+                host.archive_result(&owner, result, window, cx);
+            });
+        }));
+    }
+
+    #[cfg(feature = "devtools")]
+    fn probe(
+        &mut self,
+        review: super::http_url::DirectReview,
+        profile: u64,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.stage = Stage::Probing;
+        let owner = self.owner.clone();
+        let cancel = owner.clone();
+        let expires = self.expires;
+        let work = cx.background_executor().spawn(async move {
+            review
+                .archive(profile, cancel, expires)
+                .map(Reply::Selected)
+        });
+        self.work = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
             let _ = weak.update_in(cx, |host, window, cx| {
                 host.archive_result(&owner, result, window, cx);
             });
@@ -386,7 +415,9 @@ impl Panel {
                 .selected
                 .or_else(|| book.page.anchor())
                 .map(Action::Row),
-            (Action::Exit, _) if self.session.is_some() => Some(Action::Browse),
+            (Action::Exit, _) if self.session.is_some() || self.direct_review.is_some() => {
+                Some(Action::Browse)
+            }
             (Action::Exit, _) => Some(Action::Pick),
             _ => None,
         };
@@ -395,6 +426,18 @@ impl Panel {
                 let expires = Instant::now() + Duration::from_secs(30 * 60);
                 let mut browser = Browser::new(expires, window, cx);
                 browser.pick(self.profile.map_or(0, |p| p.0), window, cx);
+                self.archive = Some(browser);
+                Ok(())
+            }
+            #[cfg(feature = "devtools")]
+            Action::Browse if self.archive.is_none() && self.direct_review.is_some() => {
+                let Some(review) = self.direct_review.as_ref().filter(|r| r.allows_archive())
+                else {
+                    return;
+                };
+                let expires = Instant::now() + Duration::from_secs(30 * 60);
+                let mut browser = Browser::new(expires, window, cx);
+                browser.probe(review.clone(), self.profile.map_or(0, |p| p.0), window, cx);
                 self.archive = Some(browser);
                 Ok(())
             }
@@ -504,6 +547,10 @@ impl Desktop {
                 Reply::Selected(file) if matches!(browser.stage, Stage::Picking) => {
                     browser.review(file)?
                 }
+                #[cfg(feature = "devtools")]
+                Reply::Selected(file) if matches!(browser.stage, Stage::Probing) => {
+                    browser.review(file)?
+                }
                 Reply::Listed(directory)
                     if matches!(browser.stage, Stage::Review(_))
                         && directory.archive.is_active() =>
@@ -535,7 +582,7 @@ impl Desktop {
             }
             Err(e) => {
                 if e == ReadError::Transport
-                    && browser.selection.is_some()
+                    && (browser.selection.is_some() || panel.direct_review.is_some())
                     && let Some(notice) = browser.stage.retry_notice()
                 {
                     panel.notice = Some(notice);

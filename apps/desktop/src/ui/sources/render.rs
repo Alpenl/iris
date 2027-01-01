@@ -907,6 +907,13 @@ impl Panel {
         }
         if let Some(direct) = &self.direct_review {
             let address = direct.canonical_origin_path();
+            #[cfg(feature = "devtools")]
+            let body = body.when(direct.allows_archive(), |body| {
+                body.child(hint_l(
+                    "选择 ZIP / CBZ 时，先用 HEAD 核对大小和强版本标识。仅支持当前地址，不跟随重定向。查看目录和预览条目需分别确认。",
+                    "For ZIP / CBZ, check size and strong ETag with HEAD at this exact address. No redirects. Index and item preview each require approval.",
+                ))
+            });
             return body
                 .child(canonical_address(
                     &address,
@@ -924,8 +931,8 @@ impl Panel {
                 .child(warning(direct.warning(en), address.starts_with("http://"), t))
                 .child(divider_h(t))
                 .child(lead_l(
-                    "同意后仅按范围读取此地址（最多 32 MiB，需强版本标识）并写入本次会话的私有临时目录。",
-                    "Approval fetches only this URL by byte range (up to 32 MiB with a strong ETag) into this session's private temp directory.",
+                    "同意点播后按范围读取此地址（最多 32 MiB，需强版本标识）并写入本次会话的私有临时目录。",
+                    "Playback approval fetches this URL by byte range (up to 32 MiB with a strong ETag) into this session’s private temp directory.",
                 ))
                 .child(hint_l(
                     "跨来源重定向会自动清除凭据并再次确认。仅限本窗口，不写入播放列表导出或本地库。",

@@ -185,6 +185,71 @@ fn webdav_index_never_fetches_pages_and_one_authorized_preview_leaves_siblings_u
     );
 }
 
+#[cfg(feature = "devtools")]
+#[test]
+fn direct_archive_head_index_and_selected_page_are_separate_cancellable_reads() {
+    use crate::ui::sources::http_url::{DirectReview, tests::read_http_request};
+    use std::io::{ErrorKind, Write};
+    let (server, _) = session::tests::listener();
+    let url = format!("http://{}/dav/opaque", server.local_addr().unwrap());
+    let owner = CancelToken::new();
+    let select = || {
+        std::thread::scope(|s| {
+            let check = s.spawn(|| {
+                DirectReview::new(&url).unwrap().archive(
+                    7,
+                    owner.clone(),
+                    Instant::now() + Duration::from_secs(60),
+                )
+            });
+            let (mut socket, request) = read_http_request(&server);
+            assert!(request.starts_with("HEAD /dav/opaque HTTP/1.1\r\n"));
+            assert!(!request.to_lowercase().contains("authorization:"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 409\r\n\r\n")
+                .unwrap();
+            check.join().unwrap().unwrap()
+        })
+    };
+    let file = select();
+    assert_eq!(file.title, url);
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let whole = "HTTP/1.1 200 OK\r\nContent-Length: 409\r\nETag: \"v1\"\r\n\r\n";
+    assert_eq!(
+        session::tests::exchange(&server, "387-408", whole, || worker::list(grant(
+            &file.source
+        )))
+        .err(),
+        Some(ReadError::InvalidResponse)
+    );
+    assert!(file.source.is_revoked());
+    let file = select();
+    let directory = ranges(&server, &[(387, 408), (216, 386)], || {
+        worker::list(grant(&file.source))
+    })
+    .unwrap();
+    let read = || worker::preview(&directory.archive, 0);
+    check_pixel(ranges(&server, &[(0, 29), (30, 41), (42, 111)], read).unwrap());
+    assert_eq!(
+        session::tests::exchange_bytes(
+            &server,
+            "0-29",
+            b"",
+            || {
+                owner.cancel();
+            },
+            read
+        )
+        .err(),
+        Some(ReadError::Revoked)
+    );
+    assert!(!directory.archive.is_active());
+    assert_eq!(
+        session::tests::save::local(&server, read).err(),
+        Some(ReadError::Revoked)
+    );
+}
+
 #[test]
 fn a_remote_whole_body_response_is_refused_with_no_second_request() {
     use session::tests::exchange;

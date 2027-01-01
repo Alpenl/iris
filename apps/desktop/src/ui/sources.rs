@@ -443,6 +443,14 @@ impl Panel {
             add(Action::CancelPlay);
         } else if self.direct_review.is_some() {
             add(Action::Back);
+            #[cfg(feature = "devtools")]
+            if self
+                .direct_review
+                .as_ref()
+                .is_some_and(http_url::DirectReview::allows_archive)
+            {
+                add(Action::Archive(archive::Action::Browse));
+            }
             add(Action::ApproveDirectUrl);
         } else if let Some(session) = &self.session {
             if self.reading.is_some() {
