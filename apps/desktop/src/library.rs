@@ -112,17 +112,11 @@ pub(crate) async fn resolve(
 /// Progress for a file the user opened directly. Reads metadata only: hashing
 /// a whole film just to remember its position would hold up playback.
 pub(crate) fn loose(client: &ProfileClient, path: &std::path::Path) -> Option<MediaKey> {
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
-    let modified = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+    let stamp = FileStamp::follow(path).ok()?;
     Some(MediaKey::loose(
         ProfileId(client.profile_id()),
         path.to_str()?,
-        meta.len(),
-        modified.as_nanos(),
+        stamp.revision_key(),
     ))
 }
 
@@ -499,6 +493,78 @@ mod tests {
             assert_ne!(next[1], keys[1]);
             assert_eq!(next[2], keys[2]);
             assert_eq!(next[3], keys[1]);
+            worker.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn same_name_size_and_modified_time_cannot_link_a_replacement_to_the_old_cut() {
+        use crate::profile::ProfileWorker;
+        use futures::executor::block_on;
+        use iris_data::ProfileMode;
+        use std::fs::{self, File, FileTimes};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let clip = root.join("show.mp4");
+        let other = root.join("other.mp4");
+        fs::write(&clip, b"takeA").unwrap();
+        fs::write(&other, b"takeB").unwrap();
+        let stamp = fs::metadata(&clip).unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(stamp))
+            .unwrap();
+        block_on(async {
+            let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let first = loose(&client, &clip).unwrap();
+            let saved = client
+                .submit(move |db| {
+                    db.commit(
+                        db.session_id(),
+                        &[Change {
+                            collection: Collection::Progress,
+                            key: &progress_key(first),
+                            expected: None,
+                            value: b"original record",
+                        }],
+                    )
+                })
+                .unwrap()
+                .recv()
+                .await
+                .unwrap()
+                .unwrap();
+            worker.shutdown().unwrap();
+            let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            assert_eq!(fs::read(&clip).unwrap(), b"takeA");
+            assert_eq!(loose(&client, &clip), Some(first));
+            fs::rename(&clip, root.join("original.mp4")).unwrap();
+            fs::rename(&other, &clip).unwrap();
+            assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), stamp);
+            let replacement = loose(&client, &clip).unwrap();
+            assert_eq!(replacement.content, first.content);
+            assert_ne!(replacement.revision, first.revision);
+            let read = client
+                .submit(move |db| {
+                    let get = |k| db.get(Collection::Progress, &progress_key(k)).unwrap();
+                    (get(first).unwrap(), get(replacement))
+                })
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            assert_eq!(read.0.revision, saved);
+            assert_eq!(read.0.value, b"original record");
+            assert!(read.1.is_none());
             worker.shutdown().unwrap();
         });
     }

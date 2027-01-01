@@ -160,7 +160,7 @@ mod tests {
     use iris_app::{Player, resume::ProfileId};
 
     fn key(name: &str) -> MediaKey {
-        MediaKey::loose(ProfileId(7), name, 1, 1)
+        MediaKey::loose(ProfileId(7), name, [1; 32])
     }
 
     fn place(name: &str) -> Place {

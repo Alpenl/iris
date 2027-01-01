@@ -314,7 +314,7 @@ fn mentions_cover_bound_linked_and_unsaved_notes_once_each() {
     assert_eq!(ids, [(fresh.id, true), (linked, true), (both, false)]);
     assert_eq!(rows[2].media, Some(key[0]));
 
-    let loose = MediaKey::loose(key[0].profile, "/x/y.mkv", 1, 1);
+    let loose = MediaKey::loose(key[0].profile, "/x/y.mkv", [1; 32]);
     let bound = written(db, NoteTarget::Media(loose), "库外");
     assert_eq!(keys(&mentions(db, loose).unwrap()), [Key::Saved(bound)]);
 }

@@ -268,7 +268,7 @@ fn a_live_alias_in_an_unselected_folder_prevents_an_ambiguous_reassociation() {
 
 #[test]
 fn loose_files_keep_a_stable_identity_apart_from_the_library() {
-    let key = |path, size| MediaKey::loose(ProfileId(7), path, size, 5);
+    let key = |path, revision| MediaKey::loose(ProfileId(7), path, [revision; 32]);
     let film = key("/v/a.mkv", 10);
     assert!(film.is_loose());
     assert_eq!(film, key("/v/a.mkv", 10));

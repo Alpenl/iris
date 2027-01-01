@@ -29,20 +29,17 @@ const LOOSE: u64 = 1 << 63;
 impl MediaKey {
     /// A local file outside the library, known by its place and version. It
     /// carries playback progress only. Annotations need a verified entry.
-    pub fn loose(profile: ProfileId, path: &str, size: u64, modified_ns: u128) -> Self {
+    /// The file revision includes the filesystem object and change time, since
+    /// a replacement can have the original size and modification time.
+    pub fn loose(profile: ProfileId, path: &str, revision: [u8; 32]) -> Self {
         // FNV-1a. The result is stored, so it must not change between builds.
-        let hash = |bytes: &[u8]| {
-            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-            })
-        };
-        let mut version = [0u8; 24];
-        version[..8].copy_from_slice(&size.to_le_bytes());
-        version[8..].copy_from_slice(&modified_ns.to_le_bytes());
+        let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
         Self {
             profile,
-            content: ContentId(hash(path.as_bytes()) | LOOSE),
-            revision: ContentRevision(hash(&version)),
+            content: ContentId(hash | LOOSE),
+            revision: ContentRevision(u64::from_le_bytes(*revision.first_chunk().unwrap())),
         }
     }
 
