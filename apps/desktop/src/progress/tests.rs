@@ -589,6 +589,9 @@ fn a_late_open_cannot_overwrite_a_rewatch_after_the_newer_window_closed() {
 }
 
 async fn local(history: &mut History, path: &Path) -> (Player, Target, Tracking) {
+    if !path.exists() {
+        std::fs::write(path, b"local").unwrap();
+    }
     open_media(history, path, key(&history.client)).await
 }
 
@@ -620,7 +623,10 @@ async fn open_media(
         .unwrap()
         .await
         .unwrap();
-    tracking.remember_local(&request);
+    tracking.remember_local(
+        &request,
+        iris_base::fs_util::FileStamp::follow(path).unwrap(),
+    );
     (player, target, tracking)
 }
 
@@ -675,9 +681,9 @@ fn clear_recent_excludes_a_closed_window_but_keeps_its_progress_and_a_new_open()
         assert_eq!(seek(&mut second, &mut b, tb, 12).await, Ok(true));
         let items = recent(&worker).await;
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].0, moved.to_str().unwrap());
+        assert_eq!(items[0].path, moved.to_str().unwrap());
         assert_eq!(
-            iris_app::resume::saved(items[0].1.as_ref().unwrap())
+            iris_app::resume::saved(items[0].progress.as_ref().unwrap())
                 .unwrap()
                 .position,
             Duration::from_secs(12)
@@ -734,10 +740,11 @@ fn clear_progress_invalidates_live_rows_unresolved_opens_and_prepared_first_writ
         assert_eq!(second.progress(&b, tb), None);
         let (c, tc, reopened) = local(&mut history, &path).await;
         assert_eq!(reopened.progress(&c, tc), None);
-        assert_eq!(
-            recent(&worker).await,
-            [(path.to_str().unwrap().to_owned(), None)]
-        );
+        let recent = recent(&worker).await;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, path.to_str().unwrap());
+        assert_eq!(recent[0].media_key(), Some(tb.media));
+        assert!(recent[0].progress.is_none());
         drop(history);
         worker.shutdown().unwrap();
     });
@@ -820,7 +827,7 @@ fn authorized_scan_binds_a_playing_file_before_import_and_delayed_saves_use_the_
                         let files = db.recent().unwrap();
                         if let Some(r) = record.as_ref() {
                             assert_eq!(files.len(), 1);
-                            assert_eq!(files[0].1.as_ref(), Some(&r.value));
+                            assert_eq!(files[0].progress.as_ref(), Some(&r.value));
                         }
                         record.map(|r| {
                             (

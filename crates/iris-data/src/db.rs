@@ -8,7 +8,7 @@ use std::{collections::HashSet, fmt, io, path::Path};
 
 mod files;
 mod progress;
-pub use progress::OpenFile;
+pub use progress::{OpenFile, Recent, RecentFile};
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -105,9 +105,6 @@ impl From<rusqlite::Error> for DbError {
         }
     }
 }
-
-/// The path of a recent file with its raw progress record.
-pub type Recent = (String, Option<Vec<u8>>);
 
 pub struct Database<'p> {
     // Drop the connection before releasing the writer lock.
@@ -416,7 +413,7 @@ impl<'p> Database<'p> {
         &mut self,
         session: u64,
         position: Change<'_>,
-        recent: Option<(&str, u64)>,
+        recent: Option<RecentFile<'_>>,
         preflight: impl FnOnce() -> Result<(), DbError>,
     ) -> Result<u64, DbError> {
         self.check_writable(session)?;
@@ -429,7 +426,7 @@ impl<'p> Database<'p> {
         self.write_records(
             session,
             &[position],
-            recent.map(|(path, now)| (media, path, now)),
+            recent.map(|file| (media, file)),
             &[],
             preflight,
         )
@@ -452,15 +449,15 @@ impl<'p> Database<'p> {
         &mut self,
         session: u64,
         changes: &[Change<'_>],
-        recent: Option<(&str, &str, u64)>,
+        recent: Option<(&str, RecentFile<'_>)>,
         moves: &[progress::Move],
         preflight: impl FnOnce() -> Result<(), DbError>,
     ) -> Result<u64, DbError> {
-        if let Some((media, path, _)) = recent {
+        if let Some((media, RecentFile { path, .. })) = recent {
             if media.is_empty() || path.is_empty() || media.contains('\0') || path.contains('\0') {
                 return Err(DbError::Invalid);
             }
-            if 28 + media.len() > 4096 || path.len() > RECORD_BYTES {
+            if progress::RECENT_PREFIX + media.len() > 4096 || path.len() > RECORD_BYTES {
                 return Err(DbError::Limit);
             }
         }
@@ -533,16 +530,21 @@ impl<'p> Database<'p> {
             let Ok(path) = std::str::from_utf8(value) else {
                 continue;
             };
-            let mut progress = None;
-            if let Some(media) = key.splitn(3, '/').nth(2) {
-                prog_key.clear();
-                prog_key.push_str("progress/");
-                prog_key.push_str(media);
-                check_key(&prog_key)?;
-                let p = params![Collection::Progress as i64, &prog_key];
-                progress = lookup.query_row(p, |r| r.get::<_, Vec<u8>>(0)).optional()?;
-            }
-            items.push((path.to_owned(), progress));
+            let Some((_, version, media)) = progress::recent_parts(key) else {
+                continue;
+            };
+            prog_key.clear();
+            prog_key.push_str("progress/");
+            prog_key.push_str(media);
+            check_key(&prog_key)?;
+            let p = params![Collection::Progress as i64, &prog_key];
+            let progress = lookup.query_row(p, |r| r.get::<_, Vec<u8>>(0)).optional()?;
+            items.push(Recent {
+                path: path.to_owned(),
+                media: media.to_owned(),
+                version: version.to_owned(),
+                progress,
+            });
         }
         Ok(items)
     }

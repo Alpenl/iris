@@ -591,6 +591,23 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
     );
 }
 
+fn recent_file(path: &str, time: u64) -> RecentFile<'_> {
+    RecentFile {
+        path,
+        version: [3; 32],
+        time,
+    }
+}
+
+fn recent_entry(media: &str, path: &str, progress: Option<&[u8]>) -> Recent {
+    Recent {
+        path: path.into(),
+        media: media.into(),
+        version: "03".repeat(32),
+        progress: progress.map(Vec::from),
+    }
+}
+
 // Seed standalone recent data, including entries whose progress was cleared.
 impl Database<'_> {
     fn touch_recent(
@@ -600,8 +617,14 @@ impl Database<'_> {
         path: &str,
         now_ms: u64,
     ) -> Result<(), DbError> {
-        self.write_records(session, &[], Some((media, path, now_ms)), &[], || Ok(()))
-            .map(drop)
+        self.write_records(
+            session,
+            &[],
+            Some((media, recent_file(path, now_ms))),
+            &[],
+            || Ok(()),
+        )
+        .map(drop)
     }
 }
 
@@ -612,7 +635,7 @@ fn position_and_recent_file_share_revision_and_rollback_even_after_eviction() {
     let s = db.session_id();
     let key = "progress/1/2/3";
     let position = put(Collection::Progress, key, b"30");
-    let recent = Some(("/v/a.mkv", 100));
+    let recent = Some(recent_file("/v/a.mkv", 100));
     assert_eq!(
         db.commit_progress(s, position, recent, || Err(DbError::Stale)),
         Err(DbError::Stale)
@@ -622,14 +645,14 @@ fn position_and_recent_file_share_revision_and_rollback_even_after_eviction() {
     assert_eq!(db.commit_progress(s, position, recent, || Ok(())), Ok(1));
     assert_eq!(
         db.recent().unwrap(),
-        [("/v/a.mkv".into(), Some(b"30".to_vec()))]
+        [recent_entry("1/2/3", "/v/a.mkv", Some(b"30"))]
     );
     assert_eq!(
         db.list(Collection::Queue, "recent/").unwrap()[0].1.revision,
         1
     );
     let rewatch = change(Collection::Progress, key, Some(1), b"12");
-    let moved = Some(("/v/moved.mkv", 200));
+    let moved = Some(recent_file("/v/moved.mkv", 200));
     assert_eq!(
         db.commit_progress(s, rewatch, moved, || Err(DbError::Stale)),
         Err(DbError::Stale)
@@ -643,12 +666,12 @@ fn position_and_recent_file_share_revision_and_rollback_even_after_eviction() {
     let mut db = Database::open(&profile).unwrap();
     assert_eq!(
         db.recent().unwrap(),
-        [("/v/a.mkv".into(), Some(b"30".to_vec()))]
+        [recent_entry("1/2/3", "/v/a.mkv", Some(b"30"))]
     );
     assert_eq!(db.commit_progress(s, rewatch, moved, || Ok(())), Ok(2));
     assert_eq!(
         db.recent().unwrap(),
-        [("/v/moved.mkv".into(), Some(b"12".to_vec()))]
+        [recent_entry("1/2/3", "/v/moved.mkv", Some(b"12"))]
     );
     assert_eq!(
         db.list(Collection::Queue, "recent/").unwrap()[0].1.revision,
@@ -665,7 +688,7 @@ fn recent_write_failure_and_invalid_progress_namespace_never_publish_half_a_save
     let (_dir, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     let s = db.session_id();
-    let path = Some(("/v/item.mkv", 200));
+    let path = Some(recent_file("/v/item.mkv", 200));
     for invalid in [
         put(Collection::Progress, "progress/", b"p"),
         put(Collection::Progress, "folder/1", b"p"),
@@ -684,8 +707,40 @@ fn recent_write_failure_and_invalid_progress_namespace_never_publish_half_a_save
         Err(DbError::Limit)
     );
     assert_eq!(db.revision(), Ok(1));
-    assert_eq!(db.recent().unwrap(), [("/v/max.mkv".into(), None)]);
+    assert_eq!(
+        db.recent().unwrap(),
+        [recent_entry("1/2/3", "/v/max.mkv", None)]
+    );
     assert_eq!(db.get(Collection::Progress, position.key).unwrap(), None);
+}
+
+#[test]
+fn a_recent_record_without_a_file_version_never_grants_a_preview_or_gets_rewritten() {
+    let (_dir, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let session = db.session_id();
+    let unknown = put(
+        Collection::Queue,
+        "recent/00000000000000000010/1/2/3",
+        b"/v/cut.mkv",
+    );
+    let old = put(Collection::Progress, "progress/1/2/3", b"old");
+    assert_eq!(db.commit(session, &[unknown, old]), Ok(1));
+    assert!(db.recent().unwrap().is_empty());
+    let fresh = put(Collection::Progress, "progress/1/2/4", b"new");
+    let recent = Some(recent_file("/v/cut.mkv", 200));
+    assert_eq!(db.commit_progress(session, fresh, recent, || Ok(())), Ok(2));
+    drop(db);
+    let db = Database::open_current(&profile).unwrap();
+    assert_eq!(
+        db.recent().unwrap(),
+        [recent_entry("1/2/4", "/v/cut.mkv", Some(b"new"))]
+    );
+    for original in [old, unknown] {
+        let raw = db.get(original.collection, original.key).unwrap().unwrap();
+        assert_eq!(raw.value, original.value);
+        assert_eq!(raw.revision, 1);
+    }
 }
 
 #[test]
@@ -699,8 +754,8 @@ fn recent_files_are_ordered_unique_bounded_and_carry_progress() {
     db.touch_recent(s, "1/4/5", "/v/b.mkv", 200).unwrap();
     db.touch_recent(s, "1/2/3", "/v/a.mkv", 50).unwrap();
     let exp = [
-        ("/v/a.mkv".into(), Some(b"p".to_vec())),
-        ("/v/b.mkv".into(), None),
+        recent_entry("1/2/3", "/v/a.mkv", Some(b"p")),
+        recent_entry("1/4/5", "/v/b.mkv", None),
     ];
     assert_eq!(db.recent().unwrap(), exp);
     db.touch_recent(s, "1/4/6", "/v/b.mkv", 300).unwrap();
@@ -711,7 +766,7 @@ fn recent_files_are_ordered_unique_bounded_and_carry_progress() {
     }
     let recent = db.recent().unwrap();
     assert_eq!(
-        (recent.len(), recent[0].0.as_str()),
+        (recent.len(), recent[0].path.as_str()),
         (RECENT_LIMIT, "/v/29")
     );
     assert_eq!(db.clear_recent(s), Ok(RECENT_LIMIT));
@@ -729,25 +784,19 @@ fn touch_recent_uses_exact_media_segment_exact_key_delete_and_guards_u64_max() {
     assert_eq!(
         db.recent().unwrap(),
         [
-            ("/v/second.mkv".into(), None),
-            ("/v/first.mkv".into(), None)
+            recent_entry("2/3", "/v/second.mkv", None),
+            recent_entry("1/2/3", "/v/first.mkv", None)
         ]
     );
+    let short = progress::recent_key("1/2", 50, &[3; 32]);
+    let longer = progress::recent_key("1/20", 50, &[3; 32]);
     let ops = [
-        put(
-            Collection::Queue,
-            "recent/00000000000000000050/1/2",
-            b"/v/p1.mkv",
-        ),
-        put(
-            Collection::Queue,
-            "recent/00000000000000000050/1/20",
-            b"/v/p20.mkv",
-        ),
+        put(Collection::Queue, &short, b"/v/p1.mkv"),
+        put(Collection::Queue, &longer, b"/v/p20.mkv"),
     ];
     db.commit(s, &ops).unwrap();
     db.touch_recent(s, "1/2", "/v/p1-new.mkv", 300).unwrap();
-    let paths: Vec<_> = db.recent().unwrap().into_iter().map(|(p, _)| p).collect();
+    let paths: Vec<_> = db.recent().unwrap().into_iter().map(|r| r.path).collect();
     assert!(paths.iter().any(|p| p == "/v/p20.mkv") && paths.iter().any(|p| p == "/v/p1-new.mkv"));
     assert!(!paths.iter().any(|p| p == "/v/p1.mkv"));
     db.touch_recent(s, "9/9/9", "/v/max.mkv", u64::MAX).unwrap();

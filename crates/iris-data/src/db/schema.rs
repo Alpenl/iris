@@ -154,7 +154,7 @@ pub(super) fn commit(
     conn: &mut Connection,
     profile: u64,
     changes: &[Change<'_>],
-    recent: Option<(&str, &str, u64)>,
+    recent: Option<(&str, super::RecentFile<'_>)>,
     moves: &[super::progress::Move],
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
@@ -178,15 +178,29 @@ pub(super) fn commit(
         for item in moves {
             let col = item.collection as i64;
             let prior = sql_int(item.revision)?;
+            if item.from == item.to {
+                let path = item.path.as_deref().ok_or(DbError::Invalid)?;
+                if upd.execute(params![col, item.to, next, path, prior])? != 1
+                    || mrk.execute(params![col, item.to, next, prior])? != 1
+                {
+                    return Err(DbError::Conflict);
+                }
+                continue;
+            }
             let copy = "INSERT INTO records(collection,key,revision,value)
-                        SELECT collection, ?3, ?4, value FROM records
+                        SELECT collection, ?3, ?4, coalesce(?6, value) FROM records
                         WHERE collection=?1 AND key=?2 AND revision=?5
                         ON CONFLICT(collection,key) DO NOTHING";
             let rename = "UPDATE changes SET key=?3, revision=?4, previous=?5 WHERE collection=?1 AND key=?2 AND revision=?5";
             let remove = "DELETE FROM records WHERE collection=?1 AND key=?2 AND revision=?3";
-            let args = params![col, item.from, item.to, next, prior];
-            if tx.prepare_cached(copy)?.execute(args)? != 1
-                || tx.prepare_cached(rename)?.execute(args)? != 1
+            if tx
+                .prepare_cached(copy)?
+                .execute(params![col, item.from, item.to, next, prior, item.path])?
+                != 1
+                || tx
+                    .prepare_cached(rename)?
+                    .execute(params![col, item.from, item.to, next, prior])?
+                    != 1
                 || tx
                     .prepare_cached(remove)?
                     .execute(params![col, item.from, prior])?
@@ -195,8 +209,8 @@ pub(super) fn commit(
                 return Err(DbError::Conflict);
             }
         }
-        if let Some((media, path, time)) = recent {
-            write_recent(tx, next, media, path.as_bytes(), time)?;
+        if let Some((media, file)) = recent {
+            write_recent(tx, next, media, file)?;
         }
         Ok((from_sql_int(next)?, true))
     })
@@ -314,9 +328,9 @@ fn write_recent(
     tx: &rusqlite::Transaction<'_>,
     next: i64,
     media: &str,
-    path: &[u8],
-    now_ms: u64,
+    file: super::RecentFile<'_>,
 ) -> Result<(), DbError> {
+    let path = file.path.as_bytes();
     let collection = super::Collection::Queue as i64;
     let (mut latest, mut same, mut other) = (None::<u64>, Vec::new(), Vec::new());
     let mut scan = tx.prepare_cached(
@@ -326,10 +340,11 @@ fn write_recent(
     while let Some(row) = rows.next()? {
         let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
         let value = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
-        if let Some(ts) = key.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()) {
-            latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
-        }
-        let bucket = if key.splitn(3, '/').nth(2) == Some(media) || value == path {
+        let Some((ts, _, prior)) = super::progress::recent_parts(key) else {
+            continue;
+        };
+        latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+        let bucket = if prior == media || value == path {
             &mut same
         } else {
             &mut other
@@ -339,7 +354,7 @@ fn write_recent(
     drop(rows);
     drop(scan);
     let min_at = latest.map_or(Ok(1), |ts| ts.checked_add(1).ok_or(DbError::Limit))?;
-    let new_key = format!("recent/{:020}/{media}", now_ms.max(min_at));
+    let new_key = super::progress::recent_key(media, file.time.max(min_at), &file.version);
     super::check_key(&new_key)?;
     let surplus = (other.len() + 1).saturating_sub(super::RECENT_LIMIT);
     let mut del_c = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;

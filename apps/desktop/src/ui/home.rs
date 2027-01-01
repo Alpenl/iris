@@ -6,8 +6,9 @@ use gpui::{
     TextAlign, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
     rgba,
 };
-use iris_app::resume::Progress;
-use iris_base::rt::CancelToken;
+use iris_app::resume::{MediaKey, Progress};
+use iris_base::{fs_util::FileStamp, rt::CancelToken};
+use iris_data::{db::Recent, library::LibraryIndex};
 use kit::{Glyph, ThemeTokens};
 use std::{
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ const MARGIN: f32 = 40.;
 struct Item {
     title: String,
     path: PathBuf,
+    stamp: FileStamp,
     progress: Option<Progress>,
     still: Still,
     focus: FocusHandle,
@@ -83,16 +85,39 @@ pub(super) fn title(path: &Path) -> String {
 }
 
 fn recent_item(
-    (path, record): iris_data::db::Recent,
-) -> Option<(String, PathBuf, Option<Progress>)> {
+    (media, record): (MediaKey, Recent),
+) -> Option<(String, PathBuf, Option<Progress>, FileStamp)> {
+    let path = Path::new(&record.path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let stamp = FileStamp::read(path).ok()??;
+    if !record.matches(media, stamp) || !crate::library::matches_file(path, stamp) {
+        return None;
+    }
     // Clearing playback positions leaves the list intact. A corrupt record
     // is not evidence of an intentional reset.
-    let progress = match record {
-        Some(bytes) => Some(iris_app::resume::saved(&bytes)?),
+    let progress = match &record.progress {
+        Some(bytes) => Some(iris_app::resume::saved(bytes)?),
         None => None,
     };
-    let path = PathBuf::from(path);
-    (path.is_absolute() && path.is_file()).then(|| (title(&path), path, progress))
+    Some((title(path), path.to_owned(), progress, stamp))
+}
+
+/// A queued decode may start long after the history query. Check on both
+/// sides so replacing the file during a decode also discards that result.
+fn with_recent_file<T>(
+    path: &Path,
+    stamp: FileStamp,
+    stop: &CancelToken,
+    read: impl FnOnce() -> T,
+) -> Option<T> {
+    let current = || !stop.is_cancelled() && FileStamp::verify(path, Some(&stamp)).is_ok();
+    if !current() {
+        return None;
+    }
+    let value = read();
+    current().then_some(value)
 }
 
 fn resume_progress_share(progress: Progress) -> (bool, f32) {
@@ -141,7 +166,7 @@ impl Desktop {
         let Some(client) = self.profile.clone() else {
             return;
         };
-        let Ok(reply) = client.submit(|db| db.recent()) else {
+        let Ok(reply) = client.submit(|db| LibraryIndex::recent(db)) else {
             return;
         };
         let stop = self.home.request.clone();
@@ -168,9 +193,10 @@ impl Desktop {
                 }
                 view.home.items = found
                     .into_iter()
-                    .map(|(title, path, progress)| Item {
+                    .map(|(title, path, progress, stamp)| Item {
                         title,
                         path,
+                        stamp,
                         progress,
                         still: if progress.is_some() {
                             Still::Loading
@@ -200,7 +226,7 @@ impl Desktop {
                     progress.duration / 10
                 };
                 let size = if index == 0 { FRAME } else { SMALL };
-                Some((index, item.path.clone(), at, size))
+                Some((index, item.path.clone(), item.stamp, at, size))
             })
             .collect();
         if frames.is_empty() {
@@ -208,23 +234,30 @@ impl Desktop {
         }
         let stop = self.home.request.clone();
         cx.spawn(async move |weak, cx| {
-            for (index, path, at, size) in frames {
+            for (index, path, stamp, at, size) in frames {
                 if stop.is_cancelled() {
                     return;
                 }
                 let worker = stop.clone();
                 let decode = cx.background_executor().spawn(async move {
-                    let still = iris_media::resume_frame(&path, at, size, &worker).ok()?;
-                    let pixels = image::RgbaImage::from_raw(still.width, still.height, still.bgra)?;
-                    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+                    with_recent_file(&path, stamp, &worker, || {
+                        let still = iris_media::resume_frame(&path, at, size, &worker).ok()?;
+                        let pixels =
+                            image::RgbaImage::from_raw(still.width, still.height, still.bgra)?;
+                        Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+                    })
                 });
-                let still = decode.await.map_or(Still::Missing, Still::Ready);
+                let still = decode.await;
                 let live = weak.update(cx, |view, cx| {
                     if stop.is_cancelled() {
                         return false;
                     }
+                    let Some(still) = still else {
+                        view.refresh_recent_items(cx);
+                        return false;
+                    };
                     if let Some(item) = view.home.items.get_mut(index) {
-                        item.still = still;
+                        item.still = still.map_or(Still::Missing, Still::Ready);
                     }
                     cx.notify();
                     true
@@ -240,13 +273,43 @@ impl Desktop {
     fn open_recent(
         &self,
         path: PathBuf,
+        stamp: FileStamp,
     ) -> impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static + use<> {
         let stop = self.home.request.clone();
         move |view, window, cx| {
             if stop.is_cancelled() || !view.at_home() || view.modal_open() || view.choosing {
                 return;
             }
-            view.prepare_inputs(startup::Selection::Paths(vec![path.clone()]), window, cx);
+            let request = view.inputs.request();
+            let path = path.clone();
+            let stop = stop.clone();
+            let check = stop.clone();
+            let work = cx.background_executor().spawn(async move {
+                if check.is_cancelled() {
+                    None
+                } else {
+                    crate::library::verified_batch(path, stamp)
+                }
+            });
+            cx.spawn_in(window, async move |view, cx| {
+                let selection = work.await;
+                let _ = view.update_in(cx, |view, window, cx| {
+                    if stop.is_cancelled()
+                        || !view.inputs.current(request)
+                        || !view.at_home()
+                        || view.modal_open()
+                        || view.choosing
+                    {
+                        return;
+                    }
+                    if let Some(batch) = selection {
+                        view.accept_inputs(batch, window, cx);
+                    } else {
+                        view.refresh_recent_items(cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -304,7 +367,7 @@ impl Desktop {
             format!("{action} {}", item.title),
             focus,
             cx,
-            self.open_recent(item.path.clone()),
+            self.open_recent(item.path.clone(), item.stamp),
         )
         .flex_none()
         .h(height)
@@ -552,7 +615,7 @@ impl Desktop {
                 item.title.clone(),
                 &item.focus,
                 cx,
-                self.open_recent(item.path.clone()),
+                self.open_recent(item.path.clone(), item.stamp),
             )
             .w_full()
             .h(px(80.))
@@ -639,14 +702,180 @@ mod tests {
     #[test]
     fn clearing_progress_keeps_the_name_without_a_resume_time_or_frame() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("A film.mp4");
-        std::fs::write(&file, b"").unwrap();
+        let file = dir.path().canonicalize().unwrap().join("A film.mp4");
+        std::fs::write(&file, b"film").unwrap();
+        let stamp = FileStamp::follow(&file).unwrap();
         let path = file.to_str().unwrap().to_owned();
-        let (name, found, progress) = recent_item((path.clone(), None)).unwrap();
-        assert_eq!((name.as_str(), found, progress), ("A film", file, None));
-        assert!(recent_item((path, Some(vec![1, 7]))).is_none());
-        assert!(recent_item((dir.path().to_str().unwrap().into(), None)).is_none());
-        assert!(recent_item(("relative.mp4".into(), None)).is_none());
+        let key = MediaKey::loose(iris_app::resume::ProfileId(1), &path, stamp.revision_key());
+        let make = |path, progress| {
+            (
+                key,
+                Recent {
+                    media: iris_app::resume::progress_key(key)
+                        .strip_prefix("progress/")
+                        .unwrap()
+                        .to_owned(),
+                    path,
+                    progress,
+                    version: iris_base::text::hex_encode(&stamp.revision_key()),
+                },
+            )
+        };
+        let (name, found, progress, version) = recent_item(make(path.clone(), None)).unwrap();
+        assert_eq!(
+            (name.as_str(), found, progress, version),
+            ("A film", file, None, stamp)
+        );
+        assert!(recent_item(make(path, Some(vec![1, 7]))).is_none());
+        assert!(recent_item(make(dir.path().to_str().unwrap().into(), None)).is_none());
+        assert!(recent_item(make("relative.mp4".into(), None)).is_none());
+    }
+
+    fn save_film(db: &mut iris_data::db::Database<'_>, path: &Path, indexed: bool) -> MediaKey {
+        use iris_data::{
+            db::{Change, Collection, RecentFile},
+            library::VerifiedFile,
+        };
+        let version = FileStamp::follow(path).unwrap().revision_key();
+        let media = if indexed {
+            let cancel = CancelToken::new();
+            let verified = VerifiedFile::read(path.to_owned(), &cancel).unwrap();
+            LibraryIndex::open(db)
+                .unwrap()
+                .add(db, verified, &cancel)
+                .unwrap()
+        } else {
+            MediaKey::loose(
+                iris_app::resume::ProfileId(db.profile_id()),
+                path.to_str().unwrap(),
+                version,
+            )
+        };
+        let mut bytes = [0_u8; 153];
+        bytes[0] = 1;
+        bytes[1..9].copy_from_slice(&137u64.to_le_bytes());
+        bytes[13..21].copy_from_slice(&900u64.to_le_bytes());
+        let position = Change {
+            collection: Collection::Progress,
+            key: &iris_app::resume::progress_key(media),
+            expected: None,
+            value: &bytes,
+        };
+        let recent = RecentFile {
+            path: path.to_str().unwrap(),
+            version,
+            time: 123,
+        };
+        db.commit_progress(db.session_id(), position, Some(recent), || Ok(()))
+            .unwrap();
+        media
+    }
+
+    #[test]
+    fn same_length_replacement_cannot_supply_a_recent_frame_or_resume_position_after_restart() {
+        use iris_data::{Profile, ProfileMode, db::Database};
+        use std::fs::{self, File, FileTimes};
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+            let path = root.join("film.mp4");
+            let replacement = root.join("replacement.mp4");
+            fs::write(&path, b"cut-A").unwrap();
+            fs::write(&replacement, b"cut-B").unwrap();
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            File::options()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+            let mut db = Database::open(&profile).unwrap();
+            let media = save_film(&mut db, &path, indexed);
+            let revision = db.revision().unwrap();
+            let mut records = LibraryIndex::recent(&db).unwrap();
+            assert_eq!(records.len(), 1);
+            let (_, _, progress, stamp) = recent_item(records.pop().unwrap()).unwrap();
+            assert_eq!(progress.unwrap().position.as_secs(), 137);
+            let delayed = LibraryIndex::recent(&db).unwrap().pop().unwrap();
+            let stop = CancelToken::new();
+            assert_eq!(
+                with_recent_file(&path, stamp, &stop, || {
+                    fs::rename(&path, root.join("original.mp4")).unwrap();
+                    fs::rename(&replacement, &path).unwrap();
+                    42
+                }),
+                None
+            );
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+            assert!(recent_item(delayed).is_none());
+            assert!(
+                with_recent_file(&path, stamp, &stop, || panic!(
+                    "replacement reached decoder"
+                ))
+                .is_none()
+            );
+            drop(db);
+            let db = Database::open_current(&profile).unwrap();
+            let stored = LibraryIndex::recent(&db).unwrap().pop().unwrap();
+            assert_eq!(stored.0, media);
+            assert!(recent_item(stored).is_none());
+            assert_eq!(db.revision(), Ok(revision));
+        }
+    }
+
+    #[test]
+    fn verified_relink_keeps_the_same_recent_cut_at_its_new_location_after_restart() {
+        use iris_data::{Profile, ProfileMode, db::Database, library::AuthorizedFile};
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+        let folder = root.join("original");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("first.mp4");
+        let renamed = root.join("second.mp4");
+        fs::write(&path, b"verified cut").unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let media = save_film(&mut db, &path, true);
+        let mut library = LibraryIndex::open(&db).unwrap();
+        fs::rename(&path, &renamed).unwrap();
+        library
+            .disconnect(&mut db, library.revision(), &folder)
+            .unwrap();
+        assert!(LibraryIndex::recent(&db).unwrap().is_empty());
+        let cancel = CancelToken::new();
+        let approved = library
+            .preview_relink(
+                media,
+                AuthorizedFile {
+                    path: renamed.clone(),
+                    captured: None,
+                },
+            )
+            .unwrap()
+            .recheck(&cancel)
+            .unwrap();
+        let before = db.revision().unwrap();
+        library
+            .confirm_verified_relink(&mut db, approved, &cancel)
+            .unwrap();
+        drop(db);
+        let db = Database::open_current(&profile).unwrap();
+        assert_eq!(db.revision(), Ok(before + 1));
+        let mut restored = LibraryIndex::recent(&db).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].0, media);
+        let (_, path, progress, stamp) = recent_item(restored.pop().unwrap()).unwrap();
+        assert_eq!(path, renamed);
+        assert_eq!(progress.unwrap().position.as_secs(), 137);
+        let stop = CancelToken::new();
+        assert_eq!(
+            with_recent_file(&path, stamp, &stop, || fs::read(&path).unwrap()),
+            Some(b"verified cut".to_vec())
+        );
+        stop.cancel();
+        assert!(with_recent_file(&path, stamp, &stop, || panic!("cancelled")).is_none());
     }
 
     #[test]

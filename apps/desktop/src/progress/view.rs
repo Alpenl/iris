@@ -223,7 +223,9 @@ impl Desktop {
                                 if track.has_candidates() {
                                     view.message = Some(view.resume_notice());
                                 }
-                                track.remember_local(&request);
+                                if let Some(stamp) = stamp {
+                                    track.remember_local(&request, stamp);
+                                }
                             }
                             view.tracking = Some(track);
                         } else {

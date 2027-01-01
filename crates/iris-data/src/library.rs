@@ -1,7 +1,7 @@
 //! Local index adapter. The caller selects a directory and supplies its
 //! authorized media entries. No recursive discovery or reading stored paths.
 pub mod folders;
-use crate::db::{Change, Collection, Database, DbError, Record};
+use crate::db::{Change, Collection, Database, DbError, Recent, Record};
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse, open_stamped_file};
 use iris_base::rt::CancelToken;
 use iris_base::text::hex_encode;
@@ -648,6 +648,32 @@ impl LibraryIndex {
             return Err(LibraryError::Stale.into());
         }
         Ok(entry)
+    }
+
+    /// Check the recorded cut and path inside this profile. No file access
+    /// or whole-library scan on the writer. Recheck the stamp on a reader.
+    pub fn recent(db: &Database<'_>) -> Result<Vec<(MediaKey, Recent)>, DbError> {
+        let mut files = Vec::new();
+        for record in db.recent()? {
+            let Some(media) = record.media_key() else {
+                continue;
+            };
+            if media.profile.0 != db.profile_id() {
+                continue;
+            }
+            if !media.is_loose() {
+                let Ok(entry) = Self::entry(db, media) else {
+                    continue;
+                };
+                if !entry.available
+                    || !matches!(entry.location, Location::Local(file) if file.path == Path::new(&record.path))
+                {
+                    continue;
+                }
+            }
+            files.push((media, record));
+        }
+        Ok(files)
     }
 
     /// Every local file with one of these SHA-256 digests. Copies share a

@@ -756,8 +756,17 @@ fn importing_old_progress_cannot_replace_a_rewatch_saved_before_the_folder_was_s
         expected: None,
         value: &bytes,
     };
-    db.commit_progress(db.session_id(), position, Some((name, 1)), || Ok(()))
-        .unwrap();
+    db.commit_progress(
+        db.session_id(),
+        position,
+        Some(iris_data::db::RecentFile {
+            path: name,
+            version: FileStamp::follow(&path).unwrap().revision_key(),
+            time: 1,
+        }),
+        || Ok(()),
+    )
+    .unwrap();
     let uri = uri.replace("clip%20%231.mp4", "rewatch.mp4");
     let records = record(&uri)
         .replace("42.500", "401.000")

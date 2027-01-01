@@ -16,7 +16,7 @@ use iris_app::{
 };
 use iris_data::{
     ProfileMode,
-    db::{Change, Collection, Database, DbError, OpenFile, Record},
+    db::{Change, Collection, Database, DbError, OpenFile, RecentFile, Record},
     library::LibraryRevision,
 };
 use std::{
@@ -77,6 +77,7 @@ impl Clears {
 
 struct Recent {
     path: String,
+    version: [u8; 32],
     recording: Recording,
     saved: AtomicBool,
 }
@@ -380,7 +381,11 @@ fn commit(
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |t| t.as_millis() as u64);
-            (r.path.as_str(), now)
+            RecentFile {
+                path: &r.path,
+                version: r.version,
+                time: now,
+            }
         });
         // The same writer serializes clears and saves. A different window
         // can still take ownership while SQLite is reordering recent files.
@@ -439,7 +444,11 @@ pub struct Tracking {
 impl Tracking {
     /// Only verified local playback may publish a path. Remote cache files
     /// and muted previews never enter the recent list.
-    pub(crate) fn remember_local(&mut self, request: &OpenRequest) {
+    pub(crate) fn remember_local(
+        &mut self,
+        request: &OpenRequest,
+        stamp: iris_base::fs_util::FileStamp,
+    ) {
         if request.id() == self.target.load
             && request.path().is_absolute()
             && let Some(path) = request.path().to_str()
@@ -447,6 +456,7 @@ impl Tracking {
         {
             self.recent = Some(Arc::new(Recent {
                 path: path.to_owned(),
+                version: stamp.revision_key(),
                 recording,
                 saved: AtomicBool::new(false),
             }));
