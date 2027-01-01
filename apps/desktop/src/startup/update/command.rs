@@ -6,10 +6,15 @@ use std::{
 
 const USAGE: &str = "usage: iris --update-status [--assembly ABSOLUTE_DIR --build-sha256 HEX | --control ABSOLUTE_DIR --channel CHANNEL --install-type TYPE --repository OWNER/REPO]";
 const POLICY_USAGE: &str = "usage: iris --profile-dir ABSOLUTE_PARENT (--update-status | --update-policy notify|pre-download|disabled)";
+const EXPORT_USAGE: &str = "usage: iris --export-update-work EMPTY_ABSOLUTE_DIR --control ABSOLUTE_DIR --channel CHANNEL --install-type TYPE --repository OWNER/REPO";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command<'a> {
     Status(Query<'a>),
+    Export {
+        control: Control<'a>,
+        destination: &'a Path,
+    },
     Profile {
         selector: &'a [OsString],
         selected: Option<Policy>,
@@ -23,12 +28,15 @@ pub(super) enum Query<'a> {
         directory: &'a Path,
         digest: &'a str,
     },
-    Control {
-        directory: &'a Path,
-        channel: &'a str,
-        install_type: &'a str,
-        repository: &'a str,
-    },
+    Control(Control<'a>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Control<'a> {
+    pub directory: &'a Path,
+    pub channel: &'a str,
+    pub install_type: &'a str,
+    pub repository: &'a str,
 }
 
 fn directory(value: &OsStr) -> Result<&Path, &'static str> {
@@ -78,12 +86,12 @@ fn query(args: &[OsString]) -> Result<Query<'_>, &'static str> {
             && form == "--install-type"
             && origin == "--repository" =>
         {
-            Ok(Query::Control {
+            Ok(Query::Control(Control {
                 directory: directory(root)?,
                 channel: field(channel)?,
                 install_type: field(install_type)?,
                 repository: field(repository)?,
-            })
+            }))
         }
         _ => Err(USAGE),
     }
@@ -94,6 +102,19 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Command<'_>, &'static st
     let (flag, rest) = args.split_first()?;
     if flag == "--update-status" {
         return Some(query(rest).map(Command::Status));
+    }
+    if flag == "--export-update-work" {
+        let Some((output, scope)) = rest.split_first() else {
+            return Some(Err(EXPORT_USAGE));
+        };
+        let (Ok(destination), Ok(Query::Control(control))) = (directory(output), query(scope))
+        else {
+            return Some(Err(EXPORT_USAGE));
+        };
+        return Some(Ok(Command::Export {
+            control,
+            destination,
+        }));
     }
     if flag == "--update-policy" {
         return Some(Err(POLICY_USAGE));
@@ -253,8 +274,24 @@ mod tests {
         ));
         assert!(matches!(
             parse(&control),
-            Some(Ok(Command::Status(Query::Control { .. })))
+            Some(Ok(Command::Status(Query::Control(_))))
         ));
+        let mut export = args(&["--export-update-work", root]);
+        export.extend_from_slice(&control[1..]);
+        assert!(matches!(parse(&export), Some(Ok(Command::Export { .. }))));
+        for end in 1..export.len() {
+            assert_eq!(parse(&export[..end]), Some(Err(EXPORT_USAGE)));
+        }
+        export[1] = "relative".into();
+        assert_eq!(parse(&export), Some(Err(EXPORT_USAGE)));
+        export[1] = root.into();
+        export.push("--confirm".into());
+        assert_eq!(parse(&export), Some(Err(EXPORT_USAGE)));
+        for first in ["--", "--safe-mode", "--private-window", "movie.mp4"] {
+            let mut combined = args(&[first]);
+            combined.extend_from_slice(&export[..export.len() - 1]);
+            assert!(parse(&combined).is_none());
+        }
         for mut request in [staged, control] {
             for end in 2..request.len() {
                 assert_eq!(parse(&request[..end]), Some(Err(USAGE)));

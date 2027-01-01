@@ -91,6 +91,56 @@ class PreferenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check()
 
+    def test_recovery_copy_has_the_selected_generation_and_no_other_files(self):
+        case = self.player.case
+        for committed in (False, True):
+            source = case / ("committed" if committed else "uncommitted")
+            _, fields, works = probe.recovery_fixture(source, committed=committed)
+            self.assertEqual(fields["selected"], 8 if committed else 4)
+            self.assertEqual(fields["withdrawn"], "true" if committed else "false")
+            self.assertEqual(fields["files"], 3 if committed else 1)
+            output = case / ("export-after" if committed else "export-before")
+            output.mkdir()
+            before = probe.snapshot(case)
+            folder = output / "Iris-recovered-work"
+
+            def check():
+                probe.only_work_publication(case, before, output, works)
+
+            with self.assertRaises(RuntimeError):
+                check()
+            for name, data in works.items():
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            check()
+            (folder / "note.md").write_bytes(b"before upgrade" if committed else b"edited after commit")
+            with self.assertRaisesRegex(RuntimeError, "wrong generation"):
+                check()
+            (folder / "note.md").write_bytes(works["note.md"])
+            (folder / "grants").write_bytes(b"do not copy")
+            with self.assertRaisesRegex(RuntimeError, "unexpected exported tree"):
+                check()
+            (folder / "grants").unlink()
+            check()
+            (source / "security/revocations/programs.json").write_bytes(b"lost")
+            with self.assertRaisesRegex(RuntimeError, "changed the installation"):
+                check()
+
+    def test_recovery_confirmation_is_specific_to_phase_and_revocation(self):
+        _, expected, _ = probe.recovery_fixture(self.player.case / "synthetic", committed=True)
+        action = "export-update-work"
+        fields = b" ".join(f"{key}={value}".encode() for key, value in expected.items())
+        preview = b"iris-next: preview action=export-update-work " + fields + b" confirm=" + TOKEN + b"\n"
+        self.assertEqual(probe.maintenance.receipt(preview, "preview", action, expected), TOKEN)
+        for before, after in [
+            (b"selected=8", b"selected=4"), (b"withdrawn=true", b"withdrawn=false"),
+            (b"phase=committed", b"phase=trial"), (b"files=3", b"files=1"),
+            (b"offline=true", b"offline=false"), (b"install=blocked", b"install=allowed"),
+        ]:
+            with self.subTest(field=before), self.assertRaises(RuntimeError):
+                probe.maintenance.receipt(preview.replace(before, after), "preview", action, expected)
+
     def exchange(self, decision, reply, out, *, err=b"", code=0, first="", last="",
                  between=None, terminal=False, prompt=PREVIEW, guidance=TTY):
         # One private pipe peer verifies the harness itself, never a player substitute.

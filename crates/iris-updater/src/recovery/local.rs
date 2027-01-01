@@ -7,6 +7,8 @@
 //! `DamagedPackage` (never on `Trust` or `ProgramRevoked`), refuses post-commit
 //! downgrades when `retained = true`, and supports forward-only `stage_repair`.
 
+mod export;
+mod publish;
 mod withdrawals;
 mod work;
 
@@ -14,7 +16,7 @@ use super::engine::{
     Authorization, Data, Digest, Failure, Health, Launcher, Package, Pair, Program, Result,
 };
 use super::journal::checked_root;
-use super::packages::Artifacts;
+use super::{Mode, Target, packages::Artifacts};
 use crate::apply::MAX_ARCHIVE_BYTES;
 use crate::delta::{
     DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, DeltaReconstructExpectation,
@@ -26,11 +28,13 @@ use crate::{
     MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
     validate_relative_zip_path,
 };
+pub use export::WorkExport;
 use iris_base::{
     bounded_json,
     fs_util::{self, new_file::NewFile},
     rt::CancelToken,
 };
+use publish::publish;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -129,7 +133,7 @@ fn sync_dir(path: &Path) -> Result<()> {
 
 /// Reconstructed patch files and nested directory entries must reach storage
 /// before the selector can ever refer to this program generation.
-fn sync_program(root: &Path) -> Result<()> {
+fn sync_tree(root: &Path) -> Result<()> {
     let mut dirs = vec![root.to_path_buf()];
     let mut index = 0;
     while index < dirs.len() {
@@ -343,33 +347,43 @@ pub struct LocalLauncher {
 impl LocalLauncher {
     /// Provision only a new, empty private Next storage root. Never repair
     /// a partially restored installation by reinitializing missing records.
-    pub fn new(root: &Path) -> Result<Self> {
+    pub fn new(root: &Path, target: &Target) -> Result<Self> {
+        target.check(Mode::Offline)?;
         checked_root(root)?;
         if fs::read_dir(root)?.next().transpose()?.is_some() {
             return Err(Failure::InvalidRecord);
         }
         for name in [
-            "control",
-            "programs",
-            "staging",
+            "installations",
             "profiles",
             "security",
             "security/revocations",
         ] {
             private_directory(&root.join(name))?;
         }
+        let installation = root.join("installations").join(&target.install_type);
+        private_directory(&installation)?;
+        for child in ["control", "programs", "staging"] {
+            private_directory(&installation.join(child))?;
+        }
         Withdrawals::create(&root.join("security/revocations"))?;
+        sync_dir(&installation)?;
+        sync_dir(&root.join("installations"))?;
         sync_dir(&root.join("security"))?;
         sync_dir(root)?;
-        Self::open(root)
+        Self::open(root, target)
     }
 
     /// Reopening is read-only. All subsequent decisions recheck withdrawals
     /// on disk. Repair-source consent is intentionally never persisted.
-    pub fn open(root: &Path) -> Result<Self> {
-        let control = root.join("control");
-        let programs = root.join("programs");
-        let staging = root.join("staging");
+    pub fn open(root: &Path, target: &Target) -> Result<Self> {
+        target.check(Mode::Offline)?;
+        // Same storage layout as next_install_layout.locations. Generations
+        // and withdrawals stay outside replaceable installation files.
+        let installation = root.join("installations").join(&target.install_type);
+        let control = installation.join("control");
+        let programs = installation.join("programs");
+        let staging = installation.join("staging");
         let profiles = root.join("profiles");
         for dir in [&control, &programs, &staging, &profiles] {
             checked_root(dir)?;
@@ -443,9 +457,8 @@ impl LocalLauncher {
         fs::create_dir(&staged)?;
         write_regular_files(&staged, files, Failure::DamagedPackage)?;
         let tree = Self::measure_program_tree(&staged)?;
-        sync_program(&staged)?;
-        fs::rename(&staged, &slot)?;
-        sync_dir(&self.programs)?;
+        sync_tree(&staged)?;
+        publish(&staged, &slot)?;
         Ok(Program { sequence, tree })
     }
 
@@ -460,16 +473,26 @@ impl LocalLauncher {
         if profile == 0 || generation == 0 || format == 0 {
             return Err(Failure::BadProfile);
         }
-        fs::create_dir_all(self.profiles.join(format!("p{profile}")))?;
+        let profile_root = self.profiles.join(format!("p{profile}"));
+        checked_root(&self.profiles)?;
+        if !profile_root.try_exists()? {
+            private_directory(&profile_root)?;
+            sync_dir(&self.profiles)?;
+        }
+        checked_root(&profile_root)?;
         let gen_dir = self.profile_generation(profile, generation);
         if gen_dir.exists() {
             return Err(Failure::Replay);
         }
-        let work_dir = gen_dir.join("work");
-        fs::create_dir_all(&work_dir)?;
+        let guard = StagingGuard::create(&self.staging, "seed-profile")?;
+        let staged = guard.path().join("generation");
+        private_directory(&staged)?;
+        let work_dir = staged.join("work");
+        private_directory(&work_dir)?;
         write_regular_files(&work_dir, work_files, Failure::BadProfile)?;
-        write_format_file(&gen_dir, format)?;
-        sync_dir(&gen_dir)?;
+        write_format_file(&staged, format)?;
+        sync_tree(&staged)?;
+        publish(&staged, &gen_dir)?;
         Ok(Data {
             profile,
             generation,
@@ -534,9 +557,8 @@ impl LocalLauncher {
             }
             return Err(Failure::Replay);
         }
-        sync_program(staged_app)?;
-        fs::rename(staged_app, &slot)?;
-        sync_dir(&self.programs)?;
+        sync_tree(staged_app)?;
+        publish(staged_app, &slot)?;
         Ok(actual)
     }
 
@@ -775,8 +797,7 @@ impl Launcher for LocalLauncher {
         }
         self.validate_profile(source)?;
         snapshot.verify(&work)?;
-        fs::rename(&staged, &dest)?;
-        sync_dir(&self.profiles.join(format!("p{}", source.profile)))?;
+        publish(&staged, &dest)?;
         Ok(next_gen)
     }
 
@@ -845,7 +866,7 @@ mod tests {
     }
 
     fn reopen(root: &Path) -> LocalLauncher {
-        let mut local = LocalLauncher::open(root).unwrap();
+        let mut local = LocalLauncher::open(root, &host_target()).unwrap();
         local.bind_host(fixture_checks());
         local
     }
@@ -974,7 +995,7 @@ mod tests {
     ) -> (TempDir, PathBuf, LocalLauncher, Coordinator, Pair) {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
+        let mut local = LocalLauncher::new(&root, &host_target()).unwrap();
         local.bind_host(fixture_checks());
         let pair = Pair {
             program: local.seed_program(seq, prog_files).unwrap(),
@@ -1463,10 +1484,91 @@ mod tests {
     }
 
     #[test]
+    fn work_export_is_bound_to_exact_source_destination_and_reviewed_scope() {
+        let (_tmp, root, local, coord, active) = setup_env(
+            1,
+            &[("iris", b"binary")],
+            1,
+            &[("nested/notes.md", b"keep")],
+        );
+        let output = TempDir::new().unwrap();
+        let destination = output.path().canonicalize().unwrap();
+        let t = host_target();
+        let review = |folder: &Path, mode, origin: &str| {
+            WorkExport::review(
+                &local.control_dir(),
+                &t.channel,
+                &t.install_type,
+                origin,
+                mode,
+                folder,
+            )
+        };
+        assert!(matches!(
+            review(&destination, Mode::Offline, &t.repository),
+            Err(Failure::NotReady)
+        ));
+        drop(coord);
+        assert!(matches!(
+            review(&destination, Mode::Restricted, &t.repository),
+            Err(Failure::Disabled)
+        ));
+        assert!(matches!(
+            review(&destination, Mode::Offline, "Alpenl/iris"),
+            Err(Failure::Trust)
+        ));
+        assert!(matches!(
+            review(&destination, Mode::Offline, "fixture/other"),
+            Err(Failure::InvalidRecord)
+        ));
+        assert!(review(local.staging_dir(), Mode::Offline, &t.repository).is_err());
+        assert!(review(&root, Mode::Offline, &t.repository).is_err());
+        let preview = || review(&destination, Mode::Offline, &t.repository).unwrap();
+        let source = local.profile_generation(1, 1).join("work/nested/notes.md");
+        let review = preview();
+        assert!(!review.withdrawn());
+        reopen(&root).revoke_program(active.program.tree).unwrap();
+        assert_eq!(review.export(), Err(Failure::Replay));
+        assert_eq!(destination.read_dir().unwrap().count(), 0);
+        let review = preview();
+        assert!(review.withdrawn());
+        fs::rename(&source, root.join("prior")).unwrap();
+        fs::write(&source, b"keep").unwrap();
+        assert_eq!(review.export(), Err(Failure::BadProfile));
+        assert_eq!(destination.read_dir().unwrap().count(), 0);
+        let review = preview();
+        let concurrent = destination.join("Iris-recovered-work");
+        fs::create_dir(&concurrent).unwrap();
+        fs::write(concurrent.join("notes.md"), b"other").unwrap();
+        assert_eq!(review.export(), Err(Failure::Replay));
+        assert_eq!(fs::read(concurrent.join("notes.md")).unwrap(), b"other");
+        assert_eq!(fs::read(source).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn staged_work_publication_never_replaces_even_an_empty_existing_directory() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let source = root.join("staged");
+        let destination = root.join("selected");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let prior = fs_util::open_directory(&destination).unwrap();
+        fs::write(source.join("note.md"), b"existing").unwrap();
+        assert!(publish(&source, &destination).is_err());
+        assert!(
+            fs_util::same_directory(&prior, &fs_util::open_directory(&destination).unwrap())
+                .unwrap()
+        );
+        assert_eq!(destination.read_dir().unwrap().count(), 0);
+        assert_eq!(fs::read(source.join("note.md")).unwrap(), b"existing");
+    }
+
+    #[test]
     fn local_restart_requires_explicit_live_checks_and_preflights_space() {
         let (_tmp, root, mut local, mut coord, active) =
             setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
-        let mut unbound = LocalLauncher::open(&root).unwrap();
+        let mut unbound = LocalLauncher::open(&root, &host_target()).unwrap();
         assert_eq!(
             coord.resume(&mut unbound).unwrap(),
             Startup::Repair {
@@ -1570,12 +1672,12 @@ mod tests {
         fs::write(&path, empty).unwrap();
         assert_eq!(local.authorize(active.program), Err(Failure::InvalidRecord));
         fs::write(&path, b"damaged").unwrap();
-        assert!(LocalLauncher::open(&root).is_err());
+        assert!(LocalLauncher::open(&root, &host_target()).is_err());
         assert!(local.revoke_program([6; 32]).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"damaged");
         fs::remove_file(&path).unwrap();
-        assert!(LocalLauncher::open(&root).is_err());
-        assert!(LocalLauncher::new(&root).is_err());
+        assert!(LocalLauncher::open(&root, &host_target()).is_err());
+        assert!(LocalLauncher::new(&root, &host_target()).is_err());
         assert!(!path.exists());
         assert_eq!(read_work(&local, 1, 1, "notes.md"), b"keep");
     }

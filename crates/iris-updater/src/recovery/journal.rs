@@ -124,6 +124,16 @@ pub(super) struct Journal {
     highest: (u64, Digest),
 }
 
+/// Hold the selector stable throughout a reviewed read-only operation. A
+/// shared reader cannot retire a pending trial or change the selected pair.
+pub(super) struct ReadLease(Journal);
+
+impl ReadLease {
+    pub(super) fn state(&self) -> Result<State> {
+        self.0.state()
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         // Explicitly release the OS lock before closing the handle so a
@@ -160,8 +170,8 @@ impl Journal {
 
     /// Never create a control directory, lock or selector on a diagnostic read.
     /// Do not return the journal itself: only the writer can publish changes.
-    pub(super) fn inspect(root: &Path, target: Target) -> Result<State> {
-        Self::existing(root, target, true)?.state()
+    pub(super) fn inspect(root: &Path, target: Target) -> Result<ReadLease> {
+        Self::existing(root, target, true).map(ReadLease)
     }
 
     // A previous owner may still hold the original lock. Creating another

@@ -1,7 +1,7 @@
 //! Read-only diagnostics for Next. Nothing returned here grants a launch,
 //! rollback, download or repair. In particular, the selector checksum only
 //! detects local corruption and a build digest is not a publisher signature.
-use super::engine::{Failure, Mode, Pending, Policy, Result};
+use super::engine::{Failure, Mode, Pending, Policy, Result, State};
 use super::journal::{Journal, checked_root};
 use super::packages::{Target, hash_file, sha256};
 use iris_base::{
@@ -48,6 +48,16 @@ pub fn selector(
     repository: &str,
     mode: Mode,
 ) -> Result<Selection> {
+    let target = host_target(channel, install_type, repository, mode)?;
+    Ok(selection(Journal::inspect(root, target)?.state()?))
+}
+
+pub(super) fn host_target(
+    channel: &str,
+    install_type: &str,
+    repository: &str,
+    mode: Mode,
+) -> Result<Target> {
     let target = Target {
         platform: OS.into(),
         arch: host_arch(mode)?.into(),
@@ -57,8 +67,11 @@ pub fn selector(
         repository: repository.into(),
     };
     target.check(mode)?;
-    let state = Journal::inspect(root, target)?;
-    Ok(Selection {
+    Ok(target)
+}
+
+pub(super) fn selection(state: State) -> Selection {
+    Selection {
         sequence: state.active.program.sequence,
         data_format: state.active.data.format,
         retained: state.retained.is_some(),
@@ -67,7 +80,7 @@ pub fn selector(
             Some(Pending::Prepared(next)) => Phase::Prepared(next.program.sequence),
             Some(Pending::Trial(next)) => Phase::Trial(next.program.sequence),
         },
-    })
+    }
 }
 
 // The existing scripts/release/next_install_layout.py output is unsigned.

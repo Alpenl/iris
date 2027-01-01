@@ -1,9 +1,10 @@
 //! Explicit offline commands before the desktop opens a window. Only a
-//! separately selected, confirmed local preference can publish anything.
+//! separately confirmed preference or export can publish local files.
 mod command;
+mod export;
 mod preference;
 
-use command::{Command, Query};
+use command::{Command, Control, Query};
 use iris_updater::recovery::{
     Action, Failure, Mode, Policy, Request,
     status::{self, Installation, Phase, Selection},
@@ -102,12 +103,12 @@ fn report(query: Query<'_>) -> Result<String> {
             let info = status::staged_player(directory, digest, MODE).map_err(unavailable)?;
             installation(info, "player-and-policy-match-build-digest")
         }
-        Query::Control {
+        Query::Control(Control {
             directory,
             channel,
             install_type,
             repository,
-        } => {
+        }) => {
             let record = status::selector(directory, channel, install_type, repository, MODE)
                 .map_err(unavailable)?;
             recovery(record)
@@ -134,6 +135,7 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
         let mut out = io::stdout().lock();
         let text = match command {
             Command::Status(query) => report(query)?,
+            Command::Export { control, destination } => export::run(control, destination, &mut out)?,
             Command::Profile { selector, selected } => {
                 preference::run(selector, selected, &mut out)?
             }
@@ -175,12 +177,12 @@ mod tests {
                 directory: &directory,
                 digest: &digest,
             },
-            Query::Control {
+            Query::Control(Control {
                 directory: &directory,
                 channel: "dev",
                 install_type: "macos-app",
                 repository: "Alpenl/iris",
-            },
+            }),
         ] {
             let error = report(query).unwrap_err();
             assert!(!error.contains("sensitive-name") && !error.contains("Alpenl"));
@@ -268,7 +270,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
+        let mut local = LocalLauncher::new(&root, &target).unwrap();
         let checks = |healthy| HostChecks {
             authorize: Box::new(|_| Ok(())),
             verify_platform: Box::new(|_| Ok(())),
@@ -301,12 +303,15 @@ mod tests {
         local.register_package(&full_url, v2_zip);
 
         let control_dir = local.control_dir();
-        let query = || Query::Control {
+        let control = Control {
             directory: &control_dir,
             channel: &target.channel,
             install_type: &target.install_type,
             repository: &target.repository,
         };
+        let query = || Query::Control(control);
+        let rescue = tempfile::tempdir().unwrap();
+        let output = rescue.path().canonicalize().unwrap();
 
         // 1. While Coordinator holds the exclusive lock, Query::Control fails closed as NotReady.
         let coord = Coordinator::initialize(
@@ -320,6 +325,10 @@ mod tests {
         assert_eq!(
             report(query()).unwrap_err(),
             "update record in use, retry after the other operation finishes"
+        );
+        assert_eq!(
+            export::session(control, &output, |_, _| panic!("busy selector")),
+            Err("update record in use, retry after the other operation finishes")
         );
         drop(coord);
 
@@ -373,18 +382,90 @@ mod tests {
             &report(query()).unwrap(),
             "offline read-only|selected=4|data-format=1|retained=false|phase=trial uncommitted=8 preserve=selected-pair|recovery=blocked",
         );
+        // Neither an uncommitted trial nor a stale confirmation is an export source.
+        let record = control_dir.join("update-pair.json");
+        let trial = std::fs::read(&record).unwrap();
+        std::fs::write(
+            local.profile_generation(10, 2).join("work/bookmarks.tsv"),
+            b"trial",
+        )
+        .unwrap();
+        let mut cancelled = String::new();
+        let preview = export::session(control, &output, |details, code| {
+            assert_has(
+                details,
+                "selected=4|phase=trial|withdrawn=false|files=1 bytes=5|install=blocked",
+            );
+            assert_eq!(code.len(), 64);
+            assert!(matches!(
+                Coordinator::open(&control_dir, target.clone(), Mode::Offline),
+                Err(Failure::NotReady)
+            ));
+            cancelled = code.to_owned();
+            Ok(false)
+        })
+        .unwrap();
+        assert!(preview.contains("cancelled"));
+        assert!(
+            export::session(control, &output, |_, code| {
+                assert_ne!(code, cancelled);
+                crate::startup::maintenance::confirmed(
+                    format!("confirm {cancelled}\n").as_bytes(),
+                    code,
+                )
+            })
+            .is_err()
+        );
+        assert_eq!(output.read_dir().unwrap().count(), 0);
+        let done = export::session(control, &output, |_, _| Ok(true)).unwrap();
+        assert_has(
+            &done,
+            "completed action=export-update-work|selected=4|phase=trial",
+        );
+        assert_eq!(
+            std::fs::read(output.join("Iris-recovered-work/bookmarks.tsv")).unwrap(),
+            b"saved"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), trial);
 
         // 4. Resume clears Trial, then healthy install commits (retained=true, no-downgrade).
         local.bind_host(checks(true));
         let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
         coord.resume(&mut local).unwrap();
         let staged = stage_v8(&mut coord, &mut local);
-        coord.install(staged, READY, &mut local).unwrap();
+        let committed = coord.install(staged, READY, &mut local).unwrap();
         drop(coord);
 
         assert_has(
             &report(query()).unwrap(),
             "offline read-only|automatic-check=stopped|install=blocked|selected=8|data-format=2|retained=true|phase=committed preserve=current-work no-downgrade|recovery=blocked",
         );
+        let current = local.profile_generation(10, committed.data.generation);
+        std::fs::write(current.join("work/bookmarks.tsv"), b"new work").unwrap();
+        std::fs::write(current.join("work/note.md"), b"edited").unwrap();
+        std::fs::write(current.join("grants"), b"denied").unwrap();
+        local.revoke_program(committed.program.tree).unwrap();
+        let before = std::fs::read(&record).unwrap();
+        assert!(export::session(control, &output, |_, _| panic!("existing export")).is_err());
+        let fresh = tempfile::tempdir().unwrap();
+        let destination = fresh.path().canonicalize().unwrap();
+        let done = export::session(control, &destination, |details, _| {
+            assert_has(
+                details,
+                "selected=8|phase=committed|withdrawn=true|files=2 bytes=14|install=blocked",
+            );
+            Ok(true)
+        })
+        .unwrap();
+        assert!(done.contains("output=Iris-recovered-work"));
+        let copy = destination.join("Iris-recovered-work");
+        assert_eq!(
+            std::fs::read(copy.join("bookmarks.tsv")).unwrap(),
+            b"new work"
+        );
+        assert_eq!(std::fs::read(copy.join("note.md")).unwrap(), b"edited");
+        assert_eq!(copy.read_dir().unwrap().count(), 2);
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(std::fs::read(current.join("grants")).unwrap(), b"denied");
     }
 }

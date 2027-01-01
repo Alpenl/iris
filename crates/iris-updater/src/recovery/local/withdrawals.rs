@@ -81,9 +81,13 @@ impl Withdrawals {
         Ok(())
     }
 
-    pub(super) fn check(&mut self, tree: Digest) -> Result<()> {
+    pub(super) fn contains(&mut self, tree: Digest) -> Result<bool> {
         self.refresh()?;
-        if self.programs.contains(&tree) {
+        Ok(self.programs.contains(&tree))
+    }
+
+    pub(super) fn check(&mut self, tree: Digest) -> Result<()> {
+        if self.contains(tree)? {
             return Err(Failure::ProgramRevoked);
         }
         Ok(())

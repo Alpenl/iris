@@ -1,4 +1,4 @@
-"""Exercise the ordinary, unbundled Next player's offline preference in fresh profiles.
+"""Exercise the ordinary Next player's offline preference and paired work export.
 
 Use --ordinary-bin with the just-built player. No user profile, update source,
 package or approval is accepted as input. This does not exercise a transfer.
@@ -6,8 +6,10 @@ package or approval is accepted as input. This does not exercise a transfer.
 import argparse
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
+import platform
 import re
 import sqlite3
 import stat
@@ -38,6 +40,8 @@ ERRORS = {
     "damaged": b"invalid or unreadable update preference, keep the original and check the profile",
     "changed": b"profile or update preference changed, review again",
     "reply": b"profile maintenance confirmation rejected; preview again",
+    "export-conflict": b"choose a separate empty local directory, then review the export again",
+    "selector": b"missing, unsafe or invalid Next update record, preserve all copies",
 }
 
 
@@ -79,6 +83,72 @@ def only_publication(case, before, target, content):
             require(stamp[:2] == after[path][:2], "replaced the selected directory")
         elif path != name:
             require(stamp == after[path], "publication changed unrelated data")
+
+
+def recovery_fixture(root, *, committed):
+    """Independent copy of the on-disk format. No execution, pins or network input."""
+    system, install = {"win32": ("windows", "windows-zip"), "darwin": ("macos", "macos-app"),
+                       "linux": ("linux", "linux-appimage")}[sys.platform]
+    arch = "arm64" if system == "macos" and platform.machine() == "arm64" else "x86_64"
+    target = dict(app_id="io.github.alpenl.iris-next.dev", channel="dev", platform=system, arch=arch,
+                  install_type=install, repository="fixture/next")
+    owner = root / "installations" / install
+    control = owner / "control"
+    revoked = root / "security/revocations"
+    for folder in (control, owner / "programs", owner / "staging", revoked):
+        folder.mkdir(mode=0o700, parents=True)
+
+    def encode(value):
+        return json.dumps(value, separators=(",", ":")).encode()
+
+    def checksum(value):
+        return list(hashlib.sha256(encode(value)).digest())
+
+    first = [4, [4] * 32, 10, 1, 1]
+    second = [8, [8] * 32, 10, 2, 2]
+    record = dict(target=target, active=second if committed else first, retained=first if committed else None,
+                  pending=None if committed else {"Trial": second}, highest=[8, [6] * 32])
+    create(control / "update-pair.lock")
+    create(control / "update-pair.json", encode(dict(record=record, checksum=checksum(record))))
+    programs = [second[1]]
+    create(revoked / "programs.json", encode(dict(programs=programs, checksum=checksum(programs))))
+    drafts = [
+        {"note.md": b"before upgrade"},
+        {"note.md": b"edited after commit", "new.md": b"new", "files/frame.jpg": maintenance.FRAME},
+    ]
+    for generation, files in enumerate(drafts, 1):
+        folder = root / "profiles/p10" / f"g{generation}"
+        (folder / "work").mkdir(mode=0o700, parents=True)
+        create(folder / "format.txt", str(generation).encode())
+        for name in ("cache", "media", "models", "grants"):
+            create(folder / name, maintenance.OMITTED)
+        for name, data in files.items():
+            path = folder / "work" / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            create(path, data)
+    selected = drafts[int(committed)]
+    fields = dict(offline="true", selected=8 if committed else 4, **{"data-format": 2 if committed else 1},
+                  phase="committed" if committed else "trial", withdrawn=str(committed).lower(),
+                  files=len(selected), bytes=sum(map(len, selected.values())), install="blocked")
+    args = ["--control", control, "--channel", "dev", "--install-type", install,
+            "--repository", target["repository"]]
+    return args, fields, selected
+
+
+def only_work_publication(case, before, destination, expected):
+    """A confirmed copy is independent of both generations and the live deny-list."""
+    relative = destination.relative_to(case)
+    after = snapshot(case)
+    require(before[relative][:2] == after[relative][:2], "replaced recovery destination")
+    unchanged = {key: value for key, value in after.items() if not key.is_relative_to(relative)}
+    require(unchanged == {key: value for key, value in before.items() if not key.is_relative_to(relative)},
+            "work export changed the installation or an unrelated profile")
+    folder = destination / "Iris-recovered-work"
+    files = {folder / name: content for name, content in expected.items()}
+    directories = {folder} | {path.parent for path in files}
+    require(set(destination.rglob("*")) == directories | set(files), "unexpected exported tree")
+    for path, content in files.items():
+        require(path.is_file() and path.read_bytes() == content, "wrong generation or damaged work")
 
 
 def dialogue(player, args, stored, selected, decision, *, between=None, terminal=False, parent=None):
@@ -224,6 +294,22 @@ class Preference(maintenance.Maintenance):
         original.rename(path)
         self.status("notify")
 
+    def export_work(self):
+        for committed in (False, True):
+            root = self.case / ("after" if committed else "before")
+            scope, fields, expected = recovery_fixture(root, committed=committed)
+            output = self.case / ("new-copy" if committed else "old-copy")
+            output.mkdir(mode=0o700)
+            args = ["--export-update-work", output, *scope]
+            self.check(*args[:-1], "fixture/foreign", error="selector")
+            cancelled = maintenance.review(self, args, "export-update-work", fields, decision="cancel")
+            maintenance.review(self, args, "export-update-work", fields, decision=cancelled)
+            before = snapshot(self.case)
+            maintenance.review(self, args, "export-update-work", fields,
+                               completed=dict(fields, output="Iris-recovered-work"))
+            only_work_publication(self.case, before, output, expected)
+            self.check(*args, error="export-conflict")
+
     def verify(self):
         self.admission()
         self.old.mkdir(mode=0o700)
@@ -259,6 +345,7 @@ class Preference(maintenance.Maintenance):
         self.status("disabled", parent=other)
         self.choose("disabled", "pre-download", parent=other)
         self.status("notify")
+        self.export_work()
         require(snapshot(self.old) == legacy, "old settings or locks changed")
         require(set(self.root.iterdir()) == {self.case}, "unexpected writes outside the selected profiles")
 
@@ -289,8 +376,8 @@ def main():
     args = parser.parse_args()
     identity = run(args.ordinary_bin, args.mpv_lib_dir)
     prompt = "pipe+terminal" if hasattr(os, "openpty") else "pipe"
-    print(f"update-preference: offline choices, cancellation, reopen, lock, corruption, replacement "
-          f"and both import orders passed prompt={prompt} player-sha256={identity}")
+    print(f"update-preference: offline choices, cancellation, reopen, lock, corruption, replacement, "
+          f"both import orders and paired work export passed prompt={prompt} player-sha256={identity}")
 
 
 if __name__ == "__main__":
