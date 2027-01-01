@@ -1057,12 +1057,10 @@ mod tests {
     #[test]
     fn macos_app_bundle_requires_sealed_resources_digest_not_macos_dir_digest() {
         let payload = b"sample-bundle-worker";
-        let digest = hex_encode(&content_sha256(payload));
+        let digest_line = format!("{}\n", hex_encode(&content_sha256(payload)));
         let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().canonicalize().unwrap().join("Iris.app");
-        let contents = app.join("Contents");
-        let macos = contents.join("MacOS");
-        let resources = contents.join("Resources");
+        let contents = dir.path().canonicalize().unwrap().join("Iris.app/Contents");
+        let (macos, resources) = (contents.join("MacOS"), contents.join("Resources"));
         fs::create_dir_all(&macos).unwrap();
         fs::create_dir_all(&resources).unwrap();
         fs::write(contents.join("Info.plist"), b"<plist/>").unwrap();
@@ -1070,13 +1068,11 @@ mod tests {
         fs::write(&exe, b"fake-host").unwrap();
         fs::write(macos.join(WORKER_NAME), payload).unwrap();
 
-        // Digest inside Contents/MacOS/ must NOT be accepted for a .app bundle.
-        fs::write(macos.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
+        fs::write(macos.join(DIGEST_NAME), &digest_line).unwrap();
         assert!(verify_sibling(&exe).is_none());
         fs::remove_file(macos.join(DIGEST_NAME)).unwrap();
 
-        // Matching digest inside Contents/Resources/ is verified.
-        fs::write(resources.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
+        fs::write(resources.join(DIGEST_NAME), &digest_line).unwrap();
         assert!(verify_sibling(&exe).is_some());
     }
 

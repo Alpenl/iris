@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use super::delta::{
     DeltaReconstructExpectation, apply_unix_mode, check_no_file_or_symlink_ancestors,
     compute_dir_canonical_tree_sha256, create_validated_symlink, ensure_no_symlink_ancestors,
-    fold_rel_path_key, hash_regular_file_bounded, hex_encode, read_chunk_cancellable,
-    reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
+    fold_rel_path_key, hash_regular_file_bounded, hex_encode, open_zip_archive,
+    read_chunk_cancellable, reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path,
+    validate_symlink_chains,
 };
 use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
 #[cfg(target_os = "windows")]
@@ -964,11 +965,11 @@ fn verify_macho_executable(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
-    let file = open_regular_nofollow(archive_path).context("failed to open update archive")?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| StageError::InvalidArchive(format!("invalid ZIP update archive: {e}")))?;
-    preflight_zip_archive(&mut zip, require_mac_app_root)?;
-    Ok(())
+    preflight_zip_archive(
+        &mut open_zip_archive(archive_path, "ZIP update archive")?,
+        require_mac_app_root,
+    )
+    .map(|_| ())
 }
 
 fn preflight_zip_archive(
@@ -1089,21 +1090,24 @@ fn preflight_zip_archive(
     Ok(symlinks_ordered)
 }
 
+fn run_silent_cmd(bin: &str, args: &[&str], target: &Path) -> io::Result<std::process::ExitStatus> {
+    Command::new(bin)
+        .args(args)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+}
+
 fn stage_macos_zip(archive_path: &Path, extract_dir: &Path, cancel: &CancelToken) -> Result<()> {
     extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, true, cancel)?;
-    let app_bundle = extract_dir.join("Iris.app");
-    prepare_staged_macos_bundle(&app_bundle)
+    prepare_staged_macos_bundle(&extract_dir.join("Iris.app"))
 }
 
 fn prepare_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     if cfg!(target_os = "macos") {
-        let _ = Command::new("/usr/bin/xattr")
-            .arg("-crs")
-            .arg(app_bundle)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_silent_cmd("/usr/bin/xattr", &["-crs"], app_bundle);
     }
     verify_staged_macos_bundle(app_bundle)
 }
@@ -1118,18 +1122,16 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
         "updated macOS executable must be a regular file",
     )?;
     verify_macho_executable(&macos_bin)?;
-    if cfg!(target_os = "macos") {
-        let verify = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(app_bundle)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("failed to run codesign on updated app bundle")?;
-        if !verify.success() {
-            return Err(StageError::CodeSignatureInvalid.into());
-        }
+    if cfg!(target_os = "macos")
+        && !run_silent_cmd(
+            "/usr/bin/codesign",
+            &["--verify", "--deep", "--strict"],
+            app_bundle,
+        )
+        .context("failed to run codesign on updated app bundle")?
+        .success()
+    {
+        return Err(StageError::CodeSignatureInvalid.into());
     }
     Ok(())
 }
@@ -1330,9 +1332,7 @@ fn extract_zip_pure_rust_with_root_cancel(
     if cancel.is_cancelled() {
         return Err(StageError::Cancelled.into());
     }
-    let file = open_regular_nofollow(archive_path).context("failed to open ZIP archive")?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| StageError::InvalidArchive(format!("failed to parse ZIP archive: {e}")))?;
+    let mut zip = open_zip_archive(archive_path, "ZIP archive")?;
     let symlinks = preflight_zip_archive(&mut zip, require_mac_app_root)?;
     let mut written_total = 0u64;
     let mut copy_buf = vec![0u8; 256 * 1024];
@@ -2024,16 +2024,10 @@ mod tests {
         let sha = "a".repeat(64);
         std::fs::write(tmp.path().join("iris-outside-probe"), b"x").unwrap();
 
+        let make_marker = |s, ps, k, r, d, del| write_marker(&dir, s, ps, k, r, d, del);
+
         let mac_kind = super::TargetAssetKind::MacAppZip;
-        write_marker(
-            &dir,
-            &sha,
-            &sha,
-            mac_kind,
-            "../iris-outside-probe",
-            false,
-            &[],
-        );
+        make_marker(&sha, &sha, mac_kind, "../iris-outside-probe", false, &[]);
         assert!(super::load_valid_ready_marker(&dir, "1.0.0", &sha, mac_kind, false).is_none());
 
         let payload_dir = dir.join("extracted/Iris");
@@ -2043,8 +2037,7 @@ mod tests {
 
         let kind = super::TargetAssetKind::WindowsDirDelta;
         let check_delta = || super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true);
-        write_marker(
-            &dir,
+        make_marker(
             &tree_sha,
             &tree_sha,
             kind,
@@ -2054,8 +2047,7 @@ mod tests {
         );
         assert!(check_delta().is_none());
 
-        write_marker(
-            &dir,
+        make_marker(
             &tree_sha,
             &tree_sha,
             kind,
@@ -2079,22 +2071,19 @@ mod tests {
     fn windows_cached_payload_and_handoff_detect_tampering_across_all_kinds() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
+        let set_marker = |sha: &str, psha: &str, kind: super::TargetAssetKind, rel: &str| {
+            write_marker(dir, sha, psha, kind, rel, false, &[]);
+        };
 
-        let setup_bytes = b"MZ-installer-payload";
-        let setup_name = "Iris-1.0.0-windows-x86_64-setup.exe";
+        let (setup_bytes, setup_name) = (
+            b"MZ-installer-payload",
+            "Iris-1.0.0-windows-x86_64-setup.exe",
+        );
         let setup_path = dir.join(setup_name);
         std::fs::write(&setup_path, setup_bytes).unwrap();
         let setup_sha = super::hex_encode(digest(&SHA256, setup_bytes).as_ref());
         let setup_kind = super::TargetAssetKind::WindowsSetupExe;
-        write_marker(
-            dir,
-            &setup_sha,
-            &setup_sha,
-            setup_kind,
-            setup_name,
-            false,
-            &[],
-        );
+        set_marker(&setup_sha, &setup_sha, setup_kind, setup_name);
         assert!(
             super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_some()
         );
@@ -2114,18 +2103,12 @@ mod tests {
         std::fs::create_dir_all(&portable_dir).unwrap();
         std::fs::write(portable_dir.join("iris.exe"), b"MZ-portable").unwrap();
         std::fs::write(portable_dir.join("mpv-2.dll"), b"dll-bytes").unwrap();
-        let tree_sha = super::compute_dir_canonical_tree_sha256(&portable_dir).unwrap();
-        let zip_sha = "c".repeat(64);
-        let pkind = super::TargetAssetKind::WindowsPortableZip;
-        write_marker(
-            dir,
-            &zip_sha,
-            &tree_sha,
-            pkind,
-            "extracted/Iris",
-            false,
-            &[],
+        let (tree_sha, zip_sha) = (
+            super::compute_dir_canonical_tree_sha256(&portable_dir).unwrap(),
+            "c".repeat(64),
         );
+        let pkind = super::TargetAssetKind::WindowsPortableZip;
+        set_marker(&zip_sha, &tree_sha, pkind, "extracted/Iris");
         assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_some());
         let staged_portable = staged_update(pkind, dir, &portable_dir, &tree_sha);
         assert!(staged_portable.verify_for_handoff().is_ok());

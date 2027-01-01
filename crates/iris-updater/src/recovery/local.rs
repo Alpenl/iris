@@ -300,26 +300,54 @@ impl LocalLauncher {
     pub fn control_dir(&self) -> PathBuf {
         self.control.clone()
     }
-
     pub fn staging_dir(&self) -> &Path {
         &self.staging
     }
-
     pub fn program_slot(&self, sequence: u64) -> PathBuf {
         self.programs.join(format!("slot-{sequence}"))
     }
-
     pub fn profile_generation(&self, profile: u64, generation: u64) -> PathBuf {
-        self.profiles
-            .join(format!("p{profile}"))
-            .join(format!("g{generation}"))
+        self.profiles.join(format!("p{profile}/g{generation}"))
+    }
+    pub fn register_package(&mut self, url: impl Into<String>, path: PathBuf) {
+        self.packages.insert(url.into(), path);
+    }
+    pub fn revoke_program(&mut self, tree: Digest) {
+        self.revoked_programs.insert(tree);
+    }
+    pub fn set_trust_denied(&mut self, denied: bool) {
+        self.trust_denied = denied;
+    }
+    pub fn approve_repair_source(&mut self, protected: Pair) {
+        if !self.approved_repair_sources.contains(&protected) {
+            self.approved_repair_sources.push(protected);
+        }
+    }
+    pub fn set_platform_failure(&mut self, failure: Option<Failure>) {
+        self.platform_failure = failure;
+    }
+    pub fn set_probe_failure(&mut self, failure: Option<Failure>) {
+        self.probe_failure = failure;
+    }
+    pub fn fail_optional_extension_once(&mut self) {
+        self.fail_extension_once = true;
+    }
+    pub fn extension_disabled(&self) -> bool {
+        self.extension_disabled
+    }
+    pub fn requests(&self) -> &[String] {
+        &self.requests
+    }
+    pub fn clear_requests(&mut self) {
+        self.requests.clear();
     }
 
     /// Measure the recursive regular-file canonical SHA-256 of a program directory.
     pub fn measure_program_tree(dir: &Path) -> Result<Digest> {
         checked_root(dir)?;
-        let hex = compute_dir_canonical_tree_sha256(dir).map_err(|_| Failure::DamagedPackage)?;
-        parse_hex_digest(&hex)
+        parse_hex_digest(
+            &compute_dir_canonical_tree_sha256(dir).map_err(|_| Failure::DamagedPackage)?,
+        )
     }
 
     /// Populate a clean immutable program slot on disk and return its measured `Program`.
@@ -357,9 +385,8 @@ impl LocalLauncher {
         if gen_dir.exists() {
             return Err(Failure::Replay);
         }
-        fs::create_dir(&gen_dir)?;
         let work_dir = gen_dir.join("work");
-        fs::create_dir(&work_dir)?;
+        fs::create_dir_all(&work_dir)?;
         write_regular_files(&work_dir, work_files, Failure::BadProfile)?;
         write_format_file(&gen_dir, format)?;
         sync_dir(&gen_dir)?;
@@ -392,55 +419,12 @@ impl LocalLauncher {
         }
         let mut file = fs_util::open_regular_file(path)?.ok_or(Failure::DamagedPackage)?;
         let size = file.metadata()?.len();
-        let (_, digest) = super::packages::hash_file(&mut file, size, || Ok(()))?;
+        let (_, sha256) = super::packages::hash_file(&mut file, size, || Ok(()))?;
         Ok(Package {
             url: url.into(),
             size,
-            sha256: digest,
+            sha256,
         })
-    }
-
-    /// Bind an approved package URL to a local regular file (never derives paths from URLs).
-    pub fn register_package(&mut self, url: impl Into<String>, path: PathBuf) {
-        self.packages.insert(url.into(), path);
-    }
-
-    pub fn revoke_program(&mut self, tree: Digest) {
-        self.revoked_programs.insert(tree);
-    }
-
-    pub fn set_trust_denied(&mut self, denied: bool) {
-        self.trust_denied = denied;
-    }
-
-    pub fn approve_repair_source(&mut self, protected: Pair) {
-        if !self.approved_repair_sources.contains(&protected) {
-            self.approved_repair_sources.push(protected);
-        }
-    }
-
-    pub fn set_platform_failure(&mut self, failure: Option<Failure>) {
-        self.platform_failure = failure;
-    }
-
-    pub fn set_probe_failure(&mut self, failure: Option<Failure>) {
-        self.probe_failure = failure;
-    }
-
-    pub fn fail_optional_extension_once(&mut self) {
-        self.fail_extension_once = true;
-    }
-
-    pub fn extension_disabled(&self) -> bool {
-        self.extension_disabled
-    }
-
-    pub fn requests(&self) -> &[String] {
-        &self.requests
-    }
-
-    pub fn clear_requests(&mut self) {
-        self.requests.clear();
     }
 
     fn next_work_label(&mut self, prefix: &str, id: u64) -> String {
@@ -1181,16 +1165,18 @@ mod tests {
         // Also verify pre-commit power loss at Phase::Prepared(8) rolls back identically.
         let mut journal = Journal::open(&local.control_dir(), target.clone()).unwrap();
         let mut state = journal.state().unwrap();
+        let next_prog = Program {
+            sequence: 8,
+            tree: v2_tree,
+        };
+        let next_data = Data {
+            profile: 10,
+            generation: 2,
+            format: 2,
+        };
         state.pending = Some(Pending::Prepared(Pair {
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data: Data {
-                profile: 10,
-                generation: 2,
-                format: 2,
-            },
+            program: next_prog,
+            data: next_data,
         }));
         journal.publish(state).unwrap();
         drop(journal);

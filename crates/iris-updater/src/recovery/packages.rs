@@ -112,9 +112,7 @@ impl Staged {
 }
 
 pub(super) fn sha256(bytes: &[u8]) -> Digest {
-    let mut out = [0; 32];
-    out.copy_from_slice(digest(&SHA256, bytes).as_ref());
-    out
+    digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }
 
 impl Feed<'_> {
@@ -307,7 +305,5 @@ pub(super) fn hash_file(
         hash.update(&buffer[..n]);
         remaining -= n as u64;
     }
-    let mut digest = [0; 32];
-    digest.copy_from_slice(hash.finish().as_ref());
-    Ok((stamp, digest))
+    Ok((stamp, hash.finish().as_ref().try_into().unwrap()))
 }

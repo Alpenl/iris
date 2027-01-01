@@ -16,14 +16,13 @@ const UNMAPPED: u32 = u32::MAX;
 
 const HEX_NIBBLE: [u8; 256] = {
     let (mut t, mut i) = ([0xFF; 256], 0usize);
-    while i < 10 {
-        t[b'0' as usize + i] = i as u8;
-        i += 1;
-    }
-    let mut i = 0usize;
-    while i < 6 {
-        t[b'a' as usize + i] = (10 + i) as u8;
-        t[b'A' as usize + i] = (10 + i) as u8;
+    while i < 16 {
+        if i < 10 {
+            t[b'0' as usize + i] = i as u8;
+        } else {
+            t[b'a' as usize + i - 10] = i as u8;
+            t[b'A' as usize + i - 10] = i as u8;
+        }
         i += 1;
     }
     t
@@ -121,15 +120,21 @@ fn has_pdf_type(dict: &[u8], expected: &[u8]) -> bool {
     false
 }
 
-fn parse_ref_after(dict: &[u8], key: &[u8]) -> Option<u32> {
+fn for_each_ref_after(dict: &[u8], key: &[u8], mut visit: impl FnMut(u32) -> bool) -> Option<u32> {
     let mut from = 0;
     while let Some(after) = find_dict_key(dict, key, from) {
-        if let Some((num, _)) = parse_ref_at(dict, skip_ws(dict, after)) {
+        if let Some((num, _)) = parse_ref_at(dict, skip_ws(dict, after))
+            && visit(num)
+        {
             return Some(num);
         }
         from = after;
     }
     None
+}
+
+fn parse_ref_after(dict: &[u8], key: &[u8]) -> Option<u32> {
+    for_each_ref_after(dict, key, |_| true)
 }
 
 fn parse_direct_u32_after(dict: &[u8], key: &[u8]) -> Option<u32> {
@@ -173,13 +178,14 @@ fn for_each_ref_in_array<T>(
     None
 }
 
-/// Scans `<< ... >>` starting at `start`, returning `(dict_slice, end_offset_in_s)`.
+/// Scans `<< ... >>` starting at `start`, skipping `%` comments, `(...)`
+/// literal strings, and single-`<...>` hex strings so `<hex>>>` closes cleanly.
 fn dict_span_at(s: &[u8], start: usize) -> Option<(&[u8], usize)> {
     if s.get(start..start + 2) != Some(b"<<") {
         return None;
     }
     let (mut p, mut depth) = (start, 0usize);
-    while p + 1 < s.len() {
+    while p < s.len() {
         match s[p] {
             b'%' => p = skip_ws(s, p),
             b'(' => {
@@ -195,8 +201,15 @@ fn dict_span_at(s: &[u8], start: usize) -> Option<(&[u8], usize)> {
                     p += 1;
                 }
             }
-            b'<' if s[p + 1] == b'<' => (depth, p) = (depth + 1, p + 2),
-            b'>' if s[p + 1] == b'>' => {
+            b'<' if s.get(p + 1) == Some(&b'<') => (depth, p) = (depth + 1, p + 2),
+            b'<' => {
+                p += 1;
+                while p < s.len() && s[p] != b'>' {
+                    p += 1;
+                }
+                p += usize::from(p < s.len());
+            }
+            b'>' if s.get(p + 1) == Some(&b'>') => {
                 depth -= 1;
                 p += 2;
                 if depth == 0 {
@@ -220,15 +233,11 @@ fn object_dict_and_after(body: &[u8]) -> (&[u8], usize) {
 
 fn stream_start_after_dict(body: &[u8], after_dict: usize) -> Option<usize> {
     let kw = skip_ws(body, after_dict);
-    if body.get(kw..kw + 6) != Some(b"stream") {
-        return None;
-    }
-    if body.get(kw + 6..kw + 8) == Some(b"\r\n") {
+    let rest = body.get(kw..)?.strip_prefix(b"stream")?;
+    if rest.starts_with(b"\r\n") {
         Some(kw + 8)
-    } else if body.get(kw + 6) == Some(&b'\n') {
-        Some(kw + 7)
     } else {
-        None
+        rest.starts_with(b"\n").then_some(kw + 7)
     }
 }
 
@@ -290,8 +299,7 @@ impl<'a> PdfDoc<'a> {
         let tail_start = pdf.len().saturating_sub(2048);
         let (tail, mut sx, mut search) = (&pdf[tail_start..], None, 0);
         while let Some(pos) = find_bytes(tail, b"startxref", search) {
-            sx = Some(tail_start + pos + 9);
-            search = pos + 9;
+            (sx, search) = (Some(tail_start + pos + 9), pos + 9);
         }
         let xp = parse_u32_at(pdf, skip_ws(pdf, sx?))?.0 as usize;
         if pdf.get(xp..xp + 4) != Some(b"xref")
@@ -333,8 +341,7 @@ impl<'a> PdfDoc<'a> {
                 count,
                 rows_off: row,
             };
-            n += 1;
-            i = skip_ws(pdf, next);
+            (n, i) = (n + 1, skip_ws(pdf, next));
         }
         None
     }
@@ -480,12 +487,7 @@ fn find_nth_page<'a>(
     if depth > 16 || !mark_visited(visited, node_id) {
         return None;
     }
-    let body = doc.obj_body(node_id)?;
-    if *rem > 0 && has_pdf_type(&body[..body.len().min(64)], b"Page") {
-        *rem -= 1;
-        return None;
-    }
-    let dict = object_dict_and_after(body).0;
+    let dict = doc.obj_dict(node_id)?;
     if has_pdf_type(dict, b"Page") {
         if *rem == 0 {
             return Some((
@@ -513,6 +515,24 @@ fn find_nth_page<'a>(
     })
 }
 
+#[inline]
+fn hex_u32(h: &[u8]) -> Option<u32> {
+    (!h.is_empty() && h.len() <= 8).then_some(())?;
+    h.iter().try_fold(0u32, |v, &b| {
+        let n = HEX_NIBBLE[b as usize];
+        (n != 0xFF).then(|| (v << 4) | u32::from(n))
+    })
+}
+
+#[inline]
+fn next_hex<'a>(s: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let open = s.iter().position(|&b| b == b'<')?;
+    let close = s[open + 1..].iter().position(|&b| b == b'>')?;
+    let hex = &s[open + 1..open + 1 + close];
+    *s = &s[open + 2 + close..];
+    Some(hex)
+}
+
 struct CMap {
     table: [u32; 256],
     active: bool,
@@ -532,52 +552,50 @@ impl CMap {
     }
 
     fn parse_stream(&mut self, stream: &[u8]) {
-        let probe = &stream[..stream.len().min(2048)];
-        if find_bytes(probe, b"beginbf", 0).is_none()
-            && find_bytes(probe, b"begincmap", 0).is_none()
-        {
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(stream) else {
+        let Some(at) = find_bytes(stream, b"beginbf", 0) else {
             return;
         };
-        let parse_code = |t: &str| {
-            let h = t.strip_prefix('<')?.strip_suffix('>')?;
-            match h.len() {
-                2 => u8::from_str_radix(h, 16).ok(),
-                4 if h.starts_with("00") => u8::from_str_radix(&h[2..], 16).ok(),
-                _ => None,
-            }
-        };
-        let parse_cp = |t: &str| {
-            let h = t.strip_prefix('<')?.strip_suffix('>')?;
-            matches!(h.len(), 4 | 6 | 8)
-                .then(|| u32::from_str_radix(h, 16).ok())
+        let start = stream[..at]
+            .iter()
+            .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |i| i + 1);
+        let parse_code = |h: &[u8]| {
+            matches!(h.len(), 2 | 4)
+                .then(|| u8::try_from(hex_u32(h)?).ok())
                 .flatten()
         };
+        let parse_cp = |h: &[u8]| matches!(h.len(), 4 | 6 | 8).then(|| hex_u32(h)).flatten();
         let mut mode = 0u8;
-        for line in text.lines().map(str::trim) {
-            if line.ends_with("beginbfchar") {
+        for raw in stream[start..].split(|&b| matches!(b, b'\n' | b'\r')) {
+            let mut s = raw.split(|&b| b == b'%').next().unwrap_or(raw).trim_ascii();
+            if s.ends_with(b"beginbfchar") {
                 mode = 1;
-            } else if line.ends_with("beginbfrange") {
+            } else if s.ends_with(b"beginbfrange") {
                 mode = 2;
-            } else if matches!(line, "endbfchar" | "endbfrange") {
+            } else if matches!(s, b"endbfchar" | b"endbfrange") {
                 mode = 0;
             } else if mode == 1 {
-                let mut p = line.split_ascii_whitespace();
-                if let (Some(s), Some(d)) = (p.next(), p.next())
-                    && let (Some(c), Some(cp)) = (parse_code(s), parse_cp(d))
-                    && let Some(ch) = char::from_u32(cp)
-                {
-                    self.insert(c, ch);
+                while let (Some(c_h), Some(d_h)) = (next_hex(&mut s), next_hex(&mut s)) {
+                    if let (Some(c), Some(cp)) = (parse_code(c_h), parse_cp(d_h))
+                        && let Some(ch) = char::from_u32(cp)
+                    {
+                        self.insert(c, ch);
+                    }
                 }
-            } else if mode == 2 {
-                let mut p = line.split_ascii_whitespace();
-                if let (Some(lo_s), Some(hi_s), Some(d_s)) = (p.next(), p.next(), p.next())
-                    && let (Some(lo), Some(hi), Some(base)) =
-                        (parse_code(lo_s), parse_code(hi_s), parse_cp(d_s))
-                    && lo <= hi
-                {
+            } else if mode == 2
+                && let (Some(lo_h), Some(hi_h)) = (next_hex(&mut s), next_hex(&mut s))
+                && let (Some(lo), Some(hi)) = (parse_code(lo_h), parse_code(hi_h))
+                && lo <= hi
+            {
+                if s.trim_ascii_start().starts_with(b"[") {
+                    for step in 0..=hi - lo {
+                        if let Some(ch) =
+                            next_hex(&mut s).and_then(parse_cp).and_then(char::from_u32)
+                        {
+                            self.insert(lo + step, ch);
+                        }
+                    }
+                } else if let Some(base) = next_hex(&mut s).and_then(parse_cp) {
                     for step in 0..=u32::from(hi - lo) {
                         if let Some(ch) = char::from_u32(base.saturating_add(step)) {
                             self.insert(lo + step as u8, ch);
@@ -590,38 +608,30 @@ impl CMap {
 }
 
 fn build_page_cmap<'a>(doc: &mut PdfDoc<'a>, res: Option<&'a [u8]>) -> CMap {
-    fn feed(
-        doc: &mut PdfDoc<'_>,
-        id: u32,
-        seen: &mut [u64; MAX_OBJECTS / 64],
-        cmap: &mut CMap,
-        found: &mut bool,
-    ) {
+    fn feed(doc: &mut PdfDoc<'_>, id: u32, seen: &mut [u64; MAX_OBJECTS / 64], cmap: &mut CMap) {
         if mark_visited(seen, id)
-            && let Some(stream) = doc.obj_body(id).and_then(extract_uncompressed_stream)
+            && let Some(s) = doc.obj_body(id).and_then(extract_uncompressed_stream)
         {
-            *found = true;
-            cmap.parse_stream(stream);
+            cmap.parse_stream(s);
         }
     }
-    let (mut cmap, mut seen, mut found_any) = (CMap::new(), [0u64; MAX_OBJECTS / 64], false);
+    let (mut cmap, mut seen, mut tu_ids) = (CMap::new(), [0u64; MAX_OBJECTS / 64], Vec::new());
+    let collect_tu = |d: &[u8], ids: &mut Vec<u32>| {
+        for_each_ref_after(d, b"/ToUnicode", |id| {
+            ids.push(id);
+            false
+        });
+    };
     if let Some(res) = res {
-        if let Some(id) = parse_ref_after(res, b"/ToUnicode") {
-            feed(doc, id, &mut seen, &mut cmap, &mut found_any);
-        }
+        collect_tu(res, &mut tu_ids);
         if let Some(fdict) = resolve_subdict(doc, res, b"/Font") {
-            if let Some(id) = parse_ref_after(fdict, b"/ToUnicode") {
-                feed(doc, id, &mut seen, &mut cmap, &mut found_any);
-            }
+            collect_tu(fdict, &mut tu_ids);
             let mut i = 0usize;
             while i < fdict.len() {
                 i = skip_ws(fdict, i);
                 if let Some((fid, next)) = parse_ref_at(fdict, i) {
-                    if let Some(tu) = doc
-                        .obj_dict(fid)
-                        .and_then(|d| parse_ref_after(d, b"/ToUnicode"))
-                    {
-                        feed(doc, tu, &mut seen, &mut cmap, &mut found_any);
+                    if let Some(fd) = doc.obj_dict(fid) {
+                        collect_tu(fd, &mut tu_ids);
                     }
                     i = next;
                 } else {
@@ -630,10 +640,13 @@ fn build_page_cmap<'a>(doc: &mut PdfDoc<'a>, res: Option<&'a [u8]>) -> CMap {
             }
         }
     }
-    if !found_any {
+    for id in tu_ids {
+        feed(doc, id, &mut seen, &mut cmap);
+    }
+    if !cmap.active {
         doc.ensure_linear();
         for id in 0..doc.spans.len() as u32 {
-            feed(doc, id, &mut seen, &mut cmap, &mut found_any);
+            feed(doc, id, &mut seen, &mut cmap);
         }
     }
     cmap
@@ -838,8 +851,7 @@ pub fn extract_page_text(pdf: &[u8], page_number: u32) -> Vec<u8> {
     else {
         return Vec::new();
     };
-    let target = page_number - 1;
-    let mut found = None;
+    let (target, mut found) = (page_number - 1, None);
     for trust in [true, false] {
         let (mut rem, mut visited) = (target, [0u64; MAX_OBJECTS / 64]);
         found = find_nth_page(&mut doc, pages_id, &mut rem, 0, trust, None, &mut visited);
@@ -853,8 +865,7 @@ pub fn extract_page_text(pdf: &[u8], page_number: u32) -> Vec<u8> {
 
     let (mut content_ids, mut content_len) = ([0u32; 64], 0usize);
     if let Some(single) = parse_ref_after(page_dict, b"/Contents") {
-        content_ids[0] = single;
-        content_len = 1;
+        (content_ids[0], content_len) = (single, 1);
     } else {
         for_each_ref_in_array(page_dict, b"/Contents", 64, |id| {
             content_ids[content_len] = id;
@@ -866,8 +877,10 @@ pub fn extract_page_text(pdf: &[u8], page_number: u32) -> Vec<u8> {
         return Vec::new();
     }
 
-    let cmap = build_page_cmap(&mut doc, resources);
-    let mut out = String::with_capacity(256);
+    let (cmap, mut out) = (
+        build_page_cmap(&mut doc, resources),
+        String::with_capacity(256),
+    );
     for &id in &content_ids[..content_len] {
         let Some(body) = doc.obj_body(id) else {
             continue;
@@ -952,15 +965,45 @@ mod tests {
             extract_page_text(pdf, 1),
             b"Check /Filter upstream\n<010203>"
         );
+    }
 
-        let hex_mapped = b"%PDF-1.7\n\
-            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
-            2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
-            3 0 obj << /Type /Page /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >> endobj\n\
-            6 0 obj << /Type /Font /ToUnicode 7 0 R >> endobj\n\
-            7 0 obj << >> stream\n1 beginbfrange\n<01> <03> <0041>\nendbfrange\nendstream endobj\n\
-            4 0 obj << >> stream\nBT <010203> ' ET\nendstream endobj\n";
-        assert_eq!(extract_page_text(hex_mapped, 1), b"ABC");
+    #[test]
+    fn handles_byte64_pages_boundary_minified_hex_dicts_multi_inline_fonts_and_large_cmap_header() {
+        // 1. Intermediate `/Type /Pages` straddling byte 64 (`body[..64]` ends at `/Type /Page`).
+        let sub_pages = "<< /Parent 2 0 R /Count 2 /Kids [21 0 R 22 0 R]      /Type /Pages >>";
+        assert_eq!(
+            &sub_pages.as_bytes()[..64],
+            b"<< /Parent 2 0 R /Count 2 /Kids [21 0 R 22 0 R]      /Type /Page"
+        );
+        assert_eq!(sub_pages.as_bytes()[64], b's');
+
+        // 2. >2.5 KiB Adobe CMap prologue + 2 inline font dicts + minified `<0102>>>\nstream` & `<>>>\nstream`.
+        let prologue = format!(
+            "%!PS-Adobe-3.0 Resource-CMap\n{}\nbegincmap\n",
+            "% Copyright notice line padding for Adobe CMap resource prologue\n".repeat(42)
+        );
+        assert!(prologue.len() > 2500);
+        let cmap1 = format!("{prologue}1 beginbfchar\n<01><0048>\nendbfchar\nendcmap\n");
+        let cmap2 = "1 beginbfrange\n<10><11>[<0069><0021>]\nendbfrange\n";
+        let pdf = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Count 3 /Kids [20 0 R 23 0 R] >> endobj\n\
+             20 0 obj {sub_pages} endobj\n\
+             21 0 obj << /Type /Page /Parent 20 0 R /Contents 31 0 R >> endobj\n\
+             22 0 obj << /Type /Page /Parent 20 0 R /Contents 32 0 R >> endobj\n\
+             23 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /ToUnicode 7 0 R >> /F2 << /Type /Font /ToUnicode 8 0 R >> >> >> /Contents [33 0 R 34 0 R] >> endobj\n\
+             7 0 obj << /Length {} /ID<0102>>>\nstream\n{cmap1}endstream endobj\n\
+             8 0 obj <</Empty<>>>\nstream\n{cmap2}endstream endobj\n\
+             31 0 obj << /ID<AA>>>\nstream\nBT (Sub1) Tj ET\nendstream endobj\n\
+             32 0 obj << >> stream\nBT (Sub2) Tj ET\nendstream endobj\n\
+             33 0 obj << /Tag<0102>>>\nstream\nBT /F1 12 Tf <01> Tj ET\nendstream endobj\n\
+             34 0 obj <</X<>>>\nstream\nBT /F2 12 Tf <1011> Tj ET\nendstream endobj\n",
+            cmap1.len()
+        );
+        assert_eq!(extract_page_text(pdf.as_bytes(), 1), b"Sub1");
+        assert_eq!(extract_page_text(pdf.as_bytes(), 2), b"Sub2");
+        assert_eq!(extract_page_text(pdf.as_bytes(), 3), b"H\ni!");
     }
 
     #[test]
@@ -979,14 +1022,10 @@ mod tests {
             }
             println!("pdf_text_{label}_x100: {:?}", t.elapsed());
         }
-
-        let mut stream = String::from("BT /F1 12 Tf ");
-        for i in 0..2000 {
-            stream.push_str(&format!(
-                "(Line {i} Hello World) Tj <48656C6C6F20576F726C64> Tj "
-            ));
-        }
-        stream.push_str("ET");
+        let body: String = (0..2000)
+            .map(|i| format!("(Line {i} Hello World) Tj <48656C6C6F20576F726C64> Tj "))
+            .collect();
+        let stream = format!("BT /F1 12 Tf {body}ET");
         let pdf = format!(
             "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
              2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\

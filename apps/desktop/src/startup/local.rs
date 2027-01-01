@@ -298,27 +298,8 @@ mod tests {
 
     #[test]
     fn association_requires_unambiguous_local_file_urls() {
-        for url in [
-            "https://localhost/music.mp3",
-            "file://host/video.mp4",
-            "file:clip.mp4",
-            "file:////server/mount/clip.mp4",
-            "file://user@localhost/clip.mp4",
-            "file:///video.mp4#next",
-            "file:///clip.mp4?key=1",
-            "file:///bad%xx",
-            "file:///bad%+3",
-            "file:///other.mp4 ",
-            "file:///bad%00",
-            "file:///%2Fserver/next",
-            "file:///%5C%5Cserver/share",
-            "file:///folder/../clip.mp4",
-            "file:///folder/%2E./clip.mp4",
-            "file:///folder/%2e%2E/clip.mp4",
-            "file:///folder/.%2E/clip.mp4",
-            "file:///folder/%2E/clip.mp4",
-            "file:///C|/clip.mp4",
-        ] {
+        let bad = "https://localhost/music.mp3;file://host/video.mp4;file:clip.mp4;file:////server/mount/clip.mp4;file://user@localhost/clip.mp4;file:///video.mp4#next;file:///clip.mp4?key=1;file:///bad%xx;file:///bad%+3;file:///other.mp4 ;file:///bad%00;file:///%2Fserver/next;file:///%5C%5Cserver/share;file:///folder/../clip.mp4;file:///folder/%2E./clip.mp4;file:///folder/%2e%2E/clip.mp4;file:///folder/.%2E/clip.mp4;file:///folder/%2E/clip.mp4;file:///C|/clip.mp4";
+        for url in bad.split(';') {
             assert!(file_url(url).is_none(), "{url}");
         }
         let dir = tempfile::tempdir().unwrap();

@@ -1584,33 +1584,12 @@ mod tests {
 
     #[test]
     fn cache_root_safety_guard_and_volume_root_handle_verbatim_drive_and_unc_roots() {
-        for unsafe_root in [
-            "",
-            " ",
-            ".",
-            "..",
-            r"C:",
-            r"C:\",
-            r"c:/",
-            r"\\?\C:",
-            r"\\?\C:\",
-            r"\\server",
-            r"\\server\share",
-            r"\\server\share\",
-            r"\\?\UNC\server\share",
-            r"\\?\UNC\server\share\",
-            r"\\?\unc\server\share\",
-            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
-        ] {
+        let bad = "| |.|..|C:|C:\\|c:/|\\\\?\\C:|\\\\?\\C:\\|\\\\server|\\\\server\\share|\\\\server\\share\\|\\\\?\\UNC\\server\\share|\\\\?\\UNC\\server\\share\\|\\\\?\\unc\\server\\share\\|\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\";
+        for unsafe_root in bad.split('|') {
             assert!(is_unsafe_cache_root(unsafe_root), "{unsafe_root:?}");
         }
-        for safe_root in [
-            r"C:\Users\Alice\AppData\Roaming\Iris\updates",
-            r"\\?\C:\Users\Alice\AppData\Roaming\Iris\updates",
-            r"\\server\share\Iris\updates",
-            r"\\?\UNC\server\share\Iris\updates",
-            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Iris\updates",
-        ] {
+        let good = r"C:\Users\Alice\AppData\Roaming\Iris\updates|\\?\C:\Users\Alice\AppData\Roaming\Iris\updates|\\server\share\Iris\updates|\\?\UNC\server\share\Iris\updates|\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Iris\updates";
+        for safe_root in good.split('|') {
             assert!(!is_unsafe_cache_root(safe_root), "{safe_root:?}");
         }
 

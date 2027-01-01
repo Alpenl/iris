@@ -349,6 +349,16 @@ pub fn apply_binary_patch(
     Ok(out)
 }
 
+pub(super) fn open_zip_archive(path: &Path, label: &str) -> Result<zip::ZipArchive<File>> {
+    let file = open_regular_nofollow(path).with_context(|| format!("failed to open {label}"))?;
+    zip::ZipArchive::new(file)
+        .map_err(|e| StageError::InvalidArchive(format!("invalid {label}: {e}")).into())
+}
+
+fn req_sha256(raw: &str, what: &str, rel: &str) -> Result<String> {
+    normalize_sha256_hex(raw)
+        .ok_or_else(|| invalid_archive(format!("invalid {what} SHA-256: {rel}")))
+}
 pub(super) struct DeltaReconstructExpectation<'a> {
     pub(super) from_version: &'a str,
     pub(super) to_version: &'a str,
@@ -386,10 +396,7 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
     if !is_safe_single_filename(expected.root_dir) {
         return Err(invalid_archive("invalid delta target root directory"));
     }
-    let file =
-        open_regular_nofollow(delta_zip_path).context("failed to open delta update archive")?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| StageError::InvalidArchive(format!("invalid delta ZIP archive: {e}")))?;
+    let mut zip = open_zip_archive(delta_zip_path, "delta ZIP archive")?;
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
         return Err(invalid_archive(format!(
             "unexpected delta ZIP entry count ({})",
@@ -537,8 +544,7 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
             DeltaEntry::Copy {
                 sha256, size, mode, ..
             } => {
-                let expected_sha = normalize_sha256_hex(sha256)
-                    .ok_or_else(|| invalid_archive(format!("invalid copy SHA-256: {rel_posix}")))?;
+                let expected_sha = req_sha256(sha256, "copy", &rel_posix)?;
                 bump_written(&mut written_total, *size)?;
                 let mut input = open_regular_nofollow(&base_dir.join(&rel)).map_err(|_| {
                     invalid_archive(format!("installed base file missing: {rel_posix}"))
@@ -562,11 +568,8 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 patch_id,
                 ..
             } => {
-                let expected_base = normalize_sha256_hex(base_sha256)
-                    .ok_or_else(|| invalid_archive(format!("invalid base SHA-256: {rel_posix}")))?;
-                let expected_target = normalize_sha256_hex(target_sha256).ok_or_else(|| {
-                    invalid_archive(format!("invalid target SHA-256: {rel_posix}"))
-                })?;
+                let expected_base = req_sha256(base_sha256, "base", &rel_posix)?;
+                let expected_target = req_sha256(target_sha256, "target", &rel_posix)?;
                 validate_safe_id(patch_id)?;
                 if *target_size > MAX_PATCH_FILE_BYTES {
                     return Err(invalid_archive(format!(
@@ -590,15 +593,9 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 )?;
                 let extra_archive = match extra_zip {
                     Some(ref mut a) => a,
-                    None => extra_zip.insert(
-                        zip::ZipArchive::new(open_regular_nofollow(delta_zip_path)?).map_err(
-                            |e| {
-                                StageError::InvalidArchive(format!(
-                                    "invalid delta ZIP archive: {e}"
-                                ))
-                            },
-                        )?,
-                    ),
+                    None => {
+                        extra_zip.insert(open_zip_archive(delta_zip_path, "delta ZIP archive")?)
+                    }
                 };
                 stream_patch_to_verified_file(
                     (&mut zip, extra_archive),
@@ -622,9 +619,7 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 blob_id,
                 ..
             } => {
-                let expected_sha = normalize_sha256_hex(sha256).ok_or_else(|| {
-                    invalid_archive(format!("invalid replace SHA-256: {rel_posix}"))
-                })?;
+                let expected_sha = req_sha256(sha256, "replace", &rel_posix)?;
                 validate_safe_id(blob_id)?;
                 bump_written(&mut written_total, *size)?;
                 let mut entry = open_zip_entry_capped(
@@ -917,6 +912,30 @@ fn stream_verified_file(
     res
 }
 
+fn read_bounded_bytes(
+    reader: &mut impl Read,
+    cap_hint: usize,
+    max_bytes: u64,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    mut on_chunk: impl FnMut(&[u8]),
+    over_limit: impl FnOnce() -> anyhow::Error,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(cap_hint);
+    loop {
+        let limit = ((max_bytes + 1) - out.len() as u64).min(buf.len() as u64) as usize;
+        let n = read_chunk_cancellable(reader, &mut buf[..limit], cancel)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if (out.len() + n) as u64 > max_bytes {
+            return Err(over_limit());
+        }
+        on_chunk(&buf[..n]);
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 fn read_verified_regular_file(
     src: &Path,
     expected_sha256: &str,
@@ -932,20 +951,20 @@ fn read_verified_regular_file(
             "installed base file exceeds 256 MiB patch limit: {rel_label}"
         )));
     }
-    let (mut bytes, mut hasher) = (Vec::with_capacity(len as usize), ShaContext::new(&SHA256));
-    loop {
-        let n = read_chunk_cancellable(&mut input, buf, cancel)?;
-        if n == 0 {
-            break;
-        }
-        if (bytes.len() + n) as u64 > MAX_PATCH_FILE_BYTES {
-            return Err(invalid_archive(format!(
+    let mut hasher = ShaContext::new(&SHA256);
+    let bytes = read_bounded_bytes(
+        &mut input,
+        len as usize,
+        MAX_PATCH_FILE_BYTES,
+        buf,
+        cancel,
+        |chunk| hasher.update(chunk),
+        || {
+            invalid_archive(format!(
                 "installed base file exceeds 256 MiB patch limit: {rel_label}"
-            )));
-        }
-        hasher.update(&buf[..n]);
-        bytes.extend_from_slice(&buf[..n]);
-    }
+            ))
+        },
+    )?;
     verify_sha_match(hasher, expected_sha256)?;
     Ok(bytes)
 }
@@ -958,21 +977,20 @@ pub(crate) fn read_zip_entry_bounded(
     cancel: &CancelToken,
 ) -> Result<Vec<u8>> {
     let mut entry = open_zip_entry_capped(zip, name, max_bytes)?;
-    let mut out = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
-    loop {
-        let limit = ((max_bytes + 1) - out.len() as u64).min(buf.len() as u64) as usize;
-        let n = read_chunk_cancellable(&mut entry, &mut buf[..limit], cancel)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        if out.len() as u64 > max_bytes {
-            return Err(invalid_archive(format!(
+    let hint = entry.size().min(1024 * 1024) as usize;
+    read_bounded_bytes(
+        &mut entry,
+        hint,
+        max_bytes,
+        buf,
+        cancel,
+        |_| {},
+        || {
+            invalid_archive(format!(
                 "delta ZIP entry exceeded size limit while reading: {name}"
-            )));
-        }
-    }
-    Ok(out)
+            ))
+        },
+    )
 }
 
 pub(super) fn apply_unix_mode(path: &Path, mode: Option<u32>) {
@@ -1060,7 +1078,12 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     buf,
                     cancel,
                 )
-                .map_err(|_| invalid_archive("staged directory exceeds 512 MiB limit"))?;
+                .map_err(|err| match err.downcast_ref::<StageError>() {
+                    Some(StageError::ArchiveTooLarge) => {
+                        invalid_archive("staged directory exceeds 512 MiB limit")
+                    }
+                    _ => err,
+                })?;
                 *total_bytes = total_bytes.saturating_add(file_size);
                 rows.push((rel_posix, file_size, file_sha));
             } else {
@@ -1093,28 +1116,14 @@ fn fold_rel_path_into(path: &Path, out: &mut String) {
     out.clear();
     if let Some(s) = path.to_str()
         && s.is_ascii()
-        && !s.contains('\\')
     {
-        if !s.is_empty()
-            && !s.starts_with('/')
-            && !s.ends_with('/')
-            && !s.starts_with("./")
-            && !s.contains("//")
-            && !s.contains("/./")
-            && s != "."
-        {
-            out.push_str(s);
-            out.make_ascii_lowercase();
-            return;
-        }
-        for seg in s.split('/').filter(|seg| !seg.is_empty() && *seg != ".") {
+        for seg in s.split(['/', '\\']).filter(|g| !g.is_empty() && *g != ".") {
             if !out.is_empty() {
                 out.push('/');
             }
-            let start = out.len();
             out.push_str(seg);
-            out[start..].make_ascii_lowercase();
         }
+        out.make_ascii_lowercase();
         return;
     }
     for comp in path.components() {
@@ -1272,22 +1281,12 @@ mod unit_tests {
         ));
         assert!(!dest.exists());
 
-        for bad_del in [
-            "a\nb.dll",
-            "portable_data/settings.conf",
-            "PORTABLE_DATA/notes/note.md",
-        ] {
+        for bad_del in "a\nb.dll|portable_data/settings.conf|PORTABLE_DATA/notes/note.md".split('|')
+        {
             assert!(sanitize_delete_rel_path(bad_del).is_none(), "{bad_del}");
         }
-        for bad_path in [
-            "a\t0\t0000000000000000000000000000000000000000000000000000000000000000\nF\tb",
-            "Iris/CON.dll",
-            "Iris/NUL",
-            "Iris/COM1.bin",
-            "Iris/COM¹.bin",
-            "Iris/lpt9.txt",
-            "Iris/bad\u{202e}name.dll",
-        ] {
+        let bad_paths = "a\t0\t0000000000000000000000000000000000000000000000000000000000000000\nF\tb|Iris/CON.dll|Iris/NUL|Iris/COM1.bin|Iris/COM¹.bin|Iris/lpt9.txt|Iris/bad\u{202e}name.dll";
+        for bad_path in bad_paths.split('|') {
             assert!(
                 validate_relative_zip_path(bad_path).is_err(),
                 "{bad_path:?}"
@@ -1313,12 +1312,34 @@ mod unit_tests {
             .collect();
         assert_eq!(patched, expected);
 
+        assert_eq!(
+            fold_rel_path_key(Path::new(r"Iris\SubDir\.\Asset.DLL")),
+            "iris/subdir/asset.dll"
+        );
+        let win_child = [PathBuf::from(r"Iris\SubDir\Asset.DLL")];
+        let mut files = HashSet::new();
+        files.insert("iris/subdir".to_owned());
+        assert!(check_no_file_or_symlink_ancestors(&win_child, &HashMap::new(), &files).is_err());
+
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let (real, link) = (dir.path().join("real"), dir.path().join("link"));
             fs::create_dir(&real).unwrap();
             std::os::unix::fs::symlink(&real, &link).unwrap();
             assert!(compute_dir_canonical_tree_sha256(&link).is_err());
+
+            let unreadable = real.join("secret.bin");
+            fs::write(&unreadable, b"data").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = compute_dir_canonical_tree_sha256(&real);
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+            if let Err(err) = err {
+                assert!(
+                    !err.to_string().contains("exceeds 512 MiB limit"),
+                    "masked I/O error: {err:#}"
+                );
+            }
         }
     }
 
@@ -1395,7 +1416,7 @@ mod unit_tests {
                 blob_id: format!("b{i}"),
             });
         }
-        let doc = DeltaManifestDoc {
+        let make_doc = |entries| DeltaManifestDoc {
             schema: DELTA_MANIFEST_SCHEMA,
             from_version: "0.0.66".into(),
             to_version: "0.0.67".into(),
@@ -1404,6 +1425,7 @@ mod unit_tests {
             entries,
             deleted: Vec::new(),
         };
+        let doc = make_doc(entries);
         let tree_sha = compute_canonical_tree_sha256(&doc).unwrap();
         let manifest_bytes = serde_json::to_vec(&doc).unwrap();
         let delta_zip = dir.path().join("update.delta.zip");
@@ -1437,8 +1459,10 @@ mod unit_tests {
         println!("reconstruct_delta_zip_23mb_16k_rec: {:?}", t.elapsed());
 
         let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
-        let sig = crate::tests::sign_manifest(&key, &manifest_bytes);
-        let pubkey = [crate::tests::public_key(&key)];
+        let (sig, pubkey) = (
+            crate::tests::sign_manifest(&key, &manifest_bytes),
+            [crate::tests::public_key(&key)],
+        );
         let t = Instant::now();
         for _ in 0..500 {
             assert!(bb(crate::verify_manifest_signature(
@@ -1451,12 +1475,12 @@ mod unit_tests {
         println!("verify_manifest_sig_x500: {:?}", t.elapsed());
 
         let sha64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned();
-        let (mut big_entries, mut big_paths, mut big_files) = (
+        let (mut big_entries, mut big_paths, mut big_files, big_symlinks) = (
             Vec::with_capacity(4000),
             Vec::with_capacity(4000),
             HashSet::with_capacity(4000),
+            HashMap::new(),
         );
-        let big_symlinks = HashMap::new();
         for i in 0..4000 {
             let p = format!(
                 "Contents/Frameworks/Core.framework/Versions/A/Resources/lang_{:02}/asset_{i:04}.dat",
@@ -1472,15 +1496,7 @@ mod unit_tests {
                 mode: Some(0o644),
             });
         }
-        let big_doc = DeltaManifestDoc {
-            schema: DELTA_MANIFEST_SCHEMA,
-            from_version: "0.0.66".into(),
-            to_version: "0.0.67".into(),
-            platform: "macos-arm64".into(),
-            root_dir: "Iris.app".into(),
-            entries: big_entries,
-            deleted: Vec::new(),
-        };
+        let big_doc = make_doc(big_entries);
         let t = Instant::now();
         for _ in 0..20 {
             bb(compute_canonical_tree_sha256(&big_doc).unwrap());

@@ -96,23 +96,17 @@ impl Band {
         for row in r0..r1 {
             let fy = (oy + row as i64) as usize;
             let dst_row = &mut pixels[fy * stride..fy * stride + stride];
-            if let Some(color) = ink {
-                let src_row = &data[row * w..row * w + w];
-                for col in c0..c1 {
-                    let alpha = src_row[col];
-                    if alpha != 0 {
-                        blend_pixel(&mut dst_row[(ox + col as i64) as usize], color, alpha);
-                        painted = true;
+            for col in c0..c1 {
+                let (color, alpha) = match ink {
+                    Some(color) => (color, data[row * w + col]),
+                    None => {
+                        let base = (row * w + col) * 4;
+                        ([data[base], data[base + 1], data[base + 2]], data[base + 3])
                     }
-                }
-            } else {
-                let src_row = &data[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
-                for col in c0..c1 {
-                    let [b, g, r, alpha] = src_row[col];
-                    if alpha != 0 {
-                        blend_pixel(&mut dst_row[(ox + col as i64) as usize], [b, g, r], alpha);
-                        painted = true;
-                    }
+                };
+                if alpha != 0 {
+                    blend_pixel(&mut dst_row[(ox + col as i64) as usize], color, alpha);
+                    painted = true;
                 }
             }
         }
@@ -124,6 +118,15 @@ impl Band {
 mod tests {
     use super::*;
 
+    fn mk_band(left: i32, top: i32, width: i32, height: i32) -> Band {
+        Band {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
     #[test]
     fn overlay_does_not_mutate_unselected_pixels_or_the_original_frame() {
         let raw = vec![255; 4 * 3 * 4];
@@ -132,22 +135,23 @@ mod tests {
             height: 3,
             bgra: raw.clone(),
         };
-        let band = Band {
-            left: 1,
-            top: 1,
-            width: 2,
-            height: 1,
-        };
+        let band = mk_band(1, 1, 2, 1);
         band.background(&mut output);
-        let ink = [183, 227, 255];
         assert!(
-            band.glyph(&mut output, [0, 1], [3, 1], &[255, 255, 0], Some(ink))
-                .unwrap()
+            band.glyph(
+                &mut output,
+                [0, 1],
+                [3, 1],
+                &[255, 255, 0],
+                Some([183, 227, 255])
+            )
+            .unwrap()
         );
-        assert_eq!(&output.bgra[20..24], &[183, 227, 255, 255]);
-        assert_eq!(&output.bgra[24..28], &[64, 64, 64, 255]);
-        assert_eq!(output.bgra[..20], raw[..20]);
-        assert_eq!(output.bgra[28..], raw[28..]);
+        assert_eq!(&output.bgra[20..28], &[183, 227, 255, 255, 64, 64, 64, 255]);
+        assert_eq!(
+            (&output.bgra[..20], &output.bgra[28..]),
+            (&raw[..20], &raw[28..])
+        );
         assert!(raw.iter().all(|v| *v == 255));
     }
 
@@ -158,12 +162,7 @@ mod tests {
             height: 2,
             bgra: vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
         };
-        let band = Band {
-            left: 0,
-            top: 0,
-            width: 1,
-            height: 1,
-        };
+        let band = mk_band(0, 0, 1, 1);
         assert!(
             band.glyph(&mut output, [0, 0], [1, 1], &[22, 144, 204, 128], None)
                 .unwrap()
@@ -178,13 +177,7 @@ mod tests {
                 .glyph(&mut output, [-1, 0], [1, 1], &[255], Some([255; 3]))
                 .unwrap()
         );
-        // Regression: extreme i32::MAX band coordinates must clip cleanly without overflow panic.
-        let extreme = Band {
-            left: i32::MAX - 2,
-            top: 0,
-            width: 100,
-            height: i32::MAX,
-        };
+        let extreme = mk_band(i32::MAX - 2, 0, 100, i32::MAX);
         extreme.background(&mut output);
         assert!(
             !extreme
@@ -213,12 +206,7 @@ mod tests {
             height: h as u32,
             bgra: src.clone(),
         };
-        let band = Band {
-            left: 160,
-            top: 1760,
-            width: 3520,
-            height: 240,
-        };
+        let band = mk_band(160, 1760, 3520, 240);
         let t = Instant::now();
         for _ in 0..20 {
             band.background(&mut frame);

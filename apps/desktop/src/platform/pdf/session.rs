@@ -177,9 +177,9 @@ impl Job<'_> {
                     self.finish_early_close()?;
                 }
                 Ok(n) => data = &data[n..],
-                Err(error)
+                Err(e)
                     if matches!(
-                        error.kind(),
+                        e.kind(),
                         io::ErrorKind::Interrupted
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::WouldBlock
@@ -187,18 +187,17 @@ impl Job<'_> {
                 {
                     match self.stream.poll_stdout() {
                         Ok(StdoutPoll::Empty) => continue,
-                        // Rogue output before request completion would deadlock both pipes.
                         Ok(StdoutPoll::ReadyByte) => return Err(Error::InvalidResult),
                         Ok(StdoutPoll::Eof) | Err(_) => {
                             self.finish_early_close()?;
                         }
                     }
                 }
-                Err(error)
+                Err(e)
                     if matches!(
-                        error.kind(),
+                        e.kind(),
                         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                    ) || matches!(error.raw_os_error(), Some(109 | 232 | 233)) =>
+                    ) || matches!(e.raw_os_error(), Some(109 | 232 | 233)) =>
                 {
                     self.finish_early_close()?;
                 }
@@ -416,6 +415,26 @@ mod tests {
             })
         };
 
+        let check_fault = |src: &ReadSource, len: u64, script: &'static str, expected: Error| {
+            let mut view = open_view(src, len);
+            let host = new_host(script);
+            let req = view.request(PageTarget::First).unwrap();
+            let t0 = Instant::now();
+            assert_eq!(
+                Backend::new(host.clone()).render(&req).err(),
+                Some(expected),
+                "{script}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "deadlock: {:?}",
+                t0.elapsed()
+            );
+            assert_reaped(host.child_pid.load(Ordering::Acquire));
+            assert!(view.page().is_none());
+        };
+
+        let (small_src, small_len) = make_source(1, b"%PDF-1.7\nfault-test".to_vec());
         for (script, expected) in [
             ("printf 'UNKNOWN!'", Error::InvalidResult),
             (
@@ -433,17 +452,7 @@ mod tests {
                 Error::InvalidResult,
             ),
         ] {
-            let (src, size) = make_source(1, b"%PDF-1.7\nfault-test".to_vec());
-            let mut view = open_view(&src, size);
-            let host = new_host(script);
-            let req = view.request(PageTarget::First).unwrap();
-            assert_eq!(
-                Backend::new(host.clone()).render(&req).err(),
-                Some(expected),
-                "{script}"
-            );
-            assert_reaped(host.child_pid.load(Ordering::Acquire));
-            assert!(view.page().is_none());
+            check_fault(&small_src, small_len, script, expected);
         }
 
         // Stalled child is killed and reaped immediately on either source or host revocation.
@@ -492,21 +501,7 @@ mod tests {
                 Error::InvalidResult,
             ),
         ] {
-            let mut view = open_view(&large_src, large_len);
-            let host = new_host(script);
-            let req = view.request(PageTarget::First).unwrap();
-            let t0 = Instant::now();
-            assert_eq!(
-                Backend::new(host.clone()).render(&req).err(),
-                Some(expected),
-                "{script}"
-            );
-            assert!(
-                t0.elapsed() < Duration::from_secs(2),
-                "deadlock: {:?}",
-                t0.elapsed()
-            );
-            assert_reaped(host.child_pid.load(Ordering::Acquire));
+            check_fault(&large_src, large_len, script, expected);
         }
     }
 }

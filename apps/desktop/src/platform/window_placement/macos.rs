@@ -32,16 +32,19 @@ pub(super) fn view(window: &Window) -> Result<View, &'static str> {
     Ok(unsafe { StrongPtr::retain(handle.ns_view.as_ptr().cast()) })
 }
 
+unsafe fn live_window(view: &View) -> Option<*mut Object> {
+    // SAFETY: Caller is on the main thread holding a retained NSView.
+    let win: *mut Object = unsafe { msg_send![**view, window] };
+    (!win.is_null()).then_some(win)
+}
+
 pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, &'static str> {
     let view = view(window)?;
     Ok(Box::new(move || {
         // SAFETY: On the main thread the retained view is queried again for
         // its current window. A detached view cannot target another window.
         unsafe {
-            let win: *mut Object = msg_send![*view, window];
-            if win.is_null() {
-                return Err(FAILED);
-            }
+            let win = live_window(&view).ok_or(FAILED)?;
             let screen: *mut Object = msg_send![win, screen];
             if screen.is_null() {
                 return Err(FAILED);
@@ -76,9 +79,7 @@ pub(super) fn behind(view: &View, front: &View) {
     // SAFETY: Main thread. Both retained views are asked for their current
     // window, and a closed one is left alone.
     unsafe {
-        let win: *mut Object = msg_send![**view, window];
-        let front: *mut Object = msg_send![**front, window];
-        if !win.is_null() && !front.is_null() {
+        if let (Some(win), Some(front)) = (live_window(view), live_window(front)) {
             let number: isize = msg_send![front, windowNumber];
             let _: () = msg_send![win, orderWindow: BELOW relativeTo: number];
         }
@@ -90,8 +91,7 @@ pub(super) fn hide(view: &View) {
     // SAFETY: Main thread, and messaging a missing window is a no-op.
     unsafe {
         let win: *mut Object = msg_send![**view, window];
-        let nil: *mut Object = std::ptr::null_mut();
-        let _: () = msg_send![win, orderOut: nil];
+        let _: () = msg_send![win, orderOut: std::ptr::null_mut::<Object>()];
     }
 }
 
@@ -99,8 +99,7 @@ pub(super) fn show(view: &View) {
     // SAFETY: Main thread, and messaging a missing window is a no-op.
     unsafe {
         let win: *mut Object = msg_send![**view, window];
-        let nil: *mut Object = std::ptr::null_mut();
-        let _: () = msg_send![win, orderFront: nil];
+        let _: () = msg_send![win, orderFront: std::ptr::null_mut::<Object>()];
     }
 }
 
@@ -110,18 +109,14 @@ pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isi
     // SAFETY: NSWindow level is NSInteger. Only change stacking order on
     // this Space: joining every Space would alter fullscreen behavior.
     unsafe {
-        let win: *mut Object = msg_send![*view, window];
-        if win.is_null() {
-            return Err(FAILED);
-        }
+        let win = live_window(&view).ok_or(FAILED)?;
         let old: isize = msg_send![win, level];
         let desired = previous.unwrap_or_else(|| old.max(FLOATING));
         let _: () = msg_send![win,setLevel:desired];
         let actual: isize = msg_send![win, level];
-        if actual != desired {
-            return Err(FAILED);
-        }
-        Ok(previous.is_none().then_some(old))
+        (actual == desired)
+            .then(|| previous.is_none().then_some(old))
+            .ok_or(FAILED)
     }
 }
 
@@ -136,10 +131,9 @@ pub(super) fn align_lights(window: &Window, height: f32) {
     // SAFETY: The retained view belongs to the live window on the main
     // thread. The button is checked before it is measured.
     let light = unsafe {
-        let win: *mut Object = msg_send![*view, window];
-        if win.is_null() {
+        let Some(win) = live_window(&view) else {
             return;
-        }
+        };
         let close: *mut Object = msg_send![win, standardWindowButton: CLOSE];
         if close.is_null() {
             return;
@@ -165,10 +159,12 @@ pub(super) fn drag(window: &Window) {
     // SAFETY: Main thread. The retained window outlives a nested event loop,
     // and AppKit accepts only a left press or drag of this same window.
     unsafe {
-        let win: *mut Object = msg_send![*view, window];
+        let Some(win) = live_window(&view) else {
+            return;
+        };
         let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
         let event: *mut Object = msg_send![app, currentEvent];
-        if win.is_null() || event.is_null() {
+        if event.is_null() {
             return;
         }
         let kind: usize = msg_send![event, type];
@@ -211,18 +207,15 @@ pub(super) fn next_light(window: &Window) -> Option<WindowLight> {
     // SAFETY: The retained view belongs to the live window on the main
     // thread. Every returned object is checked before it is measured.
     let (minimize, zoom, zoom_in_window, frame) = unsafe {
-        let win: *mut Object = msg_send![*view, window];
-        if win.is_null() {
-            return None;
-        }
+        let win = live_window(&view)?;
         let minimize: *mut Object = msg_send![win, standardWindowButton: MINIMIZE];
         let zoom: *mut Object = msg_send![win, standardWindowButton: ZOOM];
         if minimize.is_null() || zoom.is_null() {
             return None;
         }
         let bounds: Rect = msg_send![zoom, bounds];
-        let nil: *mut Object = std::ptr::null_mut();
-        let in_window: Rect = msg_send![zoom, convertRect:bounds toView:nil];
+        let in_window: Rect =
+            msg_send![zoom, convertRect:bounds toView:std::ptr::null_mut::<Object>()];
         let minimize: Rect = msg_send![minimize, frame];
         let zoom: Rect = msg_send![zoom, frame];
         let frame: Rect = msg_send![win, frame];
@@ -297,10 +290,9 @@ pub(super) fn hover_lights(window: &Window, inside: bool) {
     // SAFETY: Main thread. Every returned object is checked, and the event
     // and its area stay retained across the synchronous call.
     unsafe {
-        let win: *mut Object = msg_send![*view, window];
-        if win.is_null() {
+        let Some(win) = live_window(&view) else {
             return;
-        }
+        };
         let close: *mut Object = msg_send![win, standardWindowButton: CLOSE];
         let zoom: *mut Object = msg_send![win, standardWindowButton: ZOOM];
         if close.is_null() || zoom.is_null() {

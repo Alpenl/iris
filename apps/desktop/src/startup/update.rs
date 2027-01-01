@@ -148,8 +148,8 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
 mod tests {
     use super::*;
 
-    fn assert_has(text: &str, fields: &[&str]) {
-        for field in fields {
+    fn assert_has(text: &str, fields: &str) {
+        for field in fields.split('|') {
             assert!(text.contains(field), "{field} not in {text}");
         }
     }
@@ -159,15 +159,7 @@ mod tests {
         let text = report(Query::Current).unwrap();
         assert_has(
             &text,
-            &[
-                "offline read-only",
-                "default-policy=notify",
-                "automatic-check=stopped",
-                "check-now=stopped",
-                "download=stopped",
-                "install=blocked",
-                "reason=no-next-installation-record",
-            ],
+            "offline read-only|default-policy=notify|automatic-check=stopped|check-now=stopped|download=stopped|install=blocked|reason=no-next-installation-record",
         );
         assert!(!text.contains("latest") && !text.contains("://"));
     }
@@ -218,13 +210,7 @@ mod tests {
             let text = recovery(record);
             assert_has(
                 &text,
-                &[
-                    "selected=7",
-                    "uncommitted=8",
-                    "preserve=selected-pair",
-                    "recovery=blocked",
-                    "no-downgrade",
-                ],
+                "selected=7|uncommitted=8|preserve=selected-pair|recovery=blocked|no-downgrade",
             );
             let first = recovery(Selection {
                 retained: false,
@@ -234,7 +220,7 @@ mod tests {
         }
         record.phase = Phase::Selected;
         let committed = recovery(record);
-        assert_has(&committed, &["preserve=current-work", "no-downgrade"]);
+        assert_has(&committed, "preserve=current-work|no-downgrade");
         assert!(!committed.contains("uncommitted"));
     }
 
@@ -326,18 +312,7 @@ mod tests {
         // 2. Selected state (initial clean pair, retained=false).
         assert_has(
             &report(query()).unwrap(),
-            &[
-                "offline read-only",
-                "automatic-check=stopped",
-                "check-now=stopped",
-                "download=stopped",
-                "install=blocked",
-                "selected=4",
-                "data-format=1",
-                "retained=false",
-                "phase=selected",
-                "recovery=blocked",
-            ],
+            "offline read-only|automatic-check=stopped|check-now=stopped|download=stopped|install=blocked|selected=4|data-format=1|retained=false|phase=selected|recovery=blocked",
         );
 
         // 3. Interrupted Trial state (probe fails before commit -> Trial(8) persisted).
@@ -383,14 +358,7 @@ mod tests {
 
         assert_has(
             &report(query()).unwrap(),
-            &[
-                "offline read-only",
-                "selected=4",
-                "data-format=1",
-                "retained=false",
-                "phase=trial uncommitted=8 preserve=selected-pair",
-                "recovery=blocked",
-            ],
+            "offline read-only|selected=4|data-format=1|retained=false|phase=trial uncommitted=8 preserve=selected-pair|recovery=blocked",
         );
 
         // 4. Resume clears Trial, then healthy install commits (retained=true, no-downgrade).
@@ -403,16 +371,7 @@ mod tests {
 
         assert_has(
             &report(query()).unwrap(),
-            &[
-                "offline read-only",
-                "automatic-check=stopped",
-                "install=blocked",
-                "selected=8",
-                "data-format=2",
-                "retained=true",
-                "phase=committed preserve=current-work no-downgrade",
-                "recovery=blocked",
-            ],
+            "offline read-only|automatic-check=stopped|install=blocked|selected=8|data-format=2|retained=true|phase=committed preserve=current-work no-downgrade|recovery=blocked",
         );
     }
 }
