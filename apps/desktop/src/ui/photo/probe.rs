@@ -12,20 +12,16 @@ use gpui::{
     ScrollDelta, ScrollEvent, Window, point, px,
 };
 use iris_app::{LocalBatch, LocalInput, Phase};
-use std::{
-    path::PathBuf,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, sync::mpsc, time::Duration};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(super) fn start(root: &Entity<Desktop>, window: &mut Window, file: PathBuf) {
+pub(super) fn start(root: &Entity<Desktop>, window: &mut Window, cx: &mut App, file: PathBuf) {
     Trial {
         root: root.clone(),
         file,
         step: Step::Single,
-        deadline: Instant::now() + Duration::from_secs(20),
+        _deadline: super::close_on_timeout(root, window, cx, Duration::from_secs(20)),
         settle: 3,
         old_zoom: None,
         sample: None,
@@ -56,7 +52,7 @@ struct Trial {
     root: Entity<Desktop>,
     file: PathBuf,
     step: Step,
-    deadline: Instant,
+    _deadline: gpui::Task<()>,
     settle: u8,
     old_zoom: Option<ax::Button>,
     sample: Option<mpsc::Receiver<Result<macos_sample::Colors>>>,
@@ -128,9 +124,6 @@ impl Trial {
 
     fn advance(&mut self, window: &mut Window, cx: &mut App) -> Result<bool> {
         use Step::*;
-        if Instant::now() >= self.deadline {
-            return Err("photo trial timed out");
-        }
         if matches!(self.step, Single) {
             let home = std::env::temp_dir();
             if !home

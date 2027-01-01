@@ -92,6 +92,13 @@ class VideoProbeTests(unittest.TestCase):
         release = sample(*rows[:split], "injected release failure", *rows[split:-2],
                          "AX release pending", *rows[-2:])
         probe_video.validate(0, release, "", root, "release")
+        for end in [rows[-2:], [rows[-2], "AX release pending", rows[-1]],
+                    ["AX release pending", "AX release pending", *rows[-2:]]]:
+            incomplete = sample(*rows[:split], "injected release failure", *rows[split:-2], *end)
+            with self.subTest(end=end), self.assertRaises(RuntimeError):
+                probe_video.validate(0, incomplete, "", root, "release")
+        with self.assertRaises(RuntimeError):
+            probe_video.validate(0, release, "iris-probe failed: frame deadline", root, "release")
         for log, mode in [(good, "software"), (software, "iosurface"), (good, "loss"), (good, "release"),
                           (release, None), (loss, "release"), (release, "loss"),
                           (good.replace("iosurface", "unknown"), None), (loss, None),

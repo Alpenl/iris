@@ -5,7 +5,7 @@ use crate::{
     ui::Desktop,
 };
 use futures::FutureExt;
-use gpui::{App, Entity, Window, px, size};
+use gpui::{App, Context, Entity, Window, px, size};
 use iris_app::{Action, Phase};
 use macos_input::Slider;
 use macos_probe::send_key;
@@ -47,6 +47,9 @@ fn record_output(view: &Desktop) {
 
 fn press_slider(window: &mut Window, cx: &mut App, from_time: bool) -> Result<()> {
     use gpui::{MouseButton, MouseDownEvent, PlatformInput};
+    if !window.is_window_active() {
+        return Err("probe window lost activation before slider press");
+    }
     let start = if from_time {
         macos_input::slider_point(window, "position", "播放进度", 0.63)?
     } else {
@@ -69,6 +72,9 @@ fn press_slider(window: &mut Window, cx: &mut App, from_time: bool) -> Result<()
 
 fn release_over_volume(window: &mut Window, cx: &mut App) -> Result<()> {
     use gpui::{MouseButton, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    if !window.is_window_active() {
+        return Err("probe window lost activation before slider release");
+    }
     let end = macos_input::slider_point(window, "volume", "音量", 0.75)?;
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
@@ -90,9 +96,34 @@ fn release_over_volume(window: &mut Window, cx: &mut App) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, file: PathBuf) {
+// AppKit stops the display link when the window is covered. A deadline
+// checked only by the next frame can never close an occluded player. Dropping
+// this task on the last observed frame cancels the timeout before teardown.
+fn close_on_timeout(
+    root: &Entity<Desktop>,
+    window: &Window,
+    cx: &App,
+    limit: Duration,
+) -> gpui::Task<()> {
+    let root = root.downgrade();
+    let elapsed = cx.background_executor().timer(limit);
+    window.spawn(cx, async move |cx| {
+        elapsed.await;
+        let _ = root.update_in(cx, |view, window, cx| {
+            eprintln!(
+                "iris-probe failed: frame deadline, visible={} active={} phase={:?}",
+                window.is_visible(),
+                window.is_window_active(),
+                view.player.phase(),
+            );
+            view.request_close(window, cx);
+        });
+    })
+}
+
+pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, cx: &mut App, file: PathBuf) {
     if simulate("photo") {
-        return photo::start(root, window, file);
+        return photo::start(root, window, cx, file);
     }
     println!("iris-probe: created");
     Probe {
@@ -100,7 +131,7 @@ pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, fi
         stage: Stage::Red,
         file,
         tick: 0,
-        deadline: Instant::now() + Duration::from_secs(14),
+        _deadline: close_on_timeout(root, window, cx, Duration::from_secs(14)),
         sample: None,
         input: None,
         old_cancel: None,
@@ -152,62 +183,75 @@ struct Probe {
     root: Entity<Desktop>,
     stage: Stage,
     file: PathBuf,
-    deadline: Instant,
+    _deadline: gpui::Task<()>,
     tick: usize,
     sample: Option<mpsc::Receiver<Result<macos_sample::Colors>>>,
     input: Option<mpsc::Receiver<Result<()>>>,
     old_cancel: Option<macos_probe::Button>,
 }
 
+// Keep the simulated resource alive until the native accessibility tree
+// has presented the two-second warning. AppKit and GPUI paint independently.
+fn close_with_delay(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>) {
+    let slow = simulate("release");
+    let earlier = view.retiring.take();
+    let executor = cx.background_executor().clone();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let delay = executor.timer(Duration::from_millis(if slow { 2000 } else { 325 }));
+    view.retiring = Some(
+        cx.spawn_in(window, async move |root, cx| {
+            if let Some(task) = earlier {
+                task.await?;
+            }
+            delay.await;
+            if slow {
+                loop {
+                    let status = root.update_in(cx, |view, window, _| {
+                        if view.player.phase() != Phase::Closed || view.video.has_frame() {
+                            return Ok(false);
+                        }
+                        macos_probe::named(
+                            window,
+                            "media-status",
+                            "AXGroup",
+                            Some("正在等待媒体资源释放，完成后将自动关闭"),
+                        )
+                    });
+                    match status {
+                        Ok(Ok(true)) => {
+                            println!("iris-probe: AX release pending");
+                            break;
+                        }
+                        Ok(Ok(false)) if Instant::now() < deadline => {
+                            executor.timer(Duration::from_millis(32)).await;
+                        }
+                        failure => {
+                            let reason = match failure {
+                                Ok(Err(message)) => message,
+                                Err(_) => "window disappeared before release",
+                                _ => "missing slow shutdown status",
+                            };
+                            eprintln!("iris-probe failed: {reason}");
+                            return Err(iris_media::Error::Worker);
+                        }
+                    }
+                }
+            }
+            println!("iris-probe: delayed release");
+            Ok(())
+        })
+        .shared(),
+    );
+    view.request_close(window, cx);
+}
+
 impl Probe {
     fn schedule(mut self, window: &mut Window) {
         window.on_next_frame(move |window, cx| match self.advance(window, cx) {
             Ok(false) => self.schedule(window),
-            Ok(true) => self.root.update(cx, |view, cx| {
-                let delay_ms = if simulate("release") {
-                    let inspect = cx.background_executor().timer(Duration::from_millis(2400));
-                    cx.spawn_in(window, async move |view, cx| {
-                        inspect.await;
-                        let _ = view.update_in(cx, |view, window, _| {
-                            if view.player.phase() == Phase::Closed
-                                && !view.video.has_frame()
-                                && macos_probe::named(
-                                    window,
-                                    "media-status",
-                                    "AXGroup",
-                                    Some("正在等待媒体资源释放，完成后将自动关闭"),
-                                )
-                                .is_ok_and(|found| found)
-                            {
-                                println!("iris-probe: AX release pending");
-                            } else {
-                                eprintln!("iris-probe failed: missing slow shutdown status");
-                            }
-                        });
-                    })
-                    .detach();
-                    3200
-                } else {
-                    325
-                };
-                let delay = cx
-                    .background_executor()
-                    .timer(Duration::from_millis(delay_ms));
-                let previous = view.retiring.take();
-                view.retiring = Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Some(task) = previous {
-                                task.await?;
-                            }
-                            delay.await;
-                            println!("iris-probe: delayed release");
-                            Ok(())
-                        })
-                        .shared(),
-                );
-                view.request_close(window, cx);
-            }),
+            Ok(true) => self
+                .root
+                .update(cx, |view, cx| close_with_delay(view, window, cx)),
             Err(error) => {
                 eprintln!("iris-probe failed: {error}");
                 self.root
@@ -262,11 +306,12 @@ impl Probe {
         self.tick += 1;
         if self.tick == 1 || self.tick.is_multiple_of(120) {
             println!(
-                "iris-probe: tick {} {phase:?} {} {} visible={} ax={} speed={} volume={}",
+                "iris-probe: tick {} {phase:?} {} {} visible={} active={} ax={} speed={} volume={}",
                 self.tick,
                 state.position.as_millis(),
                 view.video.has_frame(),
                 window.is_visible(),
+                window.is_window_active(),
                 window.is_a11y_active(),
                 state.speed_percent,
                 state.volume
@@ -274,9 +319,6 @@ impl Probe {
         }
         if phase == Phase::Failed && !matches!(self.stage, Stage::Lost | Stage::ReleaseFailed) {
             return Err("media load failed");
-        }
-        if Instant::now() >= self.deadline {
-            return Err("no progress before deadline");
         }
         match self.stage {
             Stage::Red
@@ -308,7 +350,9 @@ impl Probe {
             Stage::Pausing if phase == Phase::Paused => {
                 self.stage = Stage::Paused(state.position, Instant::now());
             }
-            Stage::Paused(position, at) if at.elapsed() >= Duration::from_millis(250) => {
+            Stage::Paused(position, at)
+                if at.elapsed() >= Duration::from_millis(250) && window.is_window_active() =>
+            {
                 if phase != Phase::Paused
                     || state.position.abs_diff(position) > Duration::from_millis(100)
                     || view.toggles != 1
