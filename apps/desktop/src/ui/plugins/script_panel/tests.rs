@@ -16,7 +16,7 @@ use iris_plugin_host::{
     grants::Scope,
     install::{InstallError, InstallStore, ReleaseVerifier},
     manifest::Registration,
-    script::ControlDescriptor as ScriptControlDescriptor,
+    script::{CallbackId, ControlDescriptor as ScriptControlDescriptor},
 };
 use sample::*;
 use std::{
@@ -32,8 +32,13 @@ fn later() -> Instant {
 }
 
 fn scan(center: &mut PluginCenter, root: &Path) {
-    let req = center.scan_request(KEY).unwrap();
-    let scan = req.open(root).unwrap().read(&CancelToken::new()).unwrap();
+    let scan = center
+        .scan_request(KEY)
+        .unwrap()
+        .open(root)
+        .unwrap()
+        .read(&CancelToken::new())
+        .unwrap();
     center.reconcile(scan);
 }
 
@@ -89,9 +94,11 @@ impl SignedScriptEnv {
         let archive_name = format!("{id}-v{version}.irisplugin");
         let archive_path = release_dir.join(&archive_name);
         fs::write(&archive_path, archive).unwrap();
-
-        let sums = format!("{}  {archive_name}\n", hex_encode(&sha256)).into_bytes();
-        fs::write(release_dir.join("SHA256SUMS"), &sums).unwrap();
+        fs::write(
+            release_dir.join("SHA256SUMS"),
+            format!("{}  {archive_name}\n", hex_encode(&sha256)),
+        )
+        .unwrap();
         fs::write(release_dir.join("SHA256SUMS.sig"), sig).unwrap();
 
         let now = SystemTime::now();
@@ -111,11 +118,13 @@ impl SignedScriptEnv {
                 &release_dir,
             )
             .unwrap();
-
-        let review = self.store.review(&archive_path, &self.trust).unwrap();
-        self.store.install(review, &self.trust).unwrap();
+        self.store
+            .install(
+                self.store.review(&archive_path, &self.trust).unwrap(),
+                &self.trust,
+            )
+            .unwrap();
         scan(&mut self.center, &self.root);
-
         find_owner(&self.center, id)
     }
 }
@@ -138,10 +147,7 @@ fn ctrl(
     }
 }
 
-fn find_callback(
-    actions: &[(String, ControlAction)],
-    target: &str,
-) -> iris_plugin_host::script::CallbackId {
+fn find_callback(actions: &[(String, ControlAction)], target: &str) -> CallbackId {
     match &actions.iter().find(|(id, _)| id == target).unwrap().1 {
         ControlAction::Callback(id) => *id,
         other => panic!("expected callback for `{target}`, got {other:?}"),
@@ -172,9 +178,7 @@ fn issue_notification_cmd(
         1,
     )];
     center
-        .inspect(|index, _| {
-            crate::ui::plugins::catalog::Lease::issue(index, owner, scope, later(), decisions)
-        })
+        .inspect(|index, _| Lease::issue(index, owner, scope, later(), decisions))
         .unwrap()
         .unwrap()
 }
@@ -192,10 +196,11 @@ fn render_panel_blocking(
     lease: &Lease,
     panel_id: &str,
 ) -> ScriptPanelRender {
-    let pending = center
+    let ready = center
         .submit_script_panel_rerender(KEY, lease, panel_id, Limits::default())
+        .unwrap()
+        .recv_blocking()
         .unwrap();
-    let ready = pending.recv_blocking().unwrap();
     center.finish_script_panel(KEY, lease, ready).unwrap()
 }
 
@@ -203,13 +208,77 @@ fn invoke_callback_blocking(
     center: &mut PluginCenter,
     lease: &Lease,
     token: &ScriptSessionToken,
-    callback_id: iris_plugin_host::script::CallbackId,
+    callback_id: CallbackId,
 ) -> ScriptEffects {
-    let pending = center
+    let ready = center
         .submit_script_callback(KEY, lease, token, callback_id, Limits::default())
+        .unwrap()
+        .recv_blocking()
         .unwrap();
-    let ready = pending.recv_blocking().unwrap();
     center.finish_script_callback(KEY, lease, ready).unwrap()
+}
+
+fn mount_sidebar(
+    win: u64,
+    gen_id: u64,
+    out: &PanelOutput,
+) -> (SemanticControlSet, Vec<(String, ControlAction)>) {
+    build_script_control_set(win, gen_id, Capability::UiSidebar, out).unwrap()
+}
+
+fn assert_cb_rejected(
+    center: &mut PluginCenter,
+    lease: &Lease,
+    tok: &ScriptSessionToken,
+    cb: CallbackId,
+) {
+    assert!(
+        center
+            .submit_script_callback(KEY, lease, tok, cb, Limits::default())
+            .is_err()
+    );
+}
+
+fn step_counter(
+    center: &mut PluginCenter,
+    win: u64,
+    mount_gen: u64,
+    lease: &Lease,
+    panel_id: &str,
+    expected_before: u64,
+) -> (ScriptPanelRender, CallbackId) {
+    let render = render_panel_blocking(center, lease, panel_id);
+    assert_eq!(
+        render.output.controls[0].label,
+        format!("Count: {expected_before}")
+    );
+    let (_, actions) = mount_sidebar(win, mount_gen, &render.output);
+    let cb = find_callback(&actions, "counter.increment");
+    let eff = invoke_callback_blocking(center, lease, &render.session_token, cb);
+    assert_eq!(
+        eff.toasts,
+        vec![format!("本次播放已计数 {} 次", expected_before + 1)]
+    );
+    (render, cb)
+}
+
+fn issue_panel_lease(
+    center: &mut PluginCenter,
+    owner: &Registration,
+    win: u64,
+    view: u64,
+    media: u64,
+    caps: &[Capability],
+) -> Lease {
+    center
+        .issue_script_lease(
+            KEY,
+            owner,
+            Scope::normal(KEY.0, win, view, media),
+            later(),
+            caps,
+        )
+        .unwrap()
 }
 
 #[test]
@@ -220,40 +289,31 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
         ControlSource::Declarative,
         Some(Capability::Annotations),
     );
-    let js_script = SemanticControlDescriptor::from_script_control(
-        &ctrl(
-            "js-mark",
-            "标记片段",
-            "button",
-            ControlAction::Command("bookmark.add".into()),
-            Some("JS button"),
-        ),
-        Some(Capability::Annotations),
-    )
-    .unwrap();
-    let compiled_tsx = SemanticControlDescriptor::from_script_control(
-        &ctrl(
-            "tsx-mark",
-            "标记片段",
-            "button",
-            ControlAction::Command("bookmark.add".into()),
-            Some("Compiled TSX button"),
-        ),
-        Some(Capability::Annotations),
-    )
-    .unwrap();
+    let [js_script, compiled_tsx] = [
+        ("js-mark", "JS button"),
+        ("tsx-mark", "Compiled TSX button"),
+    ]
+    .map(|(id, desc)| {
+        SemanticControlDescriptor::from_script_control(
+            &ctrl(
+                id,
+                "标记片段",
+                "button",
+                ControlAction::Command("bookmark.add".into()),
+                Some(desc),
+            ),
+            Some(Capability::Annotations),
+        )
+        .unwrap()
+    });
 
-    // Identical ARIA role, accessible name, and interactivity across all 3 origins
-    assert_eq!(declarative.role(), Role::Button);
-    assert_eq!(js_script.role(), Role::Button);
-    assert_eq!(compiled_tsx.role(), Role::Button);
-    assert_eq!(declarative.label, js_script.label);
-    assert_eq!(js_script.label, compiled_tsx.label);
-    assert!(
-        declarative.is_interactive() && js_script.is_interactive() && compiled_tsx.is_interactive()
-    );
+    for d in [&declarative, &js_script, &compiled_tsx] {
+        assert_eq!(
+            (d.role(), d.label.as_str(), d.is_interactive()),
+            (Role::Button, "标记片段", true)
+        );
+    }
 
-    // Non-interactive text control exposes Role::Status through the same AccessKit path
     let status_desc =
         SemanticControlDescriptor::new("counter-status", "Count: 1", ControlSource::Scripted, None)
             .with_kind(ControlKind::Text);
@@ -268,11 +328,12 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
         assert_eq!(role, Role::Status);
         let mut node = accesskit::Node::new(role);
         status_el.write_a11y_info(&mut node);
-        assert_eq!(node.author_id(), Some("script-control-counter-status"));
-        assert_eq!(node.label(), Some("Count: 1"));
+        assert_eq!(
+            (node.author_id(), node.label()),
+            (Some("script-control-counter-status"), Some("Count: 1"))
+        );
     }
 
-    // Blank / missing accessible names and spoofed roles rejected BEFORE mount
     for bad_label in ["", "   ", "\t", "bad\nline", "bad\u{202E}bidi"] {
         let bad = ctrl(
             "mark",
@@ -283,9 +344,12 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
         );
         assert!(SemanticControlDescriptor::from_script_control(&bad, None).is_err());
     }
-    let bad_role = ctrl("mark", "OK", "link", ControlAction::None, None);
     assert_eq!(
-        SemanticControlDescriptor::from_script_control(&bad_role, None).err(),
+        SemanticControlDescriptor::from_script_control(
+            &ctrl("mark", "OK", "link", ControlAction::None, None),
+            None
+        )
+        .err(),
         Some(ControlError::InvalidRole)
     );
     let bad_cmd_panel = PanelOutput {
@@ -304,7 +368,7 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
         Some(ControlError::PermissionDenied)
     );
 
-    // Mount all 3 controls together on live SemanticControlSet
+    use {Capability::Annotations, ControlError::*};
     let mut set = SemanticControlSet::mount(
         10,
         1,
@@ -312,65 +376,46 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
     )
     .unwrap();
     assert_eq!(set.controls().len(), 3);
-
-    // Disabled control refused with ControlError::Disabled
-    let disabled_desc = declarative.clone().with_disabled(true);
-    let disabled_set = SemanticControlSet::mount(10, 1, vec![disabled_desc]).unwrap();
+    let disabled_set =
+        SemanticControlSet::mount(10, 1, vec![declarative.clone().with_disabled(true)]).unwrap();
     assert_eq!(
         disabled_set
-            .dispatch(10, 1, "workspace-mark", &[Capability::Annotations])
+            .dispatch(10, 1, "workspace-mark", &[Annotations])
             .err(),
-        Some(ControlError::Disabled)
+        Some(Disabled)
     );
-
-    // Duplicate ID rejected before mount
     assert_eq!(
         SemanticControlSet::mount(10, 1, vec![declarative.clone(), declarative]).err(),
-        Some(ControlError::DuplicateId)
+        Some(DuplicateId)
     );
 
-    // Permission refusal before grant across all 3 origins -> zero side effects
     for id in ["workspace-mark", "js-mark", "tsx-mark"] {
-        assert_eq!(
-            set.dispatch(10, 1, id, &[]).err(),
-            Some(ControlError::PermissionDenied)
-        );
-        assert!(set.dispatch(10, 1, id, &[Capability::Annotations]).is_ok());
+        assert_eq!(set.dispatch(10, 1, id, &[]).err(), Some(PermissionDenied));
+        assert!(set.dispatch(10, 1, id, &[Annotations]).is_ok());
+        for (w, g) in [(11, 1), (10, 2)] {
+            assert_eq!(
+                set.dispatch(w, g, id, &[Annotations]).err(),
+                Some(StaleWindow)
+            );
+        }
     }
-
-    // Wrong window or stale generation rejected immediately
-    for id in ["workspace-mark", "js-mark", "tsx-mark"] {
-        assert_eq!(
-            set.dispatch(11, 1, id, &[Capability::Annotations]).err(),
-            Some(ControlError::StaleWindow)
-        );
-        assert_eq!(
-            set.dispatch(10, 2, id, &[Capability::Annotations]).err(),
-            Some(ControlError::StaleWindow)
-        );
-    }
-
-    // Close / unmount invalidates all retained callbacks identically
     set.close_window();
     assert!(!set.is_open());
     for id in ["workspace-mark", "js-mark", "tsx-mark"] {
         assert_eq!(
-            set.dispatch(10, 1, id, &[Capability::Annotations]).err(),
-            Some(ControlError::StaleWindow)
+            set.dispatch(10, 1, id, &[Annotations]).err(),
+            Some(StaleWindow)
         );
     }
 
-    // Remount on generation 2 rejects generation 1 callbacks while accepting generation 2
     let remounted = SemanticControlSet::mount(10, 2, vec![js_script, compiled_tsx]).unwrap();
     assert_eq!(
-        remounted
-            .dispatch(10, 1, "tsx-mark", &[Capability::Annotations])
-            .err(),
-        Some(ControlError::StaleWindow)
+        remounted.dispatch(10, 1, "tsx-mark", &[Annotations]).err(),
+        Some(StaleWindow)
     );
     assert!(
         remounted
-            .dispatch(10, 2, "tsx-mark", &[Capability::Annotations])
+            .dispatch(10, 2, "tsx-mark", &[Annotations])
             .is_ok()
     );
     assert!(validate_semantic_control(remounted.get("tsx-mark").unwrap()).is_ok());
@@ -379,8 +424,6 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
 #[test]
 fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_rejects_late_close() {
     let mut env = SignedScriptEnv::new();
-
-    // Unsigned archive rejected before install
     let unsigned_path = env.root.join("unsigned-counter.irisplugin");
     fs::write(&unsigned_path, COUNTER_PKG).unwrap();
     assert_eq!(
@@ -388,7 +431,6 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
         Some(InstallError::Untrusted)
     );
 
-    // Sign and install verified demo.counter package
     let owner = env.install_vector(
         "demo.counter",
         "0.0.1",
@@ -396,60 +438,42 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
         COUNTER_SHA,
         &COUNTER_SIG,
     );
+    let tampered = write_tampered(&env.root, "tampered-counter.irisplugin", COUNTER_PKG, 0x55);
+    assert!(env.store.review(&tampered, &env.trust).is_err());
 
-    // Tampered archive bytes rejected even after valid release is approved
-    let tampered_path = write_tampered(&env.root, "tampered-counter.irisplugin", COUNTER_PKG, 0x55);
-    assert!(env.store.review(&tampered_path, &env.trust).is_err());
-
-    // PluginCenter projects both ScriptCommand and ScriptPanel offers cleanly
     let snap = env
         .center
         .snapshot(ProfileMode::Normal, Filters::default(), Some(&owner));
-    assert!(
-        snap.offers
-            .iter()
-            .any(|o| o.purpose == Purpose::ScriptCommand && o.command == "demo.counter")
-    );
-    assert!(
-        snap.offers
-            .iter()
-            .any(|o| o.purpose == Purpose::ScriptPanel && o.command == "demo.counter")
-    );
+    for purpose in [Purpose::ScriptCommand, Purpose::ScriptPanel] {
+        assert!(
+            snap.offers
+                .iter()
+                .any(|o| o.purpose == purpose && o.command == "demo.counter")
+        );
+    }
 
-    // Two distinct desktop windows with independent media load generations
-    let win_a = env.center.allocate_window_id();
-    let win_b = env.center.allocate_window_id();
+    let (win_a, win_b) = (
+        env.center.allocate_window_id(),
+        env.center.allocate_window_id(),
+    );
     assert_ne!(win_a, win_b);
-
     let panel_caps = [
         Capability::UiSidebar,
         Capability::ReadState,
         Capability::Notifications,
     ];
-    let scope_a1 = Scope::normal(KEY.0, win_a, 10, 1);
-    let scope_b1 = Scope::normal(KEY.0, win_b, 11, 1);
-    let lease_a = env
-        .center
-        .issue_script_lease(KEY, &owner, scope_a1, later(), &panel_caps)
-        .unwrap();
-    let lease_b = env
-        .center
-        .issue_script_lease(KEY, &owner, scope_b1, later(), &panel_caps)
-        .unwrap();
+    let lease_a = issue_panel_lease(&mut env.center, &owner, win_a, 10, 1, &panel_caps);
+    let lease_b = issue_panel_lease(&mut env.center, &owner, win_b, 11, 1, &panel_caps);
 
     let render_a1 = render_panel_blocking(&mut env.center, &lease_a, "demo.counter");
     let render_b1 = render_panel_blocking(&mut env.center, &lease_b, "demo.counter");
-    let (mut set_a, actions_a) =
-        build_script_control_set(win_a, 1, Capability::UiSidebar, &render_a1.output).unwrap();
-    let (mut set_b, actions_b) =
-        build_script_control_set(win_b, 1, Capability::UiSidebar, &render_b1.output).unwrap();
+    let (mut set_a, actions_a) = mount_sidebar(win_a, 1, &render_a1.output);
+    let (mut set_b, actions_b) = mount_sidebar(win_b, 1, &render_b1.output);
 
-    assert_eq!(set_a.get("counter.status").unwrap().label, "Count: 0");
-    assert_eq!(set_b.get("counter.status").unwrap().label, "Count: 0");
-    assert_eq!(set_a.get("counter.increment").unwrap().role(), Role::Button);
-    assert_eq!(set_b.get("counter.increment").unwrap().role(), Role::Button);
-
-    // Permission refusal before grant on live SemanticControlSet
+    for set in [&set_a, &set_b] {
+        assert_eq!(set.get("counter.status").unwrap().label, "Count: 0");
+        assert_eq!(set.get("counter.increment").unwrap().role(), Role::Button);
+    }
     assert_eq!(
         set_a.dispatch(win_a, 1, "counter.increment", &[]).err(),
         Some(ControlError::PermissionDenied)
@@ -461,54 +485,33 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
             .is_ok()
     );
 
-    // Click Increment in Window A twice -> 1, then 2
-    let cb_a1 = find_callback(&actions_a, "counter.increment");
-    let eff_a1 =
-        invoke_callback_blocking(&mut env.center, &lease_a, &render_a1.session_token, cb_a1);
+    let eff_a1 = invoke_callback_blocking(
+        &mut env.center,
+        &lease_a,
+        &render_a1.session_token,
+        find_callback(&actions_a, "counter.increment"),
+    );
     assert_eq!(eff_a1.toasts, vec!["本次播放已计数 1 次"]);
+    let _ = step_counter(&mut env.center, win_a, 2, &lease_a, "demo.counter", 1);
 
-    let render_a2 = render_panel_blocking(&mut env.center, &lease_a, "demo.counter");
-    assert_eq!(render_a2.output.controls[0].label, "Count: 1");
-    let (_, actions_a2) =
-        build_script_control_set(win_a, 2, Capability::UiSidebar, &render_a2.output).unwrap();
-    let cb_a2 = find_callback(&actions_a2, "counter.increment");
-    let eff_a2 =
-        invoke_callback_blocking(&mut env.center, &lease_a, &render_a2.session_token, cb_a2);
-    assert_eq!(eff_a2.toasts, vec!["本次播放已计数 2 次"]);
-
-    // Window B independently starts at 1 (untouched by Window A's clicks)
-    let cb_b1 = find_callback(&actions_b, "counter.increment");
-    let eff_b1 =
-        invoke_callback_blocking(&mut env.center, &lease_b, &render_b1.session_token, cb_b1);
+    let eff_b1 = invoke_callback_blocking(
+        &mut env.center,
+        &lease_b,
+        &render_b1.session_token,
+        find_callback(&actions_b, "counter.increment"),
+    );
     assert_eq!(eff_b1.toasts, vec!["本次播放已计数 1 次"]);
 
-    // Seek on Window A keeps load_gen = 1 -> counter SURVIVES seek (2 -> 3)
-    let render_a3 = render_panel_blocking(&mut env.center, &lease_a, "demo.counter");
-    assert_eq!(render_a3.output.controls[0].label, "Count: 2");
-    let (_, actions_a3) =
-        build_script_control_set(win_a, 3, Capability::UiSidebar, &render_a3.output).unwrap();
-    let cb_a3 = find_callback(&actions_a3, "counter.increment");
-    let eff_a3 =
-        invoke_callback_blocking(&mut env.center, &lease_a, &render_a3.session_token, cb_a3);
-    assert_eq!(eff_a3.toasts, vec!["本次播放已计数 3 次"]);
+    let (render_a3, cb_a3) = step_counter(&mut env.center, win_a, 3, &lease_a, "demo.counter", 2);
 
-    // Reopen media in Window A -> advance_media_load(win_a, 2) resets Window A ONLY!
+    let retire_win = |center: &mut PluginCenter, lease: &Lease, tok: &ScriptSessionToken, cb| {
+        center.close_script_session(tok);
+        center.release_activation(&lease.id);
+        assert_cb_rejected(center, lease, tok, cb);
+    };
     env.center.advance_media_load(win_a, 2);
-    assert!(env.center.release_activation(&lease_a.id));
-    env.center.close_script_session(&render_a3.session_token);
     set_a.close_window();
-    // Stale Window A callback from load_gen 1 is rejected with zero side effects
-    assert!(
-        env.center
-            .submit_script_callback(
-                KEY,
-                &lease_a,
-                &render_a3.session_token,
-                cb_a3,
-                Limits::default(),
-            )
-            .is_err()
-    );
+    retire_win(&mut env.center, &lease_a, &render_a3.session_token, cb_a3);
     assert_eq!(
         set_a
             .dispatch(win_a, 1, "counter.increment", &granted_a)
@@ -516,61 +519,26 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
         Some(ControlError::StaleWindow)
     );
 
-    // Fresh panel in Window A on load_gen = 2 starts back at 0 -> 1
-    let scope_a2 = Scope::normal(KEY.0, win_a, 12, 2);
-    let lease_a2 = env
-        .center
-        .issue_script_lease(KEY, &owner, scope_a2, later(), &panel_caps)
-        .unwrap();
-    let render_a_reopen = render_panel_blocking(&mut env.center, &lease_a2, "demo.counter");
-    assert_eq!(render_a_reopen.output.controls[0].label, "Count: 0");
-    let (_, actions_a_reopen) =
-        build_script_control_set(win_a, 4, Capability::UiSidebar, &render_a_reopen.output).unwrap();
-    let cb_a_reopen = find_callback(&actions_a_reopen, "counter.increment");
-    let eff_a_reopen = invoke_callback_blocking(
+    let lease_a2 = issue_panel_lease(&mut env.center, &owner, win_a, 12, 2, &panel_caps);
+    let (render_a_reopen, cb_a_reopen) =
+        step_counter(&mut env.center, win_a, 4, &lease_a2, "demo.counter", 0);
+
+    env.center.close_window(win_a);
+    retire_win(
         &mut env.center,
         &lease_a2,
         &render_a_reopen.session_token,
         cb_a_reopen,
     );
-    assert_eq!(eff_a_reopen.toasts, vec!["本次播放已计数 1 次"]);
-
-    // Close Window A -> rejects late Window A callbacks with ZERO effect on Window B
-    env.center
-        .close_script_session(&render_a_reopen.session_token);
-    env.center.release_activation(&lease_a2.id);
-    env.center.close_window(win_a);
-    assert!(
-        env.center
-            .submit_script_callback(
-                KEY,
-                &lease_a2,
-                &render_a_reopen.session_token,
-                cb_a_reopen,
-                Limits::default(),
-            )
-            .is_err()
-    );
+    let key_a2 = iris_plugin_host::script::MediaStateKey::new(win_a, 2);
     assert_eq!(
-        env.center.media_state().get(
-            "demo.counter",
-            iris_plugin_host::script::MediaStateKey::new(win_a, 2),
-            "clicks"
-        ),
+        env.center
+            .media_state()
+            .get("demo.counter", key_a2, "clicks"),
         None
     );
 
-    // Window B is completely untouched and increments 1 -> 2
-    let render_b2 = render_panel_blocking(&mut env.center, &lease_b, "demo.counter");
-    assert_eq!(render_b2.output.controls[0].label, "Count: 1");
-    let (_, actions_b2) =
-        build_script_control_set(win_b, 2, Capability::UiSidebar, &render_b2.output).unwrap();
-    let cb_b2 = find_callback(&actions_b2, "counter.increment");
-    let eff_b2 =
-        invoke_callback_blocking(&mut env.center, &lease_b, &render_b2.session_token, cb_b2);
-    assert_eq!(eff_b2.toasts, vec!["本次播放已计数 2 次"]);
-
-    // Disable plugin -> immediately terminates Window B session & clears media state
+    let (render_b2, cb_b2) = step_counter(&mut env.center, win_b, 2, &lease_b, "demo.counter", 1);
     let before_disable = env
         .center
         .snapshot(ProfileMode::Normal, Filters::default(), Some(&owner));
@@ -579,25 +547,16 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
             .apply(ProfileMode::Normal, &before_disable, Change::Disable)
     );
     set_b.close_window();
-    assert!(!env.center.lease_active(KEY, &lease_b));
-    assert!(env.center.granted_capabilities(KEY, &lease_b).is_empty());
     assert!(
-        env.center
-            .submit_script_callback(
-                KEY,
-                &lease_b,
-                &render_b2.session_token,
-                cb_b2,
-                Limits::default(),
-            )
-            .is_err()
+        !env.center.lease_active(KEY, &lease_b)
+            && env.center.granted_capabilities(KEY, &lease_b).is_empty()
     );
+    assert_cb_rejected(&mut env.center, &lease_b, &render_b2.session_token, cb_b2);
+    let key_b1 = iris_plugin_host::script::MediaStateKey::new(win_b, 1);
     assert_eq!(
-        env.center.media_state().get(
-            "demo.counter",
-            iris_plugin_host::script::MediaStateKey::new(win_b, 1),
-            "clicks"
-        ),
+        env.center
+            .media_state()
+            .get("demo.counter", key_b1, "clicks"),
         None
     );
     env.center.take_runner().shutdown().unwrap();
@@ -613,49 +572,41 @@ fn signed_compiled_tsx_panel_enforces_permission_grant_and_revocation() {
         TSX_PANEL_SHA,
         &TSX_PANEL_SIG,
     );
-
     let win = env.center.allocate_window_id();
-    let scope = Scope::normal(KEY.0, win, 1, 1);
 
-    // Mount with ONLY UiSidebar (missing Annotations) -> dispatch MUST refuse with PermissionDenied!
-    let sidebar_only = env
-        .center
-        .issue_script_lease(KEY, &owner, scope, later(), &[Capability::UiSidebar])
-        .unwrap();
+    let sidebar_only =
+        issue_panel_lease(&mut env.center, &owner, win, 1, 1, &[Capability::UiSidebar]);
     let render = render_panel_blocking(&mut env.center, &sidebar_only, "demo.tsx-panel");
-    let (control_set, actions) =
-        build_script_control_set(win, 1, Capability::UiSidebar, &render.output).unwrap();
+    let (control_set, actions) = mount_sidebar(win, 1, &render.output);
     assert_eq!(control_set.controls().len(), 1);
-    assert_eq!(control_set.get("mark").unwrap().label, "标记片段");
-    assert_eq!(control_set.get("mark").unwrap().role(), Role::Button);
+    let mark = control_set.get("mark").unwrap();
+    assert_eq!(
+        (mark.label.as_str(), mark.role()),
+        ("标记片段", Role::Button)
+    );
     assert_eq!(
         actions,
         vec![("mark".into(), ControlAction::Command("bookmark.add".into()))]
     );
-
-    let granted_without_annotations = env.center.granted_capabilities(KEY, &sidebar_only);
+    let dispatch_mark = |c: &PluginCenter, l: &Lease| {
+        control_set.dispatch(win, 1, "mark", &c.granted_capabilities(KEY, l))
+    };
     assert_eq!(
-        control_set
-            .dispatch(win, 1, "mark", &granted_without_annotations)
-            .err(),
+        dispatch_mark(&env.center, &sidebar_only).err(),
         Some(ControlError::PermissionDenied)
     );
     env.center.close_script_session(&render.session_token);
     env.center.release_activation(&sidebar_only.id);
 
-    // Now grant both UiSidebar + Annotations -> dispatch succeeds, then revoke Annotations -> refused!
-    let full_lease = env
-        .center
-        .issue_script_lease(
-            KEY,
-            &owner,
-            Scope::normal(KEY.0, win, 2, 1),
-            later(),
-            &[Capability::UiSidebar, Capability::Annotations],
-        )
-        .unwrap();
-    let granted_full = env.center.granted_capabilities(KEY, &full_lease);
-    assert!(control_set.dispatch(win, 1, "mark", &granted_full).is_ok());
+    let full_lease = issue_panel_lease(
+        &mut env.center,
+        &owner,
+        win,
+        2,
+        1,
+        &[Capability::UiSidebar, Capability::Annotations],
+    );
+    assert!(dispatch_mark(&env.center, &full_lease).is_ok());
 
     let snap = env
         .center
@@ -665,10 +616,9 @@ fn signed_compiled_tsx_panel_enforces_permission_grant_and_revocation() {
         &snap,
         Change::Revoke(Capability::Annotations)
     ));
-    let after_revoke = env.center.granted_capabilities(KEY, &full_lease);
-    assert!(after_revoke.is_empty());
+    assert!(env.center.granted_capabilities(KEY, &full_lease).is_empty());
     assert_eq!(
-        control_set.dispatch(win, 1, "mark", &after_revoke).err(),
+        dispatch_mark(&env.center, &full_lease).err(),
         Some(ControlError::PermissionDenied)
     );
     env.center.take_runner().shutdown().unwrap();
@@ -677,8 +627,7 @@ fn signed_compiled_tsx_panel_enforces_permission_grant_and_revocation() {
 #[test]
 fn hostile_signed_scripts_trap_safely_without_crashing_host_or_wedging_lanes() {
     let mut env = SignedScriptEnv::new();
-    type SignedVector<'a> = (&'a str, &'a [u8], [u8; 32], &'a [u8; 64]);
-    let hostile_cases: [SignedVector<'_>; 3] = [
+    let hostile_cases = [
         (
             "hostile.loop",
             HOSTILE_LOOP_PKG,
@@ -698,44 +647,32 @@ fn hostile_signed_scripts_trap_safely_without_crashing_host_or_wedging_lanes() {
             &HOSTILE_PROTO_SIG,
         ),
     ];
-
     let win = env.center.allocate_window_id();
     for (idx, (id, pkg, sha, sig)) in hostile_cases.into_iter().enumerate() {
         let owner = env.install_vector(id, "0.0.1", pkg, sha, sig);
-        let installation = env.center.installation(KEY, &owner).unwrap();
+        let inst = env.center.installation(KEY, &owner).unwrap();
         let (lease, mut session) =
             issue_notification_cmd(&env.center, &owner, win, (idx + 1) as u64);
-        let pending = env
+        let err = env
             .center
-            .submit_script_command(
-                &lease,
-                &mut session,
-                installation,
-                id,
-                None,
-                Limits::default(),
-            )
-            .unwrap();
-        let err = pending.recv_blocking().err().unwrap_or_else(|| {
-            panic!("hostile script `{id}` MUST trap inside sandbox");
-        });
-        assert!(
-            err.is_sandbox_trap(),
-            "expected sandbox trap for `{id}`, got {err:?}"
-        );
+            .submit_script_command(&lease, &mut session, inst, id, None, Limits::default())
+            .unwrap()
+            .recv_blocking()
+            .err()
+            .expect("hostile script MUST trap");
+        assert!(err.is_sandbox_trap(), "got {err:?}");
     }
 
-    // Subsequent benign signed script executes cleanly (lanes are NOT wedged)
     let benign_owner =
         env.install_vector("demo.benign", "0.0.1", BENIGN_PKG, BENIGN_SHA, &BENIGN_SIG);
-    let installation = env.center.installation(KEY, &benign_owner).unwrap();
+    let inst = env.center.installation(KEY, &benign_owner).unwrap();
     let (lease, mut session) = issue_notification_cmd(&env.center, &benign_owner, win, 99);
     let pending = env
         .center
         .submit_script_command(
             &lease,
             &mut session,
-            installation,
+            inst,
             "demo.benign",
             None,
             Limits::default(),
@@ -744,10 +681,9 @@ fn hostile_signed_scripts_trap_safely_without_crashing_host_or_wedging_lanes() {
     env.center
         .edit(|_, sessions| sessions.push(session))
         .unwrap();
-    let ready = pending.recv_blocking().unwrap();
     let effects = env
         .center
-        .finish_script_command(KEY, &lease, ready)
+        .finish_script_command(KEY, &lease, pending.recv_blocking().unwrap())
         .unwrap();
     assert_eq!(effects.toasts, vec!["still-alive"]);
     env.center.take_runner().shutdown().unwrap();
@@ -764,54 +700,33 @@ fn script_viewer_package_receives_viewer_tag_in_plugin_center() {
         SCRIPT_VIEWER_SHA,
         &SCRIPT_VIEWER_SIG,
     );
-
-    // Confirm the registered manifest uses `"entry": "plugin.js"` (where the frozen
-    // Wasm-only `Manifest::supports_viewer` returns false, while host `supports_viewer`
-    // recognizes script viewers).
-    let (is_script_entry, wasm_only_supports, host_supports) = env
+    let ok = env
         .center
         .inspect(|index, _| {
-            let manifest = index.get(&owner).expect("registered script viewer");
-            (
-                manifest.entry.as_deref() == Some("plugin.js"),
-                manifest.supports_viewer(),
-                iris_plugin_host::manifest::supports_viewer(manifest),
-            )
+            let m = index.get(&owner).unwrap();
+            m.entry.as_deref() == Some("plugin.js")
+                && !m.supports_viewer()
+                && iris_plugin_host::manifest::supports_viewer(m)
         })
         .unwrap();
-    assert!(is_script_entry);
-    assert!(!wasm_only_supports);
-    assert!(host_supports);
-
-    let all = env
-        .center
-        .snapshot(ProfileMode::Normal, Filters::default(), Some(&owner));
-    let item = all
-        .items
-        .iter()
-        .find(|entry| entry.owner.id() == "demo.script-viewer")
-        .expect("script viewer listed in Plugin Center");
-    assert!(
-        item.tags.contains(&Tag::Viewer),
-        "expected Tag::Viewer on entry: plugin.js viewer, got {:?}",
-        item.tags
-    );
-
-    let filtered = env.center.snapshot(
-        ProfileMode::Normal,
-        Filters {
-            tag: Tag::Viewer,
-            ..Filters::default()
-        },
-        None,
-    );
-    assert!(
-        filtered
-            .items
-            .iter()
-            .any(|entry| entry.owner.id() == "demo.script-viewer"
-                && entry.tags.contains(&Tag::Viewer))
-    );
+    assert!(ok);
+    for (filters, pref) in [
+        (Filters::default(), Some(&owner)),
+        (
+            Filters {
+                tag: Tag::Viewer,
+                ..Filters::default()
+            },
+            None,
+        ),
+    ] {
+        let snap = env.center.snapshot(ProfileMode::Normal, filters, pref);
+        assert!(
+            snap.items
+                .iter()
+                .any(|e| e.owner.id() == "demo.script-viewer" && e.tags.contains(&Tag::Viewer))
+        );
+    }
     env.center.take_runner().shutdown().unwrap();
 }
 
@@ -826,19 +741,16 @@ fn signed_toggle_control_mounts_and_dispatches_through_live_semantic_control_set
         TOGGLE_PANEL_SHA,
         &TOGGLE_PANEL_SIG,
     );
-
-    // Non-canonical `"checkbox"` role must remain rejected so the `"toggle"` contract stays unified.
-    let legacy_checkbox = ScriptControlDescriptor {
-        id: "toggle.loop".into(),
-        label: "循环播放".into(),
-        role: "checkbox".into(),
-        action: ControlAction::None,
-        value: Some("false".into()),
-        description: None,
-        disabled: false,
-    };
+    let mut legacy = ctrl(
+        "toggle.loop",
+        "循环播放",
+        "checkbox",
+        ControlAction::None,
+        None,
+    );
+    legacy.value = Some("false".into());
     assert_eq!(
-        SemanticControlDescriptor::from_script_control(&legacy_checkbox, None).err(),
+        SemanticControlDescriptor::from_script_control(&legacy, None).err(),
         Some(ControlError::InvalidRole)
     );
 
@@ -848,73 +760,72 @@ fn signed_toggle_control_mounts_and_dispatches_through_live_semantic_control_set
         Capability::ReadState,
         Capability::Notifications,
     ];
-    let lease = env
-        .center
-        .issue_script_lease(KEY, &owner, Scope::normal(KEY.0, win, 1, 1), later(), &caps)
-        .unwrap();
-
-    // End-to-end render of compiled `<ui.Toggle />` via iris-script -> host -> SemanticControlSet.
+    let lease = issue_panel_lease(&mut env.center, &owner, win, 1, 1, &caps);
     let render1 = render_panel_blocking(&mut env.center, &lease, "demo.toggle-panel");
-    assert_eq!(render1.output.controls.len(), 1);
     let raw = &render1.output.controls[0];
-    assert_eq!(raw.id, "toggle.loop");
-    assert_eq!(raw.role, "toggle");
-    assert_eq!(raw.label, "循环播放");
-    assert_eq!(raw.value.as_deref(), Some("false"));
+    assert_eq!(
+        (
+            render1.output.controls.len(),
+            raw.id.as_str(),
+            raw.role.as_str(),
+            raw.label.as_str(),
+            raw.value.as_deref()
+        ),
+        (1, "toggle.loop", "toggle", "循环播放", Some("false"))
+    );
 
-    let (mut control_set, actions) =
-        build_script_control_set(win, 1, Capability::UiSidebar, &render1.output).unwrap();
-    let desc = control_set
-        .get("toggle.loop")
-        .expect("toggle control mounted");
-    assert_eq!(desc.kind, ControlKind::Toggle);
-    assert_eq!(desc.role(), Role::Button);
-    assert!(desc.is_interactive());
-    assert_eq!(desc.value.as_deref(), Some("false"));
-
-    // Permission gate enforced before dispatch.
+    let (mut control_set, actions) = mount_sidebar(win, 1, &render1.output);
+    let desc = control_set.get("toggle.loop").unwrap();
+    assert_eq!(
+        (
+            desc.kind,
+            desc.role(),
+            desc.is_interactive(),
+            desc.value.as_deref()
+        ),
+        (ControlKind::Toggle, Role::Button, true, Some("false"))
+    );
     assert_eq!(
         control_set.dispatch(win, 1, "toggle.loop", &[]).err(),
         Some(ControlError::PermissionDenied)
     );
     let granted = env.center.granted_capabilities(KEY, &lease);
-    let dispatched = control_set
-        .dispatch(win, 1, "toggle.loop", &granted)
-        .unwrap();
-    assert_eq!(dispatched.kind, ControlKind::Toggle);
+    assert_eq!(
+        control_set
+            .dispatch(win, 1, "toggle.loop", &granted)
+            .unwrap()
+            .kind,
+        ControlKind::Toggle
+    );
 
-    let cb = match &actions[0].1 {
-        ControlAction::Callback(id) => *id,
-        other => panic!("expected toggle callback, got {other:?}"),
-    };
+    let cb = find_callback(&actions, "toggle.loop");
     let effects = invoke_callback_blocking(&mut env.center, &lease, &render1.session_token, cb);
     assert_eq!(effects.toasts, vec!["已开启循环"]);
 
-    // Re-render reflects toggled state (`"true"`) with canonical `"toggle"` role.
     let render2 = render_panel_blocking(&mut env.center, &lease, "demo.toggle-panel");
-    assert_eq!(render2.output.controls[0].role, "toggle");
-    assert_eq!(render2.output.controls[0].value.as_deref(), Some("true"));
-    let (remounted, _) =
-        build_script_control_set(win, 2, Capability::UiSidebar, &render2.output).unwrap();
+    assert_eq!(
+        (
+            render2.output.controls[0].role.as_str(),
+            render2.output.controls[0].value.as_deref()
+        ),
+        ("toggle", Some("true"))
+    );
+    let (remounted, _) = mount_sidebar(win, 2, &render2.output);
     assert_eq!(
         remounted.get("toggle.loop").unwrap().value.as_deref(),
         Some("true")
     );
 
-    // Unmount/close invalidates the toggle control and rejects late callbacks.
     control_set.close_window();
-    env.center.close_script_session(&render1.session_token);
-    env.center.close_script_session(&render2.session_token);
+    for tok in [&render1.session_token, &render2.session_token] {
+        env.center.close_script_session(tok);
+    }
     env.center.close_window(win);
     assert_eq!(
         control_set.dispatch(win, 1, "toggle.loop", &granted).err(),
         Some(ControlError::StaleWindow)
     );
-    assert!(
-        env.center
-            .submit_script_callback(KEY, &lease, &render1.session_token, cb, Limits::default())
-            .is_err()
-    );
+    assert_cb_rejected(&mut env.center, &lease, &render1.session_token, cb);
     env.center.take_runner().shutdown().unwrap();
 }
 
@@ -931,11 +842,7 @@ struct ExternalApprovalSpec {
 
 fn decode_hex_fixed<const N: usize>(hex: &str) -> [u8; N] {
     assert_eq!(hex.len(), N * 2, "invalid hex length");
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-    }
-    out
+    std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
 }
 
 fn approve_external(trust: &LocalTrust, root: &Path, spec: &ExternalApprovalSpec) -> PathBuf {
@@ -960,9 +867,6 @@ fn approve_external(trust: &LocalTrust, root: &Path, spec: &ExternalApprovalSpec
     release_dir.join(&spec.archive)
 }
 
-/// Ordinary-build (ZERO devtools) real-package probe for M0-6a + M3-1b:
-/// consumes externally packed & Ed25519-signed `.irisplugin` archives from
-/// `IRIS_BATCH3_PROBE_DIR` (created by `scripts/probe_batch3_plugins.py`).
 #[test]
 #[ignore = "invoked by scripts/probe_batch3_plugins.py with external signed .irisplugin archives"]
 fn probe_batch3_external_signed_scripts() {
@@ -973,11 +877,9 @@ fn probe_batch3_external_signed_scripts() {
         hostile: ExternalApprovalSpec,
     }
 
-    let probe_dir = PathBuf::from(
-        std::env::var_os("IRIS_BATCH3_PROBE_DIR").expect("IRIS_BATCH3_PROBE_DIR must be set"),
-    )
-    .canonicalize()
-    .unwrap();
+    let probe_dir = PathBuf::from(std::env::var_os("IRIS_BATCH3_PROBE_DIR").unwrap())
+        .canonicalize()
+        .unwrap();
     let spec: ScriptProbeSpec =
         serde_json::from_slice(&fs::read(probe_dir.join("scripts_probe.json")).unwrap()).unwrap();
 
@@ -986,88 +888,63 @@ fn probe_batch3_external_signed_scripts() {
     fs::create_dir(profile_root.join("plugins")).unwrap();
     let store = InstallStore::open(&profile_root.join("plugins"), ProfileMode::Normal).unwrap();
 
-    // 1. Unsigned rejection (empty trust)
-    let counter_archive_raw = probe_dir
+    let counter_raw = probe_dir
         .join(&spec.counter.release_dir)
         .join(&spec.counter.archive);
-    let empty_trust = LocalTrust::default();
     assert_eq!(
-        store.review(&counter_archive_raw, &empty_trust).err(),
+        store.review(&counter_raw, &LocalTrust::default()).err(),
         Some(InstallError::Untrusted)
     );
 
-    // 2. Approve via Ed25519 SHA256SUMS + SHA256SUMS.sig and reject tampered bytes
     let trust = LocalTrust::default();
-    let counter_path = approve_external(&trust, &probe_dir, &spec.counter);
-    let tsx_path = approve_external(&trust, &probe_dir, &spec.tsx_panel);
-    let hostile_path = approve_external(&trust, &probe_dir, &spec.hostile);
-
-    let tampered_path = write_tampered(
+    let paths = [&spec.counter, &spec.tsx_panel, &spec.hostile]
+        .map(|s| approve_external(&trust, &probe_dir, s));
+    let tampered = write_tampered(
         &profile_root,
         "tampered.irisplugin",
-        &fs::read(&counter_path).unwrap(),
+        &fs::read(&paths[0]).unwrap(),
         0xff,
     );
-    assert!(store.review(&tampered_path, &trust).is_err());
-
-    // 3. Install verified archives via standard InstallStore
-    for path in [&counter_path, &tsx_path, &hostile_path] {
-        let review = store.review(path, &trust).unwrap();
-        store.install(review, &trust).unwrap();
+    assert!(store.review(&tampered, &trust).is_err());
+    for p in &paths {
+        store
+            .install(store.review(p, &trust).unwrap(), &trust)
+            .unwrap();
     }
 
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     scan(&mut center, &profile_root);
-    let counter_owner = find_owner(&center, &spec.counter.plugin_id);
-    let tsx_owner = find_owner(&center, &spec.tsx_panel.plugin_id);
-    let hostile_owner = find_owner(&center, &spec.hostile.plugin_id);
+    let [counter_owner, tsx_owner, hostile_owner] = [
+        &spec.counter.plugin_id,
+        &spec.tsx_panel.plugin_id,
+        &spec.hostile.plugin_id,
+    ]
+    .map(|id| find_owner(&center, id));
 
-    // 4. Unified SemanticControlSet parity: config vs JS counter vs compiled TSX panel
-    let win_a = center.allocate_window_id();
-    let win_b = center.allocate_window_id();
+    let (win_a, win_b) = (center.allocate_window_id(), center.allocate_window_id());
     let counter_caps = [
         Capability::UiSidebar,
         Capability::ReadState,
         Capability::Notifications,
     ];
-    let lease_a = center
-        .issue_script_lease(
-            KEY,
-            &counter_owner,
-            Scope::normal(KEY.0, win_a, 1, 1),
-            later(),
-            &counter_caps,
-        )
-        .unwrap();
-    let lease_b = center
-        .issue_script_lease(
-            KEY,
-            &counter_owner,
-            Scope::normal(KEY.0, win_b, 2, 1),
-            later(),
-            &counter_caps,
-        )
-        .unwrap();
-    let tsx_lease = center
-        .issue_script_lease(
-            KEY,
-            &tsx_owner,
-            Scope::normal(KEY.0, win_a, 3, 1),
-            later(),
-            &[Capability::UiSidebar],
-        )
-        .unwrap();
+    let lease_a = issue_panel_lease(&mut center, &counter_owner, win_a, 1, 1, &counter_caps);
+    let lease_b = issue_panel_lease(&mut center, &counter_owner, win_b, 2, 1, &counter_caps);
+    let tsx_lease = issue_panel_lease(
+        &mut center,
+        &tsx_owner,
+        win_a,
+        3,
+        1,
+        &[Capability::UiSidebar],
+    );
 
-    let r_a = render_panel_blocking(&mut center, &lease_a, &spec.counter.plugin_id);
-    let r_b = render_panel_blocking(&mut center, &lease_b, &spec.counter.plugin_id);
+    let (r_a, _) = step_counter(&mut center, win_a, 1, &lease_a, &spec.counter.plugin_id, 0);
+    let _ = step_counter(&mut center, win_b, 1, &lease_b, &spec.counter.plugin_id, 0);
     let r_tsx = render_panel_blocking(&mut center, &tsx_lease, &spec.tsx_panel.plugin_id);
-
-    let (set_a, actions_a) =
-        build_script_control_set(win_a, 1, Capability::UiSidebar, &r_a.output).unwrap();
-    let (_, actions_b) =
-        build_script_control_set(win_b, 1, Capability::UiSidebar, &r_b.output).unwrap();
-    let (set_tsx, _) =
-        build_script_control_set(win_a, 2, Capability::UiSidebar, &r_tsx.output).unwrap();
+    let ((set_a, _), (set_tsx, _)) = (
+        mount_sidebar(win_a, 1, &r_a.output),
+        mount_sidebar(win_a, 2, &r_tsx.output),
+    );
 
     let config_btn = SemanticControlDescriptor::new(
         "mark",
@@ -1075,14 +952,19 @@ fn probe_batch3_external_signed_scripts() {
         ControlSource::Declarative,
         Some(Capability::Annotations),
     );
-    let tsx_btn = set_tsx.get("mark").unwrap();
-    let js_btn = set_a.get("counter.increment").unwrap();
-    assert_eq!(config_btn.role(), Role::Button);
-    assert_eq!(tsx_btn.role(), Role::Button);
-    assert_eq!(js_btn.role(), Role::Button);
-    assert_eq!(tsx_btn.label, config_btn.label);
-
-    // Permission refusal before grant on TSX panel (Annotations not granted)
+    let (tsx_btn, js_btn) = (
+        set_tsx.get("mark").unwrap(),
+        set_a.get("counter.increment").unwrap(),
+    );
+    assert_eq!(
+        (
+            config_btn.role(),
+            tsx_btn.role(),
+            js_btn.role(),
+            &tsx_btn.label
+        ),
+        (Role::Button, Role::Button, Role::Button, &config_btn.label)
+    );
     assert_eq!(
         set_tsx
             .dispatch(
@@ -1095,61 +977,33 @@ fn probe_batch3_external_signed_scripts() {
         Some(ControlError::PermissionDenied)
     );
 
-    let cb_a = find_callback(&actions_a, "counter.increment");
-    let cb_b = find_callback(&actions_b, "counter.increment");
-    let eff_a1 = invoke_callback_blocking(&mut center, &lease_a, &r_a.session_token, cb_a);
-    let eff_b1 = invoke_callback_blocking(&mut center, &lease_b, &r_b.session_token, cb_b);
-    assert_eq!(eff_a1.toasts, vec!["本次播放已计数 1 次"]);
-    assert_eq!(eff_b1.toasts, vec!["本次播放已计数 1 次"]);
+    let (r_a2, _) = step_counter(&mut center, win_a, 3, &lease_a, &spec.counter.plugin_id, 1);
 
-    // Seek survival on Window A -> 2
-    let r_a2 = render_panel_blocking(&mut center, &lease_a, &spec.counter.plugin_id);
-    let (_, actions_a2) =
-        build_script_control_set(win_a, 3, Capability::UiSidebar, &r_a2.output).unwrap();
-    let cb_a2 = find_callback(&actions_a2, "counter.increment");
-    let eff_a2 = invoke_callback_blocking(&mut center, &lease_a, &r_a2.session_token, cb_a2);
-    assert_eq!(eff_a2.toasts, vec!["本次播放已计数 2 次"]);
-
-    // Reopen reset on Window A -> 0 -> 1 while Window B stays at 1
     center.advance_media_load(win_a, 2);
     center.close_script_session(&r_a2.session_token);
     center.release_activation(&lease_a.id);
-    let lease_a_reopen = center
-        .issue_script_lease(
-            KEY,
-            &counter_owner,
-            Scope::normal(KEY.0, win_a, 4, 2),
-            later(),
-            &counter_caps,
-        )
-        .unwrap();
-    let r_a3 = render_panel_blocking(&mut center, &lease_a_reopen, &spec.counter.plugin_id);
-    assert_eq!(r_a3.output.controls[0].label, "Count: 0");
-    let (_, actions_a3) =
-        build_script_control_set(win_a, 4, Capability::UiSidebar, &r_a3.output).unwrap();
-    let cb_a3 = find_callback(&actions_a3, "counter.increment");
-    let eff_a3 = invoke_callback_blocking(&mut center, &lease_a_reopen, &r_a3.session_token, cb_a3);
-    assert_eq!(eff_a3.toasts, vec!["本次播放已计数 1 次"]);
+    let lease_a_reopen = issue_panel_lease(&mut center, &counter_owner, win_a, 4, 2, &counter_caps);
+    let (r_a3, cb_a3) = step_counter(
+        &mut center,
+        win_a,
+        4,
+        &lease_a_reopen,
+        &spec.counter.plugin_id,
+        0,
+    );
 
-    // Close Window A -> late callback rejected with zero effect on Window B
     center.close_script_session(&r_a3.session_token);
     center.release_activation(&lease_a_reopen.id);
     center.close_window(win_a);
-    assert!(
-        center
-            .submit_script_callback(
-                KEY,
-                &lease_a_reopen,
-                &r_a3.session_token,
-                cb_a3,
-                Limits::default()
-            )
-            .is_err()
+    assert_cb_rejected(&mut center, &lease_a_reopen, &r_a3.session_token, cb_a3);
+    assert_eq!(
+        render_panel_blocking(&mut center, &lease_b, &spec.counter.plugin_id)
+            .output
+            .controls[0]
+            .label,
+        "Count: 1"
     );
-    let r_b2 = render_panel_blocking(&mut center, &lease_b, &spec.counter.plugin_id);
-    assert_eq!(r_b2.output.controls[0].label, "Count: 1");
 
-    // 5. Hostile signed script traps safely
     let hostile_inst = center.installation(KEY, &hostile_owner).unwrap();
     let (h_lease, mut h_session) = issue_notification_cmd(&center, &hostile_owner, win_b, 9);
     let h_err = center
@@ -1164,16 +1018,11 @@ fn probe_batch3_external_signed_scripts() {
         .unwrap()
         .recv_blocking()
         .err()
-        .expect("hostile script must trap");
+        .unwrap();
     assert!(h_err.is_sandbox_trap());
-
     center.take_runner().shutdown().unwrap();
 }
 
-/// Ordinary-build (ZERO devtools) real-package probe for M3-2c / V01 / V02:
-/// consumes externally compiled & Ed25519-signed `studio.document-viewer`
-/// v0.0.1 and v0.0.2 `.irisplugin` archives from `IRIS_BATCH3_PROBE_DIR`
-/// and exercises the full lifecycle against the real `iris-pdf-worker`.
 #[test]
 #[ignore = "invoked by scripts/probe_batch3_plugins.py with external signed PDF viewer .irisplugin archives"]
 fn probe_batch3_external_signed_pdf_viewer() {
@@ -1192,11 +1041,9 @@ fn probe_batch3_external_signed_pdf_viewer() {
         v2: ExternalApprovalSpec,
     }
 
-    let probe_dir = PathBuf::from(
-        std::env::var_os("IRIS_BATCH3_PROBE_DIR").expect("IRIS_BATCH3_PROBE_DIR must be set"),
-    )
-    .canonicalize()
-    .unwrap();
+    let probe_dir = PathBuf::from(std::env::var_os("IRIS_BATCH3_PROBE_DIR").unwrap())
+        .canonicalize()
+        .unwrap();
     let spec: PdfProbeSpec =
         serde_json::from_slice(&fs::read(probe_dir.join("pdf_probe.json")).unwrap()).unwrap();
 
@@ -1205,20 +1052,16 @@ fn probe_batch3_external_signed_pdf_viewer() {
     fs::create_dir(root.join("plugins")).unwrap();
 
     let pdf80 = pdf_fixture::sample(80);
-    let local_pdf = root.join("manual.pdf");
-    let extensionless = root.join("opaque-pdf");
+    let (local_pdf, extensionless) = (root.join("manual.pdf"), root.join("opaque-pdf"));
     fs::write(&local_pdf, &pdf80).unwrap();
     fs::write(&extensionless, &pdf80).unwrap();
 
-    // Stage verified sibling iris-pdf-worker
     let stage = root.join("pdf-stage");
     fs::create_dir(&stage).unwrap();
-    let installed_host = stage_test_worker(&stage)
-        .expect("iris-pdf-worker binary must be built for real PDF viewer probe");
+    let installed_host = stage_test_worker(&stage).expect("iris-pdf-worker binary must be built");
     let engine =
         PdfEngine::from(std::sync::Arc::new(installed_host) as std::sync::Arc<dyn ApprovedPdfHost>);
 
-    // 1. V01 zero-plugin baseline: zero PdfEngine at startup, unsigned archive refused
     assert!(!PdfEngine::default().available());
     let store = InstallStore::open(&root.join("plugins"), ProfileMode::Normal).unwrap();
     let v1_raw = probe_dir.join(&spec.v1.release_dir).join(&spec.v1.archive);
@@ -1227,19 +1070,19 @@ fn probe_batch3_external_signed_pdf_viewer() {
         Some(InstallError::Untrusted)
     );
 
-    // 2. Approve & install external signed v0.0.1
     let trust = LocalTrust::default();
     let v1_path = approve_external(&trust, &probe_dir, &spec.v1);
-    let tampered_path = write_tampered(
+    let tampered = write_tampered(
         &root,
         "tampered-pdf.irisplugin",
         &fs::read(&v1_path).unwrap(),
         0x01,
     );
-    assert!(store.review(&tampered_path, &trust).is_err());
+    assert!(store.review(&tampered, &trust).is_err());
 
-    let review = store.review(&v1_path, &trust).unwrap();
-    store.install(review, &trust).unwrap();
+    store
+        .install(store.review(&v1_path, &trust).unwrap(), &trust)
+        .unwrap();
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
     scan(&mut center, &root);
 
@@ -1256,14 +1099,15 @@ fn probe_batch3_external_signed_pdf_viewer() {
             let source = ReadSource::from_bytes(res_id, std::sync::Arc::from(bytes)).no_store();
             let view = center.reserve_viewer(KEY).unwrap();
             let expires = Instant::now() + Duration::from_secs(60);
-            let scope = Scope::normal(KEY.0, window, view, 0);
-            let directory = Directory::new(scope, [res_id]).unwrap();
+            let directory =
+                Directory::new(Scope::normal(KEY.0, window, view, 0), [res_id]).unwrap();
             let input = directory.open(res_id, bytes.len() as u64, expires).unwrap();
-            let offers = center.inspect(|index, _| input.offers(index)).unwrap();
-            let offer = offers
+            let offer = center
+                .inspect(|index, _| input.offers(index))
+                .unwrap()
                 .into_iter()
                 .find(|o| o.viewer().is_some_and(|s| s.matches(None, b"%PDF-")))
-                .expect("verified PDF viewer offer");
+                .unwrap();
             let reader_bytes = bytes.to_vec();
             let (lease, pending) = center
                 .start_viewer(
@@ -1273,14 +1117,19 @@ fn probe_batch3_external_signed_pdf_viewer() {
                     ext.map(str::to_owned),
                     None,
                     move |offset, len| {
-                        let start = offset as usize;
-                        Ok(reader_bytes[start..start + len].to_vec())
+                        let s = offset as usize;
+                        Ok(reader_bytes[s..s + len].to_vec())
                     },
                 )
                 .unwrap();
-            let ready = futures::executor::block_on(pending.recv()).unwrap();
             let result = center
-                .finish_viewer(KEY, &lease, &offer, &input, ready)
+                .finish_viewer(
+                    KEY,
+                    &lease,
+                    &offer,
+                    &input,
+                    futures::executor::block_on(pending.recv()).unwrap(),
+                )
                 .unwrap();
             assert!(matches!(
                 result,
@@ -1289,54 +1138,43 @@ fn probe_batch3_external_signed_pdf_viewer() {
             let pdf_lease = center.take_pdf_lease(KEY, &lease, &offer).unwrap();
             let cancel = CancelToken::new();
             source.revoke_with(&cancel).unwrap();
-            let mut left = DocumentView::open(
+            let grant = || {
                 source
                     .grant(ReadPurpose::Open, 0..bytes.len() as u64, expires)
-                    .unwrap(),
-            )
-            .unwrap();
-            let mut right = DocumentView::open(
-                source
-                    .grant(ReadPurpose::Open, 0..bytes.len() as u64, expires)
-                    .unwrap(),
-            )
-            .unwrap();
-            let show = |view: &mut DocumentView, number: u32| {
-                let req = view.request(PageTarget::Number(number)).unwrap();
+                    .unwrap()
+            };
+            let (mut left, mut right) = (
+                DocumentView::open(grant()).unwrap(),
+                DocumentView::open(grant()).unwrap(),
+            );
+            let show = |view: &mut DocumentView, num: u32| {
+                let req = view.request(PageTarget::Number(num)).unwrap();
                 let res = engine.render(&req);
                 view.commit(req.finish(res)).unwrap();
             };
             show(&mut left, 3);
             show(&mut right, 80);
-            let p3 = left.page().unwrap();
-            let p80 = right.page().unwrap();
-            assert_eq!(
-                (p3.page, p3.count, p3.width, p3.height),
-                (3, 80, 2048, 1024)
-            );
-            assert_eq!(
-                (p80.page, p80.count, p80.width, p80.height),
-                (80, 80, 2048, 1024)
-            );
-            assert_eq!(p3.text, PageText::Extracted("Page 3".into()));
-            assert_eq!(p80.text, PageText::Extracted("Page 80".into()));
+            for (p, num) in [(left.page().unwrap(), 3), (right.page().unwrap(), 80)] {
+                assert_eq!((p.page, p.count, p.width, p.height), (num, 80, 2048, 1024));
+                assert_eq!(p.text, PageText::Extracted(format!("Page {num}")));
+            }
             show(&mut left, 2);
-            let rotated = left.page().unwrap();
-            assert_eq!((rotated.width, rotated.height), (1024, 2048));
+            assert_eq!(
+                (left.page().unwrap().width, left.page().unwrap().height),
+                (1024, 2048)
+            );
             (pdf_lease, cancel)
         };
 
-    // 3. Open local .pdf, extensionless %PDF-, and WebDAV .pdf -> real iris-pdf-worker renders pages 3 & 80
     let (lease_local, _) =
         open_and_render(&mut center, &fs::read(&local_pdf).unwrap(), 10, Some("pdf"));
     let (lease_extless, _) =
         open_and_render(&mut center, &fs::read(&extensionless).unwrap(), 11, None);
     let (lease_webdav, _) = open_and_render(&mut center, &pdf80, 12, Some("pdf"));
-    assert!(center.viewer_lease_current(&lease_local));
-    assert!(center.viewer_lease_current(&lease_extless));
-    assert!(center.viewer_lease_current(&lease_webdav));
+    for l in [&lease_local, &lease_extless, &lease_webdav] {
+        assert!(center.viewer_lease_current(l));
+    }
 
-    // 4. Disable plugin while PDF open -> active PDF leases immediately fail & future opens blocked -> re-enable works
     let sel_v1 = store.selected(&spec.v1.plugin_id).unwrap().unwrap();
     let snap = center.snapshot(
         ProfileMode::Normal,
@@ -1344,61 +1182,57 @@ fn probe_batch3_external_signed_pdf_viewer() {
         Some(&lease_local.owner),
     );
     assert!(center.apply(ProfileMode::Normal, &snap, Change::Disable));
-    assert!(!center.viewer_lease_current(&lease_local));
-    assert!(!center.viewer_lease_current(&lease_webdav));
+    assert!(
+        !center.viewer_lease_current(&lease_local) && !center.viewer_lease_current(&lease_webdav)
+    );
     store.set_suspended(&sel_v1, true).unwrap();
     scan(&mut center, &root);
     assert_eq!(
         center.inspect(|index, _| index.declarations().len()),
         Some(0)
     );
-    // Re-enable
-    let suspended = store.selected(&spec.v1.plugin_id).unwrap().unwrap();
-    store.set_suspended(&suspended, false).unwrap();
+
+    store
+        .set_suspended(&store.selected(&spec.v1.plugin_id).unwrap().unwrap(), false)
+        .unwrap();
     scan(&mut center, &root);
     let (lease_reenabled, _) = open_and_render(&mut center, &pdf80, 13, Some("pdf"));
     assert!(center.viewer_lease_current(&lease_reenabled));
 
-    // 5. Uninstall while PDF open -> active lease cleared, future opens blocked, user PDF untouched -> reinstall works
-    let snap_u = center.snapshot(
-        ProfileMode::Normal,
-        Filters::default(),
-        Some(&lease_reenabled.owner),
-    );
-    let sel_active = center.selected_release(KEY, &snap_u).unwrap();
-    let (center_store, _) = center.installer(KEY, &snap_u).unwrap();
-    assert!(center.retire_selection(KEY, &snap_u, &sel_active, false));
-    assert!(!center.viewer_lease_current(&lease_reenabled));
-    center_store.unwrap().uninstall(&sel_active).unwrap();
+    let retire_active = |center: &mut PluginCenter,
+                         lease: &crate::ui::PluginLease,
+                         revoke: bool| {
+        let s = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease.owner));
+        let sel = center.selected_release(KEY, &s).unwrap();
+        let (st, _) = center.installer(KEY, &s).unwrap();
+        assert!(
+            center.retire_selection(KEY, &s, &sel, revoke) && !center.viewer_lease_current(lease)
+        );
+        (sel, st.unwrap())
+    };
+    let (sel_active, center_store) = retire_active(&mut center, &lease_reenabled, false);
+    center_store.uninstall(&sel_active).unwrap();
     scan(&mut center, &root);
     assert_eq!(
         center.inspect(|index, _| index.declarations().len()),
         Some(0)
     );
     assert_eq!(fs::read(&local_pdf).unwrap(), pdf80);
-    // Reinstall v0.0.1
-    let review_re = store.review(&v1_path, &trust).unwrap();
-    store.install(review_re, &trust).unwrap();
+
+    store
+        .install(store.review(&v1_path, &trust).unwrap(), &trust)
+        .unwrap();
     scan(&mut center, &root);
     let (lease_reinstalled, _) = open_and_render(&mut center, &pdf80, 14, Some("pdf"));
     assert!(center.viewer_lease_current(&lease_reinstalled));
 
-    // 6. Revoke version trust 0.0.1 while PDF open -> kills active PDF, persists across restart, blocks 0.0.1, v0.0.2 restores!
-    let snap_r = center.snapshot(
-        ProfileMode::Normal,
-        Filters::default(),
-        Some(&lease_reinstalled.owner),
-    );
-    let sel_rev = center.selected_release(KEY, &snap_r).unwrap();
-    assert!(center.retire_selection(KEY, &snap_r, &sel_rev, true));
-    assert!(!center.viewer_lease_current(&lease_reinstalled));
+    let _ = retire_active(&mut center, &lease_reinstalled, true);
     trust.persist_revocations(&store).unwrap();
     assert_eq!(
         trust.verify(&spec.v1.plugin_id, &spec.v1.version).err(),
         Some(InstallError::Revoked)
     );
 
-    // Fresh LocalTrust restart blocks v0.0.1 permanently
     let restarted_trust = LocalTrust::default();
     restarted_trust
         .restore_from_profile_dir(&root.join("plugins"))
@@ -1414,10 +1248,13 @@ fn probe_batch3_external_signed_pdf_viewer() {
         Some(InstallError::Revoked)
     );
 
-    // Install signed v0.0.2 on restarted trust -> restores real PDF rendering!
     let v2_path = approve_external(&restarted_trust, &probe_dir, &spec.v2);
-    let review_v2 = store.review(&v2_path, &restarted_trust).unwrap();
-    store.install(review_v2, &restarted_trust).unwrap();
+    store
+        .install(
+            store.review(&v2_path, &restarted_trust).unwrap(),
+            &restarted_trust,
+        )
+        .unwrap();
     let mut center_v2 = PluginCenter::with_trust(ProfileMode::Normal, restarted_trust);
     scan(&mut center_v2, &root);
     let (lease_v2, _) = open_and_render(&mut center_v2, &pdf80, 15, Some("pdf"));
@@ -1425,4 +1262,170 @@ fn probe_batch3_external_signed_pdf_viewer() {
 
     center.take_runner().shutdown().unwrap();
     center_v2.take_runner().shutdown().unwrap();
+}
+
+#[test]
+fn script_panel_projection_reconciles_in_place_and_bumps_generation_on_schema_change() {
+    let out = |controls| PanelOutput {
+        title: Some("Panel".into()),
+        layout: vec![],
+        controls,
+    };
+    let status = |s| ctrl("status", s, "text", ControlAction::None, Some("live"));
+    let btn = |id, lbl, cb| {
+        ctrl(
+            id,
+            lbl,
+            "button",
+            ControlAction::Callback(CallbackId(cb)),
+            None,
+        )
+    };
+    let out1 = out(vec![status("Count: 1"), btn("act-1", "Run", 10)]);
+    let mut proj =
+        ScriptPanelProjection::mount(7, 1, Capability::UiSidebar, &out1, |_| None).unwrap();
+    assert_eq!(
+        (proj.controls_len(), proj.control_set.mount_generation()),
+        (2, 1)
+    );
+    assert_eq!(
+        proj.render_pair(0, false).1.a11y_id.as_ref(),
+        "script-control-status"
+    );
+    assert!(!proj.render_pair(1, false).0.disabled && proj.render_pair(1, true).0.disabled);
+    assert_eq!(
+        proj.action_for("act-1"),
+        Some(&ControlAction::Callback(CallbackId(10)))
+    );
+
+    let out2 = out(vec![status("Count: 2"), btn("act-1", "Run", 11)]);
+    assert!(
+        !proj
+            .reconcile(2, Capability::UiSidebar, &out2, |_| None)
+            .unwrap()
+    );
+    assert_eq!(
+        (
+            proj.control_set.mount_generation(),
+            proj.render_pair(0, false).1.label.as_ref()
+        ),
+        (1, "Count: 2")
+    );
+    assert_eq!(
+        proj.action_for("act-1"),
+        Some(&ControlAction::Callback(CallbackId(11)))
+    );
+
+    let out3 = out(vec![
+        status("Count: 3"),
+        btn("act-1", "Run Again", 12),
+        btn("act-2", "Extra", 13),
+    ]);
+    assert!(
+        proj.reconcile(2, Capability::UiSidebar, &out3, |_| None)
+            .unwrap()
+    );
+    assert_eq!(
+        (proj.control_set.mount_generation(), proj.controls_len()),
+        (2, 3)
+    );
+    assert_eq!(proj.render_pair(1, false).1.label.as_ref(), "Run Again");
+    assert_eq!(
+        proj.action_for("act-2"),
+        Some(&ControlAction::Callback(CallbackId(13)))
+    );
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_hotspot_script_panel() {
+    use std::hint::black_box;
+    let n = 1500usize;
+    let make_output = |tick: u64| {
+        let mut controls = Vec::with_capacity(n);
+        controls.push(ctrl(
+            "status-0",
+            &format!("Count: {tick}"),
+            "text",
+            ControlAction::None,
+            Some("Live counter"),
+        ));
+        for i in 1..n {
+            let role = if i % 3 == 0 { "toggle" } else { "button" };
+            controls.push(ScriptControlDescriptor {
+                id: format!("ctrl-{i:04}"),
+                label: format!("动作按钮 {i}"),
+                role: role.into(),
+                action: ControlAction::Callback(CallbackId(tick * 10_000 + i as u64)),
+                value: (role == "toggle").then(|| if i % 2 == 0 { "true" } else { "false" }.into()),
+                description: Some("说明文本".into()),
+                disabled: false,
+            });
+        }
+        PanelOutput {
+            title: Some("Benchmark Panel".into()),
+            layout: vec![],
+            controls,
+        }
+    };
+    let out0 = make_output(0);
+    let projection =
+        ScriptPanelProjection::mount(1, 1, Capability::UiSidebar, &out0, |_| None).unwrap();
+    let targets: Vec<String> = (1..n).map(|i| format!("ctrl-{i:04}")).collect();
+    let median = |mut f: Box<dyn FnMut() -> std::time::Duration>| {
+        let mut s: Vec<_> = (0..6)
+            .filter_map(|r| {
+                let d = f();
+                (r > 0).then_some(d)
+            })
+            .collect();
+        s.sort();
+        s[2]
+    };
+    let frame_ms = median(Box::new(|| {
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for frame in 0..200usize {
+            let busy = frame % 2 == 1;
+            for idx in 0..projection.controls_len() {
+                let (d, p) = projection.render_pair(idx, busy);
+                acc ^= black_box(if d.kind == ControlKind::Text {
+                    p.a11y_id.len()
+                } else {
+                    p.a11y_id.len()
+                        ^ p.id.len()
+                        ^ d.id.len()
+                        ^ p.label.len()
+                        ^ std::mem::size_of_val(&p.action)
+                });
+            }
+        }
+        for target in &targets {
+            if let Some(act) = projection.action_for(target) {
+                acc ^= black_box(std::mem::size_of_val(act));
+            }
+        }
+        black_box(acc);
+        t0.elapsed()
+    }));
+    let outputs: Vec<PanelOutput> = (1..=50).map(make_output).collect();
+    let reconcile_ms = median(Box::new(|| {
+        let mut proj =
+            ScriptPanelProjection::mount(1, 1, Capability::UiSidebar, &out0, |_| None).unwrap();
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for (idx, out) in outputs.iter().enumerate() {
+            proj.reconcile((idx + 2) as u64, Capability::UiSidebar, out, |_| None)
+                .unwrap();
+            let focused = proj
+                .action_for("ctrl-0750")
+                .map_or(0, std::mem::size_of_val);
+            acc ^= black_box(proj.controls_len() ^ focused);
+        }
+        black_box(acc);
+        t0.elapsed()
+    }));
+    println!(
+        "[BENCH AFTER] script_panel_200_frames_1500_ctrls = {frame_ms:?}, script_panel_50_rerenders_1500_ctrls = {reconcile_ms:?}"
+    );
 }

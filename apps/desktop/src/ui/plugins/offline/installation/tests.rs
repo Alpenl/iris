@@ -4,8 +4,8 @@ use crate::ui::plugins::{
     catalog::{Lease, Purpose},
     offline::available,
 };
-use iris_plugin_host::ProfileMode;
 use iris_plugin_host::{
+    ProfileMode,
     grants::{Access, Requester, Scope as CallScope},
     runner,
 };
@@ -16,8 +16,7 @@ mod learning;
 fn fixture() -> (tempfile::TempDir, Profile) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
-    (dir, profile)
+    (dir, Profile::open(&root, ProfileMode::Normal).unwrap())
 }
 
 fn scope(profile: &Profile) -> Scope {
@@ -25,8 +24,9 @@ fn scope(profile: &Profile) -> Scope {
 }
 
 fn scan(center: &mut PluginCenter, profile: &Profile) {
-    let request = center.scan_request(scope(profile)).unwrap();
-    let result = request
+    let result = center
+        .scan_request(scope(profile))
+        .unwrap()
         .open(profile.root().unwrap())
         .unwrap()
         .read(&CancelToken::new())
@@ -53,14 +53,12 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
     assert!(center.installer(key, &before).is_none());
     scan(&mut center, &profile);
     let current = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(!available(false, &current));
-    assert!(available(true, &current));
+    assert!(!available(false, &current) && available(true, &current));
     let examples =
         PluginCenter::examples()
             .unwrap()
             .snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(!available(true, &examples));
-    assert!(center.installer(key, &current).is_some());
+    assert!(!available(true, &examples) && center.installer(key, &current).is_some());
     for other in [
         (0, key.1),
         (key.0, 0),
@@ -68,21 +66,18 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
         (key.0, key.1 + 1),
     ] {
         assert!(center.installer(other, &current).is_none());
-        assert!(matches!(
-            Source::open(
-                &profile,
-                other,
-                None,
-                LocalTrust::default(),
-                &CancelToken::new()
-            ),
-            Err(InstallError::Stale)
-        ));
+        let res = Source::open(
+            &profile,
+            other,
+            None,
+            LocalTrust::default(),
+            &CancelToken::new(),
+        );
+        assert!(matches!(res, Err(InstallError::Stale)));
     }
     for mode in [ProfileMode::Safe, ProfileMode::Private] {
         let restricted = center.snapshot(mode, Filters::default(), None);
-        assert!(!available(true, &restricted));
-        assert!(center.installer(key, &restricted).is_none());
+        assert!(!available(true, &restricted) && center.installer(key, &restricted).is_none());
     }
     let directory = center.project(
         ProfileMode::Normal,
@@ -90,27 +85,23 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
         None,
         Some([].into()),
     );
-    assert!(center.installer(key, &directory).is_none());
-    assert!(!available(true, &directory));
+    assert!(center.installer(key, &directory).is_none() && !available(true, &directory));
     center.edit(|_, _| ()).unwrap();
-    assert!(center.installer(key, &current).is_none());
-    assert!(!center.revoke_fixture(key, &current));
+    assert!(center.installer(key, &current).is_none() && !center.revoke_fixture(key, &current));
     let cancelled = CancelToken::new();
     cancelled.cancel();
-    assert!(matches!(
-        Source::open(&profile, key, None, LocalTrust::default(), &cancelled),
-        Err(InstallError::Stale)
-    ));
+    let res = Source::open(&profile, key, None, LocalTrust::default(), &cancelled);
+    assert!(matches!(res, Err(InstallError::Stale)));
     assert!(!profile.root().unwrap().join("plugins").exists());
 }
 
 fn approval() -> serde_json::Value {
     serde_json::json!({
-        "public_key": vec![0u8;32],
+        "public_key": vec![0u8; 32],
         "repository": "offline/review",
         "plugin_id": "example.review",
         "version": "0.0.2",
-        "sha256": vec![1u8;32],
+        "sha256": vec![1u8; 32],
         "host_version": env!("CARGO_PKG_VERSION"),
         "approved_at": 100, "valid_until": 3700,
     })
@@ -119,8 +110,7 @@ fn approval() -> serde_json::Value {
 #[test]
 fn reject_unbounded_or_ambiguous_approval_data() {
     let bytes = serde_json::to_vec(&approval()).unwrap();
-    let valid = Approval::decode(&bytes).unwrap();
-    assert!(!valid.allow_rollback);
+    assert!(!Approval::decode(&bytes).unwrap().allow_rollback);
     for (key, bad) in [
         ("public_key", serde_json::json!([1, 2])),
         ("sha256", serde_json::json!(null)),
@@ -154,8 +144,7 @@ fn a_release_cannot_supply_its_own_approval_or_replace_the_trust_directory() {
     )
     .unwrap();
     let trust = LocalTrust::default();
-    assert!(source(&profile, &trust).is_err());
-    assert!(!profile.root().unwrap().join("plugins").exists());
+    assert!(source(&profile, &trust).is_err() && !profile.root().unwrap().join("plugins").exists());
     #[cfg(unix)]
     {
         let fake = dir.path().join("trust");
@@ -176,8 +165,6 @@ fn a_release_cannot_supply_its_own_approval_or_replace_the_trust_directory() {
     assert!(trust.verify("example.review", "0.0.2").is_err());
 }
 
-/// The host-side wasm_fixture test emits a fresh key and detached signature.
-/// Copy only its four bounded outputs into disposable profile storage.
 fn signed_fixture(archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
     let input =
         PathBuf::from(std::env::var_os("IRIS_WASM_FIXTURE_DIR").expect("run wasm_fixture first"));
@@ -194,8 +181,7 @@ fn copy_fixture_files(input: &Path, dest: &Path, archive: (&str, usize)) {
         ("release/SHA256SUMS.sig", 64),
         archive,
     ] {
-        let (bytes, _) = read(&input.join(name), limit).unwrap();
-        fs::write(dest.join(name), bytes).unwrap();
+        fs::write(dest.join(name), read(&input.join(name), limit).unwrap().0).unwrap();
     }
 }
 
@@ -210,8 +196,7 @@ fn signed_fixture_at(input: &Path, archive: (&str, usize)) -> (tempfile::TempDir
 fn offline_review_does_not_transfer_trust_or_accept_replaced_inputs() {
     let (dir, profile) = signed_fixture(("release/demo.notice-v0.0.1.irisplugin", 1 << 20));
     let (_other, other) = fixture();
-    let trust = LocalTrust::default();
-    let token = CancelToken::new();
+    let (trust, token) = (LocalTrust::default(), CancelToken::new());
     let review = || source(&profile, &trust).unwrap().review(&token).unwrap();
     drop(review());
     assert!(trust.verify("demo.notice", "0.0.1").is_err());
@@ -266,20 +251,25 @@ fn start_preview(center: &mut PluginCenter, key: Scope) -> (Lease, runner::Pendi
     assert_eq!(item.permissions, [(Capability::Notifications, Grant::None)]);
     let owner = item.owner.registration().unwrap();
     let offer = &list.offers[0];
-    assert_eq!(offer.command, "show");
-    assert!(offer.purpose == Purpose::Notifications);
+    assert!(offer.command == "show" && offer.purpose == Purpose::Notifications);
     let view = center.next_activation(&list, key, offer).unwrap();
     let access = Access::local(Capability::Notifications, Requester::User, view, 0);
-    let scope = CallScope::normal(key.0, 5, view, 0);
-    let expires = Instant::now() + Duration::from_secs(10);
     let (lease, mut session) = center
-        .inspect(|index, _| Lease::issue(index, owner, scope, expires, [access]))
+        .inspect(|index, _| {
+            Lease::issue(
+                index,
+                owner,
+                CallScope::normal(key.0, 5, view, 0),
+                Instant::now() + Duration::from_secs(10),
+                [access],
+            )
+        })
         .unwrap()
         .unwrap();
     assert!(center.installation((key.0, key.1 + 1), owner).is_none());
-    let installation = center.installation(key, owner).unwrap();
+    let inst = center.installation(key, owner).unwrap();
     let pending = center
-        .submit_preview(&lease, &mut session, installation, &offer.command)
+        .submit_preview(&lease, &mut session, inst, &offer.command)
         .unwrap();
     center.publish_activation(view, &lease, session).unwrap();
     (lease, pending)
@@ -289,9 +279,7 @@ fn start_preview(center: &mut PluginCenter, key: Scope) -> (Lease, runner::Pendi
 #[ignore = "requires the independent, temporary IRIS_WASM_FIXTURE_DIR"]
 fn offline_signed_install_preview_and_revoke() {
     let (_dir, profile) = signed_fixture(("release/demo.notice-v0.0.1.irisplugin", 1 << 20));
-    let key = scope(&profile);
-    let trust = LocalTrust::default();
-    let token = CancelToken::new();
+    let (key, trust, token) = (scope(&profile), LocalTrust::default(), CancelToken::new());
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
     scan(&mut center, &profile);
     let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
@@ -300,8 +288,10 @@ fn offline_signed_install_preview_and_revoke() {
         .unwrap()
         .review(&token)
         .unwrap();
-    assert!(review.summary().contains("offline/notice-fixture"));
-    assert!(trust.verify("demo.notice", "0.0.1").is_err());
+    assert!(
+        review.summary().contains("offline/notice-fixture")
+            && trust.verify("demo.notice", "0.0.1").is_err()
+    );
     review.install(&profile, &token).unwrap();
     scan(&mut center, &profile);
     assert!(!center.current(ProfileMode::Normal, &list));
@@ -316,8 +306,9 @@ fn offline_signed_install_preview_and_revoke() {
     let (second, pending) = start_preview(&mut center, key);
     let ready = futures::executor::block_on(pending.recv()).unwrap();
     let active = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(!center.revoke_fixture((key.0, key.1 + 1), &active));
-    assert!(center.revoke_fixture(key, &active));
+    assert!(
+        !center.revoke_fixture((key.0, key.1 + 1), &active) && center.revoke_fixture(key, &active)
+    );
     assert!(center.finish_preview(key, &second, ready).is_err());
     assert!(center.installation(key, &second.owner).is_none());
     assert!(matches!(
@@ -326,8 +317,7 @@ fn offline_signed_install_preview_and_revoke() {
     ));
     scan(&mut center, &profile);
     let blocked = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(blocked.current().unwrap().status == Status::Unverified);
-    assert!(blocked.offers.is_empty());
+    assert!(blocked.current().unwrap().status == Status::Unverified && blocked.offers.is_empty());
     center.take_runner().shutdown().unwrap();
 }
 
@@ -339,34 +329,32 @@ fn viewer_fixture_needs_an_isolated_read_only_declaration() {
     )))
     .unwrap();
     assert!(supported(&viewer));
-    for permission in [
+    for cap in [
         Capability::Notifications,
         Capability::ReadLocalFiles,
         Capability::NetHttp,
         Capability::UiModal,
         Capability::Annotations,
     ] {
-        let mut mixed = viewer.clone();
-        mixed.permissions.push(permission);
-        assert!(!supported(&mixed));
+        let mut m = viewer.clone();
+        m.permissions.push(cap);
+        assert!(!supported(&m));
     }
-    let mut old = viewer.clone();
-    old.api_version = Some("0.0.9".into());
-    assert!(!supported(&old));
-    let mut legacy = viewer.clone();
-    legacy.viewer = None;
-    assert!(!supported(&legacy));
-    let mut networked = viewer.clone();
-    networked.network.net_public = true;
-    assert!(!supported(&networked));
-    let mut command = viewer;
-    command.commands.push(
-        serde_json::from_value(serde_json::json!({
-            "id": "show", "title": "Show"
-        }))
-        .unwrap(),
-    );
-    assert!(!supported(&command));
+    for mutate in [
+        (|m: &mut iris_plugin_host::manifest::Manifest| m.api_version = Some("0.0.9".into()))
+            as fn(&mut _),
+        |m| m.viewer = None,
+        |m| m.network.net_public = true,
+        |m| {
+            m.commands.push(
+                serde_json::from_value(serde_json::json!({"id": "show", "title": "Show"})).unwrap(),
+            )
+        },
+    ] {
+        let mut m = viewer.clone();
+        mutate(&mut m);
+        assert!(!supported(&m));
+    }
 }
 
 #[test]
@@ -389,12 +377,9 @@ fn signed_leaf_viewer_fixture_reads_three_pages() {
 
 fn signed_viewer(id: &str, exercise: fn(&mut PluginCenter, Scope, &Path)) {
     use crate::ui::plugins::offline::package::{Management, Review as PackageReview};
-
     let archive = format!("release/{id}-v0.0.1.irisplugin");
     let (dir, profile) = signed_fixture((&archive, 32 << 20));
-    let key = scope(&profile);
-    let trust = LocalTrust::default();
-    let token = CancelToken::new();
+    let (key, trust, token) = (scope(&profile), LocalTrust::default(), CancelToken::new());
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
     scan(&mut center, &profile);
     let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
@@ -403,32 +388,33 @@ fn signed_viewer(id: &str, exercise: fn(&mut PluginCenter, Scope, &Path)) {
         .unwrap()
         .review(&token)
         .unwrap();
-    assert_eq!(review.proof.approval.plugin_id, id);
-    assert_eq!(review.proof.approval.repository, "offline/viewer-fixture");
-    assert_eq!(review.proof.approval.version, "0.0.1");
+    assert_eq!(
+        (
+            &review.proof.approval.plugin_id[..],
+            &review.proof.approval.repository[..],
+            &review.proof.approval.version[..]
+        ),
+        (id, "offline/viewer-fixture", "0.0.1")
+    );
     assert_eq!(
         hex_encode(&review.proof.approval.sha256),
         std::env::var("IRIS_VIEWER_SHA256")
             .unwrap()
             .to_ascii_lowercase()
     );
-    assert!(review.summary().contains("单文件只读"));
-    assert!(trust.verify(id, "0.0.1").is_err());
+    assert!(review.summary().contains("单文件只读") && trust.verify(id, "0.0.1").is_err());
     review.install(&profile, &token).unwrap();
     scan(&mut center, &profile);
     let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
     let installed = list.current().unwrap();
-    assert!(installed.status == Status::Disabled);
     assert!(
-        installed
-            .tags
-            .contains(&crate::ui::plugins::catalog::Tag::Viewer)
+        installed.status == Status::Disabled
+            && installed
+                .tags
+                .contains(&crate::ui::plugins::catalog::Tag::Viewer)
+            && installed.permissions == [(Capability::ReadSelectedResource, Grant::None)]
+            && list.offers.is_empty()
     );
-    assert_eq!(
-        installed.permissions,
-        [(Capability::ReadSelectedResource, Grant::None)]
-    );
-    assert!(list.offers.is_empty());
     exercise(&mut center, key, &dir.path().canonicalize().unwrap());
     assert!(matches!(
         trust.verify(id, "0.0.1"),
@@ -437,8 +423,7 @@ fn signed_viewer(id: &str, exercise: fn(&mut PluginCenter, Scope, &Path)) {
 
     scan(&mut center, &profile);
     let revoked = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(revoked.current().unwrap().status == Status::Unverified);
-    assert!(revoked.offers.is_empty());
+    assert!(revoked.current().unwrap().status == Status::Unverified && revoked.offers.is_empty());
     let selected = center.selected_release(key, &revoked).unwrap();
     let (store, authority) = center.installer(key, &revoked).unwrap();
     let removal = PackageReview::manage(
@@ -460,8 +445,6 @@ fn signed_viewer(id: &str, exercise: fn(&mut PluginCenter, Scope, &Path)) {
     center.take_runner().shutdown().unwrap();
 }
 
-// The SDK exercise uses a private copy and the same profile worker, scanner,
-// reviewed installation, Wasm runner and authorization as the desktop.
 impl PluginCenter {
     pub(in crate::ui) async fn signed_culling(
         client: crate::profile::ProfileClient,
@@ -486,17 +469,18 @@ impl PluginCenter {
             &root,
             ("release/example.culling-v0.0.1.irisplugin", 32 << 20),
         );
-        let key = (client.profile_id(), client.session_id());
-        let trust = LocalTrust::default();
+        let (key, trust) = (
+            (client.profile_id(), client.session_id()),
+            LocalTrust::default(),
+        );
         let authority = trust.clone();
-        let fixture = client
-            .submit(move |db| source(db.profile(), &authority))
+        let review = client
+            .submit(move |db| source(db.profile(), &authority)?.review(&CancelToken::new()))
             .unwrap()
             .recv()
             .await
             .unwrap()
             .unwrap();
-        let review = fixture.review(&CancelToken::new()).unwrap();
         assert_eq!(review.proof.approval.plugin_id, "example.culling");
         assert_eq!(
             hex_encode(&review.proof.approval.sha256),
@@ -504,8 +488,10 @@ impl PluginCenter {
                 .unwrap()
                 .to_ascii_lowercase()
         );
-        assert!(review.summary().contains("offline/culling-fixture"));
-        assert!(trust.verify("example.culling", "0.0.1").is_err());
+        assert!(
+            review.summary().contains("offline/culling-fixture")
+                && trust.verify("example.culling", "0.0.1").is_err()
+        );
         client
             .submit(move |db| review.install(db.profile(), &CancelToken::new()))
             .unwrap()
@@ -515,29 +501,29 @@ impl PluginCenter {
             .unwrap();
 
         let mut center = Self::with_trust(ProfileMode::Normal, trust);
-        let request = center.scan_request(key).unwrap();
-        let scan = client
-            .submit(move |db| request.open(db.profile().root()?))
+        let req = center.scan_request(key).unwrap();
+        let scan_res = client
+            .submit(move |db| req.open(db.profile().root()?)?.read(&CancelToken::new()))
             .unwrap()
             .recv()
             .await
             .unwrap()
             .unwrap();
-        center.reconcile(scan.read(&CancelToken::new()).unwrap());
+        center.reconcile(scan_res);
         let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
         let item = list.current().unwrap();
-        assert!(item.status == Status::Disabled);
         assert!(
-            item.permissions
-                .iter()
-                .all(|(_, grant)| *grant == Grant::None)
+            item.status == Status::Disabled
+                && item.permissions.iter().all(|(_, g)| *g == Grant::None)
         );
         assert_eq!(list.offers.len(), 1);
         let offer = &list.offers[0];
-        assert!(offer.purpose == Purpose::Compare);
-        assert_eq!(offer.command, PHOTO_COMPARE);
-        assert_eq!(offer.required, [Capability::UiModal]);
-        assert_eq!(offer.optional, [Capability::Annotations]);
+        assert!(
+            offer.purpose == Purpose::Compare
+                && offer.command == PHOTO_COMPARE
+                && offer.required == [Capability::UiModal]
+                && offer.optional == [Capability::Annotations]
+        );
         let owner = item.owner.registration().unwrap();
         let view = center.next_activation(&list, key, offer).unwrap();
         assert!(folder.scope == CallScope::normal(key.0, 5, view, 9));
@@ -565,14 +551,13 @@ impl PluginCenter {
             })
             .unwrap()
             .unwrap();
-        let installation = center.installation(key, owner).unwrap();
+        let inst = center.installation(key, owner).unwrap();
         let pending = center
-            .submit_comparison(&lease, &mut session, installation, &entry)
+            .submit_comparison(&lease, &mut session, inst, &entry)
             .unwrap();
         center.publish_activation(view, &lease, session).unwrap();
-        let ready = pending.recv().await.unwrap();
         center
-            .finish_comparison(key, &lease, folder, ready)
+            .finish_comparison(key, &lease, folder, pending.recv().await.unwrap())
             .unwrap();
         let approval = crate::ui::culling::Approval {
             folder,
@@ -586,15 +571,18 @@ impl PluginCenter {
                         .iter()
                         .any(|s| lease.matches(index, s) && approval.matches(&entry, index, s))
                 );
-                let display = entry.start(index, sessions, folder, Use::Compare).unwrap();
-                let marks = entry.start(index, sessions, folder, Use::Marks).unwrap();
-                (display, marks)
+                (
+                    entry.start(index, sessions, folder, Use::Compare).unwrap(),
+                    entry.start(index, sessions, folder, Use::Marks).unwrap(),
+                )
             })
             .unwrap();
         (display, marks, move || {
-            let current = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-            assert!(center.revoke_fixture(key, &current));
-            assert!(center.installation(key, &lease.owner).is_none());
+            let cur = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+            assert!(
+                center.revoke_fixture(key, &cur)
+                    && center.installation(key, &lease.owner).is_none()
+            );
             center.take_runner().shutdown().unwrap();
         })
     }

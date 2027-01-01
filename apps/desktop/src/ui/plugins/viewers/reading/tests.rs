@@ -66,26 +66,26 @@ fn changed_document_source_revision_package_and_withdrawn_session_never_reuse_a_
     view.turn(Control::Start);
     view.turn(Control::Next);
     view.leave_page();
+    let base = source();
     for (origin, package) in [
         (
             ResourceId {
                 account: 10,
-                ..source()
+                ..base
             },
             [1; 32],
         ),
         (
             ResourceId {
                 revision: 101,
-                ..source()
+                ..base
             },
             [1; 32],
         ),
-        (source(), [2; 32]),
+        (base, [2; 32]),
     ] {
         view.enter_page(origin, package, "key", "top", text);
-        assert_eq!(view.sections.index(), None);
-        assert!(view.viewport.anchor().is_none());
+        assert!(view.sections.index().is_none() && view.viewport.anchor().is_none());
         view.leave_page();
     }
     view.enter_page(source(), [1; 32], "key", "top", "two\none\ntwo");
@@ -279,24 +279,35 @@ fn same_local_object_relocates_only_one_exact_passage_in_the_same_authorized_cha
     fs::write(&path, &revised).unwrap();
     sections.reset(&revised);
     assert_eq!(saved.locate(&chapter(), &sections, &revised), Ok((3, true)));
-    let mut other = chapter();
-    other.locator = "chapter-2".into();
-    assert_eq!(
-        saved.locate(&other, &sections, &revised),
-        Err(Mismatch::Page)
-    );
-    let mut changed = chapter();
-    changed.package = [2; 32];
-    assert_eq!(
-        saved.locate(&changed, &sections, &revised),
-        Err(Mismatch::Viewer)
-    );
-    let mut session = chapter();
-    session.profile.1 += 1;
-    assert_eq!(
-        saved.locate(&session, &sections, &revised),
-        Err(Mismatch::File)
-    );
+    for (mut c, expected) in [
+        (
+            {
+                let mut c = chapter();
+                c.locator = "chapter-2".into();
+                c
+            },
+            Mismatch::Page,
+        ),
+        (
+            {
+                let mut c = chapter();
+                c.package = [2; 32];
+                c
+            },
+            Mismatch::Viewer,
+        ),
+        (
+            {
+                let mut c = chapter();
+                c.profile.1 += 1;
+                c
+            },
+            Mismatch::File,
+        ),
+    ] {
+        assert_eq!(saved.locate(&c, &sections, &revised), Err(expected));
+        c.locator.clear();
+    }
     let ambiguous = format!("想保留的段落\n{revised}");
     fs::write(&path, &ambiguous).unwrap();
     let mut view = State::new(Some(&saved), (7, 9));
@@ -337,14 +348,9 @@ fn reading_never_supplies_a_page_key_or_exports_a_source_grant() {
     view.actions(&mut source, false);
     let mut local = Vec::new();
     view.actions(&mut local, true);
-    for control in [
-        Control::Remember,
-        Control::Forget,
-        Control::Locate,
-        Control::Annotate,
-    ] {
-        assert!(local.contains(&Action::Read(control)));
-        assert!(!source.contains(&Action::Read(control)));
+    use Control::*;
+    for control in [Remember, Forget, Locate, Annotate] {
+        assert!(local.contains(&Action::Read(control)) && !source.contains(&Action::Read(control)));
     }
     let zh = Appearance::default();
     let en = zh.with_english(true);
@@ -362,4 +368,130 @@ fn reading_never_supplies_a_page_key_or_exports_a_source_grant() {
     let mut pending = Vec::new();
     view.actions(&mut pending, true);
     assert!(pending.is_empty());
+}
+
+#[test]
+fn grapheme_safe_chunking_preserves_zwj_emoji_combining_marks_and_flags_and_bounds_bookmark_ordinal()
+ {
+    use unicode_segmentation::UnicodeSegmentation;
+    for cluster in ["e\u{0301}", "👨\u{200D}👩\u{200D}👧\u{200D}👦", "👋🏽", "🇨🇳"]
+    {
+        let line = format!("{}{cluster}{}", "a".repeat(511), "z".repeat(12));
+        let mut s = Sections::default();
+        s.reset(&line);
+        assert_eq!(s.count(), 2);
+        s.select(Some(0));
+        let first = s.selected(&line).unwrap();
+        s.select(Some(1));
+        let second = s.selected(&line).unwrap();
+        assert_eq!(first.graphemes(true).count(), 512);
+        assert!(first.ends_with(cluster) && second == "z".repeat(12));
+        assert_eq!(format!("{first}{second}"), line);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("huge.txt");
+    fs::write(&path, b"huge").unwrap();
+    let stamp = FileStamp::read(&path).unwrap().unwrap();
+    let huge = (0..32_770)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut s = Sections::default();
+    s.reset(&huge);
+    s.select(Some(32_767));
+    assert!(Passage::capture(stamp, &s, &huge).unwrap().valid());
+    s.select(Some(32_768));
+    assert!(Passage::capture(stamp, &s, &huge).is_none());
+
+    let find::Outcome::Found(mut hit) = find::locate("甲乙丙", "乙", 0, false) else {
+        panic!()
+    };
+    assert_eq!(hit.in_literal_str(0..9, "甲乙丙"), Some(3..6));
+    assert_eq!(hit.in_literal_str(0..8, "甲乙丙"), None);
+    (hit.start, hit.end) = (6, 3);
+    assert_eq!(hit.in_literal_str(0..9, "甲乙丙"), None);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_hotspot_viewer_reading() {
+    use std::{hint::black_box, time::Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (p1, p2) = (tmp.path().join("orig.txt"), tmp.path().join("rev.txt"));
+    fs::write(&p1, b"orig-v1").unwrap();
+    fs::write(&p2, b"rev-v2-longer").unwrap();
+    let (orig_stamp, rev_stamp) = (
+        FileStamp::read(&p1).unwrap().unwrap(),
+        FileStamp::read(&p2).unwrap().unwrap(),
+    );
+    let doc = (0..20_000usize)
+        .map(|i| {
+            if i % 40 == 0 {
+                format!("第 {i} 章节正文：包含关键锚点与多语种 Unicode 文本 e\u{0301} 🍀 Alpha-{i}")
+            } else {
+                format!("Paragraph {i}: viewer reading performance test line with CJK 阅读段落 and unique-token-{i}.")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let revised_doc = format!("修订版导言段落\n{doc}");
+    let mut base_sections = Sections::default();
+
+    let median = |body: &mut dyn FnMut() -> usize| {
+        let mut s: Vec<_> = (0..6)
+            .filter_map(|r| {
+                let t0 = Instant::now();
+                black_box(body());
+                (r > 0).then(|| t0.elapsed())
+            })
+            .collect();
+        s.sort();
+        s[2]
+    };
+    let chunk_ms = median(&mut || {
+        (0..20).fold(0usize, |acc, _| {
+            base_sections.reset(black_box(&doc));
+            acc ^ black_box(base_sections.count())
+        })
+    });
+    let search_ms = median(&mut || {
+        let index = find::MatchIndex::new(black_box(&doc), "关键锚点").unwrap();
+        let (mut cursor, mut acc) = (0usize, 0usize);
+        for _ in 0..500 {
+            if let find::Outcome::Found(hit) =
+                index.locate(black_box(&doc), "关键锚点", cursor, false)
+            {
+                cursor = hit.end;
+                acc ^= black_box(hit.ordinal ^ hit.total);
+            }
+        }
+        acc
+    });
+    let bookmarks: Vec<_> = (0..200usize)
+        .map(|k| {
+            base_sections.select(Some((k * 97) % 20_000));
+            Passage::capture(orig_stamp, &base_sections, &doc).unwrap()
+        })
+        .collect();
+    let mut locate_samples: Vec<_> = (0..6)
+        .filter_map(|r| {
+            let mut rev_sections = Sections::default();
+            rev_sections.reset(&revised_doc);
+            let t0 = Instant::now();
+            let acc = bookmarks.iter().fold(0usize, |acc, mark| {
+                let (idx, rev) = mark
+                    .locate(rev_stamp, &rev_sections, black_box(&revised_doc))
+                    .unwrap();
+                acc ^ black_box(idx ^ usize::from(rev))
+            });
+            black_box(acc);
+            (r > 0).then(|| t0.elapsed())
+        })
+        .collect();
+    locate_samples.sort();
+    let locate_ms = locate_samples[2];
+    println!(
+        "[BENCH AFTER] reading_20k_chunk_x20 = {chunk_ms:?}, reading_20k_search_x500 = {search_ms:?}, reading_20k_bookmark_locate_x200 = {locate_ms:?}"
+    );
 }

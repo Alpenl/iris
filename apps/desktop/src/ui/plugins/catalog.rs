@@ -9,16 +9,80 @@ mod viewer_runtime;
 pub(super) use contributions::{Lease, Offer, Purpose};
 pub(super) use inventory::{Scan, ScanRequest, discover};
 
+use super::presentation::{
+    DetailMeta, capability_bit, capability_id, is_sensitive_capability, permission_label,
+};
+use gpui::SharedString;
+use iris_base::text::has_control_or_bidi;
 use iris_plugin_host::{
     Capability, ProfileMode,
-    manifest::{ManifestIndex, Registration},
-    session::Session,
+    manifest::{Manifest, ManifestIndex, Registration},
+    session::{Session, SessionId},
 };
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    fmt,
+    ops::Deref,
+    rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+pub(super) fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 const EMPTY: &str = "还没有插件。无需安装插件也能打开本地视频、音频和图片。";
 const NO_MATCH: &str = "没有匹配的插件。试试切换标签或状态。";
 pub(super) const PAGE_SIZE: usize = 5;
+const MAX_PROJECTION_CACHE: usize = 16;
+
+type DirProjectionSlot = ((Weak<[Item]>, Filters), CachedProjection);
+
+#[derive(Default)]
+struct CenterCache {
+    revision: u64,
+    owners_by_id: HashMap<String, Registration>,
+    session_ids: Vec<SessionId>,
+    sessions_by_owner: HashMap<usize, (Registration, Vec<usize>)>,
+    live_sig: u64,
+    trust_sig: u64,
+    all_items: Option<Rc<[Item]>>,
+    catalog_projections: Vec<(Filters, CachedProjection)>,
+    directory_projections: Vec<DirProjectionSlot>,
+}
+
+struct CachedProjection {
+    items: Rc<[Item]>,
+    empty: bool,
+    by_id: HashMap<SharedString, usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OwnerLiveState {
+    status: Status,
+    enabled_sessions: usize,
+    user_mask: u32,
+    any_mask: u32,
+}
+
+impl OwnerLiveState {
+    #[inline]
+    fn grant_for(self, cap: Capability) -> Grant {
+        let bit = capability_bit(cap);
+        if (self.user_mask & bit) != 0 {
+            Grant::User
+        } else if (self.any_mask & bit) != 0 {
+            Grant::Delegated
+        } else {
+            Grant::None
+        }
+    }
+}
 
 pub(in crate::ui) struct PluginCenter {
     mode: ProfileMode,
@@ -32,21 +96,29 @@ pub(in crate::ui) struct PluginCenter {
     next_window_id: u64,
     #[cfg(any(test, feature = "devtools"))]
     examples: Option<configuration::Examples>,
-    revision: Rc<()>,
+    revision: u64,
+    cache: RefCell<CenterCache>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+fn cycle<T: Copy + PartialEq>(seq: &[T], cur: T) -> T {
+    seq.iter()
+        .position(|&x| x == cur)
+        .map_or(seq[0], |i| seq[(i + 1) % seq.len()])
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Tag {
     #[default]
-    All,
-    Workspace,
-    Preset,
-    Theme,
-    Viewer,
-    Source,
-    Command,
-    Panel,
-    Tool,
+    All = 0,
+    Workspace = 1,
+    Preset = 2,
+    Theme = 3,
+    Viewer = 4,
+    Source = 5,
+    Command = 6,
+    Panel = 7,
+    Tool = 8,
 }
 
 impl Tag {
@@ -70,28 +142,129 @@ impl Tag {
     }
 
     pub(super) fn next(self, directory: bool) -> Self {
-        if directory {
-            return match self {
-                Self::All => Self::Theme,
-                Self::Theme => Self::Source,
-                Self::Source => Self::Tool,
-                _ => Self::All,
-            };
-        }
-        match self {
-            Self::All => Self::Workspace,
-            Self::Workspace => Self::Preset,
-            Self::Preset => Self::Theme,
-            Self::Theme => Self::Viewer,
-            Self::Viewer => Self::Source,
-            Self::Source => Self::Command,
-            Self::Command => Self::Panel,
-            Self::Panel | Self::Tool => Self::All,
-        }
+        use Tag::*;
+        let seq: &[Self] = if directory {
+            &[All, Theme, Source, Tool]
+        } else {
+            &[
+                All, Workspace, Preset, Theme, Viewer, Source, Command, Panel,
+            ]
+        };
+        cycle(seq, self)
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+macro_rules! impl_slice_list {
+    ($ty:ty, $elem:ty, |$self:ident| $slice:expr) => {
+        impl Deref for $ty {
+            type Target = [$elem];
+            #[inline]
+            fn deref(&$self) -> &[$elem] {
+                $slice
+            }
+        }
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                **self == **other
+            }
+        }
+        impl<const N: usize> PartialEq<[$elem; N]> for $ty {
+            fn eq(&self, other: &[$elem; N]) -> bool {
+                **self == other[..]
+            }
+        }
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                (**self).fmt(f)
+            }
+        }
+        impl<'a> IntoIterator for &'a $ty {
+            type Item = &'a $elem;
+            type IntoIter = std::slice::Iter<'a, $elem>;
+            #[inline]
+            fn into_iter(self) -> Self::IntoIter {
+                (**self).iter()
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, Default, Eq)]
+pub(super) struct TagList {
+    mask: u16,
+    len: u8,
+    items: [Tag; 8],
+}
+
+impl TagList {
+    #[inline]
+    pub(super) fn single(tag: Tag) -> Self {
+        let mut list = Self::default();
+        list.push(tag);
+        list
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, tag: Tag) {
+        let bit = 1u16 << (tag as u8);
+        if (self.mask & bit) == 0 && (self.len as usize) < self.items.len() {
+            self.mask |= bit;
+            self.items[self.len as usize] = tag;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn has(self, tag: Tag) -> bool {
+        tag == Tag::All || (self.mask & (1u16 << (tag as u8))) != 0
+    }
+
+    fn from_manifest(m: &Manifest) -> Self {
+        let panel = !m.dock_panels.is_empty()
+            || m.permissions.iter().any(|c| {
+                matches!(
+                    c,
+                    Capability::UiSidebar | Capability::UiToolbar | Capability::UiModal
+                )
+            });
+        [
+            (Tag::Workspace, m.workbench.is_some()),
+            (Tag::Preset, m.preset.is_some()),
+            (Tag::Theme, m.theme.is_some()),
+            (
+                Tag::Viewer,
+                m.supports_content() || iris_plugin_host::manifest::supports_viewer(m),
+            ),
+            (Tag::Command, !m.commands.is_empty()),
+            (
+                Tag::Source,
+                !m.sources.is_empty() || m.source_provider.is_some(),
+            ),
+            (Tag::Panel, panel),
+        ]
+        .into_iter()
+        .filter_map(|(t, on)| on.then_some(t))
+        .collect()
+    }
+}
+
+impl_slice_list!(TagList, Tag, |self| &self.items[..usize::from(self.len)]);
+
+impl From<Vec<Tag>> for TagList {
+    fn from(vec: Vec<Tag>) -> Self {
+        vec.into_iter().collect()
+    }
+}
+
+impl FromIterator<Tag> for TagList {
+    fn from_iter<T: IntoIterator<Item = Tag>>(iter: T) -> Self {
+        let mut list = Self::default();
+        iter.into_iter().for_each(|t| list.push(t));
+        list
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Status {
     #[default]
     All,
@@ -124,25 +297,17 @@ impl Status {
     }
 
     pub(super) fn next(self, directory: bool) -> Self {
-        if directory {
-            return match self {
-                Self::All => Self::Compatible,
-                Self::Compatible => Self::Incompatible,
-                _ => Self::All,
-            };
-        }
-        match self {
-            Self::All => Self::Enabled,
-            Self::Enabled => Self::Running,
-            Self::Running => Self::Granted,
-            Self::Granted => Self::Disabled,
-            Self::Disabled => Self::Unverified,
-            Self::Unverified | Self::Compatible | Self::Incompatible => Self::All,
-        }
+        use Status::*;
+        let seq: &[Self] = if directory {
+            &[All, Compatible, Incompatible]
+        } else {
+            &[All, Enabled, Running, Granted, Disabled, Unverified]
+        };
+        cycle(seq, self)
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct Filters {
     pub tag: Tag,
     pub status: Status,
@@ -157,26 +322,60 @@ pub(super) enum Grant {
 }
 
 impl Grant {
+    #[inline]
     pub(super) fn granted(self) -> bool {
         matches!(self, Self::User | Self::Delegated)
+    }
+}
+
+#[derive(Clone, Default, Eq)]
+pub(super) struct PermList {
+    items: Arc<[(Capability, Grant)]>,
+    granted: bool,
+}
+
+impl PermList {
+    #[inline]
+    pub(super) fn any_granted(&self) -> bool {
+        self.granted
+    }
+}
+
+impl_slice_list!(PermList, (Capability, Grant), |self| &self.items);
+
+impl From<Vec<(Capability, Grant)>> for PermList {
+    fn from(vec: Vec<(Capability, Grant)>) -> Self {
+        let granted = vec.iter().any(|(_, g)| g.granted());
+        Self {
+            items: vec.into(),
+            granted,
+        }
+    }
+}
+
+impl FromIterator<(Capability, Grant)> for PermList {
+    fn from_iter<T: IntoIterator<Item = (Capability, Grant)>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Live(Registration),
-    Selection(String),
-    Listing(String),
+    Selection(SharedString),
+    Listing(SharedString),
 }
 
 impl Target {
+    #[inline]
     pub(super) fn id(&self) -> &str {
         match self {
             Self::Live(owner) => owner.id(),
-            Self::Selection(id) | Self::Listing(id) => id,
+            Self::Selection(id) | Self::Listing(id) => id.as_ref(),
         }
     }
 
+    #[inline]
     pub(super) fn registration(&self) -> Option<&Registration> {
         match self {
             Self::Live(owner) => Some(owner),
@@ -188,25 +387,27 @@ impl Target {
 #[derive(Clone)]
 pub(super) struct Item {
     pub owner: Target,
-    pub detail: Option<String>,
+    pub detail: Option<SharedString>,
     pub configurable: bool,
-    pub tags: Vec<Tag>,
+    pub tags: TagList,
     pub status: Status,
-    pub permissions: Vec<(Capability, Grant)>,
+    pub permissions: PermList,
 }
 
 impl Item {
+    #[inline]
     pub(super) fn can_disable(&self) -> bool {
         self.owner.registration().is_some()
             && matches!(self.status, Status::Enabled | Status::Running)
     }
 
+    #[inline]
     fn matches(&self, filter: Filters) -> bool {
-        (filter.tag == Tag::All || self.tags.contains(&filter.tag))
+        self.tags.has(filter.tag)
             && match filter.status {
                 Status::All => true,
                 Status::Enabled => self.can_disable(),
-                Status::Granted => self.permissions.iter().any(|(_, grant)| grant.granted()),
+                Status::Granted => self.permissions.any_granted(),
                 status => self.status == status,
             }
     }
@@ -214,7 +415,7 @@ impl Item {
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
-    pub items: Vec<Item>,
+    pub items: Rc<[Item]>,
     pub offers: Vec<Offer>,
     pub directory: Option<Rc<[Item]>>,
     pub examples: bool,
@@ -222,7 +423,7 @@ pub(super) struct Snapshot {
     pub selected: usize,
     mode: ProfileMode,
     empty: bool,
-    revision: Rc<()>,
+    revision: u64,
 }
 
 impl Snapshot {
@@ -259,7 +460,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
     Revoke(Capability),
     Disable,
@@ -347,47 +548,95 @@ pub(in crate::ui) struct PluginStatusBadge {
     pub label: String,
 }
 
-fn sanitize_label(raw: Option<&str>, max_chars: usize) -> Option<String> {
+pub(in crate::ui::plugins) fn sanitize_label(
+    raw: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
     let text = raw?.trim();
-    if text.is_empty()
-        || text.chars().count() > max_chars
-        || text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
-        return None;
+    (!text.is_empty()
+        && text.chars().count() <= max_chars
+        && !has_control_or_bidi(text)
+        && !text.contains(['\r', '\n', '\u{2028}', '\u{2029}']))
+    .then(|| text.to_owned())
+}
+
+fn build_cached_projection(src: &Rc<[Item]>, filters: Filters) -> CachedProjection {
+    let items: Rc<[Item]> = if filters == Filters::default() {
+        src.clone()
+    } else {
+        src.iter()
+            .filter(|it| it.matches(filters))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let mut by_id = HashMap::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        by_id
+            .entry(SharedString::from(item.owner.id().to_owned()))
+            .or_insert(idx);
     }
-    Some(text.to_owned())
+    CachedProjection {
+        items,
+        empty: src.is_empty(),
+        by_id,
+    }
+}
+
+fn cached_projection<K: Eq>(
+    slots: &mut Vec<(K, CachedProjection)>,
+    key: K,
+    build: impl FnOnce() -> CachedProjection,
+) -> &CachedProjection {
+    if let Some(pos) = slots.iter().position(|(k, _)| *k == key) {
+        return &slots[pos].1;
+    }
+    if slots.len() >= MAX_PROJECTION_CACHE {
+        slots.remove(0);
+    }
+    slots.push((key, build()));
+    &slots.last().expect("pushed").1
+}
+
+#[inline]
+fn resolve_selected(
+    proj: &CachedProjection,
+    preferred: Option<&Target>,
+) -> (Rc<[Item]>, bool, usize) {
+    let sel = preferred
+        .and_then(|t| {
+            proj.by_id
+                .get(t.id())
+                .copied()
+                .filter(|&i| proj.items.get(i).is_some_and(|it| &it.owner == t))
+        })
+        .unwrap_or(0);
+    (proj.items.clone(), proj.empty, sel)
 }
 
 fn parse_hex_rgb(raw: &Option<String>, fallback: u32) -> u32 {
-    let Some(text) = raw.as_deref() else {
+    let Some(hex) = raw.as_deref().and_then(|s| s.trim().strip_prefix('#')) else {
         return fallback;
     };
-    let Some(hex) = text.trim().strip_prefix('#') else {
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return fallback;
-    };
-    match hex.len() {
-        6 => u32::from_str_radix(hex, 16).unwrap_or(fallback),
-        8 => u32::from_str_radix(&hex[..6], 16).unwrap_or(fallback),
-        _ => fallback,
     }
-}
-
-fn channel_luminance(byte: u32) -> f64 {
-    let c = f64::from(byte) / 255.0;
-    if c <= 0.03928 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    hex.get(..6)
+        .and_then(|rgb| u32::from_str_radix(rgb, 16).ok())
+        .unwrap_or(fallback)
 }
 
 fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let ch = |byte: u32| {
+        let c = f64::from(byte) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
     let lum = |rgb: u32| {
-        0.2126 * channel_luminance((rgb >> 16) & 0xff)
-            + 0.7152 * channel_luminance((rgb >> 8) & 0xff)
-            + 0.0722 * channel_luminance(rgb & 0xff)
+        0.2126 * ch((rgb >> 16) & 0xff) + 0.7152 * ch((rgb >> 8) & 0xff) + 0.0722 * ch(rgb & 0xff)
     };
     let (la, lb) = (lum(a), lum(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
@@ -397,7 +646,7 @@ fn theme_colors(
     base: crate::ui::kit::Colors,
     spec: &iris_plugin_host::UiThemeSpec,
 ) -> Option<crate::ui::kit::Colors> {
-    let colors = crate::ui::kit::Colors {
+    let c = crate::ui::kit::Colors {
         window: parse_hex_rgb(&spec.window_bg, base.window),
         panel: parse_hex_rgb(&spec.panel, base.panel),
         hover: parse_hex_rgb(&spec.hover, base.hover),
@@ -409,21 +658,25 @@ fn theme_colors(
         faint: parse_hex_rgb(&spec.text_faint, base.faint),
         accent: parse_hex_rgb(&spec.accent, base.accent),
         track: parse_hex_rgb(&spec.timeline_track, base.track),
-        // Never allow a plugin theme to weaken the backdrop scrim.
         scrim: base.scrim,
     };
-    [colors.window, colors.panel, colors.hover, colors.selected]
+    [c.window, c.panel, c.hover, c.selected]
         .into_iter()
         .all(|bg| {
-            contrast_ratio(colors.text, bg) >= 4.5
-                && contrast_ratio(colors.muted, bg) >= 3.0
-                && contrast_ratio(colors.accent, bg) >= 3.0
+            contrast_ratio(c.text, bg) >= 4.5
+                && contrast_ratio(c.muted, bg) >= 3.0
+                && contrast_ratio(c.accent, bg) >= 3.0
         })
-        .then_some(colors)
+        .then_some(c)
 }
 
 pub(in crate::ui) fn plugins_dir(profile_root: &std::path::Path) -> std::path::PathBuf {
     profile_root.join("plugins")
+}
+
+#[inline]
+fn owner_ptr(owner: &Registration) -> usize {
+    owner.id().as_ptr() as usize
 }
 
 impl PluginCenter {
@@ -432,8 +685,6 @@ impl PluginCenter {
         Self::with_trust(mode, iris_plugin_host::catalog::LocalTrust::default())
     }
 
-    /// Only the owner of this profile can supply independently provisioned
-    /// release decisions. A limited profile never receives a normal trust set.
     pub(in crate::ui) fn with_trust(
         mode: ProfileMode,
         trust: iris_plugin_host::catalog::LocalTrust,
@@ -454,14 +705,130 @@ impl PluginCenter {
             next_window_id: 0,
             #[cfg(any(test, feature = "devtools"))]
             examples: None,
-            revision: Rc::new(()),
+            revision: next_revision(),
+            cache: RefCell::new(CenterCache::default()),
         }
     }
 
+    fn sync_cache(&self) {
+        let rev = self.revision;
+        let trust_sig = self.installed.trust_signature();
+        let mut cache = self.cache.borrow_mut();
+        let sessions_same = cache.revision == rev
+            && cache.session_ids.len() == self.sessions.len()
+            && cache
+                .session_ids
+                .iter()
+                .zip(&self.sessions)
+                .all(|(id, s)| id.belongs_to(s));
+
+        if !sessions_same {
+            if cache.revision != rev {
+                cache.owners_by_id = self
+                    .index
+                    .declarations()
+                    .map(|(o, _)| (inventory::lower_key(o.id()).into_owned(), o.clone()))
+                    .collect();
+            }
+            cache.revision = rev;
+            cache.session_ids = self.sessions.iter().map(Session::identity).collect();
+            cache.sessions_by_owner.clear();
+            let mut unmatched: Vec<usize> = (0..self.sessions.len()).collect();
+            for (owner, _) in self.index.declarations() {
+                if unmatched.is_empty() {
+                    break;
+                }
+                let mut owned = Vec::new();
+                unmatched.retain(|&idx| {
+                    let hit = self.sessions[idx].registered_for(owner);
+                    if hit {
+                        owned.push(idx);
+                    }
+                    !hit
+                });
+                if !owned.is_empty() {
+                    cache
+                        .sessions_by_owner
+                        .insert(owner_ptr(owner), (owner.clone(), owned));
+                }
+            }
+        }
+
+        let mut live_sig = 0xcbf2_9ce4_8422_2325_u64 ^ (self.sessions.len() as u64);
+        for (&ptr, (owner, indices)) in &cache.sessions_by_owner {
+            let perms = self
+                .index
+                .get(owner)
+                .map_or(&[][..], |m| m.permissions.as_slice());
+            let mut flags = 0u64;
+            for &idx in indices {
+                let s = &self.sessions[idx];
+                if s.is_enabled(owner) {
+                    flags |= 1 | (u64::from(s.is_active()) << 1);
+                    for &cap in perms {
+                        let bit = u64::from(capability_bit(cap));
+                        if s.allows(owner, cap) {
+                            flags |= bit << 4;
+                        } else if s.has_grant(owner, cap) {
+                            flags |= bit << 36;
+                        }
+                    }
+                }
+                live_sig = (live_sig ^ ((idx as u64) << 4)).wrapping_mul(0x0100_0000_01b3);
+            }
+            live_sig = (live_sig ^ (ptr as u64) ^ flags).wrapping_mul(0x0100_0000_01b3);
+        }
+
+        if !sessions_same || cache.live_sig != live_sig || cache.trust_sig != trust_sig {
+            cache.live_sig = live_sig;
+            cache.trust_sig = trust_sig;
+            cache.all_items = None;
+            cache.catalog_projections.clear();
+        }
+    }
+
+    fn owner_live_state(
+        &self,
+        owner: &Registration,
+        permissions: &[Capability],
+        cache: &CenterCache,
+    ) -> OwnerLiveState {
+        let mut out = OwnerLiveState {
+            status: Status::Disabled,
+            ..Default::default()
+        };
+        let Some((_, indices)) = cache.sessions_by_owner.get(&owner_ptr(owner)) else {
+            return out;
+        };
+        for &idx in indices {
+            let session = &self.sessions[idx];
+            if !session.is_enabled(owner) {
+                continue;
+            }
+            out.enabled_sessions += 1;
+            if session.is_active() {
+                out.status = Status::Running;
+            } else if out.status == Status::Disabled {
+                out.status = Status::Enabled;
+            }
+            for &cap in permissions {
+                let bit = capability_bit(cap);
+                if (out.user_mask & bit) != 0 {
+                    continue;
+                }
+                if session.allows(owner, cap) {
+                    out.user_mask |= bit;
+                    out.any_mask |= bit;
+                } else if (out.any_mask & bit) == 0 && session.has_grant(owner, cap) {
+                    out.any_mask |= bit;
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn has_active_playback(&self) -> bool {
-        self.playback
-            .as_ref()
-            .is_some_and(|bridge| !bridge.is_empty())
+        self.playback.as_ref().is_some_and(|b| !b.is_empty())
     }
 
     #[cfg(test)]
@@ -475,16 +842,13 @@ impl PluginCenter {
     pub(super) fn playback_mut(
         &mut self,
     ) -> Result<&mut super::playback::PlaybackBridge, iris_plugin_host::highlights::ErrorCode> {
-        if self.mode != ProfileMode::Normal {
-            return Err(iris_plugin_host::highlights::ErrorCode::Denied);
-        }
-        Ok(self
-            .playback
-            .get_or_insert_with(super::playback::PlaybackBridge::default))
+        (self.mode == ProfileMode::Normal)
+            .then(|| self.playback.get_or_insert_with(Default::default))
+            .ok_or(iris_plugin_host::highlights::ErrorCode::Denied)
     }
 
     pub(super) fn has_active_models(&self) -> bool {
-        self.models.as_ref().is_some_and(|queue| !queue.is_empty())
+        self.models.as_ref().is_some_and(|q| !q.is_empty())
     }
 
     #[cfg(test)]
@@ -503,22 +867,20 @@ impl PluginCenter {
                 payload_budget,
             )?);
         }
-        self.models
-            .as_mut()
-            .ok_or(iris_plugin_host::jobs::Error::Denied)
+        Ok(self.models.as_mut().expect("initialized"))
     }
 
     pub(super) fn retire_owner_services(&mut self, owner: &Registration) {
         self.runner.revoke_plugin(owner.id());
-        if let Some(bridge) = self.playback.as_mut() {
-            bridge.stop_owner(owner);
-            if bridge.is_empty() {
+        if let Some(b) = self.playback.as_mut() {
+            b.stop_owner(owner);
+            if b.is_empty() {
                 self.playback = None;
             }
         }
-        if let Some(queue) = self.models.as_mut() {
-            queue.uninstall(owner);
-            if queue.is_empty() {
+        if let Some(q) = self.models.as_mut() {
+            q.uninstall(owner);
+            if q.is_empty() {
                 self.models = None;
             }
         }
@@ -534,16 +896,15 @@ impl PluginCenter {
         if self.mode != ProfileMode::Normal {
             return;
         }
-        if let Some(bridge) = self.playback.as_mut() {
-            bridge.observe_player(&self.index, player, load, seeked, None);
-            if bridge.is_empty() {
+        if let Some(b) = self.playback.as_mut() {
+            b.observe_player(&self.index, player, load, seeked, None);
+            if b.is_empty() {
                 self.playback = None;
             }
         }
-        if let Some(queue) = self.models.as_mut() {
-            let pressure = super::jobs::pressure(&[player], interacting);
-            queue.note_pressure(pressure);
-            if queue.is_empty() {
+        if let Some(q) = self.models.as_mut() {
+            q.note_pressure(super::jobs::pressure(&[player], interacting));
+            if q.is_empty() {
                 self.models = None;
             }
         }
@@ -567,8 +928,6 @@ impl PluginCenter {
         .then(|| read(&self.index, &self.sessions))
     }
 
-    /// Route external install, session and grant changes through the same edit
-    /// boundary, then notify observers. No panel may reuse the previous revision.
     pub(in crate::ui) fn edit<R>(
         &mut self,
         change: impl FnOnce(&mut ManifestIndex, &mut Vec<Session>) -> R,
@@ -577,39 +936,57 @@ impl PluginCenter {
             return None;
         }
         if self.inspect(|_, _| ()).is_none() {
-            let retired = self
+            for owner in self
                 .installed
-                .retire_untrusted(&mut self.index, &mut self.sessions);
-            for owner in &retired {
-                self.retire_owner_services(owner);
+                .retire_untrusted(&mut self.index, &mut self.sessions)
+            {
+                self.retire_owner_services(&owner);
             }
         }
-        self.revision = Rc::new(());
+        self.revision = next_revision();
         Some(change(&mut self.index, &mut self.sessions))
     }
 
-    fn status(&self, owner: &Registration) -> Status {
-        let mut status = Status::Disabled;
-        for session in self.sessions.iter().filter(|s| s.is_enabled(owner)) {
-            if session.is_active() {
-                return Status::Running;
-            }
-            status = Status::Enabled;
-        }
-        status
+    pub(super) fn status(&self, owner: &Registration) -> Status {
+        self.sync_cache();
+        self.owner_live_state(owner, &[], &self.cache.borrow())
+            .status
     }
 
-    fn grant(&self, owner: &Registration, capability: Capability) -> Grant {
-        let mut state = Grant::None;
-        for session in &self.sessions {
-            if session.allows(owner, capability) {
-                return Grant::User;
-            }
-            if session.has_grant(owner, capability) {
-                state = Grant::Delegated;
-            }
+    pub(super) fn grant(&self, owner: &Registration, capability: Capability) -> Grant {
+        self.sync_cache();
+        self.owner_live_state(owner, &[capability], &self.cache.borrow())
+            .grant_for(capability)
+    }
+
+    fn build_live_item(
+        &self,
+        owner: &Registration,
+        manifest: &Manifest,
+        cache: &CenterCache,
+    ) -> Option<Item> {
+        let (authorized, registered, detail) = self.installed.owner_state(owner);
+        if !authorized {
+            return None;
         }
-        state
+        let live = self.owner_live_state(owner, &manifest.permissions, cache);
+        let configurable = manifest.entry.is_none()
+            && (manifest.workbench.is_some()
+                || manifest.preset.is_some()
+                || manifest.theme.is_some())
+            && self.configured_with_state(owner, registered, authorized);
+        Some(Item {
+            owner: Target::Live(owner.clone()),
+            detail,
+            configurable,
+            tags: TagList::from_manifest(manifest),
+            status: live.status,
+            permissions: manifest
+                .permissions
+                .iter()
+                .map(|&c| (c, live.grant_for(c)))
+                .collect(),
+        })
     }
 
     pub(super) fn snapshot(
@@ -639,7 +1016,7 @@ impl PluginCenter {
             window
         };
         let mut result = Snapshot {
-            items: Vec::new(),
+            items: Rc::default(),
             offers: Vec::new(),
             directory: None,
             examples: self.is_example_center(),
@@ -647,88 +1024,70 @@ impl PluginCenter {
             selected: 0,
             mode,
             empty: true,
-            revision: self.revision.clone(),
+            revision: self.revision,
         };
         if mode != ProfileMode::Normal {
             return result;
         }
         if let Some(entries) = directory {
-            result.empty = entries.is_empty();
-            result
-                .items
-                .extend(entries.iter().filter(|item| item.matches(filters)).cloned());
+            let mut cache = self.cache.borrow_mut();
+            cache
+                .directory_projections
+                .retain(|((w, _), _)| w.strong_count() > 0);
+            let pos = cache.directory_projections.iter().position(|((w, f), _)| {
+                *f == filters && w.upgrade().is_some_and(|s| Rc::ptr_eq(&s, &entries))
+            });
+            let proj = if let Some(i) = pos {
+                &cache.directory_projections[i].1
+            } else {
+                if cache.directory_projections.len() >= MAX_PROJECTION_CACHE {
+                    cache.directory_projections.remove(0);
+                }
+                cache.directory_projections.push((
+                    (Rc::downgrade(&entries), filters),
+                    build_cached_projection(&entries, filters),
+                ));
+                &cache.directory_projections.last().expect("pushed").1
+            };
+            (result.items, result.empty, result.selected) = resolve_selected(proj, preferred);
             result.directory = Some(entries);
-            result.selected = result
-                .items
-                .iter()
-                .position(|item| preferred == Some(&item.owner))
-                .unwrap_or(0);
             return result;
         }
-        for (owner, manifest) in self.index.declarations() {
-            if !self.installed.authorized(owner) {
-                continue;
+
+        self.sync_cache();
+        let all_items = {
+            let cache = self.cache.borrow();
+            if let Some((_, proj)) = cache
+                .catalog_projections
+                .iter()
+                .find(|(f, _)| *f == filters)
+            {
+                (result.items, result.empty, result.selected) = resolve_selected(proj, preferred);
+                drop(cache);
+                result.offers = self.offers(&result);
+                return result;
             }
-            result.empty = false;
-            let tags = [
-                (Tag::Workspace, manifest.workbench.is_some()),
-                (Tag::Preset, manifest.preset.is_some()),
-                (Tag::Theme, manifest.theme.is_some()),
-                (
-                    Tag::Viewer,
-                    manifest.supports_content()
-                        || iris_plugin_host::manifest::supports_viewer(manifest),
-                ),
-                (Tag::Command, !manifest.commands.is_empty()),
-                (
-                    Tag::Source,
-                    !manifest.sources.is_empty() || manifest.source_provider.is_some(),
-                ),
-                (
-                    Tag::Panel,
-                    !manifest.dock_panels.is_empty()
-                        || manifest.permissions.iter().any(|cap| {
-                            matches!(
-                                cap,
-                                Capability::UiSidebar | Capability::UiToolbar | Capability::UiModal
-                            )
-                        }),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(tag, present)| present.then_some(tag))
-            .collect();
-            let item = Item {
-                owner: Target::Live(owner.clone()),
-                detail: self.installed.detail(owner),
-                configurable: manifest.entry.is_none()
-                    && (manifest.workbench.is_some()
-                        || manifest.preset.is_some()
-                        || manifest.theme.is_some())
-                    && self.configured(owner),
-                tags,
-                status: self.status(owner),
-                permissions: manifest
-                    .permissions
-                    .iter()
-                    .map(|&cap| (cap, self.grant(owner, cap)))
-                    .collect(),
+            cache.all_items.clone()
+        };
+        let all_items = all_items.unwrap_or_else(|| {
+            let mut all: Vec<Item> = {
+                let cache = self.cache.borrow();
+                self.index
+                    .declarations()
+                    .filter_map(|(o, m)| self.build_live_item(o, m, &cache))
+                    .collect()
             };
-            if item.matches(filters) {
-                result.items.push(item);
-            }
-        }
-        for row in self.installed.unverified() {
-            result.empty = false;
-            if row.matches(filters) {
-                result.items.push(row);
-            }
-        }
-        result.selected = result
-            .items
-            .iter()
-            .position(|item| preferred == Some(&item.owner))
-            .unwrap_or(0);
+            all.extend(self.installed.unverified());
+            let rc: Rc<[Item]> = all.into();
+            self.cache.borrow_mut().all_items = Some(rc.clone());
+            rc
+        });
+        let mut cache = self.cache.borrow_mut();
+        let proj = cached_projection(&mut cache.catalog_projections, filters, || {
+            build_cached_projection(&all_items, filters)
+        });
+        (result.items, result.empty, result.selected) = resolve_selected(proj, preferred);
+        drop(cache);
         result.offers = self.offers(&result);
         result
     }
@@ -743,56 +1102,45 @@ impl PluginCenter {
             return false;
         }
         if mode != ProfileMode::Normal {
-            // Never let an observer reveal changes in another profile.
             return snapshot.items.is_empty();
         }
-        Rc::ptr_eq(&snapshot.revision, &self.revision)
-            && snapshot.page().all(|i| {
-                let item = &snapshot.items[i];
-                let Some(owner) = item.owner.registration() else {
-                    return true;
-                };
-                let shows_grants =
-                    i == snapshot.selected || snapshot.filters.status == Status::Granted;
-                self.index.get(owner).is_some()
-                    && self.installed.authorized(owner)
-                    && item.status == self.status(owner)
-                    && (!shows_grants
-                        || item
-                            .permissions
-                            .iter()
-                            .all(|&(cap, grant)| self.grant(owner, cap) == grant))
-            })
+        if snapshot.revision != self.revision {
+            return false;
+        }
+        self.sync_cache();
+        let cache = self.cache.borrow();
+        let check_item = |i: usize, item: &Item| {
+            let Some(owner) = item.owner.registration() else {
+                return true;
+            };
+            let Some(manifest) = self
+                .index
+                .get(owner)
+                .filter(|_| self.installed.authorized(owner))
+            else {
+                return false;
+            };
+            let live = self.owner_live_state(owner, &manifest.permissions, &cache);
+            let shows_grants = i == snapshot.selected || snapshot.filters.status == Status::Granted;
+            item.status == live.status
+                && (!shows_grants
+                    || item
+                        .permissions
+                        .iter()
+                        .all(|&(c, g)| live.grant_for(c) == g))
+        };
+        if snapshot.filters.status != Status::All {
+            snapshot
+                .items
+                .iter()
+                .enumerate()
+                .all(|(i, item)| check_item(i, item))
+        } else {
+            snapshot.page().all(|i| check_item(i, &snapshot.items[i]))
+        }
     }
 
-    pub(super) fn apply(
-        &mut self,
-        window: ProfileMode,
-        snapshot: &Snapshot,
-        change: Change,
-    ) -> bool {
-        let Some(item) = snapshot.current() else {
-            return false;
-        };
-        let Some(owner) = item.owner.registration() else {
-            return false;
-        };
-        if window != ProfileMode::Normal
-            || self.mode != ProfileMode::Normal
-            || snapshot.directory.is_some()
-            || !self.current(window, snapshot)
-            || !item.can_disable()
-        {
-            return false;
-        }
-        if let Change::Revoke(capability) = change
-            && !item
-                .permissions
-                .iter()
-                .any(|&(cap, grant)| cap == capability && grant.granted())
-        {
-            return false;
-        }
+    fn mutate_owner_sessions(&mut self, owner: &Registration, change: Change) -> bool {
         let applied = self
             .edit(|_, sessions| {
                 for session in sessions.iter_mut().filter(|s| s.is_enabled(owner)) {
@@ -809,34 +1157,61 @@ impl PluginCenter {
         applied
     }
 
-    fn format_item_diagnostics(&self, item: &Item, english: bool) -> String {
+    pub(super) fn apply(
+        &mut self,
+        window: ProfileMode,
+        snapshot: &Snapshot,
+        change: Change,
+    ) -> bool {
+        let Some(item) = snapshot.current() else {
+            return false;
+        };
+        let Some(owner) = item.owner.registration().cloned() else {
+            return false;
+        };
+        if window != ProfileMode::Normal
+            || self.mode != ProfileMode::Normal
+            || snapshot.directory.is_some()
+            || !self.current(window, snapshot)
+            || !item.can_disable()
+        {
+            return false;
+        }
+        if let Change::Revoke(cap) = change
+            && !item
+                .permissions
+                .iter()
+                .any(|&(c, g)| c == cap && g.granted())
+        {
+            return false;
+        }
+        self.mutate_owner_sessions(&owner, change)
+    }
+
+    fn format_item_diagnostics(&self, item: &Item, sessions: usize, english: bool) -> String {
         use std::fmt::Write;
         let l = |zh, en| if english { en } else { zh };
         let sep = l("、", ", ");
-        let meta = super::presentation::DetailMeta::parse(item.detail.as_deref());
-        let tags: Vec<_> = item
-            .tags
-            .iter()
-            .map(|tag| tag.label_bilingual(english))
-            .collect();
-        let sessions = item.owner.registration().map_or(0, |owner| {
-            self.sessions.iter().filter(|s| s.is_enabled(owner)).count()
-        });
-        let mut out = String::new();
-        let _ = writeln!(out, "ID: {}", item.owner.id());
-        if let Some(version) = meta.version {
-            let _ = writeln!(out, "{}: {version}", l("版本", "Version"));
+        let meta = DetailMeta::parse(item.detail.as_deref());
+        let mut out = format!("ID: {}\n", item.owner.id());
+        if let Some(v) = meta.version {
+            let _ = writeln!(out, "{}: {v}", l("版本", "Version"));
         }
         if let Some(api) = meta.api {
             let _ = writeln!(out, "API: {api}");
         }
         let _ = writeln!(
             out,
-            "{}: {}",
+            "{}: {}\n{}: {sessions}",
             l("状态", "Status"),
-            item.status.label_bilingual(english)
+            item.status.label_bilingual(english),
+            l("活动会话", "Active sessions")
         );
-        let _ = writeln!(out, "{}: {sessions}", l("活动会话", "Active sessions"));
+        let tags: Vec<_> = item
+            .tags
+            .iter()
+            .map(|t| t.label_bilingual(english))
+            .collect();
         if !tags.is_empty() {
             let _ = writeln!(out, "{}: {}", l("类别", "Kinds"), tags.join(sep));
         }
@@ -846,7 +1221,7 @@ impl PluginCenter {
             (meta.revoked, l("已撤销", "revoked")),
         ]
         .into_iter()
-        .filter_map(|(on, label)| on.then_some(label))
+        .filter_map(|(on, s)| on.then_some(s))
         .collect();
         if !flags.is_empty() {
             let _ = writeln!(out, "{}: {}", l("标记", "Flags"), flags.join(sep));
@@ -861,24 +1236,25 @@ impl PluginCenter {
             item.permissions.len()
         );
         for &(cap, grant) in &item.permissions {
-            let label = super::presentation::permission_label(cap, english);
-            let grant_label = match grant {
+            let g = match grant {
                 Grant::User => l("已授权（用户）", "granted (user)"),
                 Grant::Delegated => l("已授权（委托）", "granted (delegated)"),
                 Grant::Hint => l("提示", "hint"),
                 Grant::None => l("未授权", "not granted"),
             };
-            let _ = writeln!(out, "  - {label} [{grant_label}]");
+            let _ = writeln!(out, "  - {} [{g}]", permission_label(cap, english));
         }
-        let _ = write!(
-            out,
-            "{}",
-            l(
-                "此构建不收集运行时配额或插件日志历史。",
-                "Runtime quota and plugin log history are not collected in this build.",
-            )
-        );
+        out.push_str(l(
+            "此构建不收集运行时配额或插件日志历史。",
+            "Runtime quota and plugin log history are not collected in this build.",
+        ));
         out
+    }
+
+    fn enabled_session_count(&self, item: &Item, cache: &CenterCache) -> usize {
+        item.owner.registration().map_or(0, |owner| {
+            self.owner_live_state(owner, &[], cache).enabled_sessions
+        })
     }
 
     pub(in crate::ui) fn summaries(
@@ -887,12 +1263,14 @@ impl PluginCenter {
         english: bool,
     ) -> Vec<PluginSummary> {
         let snapshot = self.project(window, Filters::default(), None, None);
+        self.sync_cache();
+        let cache = self.cache.borrow();
         let example = self.is_example_center();
         snapshot
             .items
             .iter()
             .map(|item| {
-                let meta = super::presentation::DetailMeta::parse(item.detail.as_deref());
+                let meta = DetailMeta::parse(item.detail.as_deref());
                 let can_disable = item.can_disable();
                 let can_uninstall = !example
                     && match &item.owner {
@@ -907,12 +1285,12 @@ impl PluginCenter {
                         let granted = grant.granted();
                         PluginPermissionSummary {
                             capability,
-                            capability_id: super::presentation::capability_id(capability),
-                            label_zh: super::presentation::permission_label(capability, false),
-                            label_en: super::presentation::permission_label(capability, true),
+                            capability_id: capability_id(capability),
+                            label_zh: permission_label(capability, false),
+                            label_en: permission_label(capability, true),
                             granted,
                             revocable: can_disable && granted,
-                            sensitive: super::presentation::is_sensitive_capability(capability),
+                            sensitive: is_sensitive_capability(capability),
                             outbound: super::consent::is_outbound(capability),
                         }
                     })
@@ -935,10 +1313,14 @@ impl PluginCenter {
                     tags: item
                         .tags
                         .iter()
-                        .map(|tag| tag.label_bilingual(english))
+                        .map(|t| t.label_bilingual(english))
                         .collect(),
                     permissions,
-                    diagnostics: self.format_item_diagnostics(item, english),
+                    diagnostics: self.format_item_diagnostics(
+                        item,
+                        self.enabled_session_count(item, &cache),
+                        english,
+                    ),
                 }
             })
             .collect()
@@ -949,30 +1331,37 @@ impl PluginCenter {
         window: ProfileMode,
     ) -> Vec<PermissionAuditGroup> {
         let snapshot = self.project(window, Filters::default(), None, None);
-        let mut groups: std::collections::BTreeMap<&'static str, PermissionAuditGroup> =
-            std::collections::BTreeMap::new();
-        for item in &snapshot.items {
+        let mut groups: BTreeMap<&'static str, PermissionAuditGroup> = BTreeMap::new();
+        for item in snapshot.items.iter() {
             let enabled = item.can_disable();
             let plugin_id = item.owner.id();
             for &(capability, grant) in &item.permissions {
-                let id = super::presentation::capability_id(capability);
-                let group = groups.entry(id).or_insert_with(|| PermissionAuditGroup {
-                    capability,
-                    capability_id: id,
-                    label_zh: super::presentation::permission_label(capability, false),
-                    label_en: super::presentation::permission_label(capability, true),
-                    sensitive: super::presentation::is_sensitive_capability(capability),
-                    outbound: super::consent::is_outbound(capability),
-                    entries: Vec::new(),
-                });
-                group.entries.push(PermissionAuditEntry {
-                    plugin_id: plugin_id.to_owned(),
-                    enabled,
-                    granted: grant.granted(),
-                });
+                let id = capability_id(capability);
+                groups
+                    .entry(id)
+                    .or_insert_with(|| PermissionAuditGroup {
+                        capability,
+                        capability_id: id,
+                        label_zh: permission_label(capability, false),
+                        label_en: permission_label(capability, true),
+                        sensitive: is_sensitive_capability(capability),
+                        outbound: super::consent::is_outbound(capability),
+                        entries: Vec::new(),
+                    })
+                    .entries
+                    .push(PermissionAuditEntry {
+                        plugin_id: plugin_id.to_owned(),
+                        enabled,
+                        granted: grant.granted(),
+                    });
             }
         }
-        groups.into_values().collect()
+        let mut result: Vec<_> = groups.into_values().collect();
+        for g in &mut result {
+            g.entries.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        }
+        result.sort_by_key(|g| (!g.outbound, !g.sensitive, g.capability_id));
+        result
     }
 
     pub(in crate::ui) fn format_plugin_diagnostics(
@@ -981,38 +1370,48 @@ impl PluginCenter {
         plugin_id: &str,
         english: bool,
     ) -> Option<String> {
-        let snapshot = self.project(window, Filters::default(), None, None);
-        let item = snapshot
-            .items
-            .iter()
-            .find(|item| item.owner.id() == plugin_id)?;
-        Some(self.format_item_diagnostics(item, english))
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return None;
+        }
+        self.sync_cache();
+        let cache = self.cache.borrow();
+        if let Some(owner) = cache
+            .owners_by_id
+            .get(inventory::lower_key(plugin_id).as_ref())
+            .filter(|o| o.id() == plugin_id)
+            && let Some(manifest) = self.index.get(owner)
+            && let Some(item) = self.build_live_item(owner, manifest, &cache)
+        {
+            return Some(self.format_item_diagnostics(
+                &item,
+                self.enabled_session_count(&item, &cache),
+                english,
+            ));
+        }
+        Some(self.format_item_diagnostics(&self.installed.unverified_item(plugin_id)?, 0, english))
     }
 
     pub(in crate::ui) fn bundled_summaries(&self, english: bool) -> Vec<BundledPluginSummary> {
-        let Ok(inventory) =
-            iris_plugin_host::catalog::bundled::Bundled::embedded(ProfileMode::Normal)
+        let Ok(inv) = iris_plugin_host::catalog::bundled::Bundled::embedded(ProfileMode::Normal)
         else {
             return Vec::new();
         };
-        inventory
-            .packages()
+        inv.packages()
             .iter()
             .map(|package| {
-                let manifest = package.manifest();
-                let (state, _) = self.bundled_status(package);
+                let m = package.manifest();
                 let summary = if english {
                     format!(
                         "Bundled · API {}",
-                        manifest.api_version.as_deref().unwrap_or("unspecified")
+                        m.api_version.as_deref().unwrap_or("unspecified")
                     )
                 } else {
-                    state
+                    self.bundled_status(package).0
                 };
                 BundledPluginSummary {
-                    id: manifest.id.clone(),
-                    name: manifest.name.clone(),
-                    version: manifest.version.clone(),
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    version: m.version.clone(),
                     summary,
                     installed: self.has_installed_bundle(package),
                 }
@@ -1020,17 +1419,36 @@ impl PluginCenter {
             .collect()
     }
 
+    fn authorized_owner_by_id(&self, plugin_id: &str) -> Option<Registration> {
+        self.sync_cache();
+        self.cache
+            .borrow()
+            .owners_by_id
+            .get(inventory::lower_key(plugin_id).as_ref())
+            .filter(|o| o.id() == plugin_id && self.installed.authorized(o))
+            .cloned()
+    }
+
     fn apply_for_plugin(&mut self, window: ProfileMode, plugin_id: &str, change: Change) -> bool {
-        let mut snapshot = self.project(window, Filters::default(), None, None);
-        let Some(index) = snapshot
-            .items
-            .iter()
-            .position(|item| item.owner.id() == plugin_id)
-        else {
+        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
+            return false;
+        }
+        let Some(owner) = self.authorized_owner_by_id(plugin_id) else {
             return false;
         };
-        snapshot.selected = index;
-        self.apply(window, &snapshot, change)
+        if !matches!(self.status(&owner), Status::Enabled | Status::Running) {
+            return false;
+        }
+        if let Change::Revoke(cap) = change
+            && (!self
+                .index
+                .get(&owner)
+                .is_some_and(|m| m.permissions.contains(&cap))
+                || !self.grant(&owner, cap).granted())
+        {
+            return false;
+        }
+        self.mutate_owner_sessions(&owner, change)
     }
 
     pub(in crate::ui) fn disable_plugin(&mut self, window: ProfileMode, plugin_id: &str) -> bool {
@@ -1076,59 +1494,67 @@ impl PluginCenter {
         theme_id: &str,
         base: crate::ui::kit::Colors,
     ) -> Option<crate::ui::kit::Colors> {
-        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
-            return None;
-        }
-        let plugin_id = theme_id.strip_prefix("plugin:")?;
-        let (_, manifest) = self
-            .index
-            .declarations()
-            .find(|(owner, _)| owner.id() == plugin_id && self.installed.authorized(owner))?;
-        theme_colors(base, manifest.theme.as_ref()?)
+        (window == ProfileMode::Normal && self.mode == ProfileMode::Normal)
+            .then(|| self.authorized_owner_by_id(theme_id.strip_prefix("plugin:")?))
+            .flatten()
+            .and_then(|owner| theme_colors(base, self.index.get(&owner)?.theme.as_ref()?))
     }
 
-    pub(in crate::ui) fn toolbar_items(&self, window: ProfileMode) -> Vec<PluginToolbarItem> {
+    fn granted_manifests_with(
+        &self,
+        window: ProfileMode,
+        capability: Capability,
+    ) -> Vec<(Registration, &Manifest)> {
         if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
             return Vec::new();
         }
-        let mut items = Vec::new();
-        for (owner, manifest) in self.index.declarations() {
-            if !self.installed.authorized(owner)
-                || self.status(owner) == Status::Disabled
-                || !self.grant(owner, Capability::UiToolbar).granted()
-            {
-                continue;
-            }
-            for command in &manifest.commands {
-                if let Some(label) = sanitize_label(Some(command.title.as_str()), 32) {
-                    items.push(PluginToolbarItem {
-                        plugin_id: owner.id().to_owned(),
-                        command_id: command.id.clone(),
-                        label,
-                    });
-                }
-            }
-        }
+        self.sync_cache();
+        let cache = self.cache.borrow();
+        cache
+            .sessions_by_owner
+            .values()
+            .filter_map(|(owner, _)| {
+                let manifest = self
+                    .index
+                    .get(owner)
+                    .filter(|_| self.installed.authorized(owner))?;
+                let live = self.owner_live_state(owner, &[capability], &cache);
+                (live.status != Status::Disabled && live.any_mask != 0)
+                    .then(|| (owner.clone(), manifest))
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn toolbar_items(&self, window: ProfileMode) -> Vec<PluginToolbarItem> {
+        let mut items: Vec<_> = self
+            .granted_manifests_with(window, Capability::UiToolbar)
+            .into_iter()
+            .flat_map(|(owner, m)| {
+                let pid = owner.id().to_owned();
+                m.commands.iter().filter_map(move |cmd| {
+                    Some(PluginToolbarItem {
+                        plugin_id: pid.clone(),
+                        command_id: cmd.id.clone(),
+                        label: sanitize_label(Some(&cmd.title), 32)?,
+                    })
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| (&a.plugin_id, &a.command_id).cmp(&(&b.plugin_id, &b.command_id)));
         items
     }
 
     pub(in crate::ui) fn status_badges(&self, window: ProfileMode) -> Vec<PluginStatusBadge> {
-        if window != ProfileMode::Normal || self.mode != ProfileMode::Normal {
-            return Vec::new();
-        }
-        self.index
-            .declarations()
-            .filter(|(owner, _)| {
-                self.installed.authorized(owner)
-                    && self.status(owner) != Status::Disabled
-                    && self.grant(owner, Capability::UiStatus).granted()
-            })
-            .map(|(owner, manifest)| PluginStatusBadge {
+        let mut badges: Vec<_> = self
+            .granted_manifests_with(window, Capability::UiStatus)
+            .into_iter()
+            .map(|(owner, m)| PluginStatusBadge {
                 plugin_id: owner.id().to_owned(),
-                label: sanitize_label(Some(manifest.name.as_str()), 24)
-                    .unwrap_or_else(|| owner.id().to_owned()),
+                label: sanitize_label(Some(&m.name), 24).unwrap_or_else(|| owner.id().to_owned()),
             })
-            .collect()
+            .collect();
+        badges.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        badges
     }
 }
 

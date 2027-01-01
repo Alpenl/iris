@@ -21,8 +21,6 @@ use iris_base::rt::{CancelCallbackRegistration, CancelToken};
 use std::{sync::Arc, time::Instant};
 use worker::{Input, Open};
 
-// Only the trusted installation service can supply this application global.
-// No default installation, executable search or process startup at launch.
 impl gpui::Global for PdfEngine {}
 
 pub(super) struct Document {
@@ -70,6 +68,39 @@ enum Action {
     Play,
     Interval,
     Tick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedControl {
+    Other,
+    Previous,
+    Next,
+    PlayOrDelay,
+    Retry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusFallback {
+    Keep,
+    Position,
+    Body,
+}
+
+fn focus_after_commit(
+    focused: FocusedControl,
+    page: Option<(u32, u32)>,
+    has_failure: bool,
+) -> FocusFallback {
+    match (focused, page) {
+        (FocusedControl::Previous, Some((p, _))) if p <= 1 => FocusFallback::Position,
+        (FocusedControl::Next, Some((p, count))) if p >= count => FocusFallback::Position,
+        (FocusedControl::PlayOrDelay, Some((_, count))) if count <= 1 => FocusFallback::Body,
+        (FocusedControl::Previous | FocusedControl::Next | FocusedControl::PlayOrDelay, None) => {
+            FocusFallback::Body
+        }
+        (FocusedControl::Retry, _) if !has_failure => FocusFallback::Body,
+        _ => FocusFallback::Keep,
+    }
 }
 
 fn invalid_authority(error: DocumentError) -> bool {
@@ -124,7 +155,7 @@ impl Document {
         }
     }
 
-    fn clear(&mut self, window: &mut Window, reason: &'static str, cx: &mut Context<Desktop>) {
+    fn retire_runtime(&mut self, mut window: Option<&mut Window>) {
         self.engine = None;
         self._guard = None;
         self._source_revoke = None;
@@ -132,8 +163,14 @@ impl Document {
         self.opening = None;
         self.input = None;
         for mut pane in self.panes.drain(..) {
-            pane.release_image(window);
+            if let Some(w) = window.as_deref_mut() {
+                pane.release_image(w);
+            }
         }
+    }
+
+    fn clear(&mut self, window: &mut Window, reason: &'static str, cx: &mut Context<Desktop>) {
+        self.retire_runtime(Some(window));
         self.message = Some(reason.into());
         window.focus(&self.close, cx);
         cx.notify();
@@ -141,8 +178,7 @@ impl Document {
 
     fn start(&mut self, request: Open, window: &mut Window, cx: &mut Context<Desktop>) {
         let profile = self.profile.map_or(0, |(id, _)| id);
-        let expires = self.expires;
-        let owner = self.owner.clone();
+        let (expires, owner) = (self.expires, self.owner.clone());
         let expected = owner.clone();
         let work = cx
             .background_executor()
@@ -156,7 +192,7 @@ impl Document {
     }
 
     fn handles(&self) -> Vec<&FocusHandle> {
-        let mut handles = vec![];
+        let mut handles = Vec::with_capacity(self.panes.len() * 6 + 3);
         for pane in &self.panes {
             handles.push(&pane.body);
             if let Some(page) = pane.view.page() {
@@ -217,6 +253,43 @@ impl Pane {
         }
     }
 
+    fn has_focus(&self, window: &Window) -> bool {
+        [
+            &self.body,
+            &self.previous,
+            &self.position,
+            &self.next,
+            &self.play,
+            &self.delay,
+            &self.retry,
+        ]
+        .into_iter()
+        .any(|h| h.is_focused(window))
+    }
+
+    fn reconcile_focus(&self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let focused = if self.previous.is_focused(window) {
+            FocusedControl::Previous
+        } else if self.next.is_focused(window) {
+            FocusedControl::Next
+        } else if self.play.is_focused(window) || self.delay.is_focused(window) {
+            FocusedControl::PlayOrDelay
+        } else if self.retry.is_focused(window) {
+            FocusedControl::Retry
+        } else {
+            FocusedControl::Other
+        };
+        match focus_after_commit(
+            focused,
+            self.view.page().map(|p| (p.page, p.count)),
+            self.failure.is_some(),
+        ) {
+            FocusFallback::Keep => {}
+            FocusFallback::Position => window.focus(&self.position, cx),
+            FocusFallback::Body => window.focus(&self.body, cx),
+        }
+    }
+
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         let Some(due) = self.view.next_turn() else {
             self.timer = None;
@@ -247,7 +320,7 @@ impl Desktop {
     fn document_profile(&self) -> Option<(u64, u64)> {
         self.profile
             .as_ref()
-            .map(|profile| (profile.profile_id(), profile.session_id()))
+            .map(|p| (p.profile_id(), p.session_id()))
     }
 
     fn release_plugin_lease(&self, lease: &PluginLease, cx: &mut Context<Self>) {
@@ -277,44 +350,59 @@ impl Desktop {
         }
     }
 
-    /// Open a PDF that has already been authorized through a verified, enabled,
-    /// user-granted PDF viewer plugin whose Wasm guest validated the input.
+    fn tear_down_document(
+        &mut self,
+        mut window: Option<&mut Window>,
+        reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut doc) = self.document.take() else {
+            return;
+        };
+        doc.retire_runtime(window.as_deref_mut());
+        self.release_plugin_lease(&doc.lease, cx);
+        if let Some(window) = window {
+            window.focus(
+                &doc.prior.upgrade().unwrap_or_else(|| self.focus.clone()),
+                cx,
+            );
+            if let Some(reason) = reason {
+                self.message = Some(reason);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_plugin_pdf(
         &mut self,
         mut open: PluginPdfOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let fail = |s: &mut Self,
+                    owner: Option<&CancelToken>,
+                    msg: Option<&'static str>,
+                    cx: &mut Context<Self>| {
+            s.reject_plugin_pdf(&open.lease, &open.source, owner, msg, cx);
+        };
         if self.document.is_some()
             || self.mode != startup::Mode::Normal
             || self.choosing
             || self.player.phase() == Phase::Closed
         {
-            self.reject_plugin_pdf(&open.lease, &open.source, None, None, cx);
-            return;
+            return fail(self, None, None, cx);
         }
-        let profile = self.document_profile();
-        if profile != Some(open.lease.profile)
+        if self.document_profile() != Some(open.lease.profile)
             || !self
                 .plugin_center
                 .read(cx)
                 .viewer_lease_current(&open.lease)
         {
-            self.reject_plugin_pdf(
-                &open.lease,
-                &open.source,
-                None,
-                Some(policy::PLUGIN_REVOKED),
-                cx,
-            );
-            return;
+            return fail(self, None, Some(policy::PLUGIN_REVOKED), cx);
         }
         if let Some(reason) = policy::selection_error(&open.title, open.size, true) {
-            self.reject_plugin_pdf(&open.lease, &open.source, None, Some(reason), cx);
-            return;
+            return fail(self, None, Some(reason), cx);
         }
-        // V01: Discover and verify sibling iris-pdf-worker lazily only when an
-        // approved PDF viewer plugin opens a validated PDF document.
         if !cx
             .try_global::<PdfEngine>()
             .is_some_and(PdfEngine::available)
@@ -326,38 +414,29 @@ impl Desktop {
         }
         let Some((engine, owner)) = cx
             .try_global::<PdfEngine>()
-            .and_then(|engine| Some((engine.clone(), engine.window_token()?)))
+            .and_then(|e| Some((e.clone(), e.window_token()?)))
         else {
-            self.reject_plugin_pdf(
-                &open.lease,
-                &open.source,
-                None,
-                Some(policy::MISSING_ENGINE),
-                cx,
-            );
-            return;
+            return fail(self, None, Some(policy::MISSING_ENGINE), cx);
         };
         open.expires = open.expires.min(open.lease.expires);
         let source_token = owner.clone();
-        let source_revoke =
-            if Instant::now() >= open.expires || open.source.revoke_with(&owner).is_err() {
-                None
-            } else {
-                open.source
-                    .on_revoke(move || {
-                        source_token.cancel();
-                    })
-                    .ok()
-            };
+        let source_revoke = (Instant::now() < open.expires
+            && open.source.revoke_with(&owner).is_ok())
+        .then(|| {
+            open.source
+                .on_revoke(move || {
+                    source_token.cancel();
+                })
+                .ok()
+        })
+        .flatten();
         let Some(source_revoke) = source_revoke else {
-            self.reject_plugin_pdf(
-                &open.lease,
-                &open.source,
+            return fail(
+                self,
                 Some(&owner),
                 Some(message(ReadError::Revoked.into())),
                 cx,
             );
-            return;
         };
         self.present_plugin_document(open, engine, owner, source_revoke, window, cx);
     }
@@ -387,60 +466,55 @@ impl Desktop {
             .downgrade();
         let close = cx.focus_handle();
         window.focus(&close, cx);
-        let _guard = {
-            // A removal or source revocation must retire an idle page as well as
-            // an in-flight job. The callback only wakes the window.
-            let token = owner.clone();
-            let (wake, event) = async_channel::bounded(1);
-            let registration = token.register_callback(Arc::new(move || {
-                let _ = wake.try_send(());
-            }));
-            let timeout = cx
-                .background_executor()
-                .timer(expires.saturating_duration_since(Instant::now()));
-            Some(cx.spawn_in(window, async move |weak, cx| {
-                if let Ok(_registration) = registration {
-                    let _ =
-                        futures::future::select(Box::pin(timeout), Box::pin(event.recv())).await;
+        let token = owner.clone();
+        let (wake, event) = async_channel::bounded(1);
+        let reg = token.register_callback(Arc::new(move || {
+            let _ = wake.try_send(());
+        }));
+        let timeout = cx
+            .background_executor()
+            .timer(expires.saturating_duration_since(Instant::now()));
+        let _guard = Some(cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(_reg) = reg {
+                let _ = futures::future::select(Box::pin(timeout), Box::pin(event.recv())).await;
+            }
+            let _ = weak.update_in(cx, |host, window, cx| {
+                if !host
+                    .document
+                    .as_ref()
+                    .is_some_and(|doc| doc.owner.same_token(&token))
+                {
+                    return;
                 }
-                let _ = weak.update_in(cx, |host, window, cx| {
-                    let matches = host
-                        .document
-                        .as_ref()
-                        .is_some_and(|doc| doc.owner.same_token(&token));
-                    if !matches {
-                        return;
-                    }
-                    let plugin_valid = host.document.as_ref().is_some_and(|doc| {
-                        host.plugin_center.read(cx).viewer_lease_current(&doc.lease)
-                    });
-                    if !plugin_valid {
-                        host.revoke_document(policy::PLUGIN_REVOKED, window, cx);
-                        return;
-                    }
-                    if let Some(doc) = &mut host.document
-                        && let Some(engine) = &doc.engine
-                    {
-                        let reason = if !engine.available() {
-                            policy::COMPONENT_CHANGED
-                        } else if token.is_cancelled() {
-                            message(ReadError::Revoked.into())
-                        } else {
-                            message(ReadError::Expired.into())
-                        };
-                        doc.clear(window, reason, cx);
-                    }
-                });
-            }))
-        };
+                if !host
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| host.plugin_center.read(cx).viewer_lease_current(&d.lease))
+                {
+                    return host.revoke_document(policy::PLUGIN_REVOKED, window, cx);
+                }
+                if let Some(doc) = &mut host.document
+                    && let Some(eng) = &doc.engine
+                {
+                    let reason = if !eng.available() {
+                        policy::COMPONENT_CHANGED
+                    } else if token.is_cancelled() {
+                        message(ReadError::Revoked.into())
+                    } else {
+                        message(ReadError::Expired.into())
+                    };
+                    doc.clear(window, reason, cx);
+                }
+            });
+        }));
         let _installation = cx.observe_global_in::<PdfEngine>(window, |host, window, cx| {
             host.active_document(window, cx);
         });
         let _plugin = cx.observe_in(&self.plugin_center, window, |host, _, window, cx| {
             host.check_document_lease(window, cx);
         });
-        let _visibility = cx.observe_window_visibility(window, |host, visibility, _, cx| {
-            if !visibility.is_visible()
+        let _visibility = cx.observe_window_visibility(window, |host, vis, _, cx| {
+            if !vis.is_visible()
                 && let Some(doc) = &mut host.document
             {
                 for pane in &mut doc.panes {
@@ -478,11 +552,10 @@ impl Desktop {
 
     fn check_document_lease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.document_profile();
-        let valid = self.document.as_ref().is_some_and(|doc| {
-            profile == Some(doc.lease.profile)
-                && self.plugin_center.read(cx).viewer_lease_current(&doc.lease)
-        });
-        if self.document.is_some() && !valid {
+        if self.document.as_ref().is_some_and(|doc| {
+            profile != Some(doc.lease.profile)
+                || !self.plugin_center.read(cx).viewer_lease_current(&doc.lease)
+        }) {
             self.revoke_document(policy::PLUGIN_REVOKED, window, cx);
         }
     }
@@ -493,22 +566,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut doc) = self.document.take() {
-            doc.owner.cancel();
-            doc.engine = None;
-            doc.opening = None;
-            doc._guard = None;
-            doc._source_revoke = None;
-            doc.input = None;
-            for mut pane in doc.panes.drain(..) {
-                pane.release_image(window);
-            }
-            self.release_plugin_lease(&doc.lease, cx);
-            let focus = doc.prior.upgrade().unwrap_or_else(|| self.focus.clone());
-            window.focus(&focus, cx);
-            self.message = Some(reason);
-            cx.notify();
-        }
+        self.tear_down_document(Some(window), Some(reason), cx);
     }
 
     fn active_document(
@@ -549,7 +607,6 @@ impl Desktop {
                 self.document_action(&target, Action::Go(PageTarget::First), window, cx);
             }
             Err(error) => {
-                // A temporary split failure leaves the first page available.
                 let reason = if error == DocumentError::Size {
                     policy::SIZE_LIMIT
                 } else {
@@ -573,10 +630,17 @@ impl Desktop {
             return;
         };
         if doc.panes.len() == 2 {
-            if let Some(mut right) = doc.panes.pop() {
+            doc.message = None;
+            let right_focused = doc.panes.pop().is_some_and(|mut right| {
+                let focused = right.has_focus(window);
                 right.release_image(window);
+                focused
+            });
+            if (right_focused || !doc.handles().iter().any(|h| h.is_focused(window)))
+                && let Some(left) = doc.panes.first()
+            {
+                window.focus(&left.body, cx);
             }
-            window.focus(&doc.panes[0].body, cx);
         } else if let Some(input) = doc.input.clone() {
             doc.start(Open::Split(input), window, cx);
         }
@@ -584,27 +648,13 @@ impl Desktop {
     }
 
     pub(super) fn close_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut doc) = self.document.take() {
-            doc.owner.cancel();
-            for mut pane in doc.panes.drain(..) {
-                pane.release_image(window);
-            }
-            self.release_plugin_lease(&doc.lease, cx);
-            let focus = doc.prior.upgrade().unwrap_or_else(|| self.focus.clone());
-            window.focus(&focus, cx);
-            cx.notify();
-        }
+        self.tear_down_document(Some(window), None, cx);
     }
 
     pub(super) fn release_document(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.document.take() {
-            doc.owner.cancel();
-            self.release_plugin_lease(&doc.lease, cx);
-        }
+        self.tear_down_document(None, None, cx);
     }
-}
 
-impl Desktop {
     fn document_action(
         &mut self,
         target: &FocusHandle,
@@ -660,9 +710,7 @@ impl Desktop {
             }
             Ok(None) => pane.schedule(window, cx),
             Err(DocumentError::PageNumber) => return,
-            Err(error) => {
-                doc.clear(window, message(error), cx);
-            }
+            Err(error) => doc.clear(window, message(error), cx),
         }
         cx.notify();
     }
@@ -685,23 +733,17 @@ impl Desktop {
         match pane.view.commit(result) {
             Ok(()) => {
                 pane.release_image(window);
-                pane.image =
-                    image.map(|pixels| Arc::new(RenderImage::new([image::Frame::new(pixels)])));
-                pane.text = pane.view.page().and_then(|page| match &page.text {
-                    PageText::Extracted(text) if !text.trim().is_empty() => {
-                        Some(text.clone().into())
-                    }
+                pane.image = image.map(|pxs| Arc::new(RenderImage::new([image::Frame::new(pxs)])));
+                pane.text = pane.view.page().and_then(|p| match &p.text {
+                    PageText::Extracted(t) if !t.trim().is_empty() => Some(t.clone().into()),
                     _ => None,
                 });
+                pane.reconcile_focus(window, cx);
                 pane.schedule(window, cx);
             }
             Err(DocumentError::Stale) => return,
-            Err(error) if invalid_authority(error) => {
-                doc.clear(window, message(error), cx);
-            }
-            Err(error) => {
-                pane.failure = Some((page, message(error)));
-            }
+            Err(error) if invalid_authority(error) => doc.clear(window, message(error), cx),
+            Err(error) => pane.failure = Some((page, message(error))),
         }
         cx.notify();
     }
@@ -712,27 +754,33 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = &mut self.document else {
+        if self.document.is_none() {
             return;
-        };
+        }
         let key = &event.keystroke;
         let mods = key.modifiers;
         if mods.control || mods.platform || mods.alt {
             return;
         }
         let name = key.key.as_str();
+        if name != "escape" && self.document.as_ref().is_some_and(|d| d.engine.is_some()) {
+            let _ = self.active_document(window, cx);
+        }
+        let Some(doc) = &mut self.document else {
+            return;
+        };
         let mut action = None;
         if name == "tab" {
             let handles = doc.handles();
             let n = handles.len();
-            let current = handles
+            if n == 0 {
+                return;
+            }
+            let cur = handles
                 .iter()
                 .position(|h| h.is_focused(window))
                 .unwrap_or(n - 1);
-            window.focus(
-                handles[(current + if mods.shift { n - 1 } else { 1 }) % n],
-                cx,
-            );
+            window.focus(handles[(cur + if mods.shift { n - 1 } else { 1 }) % n], cx);
             for pane in &mut doc.panes {
                 pane.digits = Default::default();
             }
@@ -751,7 +799,7 @@ impl Desktop {
             && let Some(pane) = doc
                 .panes
                 .iter_mut()
-                .find(|pane| pane.body.is_focused(window) || pane.position.is_focused(window))
+                .find(|p| p.body.is_focused(window) || p.position.is_focused(window))
             && let Some(page) = pane.view.page()
             && pane.work.is_none()
         {
@@ -786,5 +834,26 @@ impl Desktop {
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_page_commit_rescues_disabled_button_focus_within_same_pane() {
+        use {FocusFallback::*, FocusedControl::*};
+        for (ctrl, page, fail, expected) in [
+            (Previous, Some((1, 80)), false, Position),
+            (Previous, Some((2, 80)), false, Keep),
+            (Next, Some((80, 80)), false, Position),
+            (Next, Some((79, 80)), false, Keep),
+            (PlayOrDelay, Some((1, 1)), false, Body),
+            (Retry, Some((1, 80)), false, Body),
+            (Retry, Some((1, 80)), true, Keep),
+        ] {
+            assert_eq!(focus_after_commit(ctrl, page, fail), expected);
+        }
     }
 }

@@ -75,24 +75,23 @@ impl Candidates {
                     .collect::<Vec<_>>()
             })
             .ok_or(CHANGED)?;
-        if offers.is_empty() {
-            return Err(EMPTY);
-        }
-        Ok(Self {
-            selection,
-            offers,
-            row: 0,
-            checking: false,
-            checked: false,
-        })
+        (!offers.is_empty())
+            .then_some(Self {
+                selection,
+                offers,
+                row: 0,
+                checking: false,
+                checked: false,
+            })
+            .ok_or(EMPTY)
     }
 
     fn current(&self, center: &PluginCenter, profile: Profile) -> Option<Installation> {
         let offer = self.offers.get(self.row)?;
-        let installation = center.installation(profile, offer.owner())?;
+        let inst = center.installation(profile, offer.owner())?;
         center
-            .inspect(|index, _| offer.current(index, &installation.1, &self.selection.input))?
-            .then_some(installation)
+            .inspect(|index, _| offer.current(index, &inst.1, &self.selection.input))?
+            .then_some(inst)
     }
 
     fn step(&mut self, forward: bool) {
@@ -165,10 +164,7 @@ impl Desktop {
     fn viewer_target(&self, gesture: Option<u64>, cx: &Context<Self>) -> Option<Target> {
         if !self.can_review_viewers(cx)
             || self.choosing
-            || gesture.map_or_else(
-                || self.sources.is_none(),
-                |revision| !self.inputs.current(revision),
-            )
+            || gesture.map_or_else(|| self.sources.is_none(), |rev| !self.inputs.current(rev))
         {
             return None;
         }
@@ -271,9 +267,11 @@ impl Desktop {
             .downgrade();
         let cancel = CancelToken::new();
         let watch = cx.observe_in(&self.plugin_center, window, |host, _, window, cx| {
-            if host.viewer_picker.as_ref().is_some_and(|picker| {
-                !picker.cancel.is_cancelled() && !host.viewer_current(picker, cx)
-            }) && let Some(picker) = &mut host.viewer_picker
+            if host
+                .viewer_picker
+                .as_ref()
+                .is_some_and(|p| !p.cancel.is_cancelled() && !host.viewer_current(p, cx))
+                && let Some(picker) = &mut host.viewer_picker
             {
                 picker.stop(CHANGED, window, cx);
             }
@@ -302,13 +300,15 @@ impl Desktop {
         let request = client.submit(move |db| scan.open(db.profile().root()?));
         cx.spawn_in(window, async move |host, cx| {
             let result = match request {
-                Ok(request) => match request.recv().await {
+                Ok(req) => match req.recv().await {
                     Ok(Ok(scan)) if !cancel.is_cancelled() => {
                         let guard = cancel.clone();
                         cx.background_executor()
                             .spawn(async move {
-                                let scan = scan.read(&guard).map_err(|_| UNAVAILABLE)?;
-                                Ok((scan, origin.prepare(target.profile.0, view)))
+                                Ok((
+                                    scan.read(&guard).map_err(|_| UNAVAILABLE)?,
+                                    origin.prepare(target.profile.0, view),
+                                ))
                             })
                             .await
                     }
@@ -346,10 +346,9 @@ impl Desktop {
             return;
         };
         if !current || Instant::now() >= expires {
-            picker.stop(CHANGED, window, cx);
-            return;
+            return picker.stop(CHANGED, window, cx);
         }
-        let (scan, prepared) = result.unwrap_or_else(|error| (Scan::default(), Err(error)));
+        let (scan, prepared) = result.unwrap_or_else(|e| (Scan::default(), Err(e)));
         self.plugin_center.update(cx, |center, cx| {
             if center.reconcile(scan) {
                 cx.notify();
@@ -357,17 +356,16 @@ impl Desktop {
         });
         let center = self.plugin_center.read(cx);
         picker.snapshot = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-        let candidates = prepared
-            .and_then(|source| source.bind(scope, expires, cancel))
-            .and_then(|selection| Candidates::collect(center, picker.target.profile, selection));
-        match candidates {
+        match prepared
+            .and_then(|s| s.bind(scope, expires, cancel))
+            .and_then(|sel| Candidates::collect(center, picker.target.profile, sel))
+        {
             Ok(list) => {
                 if picker
                     .watch_input(list.selection.input.token(), window, cx)
                     .is_err()
                 {
-                    picker.stop(CHANGED, window, cx);
-                    return;
+                    return picker.stop(CHANGED, window, cx);
                 }
                 picker.candidates = Some(list);
                 picker.mount(Action::Back, window, cx);
@@ -400,36 +398,33 @@ impl Desktop {
             return;
         };
         if !current {
-            picker.stop(CHANGED, window, cx);
-            return;
+            return picker.stop(CHANGED, window, cx);
         }
         if let Action::Read(control) = action {
-            self.viewer_reading_action(control, window, cx);
-            return;
+            return self.viewer_reading_action(control, window, cx);
         }
         if matches!(
             action,
             Action::Open | Action::PreviousPage | Action::NextPage | Action::LocatePage
         ) {
-            self.request_viewer_page(action, window, cx);
-            return;
+            return self.request_viewer_page(action, window, cx);
         }
         let Some(list) = &mut picker.candidates else {
             return;
         };
         if matches!(action, Action::Next | Action::Previous) {
             list.step(action == Action::Next);
-            picker.mount(action, window, cx);
-            return;
+            return picker.mount(action, window, cx);
         }
         let Some(installation) = list.current(self.plugin_center.read(cx), picker.target.profile)
         else {
-            picker.stop(CHANGED, window, cx);
-            return;
+            return picker.stop(CHANGED, window, cx);
         };
-        let local = list.selection.local();
-        let guard = list.selection.input.token().clone();
-        let cancel = picker.cancel.clone();
+        let (local, guard, cancel) = (
+            list.selection.local(),
+            list.selection.input.token().clone(),
+            picker.cancel.clone(),
+        );
         list.checking = true;
         picker.mount(Action::Back, window, cx);
         let work = cx
@@ -438,23 +433,21 @@ impl Desktop {
         cx.spawn_in(window, async move |host, cx| {
             let result = work.await;
             let _ = host.update_in(cx, |host, window, cx| {
-                let Some(picker) = host
-                    .viewer_picker
-                    .as_ref()
-                    .filter(|p| !cancel.is_cancelled() && p.cancel.same_token(&cancel))
-                else {
-                    return;
-                };
-                let current = host.viewer_current(picker, cx);
-                let Some(picker) = &mut host.viewer_picker else {
-                    return;
-                };
-                if !current || result.is_err() {
-                    picker.stop(CHANGED, window, cx);
-                } else if let Some(list) = &mut picker.candidates {
-                    list.checking = false;
-                    list.checked = true;
-                    picker.mount(Action::Back, window, cx);
+                let valid = host.viewer_picker.as_ref().is_some_and(|p| {
+                    !cancel.is_cancelled()
+                        && p.cancel.same_token(&cancel)
+                        && host.viewer_current(p, cx)
+                });
+                if let Some(picker) = &mut host.viewer_picker
+                    && picker.cancel.same_token(&cancel)
+                {
+                    if !valid || result.is_err() {
+                        picker.stop(CHANGED, window, cx);
+                    } else if let Some(list) = &mut picker.candidates {
+                        list.checking = false;
+                        list.checked = true;
+                        picker.mount(Action::Back, window, cx);
+                    }
                 }
             });
         })
@@ -462,8 +455,6 @@ impl Desktop {
     }
 }
 
-/// Re-open the retained, independently approved archive. Neither the local
-/// file nor the remote object is read during capability review.
 fn check_package(
     (store, selected, trust): Installation,
     local: Option<input::Local>,

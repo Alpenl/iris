@@ -36,40 +36,52 @@ pub(super) fn page_value(value: f64, count: u32) -> Option<u32> {
 }
 
 #[derive(Default)]
-pub(super) struct Digits(String);
+pub(super) struct Digits {
+    buf: String,
+    overflow: usize,
+}
 
 impl Digits {
     pub(super) fn push(&mut self, key: &str) -> bool {
         if !matches!(key.as_bytes(), [b'0'..=b'9']) {
             return false;
         }
-        // Keep one overflow digit. Never navigate to a truncated prefix.
-        if self.0.len() <= 5 {
-            self.0.push_str(key);
+        // Keep one visible overflow digit and count any further overflow digits
+        // so Backspace never navigates to a truncated prefix prematurely.
+        if self.buf.len() <= 5 {
+            self.buf.push_str(key);
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
         }
         true
     }
 
     pub(super) fn pending(&self) -> bool {
-        !self.0.is_empty()
+        !self.buf.is_empty()
     }
 
     pub(super) fn backspace(&mut self) {
-        self.0.pop();
+        if self.overflow > 0 {
+            self.overflow -= 1;
+        } else {
+            self.buf.pop();
+        }
     }
 
     pub(super) fn page(&self, count: u32) -> Option<u32> {
-        self.0
-            .parse()
-            .ok()
-            .filter(|n| self.0.len() <= 5 && (1..=count).contains(n))
+        (self.overflow == 0 && self.buf.len() <= 5)
+            .then(|| self.buf.parse().ok())
+            .flatten()
+            .filter(|n| (1..=count).contains(n))
     }
 
     pub(super) fn hint(&self, count: u32) -> String {
         if self.page(count).is_some() {
-            format!("转到第 {} 页 · 回车确认", self.0)
+            format!("转到第 {} 页 · 回车确认", self.buf)
+        } else if self.overflow > 0 {
+            format!("{}… 超出页码范围 1–{count}，退格修改", self.buf)
         } else {
-            format!("{} 超出页码范围 1–{count}，退格修改", self.0)
+            format!("{} 超出页码范围 1–{count}，退格修改", self.buf)
         }
     }
 }
@@ -111,6 +123,14 @@ mod tests {
         }
         assert_eq!(over.page(80), None);
         assert!(over.hint(80).contains("超出"));
+        // 7 digits pushed ("0000111"): 1st backspace drops to 6 digits ("000011"),
+        // which MUST remain rejected rather than navigating to truncated prefix 1.
+        over.backspace();
+        assert_eq!(over.page(80), None);
+        assert!(over.hint(80).contains("超出"));
+        // 2nd backspace genuinely reaches 5 digits ("00001" -> page 1).
+        over.backspace();
+        assert_eq!(over.page(80), Some(1));
     }
 
     #[test]

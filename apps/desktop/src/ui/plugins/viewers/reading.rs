@@ -160,8 +160,6 @@ impl State {
         self.reset_page("");
     }
 
-    /// Only after a fresh, independently authorized guest result. The
-    /// picker itself never outlives its profile, window or source token.
     pub(super) fn enter_page(
         &mut self,
         source: ResourceId,
@@ -170,18 +168,19 @@ impl State {
         title: &str,
         text: &str,
     ) {
-        let key = checkpoint_digest(&[
-            &source.profile.to_le_bytes(),
-            &source.account.to_le_bytes(),
-            &source.source.to_le_bytes(),
-            &source.object.to_le_bytes(),
-            &source.revision.to_le_bytes(),
-            &source.representation.to_le_bytes(),
-            &package,
-            locator.as_bytes(),
-        ]);
-        let rendering = checkpoint_digest(&[title.as_bytes(), text.as_bytes()]);
-        let saved = self.visits.enter(key, rendering);
+        let [p, ac, s, ob, rv, rp] = [
+            source.profile,
+            source.account,
+            source.source,
+            source.object,
+            source.revision,
+            source.representation,
+        ]
+        .map(u64::to_le_bytes);
+        let key = checkpoint_digest(&[&p, &ac, &s, &ob, &rv, &rp, &package, locator.as_bytes()]);
+        let saved = self
+            .visits
+            .enter(key, checkpoint_digest(&[title.as_bytes(), text.as_bytes()]));
         self.reset_page(text);
         if let Some(saved) = saved {
             self.sections.select(saved.section);
@@ -216,28 +215,19 @@ impl State {
     }
 
     pub(super) fn opened(&mut self, result: storage::Reply, locator: &str, a: Appearance) {
-        self.storage = result.map_or(Bookmarks::Unavailable, |slot| {
-            Bookmarks::Local(Box::new(slot))
-        });
-        self.remembered = result.is_ok_and(|slot| slot.mark.is_some());
+        self.storage = result.map_or(Bookmarks::Unavailable, |s| Bookmarks::Local(Box::new(s)));
+        self.remembered = result.is_ok_and(|s| s.mark.is_some());
         self.status = match result {
-            Err(_) => Some(a.label(
-                "本机书签暂不可用。请重新打开原件。",
-                "Local bookmarks are unavailable. Reopen the original.",
+            Err(_) => Some(a.label("本机书签暂不可用。请重新打开原件。", "Local bookmarks are unavailable. Reopen the original.")),
+            Ok(s) if s.mismatch == Some(storage::StorageMismatch::ViewerChanged) => Some(a.label(
+                "查看器已更换或版本不同，原书签和批注已完整保留。切换回原查看器即可恢复位置。",
+                "Viewer changed or version differs. Saved bookmarks and annotations are intact; switch back to restore position.",
             )),
-            Ok(slot) if slot.mismatch == Some(storage::StorageMismatch::ViewerChanged) => {
-                Some(a.label(
-                    "查看器已更换或版本不同，原书签和批注已完整保留。切换回原查看器即可恢复位置。",
-                    "Viewer changed or version differs. Saved bookmarks and annotations are intact; switch back to restore position.",
-                ))
-            }
-            Ok(slot) if slot.mismatch == Some(storage::StorageMismatch::SourceRevised) => {
-                Some(a.label(
-                    "原文件已修订，原有书签与批注已保留。可在本页找回唯一匹配段落。",
-                    "Source file changed. Saved bookmarks and annotations are intact; locate the passage if it uniquely matches.",
-                ))
-            }
-            Ok(slot) if slot.on_page(locator) => Some(a.label(
+            Ok(s) if s.mismatch == Some(storage::StorageMismatch::SourceRevised) => Some(a.label(
+                "原文件已修订，原有书签与批注已保留。可在本页找回唯一匹配段落。",
+                "Source file changed. Saved bookmarks and annotations are intact; locate the passage if it uniquely matches.",
+            )),
+            Ok(s) if s.on_page(locator) => Some(a.label(
                 "本页有书签，可找回段落和字号。",
                 "Find your bookmarked passage and text size on this page.",
             )),
@@ -256,9 +246,9 @@ impl State {
         }
         let mut add = |control| actions.push(Action::Read(control));
         if self.search.is_some() {
-            add(FindNext);
-            add(FindPrevious);
-            add(CloseFind);
+            for c in [FindNext, FindPrevious, CloseFind] {
+                add(c);
+            }
             return;
         }
         if let Some(i) = self.sections.index() {
@@ -275,9 +265,9 @@ impl State {
                     Bookmarks::Local(_) => add(Save),
                     Bookmarks::Loading | Bookmarks::Unavailable => {}
                 }
-                add(Annotate);
-                add(ExportSummary);
-                add(ExportSummaryText);
+                for c in [Annotate, ExportSummary, ExportSummaryText] {
+                    add(c);
+                }
             }
         } else if self.sections.count() != 0 {
             add(Start);
@@ -339,14 +329,13 @@ impl State {
         }
         match control {
             Start => {
-                let byte = self.viewport.anchor().map_or(0, |p| p.byte);
-                sections.select(sections.at_byte(byte));
+                sections.select(sections.at_byte(self.viewport.anchor().map_or(0, |p| p.byte)));
                 self.viewport = viewport::Viewport::resume(self.viewport.anchor());
             }
             Full => {
                 let anchor = self.viewport.anchor().or_else(|| {
-                    sections.span().map(|range| Anchor {
-                        byte: range.start,
+                    sections.span().map(|r| Anchor {
+                        byte: r.start,
                         clipped: 0.,
                     })
                 });
@@ -379,8 +368,11 @@ impl State {
         text: &str,
     ) {
         self.changed = false;
-        let result = saved.locate(chapter, &self.sections, text);
-        self.apply_location(a, &saved.passage, result);
+        self.apply_location(
+            a,
+            &saved.passage,
+            saved.locate(chapter, &self.sections, text),
+        );
     }
 
     fn complete(
@@ -412,8 +404,8 @@ impl State {
                 "Bookmark and size saved locally. Reopen the original and return to this page to restore them.",
             ));
         } else if control == Control::Locate && slot.on_page(&chapter.locator) {
-            let result = mark.passage.locate(chapter.revision, &self.sections, text);
-            self.apply_location(a, &mark.passage, result);
+            let res = mark.passage.locate(chapter.revision, &self.sections, text);
+            self.apply_location(a, &mark.passage, res);
         }
     }
 
@@ -423,40 +415,44 @@ impl State {
         passage: &Passage,
         result: Result<(usize, bool), Mismatch>,
     ) {
-        self.status = Some(match result {
+        let (zh, en) = match result {
             Ok((index, revised)) => {
                 self.sections.select(Some(index));
                 self.sections.restore_size(passage);
                 self.viewport = viewport::Viewport::default();
                 if revised {
-                    a.label("原文有修订，已找到唯一相同段落。原书签未改。", "The text changed. One passage matches. The original bookmark is unchanged.")
+                    (
+                        "原文有修订，已找到唯一相同段落。原书签未改。",
+                        "The text changed. One passage matches. The original bookmark is unchanged.",
+                    )
                 } else {
-                    a.label(
+                    (
                         "已回到书签所在段落。",
                         "Returned to the bookmarked passage.",
                     )
                 }
             }
-            Err(Mismatch::File) => a.label(
+            Err(Mismatch::File) => (
                 "文件不同。请重新打开原件。",
                 "Different file. Reopen the original.",
             ),
-            Err(Mismatch::Viewer) => a.label(
+            Err(Mismatch::Viewer) => (
                 "查看器或版本不同，无法解释原书签。",
                 "The viewer or its version differs. The bookmark is incompatible.",
             ),
-            Err(Mismatch::Page) => a.label(
+            Err(Mismatch::Page) => (
                 "书签属于其他页面。请自行翻到原页。",
                 "The bookmark is on another page. Navigate to it first.",
             ),
-            Err(Mismatch::Missing) => a.label(
+            Err(Mismatch::Missing) => (
                 "本页没有相同段落，已保留原书签。",
                 "No matching passage on this page. The bookmark was kept.",
             ),
-            Err(Mismatch::Ambiguous) => a.label(
+            Err(Mismatch::Ambiguous) => (
                 "修订后有多处相同文字，请手动核对。原书签未改。",
                 "Several passages match. Check them manually. The bookmark is unchanged.",
             ),
-        });
+        };
+        self.status = Some(a.label(zh, en));
     }
 }

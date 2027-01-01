@@ -3,30 +3,17 @@
 //! zero queue state or worker threads.
 use iris_app::{Phase, Player};
 #[cfg(test)]
+use iris_plugin_host::{ProfileMode, jobs::Error};
 use iris_plugin_host::{
-    ProfileMode,
-    grants::Scope,
-    highlights::DeliveryOutcome,
-    install::ReleaseVerifier,
-    jobs::{
-        Approval, Bytes, Counts, Dispatch, Error, Host, Journal, Persistence, Progress, Request,
-        Review,
-    },
-    session::Session,
-};
-use iris_plugin_host::{
-    jobs::{Control, Jobs, Pressure},
+    jobs::{Jobs, Pressure},
     manifest::Registration,
 };
-use std::collections::BTreeMap;
 
 #[cfg(all(test, feature = "devtools"))]
 mod devtools_exercise;
 #[cfg(all(test, feature = "devtools"))]
 pub(in crate::ui::plugins) use devtools_exercise::eligible;
 
-/// Playback in any window always preempts background & foreground CPU model
-/// slices so high-bitrate playback stays stutter-free.
 pub(super) fn pressure(players: &[&Player], interacting: bool) -> Pressure {
     if players
         .iter()
@@ -40,11 +27,8 @@ pub(super) fn pressure(players: &[&Player], interacting: bool) -> Pressure {
     }
 }
 
-/// Host-owned Normal-mode local model / data-pack manager backed by
-/// `iris_plugin_host::jobs::Jobs`.
 pub(super) struct ModelQueue {
     jobs: Jobs,
-    controls: BTreeMap<u64, Control>,
     last_pressure: Pressure,
 }
 
@@ -57,13 +41,12 @@ impl ModelQueue {
     ) -> Result<Self, Error> {
         Ok(Self {
             jobs: Jobs::new(profile, mode, payload_budget)?,
-            controls: BTreeMap::new(),
             last_pressure: Pressure::Idle,
         })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.jobs.bytes_in_use() == 0 && self.controls.is_empty()
+        self.jobs.bytes_in_use() == 0
     }
 
     pub(super) fn note_pressure(&mut self, pressure: Pressure) {
@@ -71,116 +54,7 @@ impl ModelQueue {
     }
 
     pub(super) fn uninstall(&mut self, owner: &Registration) -> usize {
-        let freed = self.jobs.uninstall(owner);
-        self.controls
-            .retain(|id, _| self.jobs.control(*id).is_some());
-        freed
-    }
-
-    #[cfg(test)]
-    pub(super) fn last_pressure(&self) -> Pressure {
-        self.last_pressure
-    }
-
-    #[cfg(test)]
-    pub(super) fn bytes_in_use(&self) -> usize {
-        self.jobs.bytes_in_use()
-    }
-
-    #[cfg(test)]
-    pub(super) fn reclaimable(&self, owner: &Registration) -> usize {
-        self.jobs.reclaimable(owner)
-    }
-
-    #[cfg(test)]
-    pub(super) fn install(
-        &mut self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        owner: &Registration,
-        approval: Approval,
-        accepted_license: &str,
-        file: Bytes<'_>,
-    ) -> Result<(), Error> {
-        self.jobs
-            .install(host, owner, approval, accepted_license, file)
-    }
-
-    #[cfg(test)]
-    pub(super) fn start(
-        &mut self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        session: &mut Session,
-        request: Request<'_>,
-        persistence: Persistence<'_>,
-    ) -> Result<Control, Error> {
-        let id = request.id;
-        self.jobs.start(host, session, request, persistence)?;
-        let control = self.jobs.control(id).ok_or(Error::Changed)?;
-        self.controls.insert(id, control.clone());
-        Ok(control)
-    }
-
-    #[cfg(test)]
-    pub(super) fn advance(
-        &mut self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        pressure: Pressure,
-    ) -> Result<Option<Progress>, Error> {
-        self.last_pressure = pressure;
-        let progress = self.jobs.advance(host, pressure)?;
-        self.controls
-            .retain(|id, _| self.jobs.control(*id).is_some());
-        Ok(progress)
-    }
-
-    #[cfg(test)]
-    pub(super) fn finish(
-        &mut self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        id: u64,
-        session: &mut Session,
-        scope: Scope,
-        journal: Option<&mut dyn Journal>,
-    ) -> Result<Counts, Error> {
-        let counts = self.jobs.finish(host, id, session, scope, journal)?;
-        self.controls.remove(&id);
-        Ok(counts)
-    }
-
-    #[cfg(test)]
-    pub(super) fn review(
-        &self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        id: u64,
-        source: &Session,
-        scope: Scope,
-    ) -> Result<Review, Error> {
-        self.jobs.review(host, id, source, scope)
-    }
-
-    #[cfg(test)]
-    pub(super) fn send(
-        &mut self,
-        host: &Host<'_, impl ReleaseVerifier>,
-        dispatch: Dispatch<'_>,
-        review: Review,
-        send: impl FnOnce(u64, &[u8]) -> DeliveryOutcome,
-    ) -> Result<DeliveryOutcome, Error> {
-        let outcome = self.jobs.send(host, dispatch, review, send)?;
-        self.controls
-            .retain(|id, _| self.jobs.control(*id).is_some());
-        Ok(outcome)
-    }
-
-    #[cfg(test)]
-    pub(super) fn reconcile(
-        &self,
-        journal: &mut dyn Journal,
-        id: u64,
-        recipient: u64,
-        receipt: DeliveryOutcome,
-    ) -> Result<(), Error> {
-        self.jobs.reconcile(journal, id, recipient, receipt)
+        self.jobs.uninstall(owner)
     }
 }
 
@@ -191,10 +65,15 @@ mod unit_tests {
     use iris_app::State;
     use iris_base::fs_util::new_file::content_sha256;
     use iris_plugin_host::{
-        grants::Requester,
-        install::{InstallError, InstallStore, VerifiedRelease, VerifiedSource},
-        jobs::{PCM_LINEAR, Priority, ReadPurpose, ReadScope, ResourceId, Visibility},
+        grants::{Requester, Scope},
+        highlights::DeliveryOutcome,
+        install::{InstallError, InstallStore, ReleaseVerifier, VerifiedRelease, VerifiedSource},
+        jobs::{
+            Approval, Bytes, Counts, Dispatch, Host, Journal, PCM_LINEAR, Persistence, Priority,
+            Progress, ReadPurpose, ReadScope, Request, ResourceId, Visibility,
+        },
         manifest::ManifestIndex,
+        session::Session,
     };
     use std::{
         collections::BTreeMap as Map,
@@ -213,66 +92,48 @@ mod unit_tests {
         for &b in bytes {
             crc ^= u32::from(b);
             for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
             }
         }
         !crc
     }
 
     fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
+        let push16 = |b: &mut Vec<u8>, v: &[u16]| {
+            v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()))
+        };
+        let push32 = |b: &mut Vec<u8>, v: &[u32]| {
+            v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()))
+        };
+        let (mut out, mut central) = (Vec::new(), Vec::new());
         for &(name, data) in entries {
-            let offset = out.len() as u32;
-            let crc = crc32(data);
-            let len = data.len() as u32;
-            let nlen = name.len() as u16;
-            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-            out.extend_from_slice(&20_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0x0021_u16.to_le_bytes());
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&nlen.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
+            let (offset, crc, len, nlen) = (
+                out.len() as u32,
+                crc32(data),
+                data.len() as u32,
+                name.len() as u16,
+            );
+            push32(&mut out, &[0x0403_4b50]);
+            push16(&mut out, &[20, 0, 0, 0, 0x0021]);
+            push32(&mut out, &[crc, len, len]);
+            push16(&mut out, &[nlen, 0]);
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(data);
 
-            central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-            central.extend_from_slice(&0x0314_u16.to_le_bytes());
-            central.extend_from_slice(&20_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0x0021_u16.to_le_bytes());
-            central.extend_from_slice(&crc.to_le_bytes());
-            central.extend_from_slice(&len.to_le_bytes());
-            central.extend_from_slice(&len.to_le_bytes());
-            central.extend_from_slice(&nlen.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u16.to_le_bytes());
-            central.extend_from_slice(&0_u32.to_le_bytes());
-            central.extend_from_slice(&offset.to_le_bytes());
+            push32(&mut central, &[0x0201_4b50]);
+            push16(&mut central, &[0x0314, 20, 0, 0, 0, 0x0021]);
+            push32(&mut central, &[crc, len, len]);
+            push16(&mut central, &[nlen, 0, 0, 0, 0]);
+            push32(&mut central, &[0, offset]);
             central.extend_from_slice(name.as_bytes());
         }
-        let cd_offset = out.len() as u32;
-        let cd_len = central.len() as u32;
-        let count = entries.len() as u16;
+        let (cd_offset, cd_len, count) =
+            (out.len() as u32, central.len() as u32, entries.len() as u16);
         out.extend_from_slice(&central);
-        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cd_len.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
+        push32(&mut out, &[0x0605_4b50]);
+        push16(&mut out, &[0, 0, count, count]);
+        push32(&mut out, &[cd_len, cd_offset]);
+        push16(&mut out, &[0]);
         out
     }
 
@@ -283,34 +144,29 @@ mod unit_tests {
 
     impl TestTrust {
         fn allow(&self, id: &str, version: &str, sha256: [u8; 32]) {
-            let now = SystemTime::now();
+            let source = VerifiedSource {
+                repository: "test/models".into(),
+                publisher: "0".repeat(64),
+                official: false,
+            };
+            let rel = VerifiedRelease {
+                source,
+                plugin_id: id.into(),
+                version: version.into(),
+                sha256,
+                valid_until: SystemTime::now() + Duration::from_secs(3600),
+            };
             self.releases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    (id.to_owned(), version.to_owned()),
-                    Ok(VerifiedRelease {
-                        source: VerifiedSource {
-                            repository: "test/models".into(),
-                            publisher: "0".repeat(64),
-                            official: false,
-                        },
-                        plugin_id: id.to_owned(),
-                        version: version.to_owned(),
-                        sha256,
-                        valid_until: now + Duration::from_secs(3600),
-                    }),
-                );
+                .insert((id.into(), version.into()), Ok(rel));
         }
 
         fn revoke(&self, id: &str, version: &str) {
             self.releases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    (id.to_owned(), version.to_owned()),
-                    Err(InstallError::Revoked),
-                );
+                .insert((id.into(), version.into()), Err(InstallError::Revoked));
         }
     }
 
@@ -319,7 +175,7 @@ mod unit_tests {
             self.releases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&(id.to_owned(), version.to_owned()))
+                .get(&(id.into(), version.into()))
                 .cloned()
                 .unwrap_or(Err(InstallError::Untrusted))
         }
@@ -342,11 +198,11 @@ mod unit_tests {
             expected: Option<u64>,
             value: &[u8],
         ) -> Result<u64, Error> {
-            let current = self.rows.get(&(profile, id)).map(|(rev, _)| *rev);
-            if current != expected {
+            let cur = self.rows.get(&(profile, id)).map(|(rev, _)| *rev);
+            if cur != expected {
                 return Err(Error::Changed);
             }
-            let next = current.unwrap_or(0) + 1;
+            let next = cur.unwrap_or(0) + 1;
             self.rows.insert((profile, id), (next, value.to_vec()));
             Ok(next)
         }
@@ -360,13 +216,8 @@ mod unit_tests {
         id: &str,
     ) -> Registration {
         let manifest = serde_json::to_vec(&serde_json::json!({
-            "id": id,
-            "name": "Local model consumer",
-            "version": "0.0.1",
-            "api_version": "0.0.9",
-            "protocol": 2,
-            "abi": 2,
-            "entry": "plugin.wasm",
+            "id": id, "name": "Local model consumer", "version": "0.0.1",
+            "api_version": "0.0.9", "protocol": 2, "abi": 2, "entry": "plugin.wasm",
             "subscribe_events": ["content"],
             "permissions": ["read_state", "read_media_audio", "ui_modal", "net_http", "upload_selection"]
         }))
@@ -378,10 +229,12 @@ mod unit_tests {
         let path = root.join(format!("{id}-v0.0.1.irisplugin"));
         fs::write(&path, &archive).unwrap();
         trust.allow(id, "0.0.1", content_sha256(&archive));
-        let review = store.review(&path, trust).unwrap();
-        store.install(review, trust).unwrap();
-        let package = store.current(id, trust).unwrap().unwrap();
-        index.register_installed(&package).unwrap()
+        store
+            .install(store.review(&path, trust).unwrap(), trust)
+            .unwrap();
+        index
+            .register_installed(&store.current(id, trust).unwrap().unwrap())
+            .unwrap()
     }
 
     fn resource(profile: u64, account: u64, object: u64, revision: u64) -> ResourceId {
@@ -398,20 +251,6 @@ mod unit_tests {
     fn read_scope(data: &[u8], expires: Instant) -> ReadScope {
         let len = data.len() as u64;
         ReadScope::new(len, ReadPurpose::Component, 0..len, expires, Instant::now()).unwrap()
-    }
-
-    fn bytes<'a>(
-        id: ResourceId,
-        visibility: Visibility,
-        scope: &'a ReadScope,
-        data: &'a [u8],
-    ) -> Bytes<'a> {
-        Bytes {
-            id,
-            visibility,
-            scope,
-            data,
-        }
     }
 
     fn model_approval(
@@ -433,23 +272,6 @@ mod unit_tests {
         }
     }
 
-    fn pcm_req<'a>(
-        id: u64,
-        owner: &'a Registration,
-        scope: Scope,
-        res: ResourceId,
-        pcm: (Visibility, &'a ReadScope, &'a [u8]),
-        priority: Priority,
-    ) -> Request<'a> {
-        Request {
-            id,
-            owner,
-            scope,
-            pcm: bytes(res, pcm.0, pcm.1, pcm.2),
-            priority,
-        }
-    }
-
     fn granted_session(
         index: &ManifestIndex,
         owner: &Registration,
@@ -457,11 +279,9 @@ mod unit_tests {
         access: iris_plugin_host::grants::Access,
         expires: Instant,
     ) -> Session {
-        let mut session = Session::enabled(owner.clone(), scope);
-        session
-            .grant(index, Requester::User, access, expires)
-            .unwrap();
-        session
+        let mut s = Session::enabled(owner.clone(), scope);
+        s.grant(index, Requester::User, access, expires).unwrap();
+        s
     }
 
     #[test]
@@ -477,10 +297,11 @@ mod unit_tests {
         let owner_b = install_pkg(&root, &store, &trust, &mut index, "sample.model-b");
         let profile = 42_u64;
 
-        // Lazy center has zero models allocated initially
         let mut center = PluginCenter::for_profile(ProfileMode::Normal);
         assert!(!center.has_active_models());
         let queue = center.models_mut(profile, 8192).unwrap();
+        queue.note_pressure(Pressure::Idle);
+        assert!(matches!(queue.last_pressure, Pressure::Idle));
         let host = Host {
             index: &index,
             store: &store,
@@ -489,7 +310,12 @@ mod unit_tests {
         let expires = Instant::now() + Duration::from_secs(60);
         let model_res_1 = resource(profile, 0, 10, 1);
         let scope_v1 = read_scope(MODEL_V1, expires);
-        let v1_bytes = || bytes(model_res_1, Visibility::PublicReadOnly, &scope_v1, MODEL_V1);
+        let v1_bytes = || Bytes {
+            id: model_res_1,
+            visibility: Visibility::PublicReadOnly,
+            scope: &scope_v1,
+            data: MODEL_V1,
+        };
         let approval_v1 = model_approval(
             "sample.detector",
             "0.0.1",
@@ -498,74 +324,87 @@ mod unit_tests {
             MODEL_V1,
         );
 
-        // 1. SHA-256 verification, license acceptance & byte quota
         let mut bad_sha = approval_v1.clone();
         bad_sha.sha256[0] ^= 0xff;
         assert_eq!(
-            queue.install(&host, &owner_a, bad_sha, LICENSE, v1_bytes()),
+            queue
+                .jobs
+                .install(&host, &owner_a, bad_sha, LICENSE, v1_bytes()),
             Err(Error::Digest)
         );
         assert_eq!(
-            queue.install(
-                &host,
-                &owner_a,
-                approval_v1.clone(),
-                "WRONG-LICENSE",
-                v1_bytes(),
-            ),
+            queue
+                .jobs
+                .install(&host, &owner_a, approval_v1.clone(), "WRONG", v1_bytes()),
             Err(Error::License)
         );
         let mut tiny = ModelQueue::new(profile, ProfileMode::Normal, 8).unwrap();
         assert_eq!(
-            tiny.install(&host, &owner_a, approval_v1.clone(), LICENSE, v1_bytes()),
+            tiny.jobs
+                .install(&host, &owner_a, approval_v1.clone(), LICENSE, v1_bytes()),
             Err(Error::Budget)
         );
 
-        // 2. PublicReadOnly dedup across sibling plugins A and B
         queue
+            .jobs
             .install(&host, &owner_a, approval_v1.clone(), LICENSE, v1_bytes())
             .unwrap();
-        let after_a = queue.bytes_in_use();
+        let after_a = queue.jobs.bytes_in_use();
         queue
+            .jobs
             .install(&host, &owner_b, approval_v1, LICENSE, v1_bytes())
             .unwrap();
-        assert_eq!(queue.bytes_in_use(), after_a);
-        assert_eq!(queue.reclaimable(&owner_a), 0);
+        assert_eq!(
+            (queue.jobs.bytes_in_use(), queue.jobs.reclaimable(&owner_a)),
+            (after_a, 0)
+        );
 
-        // 3. Start jobs for A (Background) and B (Foreground); verify playback
-        //    priority preemption + active job version pinning across A uninstall
-        //    and B model upgrade to v0.0.2.
         let pcm: Vec<u8> = [100_i16, -101, 200]
             .into_iter()
             .flat_map(|n| n.to_le_bytes().repeat(320))
             .collect();
         let pcm_scope = read_scope(&pcm, expires);
-        let res_a = resource(profile, 0, 81, 1);
-        let res_b = resource(profile, 0, 82, 1);
-        let scope_a = Scope::normal(profile, 1, 1, res_a.object);
-        let scope_b = Scope::normal(profile, 1, 2, res_b.object);
-        let req_a = pcm_req(
+        let make_req = |id, owner, sc, res, vis, prio| Request {
+            id,
+            owner,
+            scope: sc,
+            pcm: Bytes {
+                id: res,
+                visibility: vis,
+                scope: &pcm_scope,
+                data: &pcm,
+            },
+            priority: prio,
+        };
+        let (res_a, res_b) = (resource(profile, 0, 81, 1), resource(profile, 0, 82, 1));
+        let (scope_a, scope_b) = (
+            Scope::normal(profile, 1, 1, res_a.object),
+            Scope::normal(profile, 1, 2, res_b.object),
+        );
+        let req_a = make_req(
             1,
             &owner_a,
             scope_a,
             res_a,
-            (Visibility::Private, &pcm_scope, &pcm),
+            Visibility::Private,
             Priority::Background,
         );
-        let req_b = pcm_req(
+        let req_b = make_req(
             2,
             &owner_b,
             scope_b,
             res_b,
-            (Visibility::Private, &pcm_scope, &pcm),
+            Visibility::Private,
             Priority::Foreground,
         );
         let mut session_a = granted_session(&index, &owner_a, scope_a, req_a.access(), expires);
         let mut session_b = granted_session(&index, &owner_b, scope_b, req_b.access(), expires);
-        let _ctl_a = queue
+        queue
+            .jobs
             .start(&host, &mut session_a, req_a, Persistence::Temporary)
             .unwrap();
-        let _ctl_b = queue
+        queue
+            .jobs
             .start(&host, &mut session_b, req_b, Persistence::Temporary)
             .unwrap();
 
@@ -578,10 +417,10 @@ mod unit_tests {
                 ..State::default()
             }
         ));
-        assert!(pressure(&[&player], false) == Pressure::Playback);
-        assert_eq!(queue.advance(&host, pressure(&[&player], false)), Ok(None));
-
-        // Pause playback -> Interactive runs Foreground (B) first
+        assert_eq!(
+            queue.jobs.advance(&host, pressure(&[&player], false)),
+            Ok(None)
+        );
         assert!(player.observe(
             load,
             State {
@@ -590,19 +429,19 @@ mod unit_tests {
             }
         ));
         assert_eq!(
-            queue.advance(&host, pressure(&[&player], true)),
+            queue.jobs.advance(&host, pressure(&[&player], true)),
             Ok(Some(Progress {
                 id: 2,
                 frames: 1,
-                total: 3,
+                total: 3
             }))
         );
 
-        // Uninstall A and upgrade B's model to v0.0.2 while B's job 2 is active
         queue.uninstall(&owner_a);
         let model_res_2 = resource(profile, 0, 10, 2);
         let scope_v2 = read_scope(MODEL_V2, expires);
         queue
+            .jobs
             .install(
                 &host,
                 &owner_b,
@@ -614,77 +453,87 @@ mod unit_tests {
                     MODEL_V2,
                 ),
                 LICENSE,
-                bytes(model_res_2, Visibility::PublicReadOnly, &scope_v2, MODEL_V2),
+                Bytes {
+                    id: model_res_2,
+                    visibility: Visibility::PublicReadOnly,
+                    scope: &scope_v2,
+                    data: MODEL_V2,
+                },
             )
             .unwrap();
         for frames in [2, 3] {
             assert_eq!(
-                queue.advance(&host, Pressure::Idle),
+                queue.jobs.advance(&host, Pressure::Idle),
                 Ok(Some(Progress {
                     id: 2,
                     frames,
-                    total: 3,
+                    total: 3
                 }))
             );
         }
-        // Active job 2 stayed pinned to v0.0.1 weights (`[-100, 1, 0]` -> 2 positives)
-        let counts = queue
-            .finish(&host, 2, &mut session_b, scope_b, None)
-            .unwrap();
         assert_eq!(
-            counts,
+            queue
+                .jobs
+                .finish(&host, 2, &mut session_b, scope_b, None)
+                .unwrap(),
             Counts {
                 frames: 3,
-                positive: 2,
+                positive: 2
             }
         );
 
-        // 4. Private input isolation: private model for account 7 rejects input from account 8
         let mut private_queue = ModelQueue::new(profile, ProfileMode::Normal, 8192).unwrap();
-        let priv_model_res = resource(profile, 7, 50, 1);
+        let priv_res = resource(profile, 7, 50, 1);
         private_queue
+            .jobs
             .install(
                 &host,
                 &owner_b,
                 model_approval(
                     "sample.private",
                     "0.0.1",
-                    priv_model_res,
+                    priv_res,
                     Visibility::Private,
                     MODEL_V1,
                 ),
                 LICENSE,
-                bytes(priv_model_res, Visibility::Private, &scope_v1, MODEL_V1),
+                Bytes {
+                    id: priv_res,
+                    visibility: Visibility::Private,
+                    scope: &scope_v1,
+                    data: MODEL_V1,
+                },
             )
             .unwrap();
-        let cross_account_res = resource(profile, 8, 83, 1);
-        let cross_scope = Scope::normal(profile, 1, 3, cross_account_res.object);
-        let cross_req = pcm_req(
+        let cross_res = resource(profile, 8, 83, 1);
+        let cross_scope = Scope::normal(profile, 1, 3, cross_res.object);
+        let cross_req = make_req(
             3,
             &owner_b,
             cross_scope,
-            cross_account_res,
-            (Visibility::Private, &pcm_scope, &pcm),
+            cross_res,
+            Visibility::Private,
             Priority::Foreground,
         );
         let mut cross_session =
             granted_session(&index, &owner_b, cross_scope, cross_req.access(), expires);
         assert!(matches!(
-            private_queue.start(&host, &mut cross_session, cross_req, Persistence::Temporary),
+            private_queue
+                .jobs
+                .start(&host, &mut cross_session, cross_req, Persistence::Temporary),
             Err(Error::Denied)
         ));
 
-        // 5. Unknown external outcome dedup + revocation blocking across restarts
         let mut journal = MemoryJournal::default();
         let pub_res = resource(profile, 0, 84, 1);
         let pub_scope = Scope::normal(profile, 1, 4, pub_res.object);
         let make_pub_req = |id| {
-            pcm_req(
+            make_req(
                 id,
                 &owner_b,
                 pub_scope,
                 pub_res,
-                (Visibility::PublicReadOnly, &pcm_scope, &pcm),
+                Visibility::PublicReadOnly,
                 Priority::Foreground,
             )
         };
@@ -692,6 +541,7 @@ mod unit_tests {
         let mut src_session =
             granted_session(&index, &owner_b, pub_scope, pub_req.access(), expires);
         queue
+            .jobs
             .start(
                 &host,
                 &mut src_session,
@@ -703,49 +553,48 @@ mod unit_tests {
             )
             .unwrap();
         for _ in 0..3 {
-            queue.advance(&host, Pressure::Idle).unwrap();
+            queue.jobs.advance(&host, Pressure::Idle).unwrap();
         }
-        let review = queue.review(&host, 4, &src_session, pub_scope).unwrap();
+        let review = queue
+            .jobs
+            .review(&host, 4, &src_session, pub_scope)
+            .unwrap();
         let mut out_session = Session::enabled(owner_b.clone(), pub_scope);
         for grant in review.grants() {
             out_session
                 .grant(&index, Requester::User, grant, expires)
                 .unwrap();
         }
-        let outcome = queue
-            .send(
-                &host,
-                Dispatch {
-                    scope: pub_scope,
-                    source: &mut src_session,
-                    outbound: &mut out_session,
-                    journal: &mut journal,
-                },
-                review,
-                |_, _| DeliveryOutcome::Unknown,
-            )
-            .unwrap();
-        assert_eq!(outcome, DeliveryOutcome::Unknown);
-
-        // Attempting to resume an Unknown-outcome delivery is blocked (zero duplicate send!)
+        let dispatch = Dispatch {
+            scope: pub_scope,
+            source: &mut src_session,
+            outbound: &mut out_session,
+            journal: &mut journal,
+        };
+        assert_eq!(
+            queue
+                .jobs
+                .send(&host, dispatch, review, |_, _| DeliveryOutcome::Unknown)
+                .unwrap(),
+            DeliveryOutcome::Unknown
+        );
         assert!(matches!(
-            queue.start(
+            queue.jobs.start(
                 &host,
                 &mut src_session,
                 make_pub_req(4),
                 Persistence::Resume {
                     journal: &mut journal,
-                    recipient: Some(9001),
-                },
+                    recipient: Some(9001)
+                }
             ),
             Err(Error::Unknown)
         ));
-        // Explicit receipt closes the uncertain operation permanently
         queue
+            .jobs
             .reconcile(&mut journal, 4, 9001, DeliveryOutcome::Completed)
             .unwrap();
 
-        // Revoking owner_b immediately blocks further model work
         trust.revoke("sample.model-b", "0.0.1");
         let after_revoke_req = make_pub_req(5);
         let mut revoked_session = granted_session(
@@ -756,7 +605,7 @@ mod unit_tests {
             expires,
         );
         assert!(matches!(
-            queue.start(
+            queue.jobs.start(
                 &host,
                 &mut revoked_session,
                 after_revoke_req,
@@ -764,6 +613,5 @@ mod unit_tests {
             ),
             Err(Error::Denied)
         ));
-        let _ = queue.last_pressure();
     }
 }

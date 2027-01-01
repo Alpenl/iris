@@ -16,10 +16,10 @@ use iris_plugin_host::{
     grants::{Access, Requester, Scope},
     highlights::native::Authorization,
     install::ReleaseVerifier,
-    manifest::Registration,
+    manifest::{ManifestIndex, Registration},
     runner::{self, Runner, ScriptPending},
     script::{Limits, ScriptEffects, ScriptPanelRender, ScriptRuntimeError},
-    session::SessionId,
+    session::Session,
 };
 use std::{
     rc::Rc,
@@ -34,14 +34,12 @@ fn learning_duration(state: iris_app::State) -> Option<u64> {
     (!state.still_image && millis != 0).then_some(millis)
 }
 
-// The install may expire while an otherwise valid panel is still awaiting
-// confirmation or a write is queued. Bound the grant itself, not just its UI.
 fn approval_window(until: SystemTime, now: SystemTime) -> Result<Duration, &'static str> {
     until
         .duration_since(now)
         .ok()
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| remaining.min(Duration::from_secs(3600)))
+        .filter(|r| !r.is_zero())
+        .map(|r| r.min(Duration::from_secs(3600)))
         .ok_or(CHANGED)
 }
 
@@ -53,8 +51,7 @@ fn lease_deadline(installation: &runner::Installation) -> Result<Instant, &'stat
     if release.sha256 != selected.sha256() || &release.source != selected.source() {
         return Err(CHANGED);
     }
-    let now = Instant::now();
-    Ok(now + approval_window(release.valid_until, SystemTime::now())?)
+    Ok(Instant::now() + approval_window(release.valid_until, SystemTime::now())?)
 }
 
 #[derive(Default)]
@@ -130,6 +127,28 @@ impl Review {
 
     fn support(&self) -> HostSupport<'static> {
         use Capability::*;
+        const STUDY_CAPS: &[Capability] = &[
+            UiDockPanel,
+            UiSidebar,
+            UiToolbar,
+            UiModal,
+            ReadState,
+            ControlPlayback,
+            ReadMediaAudio,
+            ReadSubtitleCue,
+            InsertVideoFrame,
+            TranscribeAudio,
+        ];
+        const SCRIPT_PANEL_CAPS: &[Capability] = &[
+            UiDockPanel,
+            UiSidebar,
+            UiToolbar,
+            UiModal,
+            ReadState,
+            Notifications,
+            Annotations,
+            ControlPlayback,
+        ];
         match self.offer.purpose {
             Purpose::Notifications => HostSupport {
                 wasm: Runner::supports(runner::Mode::PreviewNotifications, self.notification()),
@@ -137,10 +156,10 @@ impl Review {
             },
             Purpose::Compare => HostSupport {
                 wasm: self.offer.command == runner::PHOTO_COMPARE
-                    && self.folder.is_some_and(|folder| {
+                    && self.folder.is_some_and(|f| {
                         Runner::supports(
-                            runner::Mode::comparison(folder),
-                            folder.access(culling::Use::Compare),
+                            runner::Mode::comparison(f),
+                            f.access(culling::Use::Compare),
                         )
                     }),
                 capabilities: &[UiModal, Annotations],
@@ -150,20 +169,9 @@ impl Review {
                     && self
                         .context
                         .target
-                        .and_then(|target| Lease::panel_mode(self.scope, target))
+                        .and_then(|t| Lease::panel_mode(self.scope, t))
                         .is_some(),
-                capabilities: &[
-                    UiDockPanel,
-                    UiSidebar,
-                    UiToolbar,
-                    UiModal,
-                    ReadState,
-                    ControlPlayback,
-                    ReadMediaAudio,
-                    ReadSubtitleCue,
-                    InsertVideoFrame,
-                    TranscribeAudio,
-                ],
+                capabilities: STUDY_CAPS,
             },
             Purpose::ScriptCommand => HostSupport {
                 wasm: false,
@@ -171,16 +179,7 @@ impl Review {
             },
             Purpose::ScriptPanel => HostSupport {
                 wasm: false,
-                capabilities: &[
-                    UiDockPanel,
-                    UiSidebar,
-                    UiToolbar,
-                    UiModal,
-                    ReadState,
-                    Notifications,
-                    Annotations,
-                    ControlPlayback,
-                ],
+                capabilities: SCRIPT_PANEL_CAPS,
             },
         }
     }
@@ -222,7 +221,7 @@ impl Review {
             .required
             .iter()
             .chain(&self.optional)
-            .map(|cap| self.access(*cap).ok_or(CHANGED))
+            .map(|c| self.access(*c).ok_or(CHANGED))
             .collect()
     }
 }
@@ -252,8 +251,9 @@ impl Desktop {
     ) -> Result<Review, &'static str> {
         let context = self.contribution_context(cx).ok_or("普通资料尚未就绪。")?;
         let offer = snapshot.offers.get(index).ok_or(CHANGED)?.clone();
-        let center = self.plugin_center.read(cx);
-        let view = center
+        let view = self
+            .plugin_center
+            .read(cx)
             .next_activation(snapshot, context.profile, &offer)
             .ok_or(CHANGED)?;
         let is_script = matches!(offer.purpose, Purpose::ScriptCommand | Purpose::ScriptPanel);
@@ -275,15 +275,13 @@ impl Desktop {
         let scope = Scope::normal(context.profile.0, window, view, media);
         let comparison = offer.purpose == Purpose::Compare;
         let folder = comparison.then(|| self.culling_folder(scope)).flatten();
-        let duration_ms = match offer.purpose {
-            Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
-                learning_duration(self.player.state())
-            }
-            Purpose::Notifications
-            | Purpose::Compare
-            | Purpose::ScriptCommand
-            | Purpose::ScriptPanel => None,
-        };
+        let is_study = matches!(
+            offer.purpose,
+            Purpose::Highlights | Purpose::Study | Purpose::Minutes
+        );
+        let duration_ms = is_study
+            .then(|| learning_duration(self.player.state()))
+            .flatten();
         let mut review = Review {
             index,
             offer,
@@ -302,12 +300,10 @@ impl Desktop {
             && !review.offer.panel_command
         {
             Some("需更新插件。学习或高能面板需声明同名命令、面板权限和面板事件订阅。")
-        } else if matches!(
-            review.offer.purpose,
-            Purpose::Study | Purpose::Highlights | Purpose::Minutes
-        ) && (context.target.is_none()
-            || context.target.map(|t| t.load) != context.load
-            || self.player.state().still_image)
+        } else if is_study
+            && (context.target.is_none()
+                || context.target.map(|t| t.load) != context.load
+                || self.player.state().still_image)
         {
             Some("请先打开资料库中的本地影音。")
         } else if !review.offer.supported(review.support(), &[]) {
@@ -323,7 +319,7 @@ impl Desktop {
             None
         } else if comparison {
             folder
-                .and_then(|folder| self.comparison_album(folder))
+                .and_then(|f| self.comparison_album(f))
                 .is_none()
                 .then_some("请从同一目录中选择至少两张照片。")
         } else if duration_ms.is_none() {
@@ -346,40 +342,31 @@ impl Desktop {
         let review = match action {
             Action::ReviewRun => self.review_contribution(snapshot, 0, cx)?,
             Action::NextRun => {
-                let previous = page.run.as_ref().ok_or(CHANGED)?;
+                let prev = page.run.as_ref().ok_or(CHANGED)?;
                 focus = action;
-                self.review_contribution(
-                    snapshot,
-                    (previous.index + 1) % snapshot.offers.len(),
-                    cx,
-                )?
+                self.review_contribution(snapshot, (prev.index + 1) % snapshot.offers.len(), cx)?
             }
-
             Action::Optional(cap) => {
-                let mut review = page.run.clone().ok_or(CHANGED)?;
-                if review.blocked.is_some()
-                    || !review.offer.optional.contains(&cap)
-                    || !review.supports(cap)
-                {
+                let mut r = page.run.clone().ok_or(CHANGED)?;
+                if r.blocked.is_some() || !r.offer.optional.contains(&cap) || !r.supports(cap) {
                     return Err(CHANGED);
                 }
-                if review.optional.contains(&cap) {
-                    review.optional.retain(|selected| {
-                        *selected != cap
-                            && !(cap == Capability::ReadMediaAudio
-                                && *selected == Capability::ReadState)
+                if r.optional.contains(&cap) {
+                    r.optional.retain(|&s| {
+                        s != cap
+                            && !(cap == Capability::ReadMediaAudio && s == Capability::ReadState)
                     });
                 } else {
                     if cap == Capability::ReadMediaAudio
-                        && review.offer.optional.contains(&Capability::ReadState)
-                        && !review.optional.contains(&Capability::ReadState)
+                        && r.offer.optional.contains(&Capability::ReadState)
+                        && !r.optional.contains(&Capability::ReadState)
                     {
-                        review.optional.push(Capability::ReadState);
+                        r.optional.push(Capability::ReadState);
                     }
-                    review.optional.push(cap);
+                    r.optional.push(cap);
                 }
                 focus = action;
-                review
+                r
             }
             _ => return Err(CHANGED),
         };
@@ -400,6 +387,12 @@ impl Desktop {
         }
     }
 
+    pub(super) fn clear_contributions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
+        self.release_contributions(cx);
+    }
+
     pub(super) fn cancel_preview_run(&mut self, cx: &mut Context<Self>) {
         if self
             .contributions
@@ -418,9 +411,9 @@ impl Desktop {
             || active
                 .duration_ms
                 .is_some_and(|d| learning_duration(self.player.state()) != Some(d))
-            || active.comparison.as_ref().is_some_and(|review| {
-                active.lease.scope != review.folder.scope
-                    || self.culling_folder(active.lease.scope) != Some(review.folder)
+            || active.comparison.as_ref().is_some_and(|r| {
+                active.lease.scope != r.folder.scope
+                    || self.culling_folder(active.lease.scope) != Some(r.folder)
             })
         {
             return None;
@@ -431,34 +424,38 @@ impl Desktop {
             .map(|_| active)
     }
 
-    /// Restored shortcuts use the same confirmed surface as the original
-    /// command. A running request or another window's session cannot open it.
+    fn active_session_holds(
+        &self,
+        active: &Active,
+        cx: &Context<Self>,
+        pred: impl Fn(&ManifestIndex, &Session) -> bool,
+    ) -> bool {
+        self.plugin_center.read(cx).inspect(|index, sessions| {
+            sessions
+                .iter()
+                .any(|s| active.lease.matches(index, s) && pred(index, s))
+        }) == Some(true)
+    }
+
     pub(in crate::ui) fn approved_study(
         &self,
         auth: &Authorization,
         target: Target,
         cx: &Context<Self>,
     ) -> bool {
-        let Some(active) = self.current_contribution(cx) else {
-            return false;
-        };
-        if active.cancel.is_some()
-            || !matches!(
-                active.purpose,
-                Purpose::Study | Purpose::Highlights | Purpose::Minutes
-            )
-            || active.context.target != Some(target)
-            || active.lease.scope != auth.scope()
-            || &active.lease.owner != auth.owner()
-        {
-            return false;
-        }
-        self.plugin_center.read(cx).inspect(|index, sessions| {
-            sessions.iter().any(|session| {
-                active.lease.matches(index, session)
-                    && auth.available(index, std::slice::from_ref(session))
-            })
-        }) == Some(true)
+        self.current_contribution(cx).is_some_and(|active| {
+            active.cancel.is_none()
+                && matches!(
+                    active.purpose,
+                    Purpose::Study | Purpose::Highlights | Purpose::Minutes
+                )
+                && active.context.target == Some(target)
+                && active.lease.scope == auth.scope()
+                && &active.lease.owner == auth.owner()
+                && self.active_session_holds(active, cx, |i, s| {
+                    auth.available(i, std::slice::from_ref(s))
+                })
+        })
     }
 
     pub(in crate::ui) fn approved_comparison(
@@ -466,23 +463,12 @@ impl Desktop {
         entry: &culling::Contribution,
         cx: &Context<Self>,
     ) -> bool {
-        let Some(active) = self.current_contribution(cx) else {
-            return false;
-        };
-        if active.cancel.is_some() {
-            // The guest has not yet returned an approved modal request.
-            return false;
-        }
-        let Some(review) = &active.comparison else {
-            return false;
-        };
-        // Another window may have approved the very same package and folder.
-        // Check both sets of bindings on the exact session issued here.
-        self.plugin_center.read(cx).inspect(|index, sessions| {
-            sessions
-                .iter()
-                .any(|s| active.lease.matches(index, s) && review.matches(entry, index, s))
-        }) == Some(true)
+        self.current_contribution(cx).is_some_and(|active| {
+            active.cancel.is_none()
+                && active.comparison.as_ref().is_some_and(|r| {
+                    self.active_session_holds(active, cx, |i, s| r.matches(entry, i, s))
+                })
+        })
     }
 
     pub(in crate::ui) fn check_contributions(
@@ -491,17 +477,13 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.contributions.active.is_none()
-            || self.current_contribution(cx).is_some_and(|active| {
-                self.plugin_center.read(cx).inspect(|index, sessions| {
-                    sessions.iter().any(|s| active.lease.matches(index, s))
-                }) == Some(true)
-            })
+            || self
+                .current_contribution(cx)
+                .is_some_and(|a| self.active_session_holds(a, cx, |_, _| true))
         {
             return;
         }
-        self.revoke_culling(window, cx);
-        self.revoke_study(window, cx);
-        self.release_contributions(cx);
+        self.clear_contributions(window, cx);
         cx.notify();
     }
 
@@ -525,17 +507,14 @@ impl Desktop {
         {
             return Err(CHANGED);
         }
-        let started = self.plugin_center.update(cx, |center, cx| {
+        let Started { lease, bound } = self.plugin_center.update(cx, |center, cx| {
             let result = center.start_review(&page.snapshot, review);
             if result.is_ok() {
                 cx.notify();
             }
             result
         })?;
-        self.revoke_culling(window, cx);
-        self.revoke_study(window, cx);
-        self.release_contributions(cx);
-        let Started { lease, bound } = started;
+        self.clear_contributions(window, cx);
         let Scope::Normal {
             window: window_id,
             media,
@@ -545,9 +524,9 @@ impl Desktop {
             unreachable!()
         };
         let cancel = match &bound {
-            Bound::Preview(pending) | Bound::Panel(_, pending) => Some(pending.cancel_token()),
-            Bound::ScriptCommand(pending) => Some(pending.cancel_token()),
-            Bound::ScriptPanel(_, _, pending) => Some(pending.cancel_token()),
+            Bound::Preview(p) | Bound::Panel(_, p) => Some(p.cancel_token()),
+            Bound::ScriptCommand(p) => Some(p.cancel_token()),
+            Bound::ScriptPanel(_, _, p) => Some(p.cancel_token()),
             Bound::Minutes(_) => None,
         };
         let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
@@ -575,24 +554,22 @@ impl Desktop {
             _expiry: expiry,
         });
         let mounted = match bound {
-            Bound::Preview(pending) => {
-                self.wait_preview(page, pending, window, cx);
+            Bound::Preview(p) => {
+                self.wait_preview(page, p, window, cx);
                 true
             }
-            Bound::Panel(entry, pending) => {
-                return self.wait_panel(page, entry, pending, window, cx);
-            }
+            Bound::Panel(entry, p) => return self.wait_panel(page, entry, p, window, cx),
             Bound::Minutes(entry) => {
                 self.plugin_action(page, Action::Close, window, cx);
                 self.message = None;
                 self.bind_study(entry, cx) && self.begin_study(window, cx)
             }
-            Bound::ScriptCommand(pending) => {
-                self.wait_script_command(page, pending, window, cx);
+            Bound::ScriptCommand(p) => {
+                self.wait_script_command(page, p, window, cx);
                 true
             }
-            Bound::ScriptPanel(panel_id, primary_cap, pending) => {
-                self.wait_script_panel(page, panel_id, primary_cap, pending, window, cx);
+            Bound::ScriptPanel(panel_id, cap, p) => {
+                self.wait_script_panel(page, panel_id, cap, p, window, cx);
                 true
             }
         };
@@ -601,66 +578,11 @@ impl Desktop {
             self.contributions.media = review.context.load.map(|load| (load, media));
             return Ok(());
         }
-        self.revoke_culling(window, cx);
-        self.revoke_study(window, cx);
-        self.release_contributions(cx);
+        self.clear_contributions(window, cx);
         self.message
             .get_or_insert("当前媒体无法使用该面板，请检查媒体和授权。");
         cx.notify();
         Ok(())
-    }
-
-    fn start_waiting_notification(
-        &mut self,
-        page: &Page,
-        waiting_text: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(SessionId, Rc<Page>)> {
-        let active = self.contributions.active.as_ref()?;
-        let id = active.lease.id.clone();
-        let snapshot = self.plugin_center.read(cx).snapshot(
-            ProfileMode::Normal,
-            page.snapshot.filters,
-            Some(&active.lease.owner),
-        );
-        let waiting = Page::notification(snapshot, waiting_text.to_owned(), true, cx);
-        if let Some(panel) = &mut self.plugins {
-            waiting.focus(Action::Refresh, window, cx);
-            panel.page = waiting.clone();
-        }
-        cx.notify();
-        Some((id, waiting))
-    }
-
-    fn verify_waiting_contribution(
-        &mut self,
-        waiting: &Rc<Page>,
-        id: &SessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(Lease, (u64, u64), bool)> {
-        if !self
-            .plugins
-            .as_ref()
-            .is_some_and(|panel| Rc::ptr_eq(&panel.page, waiting))
-        {
-            return None;
-        }
-        let active = self.contributions.active.as_ref()?;
-        let same = self.plugin_center.read(cx).inspect(|_, sessions| {
-            sessions
-                .iter()
-                .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
-        }) == Some(true);
-        if !same {
-            self.check_contributions(window, cx);
-            return None;
-        }
-        let lease = active.lease.clone();
-        let profile = active.context.profile;
-        let still_valid = self.contribution_context(cx) == Some(active.context);
-        Some((lease, profile, still_valid))
     }
 
     fn finish_waiting_notification(
@@ -672,12 +594,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.release_contributions(cx);
-        let snapshot = self.plugin_center.read(cx).snapshot(
+        let snap = self.plugin_center.read(cx).snapshot(
             ProfileMode::Normal,
             waiting.snapshot.filters,
             Some(owner),
         );
-        let done = Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
+        let done = Page::notification(snap, format!("{}\n{message}", owner.id()), false, cx);
         done.focus(Action::Refresh, window, cx);
         if let Some(panel) = &mut self.plugins {
             panel.page = done;
@@ -703,28 +625,45 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((id, waiting)) = self.start_waiting_notification(page, waiting_text, window, cx)
-        else {
+        let Some(active) = self.contributions.active.as_ref() else {
             return;
         };
+        let id = active.lease.id.clone();
+        let snap = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            page.snapshot.filters,
+            Some(&active.lease.owner),
+        );
+        let waiting = Page::notification(snap, waiting_text.to_owned(), true, cx);
+        if let Some(panel) = &mut self.plugins {
+            waiting.focus(Action::Refresh, window, cx);
+            panel.page = waiting.clone();
+        }
+        cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = fut.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                let Some((lease, profile, still_valid)) =
-                    view.verify_waiting_contribution(&waiting, &id, window, cx)
-                else {
+                if !view
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(&p.page, &waiting))
+                {
+                    return;
+                }
+                let Some(active) = view.contributions.active.as_ref() else {
                     return;
                 };
-                finish(
-                    view,
-                    &waiting,
-                    lease,
-                    profile,
-                    still_valid,
-                    result,
-                    window,
-                    cx,
-                );
+                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
+                    sessions
+                        .iter()
+                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
+                }) == Some(true);
+                if !same {
+                    return view.check_contributions(window, cx);
+                }
+                let (lease, profile) = (active.lease.clone(), active.context.profile);
+                let valid = !view.choosing && view.current_contribution(cx).is_some();
+                finish(view, &waiting, lease, profile, valid, result, window, cx);
             });
         })
         .detach();
@@ -741,21 +680,17 @@ impl Desktop {
             page,
             "正在等待插件通知，可随时取消。",
             async move { pending.recv().await },
-            |view, waiting, lease, profile, still_valid, result, window, cx| {
-                let message = if !still_valid {
+            |view, waiting, lease, profile, valid, result, window, cx| {
+                let msg = if !valid {
                     CHANGED.to_owned()
+                } else if let Ok(ready) = result {
+                    view.plugin_center
+                        .update(cx, |c, _| c.finish_preview(profile, &lease, ready))
+                        .unwrap_or_else(str::to_owned)
                 } else {
-                    match result {
-                        Ok(ready) => view
-                            .plugin_center
-                            .update(cx, |center, _| {
-                                center.finish_preview(profile, &lease, ready)
-                            })
-                            .unwrap_or_else(|error| error.to_owned()),
-                        Err(_) => "未能取得通知，已停止运行。".to_owned(),
-                    }
+                    "未能取得通知，已停止运行。".to_owned()
                 };
-                view.finish_waiting_notification(waiting, &lease.owner, &message, window, cx);
+                view.finish_waiting_notification(waiting, &lease.owner, &msg, window, cx);
             },
             window,
             cx,
@@ -773,39 +708,39 @@ impl Desktop {
             page,
             "正在沙箱中运行脚本命令，可随时取消。",
             async move { pending.recv().await },
-            |view, waiting, lease, profile, still_valid, result, window, cx| {
+            |view, waiting, lease, profile, valid, result, window, cx| {
                 let denied = "权限不足，已拒绝执行该操作。";
-                let message = if !still_valid {
+                let msg = if !valid {
                     CHANGED.to_owned()
                 } else {
                     match result {
-                        Ok(ready) => match view.plugin_center.update(cx, |center, _| {
-                            center.finish_script_command(profile, &lease, ready)
-                        }) {
-                            Ok(effects) => {
+                        Ok(ready) => view
+                            .plugin_center
+                            .update(cx, |c, _| c.finish_script_command(profile, &lease, ready))
+                            .map(|effects| {
                                 view.apply_script_effects(&effects, cx);
                                 let mut lines = effects.toasts;
-                                for cmd in effects.commands {
-                                    lines.push(format!("已执行命令 · {cmd}"));
-                                }
+                                lines.extend(
+                                    effects
+                                        .commands
+                                        .into_iter()
+                                        .map(|c| format!("已执行命令 · {c}")),
+                                );
                                 if lines.is_empty() {
-                                    "脚本命令已完成。".to_owned()
+                                    "脚本命令已完成。".into()
                                 } else {
                                     lines.join("\n")
                                 }
-                            }
-                            Err(err) => {
-                                script_error_text(err, denied, "脚本命令已取消或授权失效。")
-                                    .to_owned()
-                            }
-                        },
-                        Err(err) => {
-                            script_error_text(err, denied, "未能完成脚本命令，已停止运行。")
-                                .to_owned()
+                            })
+                            .unwrap_or_else(|e| {
+                                script_error_text(e, denied, "脚本命令已取消或授权失效。").into()
+                            }),
+                        Err(e) => {
+                            script_error_text(e, denied, "未能完成脚本命令，已停止运行。").into()
                         }
                     }
                 };
-                view.finish_waiting_notification(waiting, &lease.owner, &message, window, cx);
+                view.finish_waiting_notification(waiting, &lease.owner, &msg, window, cx);
             },
             window,
             cx,
@@ -816,7 +751,7 @@ impl Desktop {
         &mut self,
         page: &Page,
         panel_id: String,
-        primary_cap: Capability,
+        primary_capability: Capability,
         pending: ScriptPending<ScriptPanelRender>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -825,26 +760,20 @@ impl Desktop {
             page,
             "正在沙箱中渲染脚本面板，可随时取消。",
             async move { pending.recv().await },
-            move |view, waiting, lease, profile, still_valid, result, window, cx| {
+            move |view, waiting, lease, profile, valid, result, window, cx| {
                 let denied = "权限不足，已拒绝挂载脚本面板。";
-                let rendered = if !still_valid {
+                let rendered = if !valid || !window.is_window_active() || !window.is_visible() {
                     Err(CHANGED)
                 } else {
-                    match result {
-                        Ok(ready) => view
-                            .plugin_center
-                            .update(cx, |center, _| {
-                                center.finish_script_panel(profile, &lease, ready)
-                            })
-                            .map_err(|err| {
-                                script_error_text(err, denied, "脚本面板渲染已取消或授权失效。")
-                            }),
-                        Err(err) => Err(script_error_text(
-                            err,
-                            denied,
-                            "未能渲染脚本面板，已停止运行。",
-                        )),
-                    }
+                    result
+                        .map_err(|e| script_error_text(e, denied, "未能渲染脚本面板，已停止运行。"))
+                        .and_then(|ready| {
+                            view.plugin_center
+                                .update(cx, |c, _| c.finish_script_panel(profile, &lease, ready))
+                                .map_err(|e| {
+                                    script_error_text(e, denied, "脚本面板渲染已取消或授权失效。")
+                                })
+                        })
                 };
                 match rendered {
                     Ok(render) => {
@@ -853,29 +782,20 @@ impl Desktop {
                         };
                         active.cancel = None;
                         view.plugin_action(waiting, Action::Close, window, cx);
-                        if let Err(err) = view.mount_script_panel(
-                            super::script_panel::ScriptPanelMount {
-                                profile,
-                                lease,
-                                panel_id,
-                                primary_capability: primary_cap,
-                                render,
-                            },
-                            window,
-                            cx,
-                        ) {
+                        let mount = super::script_panel::ScriptPanelMount {
+                            profile,
+                            lease,
+                            panel_id,
+                            primary_capability,
+                            render,
+                        };
+                        if let Err(err) = view.mount_script_panel(mount, window, cx) {
                             view.message = Some(err);
                             cx.notify();
                         }
                     }
-                    Err(problem) => {
-                        view.finish_waiting_notification(
-                            waiting,
-                            &lease.owner,
-                            problem,
-                            window,
-                            cx,
-                        );
+                    Err(msg) => {
+                        view.finish_waiting_notification(waiting, &lease.owner, msg, window, cx)
                     }
                 }
             },
@@ -911,51 +831,43 @@ impl PluginCenter {
         }
         let owner = snapshot
             .current()
-            .and_then(|item| item.owner.registration())
+            .and_then(|i| i.owner.registration())
             .ok_or(CHANGED)?;
         let selected = self.installation(profile, owner).ok_or(CHANGED)?;
         let decisions = review.decisions()?;
+        let ten_s = Instant::now() + Duration::from_secs(10);
         let expires = match review.offer.purpose {
-            Purpose::Notifications => Instant::now() + Duration::from_secs(10),
-            Purpose::ScriptCommand => {
-                lease_deadline(&selected)?.min(Instant::now() + Duration::from_secs(10))
-            }
-            Purpose::Compare
-            | Purpose::Highlights
-            | Purpose::Study
-            | Purpose::Minutes
-            | Purpose::ScriptPanel => lease_deadline(&selected)?,
+            Purpose::Notifications => ten_s,
+            Purpose::ScriptCommand => lease_deadline(&selected)?.min(ten_s),
+            _ => lease_deadline(&selected)?,
         };
         let (lease, mut session) = self
             .inspect(|index, _| Lease::issue(index, owner, review.scope, expires, decisions))
             .ok_or(CHANGED)??;
-        let command = &review.offer.command;
+        let cmd = &review.offer.command;
         let bound = match review.offer.purpose {
             Purpose::Notifications => {
-                Bound::Preview(self.submit_preview(&lease, &mut session, selected, command)?)
+                Bound::Preview(self.submit_preview(&lease, &mut session, selected, cmd)?)
             }
-            Purpose::ScriptCommand => {
-                let pending = self
-                    .submit_script_command(
-                        &lease,
-                        &mut session,
-                        selected,
-                        command,
-                        None,
-                        Limits::default(),
-                    )
-                    .map_err(|_| "未能启动脚本命令，请检查安装记录和权限。")?;
-                Bound::ScriptCommand(pending)
-            }
-            Purpose::ScriptPanel => {
-                let primary_cap = *review.offer.required.first().ok_or(CHANGED)?;
-                let pending = self
-                    .submit_script_panel(&lease, &mut session, selected, command, Limits::default())
-                    .map_err(|_| "未能启动脚本面板，请检查安装记录和权限。")?;
-                Bound::ScriptPanel(command.clone(), primary_cap, pending)
-            }
-
+            Purpose::ScriptCommand => Bound::ScriptCommand(
+                self.submit_script_command(
+                    &lease,
+                    &mut session,
+                    selected,
+                    cmd,
+                    None,
+                    Limits::default(),
+                )
+                .map_err(|_| "未能启动脚本命令，请检查安装记录和权限。")?,
+            ),
+            Purpose::ScriptPanel => Bound::ScriptPanel(
+                cmd.clone(),
+                *review.offer.required.first().ok_or(CHANGED)?,
+                self.submit_script_panel(&lease, &mut session, selected, cmd, Limits::default())
+                    .map_err(|_| "未能启动脚本面板，请检查安装记录和权限。")?,
+            ),
             Purpose::Compare => {
+                let folder = review.folder.ok_or(CHANGED)?;
                 let entry = self
                     .inspect(|index, _| {
                         culling::Contribution::bind(
@@ -963,8 +875,8 @@ impl PluginCenter {
                             &session,
                             review.support(),
                             owner,
-                            command,
-                            review.folder.ok_or(CHANGED)?,
+                            cmd,
+                            folder,
                         )
                         .map_err(|_| NO_ROUTE)
                     })
@@ -975,14 +887,14 @@ impl PluginCenter {
             Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
                 let target = review.context.target.ok_or(CHANGED)?;
                 let entry = self
-                    .inspect(|index, _| {
+                    .inspect(|i, _| {
                         study::Contribution::bind(
-                            index,
+                            i,
                             &session,
                             owner,
                             review.scope,
                             review.view,
-                            command,
+                            cmd,
                             target,
                         )
                     })
@@ -991,8 +903,8 @@ impl PluginCenter {
                     Bound::Minutes(entry)
                 } else {
                     let pending =
-                        self.submit_learning(&lease, &mut session, selected, target, command)?;
-                    Bound::Panel(PanelRequest::Learning(entry, command.clone()), pending)
+                        self.submit_learning(&lease, &mut session, selected, target, cmd)?;
+                    Bound::Panel(PanelRequest::Learning(entry, cmd.clone()), pending)
                 }
             }
         };
@@ -1028,37 +940,32 @@ mod tests {
                     let scope = Scope::normal(7, window, 1, 12);
                     let access = Access::local(Capability::ReadState, Requester::User, 12, 3);
                     let until = Instant::now() + Duration::from_secs(30);
-                    let (lease, mut session) =
+                    let (lease, mut s) =
                         Lease::issue(index, &owner, scope, until, [access]).unwrap();
-                    let binding = session.bind(index, access).unwrap();
-                    let call = session
-                        .begin(index, &binding, scope, access, until)
+                    let call = s
+                        .begin(index, &s.bind(index, access).unwrap(), scope, access, until)
                         .unwrap();
-                    sessions.push(session);
+                    sessions.push(s);
                     (lease.id, call)
                 };
                 (start(3), start(4))
             })
             .unwrap();
 
-        // The same decoder and LoadId can lose the reviewed clock. Waiting
-        // until the next action would miss this temporary invalidation.
-        let still = iris_app::State {
-            still_image: true,
-            ..original
-        };
-        assert!(player.observe(load, still));
-        assert_eq!(player.state().duration, None);
-        assert_eq!(learning_duration(player.state()), None);
+        assert!(player.observe(
+            load,
+            iris_app::State {
+                still_image: true,
+                ..original
+            }
+        ));
+        assert!(player.state().duration.is_none() && learning_duration(player.state()).is_none());
         assert!(center.release_activation(&first));
         assert!(player.observe(load, original));
         assert_eq!(learning_duration(player.state()), Some(approved));
-        assert!(delayed.cancel_token().is_cancelled());
-        assert!(delayed.worker().is_cancelled());
-        assert!(!center.release_activation(&first));
-        assert!(!other.cancel_token().is_cancelled());
-        assert!(center.release_activation(&peer));
-        assert!(other.cancel_token().is_cancelled());
+        assert!(delayed.cancel_token().is_cancelled() && delayed.worker().is_cancelled());
+        assert!(!center.release_activation(&first) && !other.cancel_token().is_cancelled());
+        assert!(center.release_activation(&peer) && other.cancel_token().is_cancelled());
     }
 
     #[test]
@@ -1074,17 +981,16 @@ mod tests {
         }
         let mut state = iris_app::State::default();
         assert_eq!(learning_duration(state), None);
-        for duration in [Duration::ZERO, Duration::from_micros(999), Duration::MAX] {
-            state.duration = Some(duration);
+        for d in [Duration::ZERO, Duration::from_micros(999), Duration::MAX] {
+            state.duration = Some(d);
             assert_eq!(learning_duration(state), None);
         }
         state.duration = Some(Duration::from_millis(1257));
-        let approved = learning_duration(state);
-        assert_eq!(approved, Some(1257));
+        assert_eq!(learning_duration(state), Some(1257));
         state.position = Duration::from_millis(632);
-        assert_eq!(learning_duration(state), approved);
+        assert_eq!(learning_duration(state), Some(1257));
         state.duration = Some(Duration::from_millis(1258));
-        assert_ne!(learning_duration(state), approved);
+        assert_ne!(learning_duration(state), Some(1257));
         state.still_image = true;
         assert_eq!(learning_duration(state), None);
     }

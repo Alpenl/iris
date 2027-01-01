@@ -147,12 +147,14 @@ mod tests {
     #[test]
     fn extensionless_local_read_source_opens_splits_detects_tampering_and_honors_revocation() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().canonicalize().unwrap();
-        let path = dir.join("extensionless-pdf");
+        let path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("extensionless-pdf");
         let original = b"%PDF-1.7\nselected-body";
         fs::write(&path, original).unwrap();
-        let file = open_regular_file(&path).unwrap().unwrap();
-        let selected = SelectedFile::new(file).unwrap();
+        let selected = SelectedFile::new(open_regular_file(&path).unwrap().unwrap()).unwrap();
         let id = ResourceId {
             profile: 2,
             account: 0,
@@ -162,30 +164,37 @@ mod tests {
             representation: 0,
         };
         let source = Arc::new(ReadSource::from_file(id, selected).unwrap().no_store());
-        let size = original.len() as u64;
-        let until = Instant::now() + Duration::from_secs(60);
-        let owner = CancelToken::new();
-
+        let (size, until, owner) = (
+            original.len() as u64,
+            Instant::now() + Duration::from_secs(60),
+            CancelToken::new(),
+        );
         let (input, mut first) = Open::Authorized(Arc::clone(&source), size)
             .run(2, until, &owner)
             .unwrap();
         let (_, mut second) = Open::Split(input).run(2, until, &owner).unwrap();
-        assert_eq!(first.identity(), second.identity());
-        assert_eq!(first.identity().profile, 2);
+        assert_eq!(
+            (first.identity(), first.identity().profile),
+            (second.identity(), 2)
+        );
 
-        // Unavailable engine delivers zero pixels and fails cleanly.
-        let request = first.request(PageTarget::First).unwrap();
-        let (failed, image) = render(PdfEngine::default(), request);
+        let (failed, image) = render(
+            PdfEngine::default(),
+            first.request(PageTarget::First).unwrap(),
+        );
         assert!(image.is_none());
         assert_eq!(first.commit(failed), Err(DocumentError::Render));
         assert!(first.page().is_none());
 
-        // In-place file modification fails on the next read and revokes the source.
         fs::write(&path, b"%PDF-1.7\nmodified-on-disk-body").unwrap();
-        let job = second.request(PageTarget::First).unwrap();
-        assert!(job.read_at(0, 5).is_err());
+        assert!(
+            second
+                .request(PageTarget::First)
+                .unwrap()
+                .read_at(0, 5)
+                .is_err()
+        );
 
-        // Cancelling owner blocks any new open immediately.
         owner.cancel();
         assert_eq!(
             Open::Authorized(source, size).run(2, until, &owner).err(),

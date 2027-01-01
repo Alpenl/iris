@@ -12,8 +12,6 @@ fn foreground(window: &Window) -> bool {
 }
 
 impl Desktop {
-    // viewer_action has already matched the exact controls, window, profile,
-    // installation and live grant. Only explicit local actions can retain text.
     pub(in crate::ui::plugins::viewers) fn viewer_reading_action(
         &mut self,
         control: Control,
@@ -30,8 +28,7 @@ impl Desktop {
         let a = self.appearance;
         match control {
             Find | FindNext | FindPrevious | CloseFind => {
-                picker.find_action(control, a, window, cx);
-                return;
+                return picker.find_action(control, a, window, cx);
             }
             Start | Full | Previous | Next | Smaller | Larger => {
                 picker.reading.turn(control);
@@ -43,8 +40,6 @@ impl Desktop {
                     };
                     picker.refocus(focus, window, cx);
                 } else {
-                    // After a passage change, keep arrow navigation and
-                    // assistive reading on the newly selected document.
                     picker.mount(Action::Back, window, cx);
                 }
                 return;
@@ -59,8 +54,7 @@ impl Desktop {
             list.current(self.plugin_center.read(cx), picker.target.profile),
             list.selection.input.token().child(),
         ) else {
-            picker.stop(CHANGED, window, cx);
-            return;
+            return picker.stop(CHANGED, window, cx);
         };
         let operation = if let super::Bookmarks::Local(ref slot) = picker.reading.storage
             && matches!(control, Save | Locate | Forget)
@@ -102,10 +96,7 @@ impl Desktop {
         picker.reading.status = Some(a.label("正在核对本地原件…", "Checking the local original…"));
         picker.refocus(Action::Back, window, cx);
         let controls = picker.controls.clone();
-        // A background verification may finish after blur and activation.
-        // Remember both events so returning cannot revive the old click.
-        let active = stop.clone();
-        let visible = stop.clone();
+        let (active, visible, guard) = (stop.clone(), stop.clone(), stop.clone());
         let watches = [
             cx.observe_window_activation(window, move |_, w, _| {
                 if !w.is_window_active() {
@@ -118,7 +109,6 @@ impl Desktop {
                 }
             }),
         ];
-        let guard = stop.clone();
         let job = cx.background_executor().spawn(async move {
             check_package(installation, Some(local.clone()), &guard)?;
             let stored = match operation {
@@ -135,9 +125,11 @@ impl Desktop {
             let _watches = watches;
             let checked = job.await;
             let _ = weak.update_in(cx, |host, window, cx| {
-                let Some(picker) = host.viewer_picker.as_ref().filter(|picker| {
-                    picker.reading.busy && Rc::ptr_eq(&controls, &picker.controls)
-                }) else {
+                let Some(picker) = host
+                    .viewer_picker
+                    .as_ref()
+                    .filter(|p| p.reading.busy && Rc::ptr_eq(&controls, &p.controls))
+                else {
                     return;
                 };
                 let current =
@@ -146,8 +138,7 @@ impl Desktop {
                     return;
                 };
                 let Some((local, stored)) = checked.ok().filter(|_| current) else {
-                    picker.stop(CHANGED, window, cx);
-                    return;
+                    return picker.stop(CHANGED, window, cx);
                 };
                 if !host.apply_reading(control, local, stored, window, cx)
                     && let Some(picker) = &mut host.viewer_picker
@@ -171,10 +162,11 @@ impl Desktop {
             return false;
         };
         let profile = picker.target.profile;
-        let Some(list) = picker.candidates.as_ref() else {
-            return false;
-        };
-        let Some((_, package, _)) = list.current(self.plugin_center.read(cx), profile) else {
+        let Some((_, package, _)) = picker
+            .candidates
+            .as_ref()
+            .and_then(|list| list.current(self.plugin_center.read(cx), profile))
+        else {
             return false;
         };
         let Some(ViewerResult::Display {
@@ -182,10 +174,7 @@ impl Desktop {
             text,
             locator,
             ..
-        }) = picker
-            .active
-            .as_ref()
-            .and_then(|active| active.page.as_ref())
+        }) = picker.active.as_ref().and_then(|a| a.page.as_ref())
         else {
             return false;
         };
@@ -198,13 +187,17 @@ impl Desktop {
         let a = self.appearance;
         picker.reading.busy = false;
         let previous = picker.reading.sections.index();
+        let finish_focus =
+            |picker: &mut super::super::Picker, window: &mut Window, cx: &mut Context<Self>| {
+                if previous == picker.reading.sections.index() {
+                    picker.refocus(Action::Back, window, cx);
+                } else {
+                    picker.mount(Action::Back, window, cx);
+                }
+            };
         if let Some(reply) = stored {
             picker.reading.complete(a, control, reply, &chapter, text);
-            if previous == picker.reading.sections.index() {
-                picker.refocus(Action::Back, window, cx);
-            } else {
-                picker.mount(Action::Back, window, cx);
-            }
+            finish_focus(picker, window, cx);
             return true;
         }
         let sections = &picker.reading.sections;
@@ -225,8 +218,7 @@ impl Desktop {
                     return false;
                 };
                 if let Some(target_locator) = mark.auto_locate_page(&chapter) {
-                    let target_locator = target_locator.to_owned();
-                    picker.pending_locate = Some(target_locator);
+                    picker.pending_locate = Some(target_locator.to_owned());
                     picker.auto_restore_bookmark = true;
                     self.request_viewer_page(Action::LocatePage, window, cx);
                     return true;
@@ -251,10 +243,7 @@ impl Desktop {
                 }
             }
             Control::Annotate => {
-                let Some(at) = sections.index() else {
-                    return false;
-                };
-                let Some(quote) = sections.selected(text) else {
+                let (Some(at), Some(quote)) = (sections.index(), sections.selected(text)) else {
                     return false;
                 };
                 let excerpt = format!(
@@ -275,10 +264,18 @@ impl Desktop {
                 let Some(quote) = sections.selected(text) else {
                     return false;
                 };
-                let format = if control == Control::ExportSummary {
-                    super::export::ExportFormat::Markdown
+                let (format, done_zh, done_en) = if control == Control::ExportSummary {
+                    (
+                        super::export::ExportFormat::Markdown,
+                        "已将批注摘要 (Markdown) 复制到剪贴板。",
+                        "Copied annotation summary (Markdown) to clipboard.",
+                    )
                 } else {
-                    super::export::ExportFormat::PlainText
+                    (
+                        super::export::ExportFormat::PlainText,
+                        "已将批注摘要 (纯文本) 复制到剪贴板。",
+                        "Copied annotation summary (Plain text) to clipboard.",
+                    )
                 };
                 let entry = super::export::AnnotationEntry {
                     title: title.clone(),
@@ -291,34 +288,19 @@ impl Desktop {
                         )
                         .to_owned(),
                 };
-                match super::export::format_summary(&[entry], format, a.english()) {
-                    Ok(summary) => {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary));
-                        picker.reading.status =
-                            Some(if format == super::export::ExportFormat::Markdown {
-                                a.label(
-                                    "已将批注摘要 (Markdown) 复制到剪贴板。",
-                                    "Copied annotation summary (Markdown) to clipboard.",
-                                )
-                            } else {
-                                a.label(
-                                    "已将批注摘要 (纯文本) 复制到剪贴板。",
-                                    "Copied annotation summary (Plain text) to clipboard.",
-                                )
-                            });
-                    }
-                    Err(err) => {
-                        picker.reading.status = Some(err);
-                    }
-                }
+                picker.reading.status = Some(
+                    super::export::format_summary(&[entry], format, a.english()).map_or_else(
+                        |err| err,
+                        |summary| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary));
+                            a.label(done_zh, done_en)
+                        },
+                    ),
+                );
             }
             _ => return false,
         }
-        if previous == picker.reading.sections.index() {
-            picker.refocus(Action::Back, window, cx);
-        } else {
-            picker.mount(Action::Back, window, cx);
-        }
+        finish_focus(picker, window, cx);
         true
     }
 

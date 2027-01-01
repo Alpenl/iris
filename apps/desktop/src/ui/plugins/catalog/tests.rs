@@ -45,6 +45,19 @@ fn show(center: &PluginCenter, tag: Tag, status: Status) -> Snapshot {
     center.snapshot(ProfileMode::Normal, Filters { tag, status }, None)
 }
 
+fn owner_of(snap: &Snapshot) -> Registration {
+    snap.current()
+        .unwrap()
+        .owner
+        .registration()
+        .unwrap()
+        .clone()
+}
+
+fn apply_norm(center: &mut PluginCenter, snap: &Snapshot, change: Change) -> bool {
+    center.apply(ProfileMode::Normal, snap, change)
+}
+
 #[test]
 fn empty_is_distinct_from_filtered_and_restricted_views() {
     let empty = PluginCenter::for_profile(ProfileMode::Normal);
@@ -93,15 +106,9 @@ fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
     let mut center = installed();
     let first = show(&center, Tag::Viewer, Status::Granted);
     let other = show(&center, Tag::Viewer, Status::Granted);
-    let owner = first
-        .current()
-        .unwrap()
-        .owner
-        .registration()
-        .unwrap()
-        .clone();
-    assert!(center.apply(
-        ProfileMode::Normal,
+    let owner = owner_of(&first);
+    assert!(apply_norm(
+        &mut center,
         &first,
         Change::Revoke(Capability::UiSidebar)
     ));
@@ -111,28 +118,26 @@ fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
             .iter()
             .all(|s| !s.has_grant(&owner, Capability::UiSidebar))
     );
-    assert!(!center.apply(ProfileMode::Normal, &other, Change::Disable));
+    assert!(!apply_norm(&mut center, &other, Change::Disable));
     center
-        .edit(|index, sessions| {
-            sessions.push(ready(index, &owner, 3, Requester::Workflow(9)));
-        })
+        .edit(|index, sessions| sessions.push(ready(index, &owner, 3, Requester::Workflow(9))))
         .unwrap();
     let fresh = show(&center, Tag::Viewer, Status::Granted);
     assert_eq!(
         fresh.current().unwrap().permissions,
         [(Capability::UiSidebar, Grant::Delegated)]
     );
-    assert!(!center.apply(
-        ProfileMode::Normal,
+    assert!(!apply_norm(
+        &mut center,
         &first,
         Change::Revoke(Capability::UiSidebar)
     ));
-    assert!(!center.apply(
-        ProfileMode::Normal,
+    assert!(!apply_norm(
+        &mut center,
         &fresh,
         Change::Revoke(Capability::NetHttp)
     ));
-    assert!(center.apply(ProfileMode::Normal, &fresh, Change::Disable));
+    assert!(apply_norm(&mut center, &fresh, Change::Disable));
     assert!(center.sessions.iter().all(|s| !s.is_enabled(&owner)));
     assert!(center.index.get(&owner).is_some());
     assert_eq!(show(&center, Tag::Viewer, Status::Disabled).items.len(), 1);
@@ -142,13 +147,7 @@ fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
 fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
     let mut center = installed();
     let stale = show(&center, Tag::All, Status::Enabled);
-    let original = stale
-        .current()
-        .unwrap()
-        .owner
-        .registration()
-        .unwrap()
-        .clone();
+    let original = owner_of(&stale);
     center
         .edit(|index, sessions| {
             for session in sessions.iter_mut() {
@@ -159,12 +158,9 @@ fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
             sessions.push(ready(index, &replacement, 1, Requester::User));
         })
         .unwrap();
-    assert!(!center.apply(ProfileMode::Normal, &stale, Change::Disable));
+    assert!(!apply_norm(&mut center, &stale, Change::Disable));
     let fresh = show(&center, Tag::All, Status::Enabled);
-    assert_ne!(
-        fresh.current().unwrap().owner.registration().unwrap(),
-        &original
-    );
+    assert_ne!(&owner_of(&fresh), &original);
     assert_eq!(fresh.current().unwrap().owner.id(), original.id());
 }
 
@@ -172,15 +168,16 @@ fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
 fn an_identical_regrant_cannot_reuse_a_rendered_action() {
     let mut center = installed();
     let before = show(&center, Tag::Viewer, Status::Granted);
-    let owner = before.current().unwrap().owner.registration().unwrap();
+    let owner = owner_of(&before);
     center
         .edit(|index, sessions| {
             sessions[0].revoke(Capability::UiSidebar);
+            let access = Access::local(Capability::UiSidebar, Requester::User, 1, 1);
             sessions[0]
                 .grant(
                     index,
                     Requester::User,
-                    Access::local(Capability::UiSidebar, Requester::User, 1, 1),
+                    access,
                     Instant::now() + Duration::from_secs(60),
                 )
                 .unwrap();
@@ -191,15 +188,15 @@ fn an_identical_regrant_cannot_reuse_a_rendered_action() {
         before.current().unwrap().permissions,
         now.current().unwrap().permissions
     );
-    assert_eq!(owner, now.current().unwrap().owner.registration().unwrap());
-    assert!(!center.apply(
-        ProfileMode::Normal,
+    assert_eq!(owner, owner_of(&now));
+    assert!(!apply_norm(
+        &mut center,
         &before,
         Change::Revoke(Capability::UiSidebar)
     ));
-    assert!(center.sessions[0].allows(owner, Capability::UiSidebar));
-    assert!(center.apply(
-        ProfileMode::Normal,
+    assert!(center.sessions[0].allows(&owner, Capability::UiSidebar));
+    assert!(apply_norm(
+        &mut center,
         &now,
         Change::Revoke(Capability::UiSidebar)
     ));
@@ -261,34 +258,15 @@ fn the_last_page_keeps_an_owner_across_filter_changes_and_falls_back_when_hidden
             last
         })
         .unwrap();
-    let all = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&last));
+    let snap_with =
+        |tag, status| center.snapshot(ProfileMode::Normal, Filters { tag, status }, Some(&last));
+    let all = snap_with(Tag::All, Status::All);
     assert_eq!(all.page(), PAGE_SIZE..PAGE_SIZE + 1);
-    let enabled = center.snapshot(
-        ProfileMode::Normal,
-        Filters {
-            tag: Tag::Command,
-            status: Status::Enabled,
-        },
-        Some(&last),
-    );
-    assert_eq!(enabled.page(), 0..1);
-    assert_eq!(
-        enabled.current().unwrap().owner.registration().unwrap(),
-        &last
-    );
-    let hidden = center.snapshot(
-        ProfileMode::Normal,
-        Filters {
-            tag: Tag::Viewer,
-            status: Status::Disabled,
-        },
-        Some(&last),
-    );
+    let enabled = snap_with(Tag::Command, Status::Enabled);
+    assert_eq!((enabled.page(), &owner_of(&enabled)), (0..1, &last));
+    let hidden = snap_with(Tag::Viewer, Status::Disabled);
     assert_eq!(hidden.page(), 0..PAGE_SIZE);
-    assert_ne!(
-        hidden.current().unwrap().owner.registration().unwrap(),
-        &last
-    );
+    assert_ne!(&owner_of(&hidden), &last);
 }
 
 #[test]
@@ -297,10 +275,10 @@ fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
     let mut center = installed();
     let summaries = center.summaries(ProfileMode::Normal, false);
     assert_eq!(summaries.len(), 3);
-    let summary = summaries
-        .iter()
-        .find(|s| s.id == "example.content-reader")
-        .unwrap();
+    fn find_sum(v: &[PluginSummary]) -> &PluginSummary {
+        v.iter().find(|s| s.id == "example.content-reader").unwrap()
+    }
+    let summary = find_sum(&summaries);
     assert!(summary.enabled && summary.can_disable);
     assert!(summary.diagnostics.contains("example.content-reader"));
     assert!(summary.diagnostics.contains("已授权（用户）"));
@@ -308,20 +286,20 @@ fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
         parse_capability_id(capability_id(Capability::UiSidebar)),
         Some(Capability::UiSidebar)
     );
-    let sidebar_audit = |center: &PluginCenter| {
-        center
+    let reader_granted = |c: &PluginCenter| {
+        let g = c
             .permissions_audit(ProfileMode::Normal)
             .into_iter()
             .find(|g| g.capability == Capability::UiSidebar)
-            .unwrap()
+            .unwrap();
+        let e = g
+            .entries
+            .iter()
+            .find(|e| e.plugin_id == "example.content-reader")
+            .unwrap();
+        (e.enabled, e.granted)
     };
-    let group = sidebar_audit(&center);
-    let reader_entry = group
-        .entries
-        .iter()
-        .find(|e| e.plugin_id == "example.content-reader")
-        .unwrap();
-    assert!(reader_entry.enabled && reader_entry.granted);
+    assert_eq!(reader_granted(&center), (true, true));
     assert!(center.summaries(ProfileMode::Private, true).is_empty());
     assert!(center.permissions_audit(ProfileMode::Safe).is_empty());
     assert!(center.revoke_plugin_permission(
@@ -329,24 +307,9 @@ fn settings_summaries_audit_and_diagnostics_reuse_live_center_state() {
         "example.content-reader",
         Capability::UiSidebar
     ));
-    let after_revoke = sidebar_audit(&center);
-    assert!(
-        !after_revoke
-            .entries
-            .iter()
-            .find(|e| e.plugin_id == "example.content-reader")
-            .unwrap()
-            .granted
-    );
+    assert_eq!(reader_granted(&center), (true, false));
     assert!(center.disable_plugin(ProfileMode::Normal, "example.content-reader"));
-    assert!(
-        !center
-            .summaries(ProfileMode::Normal, true)
-            .iter()
-            .find(|s| s.id == "example.content-reader")
-            .unwrap()
-            .enabled
-    );
+    assert!(!find_sum(&center.summaries(ProfileMode::Normal, true)).enabled);
     assert!(
         center
             .format_plugin_diagnostics(ProfileMode::Normal, "example.content-reader", true)
@@ -376,4 +339,200 @@ fn plugin_themes_toolbar_and_status_badges_respect_mode_and_grants() {
     );
     assert!(center.toolbar_items(ProfileMode::Normal).is_empty());
     assert!(center.status_badges(ProfileMode::Normal).is_empty());
+}
+
+#[test]
+fn parse_hex_rgb_rejects_multibyte_utf8_at_byte_6_without_panicking_and_sanitize_label_blocks_bidi()
+{
+    assert_eq!(parse_hex_rgb(&Some("#0b0d10".into()), 0xFFFFFF), 0x0B0D10);
+    assert_eq!(parse_hex_rgb(&Some("#0B0D10FF".into()), 0xFFFFFF), 0x0B0D10);
+    for bad in [
+        "#12345中",
+        "#abc🦀d",
+        "#112233ZZ",
+        "#12345",
+        "#1234567",
+        "0b0d10",
+    ] {
+        assert_eq!(parse_hex_rgb(&Some(bad.into()), 0xABCDEF), 0xABCDEF);
+    }
+    assert_eq!(
+        sanitize_label(Some("  石板极简  "), 48),
+        Some("石板极简".into())
+    );
+    for bad in [
+        "Safe\u{202E}txt.exe",
+        "Badge\u{2066}spoof\u{2069}",
+        "L1\nL2",
+        "C\u{0007}b",
+        "   ",
+    ] {
+        assert_eq!(sanitize_label(Some(bad), 48), None);
+    }
+    let mut center = installed();
+    let r0 = center.revision;
+    center.edit(|_, _| ()).unwrap();
+    center.edit(|_, _| ()).unwrap();
+    assert!(center.revision > r0 + 1);
+    for id in ["a.one", "b.two"] {
+        let dir: Rc<[Item]> = [Item {
+            configurable: false,
+            owner: Target::Listing(id.to_owned().into()),
+            detail: None,
+            tags: TagList::single(Tag::Theme),
+            status: Status::Compatible,
+            permissions: PermList::default(),
+        }]
+        .into();
+        let snap = center.project(ProfileMode::Normal, Filters::default(), None, Some(dir));
+        assert_eq!(snap.items[0].owner.id(), id);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_hotspot_catalog() {
+    use std::hint::black_box;
+    let (n, mut center, mut sample_owners) = (
+        10_000usize,
+        PluginCenter::for_profile(ProfileMode::Normal),
+        Vec::new(),
+    );
+    let tpls = [
+        (
+            std::str::from_utf8(READER).unwrap(),
+            "example.content-reader",
+        ),
+        (
+            std::str::from_utf8(PRESET).unwrap(),
+            "example.slate-minimal",
+        ),
+        (
+            std::str::from_utf8(WORKSPACE).unwrap(),
+            "example.playback-desk",
+        ),
+    ];
+    center
+        .edit(|index, sessions| {
+            for i in 0..n {
+                let id = format!("bench.pkg-{i:05}");
+                let (tpl, needle) = tpls[i % 3];
+                let owner = index.register(tpl.replace(needle, &id).as_bytes()).unwrap();
+                if i % 40 == 0 {
+                    let mut s =
+                        Session::enabled(owner.clone(), Scope::normal(1, (i % 8 + 1) as u64, 1, 1));
+                    let cap = if i % 3 == 1 {
+                        Capability::UiTheme
+                    } else {
+                        Capability::UiSidebar
+                    };
+                    let _ = s.grant(
+                        index,
+                        Requester::User,
+                        Access::local(cap, Requester::User, 1, 1),
+                        Instant::now() + Duration::from_secs(600),
+                    );
+                    sessions.push(s);
+                }
+                if i % 500 == 0 {
+                    sample_owners.push(owner);
+                }
+            }
+        })
+        .unwrap();
+
+    let hint_perms: PermList = vec![
+        (Capability::ReadState, Grant::Hint),
+        (Capability::Notifications, Grant::Hint),
+    ]
+    .into();
+    let directory: Rc<[Item]> = (0..n)
+        .map(|i| Item {
+            configurable: false,
+            owner: Target::Listing(format!("community.dir-{i:05}").into()),
+            detail: Some("接口 0.0.10".into()),
+            tags: TagList::single([Tag::Theme, Tag::Source, Tag::Tool][i % 3]),
+            status: if i % 5 == 0 {
+                Status::Incompatible
+            } else {
+                Status::Compatible
+            },
+            permissions: hint_perms.clone(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+
+    let filter_combos = [
+        (Tag::All, Status::All),
+        (Tag::Viewer, Status::All),
+        (Tag::Theme, Status::Disabled),
+        (Tag::Workspace, Status::Enabled),
+        (Tag::All, Status::Granted),
+        (Tag::Viewer, Status::Granted),
+        (Tag::Preset, Status::All),
+        (Tag::Command, Status::Enabled),
+        (Tag::Panel, Status::Disabled),
+        (Tag::All, Status::Running),
+        (Tag::Theme, Status::Granted),
+        (Tag::Workspace, Status::All),
+    ]
+    .map(|(tag, status)| Filters { tag, status });
+    let dir_filters = [
+        (Tag::All, Status::All),
+        (Tag::Theme, Status::Compatible),
+        (Tag::Source, Status::All),
+        (Tag::Tool, Status::Incompatible),
+        (Tag::Theme, Status::Incompatible),
+    ]
+    .map(|(tag, status)| Filters { tag, status });
+    let median = |body: &mut dyn FnMut() -> usize| {
+        let mut s: Vec<_> = (0..6)
+            .filter_map(|r| {
+                let t0 = Instant::now();
+                black_box(body());
+                (r > 0).then(|| t0.elapsed())
+            })
+            .collect();
+        s.sort();
+        s[2]
+    };
+    let cat_ms = median(&mut || {
+        let mut acc = filter_combos.into_iter().fold(0usize, |a, f| {
+            a ^ black_box(
+                center
+                    .project(ProfileMode::Normal, f, None, None)
+                    .items
+                    .len(),
+            )
+        });
+        let base = center.project(ProfileMode::Normal, Filters::default(), None, None);
+        for step in 0..100usize {
+            let pref = Some(&base.items[step * 97 % base.items.len()].owner);
+            acc ^= black_box(
+                center
+                    .project(ProfileMode::Normal, Filters::default(), pref, None)
+                    .selected,
+            );
+        }
+        for o in &sample_owners {
+            if let Some(d) = center.format_plugin_diagnostics(ProfileMode::Normal, o.id(), false) {
+                acc ^= black_box(d.len());
+            }
+        }
+        acc
+    });
+    let dir_ms = median(&mut || {
+        (0..50).fold(0usize, |acc, p| {
+            let f = dir_filters[p % dir_filters.len()];
+            acc ^ black_box(
+                center
+                    .project(ProfileMode::Normal, f, None, Some(directory.clone()))
+                    .items
+                    .len(),
+            )
+        })
+    });
+    println!(
+        "[BENCH AFTER] catalog_10k_filter_select_diag = {cat_ms:?}, directory_10k_50_filters = {dir_ms:?}"
+    );
 }

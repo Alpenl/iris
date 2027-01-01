@@ -19,19 +19,24 @@ fn list(center: &PluginCenter, tag: Tag) -> Snapshot {
     )
 }
 
+fn setup(tag: Tag) -> (PluginCenter, crate::ui::kit::Colors, Snapshot, Plan) {
+    let center = PluginCenter::examples().unwrap();
+    let base = Appearance::default().colors();
+    let page = list(&center, tag);
+    let review = center.proposal(&page, base).unwrap();
+    (center, base, page, review)
+}
+
 #[test]
 fn a_theme_needs_fresh_explicit_consent_and_stops_on_revoke() {
-    let mut center = PluginCenter::examples().unwrap();
-    let base = Appearance::default().colors();
-    let page = list(&center, Tag::Theme);
-    let review = center.proposal(&page, base).unwrap();
+    let (mut center, base, page, review) = setup(Tag::Theme);
     assert!(page.examples && page.current().unwrap().configurable);
-    assert!(review.needs_theme && review.skipped);
-    assert_eq!(review.directory, Some(false));
+    assert!(review.needs_theme && review.skipped && review.directory == Some(false));
     let palette = review.colors.unwrap();
-    assert_eq!(palette.window, 0x0b0d10);
-    assert_eq!(palette.scrim, base.scrim);
-    assert_eq!(palette.line, base.line);
+    assert_eq!(
+        (palette.window, palette.scrim, palette.line),
+        (0x0b0d10, base.scrim, base.line)
+    );
     assert!(
         center
             .activate(&page, &review, base, Some((17, 1)), false)
@@ -42,92 +47,89 @@ fn a_theme_needs_fresh_explicit_consent_and_stops_on_revoke() {
         .activate(&page, &review, base, Some((17, 1)), true)
         .unwrap();
     assert!(expiry.is_some_and(|end| end > Instant::now()));
-    assert!(center.live_configuration(&binding));
-    assert!(!center.sessions[0].is_active());
+    assert!(center.live_configuration(&binding) && !center.sessions[0].is_active());
     assert!(!center.current(ProfileMode::Normal, &page));
-    let now = list(&center, Tag::Preset);
     assert!(center.apply(
         ProfileMode::Normal,
-        &now,
+        &list(&center, Tag::Preset),
         Change::Revoke(Capability::UiTheme)
     ));
-    assert!(!center.live_configuration(&binding));
-    assert!(center.release(&binding));
-    assert!(center.sessions.is_empty());
+    assert!(
+        !center.live_configuration(&binding)
+            && center.release(&binding)
+            && center.sessions.is_empty()
+    );
 }
 
 #[test]
 fn an_identical_grant_cannot_restore_an_old_theme() {
-    let mut center = PluginCenter::examples().unwrap();
-    let base = Appearance::default().colors();
-    let page = list(&center, Tag::Theme);
-    let review = center.proposal(&page, base).unwrap();
+    let (mut center, base, page, review) = setup(Tag::Theme);
     let (binding, _) = center
         .activate(&page, &review, base, Some((17, 1)), true)
         .unwrap();
     center
         .edit(|index, sessions| {
             sessions[0].revoke(Capability::UiTheme);
+            let access = Access::local(Capability::UiTheme, Requester::User, 1, 1);
             sessions[0]
                 .grant(
                     index,
                     Requester::User,
-                    Access::local(Capability::UiTheme, Requester::User, 1, 1),
+                    access,
                     Instant::now() + Duration::from_secs(60),
                 )
                 .unwrap();
         })
         .unwrap();
-    assert!(!center.live_configuration(&binding));
-    assert!(center.release(&binding));
+    assert!(!center.live_configuration(&binding) && center.release(&binding));
 }
 
 #[test]
 fn independent_windows_release_only_their_own_view_and_disable_together() {
-    let mut center = PluginCenter::examples().unwrap();
-    let base = Appearance::default().colors();
-    let page = list(&center, Tag::Workspace);
-    let review = center.proposal(&page, base).unwrap();
+    let (mut center, base, page, review) = setup(Tag::Workspace);
     let view = review.surface.as_ref().unwrap();
-    assert!(view.content && !view.left);
+    assert!(view.content && !view.left && !review.needs_theme && review.colors.is_none());
     assert_eq!(
         view.commands,
         [Command::TogglePause, Command::ToggleFullscreen]
     );
-    assert!(!review.needs_theme && review.colors.is_none());
     let (first, expiry) = center
         .activate(&page, &review, base, Some((17, 1)), false)
         .unwrap();
-    assert!(expiry.is_none());
     assert!(
-        center
-            .activate(&page, &review, base, Some((17, 1)), false)
-            .is_err()
+        expiry.is_none()
+            && center
+                .activate(&page, &review, base, Some((17, 1)), false)
+                .is_err()
     );
-    let fresh = list(&center, Tag::Workspace);
-    let (second, _) = center
-        .activate(&fresh, &review, base, Some((17, 1)), false)
-        .unwrap();
-    assert!(center.release(&first));
-    assert!(!center.release(&first));
-    assert!(center.live_configuration(&second));
-    let fresh = list(&center, Tag::Workspace);
-    let (third, _) = center
-        .activate(&fresh, &review, base, Some((17, 1)), false)
-        .unwrap();
+    let act_ws = |c: &mut PluginCenter| {
+        c.activate(
+            &list(c, Tag::Workspace),
+            &review,
+            base,
+            Some((17, 1)),
+            false,
+        )
+        .unwrap()
+        .0
+    };
+    let second = act_ws(&mut center);
+    assert!(
+        center.release(&first) && !center.release(&first) && center.live_configuration(&second)
+    );
+    let third = act_ws(&mut center);
     assert!(center.sessions.iter().all(|s| !s.is_active()));
-    let now = list(&center, Tag::Workspace);
-    assert!(center.apply(ProfileMode::Normal, &now, Change::Disable));
-    assert!(!center.live_configuration(&second));
-    assert!(!center.live_configuration(&third));
+    assert!(center.apply(
+        ProfileMode::Normal,
+        &list(&center, Tag::Workspace),
+        Change::Disable
+    ));
+    assert!(!center.live_configuration(&second) && !center.live_configuration(&third));
 }
 
 #[test]
 fn a_reload_uninstall_or_changed_proposal_retires_the_old_authority() {
-    let mut center = PluginCenter::examples().unwrap();
-    let base = Appearance::default().colors();
-    let page = list(&center, Tag::Workspace);
-    let review = center.proposal(&page, base).unwrap();
+    let (mut center, base, page, review) = setup(Tag::Workspace);
     let mut other = review.clone();
     other.directory = Some(true);
     assert!(
@@ -141,8 +143,7 @@ fn a_reload_uninstall_or_changed_proposal_retires_the_old_authority() {
     center
         .edit(|_, sessions| sessions[0].reload(Scope::normal(17, 1, 1, 0)))
         .unwrap();
-    assert!(!center.live_configuration(&first));
-    assert!(!center.release(&first));
+    assert!(!center.live_configuration(&first) && !center.release(&first));
     let now = list(&center, Tag::Workspace);
     let (second, _) = center
         .activate(&now, &review, base, Some((17, 1)), false)
@@ -151,25 +152,28 @@ fn a_reload_uninstall_or_changed_proposal_retires_the_old_authority() {
     center
         .edit(|index, _| assert!(index.remove(&review.owner)))
         .unwrap();
-    assert!(!center.live_configuration(&second));
-    assert!(center.proposal(&now, base).is_err());
+    assert!(!center.live_configuration(&second) && center.proposal(&now, base).is_err());
 }
 
 #[test]
 fn private_safe_unverified_and_cross_center_reviews_fail_closed() {
-    let center = PluginCenter::examples().unwrap();
-    let base = Appearance::default().colors();
-    let page = list(&center, Tag::Workspace);
-    let review = center.proposal(&page, base).unwrap();
+    let (center, base, page, review) = setup(Tag::Workspace);
     for scope in [Scope::Private, Scope::Safe] {
         assert!(review.accept(&center.index, scope, true).is_err());
     }
     for mode in [ProfileMode::Private, ProfileMode::Safe] {
-        let restricted = center.snapshot(mode, Filters::default(), None);
-        assert!(center.proposal(&restricted, base).is_err());
+        assert!(
+            center
+                .proposal(&center.snapshot(mode, Filters::default(), None), base)
+                .is_err()
+        );
     }
-    let own_examples = PluginCenter::examples().unwrap();
-    assert!(own_examples.proposal(&page, base).is_err());
+    assert!(
+        PluginCenter::examples()
+            .unwrap()
+            .proposal(&page, base)
+            .is_err()
+    );
     let mut ordinary = PluginCenter::for_profile(ProfileMode::Normal);
     ordinary
         .edit(|index, _| {
@@ -198,17 +202,14 @@ fn declarations_and_executable_modules_do_not_authorize_a_static_window() {
                 .unwrap()
         })
         .unwrap();
-    assert!(center.installation((1, 1), &owner).is_none());
-    assert!(!center.matches_profile(Some((1, 1))));
-    let appearance = Appearance::default().colors();
-    assert!(Plan::review(&center.index, &owner, None, appearance).is_err());
-    let session =
-        iris_plugin_host::session::Session::enabled(owner.clone(), Scope::normal(1, 1, 1, 0));
-    assert!(session.configuration(&center.index, None).is_err());
-    assert!(!session.is_active());
+    assert!(center.installation((1, 1), &owner).is_none() && !center.matches_profile(Some((1, 1))));
+    assert!(Plan::review(&center.index, &owner, None, Appearance::default().colors()).is_err());
+    let session = iris_plugin_host::session::Session::enabled(owner, Scope::normal(1, 1, 1, 0));
+    assert!(session.configuration(&center.index, None).is_err() && !session.is_active());
     let isolated = PluginCenter::examples().unwrap();
     let sheet = list(&isolated, Tag::Workspace);
     let reader = sheet.current().unwrap().owner.registration().unwrap();
-    assert!(isolated.installation((1, 1), reader).is_none());
-    assert!(isolated.scan_request((1, 1)).is_none());
+    assert!(
+        isolated.installation((1, 1), reader).is_none() && isolated.scan_request((1, 1)).is_none()
+    );
 }

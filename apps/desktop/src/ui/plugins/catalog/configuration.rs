@@ -9,6 +9,21 @@ const CHANGED: &str = "插件、权限或窗口设置已变化，请重新确认
 const UNVERIFIED: &str = "缺少可信安装记录，无法启用。";
 
 impl PluginCenter {
+    #[inline]
+    pub(super) fn configured_with_state(
+        &self,
+        owner: &Registration,
+        registered: bool,
+        authorized: bool,
+    ) -> bool {
+        #[cfg(any(test, feature = "devtools"))]
+        if let Some(examples) = &self.examples {
+            return examples.reader == *owner || examples.slate == *owner;
+        }
+        let _ = owner;
+        registered && authorized
+    }
+
     pub(super) fn configured(&self, owner: &Registration) -> bool {
         #[cfg(any(test, feature = "devtools"))]
         if let Some(examples) = &self.examples {

@@ -19,22 +19,22 @@ pub(super) use catalog::PluginCenter;
 pub(in crate::ui) use catalog::plugins_dir;
 use catalog::{Change, Filters, Grant, PAGE_SIZE, Snapshot, Status};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, WeakFocusHandle, Window, px,
+    Context, FocusHandle, KeyDownEvent, Pixels, Point, ScrollHandle, Subscription, WeakFocusHandle,
+    Window, px,
 };
 use iris_app::Phase;
 use iris_plugin_host::ProfileMode;
 pub(super) use learning::Contributions;
+use loading::PendingOpen;
 pub(in crate::ui) use presentation::parse_capability_id;
 pub(super) use script_panel::ScriptPanel;
 use std::rc::Rc;
 
 fn profile(mode: Mode) -> ProfileMode {
-    if mode == Mode::Normal {
-        ProfileMode::Normal
-    } else if mode == Mode::Safe {
-        ProfileMode::Safe
-    } else {
-        ProfileMode::Private
+    match mode {
+        Mode::Normal => ProfileMode::Normal,
+        Mode::Safe => ProfileMode::Safe,
+        _ => ProfileMode::Private,
     }
 }
 
@@ -52,11 +52,10 @@ pub(super) struct Panel {
     page: Rc<Page>,
     _updates: Subscription,
     loading: Option<loading::Loading>,
-    // Retained accessibility actions keep the page, never a pending archive.
     install: Option<offline::Confirmation>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Close,
     Refresh,
@@ -94,7 +93,6 @@ enum Readout {
     Bundled(Vec<String>),
 }
 
-/// What the last action came to, or why it was not carried out.
 type Outcome = Result<&'static str, &'static str>;
 
 struct Page {
@@ -108,6 +106,38 @@ struct Page {
     message: Option<Outcome>,
 }
 
+fn fallback_focus_action(
+    missing: Action,
+    items_len: usize,
+    selected: usize,
+    has_status: bool,
+    has_tag: bool,
+    has_permissions: bool,
+) -> Action {
+    match missing {
+        Action::Previous | Action::Next | Action::Select(_) if items_len > 0 => {
+            Action::Select(selected.min(items_len - 1))
+        }
+        Action::Previous | Action::Next | Action::Select(_) if has_status => Action::Status,
+        Action::Previous | Action::Next | Action::Select(_) if has_tag => Action::Tag,
+        Action::Change(Change::Revoke(_)) if has_permissions => Action::Permissions,
+        _ => Action::Refresh,
+    }
+}
+
+fn apply_scroll_key(handle: &ScrollHandle, key: &str, step: f32, page: f32) {
+    let mut offset: Point<Pixels> = handle.offset();
+    match key {
+        "up" => offset.y += px(step),
+        "down" => offset.y -= px(step),
+        "pageup" => offset.y += px(page),
+        "pagedown" => offset.y -= px(page),
+        "home" => offset.y = px(0.),
+        _ => offset.y = -handle.max_offset().y,
+    }
+    handle.set_offset(offset);
+}
+
 impl Page {
     fn new(
         snapshot: Snapshot,
@@ -117,8 +147,6 @@ impl Page {
     ) -> Rc<Self> {
         let mut handles = Vec::new();
         let mut add = |action| handles.push((action, cx.focus_handle()));
-        // Focus follows the layout: the way back stands before the title,
-        // reading the list again after the actions on it.
         let nested = snapshot.directory.is_some();
         if nested {
             add(Action::Refresh);
@@ -200,37 +228,26 @@ impl Page {
         review: activation::Review,
         cx: &Context<Desktop>,
     ) -> Rc<Self> {
-        let handles = [
-            Action::Refresh,
-            Action::Close,
-            Action::Confirm(review.plan.needs_theme),
-        ]
-        .into_iter()
-        .map(|key| (key, cx.focus_handle()))
-        .collect();
-        Rc::new(Self {
+        let confirm = Action::Confirm(review.plan.needs_theme);
+        Self::with_handles(
             snapshot,
-            review: Some(review),
-            run: None,
-            readout: None,
-            handles,
-            list: ScrollHandle::new(),
-            permissions: ScrollHandle::new(),
-            message: None,
-        })
+            Some(review),
+            None,
+            None,
+            vec![Action::Refresh, Action::Close, confirm],
+            cx,
+        )
     }
 
     fn reviewing(&self) -> bool {
-        if self.has(Action::ApproveInstall) {
-            return true;
-        }
-        self.review.is_some() || self.run.is_some() || self.readout.is_some()
+        self.has(Action::ApproveInstall)
+            || self.review.is_some()
+            || self.run.is_some()
+            || self.readout.is_some()
     }
 
     fn has(&self, action: Action) -> bool {
-        self.handles
-            .iter()
-            .any(|(candidate, _)| *candidate == action)
+        self.handles.iter().any(|(c, _)| *c == action)
     }
 
     fn review_run(snapshot: Snapshot, review: learning::Review, cx: &Context<Desktop>) -> Rc<Self> {
@@ -244,13 +261,13 @@ impl Page {
                     .offer
                     .optional
                     .iter()
-                    .filter(|cap| review.supports(**cap))
                     .copied()
+                    .filter(|c| review.supports(*c))
                     .map(Action::Optional),
             );
             actions.push(Action::ApproveRun);
         }
-        Self::run_page(snapshot, Some(review), None, actions, cx)
+        Self::with_handles(snapshot, None, Some(review), None, actions, cx)
     }
 
     fn notification(
@@ -259,8 +276,9 @@ impl Page {
         running: bool,
         cx: &Context<Desktop>,
     ) -> Rc<Self> {
-        Self::run_page(
+        Self::with_handles(
             snapshot,
+            None,
             None,
             Some(Readout::Notification(label, running)),
             vec![Action::Refresh, Action::Close],
@@ -268,8 +286,9 @@ impl Page {
         )
     }
 
-    fn run_page(
+    fn with_handles(
         snapshot: Snapshot,
+        review: Option<activation::Review>,
         run: Option<learning::Review>,
         readout: Option<Readout>,
         actions: Vec<Action>,
@@ -277,7 +296,7 @@ impl Page {
     ) -> Rc<Self> {
         Rc::new(Self {
             snapshot,
-            review: None,
+            review,
             run,
             readout,
             handles: actions
@@ -300,25 +319,38 @@ impl Page {
     }
 
     fn focus(&self, action: Action, window: &mut Window, cx: &mut Context<Desktop>) {
-        if let Action::BundleDetails(row) = action {
-            self.list.scroll_to_item(row);
+        let resolved = if self.has(action) {
+            action
+        } else {
+            let fb = fallback_focus_action(
+                action,
+                self.snapshot.items.len(),
+                self.snapshot.selected,
+                self.has(Action::Status),
+                self.has(Action::Tag),
+                self.has(Action::Permissions),
+            );
+            if self.has(fb) { fb } else { Action::Refresh }
+        };
+        match resolved {
+            Action::BundleDetails(row) => self.list.scroll_to_item(row),
+            Action::Select(row) => self.list.scroll_to_item(row % PAGE_SIZE),
+            Action::Change(Change::Revoke(cap)) => {
+                if let Some(pos) = self
+                    .snapshot
+                    .current()
+                    .and_then(|it| it.permissions.iter().position(|(c, _)| *c == cap))
+                {
+                    self.permissions.scroll_to_item(pos);
+                }
+            }
+            _ => {}
         }
-        if let Action::Select(row) = action {
-            self.list.scroll_to_item(row % PAGE_SIZE);
-        }
-        if let Action::Change(Change::Revoke(cap)) = action
-            && let Some(item) = self.snapshot.current()
-            && let Some(position) = item.permissions.iter().position(|(other, _)| cap == *other)
-        {
-            self.permissions.scroll_to_item(position);
-        }
-        // A grant can reach its deadline between dispatch and projection. The
-        // filtered list can then lose a row or its paging controls.
         let target = self
             .handles
             .iter()
-            .find(|(key, _)| *key == action)
-            .map_or_else(|| self.handle(Action::Refresh), |(_, handle)| handle);
+            .find(|(k, _)| *k == resolved)
+            .map_or_else(|| self.handle(Action::Refresh), |(_, h)| h);
         window.focus(target, cx);
     }
 }
@@ -333,21 +365,15 @@ impl Desktop {
         if profile(self.mode) != ProfileMode::Normal {
             return;
         }
-        let active = {
-            let center = self.plugin_center.read(cx);
-            center.has_active_playback() || center.has_active_models()
-        };
-        if !active {
+        let center = self.plugin_center.read(cx);
+        if !center.has_active_playback() && !center.has_active_models() {
             return;
         }
-        let seeked = receipts.iter().any(|receipt| {
+        let seeked = receipts.iter().any(|r| {
             matches!(
-                receipt,
+                r,
                 iris_app::Receipt::Applied(cmd)
-                    if matches!(
-                        cmd.action(),
-                        iris_app::Action::Seek(_) | iris_app::Action::SeekBy(_)
-                    )
+                    if matches!(cmd.action(), iris_app::Action::Seek(_) | iris_app::Action::SeekBy(_))
             )
         });
         let interacting = self.modal_open() || self.choosing;
@@ -385,13 +411,13 @@ impl Desktop {
             self.plugin_owner()
                 .read(cx)
                 .snapshot(profile(self.mode), Filters::default(), None);
-        if let Some(target_id) = plugin_id
-            && let Some(index) = snapshot
-                .items
-                .iter()
-                .position(|item| item.owner.id() == target_id)
+        let mut matched_target = false;
+        if let Some(id) = plugin_id
+            && let Some(idx) = snapshot.items.iter().position(|it| it.owner.id() == id)
         {
-            snapshot.selected = index;
+            snapshot.selected = idx;
+            snapshot.offers = self.plugin_owner().read(cx).offers(&snapshot);
+            matched_target = true;
         }
         let page = Page::new(
             snapshot,
@@ -401,7 +427,7 @@ impl Desktop {
             cx,
         );
         page.focus(
-            if plugin_id.is_some() {
+            if matched_target {
                 Action::Select(page.snapshot.selected)
             } else if page.snapshot.can_filter() {
                 Action::Tag
@@ -430,8 +456,44 @@ impl Desktop {
             loading: None,
             install: None,
         });
-        self.read_plugins(false, None, window, cx);
+        self.read_plugins_with(
+            false,
+            None,
+            plugin_id.map(|id| PendingOpen::Select(id.to_owned())),
+            window,
+            cx,
+        );
         cx.notify();
+    }
+
+    fn open_or_defer_plugin_action(
+        &mut self,
+        plugin_id: Option<&str>,
+        pending: PendingOpen,
+        immediate: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_for(plugin_id, window, cx);
+        if let Some(loading) = self.plugins.as_mut().and_then(|p| p.loading.as_mut()) {
+            loading.pending = Some(pending);
+            return;
+        }
+        if let Some(page) = self
+            .plugins
+            .as_ref()
+            .map(|p| p.page.clone())
+            .filter(|page| {
+                page.has(immediate)
+                    && plugin_id.is_none_or(|id| {
+                        page.snapshot
+                            .current()
+                            .is_some_and(|it| it.owner.id() == id)
+                    })
+            })
+        {
+            self.plugin_action(&page, immediate, window, cx);
+        }
     }
 
     pub(in crate::ui) fn begin_plugin_package_review(
@@ -439,16 +501,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_plugins_for(None, window, cx);
-        if let Some((page, idle)) = self
-            .plugins
-            .as_ref()
-            .map(|panel| (panel.page.clone(), panel.loading.is_none()))
-            && idle
-            && page.has(Action::ReviewPackage)
-        {
-            self.plugin_action(&page, Action::ReviewPackage, window, cx);
-        }
+        self.open_or_defer_plugin_action(
+            None,
+            PendingOpen::PackageReview,
+            Action::ReviewPackage,
+            window,
+            cx,
+        );
     }
 
     pub(in crate::ui) fn begin_plugin_uninstall(
@@ -457,16 +516,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_plugins_for(Some(plugin_id), window, cx);
-        if let Some((page, idle)) = self
-            .plugins
-            .as_ref()
-            .map(|panel| (panel.page.clone(), panel.loading.is_none()))
-            && idle
-            && page.has(Action::ReviewUninstall)
-        {
-            self.plugin_action(&page, Action::ReviewUninstall, window, cx);
-        }
+        self.open_or_defer_plugin_action(
+            Some(plugin_id),
+            PendingOpen::Uninstall(plugin_id.to_owned()),
+            Action::ReviewUninstall,
+            window,
+            cx,
+        );
     }
 
     pub(in crate::ui) fn trigger_plugin_rescan(
@@ -499,16 +555,18 @@ impl Desktop {
         }
         if action == Action::Close {
             if let Some(panel) = self.plugins.take() {
-                let prior = panel.prior.upgrade().unwrap_or_else(|| self.focus.clone());
-                window.focus(&prior, cx);
+                window.focus(
+                    &panel.prior.upgrade().unwrap_or_else(|| self.focus.clone()),
+                    cx,
+                );
                 cx.notify();
             }
             return;
         }
-
         if self.plugins.as_ref().is_some_and(|p| p.loading.is_some()) {
             return;
         }
+
         let mode = profile(self.mode);
         let old = &page.snapshot;
         let mut directory = old.directory.clone();
@@ -516,8 +574,19 @@ impl Desktop {
         let mut preferred = old.current().map(|entry| &entry.owner);
         let mut focus = action;
         let mut message = None;
+        macro_rules! try_route {
+            ($call:expr $(, refresh = $reset:expr)?) => {
+                match $call {
+                    Ok(()) => return,
+                    Err(problem) => {
+                        message = Some(Err(problem));
+                        $(if $reset { focus = Action::Refresh; })?
+                    }
+                }
+            };
+        }
+
         if !self.plugin_owner().read(cx).current(mode, old) && action != Action::Refresh {
-            // An event may have queued before another window's edit.
             message = Some(Err("插件或权限已变化，未执行原操作。"));
             directory = None;
             filters = Filters::default();
@@ -534,17 +603,13 @@ impl Desktop {
                         preferred = None;
                     }
                 }
-                Action::Browse => {
-                    self.read_plugins(true, None, window, cx);
-                    return;
-                }
+                Action::Browse => return self.read_plugins(true, None, window, cx),
                 #[cfg(feature = "devtools")]
                 Action::ReviewInstall | Action::RevokeInstall => {
-                    match self.offline_action(page, action, window, cx) {
-                        Ok(()) => return,
-                        Err(problem) => message = Some(Err(problem)),
-                    }
-                    focus = Action::Refresh;
+                    try_route!(
+                        self.offline_action(page, action, window, cx),
+                        refresh = true
+                    );
                 }
                 Action::ReviewPackage
                 | Action::InspectBundled
@@ -552,49 +617,33 @@ impl Desktop {
                 | Action::ReviewRevocation
                 | Action::ReviewPin
                 | Action::ApproveInstall => {
-                    match self.offline_action(page, action, window, cx) {
-                        Ok(()) => return,
-                        Err(problem) => message = Some(Err(problem)),
-                    }
-                    focus = Action::Refresh;
+                    try_route!(
+                        self.offline_action(page, action, window, cx),
+                        refresh = true
+                    );
                 }
-                Action::Preview => match self.preview_configuration(page, window, cx) {
-                    Ok(()) => return,
-                    Err(problem) => message = Some(Err(problem)),
-                },
+                Action::Preview => try_route!(self.preview_configuration(page, window, cx)),
                 Action::ReviewRun | Action::NextRun | Action::Optional(_) => {
-                    match self.review_action(page, action, window, cx) {
-                        Ok(()) => return,
-                        Err(problem) => message = Some(Err(problem)),
-                    }
-                    focus = Action::Refresh;
+                    try_route!(self.review_action(page, action, window, cx), refresh = true);
                 }
                 Action::ApproveRun => {
-                    match self.confirm_run(page, window, cx) {
-                        Ok(()) => return,
-                        Err(problem) => message = Some(Err(problem)),
-                    }
-                    focus = Action::Refresh;
+                    try_route!(self.confirm_run(page, window, cx), refresh = true);
                 }
                 Action::Confirm(consent) => {
-                    match self.confirm_configuration(page, consent, window, cx) {
-                        Ok(()) => return,
-                        Err(problem) => message = Some(Err(problem)),
-                    }
-                    focus = Action::Refresh;
+                    try_route!(
+                        self.confirm_configuration(page, consent, window, cx),
+                        refresh = true
+                    );
                 }
                 #[cfg(feature = "devtools")]
                 Action::Examples => match self.toggle_plugin_examples(page, window, cx) {
-                    Ok(()) => {
-                        self.check_contributions(window, cx);
-                        return;
-                    }
+                    Ok(()) => return self.check_contributions(window, cx),
                     Err(problem) => message = Some(Err(problem)),
                 },
                 Action::Tag => filters.tag = filters.tag.next(directory.is_some()),
                 Action::Status => filters.status = filters.status.next(directory.is_some()),
                 Action::Previous | Action::Next | Action::Select(_) => {
-                    let position = match action {
+                    let pos = match action {
                         Action::Select(i) => i,
                         Action::Previous if old.page().start == 0 => {
                             old.items.len().saturating_sub(1)
@@ -603,15 +652,15 @@ impl Desktop {
                         _ if old.page().end == old.items.len() => 0,
                         _ => old.page().end,
                     };
-                    preferred = old.items.get(position).map(|entry| &entry.owner);
+                    preferred = old.items.get(pos).map(|entry| &entry.owner);
                 }
                 Action::Change(change) => {
                     let changed = self.plugin_owner().update(cx, |center, cx| {
-                        let changed = center.apply(mode, old, change);
-                        if changed {
+                        let ok = center.apply(mode, old, change);
+                        if ok {
                             cx.notify();
                         }
-                        changed
+                        ok
                     });
                     if changed {
                         self.check_workspace(window, cx);
@@ -634,8 +683,6 @@ impl Desktop {
         if matches!(focus, Action::Select(_)) {
             focus = Action::Select(snapshot.selected);
         }
-        // Every changed target gets a new native node. Retained accessibility
-        // actions continue to carry the previous page and fail the check above.
         let next = Page::new(
             snapshot,
             message,
@@ -661,15 +708,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = &self.plugins else { return };
-        let page = panel.page.clone();
-        let live = self
-            .plugin_owner()
-            .read(cx)
-            .current(profile(self.mode), &page.snapshot);
         let stroke = &event.keystroke;
         if stroke.modifiers.platform || stroke.modifiers.control || stroke.modifiers.alt {
             return;
         }
+        let page = panel.page.clone();
         if panel.loading.is_some() {
             match stroke.key.as_str() {
                 "escape" if !event.is_held => self.plugin_action(&page, Action::Close, window, cx),
@@ -677,15 +720,18 @@ impl Desktop {
                 _ => return,
             }
             window.prevent_default();
-            cx.stop_propagation();
-            return;
+            return cx.stop_propagation();
         }
+        let live = self
+            .plugin_owner()
+            .read(cx)
+            .current(profile(self.mode), &page.snapshot);
         let permissions = live
             && !page.reviewing()
             && page
                 .snapshot
                 .current()
-                .is_some_and(|item| !item.permissions.is_empty());
+                .is_some_and(|it| !it.permissions.is_empty());
         let inspect = permissions && page.handle(Action::Permissions).is_focused(window);
         match stroke.key.as_str() {
             "escape" if !event.is_held => self.plugin_action(&page, Action::Close, window, cx),
@@ -693,51 +739,41 @@ impl Desktop {
                 let handles: Vec<_> = page
                     .handles
                     .iter()
-                    .filter(|(key, _)| live || matches!(key, Action::Refresh | Action::Close))
+                    .filter(|(k, _)| live || matches!(k, Action::Refresh | Action::Close))
                     .collect();
-                let count = handles.len();
-                let current = handles.iter().position(|(_, h)| h.is_focused(window));
-                let next = current.map_or(0, |i| {
-                    (i + if stroke.modifiers.shift { count - 1 } else { 1 }) % count
-                });
+                if handles.is_empty() {
+                    return;
+                }
+                let n = handles.len();
+                let next = handles
+                    .iter()
+                    .position(|(_, h)| h.is_focused(window))
+                    .map_or(0, |i| {
+                        (i + if stroke.modifiers.shift { n - 1 } else { 1 }) % n
+                    });
                 page.focus(handles[next].0, window, cx);
             }
-            key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
-                if live && page.reviewing() =>
-            {
-                let mut offset = page.list.offset();
-                match key {
-                    "up" | "pageup" => offset.y += px(50.),
-                    "down" | "pagedown" => offset.y -= px(50.),
-                    "home" => offset.y = px(0.),
-                    _ => offset.y = -page.list.max_offset().y,
-                }
-                page.list.set_offset(offset);
+            "pageup" | "pagedown" | "home" | "end" | "up" | "down" if !live => {
+                page.focus(Action::Refresh, window, cx);
+                cx.notify();
+            }
+            key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down") if page.reviewing() => {
+                apply_scroll_key(&page.list, key, 50., 50.);
                 cx.notify();
             }
             key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
                 if permissions && (inspect || !matches!(key, "up" | "down")) =>
             {
-                let mut offset = page.permissions.offset();
-                match key {
-                    "up" => offset.y += px(32.),
-                    "down" => offset.y -= px(32.),
-                    "pageup" => offset.y += px(80.),
-                    "pagedown" => offset.y -= px(80.),
-                    "home" => offset.y = px(0.),
-                    _ => offset.y = -page.permissions.max_offset().y,
-                }
+                apply_scroll_key(&page.permissions, key, 32., 80.);
                 page.focus(Action::Permissions, window, cx);
-                page.permissions.set_offset(offset);
                 cx.notify();
             }
-            "up" | "down" if live && !page.reviewing() && page.snapshot.current().is_some() => {
-                let count = page.snapshot.items.len();
-                let step = if stroke.key == "up" { count - 1 } else { 1 };
-                let next = (page.snapshot.selected + step) % count;
+            "up" | "down" if !page.reviewing() && page.snapshot.current().is_some() => {
+                let n = page.snapshot.items.len();
+                let next =
+                    (page.snapshot.selected + if stroke.key == "up" { n - 1 } else { 1 }) % n;
                 self.plugin_action(&page, Action::Select(next), window, cx);
             }
-            // GPUI sends Enter and Space to the focused command on key-up.
             _ => return,
         }
         window.prevent_default();
@@ -746,11 +782,40 @@ impl Desktop {
 }
 
 pub(super) fn short_release(version: &str) -> bool {
-    // Version is free-form in the manifest. Permit a short numeric release
-    // here, never relay raw build strings, source locations or author data.
-    let parts: Vec<_> = version.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+    let mut parts = version.split('.');
+    let ok = |p: Option<&str>| {
+        p.is_some_and(|s| !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_fallback_keeps_selection_when_pagination_shrinks_and_lands_on_filters_when_empty() {
+        let revoke = Action::Change(Change::Revoke(iris_plugin_host::Capability::ReadState));
+        for (missing, len, sel, st, tg, perm, expected) in [
+            (Action::Next, 5, 4, true, true, false, Action::Select(4)),
+            (Action::Previous, 3, 5, true, true, false, Action::Select(2)),
+            (Action::Select(0), 0, 0, true, true, false, Action::Status),
+            (Action::Select(0), 0, 0, false, true, false, Action::Tag),
+            (
+                Action::Select(0),
+                0,
+                0,
+                false,
+                false,
+                false,
+                Action::Refresh,
+            ),
+            (revoke, 1, 0, true, true, true, Action::Permissions),
+        ] {
+            assert_eq!(
+                fallback_focus_action(missing, len, sel, st, tg, perm),
+                expected
+            );
+        }
+    }
 }

@@ -3,7 +3,7 @@
 use super::super::{Action, Desktop, Picker};
 use super::{
     Appearance, Control, State, ViewerResult, checkpoint_digest,
-    find::{self, Hit, Outcome},
+    find::{Hit, MatchIndex, Outcome},
     navigation::Anchor,
     viewport::Viewport,
 };
@@ -15,6 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Search {
     field: Entity<SingleLine>,
     _watch: Subscription,
+    index: Option<MatchIndex>,
     result: Option<([u8; 32], Outcome)>,
 }
 
@@ -87,7 +88,7 @@ impl State {
     pub(in crate::ui::plugins::viewers) fn find_feedback(
         &self,
         page: &ViewerResult,
-        len: usize,
+        literal: &str,
         a: Appearance,
         cx: &App,
     ) -> Option<(String, Option<Range<usize>>)> {
@@ -99,7 +100,7 @@ impl State {
             Outcome::Empty => a.label("请输入要查找的文字。", "Enter text to find."),
             Outcome::Missing => a.label("本页正文没有匹配项。", "No matches in this page's text."),
             Outcome::Found(hit) => {
-                let range = hit.in_literal(self.source_range(page)?, len)?;
+                let range = hit.in_literal_str(self.source_range(page)?, literal)?;
                 return Some((self.hit_label(text, hit, a)?, Some(range)));
             }
         };
@@ -135,6 +136,7 @@ impl Picker {
             self.reading.search = Some(Search {
                 field,
                 _watch: watch,
+                index: None,
                 result: None,
             });
             self.refocus(Action::Read(control), window, cx);
@@ -164,8 +166,25 @@ impl Picker {
             _ => origin,
         };
         let query = input.draft.text.as_str();
-        let outcome = find::locate(text, query, from, backward);
-        search.result = Some((checkpoint_digest(&[query.as_bytes()]), outcome));
+        let digest = checkpoint_digest(&[query.as_bytes()]);
+        if query.trim().is_empty() {
+            search.index = None;
+            search.result = Some((digest, Outcome::Empty));
+            cx.notify();
+            return;
+        }
+        if !search
+            .index
+            .as_ref()
+            .is_some_and(|idx| idx.matches_query(&digest))
+        {
+            search.index = MatchIndex::new(text, query);
+        }
+        let outcome = match &search.index {
+            Some(idx) => idx.locate(text, query, from, backward),
+            None => Outcome::Empty,
+        };
+        search.result = Some((digest, outcome));
         if let Outcome::Found(hit) = outcome {
             self.reading.reveal_hit(hit);
         }

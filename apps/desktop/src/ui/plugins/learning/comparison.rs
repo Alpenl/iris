@@ -56,18 +56,16 @@ impl Desktop {
             return Err(CHANGED);
         }
         let active = self.contributions.active.as_ref().ok_or(CHANGED)?;
-        let snapshot = self.plugin_center.read(cx).snapshot(
+        let snap = self.plugin_center.read(cx).snapshot(
             ProfileMode::Normal,
             page.snapshot.filters,
             Some(&active.lease.owner),
         );
-        let waiting = Page::notification(snapshot, entry.waiting().into(), true, cx);
+        let waiting = Page::notification(snap, entry.waiting().into(), true, cx);
         waiting.focus(Action::Refresh, window, cx);
         self.plugins.as_mut().expect("current approval").page = waiting.clone();
         cx.notify();
 
-        // A window switch is irreversible for this request, even if focus
-        // comes back before the reply. Never open a hidden background panel.
         let stop = pending.cancel_token();
         let watching = Self::watch_culling_job(&stop, window, cx);
         cx.spawn_in(window, async move |view, cx| {
@@ -78,18 +76,17 @@ impl Desktop {
                     .contributions
                     .active
                     .as_ref()
-                    .and_then(|active| active.cancel.as_ref())
-                    .is_some_and(|token| token.same_token(&stop));
+                    .and_then(|a| a.cancel.as_ref())
+                    .is_some_and(|t| t.same_token(&stop));
                 if !current {
                     return;
                 }
                 if !view
                     .plugins
                     .as_ref()
-                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
+                    .is_some_and(|p| Rc::ptr_eq(&p.page, &waiting))
                 {
-                    view.release_contributions(cx);
-                    return;
+                    return view.release_contributions(cx);
                 }
                 let failed = entry.failed();
                 let approved = if stop.is_cancelled()
@@ -101,13 +98,11 @@ impl Desktop {
                 } else {
                     result
                         .map_err(|_| failed)
-                        .and_then(|ready| view.accept_panel(&entry, ready, cx))
+                        .and_then(|r| view.accept_panel(&entry, r, cx))
                 };
                 if approved.is_ok()
                     && let Some(active) = view.contributions.active.as_mut()
                 {
-                    // Closing the waiting page normally cancels its pending
-                    // session. Only a consumed, validated reply may keep it.
                     active.cancel = None;
                 }
                 view.plugin_action(&waiting, Action::Close, window, cx);
@@ -119,11 +114,11 @@ impl Desktop {
                     } = active.lease.scope
                 {
                     let mounted = match entry {
-                        PanelRequest::Comparison(entry) => {
-                            view.bind_culling(entry, cx) && view.begin_culling(window, cx)
+                        PanelRequest::Comparison(e) => {
+                            view.bind_culling(e, cx) && view.begin_culling(window, cx)
                         }
-                        PanelRequest::Learning(entry, _) => {
-                            view.bind_study(entry, cx) && view.begin_study(window, cx)
+                        PanelRequest::Learning(e, _) => {
+                            view.bind_study(e, cx) && view.begin_study(window, cx)
                         }
                     };
                     if mounted {
@@ -132,9 +127,7 @@ impl Desktop {
                         return;
                     }
                 }
-                view.revoke_culling(window, cx);
-                view.revoke_study(window, cx);
-                view.release_contributions(cx);
+                view.clear_contributions(window, cx);
                 view.message.get_or_insert(failed);
                 cx.notify();
             });
@@ -149,10 +142,10 @@ impl Desktop {
         ready: runner::Ready,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        let active = self.current_contribution(cx).ok_or(CHANGED)?;
         match entry {
-            PanelRequest::Comparison(entry) => self.accept_comparison(entry, ready, cx),
+            PanelRequest::Comparison(entry) => self.accept_comparison(active, entry, ready, cx),
             PanelRequest::Learning(entry, command) => {
-                let active = self.current_contribution(cx).ok_or(CHANGED)?;
                 let target = active.context.target.ok_or(CHANGED)?;
                 if !matches!(active.purpose, Purpose::Study | Purpose::Highlights)
                     || !entry.approved_panel(
@@ -164,14 +157,9 @@ impl Desktop {
                 {
                     return Err(CHANGED);
                 }
-                self.plugin_center.update(cx, |center, _| {
-                    center.finish_learning(
-                        active.context.profile,
-                        &active.lease,
-                        target,
-                        command,
-                        ready,
-                    )
+                let (profile, lease) = (active.context.profile, active.lease.clone());
+                self.plugin_center.update(cx, |c, _| {
+                    c.finish_learning(profile, &lease, target, command, ready)
                 })
             }
         }
@@ -179,11 +167,11 @@ impl Desktop {
 
     fn accept_comparison(
         &self,
+        active: &super::Active,
         entry: &culling::Contribution,
         ready: runner::Ready,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        let active = self.current_contribution(cx).ok_or(CHANGED)?;
         let review = active.comparison.as_ref().ok_or(CHANGED)?;
         if review.command != entry.command()
             || review.folder != entry.folder()
@@ -192,8 +180,10 @@ impl Desktop {
         {
             return Err(CHANGED);
         }
-        self.plugin_center.update(cx, |center, _| {
-            center.finish_comparison(active.context.profile, &active.lease, review.folder, ready)
+        let (profile, lease, folder) =
+            (active.context.profile, active.lease.clone(), review.folder);
+        self.plugin_center.update(cx, |c, _| {
+            c.finish_comparison(profile, &lease, folder, ready)
         })
     }
 }
