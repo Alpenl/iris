@@ -31,6 +31,13 @@ fn approval_times_are_unambiguous_at_calendar_boundaries() {
     ] {
         assert_eq!(utc(UNIX_EPOCH + Duration::from_secs(seconds)), expected);
     }
+    assert_eq!(
+        grouped("0123456789abcdeffedcba9876543210"),
+        "0123456789abcdef fedcba9876543210"
+    );
+    let unicode_pub = format!("{}中文发布者名称测试字符串", "a".repeat(15));
+    let g = grouped(&unicode_pub);
+    assert!(!g.contains('\u{FFFD}') && g.replace(' ', "") == unicode_pub);
 }
 
 #[test]
@@ -51,8 +58,7 @@ fn update_distinguishes_removed_permissions_and_changes_to_existing_access() {
     let summary = update_summary(&changes, &before, &[Capability::ReadState]);
     assert!(summary.contains("移除权限 · 发送通知"));
     assert!(summary.contains("声明变化 · 网络访问、本地文件、字幕传输、可选依赖"));
-    assert!(!summary.contains("读取播放状态"));
-    assert!(!summary.contains("未变化"));
+    assert!(!summary.contains("读取播放状态") && !summary.contains("未变化"));
 }
 
 struct Case {
@@ -141,8 +147,8 @@ impl Case {
     fn review(&self, version: &str) -> Result<Review> {
         let (store, trust) = self.center.installer(self.scope(), &self.page()).unwrap();
         let cancel = CancelToken::new();
-        let source = Source::open(&self.profile, self.scope(), store, trust, &cancel)?;
-        source.review(&self.path(version), &cancel)
+        Source::open(&self.profile, self.scope(), store, trust, &cancel)?
+            .review(&self.path(version), &cancel)
     }
 
     fn manage(&self, action: Management) -> Review {
@@ -166,9 +172,8 @@ impl Case {
                 assert!(self.center.installation(key, owner).is_none());
                 assert!(
                     self.center
-                        .inspect(|_, sessions| sessions.iter().all(|session| {
-                            !session.is_enabled(owner)
-                                && !session.has_grant(owner, Capability::Notifications)
+                        .inspect(|_, sessions| sessions.iter().all(|s| {
+                            !s.is_enabled(owner) && !s.has_grant(owner, Capability::Notifications)
                         }))
                         .unwrap()
                 );
@@ -182,14 +187,13 @@ impl Case {
 #[test]
 fn picker_cannot_use_package_keys_directory_hints_or_another_profile() {
     let case = Case::new();
-    let page = case.page();
-    assert!(ordinary(false, &page));
-    assert!(!ordinary(true, &page));
-    let scope = case.scope();
+    let (page, scope) = (case.page(), case.scope());
+    assert!(ordinary(false, &page) && !ordinary(true, &page));
     for mode in [ProfileMode::Private, ProfileMode::Safe] {
         let restricted = case.center.snapshot(mode, Filters::default(), None);
-        assert!(!ordinary(false, &restricted));
-        assert!(case.center.installer(scope, &restricted).is_none());
+        assert!(
+            !ordinary(false, &restricted) && case.center.installer(scope, &restricted).is_none()
+        );
     }
     let catalog = case.center.project(
         ProfileMode::Normal,
@@ -197,8 +201,7 @@ fn picker_cannot_use_package_keys_directory_hints_or_another_profile() {
         None,
         Some([].into()),
     );
-    assert!(!ordinary(false, &catalog));
-    assert!(case.center.installer(scope, &catalog).is_none());
+    assert!(!ordinary(false, &catalog) && case.center.installer(scope, &catalog).is_none());
     assert!(
         case.center
             .installer((scope.0, scope.1 + 1), &page)
@@ -224,7 +227,7 @@ fn picker_cannot_use_package_keys_directory_hints_or_another_profile() {
     case.approve(BASE_VERSION);
     let review = case.review(BASE_VERSION).unwrap();
     let summary = review.summary();
-    for label in [
+    for s in [
         "trusted/offline",
         "公钥 SHA-256",
         "包 SHA-256",
@@ -232,14 +235,13 @@ fn picker_cannot_use_package_keys_directory_hints_or_another_profile() {
         "发送通知",
         "未联网",
     ] {
-        assert!(summary.contains(label));
+        assert!(summary.contains(s));
     }
-    assert!(!summary.contains(case.release.to_str().unwrap()));
-    assert!(!summary.contains("新增权限"));
-    assert!(!summary.contains("变化未知"));
-    let other = Case::new();
+    for bad in [case.release.to_str().unwrap(), "新增权限", "变化未知"] {
+        assert!(!summary.contains(bad));
+    }
     assert_eq!(
-        review.apply(&other.profile, &CancelToken::new()),
+        review.apply(&Case::new().profile, &CancelToken::new()),
         Err(InstallError::Stale)
     );
     let cancel = CancelToken::new();
@@ -282,8 +284,11 @@ fn changed_approval_or_revocation_between_confirmation_and_write_is_rejected() {
         reviewed.apply(&case.profile, &token),
         Err(InstallError::Revoked)
     );
-    let root = case.profile.root().unwrap().join("plugins");
-    let store = InstallStore::open(&root, ProfileMode::Normal).unwrap();
+    let store = InstallStore::open(
+        &case.profile.root().unwrap().join("plugins"),
+        ProfileMode::Normal,
+    )
+    .unwrap();
     assert!(store.selections().unwrap().is_empty());
 }
 
@@ -294,8 +299,10 @@ fn install_pin_uninstall_and_reinstall_leave_no_session_or_grant() {
     case.apply(case.review(BASE_VERSION).unwrap());
     let first = case.page();
     let row = first.current().unwrap();
-    assert!(row.status == Status::Disabled);
-    assert_eq!(row.permissions, [(Capability::Notifications, Grant::None)]);
+    assert!(
+        row.status == Status::Disabled
+            && row.permissions == [(Capability::Notifications, Grant::None)]
+    );
     let work = case.profile.root().unwrap().join("user-work");
     fs::write(&work, b"preserved").unwrap();
     case.apply(case.manage(Management::Pin));
@@ -316,17 +323,16 @@ fn install_pin_uninstall_and_reinstall_leave_no_session_or_grant() {
     let key = case.scope();
     case.center
         .edit(|index, sessions| {
-            let mut session = Session::enabled(old.clone(), GrantScope::normal(key.0, 1, 1, 0));
-            let access = Access::local(Capability::Notifications, Requester::User, 1, 0);
-            session
-                .grant(
-                    index,
-                    Requester::User,
-                    access,
-                    Instant::now() + Duration::from_secs(30),
-                )
-                .unwrap();
-            sessions.push(session);
+            let mut s = Session::enabled(old.clone(), GrantScope::normal(key.0, 1, 1, 0));
+            let a = Access::local(Capability::Notifications, Requester::User, 1, 0);
+            s.grant(
+                index,
+                Requester::User,
+                a,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            sessions.push(s);
         })
         .unwrap();
     assert!(case.page().current().unwrap().status == Status::Enabled);
@@ -336,23 +342,20 @@ fn install_pin_uninstall_and_reinstall_leave_no_session_or_grant() {
     case.apply(remove);
     assert!(case.page().items.is_empty());
     case.scan();
-    assert!(case.page().items.is_empty());
-    assert!(matches!(
-        case.review(UPDATE_VERSION),
-        Err(InstallError::Pinned)
-    ));
+    assert!(
+        case.page().items.is_empty()
+            && matches!(case.review(UPDATE_VERSION), Err(InstallError::Pinned))
+    );
     case.apply(case.review(BASE_VERSION).unwrap());
     let fresh = case.page();
     let selected = case.center.selected_release(key, &fresh).unwrap();
-    assert!(selected.pinned());
-    assert!(!selected.same_selection(&prior));
+    assert!(selected.pinned() && !selected.same_selection(&prior));
     assert!(!case.center.retire_selection(key, &fresh, &prior, true));
     let current = fresh.current().unwrap();
     assert_ne!(current.owner.registration(), Some(&old));
-    assert!(current.status == Status::Disabled);
-    assert_eq!(
-        current.permissions,
-        [(Capability::Notifications, Grant::None)]
+    assert!(
+        current.status == Status::Disabled
+            && current.permissions == [(Capability::Notifications, Grant::None)]
     );
     assert_eq!(fs::read(work).unwrap(), b"preserved");
 }
@@ -365,17 +368,15 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
     case.approve(UPDATE_VERSION);
     let pending = case.review(UPDATE_VERSION).unwrap();
     let summary = pending.summary();
-    assert!(summary.contains("从 0.0.1 更新"));
-    assert!(!summary.contains("移除权限"));
-    assert!(!summary.contains("变化未知"));
     assert!(
-        summary
-            .lines()
-            .any(|line| line == "新增权限 · 读取播放状态")
+        summary.contains("从 0.0.1 更新")
+            && !summary.contains("移除权限")
+            && !summary.contains("变化未知")
     );
-    assert!(summary.lines().any(|line| line.starts_with("声明权限 · ")
-        && line.contains("发送通知")
-        && line.contains("读取播放状态")));
+    assert!(summary.lines().any(|l| l == "新增权限 · 读取播放状态"));
+    assert!(summary.lines().any(|l| l.starts_with("声明权限 · ")
+        && l.contains("发送通知")
+        && l.contains("读取播放状态")));
     drop(pending);
     case.scan();
     assert_eq!(
@@ -385,7 +386,7 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
             .version(),
         BASE_VERSION
     );
-    // A missing installation cannot serve as an empty permission baseline.
+
     let archived = case
         .profile
         .root()
@@ -396,11 +397,14 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
     let held = case.release.join("held.irisplugin");
     fs::rename(&archived, &held).unwrap();
     let summary = case.review(UPDATE_VERSION).unwrap().summary();
-    assert!(summary.contains("权限和依赖变化未知"));
-    assert!(summary.contains("读取播放状态"));
-    assert!(!summary.contains("新增权限"));
-    assert!(!summary.contains("未变化"));
-    assert!(!summary.contains(case.profile.root().unwrap().to_str().unwrap()));
+    assert!(summary.contains("权限和依赖变化未知") && summary.contains("读取播放状态"));
+    for bad in [
+        "新增权限",
+        "未变化",
+        case.profile.root().unwrap().to_str().unwrap(),
+    ] {
+        assert!(!summary.contains(bad));
+    }
     fs::rename(&held, &archived).unwrap();
     case.apply(case.review(UPDATE_VERSION).unwrap());
     assert!(
@@ -409,13 +413,12 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
             .unwrap()
             .permissions
             .iter()
-            .all(|(_, grant)| *grant == Grant::None)
+            .all(|(_, g)| *g == Grant::None)
     );
     case.apply(case.manage(Management::Revoke));
     let denied = case.page();
     let item = denied.current().unwrap();
-    assert!(item.status == Status::Unverified);
-    assert!(item.owner.registration().is_none());
+    assert!(item.status == Status::Unverified && item.owner.registration().is_none());
     assert!(item.detail.as_ref().unwrap().contains("已撤销"));
     assert!(
         !case
@@ -427,9 +430,9 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
     case.trust = LocalTrust::default();
     case.center = PluginCenter::with_trust(ProfileMode::Normal, case.trust.clone());
     case.scan();
-    let old = case.issue(UPDATE_VERSION);
     assert!(matches!(
-        case.trust.approve_local(old, &case.release),
+        case.trust
+            .approve_local(case.issue(UPDATE_VERSION), &case.release),
         Err(InstallError::Revoked)
     ));
     assert!(matches!(

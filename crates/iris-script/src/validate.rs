@@ -6,11 +6,12 @@ use crate::{
         Stmt, TemplatePart, VarDeclarator,
     },
     error::{ScriptError, SourceSpan},
-    types::EntryExport,
+    types::{EntryExport, StaticHostUsage},
 };
 use std::collections::BTreeSet;
 
-/// Ambient globals statically and dynamically blocked inside the Iris script sandbox.
+const MAX_VALIDATE_DEPTH: usize = 96;
+
 pub(crate) fn is_forbidden_global(name: &str) -> bool {
     matches!(
         name,
@@ -33,429 +34,467 @@ pub(crate) fn is_forbidden_global(name: &str) -> bool {
     )
 }
 
-/// Prototype-escape property names statically and dynamically blocked everywhere.
 #[inline]
 pub(crate) fn is_forbidden_property(name: &str) -> bool {
-    if !matches!(name.as_bytes().first(), Some(b'_' | b'p' | b'c')) {
-        return false;
-    }
-    matches!(
-        name,
-        "__proto__"
-            | "prototype"
-            | "constructor"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-    )
+    matches!(name.as_bytes().first(), Some(b'_' | b'p' | b'c'))
+        && matches!(
+            name,
+            "__proto__"
+                | "prototype"
+                | "constructor"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+        )
 }
 
 pub(crate) struct ValidationSummary {
     pub entry_exports: Vec<EntryExport>,
     pub export_names: Vec<String>,
+    pub host_usage: StaticHostUsage,
 }
 
-const MAX_VALIDATE_DEPTH: usize = 96;
+fn static_str(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::String(s, _) => Some(s.as_str()),
+        Expr::Template { parts, .. } => match parts.as_slice() {
+            [TemplatePart::Literal(s)] => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn member_name(prop: &MemberProp) -> Option<&str> {
+    match prop {
+        MemberProp::Ident(name, _) => Some(name.as_ref()),
+        MemberProp::Computed(expr) => static_str(expr),
+    }
+}
+
+fn is_media_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name.as_ref() == "media",
+        Expr::Member { property, .. } => member_name(property) == Some("media"),
+        Expr::OptionalChain { steps, .. } => matches!(
+            steps.last(),
+            Some(ChainStep::Member { property, .. }) if member_name(property) == Some("media")
+        ),
+        _ => false,
+    }
+}
+
+fn record_method_call(usage: &mut StaticHostUsage, method: Option<&str>, media_receiver: bool) {
+    match method {
+        Some("toast") => usage.notifications = true,
+        Some("get" | "set" | "update") if media_receiver => usage.read_state = true,
+        _ => {}
+    }
+}
+
+fn record_chain_call(usage: &mut StaticHostUsage, base: &Expr, prefix: &[ChainStep]) {
+    if let Some(ChainStep::Member { property, .. }) = prefix.last() {
+        let media_rx = if prefix.len() >= 2 {
+            matches!(
+                &prefix[prefix.len() - 2],
+                ChainStep::Member { property: prev, .. } if member_name(prev) == Some("media")
+            )
+        } else {
+            is_media_expr(base)
+        };
+        record_method_call(usage, member_name(property), media_rx);
+    }
+}
+
+fn record_callee_expr(usage: &mut StaticHostUsage, callee: &Expr) {
+    match callee {
+        Expr::Member {
+            object, property, ..
+        } => record_method_call(usage, member_name(property), is_media_expr(object)),
+        Expr::OptionalChain { base, steps, .. } => record_chain_call(usage, base, steps),
+        _ => {}
+    }
+}
 
 fn check_depth(depth: usize, span: SourceSpan) -> Result<(), ScriptError> {
     if depth > MAX_VALIDATE_DEPTH {
-        return Err(ScriptError::syntax(
+        Err(ScriptError::syntax(
             "AST nesting depth exceeds validation limit",
             span,
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
-pub(crate) fn validate_program(program: &Program) -> Result<ValidationSummary, ScriptError> {
-    let mut export_set = BTreeSet::new();
-    let mut entry_set = BTreeSet::new();
-
-    for item in &program.body {
-        match item {
-            ModuleItem::Stmt(stmt) => validate_stmt(stmt, 0)?,
-            ModuleItem::ExportDecl(ExportDecl::Var(_, decls)) => {
-                for decl in decls {
-                    validate_declarator(decl, 0)?;
-                    collect_pattern_names(&decl.pattern, &mut |name, span| {
-                        register_export(name, span, &mut export_set, &mut entry_set)
-                    })?;
-                }
-            }
-            ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
-                validate_fn(func, 0)?;
-                if let Some(name) = &func.name {
-                    register_export(name, func.span, &mut export_set, &mut entry_set)?;
-                }
-            }
-            ModuleItem::ExportDefault(ExportDefault::Fn(func)) => {
-                validate_fn(func, 0)?;
-                register_export("default", func.span, &mut export_set, &mut entry_set)?;
-            }
-            ModuleItem::ExportDefault(ExportDefault::Expr(expr, span)) => {
-                validate_expr(expr, 0)?;
-                register_export("default", *span, &mut export_set, &mut entry_set)?;
-            }
-            ModuleItem::ExportNamed(specs) => {
-                for spec in specs {
-                    check_ident(&spec.local, spec.span)?;
-                    check_property_name(&spec.exported, spec.span)?;
-                    register_export(&spec.exported, spec.span, &mut export_set, &mut entry_set)?;
-                }
-            }
-        }
+fn check_prop(name: &str, span: SourceSpan) -> Result<(), ScriptError> {
+    if is_forbidden_property(name) {
+        Err(ScriptError::forbidden_prop(name, Some(span)))
+    } else {
+        Ok(())
     }
-
-    Ok(ValidationSummary {
-        entry_exports: entry_set.into_iter().collect(),
-        export_names: export_set.into_iter().collect(),
-    })
-}
-
-fn register_export(
-    name: &str,
-    span: SourceSpan,
-    export_set: &mut BTreeSet<String>,
-    entry_set: &mut BTreeSet<EntryExport>,
-) -> Result<(), ScriptError> {
-    if !export_set.insert(name.to_owned()) {
-        return Err(ScriptError::syntax(
-            format!("duplicate export `{name}`"),
-            span,
-        ));
-    }
-    if let Some(entry) = EntryExport::from_name(name) {
-        entry_set.insert(entry);
-    }
-    Ok(())
 }
 
 fn check_ident(name: &str, span: SourceSpan) -> Result<(), ScriptError> {
     if is_forbidden_global(name) {
         return Err(ScriptError::forbidden_global(name, Some(span)));
     }
-    check_property_name(name, span)
+    check_prop(name, span)
 }
 
-fn check_property_name(name: &str, span: SourceSpan) -> Result<(), ScriptError> {
-    if is_forbidden_property(name) {
-        return Err(ScriptError::forbidden_prop(name, Some(span)));
-    }
-    Ok(())
-}
-
-fn validate_prop_key(key: &PropKey, depth: usize) -> Result<(), ScriptError> {
-    match key {
-        PropKey::Ident(name, span) | PropKey::Str(name, span) => check_property_name(name, *span),
-        PropKey::Num(_, _) => Ok(()),
-        PropKey::Computed(expr, span) => {
-            check_static_computed_prop(expr, *span)?;
-            validate_expr(expr, depth + 1)
+pub(crate) fn validate_program(program: &Program) -> Result<ValidationSummary, ScriptError> {
+    let (mut exports, mut entries) = (BTreeSet::new(), BTreeSet::new());
+    let mut v = Validator(StaticHostUsage::default());
+    let mut reg = |name: &str, span: SourceSpan| -> Result<(), ScriptError> {
+        if !exports.insert(name.to_owned()) {
+            return Err(ScriptError::syntax(
+                format!("duplicate export `{name}`"),
+                span,
+            ));
         }
-    }
-}
-
-fn check_static_computed_prop(expr: &Expr, fallback_span: SourceSpan) -> Result<(), ScriptError> {
-    if let Expr::String(s, sspan) = expr {
-        check_property_name(s, *sspan)?;
-    } else if let Expr::Template { parts, .. } = expr
-        && parts.len() == 1
-        && let TemplatePart::Literal(s) = &parts[0]
-    {
-        check_property_name(s, fallback_span)?;
-    }
-    Ok(())
-}
-
-fn validate_member_prop(
-    prop: &MemberProp,
-    span: SourceSpan,
-    depth: usize,
-) -> Result<(), ScriptError> {
-    match prop {
-        MemberProp::Ident(name, nspan) => check_property_name(name, *nspan),
-        MemberProp::Computed(expr) => {
-            check_static_computed_prop(expr, span)?;
-            validate_expr(expr, depth + 1)
+        if let Some(entry) = EntryExport::from_name(name) {
+            entries.insert(entry);
         }
-    }
-}
-
-fn validate_pattern(pattern: &Pattern, depth: usize) -> Result<(), ScriptError> {
-    match pattern {
-        Pattern::Ident(name, span) => {
-            check_depth(depth, *span)?;
-            check_ident(name, *span)
-        }
-        Pattern::Array {
-            elements,
-            rest,
-            span,
-        } => {
-            check_depth(depth, *span)?;
-            for elem in elements.iter().flatten() {
-                validate_pattern(&elem.pattern, depth + 1)?;
-                validate_opt_expr(elem.default.as_ref(), depth + 1)?;
+        Ok(())
+    };
+    for item in &program.body {
+        match item {
+            ModuleItem::Stmt(stmt) => v.stmt(stmt, 0)?,
+            ModuleItem::ExportDecl(ExportDecl::Var(_, decls)) => {
+                for decl in decls {
+                    v.decl(decl, 0)?;
+                    for_each_pat_ident(&decl.pattern, &mut reg)?;
+                }
             }
-            rest.as_deref()
-                .map_or(Ok(()), |(p, _)| validate_pattern(p, depth + 1))
-        }
-        Pattern::Object { props, rest, span } => {
-            check_depth(depth, *span)?;
-            for prop in props {
-                validate_prop_key(&prop.key, depth + 1)?;
-                validate_pattern(&prop.value, depth + 1)?;
-                validate_opt_expr(prop.default.as_ref(), depth + 1)?;
+            ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
+                v.func(func, 0)?;
+                if let Some(name) = &func.name {
+                    reg(name, func.span)?;
+                }
             }
-            rest.as_deref()
-                .map_or(Ok(()), |(name, s)| check_ident(name, *s))
+            ModuleItem::ExportDefault(ExportDefault::Fn(func)) => {
+                v.func(func, 0)?;
+                reg("default", func.span)?;
+            }
+            ModuleItem::ExportDefault(ExportDefault::Expr(expr, span)) => {
+                v.expr(expr, 0)?;
+                reg("default", *span)?;
+            }
+            ModuleItem::ExportNamed(specs) => {
+                for s in specs {
+                    check_ident(&s.local, s.span)?;
+                    check_prop(&s.exported, s.span)?;
+                    reg(&s.exported, s.span)?;
+                }
+            }
         }
     }
+    Ok(ValidationSummary {
+        entry_exports: entries.into_iter().collect(),
+        export_names: exports.into_iter().collect(),
+        host_usage: v.0,
+    })
 }
 
-fn collect_pattern_names(
-    pattern: &Pattern,
+fn for_each_pat_ident(
+    pat: &Pattern,
     f: &mut impl FnMut(&str, SourceSpan) -> Result<(), ScriptError>,
 ) -> Result<(), ScriptError> {
-    match pattern {
+    match pat {
         Pattern::Ident(name, span) => f(name, *span),
         Pattern::Array { elements, rest, .. } => {
-            for elem in elements.iter().flatten() {
-                collect_pattern_names(&elem.pattern, f)?;
+            for e in elements.iter().flatten() {
+                for_each_pat_ident(&e.pattern, f)?;
             }
-            if let Some(rest_pair) = rest {
-                collect_pattern_names(&rest_pair.0, f)?;
-            }
-            Ok(())
+            rest.as_deref()
+                .map_or(Ok(()), |(p, _)| for_each_pat_ident(p, f))
         }
         Pattern::Object { props, rest, .. } => {
-            for prop in props {
-                collect_pattern_names(&prop.value, f)?;
-            }
-            if let Some(rest_pair) = rest {
-                f(&rest_pair.0, rest_pair.1)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_opt_expr(expr: Option<&Expr>, depth: usize) -> Result<(), ScriptError> {
-    if let Some(e) = expr {
-        validate_expr(e, depth)?;
-    }
-    Ok(())
-}
-
-fn validate_stmts(stmts: &[Stmt], depth: usize) -> Result<(), ScriptError> {
-    for stmt in stmts {
-        validate_stmt(stmt, depth)?;
-    }
-    Ok(())
-}
-
-fn validate_decls(decls: &[VarDeclarator], depth: usize) -> Result<(), ScriptError> {
-    for decl in decls {
-        validate_declarator(decl, depth)?;
-    }
-    Ok(())
-}
-
-fn validate_declarator(decl: &VarDeclarator, depth: usize) -> Result<(), ScriptError> {
-    validate_pattern(&decl.pattern, depth + 1)?;
-    validate_opt_expr(decl.init.as_ref(), depth + 1)
-}
-
-fn validate_fn(func: &FnDecl, depth: usize) -> Result<(), ScriptError> {
-    check_depth(depth, func.span)?;
-    if let Some(name) = &func.name {
-        check_ident(name, func.span)?;
-    }
-    for param in &func.params {
-        validate_pattern(&param.pattern, depth + 1)?;
-        validate_opt_expr(param.default.as_ref(), depth + 1)?;
-    }
-    match &func.body {
-        FnBody::Block(stmts) => validate_stmts(stmts, depth + 1),
-        FnBody::Expr(expr) => validate_expr(expr, depth + 1),
-    }
-}
-
-fn validate_stmt(stmt: &Stmt, depth: usize) -> Result<(), ScriptError> {
-    check_depth(depth, SourceSpan::new(1, 1))?;
-    match stmt {
-        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
-        Stmt::Block(stmts) => validate_stmts(stmts, depth + 1),
-        Stmt::Var(_, decls) => validate_decls(decls, depth + 1),
-        Stmt::Fn(func) => validate_fn(func, depth + 1),
-        Stmt::Expr(expr) | Stmt::Throw(expr) => validate_expr(expr, depth + 1),
-        Stmt::Return(expr) => validate_opt_expr(expr.as_deref(), depth + 1),
-        Stmt::If(if_stmt) => {
-            validate_expr(&if_stmt.cond, depth + 1)?;
-            validate_stmt(&if_stmt.then_branch, depth + 1)?;
-            if_stmt
-                .else_branch
-                .as_deref()
-                .map_or(Ok(()), |e| validate_stmt(e, depth + 1))
-        }
-        Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
-            validate_expr(cond, depth + 1)?;
-            validate_stmt(body, depth + 1)
-        }
-        Stmt::For(for_stmt) => {
-            match &for_stmt.init {
-                Some(ForInit::Var(_, decls)) => validate_decls(decls, depth + 1)?,
-                Some(ForInit::Expr(e)) => validate_expr(e, depth + 1)?,
-                None => {}
-            }
-            validate_opt_expr(for_stmt.cond.as_ref(), depth + 1)?;
-            validate_opt_expr(for_stmt.update.as_ref(), depth + 1)?;
-            validate_stmt(&for_stmt.body, depth + 1)
-        }
-        Stmt::ForOf(fe) | Stmt::ForIn(fe) => {
-            let (ForEachLeft::Var(_, pat) | ForEachLeft::Target(pat)) = &fe.left;
-            validate_pattern(pat, depth + 1)?;
-            validate_expr(&fe.right, depth + 1)?;
-            validate_stmt(&fe.body, depth + 1)
-        }
-        Stmt::Switch(sw) => {
-            validate_expr(&sw.discriminant, depth + 1)?;
-            for c in &sw.cases {
-                validate_opt_expr(c.test.as_ref(), depth + 1)?;
-                validate_stmts(&c.body, depth + 1)?;
-            }
-            Ok(())
-        }
-        Stmt::Try(tr) => {
-            if let Some(pat) = &tr.catch_param {
-                validate_pattern(pat, depth + 1)?;
-            }
-            for s in tr
-                .block
-                .iter()
-                .chain(tr.catch_block.iter().flatten())
-                .chain(tr.finally_block.iter().flatten())
-            {
-                validate_stmt(s, depth + 1)?;
-            }
-            Ok(())
-        }
-        Stmt::Labeled { body, .. } => validate_stmt(body, depth + 1),
-    }
-}
-
-fn validate_call_args(args: &[CallArg], depth: usize) -> Result<(), ScriptError> {
-    for arg in args {
-        match arg {
-            CallArg::Expr(e) | CallArg::Spread(e) => validate_expr(e, depth + 1)?,
-        }
-    }
-    Ok(())
-}
-
-fn validate_expr(expr: &Expr, depth: usize) -> Result<(), ScriptError> {
-    check_depth(depth, expr.span())?;
-    match expr {
-        Expr::Undefined(_)
-        | Expr::Null(_)
-        | Expr::Bool(_, _)
-        | Expr::Number(_, _)
-        | Expr::String(_, _)
-        | Expr::Regex { .. }
-        | Expr::This(_) => Ok(()),
-        Expr::Template { parts, .. } => {
-            for p in parts {
-                if let TemplatePart::Expr(e) = p {
-                    validate_expr(e, depth + 1)?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Ident(name, span) => check_ident(name, *span),
-        Expr::Array { elements, .. } => {
-            for el in elements {
-                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
-                    validate_expr(e, depth + 1)?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Object { props, .. } => {
             for p in props {
-                match p {
-                    ObjProp::KeyValue { key, value, .. } => {
-                        validate_prop_key(key, depth + 1)?;
-                        validate_expr(value, depth + 1)?;
+                for_each_pat_ident(&p.value, f)?;
+            }
+            rest.as_deref().map_or(Ok(()), |(name, s)| f(name, *s))
+        }
+    }
+}
+
+struct Validator(StaticHostUsage);
+
+impl Validator {
+    fn computed(&mut self, expr: &Expr, span: SourceSpan, d: usize) -> Result<(), ScriptError> {
+        if let Some(s) = static_str(expr) {
+            check_prop(s, span)?;
+        }
+        self.expr(expr, d + 1)
+    }
+
+    fn prop_key(&mut self, key: &PropKey, d: usize) -> Result<(), ScriptError> {
+        match key {
+            PropKey::Ident(name, s) | PropKey::Str(name, s) => check_prop(name, *s),
+            PropKey::Num(_, _) => Ok(()),
+            PropKey::Computed(expr, s) => self.computed(expr, *s, d),
+        }
+    }
+
+    fn member_prop(
+        &mut self,
+        p: &MemberProp,
+        span: SourceSpan,
+        d: usize,
+    ) -> Result<(), ScriptError> {
+        match p {
+            MemberProp::Ident(name, s) => check_prop(name, *s),
+            MemberProp::Computed(expr) => self.computed(expr, span, d),
+        }
+    }
+
+    fn pattern(&mut self, pat: &Pattern, d: usize) -> Result<(), ScriptError> {
+        match pat {
+            Pattern::Ident(name, span) => {
+                check_depth(d, *span)?;
+                check_ident(name, *span)
+            }
+            Pattern::Array {
+                elements,
+                rest,
+                span,
+            } => {
+                check_depth(d, *span)?;
+                for e in elements.iter().flatten() {
+                    self.pattern(&e.pattern, d + 1)?;
+                    if let Some(def) = &e.default {
+                        self.expr(def, d + 1)?;
                     }
-                    ObjProp::Spread(e, _) => validate_expr(e, depth + 1)?,
                 }
+                rest.as_deref()
+                    .map_or(Ok(()), |(p, _)| self.pattern(p, d + 1))
             }
-            Ok(())
-        }
-        Expr::Fn(func) => validate_fn(func, depth + 1),
-        Expr::Unary { expr, .. } | Expr::Await { expr, .. } | Expr::Update { target: expr, .. } => {
-            validate_expr(expr, depth + 1)
-        }
-        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
-            validate_expr(left, depth + 1)?;
-            validate_expr(right, depth + 1)
-        }
-        Expr::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            validate_expr(cond, depth + 1)?;
-            validate_expr(then_expr, depth + 1)?;
-            validate_expr(else_expr, depth + 1)
-        }
-        Expr::Assign { target, value, .. } => {
-            match target.as_ref() {
-                AssignTarget::Ident(name, span) => check_ident(name, *span)?,
-                AssignTarget::Member {
-                    object,
-                    property,
-                    span,
-                } => {
-                    validate_expr(object, depth + 1)?;
-                    validate_member_prop(property, *span, depth + 1)?;
-                }
-                AssignTarget::Pattern(pat) => validate_pattern(pat, depth + 1)?,
-            }
-            validate_expr(value, depth + 1)
-        }
-        Expr::Sequence { exprs, .. } => {
-            for e in exprs {
-                validate_expr(e, depth + 1)?;
-            }
-            Ok(())
-        }
-        Expr::Member {
-            object,
-            property,
-            span,
-            ..
-        } => {
-            validate_expr(object, depth + 1)?;
-            validate_member_prop(property, *span, depth + 1)
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
-            validate_expr(callee, depth + 1)?;
-            validate_call_args(args, depth + 1)
-        }
-        Expr::OptionalChain { base, steps, .. } => {
-            validate_expr(base, depth + 1)?;
-            for step in steps {
-                match step {
-                    ChainStep::Member { property, span, .. } => {
-                        validate_member_prop(property, *span, depth + 1)?;
+            Pattern::Object { props, rest, span } => {
+                check_depth(d, *span)?;
+                for p in props {
+                    self.prop_key(&p.key, d + 1)?;
+                    self.pattern(&p.value, d + 1)?;
+                    if let Some(def) = &p.default {
+                        self.expr(def, d + 1)?;
                     }
-                    ChainStep::Call { args, .. } => validate_call_args(args, depth + 1)?,
                 }
+                rest.as_deref()
+                    .map_or(Ok(()), |(name, s)| check_ident(name, *s))
             }
-            Ok(())
+        }
+    }
+
+    fn decl(&mut self, decl: &VarDeclarator, d: usize) -> Result<(), ScriptError> {
+        self.pattern(&decl.pattern, d + 1)?;
+        decl.init.as_ref().map_or(Ok(()), |e| self.expr(e, d + 1))
+    }
+
+    fn func(&mut self, func: &FnDecl, d: usize) -> Result<(), ScriptError> {
+        check_depth(d, func.span)?;
+        if let Some(name) = &func.name {
+            check_ident(name, func.span)?;
+        }
+        for param in &func.params {
+            self.pattern(&param.pattern, d + 1)?;
+            if let Some(def) = &param.default {
+                self.expr(def, d + 1)?;
+            }
+        }
+        match &func.body {
+            FnBody::Block(stmts) => stmts.iter().try_for_each(|s| self.stmt(s, d + 1)),
+            FnBody::Expr(expr) => self.expr(expr, d + 1),
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, d: usize) -> Result<(), ScriptError> {
+        check_depth(d, SourceSpan::new(1, 1))?;
+        let next = d + 1;
+        match stmt {
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+            Stmt::Block(stmts) => stmts.iter().try_for_each(|s| self.stmt(s, next)),
+            Stmt::Var(_, decls) => decls.iter().try_for_each(|decl| self.decl(decl, next)),
+            Stmt::Fn(func) => self.func(func, next),
+            Stmt::Expr(expr) | Stmt::Throw(expr) => self.expr(expr, next),
+            Stmt::Return(expr) => expr.as_deref().map_or(Ok(()), |e| self.expr(e, next)),
+            Stmt::If(i) => {
+                self.expr(&i.cond, next)?;
+                self.stmt(&i.then_branch, next)?;
+                i.else_branch
+                    .as_deref()
+                    .map_or(Ok(()), |e| self.stmt(e, next))
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                self.expr(cond, next)?;
+                self.stmt(body, next)
+            }
+            Stmt::For(f) => {
+                match &f.init {
+                    Some(ForInit::Var(_, decls)) => {
+                        decls.iter().try_for_each(|decl| self.decl(decl, next))?
+                    }
+                    Some(ForInit::Expr(e)) => self.expr(e, next)?,
+                    None => {}
+                }
+                if let Some(c) = &f.cond {
+                    self.expr(c, next)?;
+                }
+                if let Some(up) = &f.update {
+                    self.expr(up, next)?;
+                }
+                self.stmt(&f.body, next)
+            }
+            Stmt::ForOf(fe) | Stmt::ForIn(fe) => {
+                let (ForEachLeft::Var(_, pat) | ForEachLeft::Target(pat)) = &fe.left;
+                self.pattern(pat, next)?;
+                self.expr(&fe.right, next)?;
+                self.stmt(&fe.body, next)
+            }
+            Stmt::Switch(sw) => {
+                self.expr(&sw.discriminant, next)?;
+                for c in &sw.cases {
+                    if let Some(t) = &c.test {
+                        self.expr(t, next)?;
+                    }
+                    c.body.iter().try_for_each(|s| self.stmt(s, next))?;
+                }
+                Ok(())
+            }
+            Stmt::Try(tr) => {
+                if let Some(pat) = &tr.catch_param {
+                    self.pattern(pat, next)?;
+                }
+                tr.block
+                    .iter()
+                    .chain(tr.catch_block.iter().flatten())
+                    .chain(tr.finally_block.iter().flatten())
+                    .try_for_each(|s| self.stmt(s, next))
+            }
+            Stmt::Labeled { body, .. } => self.stmt(body, next),
+        }
+    }
+
+    fn call_args(&mut self, args: &[CallArg], d: usize) -> Result<(), ScriptError> {
+        args.iter().try_for_each(|a| match a {
+            CallArg::Expr(e) | CallArg::Spread(e) => self.expr(e, d + 1),
+        })
+    }
+
+    fn record_str(&mut self, s: &str) {
+        match s {
+            "bookmark.add" => self.0.annotations_cmd = true,
+            "playback.toggle" | "playback.play" | "playback.pause" | "playback.seek" => {
+                self.0.playback_cmd = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, d: usize) -> Result<(), ScriptError> {
+        check_depth(d, expr.span())?;
+        let next = d + 1;
+        match expr {
+            Expr::Undefined(_)
+            | Expr::Null(_)
+            | Expr::Bool(_, _)
+            | Expr::Number(_, _)
+            | Expr::Regex { .. }
+            | Expr::This(_) => Ok(()),
+            Expr::String(s, _) => {
+                self.record_str(s);
+                Ok(())
+            }
+            Expr::Template { parts, .. } => {
+                if let [TemplatePart::Literal(s)] = parts.as_slice() {
+                    self.record_str(s);
+                }
+                parts.iter().try_for_each(|p| match p {
+                    TemplatePart::Expr(e) => self.expr(e, next),
+                    TemplatePart::Literal(_) => Ok(()),
+                })
+            }
+            Expr::Ident(name, span) => check_ident(name, *span),
+            Expr::Array { elements, .. } => elements.iter().try_for_each(|el| match el {
+                ArrayElem::Expr(e) | ArrayElem::Spread(e) => self.expr(e, next),
+                ArrayElem::Hole => Ok(()),
+            }),
+            Expr::Object { props, .. } => props.iter().try_for_each(|p| match p {
+                ObjProp::KeyValue { key, value, .. } => {
+                    self.prop_key(key, next)?;
+                    self.expr(value, next)
+                }
+                ObjProp::Spread(e, _) => self.expr(e, next),
+            }),
+            Expr::Fn(func) => self.func(func, next),
+            Expr::Unary { expr, .. }
+            | Expr::Await { expr, .. }
+            | Expr::Update { target: expr, .. } => self.expr(expr, next),
+            Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+                self.expr(left, next)?;
+                self.expr(right, next)
+            }
+            Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.expr(cond, next)?;
+                self.expr(then_expr, next)?;
+                self.expr(else_expr, next)
+            }
+            Expr::Assign { target, value, .. } => {
+                match target.as_ref() {
+                    AssignTarget::Ident(name, span) => check_ident(name, *span)?,
+                    AssignTarget::Member {
+                        object,
+                        property,
+                        span,
+                    } => {
+                        self.expr(object, next)?;
+                        self.member_prop(property, *span, next)?;
+                    }
+                    AssignTarget::Pattern(pat) => self.pattern(pat, next)?,
+                }
+                self.expr(value, next)
+            }
+            Expr::Sequence { exprs, .. } => exprs.iter().try_for_each(|e| self.expr(e, next)),
+            Expr::Member {
+                object,
+                property,
+                span,
+            } => {
+                self.expr(object, next)?;
+                self.member_prop(property, *span, next)
+            }
+            Expr::Call { callee, args, .. } => {
+                record_callee_expr(&mut self.0, callee);
+                self.expr(callee, next)?;
+                self.call_args(args, next)
+            }
+            Expr::New { callee, args, .. } => {
+                self.expr(callee, next)?;
+                self.call_args(args, next)
+            }
+            Expr::OptionalChain { base, steps, .. } => {
+                self.expr(base, next)?;
+                for (idx, step) in steps.iter().enumerate() {
+                    match step {
+                        ChainStep::Member { property, span, .. } => {
+                            self.member_prop(property, *span, next)?;
+                        }
+                        ChainStep::Call { args, .. } => {
+                            if idx == 0 {
+                                record_callee_expr(&mut self.0, base);
+                            } else {
+                                record_chain_call(&mut self.0, base, &steps[..idx]);
+                            }
+                            self.call_args(args, next)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }

@@ -25,59 +25,51 @@ impl Access {
     }
 
     pub fn tip(self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Standard, false) => {
-                "可查看资料位置、备份已保存的偏好。预览旧资料前请关闭旧版。导入与恢复须退出 Iris 后另行确认。"
-            }
-            (Self::Standard, true) => {
-                "View your profile location or back up saved preferences. Close the old app before previewing. Quit Iris to import or restore."
-            }
-            (Self::Temporary, false) => {
-                "退出时会清除临时资料。请先导出作品。预览与备份请使用指定的普通资料。"
-            }
-            (Self::Temporary, true) => {
-                "Temporary data is cleared on exit. Export your work first. Use a regular saved profile for previews and backups."
-            }
-            (Self::Portable, false) => {
-                "便携资料在程序旁的 iris-next-portable 目录。请保留原件，另选普通资料进行维护。"
-            }
-            (Self::Portable, true) => {
-                "Portable data lives in iris-next-portable beside the app. Keep the originals. Maintenance requires a separate regular profile."
-            }
-            (Self::Restricted, false) => "此窗口只显示说明。请在已指定普通资料的主窗口维护资料。",
-            (Self::Restricted, true) => {
-                "Instructions only. Use the main window of a regular saved profile for maintenance."
-            }
+        macro_rules! msg {
+            ($($v:ident => ($zh:literal, $eng:literal);)+) => {
+                match self { $(Self::$v => if en { $eng } else { $zh },)+ }
+            };
+        }
+        msg! {
+            Standard => ("可查看资料位置、备份已保存的偏好。预览旧资料前请关闭旧版。导入与恢复须退出 Iris 后另行确认。", "View your profile location or back up saved preferences. Close the old app before previewing. Quit Iris to import or restore.");
+            Temporary => ("退出时会清除临时资料。请先导出作品。预览与备份请使用指定的普通资料。", "Temporary data is cleared on exit. Export your work first. Use a regular saved profile for previews and backups.");
+            Portable => ("便携资料在程序旁的 iris-next-portable 目录。请保留原件，另选普通资料进行维护。", "Portable data lives in iris-next-portable beside the app. Keep the originals. Maintenance requires a separate regular profile.");
+            Restricted => ("此窗口只显示说明。请在已指定普通资料的主窗口维护资料。", "Instructions only. Use the main window of a regular saved profile for maintenance.");
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Topic {
-    Import,
-    Recovery,
-    Location,
-    Backup,
-    Preferences,
-    Favorites,
-    Queue,
-    Annotations,
-    FolderSkips,
+macro_rules! define_topics {
+    ($( $variant:ident => ($id:literal, $zh:literal, $en:literal) ),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum Topic { $( $variant ),+ }
+
+        impl Topic {
+            pub const ALL: [Self; 9] = [ $( Self::$variant ),+ ];
+            pub fn title(self, en: bool) -> &'static str {
+                let (zh, eng) = match self { $( Self::$variant => ($zh, $en) ),+ };
+                if en { eng } else { zh }
+            }
+            pub fn id(self) -> &'static str {
+                match self { $( Self::$variant => $id ),+ }
+            }
+        }
+    };
+}
+
+define_topics! {
+    Import => ("maintenance-import-guide", "如何导入旧资料", "How to import a legacy profile"),
+    Recovery => ("maintenance-recovery-guide", "如何备份、修补与恢复", "How to back up, repair and restore"),
+    Location => ("maintenance-location", "查看当前资料位置", "View profile location"),
+    Backup => ("maintenance-backup-preferences", "备份已保存的偏好", "Back up saved preferences"),
+    Preferences => ("maintenance-preview-preferences", "预览旧版偏好", "Preview preferences"),
+    Favorites => ("maintenance-preview-favorites", "预览旧版收藏", "Preview favorites"),
+    Queue => ("maintenance-preview-queue", "预览旧版播放队列", "Preview playback queue"),
+    Annotations => ("maintenance-preview-annotations", "预览旧版评分、色标和时间标记", "Preview ratings, labels and time markers"),
+    FolderSkips => ("maintenance-preview-folder-skips", "预览旧版目录片头片尾规则", "Preview folder intro and credit rules"),
 }
 
 impl Topic {
-    pub const ALL: [Self; 9] = [
-        Self::Import,
-        Self::Recovery,
-        Self::Location,
-        Self::Backup,
-        Self::Preferences,
-        Self::Favorites,
-        Self::Queue,
-        Self::Annotations,
-        Self::FolderSkips,
-    ];
-
     pub fn needs_profile(self) -> bool {
         !matches!(self, Self::Import | Self::Recovery)
     }
@@ -94,53 +86,13 @@ impl Topic {
     }
 
     pub fn hint(self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Location, false) => "显示本机路径",
-            (Self::Location, true) => "Shows local paths",
-            (Self::Backup, false) => "核对后另存",
-            (Self::Backup, true) => "Review first",
-            (Self::Import | Self::Recovery, false) => "操作说明",
-            (Self::Import | Self::Recovery, true) => "Instructions",
-            (_, false) => "只读预览",
-            (_, true) => "Read only",
-        }
-    }
-
-    pub fn title(self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Import, false) => "如何导入旧资料",
-            (Self::Import, true) => "How to import a legacy profile",
-            (Self::Recovery, false) => "如何备份、修补与恢复",
-            (Self::Recovery, true) => "How to back up, repair and restore",
-            (Self::Location, false) => "查看当前资料位置",
-            (Self::Location, true) => "View profile location",
-            (Self::Backup, false) => "备份已保存的偏好",
-            (Self::Backup, true) => "Back up saved preferences",
-            (Self::Preferences, false) => "预览旧版偏好",
-            (Self::Preferences, true) => "Preview preferences",
-            (Self::Favorites, false) => "预览旧版收藏",
-            (Self::Favorites, true) => "Preview favorites",
-            (Self::Annotations, false) => "预览旧版评分、色标和时间标记",
-            (Self::Annotations, true) => "Preview ratings, labels and time markers",
-            (Self::FolderSkips, false) => "预览旧版目录片头片尾规则",
-            (Self::FolderSkips, true) => "Preview folder intro and credit rules",
-            (Self::Queue, false) => "预览旧版播放队列",
-            (Self::Queue, true) => "Preview playback queue",
-        }
-    }
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Import => "maintenance-import-guide",
-            Self::Recovery => "maintenance-recovery-guide",
-            Self::Location => "maintenance-location",
-            Self::Backup => "maintenance-backup-preferences",
-            Self::Preferences => "maintenance-preview-preferences",
-            Self::Favorites => "maintenance-preview-favorites",
-            Self::Queue => "maintenance-preview-queue",
-            Self::Annotations => "maintenance-preview-annotations",
-            Self::FolderSkips => "maintenance-preview-folder-skips",
-        }
+        let (zh, eng) = match self {
+            Self::Location => ("显示本机路径", "Shows local paths"),
+            Self::Backup => ("核对后另存", "Review first"),
+            Self::Import | Self::Recovery => ("操作说明", "Instructions"),
+            _ => ("只读预览", "Read only"),
+        };
+        if en { eng } else { zh }
     }
 
     pub fn instructions(self, en: bool) -> Option<String> {

@@ -46,15 +46,8 @@ pub type Installation = (InstallStore, SelectedRelease, LocalTrust);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     PreviewNotifications,
-    ComparePhotos {
-        source: u64,
-        revision: u64,
-    },
-    /// Request the host panel named by this command for the current media.
-    DockPanel {
-        media: u64,
-        revision: u64,
-    },
+    ComparePhotos { source: u64, revision: u64 },
+    DockPanel { media: u64, revision: u64 },
 }
 
 impl Mode {
@@ -168,10 +161,9 @@ impl Runner {
         &mut self,
         index: &ManifestIndex,
         session: &Session,
-        installation: &Installation,
+        (store, selected, trust): &Installation,
         owner: &Registration,
     ) -> Result<Option<lane::Reservation>, ErrorCode> {
-        let (store, selected, trust) = installation;
         let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
         if !store.owns_selection(selected)
             || !selected.matches_registration(owner)
@@ -186,10 +178,9 @@ impl Runner {
                 return Ok(Some(slot));
             }
         }
-        if self.lanes.len() >= LANES {
-            return Err(ErrorCode::Backpressure);
-        }
-        Ok(None)
+        (self.lanes.len() < LANES)
+            .then_some(None)
+            .ok_or(ErrorCode::Backpressure)
     }
 
     fn reap_lanes(&mut self) {
@@ -238,8 +229,10 @@ impl Runner {
         action: Action,
     ) -> Result<Pending, ErrorCode> {
         let identity = session.identity();
-        let worker = invocation.call().worker().clone();
-        let cancel = invocation.call().cancel_token().clone();
+        let (worker, cancel) = (
+            invocation.call().worker().clone(),
+            invocation.call().cancel_token().clone(),
+        );
         let slot = self.acquire_slot(
             session,
             &installation.1,
@@ -269,7 +262,6 @@ impl Runner {
         })
     }
 
-    /// Join only from a background executor or after the UI loop ends.
     pub fn shutdown(mut self) -> Result<(), ErrorCode> {
         self.stop();
         let mut result = Ok(());
@@ -282,9 +274,7 @@ impl Runner {
     }
 
     fn stop(&self) {
-        for lane in &self.lanes {
-            lane.stop();
-        }
+        self.lanes.iter().for_each(Lane::stop);
     }
 }
 
@@ -326,8 +316,6 @@ struct Ticket {
     deadline: Deadline,
     worker: CancelToken,
     cancel: CancelToken,
-    // The timer can wake a cancelled waiter before the host reader exits.
-    // Only the serial worker knows when that request has actually returned.
     returned: AtomicBool,
     send: Mutex<Option<ReplySlot>>,
 }
@@ -362,7 +350,6 @@ impl Ticket {
     }
 
     fn fail(&self, error: impl Into<ScriptRuntimeError>, fault: bool) {
-        // Reserve this receipt before cancellation wakes other waiters.
         let send = self.take_slot();
         if fault {
             self.worker.cancel();
@@ -435,8 +422,6 @@ impl Pending {
 
     pub async fn recv(mut self) -> Receipt {
         let ready = self.recv.recv().await.map_err(|_| ErrorCode::Internal)??;
-        // A queued reply may outlive its input, worker, or approval. In
-        // particular, the viewer performs a local file check before finish.
         ready.check()?;
         self.received = true;
         Ok(ready)
@@ -451,8 +436,6 @@ impl Drop for Pending {
     }
 }
 
-/// A result carries no permission to apply itself. The owner must supply
-/// the current selection, session and window again, in one UI update.
 #[must_use]
 pub struct Ready {
     identity: SessionId,
@@ -480,6 +463,7 @@ impl Ready {
         apply: impl FnOnce(&[HostCommand]) -> T,
     ) -> Result<T, ErrorCode> {
         if self.viewer_input.is_some() {
+            session.cancel(self.completion.call());
             return Err(ErrorCode::Denied);
         }
         self.apply(index, session, current, scope, access, apply)
@@ -495,9 +479,13 @@ impl Ready {
         apply: impl FnOnce(&[HostCommand]) -> T,
     ) -> Result<T, ErrorCode> {
         if !self.identity.belongs_to(session) || !self.selected.same_selection(current) {
+            session.cancel(self.completion.call());
             return Err(ErrorCode::StaleHandle);
         }
-        self.check()?;
+        if let Err(err) = self.check() {
+            session.cancel(self.completion.call());
+            return Err(err);
+        }
         self.completion.finish(index, session, scope, access, apply)
     }
 }

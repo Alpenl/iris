@@ -131,6 +131,21 @@ fn retain(client: ProfileClient, path: &Path) -> TcpListener {
     server
 }
 
+pub(super) fn retained_fixture() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    ProfileWorker,
+    TcpListener,
+) {
+    let profile = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let path = output.path().join("selected.bin");
+    let worker = persistent(profile.path(), None);
+    let server = retain(worker.client(), &path);
+    (profile, output, path, worker, server)
+}
+
 pub(super) fn run(
     file: Selection,
     path: &Path,
@@ -161,12 +176,8 @@ fn run_at(
 
 #[test]
 fn reapprove_reselect_and_rehash_before_only_the_tail_can_be_requested() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let path = output.path().join("selected.bin");
-    let first = persistent(profile.path(), None);
+    let (profile, output, path, first, server) = retained_fixture();
     let client = first.client();
-    let server = retain(client.clone(), &path);
     let stored = load(client.clone(), &path);
     assert_eq!(stored.saved().unwrap().confirmed(), MAX_READ_BYTES as u64);
     first.shutdown().unwrap();
@@ -266,12 +277,8 @@ fn reapprove_reselect_and_rehash_before_only_the_tail_can_be_requested() {
 
 #[test]
 fn explicit_local_discard_uses_no_get_and_cancelled_or_expired_windows_cannot_claim() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let path = output.path().join("selected.bin");
-    let worker = persistent(profile.path(), None);
+    let (_profile, output, path, worker, server) = retained_fixture();
     let client = worker.client();
-    let server = retain(client.clone(), &path);
     let token = CancelToken::new();
     let later = Instant::now() + Duration::from_secs(30);
     let mut slot = block_on(Slot::load(

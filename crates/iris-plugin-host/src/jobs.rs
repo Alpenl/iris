@@ -58,9 +58,7 @@ pub(crate) const fn resource_identity(id: ResourceId) -> [u64; 6] {
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut sha = [0; 32];
-    sha.copy_from_slice(digest(&SHA256, data).as_ref());
-    sha
+    digest(&SHA256, data).as_ref().try_into().expect("SHA-256")
 }
 
 pub struct Host<'a, T> {
@@ -79,7 +77,7 @@ impl<T: ReleaseVerifier> Host<'_, T> {
             .store
             .selected(owner.id())
             .map_err(|_| Error::Denied)?
-            .filter(|release| release.matches_registration(owner))
+            .filter(|r| r.matches_registration(owner))
             .ok_or(Error::Denied)?;
         let installed = self
             .store
@@ -116,8 +114,6 @@ pub enum Visibility {
     PublicReadOnly,
 }
 
-/// Already resolved by the trusted resource reader. Only private copies of
-/// the input are kept, including for material eligible for checkpointing.
 pub struct Bytes<'a> {
     pub id: ResourceId,
     pub visibility: Visibility,
@@ -142,7 +138,6 @@ impl Bytes<'_> {
 }
 
 pub struct Request<'a> {
-    /// Host-allocated identity for this independent workflow.
     pub id: u64,
     pub owner: &'a Registration,
     pub scope: Scope,
@@ -199,18 +194,15 @@ impl Work {
         session: &Session,
         scope: Scope,
     ) -> Result<(), Error> {
-        if self.live()
+        (self.live()
             && scope == self.scope
             && host.trusted(&self.selection)
             && session.is_enabled(&self.selection.owner)
             && session
                 .bind(host.index, self.binding.access())
-                .is_ok_and(|b| b.same_grant(&self.binding))
-        {
-            Ok(())
-        } else {
-            Err(Error::Denied)
-        }
+                .is_ok_and(|b| b.same_grant(&self.binding)))
+        .then_some(())
+        .ok_or(Error::Denied)
     }
 
     fn ready(&self) -> bool {
@@ -245,21 +237,15 @@ impl Jobs {
     }
 
     fn reserve(&self, bytes: usize) -> Result<(), Error> {
-        if bytes > self.budget.saturating_sub(self.bytes_in_use()) {
-            return Err(Error::Budget);
-        }
-        Ok(())
+        (bytes <= self.budget.saturating_sub(self.bytes_in_use()))
+            .then_some(())
+            .ok_or(Error::Budget)
     }
 
-    // The queue may see a new command before its next advance. A caller's
-    // cancellation is final even while playback prevents background work.
-    // Do not consult storage, drop paused live calls or touch the journal.
     fn reap_stopped(&mut self) {
         self.work.retain(Work::live);
     }
 
-    /// One active item per registration prevents a single plugin filling the
-    /// queue. A restart must supply fresh resource bytes, session and approval.
     pub fn start(
         &mut self,
         host: &Host<'_, impl ReleaseVerifier>,
@@ -277,8 +263,7 @@ impl Jobs {
         let model = &selection.model.approval;
         if request.id == 0
             || input.id.profile != self.profile
-            || !matches!(request.scope, Scope::Normal { profile, media, .. }
-                if profile == self.profile && media == input.id.object)
+            || !matches!(request.scope, Scope::Normal { profile, media, .. } if profile == self.profile && media == input.id.object)
             || !session.is_enabled(request.owner)
             || (model.visibility == Visibility::Private && input.id.account != model.source.account)
             || !selection
@@ -333,9 +318,6 @@ impl Jobs {
         Ok(())
     }
 
-    /// At most one frame per turn. Rotation within each priority class also
-    /// bounds work before cancellation takes effect. No realtime audio enters
-    /// this queue and playback pressure does not trigger any I/O.
     pub fn advance(
         &mut self,
         host: &Host<'_, impl ReleaseVerifier>,
@@ -382,8 +364,6 @@ impl Jobs {
             .is_some()
     }
 
-    /// A handle scoped to this invocation. A late cancellation cannot
-    /// affect another job after resume, even with the same persistent id.
     pub fn cancellation(&self, id: u64) -> Option<CancelToken> {
         self.work
             .iter()

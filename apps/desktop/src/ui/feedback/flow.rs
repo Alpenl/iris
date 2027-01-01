@@ -198,34 +198,31 @@ mod tests {
 
     #[test]
     fn private_feedback_has_no_draft_actions_and_no_implicit_attachment() {
-        let editor = choices(Page::Edit, Storage::Off, false, false, false, false);
-        assert_eq!(editor, [Back, Help, Pick, InspectErrors, Review]);
-        let review = choices(Page::Review, Storage::Off, true, false, false, false);
-        assert_eq!(review, [Back, Copy, Export]);
+        let ch = |page, att| choices(page, Storage::Off, att, false, false, false);
         assert_eq!(
-            choices(Page::Draft, Storage::Off, false, false, false, false),
-            [Back]
+            ch(Page::Edit, false),
+            [Back, Help, Pick, InspectErrors, Review]
         );
-        assert_eq!(
-            choices(Page::Errors(None), Storage::Off, false, false, false, false),
-            [Back]
-        );
+        assert_eq!(ch(Page::Review, true), [Back, Copy, Export]);
+        assert_eq!(ch(Page::Draft, false), [Back]);
+        assert_eq!(ch(Page::Errors(None), false), [Back]);
     }
 
     #[test]
     fn stored_text_and_attachment_have_explicit_independent_lifetimes() {
-        assert!(choices(Page::Edit, Storage::Retry, false, false, false, false).contains(&Retry));
-        assert!(choices(Page::Review, Storage::Empty, false, false, false, false).contains(&Save));
+        let ch = |page, st, att, sum| choices(page, st, att, sum, false, false);
+        assert!(ch(Page::Edit, Storage::Retry, false, false).contains(&Retry));
+        assert!(ch(Page::Review, Storage::Empty, false, false).contains(&Save));
         assert_eq!(
-            choices(Page::Edit, Storage::Written, true, true, false, false),
+            ch(Page::Edit, Storage::Written, true, true),
             [Back, Inspect, Remove, DetachErrors, Help, ShowDraft, Review]
         );
         assert_eq!(
-            choices(Page::Draft, Storage::Reviewed, true, false, false, false),
+            ch(Page::Draft, Storage::Reviewed, true, false),
             [Back, Delete, Restore]
         );
         assert_eq!(
-            choices(Page::Review, Storage::Reviewed, true, false, false, false),
+            ch(Page::Review, Storage::Reviewed, true, false),
             [Back, Copy, Replace, Export]
         );
         for page in [
@@ -267,23 +264,14 @@ mod tests {
 
     #[test]
     fn stale_draft_actions_disappear_but_review_and_local_copy_remain_independent() {
+        let ch = |page, st, att, sum, err| choices(page, st, att, sum, err, false);
+        assert_eq!(ch(Page::Draft, Storage::Retry, false, false, true), [Back]);
         assert_eq!(
-            choices(Page::Draft, Storage::Retry, false, false, true, false),
-            [Back]
-        );
-        assert_eq!(
-            choices(Page::Review, Storage::Retry, true, true, false, false),
+            ch(Page::Review, Storage::Retry, true, true, false),
             [Back, Copy, Export]
         );
         assert_eq!(
-            choices(
-                Page::Errors(Some(false)),
-                Storage::Off,
-                false,
-                false,
-                true,
-                false
-            ),
+            ch(Page::Errors(Some(false)), Storage::Off, false, false, true),
             [
                 Back,
                 Recording(true),
@@ -294,7 +282,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            choices(Page::Errors(None), Storage::Off, true, true, false, false),
+            ch(Page::Errors(None), Storage::Off, true, true, false),
             [Back]
         );
     }

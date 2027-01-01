@@ -1,7 +1,7 @@
 //! Limited local DNG support. Inspect a classic TIFF with the existing tiff
 //! reader and decode only one explicit JPEG strip. Neither the top-level
 //! TIFF thumbnail nor the Bayer strip is a substitute for that preview.
-use super::{CancelToken, Error, Pixels, jpeg_sized, pixel_count};
+use super::{CancelToken, Error, Pixels, jpeg_sized, pixel_count, tiff::TiffHeader};
 use std::{io::Cursor, ops::Range, path::Path};
 use tiff::{
     decoder::{Decoder, IfdDecoder, Limits},
@@ -30,48 +30,36 @@ pub(super) fn accepts(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
 }
 
-pub(super) fn signature(data: &[u8]) -> bool {
-    matches!(data.get(..4), Some(b"II*\0" | b"MM\0*"))
-}
-
 // Decoder::new reads IFD0 before with_limits becomes available. Bound
 // directory sizes and value counts first. Only chunky strips are eligible.
-fn directory(data: &[u8], start: usize) -> Option<Range<usize>> {
-    if start < 8 || start >= data.len() {
+fn directory(data: &[u8], hdr: TiffHeader, start: usize) -> Option<Range<usize>> {
+    if start < 8 {
         return None;
     }
-    let short = if data[0] == b'I' {
-        u16::from_le_bytes
-    } else {
-        u16::from_be_bytes
-    };
-    let long = if data[0] == b'I' {
-        u32::from_le_bytes
-    } else {
-        u32::from_be_bytes
-    };
     let bytes = data.get(start..)?;
-    let count = usize::from(short(*bytes.first_chunk()?));
+    let count = usize::from(hdr.u16(*bytes.first_chunk()?));
     if !(1..=512).contains(&count) {
         return None;
     }
     let len = 6 + count * 12;
+    let body = bytes.get(..len)?.get(2..len - 4)?;
     let mut previous = 0;
-    for entry in bytes.get(2..len - 4)?.as_chunks::<12>().0 {
-        let tag = short([entry[0], entry[1]]);
-        let values = long(entry[4..8].try_into().ok()?);
+    for entry in body.as_chunks::<12>().0 {
+        let tag = hdr.u16([entry[0], entry[1]]);
+        let values = hdr.u32([entry[4], entry[5], entry[6], entry[7]]);
         if tag <= previous || values > 4096 || (322..=325).contains(&tag) {
             return None;
         }
         // PlanarConfiguration, when present, must be one SHORT equal to 1.
         if tag == 284
-            && (values != 1 || short([entry[2], entry[3]]) != 3 || short([entry[8], entry[9]]) != 1)
+            && (values != 1
+                || hdr.u16([entry[2], entry[3]]) != 3
+                || hdr.u16([entry[8], entry[9]]) != 1)
         {
             return None;
         }
         previous = tag;
     }
-    bytes.get(..len)?;
     Some(start..start + len)
 }
 
@@ -109,16 +97,11 @@ fn four_bytes(ifd: &mut IfdDecoder<'_>, tag: Tag) -> Option<[u8; 4]> {
 
 fn inspect(data: &[u8], stop: &CancelToken) -> Option<Preview> {
     use Tag::*;
-    if !signature(data) || stop.is_cancelled() {
+    if stop.is_cancelled() {
         return None;
     }
-    let offset = data.get(4..8)?.try_into().ok()?;
-    let first = if data[0] == b'I' {
-        u32::from_le_bytes(offset)
-    } else {
-        u32::from_be_bytes(offset)
-    };
-    let mut entries = vec![directory(data, first as usize)?];
+    let hdr = TiffHeader::parse(data)?;
+    let mut entries = vec![directory(data, hdr, hdr.first_ifd)?];
     let mut limits = Limits::default();
     limits.ifd_value_size = 4096;
     limits.decoding_buffer_size = 64 * 1024;
@@ -142,7 +125,7 @@ fn inspect(data: &[u8], stop: &CancelToken) -> Option<Preview> {
         if stop.is_cancelled() {
             return None;
         }
-        let range = directory(data, usize::try_from(ptr.0).ok()?)?;
+        let range = directory(data, hdr, usize::try_from(ptr.0).ok()?)?;
         if entries
             .iter()
             .any(|seen| seen.start < range.end && range.start < seen.end)
@@ -299,16 +282,17 @@ mod tests {
 
     #[test]
     fn invalid_ifd_size_or_offsets_cannot_alias_a_different_picture() {
-        assert_eq!(directory(IMAGE, 8), Some(8..314));
-        assert_eq!(directory(IMAGE, 314), Some(314..620));
-        assert_eq!(directory(IMAGE, 620), Some(620..830));
+        let hdr = TiffHeader::parse(IMAGE).unwrap();
+        assert_eq!(directory(IMAGE, hdr, 8), Some(8..314));
+        assert_eq!(directory(IMAGE, hdr, 314), Some(314..620));
+        assert_eq!(directory(IMAGE, hdr, 620), Some(620..830));
         let mut huge = IMAGE.to_vec();
         huge[8..10].copy_from_slice(&513u16.to_le_bytes());
-        assert!(directory(&huge, 8).is_none());
+        assert!(directory(&huge, hdr, 8).is_none());
         huge = IMAGE.to_vec();
         let offset = field(8, 330) + 4;
         huge[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(directory(&huge, 8).is_none());
+        assert!(directory(&huge, hdr, 8).is_none());
         for (directory, tag, value) in [
             (8, 50706, 0u32), // not DNG
             (8, 274, 9),      // impossible orientation

@@ -22,9 +22,6 @@ impl Request {
                 client.get_property_async(id, "audio-params/samplerate", Format::Int)
             }
             Self::Clock => client.get_property_async(id, "audio-pts", Format::Double),
-            // At the end of a file the replacement decoder may receive no
-            // packets. Read from just before the displayed picture. This
-            // offset affects the demuxer, never the user's target time.
             Self::EnablePreroll => {
                 client.set_property_f64_with_reply(id, "hr-seek-demuxer-offset", 0.5)
             }
@@ -100,10 +97,7 @@ impl ResumeClock {
     pub(super) fn observe(&mut self, event: &Event, now: Instant) {
         match event {
             Event::Seek => *self = Self::new(self.target, self.action, now),
-            Event::AudioReconfig => {
-                self.reading = None;
-                self.confirmed = false;
-            }
+            Event::AudioReconfig => (self.reading, self.confirmed) = (None, false),
             Event::GetPropertyReply {
                 id,
                 name,

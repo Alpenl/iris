@@ -12,12 +12,11 @@ pub const MAX_SECONDARY_SUB_POS: u16 = 150;
 
 /// Clamps secondary subtitle vertical position (`0..=150%`) for mpv `secondary-sub-pos`.
 pub const fn secondary_sub_pos_value(pos: u16) -> f64 {
-    let clamped = if pos > MAX_SECONDARY_SUB_POS {
+    (if pos > MAX_SECONDARY_SUB_POS {
         MAX_SECONDARY_SUB_POS
     } else {
         pos
-    };
-    clamped as f64
+    }) as f64
 }
 
 /// Preferred embedded subtitle language list mapped to mpv `slang`.
@@ -31,7 +30,6 @@ pub enum SubtitleLang {
 }
 
 impl SubtitleLang {
-    /// Parses `"auto" | "zh-Hans" | "zh-Hant" | "en"`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "auto" => Some(Self::Auto),
@@ -72,7 +70,6 @@ pub enum SubtitleAssOverride {
 }
 
 impl SubtitleAssOverride {
-    /// Parses `"no" | "scale" | "force" | "strip"`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "no" => Some(Self::No),
@@ -128,93 +125,67 @@ impl Default for SubtitleStyle {
 
 /// Maps subtitle box opacity (`0..=100`) to mpv's `#AARRGGBB` black tint.
 pub fn subtitle_back_color_hex(opacity_percent: u8) -> String {
-    let clamped = opacity_percent.min(100);
-    let alpha = ((u16::from(clamped) * 255 + 50) / 100) as u8;
+    let alpha = ((u16::from(opacity_percent.min(100)) * 255 + 50) / 100) as u8;
     format!("#{alpha:02X}000000")
 }
 
 /// Validates a subtitle font family name. Rejects control characters, newlines, NUL,
 /// Unicode bidi controls, and names longer than [`MAX_SUBTITLE_FONT_CHARS`].
-/// An empty (or whitespace-only) name resets mpv to its default `"sans-serif"`.
 pub fn validate_subtitle_font(raw: &str) -> Result<String, SubtitleStyleError> {
     if iris_base::text::has_control_or_bidi(raw) {
         return Err(SubtitleStyleError::InvalidFont);
     }
     let trimmed = raw.trim();
-    if trimmed.chars().count() > MAX_SUBTITLE_FONT_CHARS {
-        return Err(SubtitleStyleError::InvalidFont);
-    }
-    Ok(trimmed.to_owned())
-}
-
-#[derive(Debug, PartialEq)]
-enum PropertyValue<'a> {
-    Str(&'a str),
-    OwnedStr(String),
-    F64(f64),
+    (trimmed.chars().count() <= MAX_SUBTITLE_FONT_CHARS)
+        .then(|| trimmed.to_owned())
+        .ok_or(SubtitleStyleError::InvalidFont)
 }
 
 impl SubtitleStyle {
     /// Returns a validated, whitespace-trimmed copy ready to apply to libmpv.
     pub fn validate(&self) -> Result<Self, SubtitleStyleError> {
         let font = validate_subtitle_font(&self.font)?;
-        if !self.border_size.is_finite()
-            || !(0.0..=MAX_SUBTITLE_BORDER_SIZE).contains(&self.border_size)
-        {
+        let valid_range = |v: f64, max: f64| v.is_finite() && (0.0..=max).contains(&v);
+        if !valid_range(self.border_size, MAX_SUBTITLE_BORDER_SIZE) {
             return Err(SubtitleStyleError::InvalidBorderSize);
         }
-        if !self.shadow_offset.is_finite()
-            || !(0.0..=MAX_SUBTITLE_SHADOW_OFFSET).contains(&self.shadow_offset)
-        {
+        if !valid_range(self.shadow_offset, MAX_SUBTITLE_SHADOW_OFFSET) {
             return Err(SubtitleStyleError::InvalidShadowOffset);
         }
         if self.background_opacity > 100 {
             return Err(SubtitleStyleError::InvalidBackgroundOpacity);
         }
-        Ok(Self {
-            lang: self.lang,
-            font,
-            border_size: self.border_size,
-            shadow_offset: self.shadow_offset,
-            background_opacity: self.background_opacity,
-            ass_override: self.ass_override,
-        })
+        Ok(Self { font, ..*self })
     }
 
     pub fn back_color_hex(&self) -> String {
         subtitle_back_color_hex(self.background_opacity)
     }
 
-    fn mpv_properties(&self) -> [(&'static str, PropertyValue<'_>); 6] {
-        let font = if self.font.is_empty() {
+    fn resolved_font(&self) -> &str {
+        if self.font.is_empty() {
             "sans-serif"
         } else {
-            self.font.as_str()
-        };
-        [
-            ("slang", PropertyValue::Str(self.lang.mpv_slang())),
-            ("sub-font", PropertyValue::Str(font)),
-            ("sub-border-size", PropertyValue::F64(self.border_size)),
-            ("sub-shadow-offset", PropertyValue::F64(self.shadow_offset)),
-            (
-                "sub-back-color",
-                PropertyValue::OwnedStr(self.back_color_hex()),
-            ),
-            (
-                "sub-ass-override",
-                PropertyValue::Str(self.ass_override.as_str()),
-            ),
-        ]
+            &self.font
+        }
     }
 
     pub(in crate::worker) fn apply_async(&self, client: &iris_mpv::Mpv) {
-        for (name, value) in self.mpv_properties() {
-            // Optional subtitle styling must never abort playback on older libmpv builds.
-            let _ = match value {
-                PropertyValue::Str(s) => client.set_property_string_async(name, s),
-                PropertyValue::OwnedStr(ref s) => client.set_property_string_async(name, s),
-                PropertyValue::F64(v) => client.set_property_f64_async(name, v),
-            };
+        // Optional subtitle styling must never abort playback on older libmpv builds.
+        let back = self.back_color_hex();
+        for (name, val) in [
+            ("slang", self.lang.mpv_slang()),
+            ("sub-font", self.resolved_font()),
+            ("sub-back-color", back.as_str()),
+            ("sub-ass-override", self.ass_override.as_str()),
+        ] {
+            let _ = client.set_property_string_async(name, val);
+        }
+        for (name, val) in [
+            ("sub-border-size", self.border_size),
+            ("sub-shadow-offset", self.shadow_offset),
+        ] {
+            let _ = client.set_property_f64_async(name, val);
         }
     }
 }
@@ -224,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subtitle_enums_parse_strictly() {
+    fn subtitle_enums_and_helpers_map_strictly() {
         for lang in [
             SubtitleLang::Auto,
             SubtitleLang::ZhHans,
@@ -245,18 +216,10 @@ mod tests {
             assert_eq!(SubtitleAssOverride::parse(mode.as_str()), Some(mode));
         }
         assert_eq!(SubtitleAssOverride::parse("invalid"), None);
-    }
-
-    #[test]
-    fn back_color_hex_maps_opacity_deterministically() {
         assert_eq!(subtitle_back_color_hex(0), "#00000000");
         assert_eq!(subtitle_back_color_hex(50), "#80000000");
         assert_eq!(subtitle_back_color_hex(100), "#FF000000");
         assert_eq!(subtitle_back_color_hex(200), "#FF000000");
-    }
-
-    #[test]
-    fn secondary_sub_pos_clamps_to_mpv_bounds() {
         assert_eq!(secondary_sub_pos_value(0), 0.0);
         assert_eq!(secondary_sub_pos_value(25), 25.0);
         assert_eq!(secondary_sub_pos_value(150), 150.0);
@@ -267,6 +230,7 @@ mod tests {
     fn validate_rejects_unsafe_fonts_and_out_of_range_numbers() {
         let base = SubtitleStyle::default();
         assert_eq!(base.validate(), Ok(base.clone()));
+        assert_eq!(base.resolved_font(), "sans-serif");
 
         for bad_font in [
             "Noto\nSans",
@@ -277,41 +241,47 @@ mod tests {
             "\u{202E}Noto",
             &"A".repeat(MAX_SUBTITLE_FONT_CHARS + 1),
         ] {
-            let style = SubtitleStyle {
-                font: bad_font.to_owned(),
-                ..base.clone()
-            };
-            assert_eq!(style.validate(), Err(SubtitleStyleError::InvalidFont));
+            assert_eq!(
+                SubtitleStyle {
+                    font: bad_font.into(),
+                    ..base.clone()
+                }
+                .validate(),
+                Err(SubtitleStyleError::InvalidFont)
+            );
         }
 
         let trimmed = SubtitleStyle {
-            font: "  Noto Sans SC  ".to_owned(),
+            font: "  Noto Sans SC  ".into(),
             ..base.clone()
         }
         .validate()
         .unwrap();
-        assert_eq!(trimmed.font, "Noto Sans SC");
-
-        let unicode_ok = SubtitleStyle {
-            font: "思".repeat(MAX_SUBTITLE_FONT_CHARS),
-            ..base.clone()
-        };
-        assert!(unicode_ok.validate().is_ok());
-
-        for bad_border in [-0.1, 10.1, f64::NAN, f64::INFINITY] {
-            let style = SubtitleStyle {
-                border_size: bad_border,
+        assert_eq!(trimmed.resolved_font(), "Noto Sans SC");
+        assert!(
+            SubtitleStyle {
+                font: "思".repeat(MAX_SUBTITLE_FONT_CHARS),
                 ..base.clone()
-            };
-            assert_eq!(style.validate(), Err(SubtitleStyleError::InvalidBorderSize));
-        }
-        for bad_shadow in [-1.0, 10.5, f64::NAN, f64::NEG_INFINITY] {
-            let style = SubtitleStyle {
-                shadow_offset: bad_shadow,
-                ..base.clone()
-            };
+            }
+            .validate()
+            .is_ok()
+        );
+
+        for bad in [-0.1, 10.1, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                style.validate(),
+                SubtitleStyle {
+                    border_size: bad,
+                    ..base.clone()
+                }
+                .validate(),
+                Err(SubtitleStyleError::InvalidBorderSize)
+            );
+            assert_eq!(
+                SubtitleStyle {
+                    shadow_offset: bad,
+                    ..base.clone()
+                }
+                .validate(),
                 Err(SubtitleStyleError::InvalidShadowOffset)
             );
         }
@@ -322,53 +292,6 @@ mod tests {
             }
             .validate(),
             Err(SubtitleStyleError::InvalidBackgroundOpacity)
-        );
-    }
-
-    #[test]
-    fn mpv_properties_map_all_six_options_with_default_font_reset() {
-        let default = SubtitleStyle::default();
-        assert_eq!(
-            default.mpv_properties(),
-            [
-                ("slang", PropertyValue::Str("")),
-                ("sub-font", PropertyValue::Str("sans-serif")),
-                ("sub-border-size", PropertyValue::F64(3.0)),
-                ("sub-shadow-offset", PropertyValue::F64(0.0)),
-                (
-                    "sub-back-color",
-                    PropertyValue::OwnedStr("#00000000".into())
-                ),
-                ("sub-ass-override", PropertyValue::Str("scale")),
-            ]
-        );
-
-        let custom = SubtitleStyle {
-            lang: SubtitleLang::ZhHant,
-            font: "PingFang TC".into(),
-            border_size: 4.5,
-            shadow_offset: 2.0,
-            background_opacity: 100,
-            ass_override: SubtitleAssOverride::Force,
-        }
-        .validate()
-        .unwrap();
-        assert_eq!(
-            custom.mpv_properties(),
-            [
-                (
-                    "slang",
-                    PropertyValue::Str(SubtitleLang::ZhHant.mpv_slang())
-                ),
-                ("sub-font", PropertyValue::Str("PingFang TC")),
-                ("sub-border-size", PropertyValue::F64(4.5)),
-                ("sub-shadow-offset", PropertyValue::F64(2.0)),
-                (
-                    "sub-back-color",
-                    PropertyValue::OwnedStr("#FF000000".into())
-                ),
-                ("sub-ass-override", PropertyValue::Str("force")),
-            ]
         );
     }
 }

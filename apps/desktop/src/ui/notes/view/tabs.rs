@@ -75,7 +75,11 @@ pub(super) fn note_of(key: Key) -> NoteId {
 }
 
 pub(super) fn step(at: usize, count: usize, back: bool) -> usize {
-    (at + if back { count - 1 } else { 1 }) % count
+    if count <= 1 {
+        0
+    } else {
+        (at % count + if back { count - 1 } else { 1 }) % count
+    }
 }
 
 pub(super) fn neighbor(at: usize, left: usize) -> Option<usize> {

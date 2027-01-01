@@ -1,8 +1,8 @@
 //! About page: real version header with honest offline update status, project
 //! & security links, and local diagnostics/log reveal actions.
 
-use super::{SettingsWindow, chevron_row, cmd_button, tr, types::SettingsCommand};
-use crate::ui::kit::{self, ButtonVariant, ThemeTokens};
+use super::{SettingsWindow, chevron_row, tr, types::SettingsCommand};
+use crate::ui::kit::{self, ThemeTokens};
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 
 pub(super) fn render_about_page(
@@ -93,81 +93,66 @@ pub(super) fn render_about_page(
     ));
 
     items.push(view.render_section_heading(tr(english, "诊断", "Diagnostics"), false, t));
-    let action = |id: &str, btn_id: &'static str, title, desc, btn_label, disabled, cmd| {
-        view.render_action_row(
-            id,
-            title,
-            Some(desc),
-            cmd_button(
-                btn_id,
-                btn_label,
-                ButtonVariant::Secondary,
-                disabled,
-                cmd,
-                t,
-                cx,
-            )
-            .into_any_element(),
-            t,
-        )
-    };
-    items.push(action(
-        "settings-about-export-diag",
-        "settings-about-export-diag-btn",
-        tr(english, "导出离线诊断包", "Export offline diagnostics"),
-        tr(
-            english,
-            "导出本机摘要，不含账号凭据与文件名",
-            "Saves local summary without account credentials or filenames",
+    let export = (
+        "导出本机摘要，不含账号凭据与文件名",
+        "Saves local summary without account credentials or filenames",
+    );
+    let rows = [
+        (
+            "settings-about-export-diag",
+            "settings-about-export-diag-btn",
+            ("导出离线诊断包", "Export offline diagnostics"),
+            true,
+            export,
+            export,
+            ("导出", "Export"),
+            SettingsCommand::ExportDiagnostics,
         ),
-        tr(english, "导出", "Export"),
-        false,
-        SettingsCommand::ExportDiagnostics,
-    ));
-    for (id, btn_id, title, avail, on_desc, off_desc, cmd) in [
         (
             "settings-about-run-log",
             "settings-about-run-log-btn",
-            tr(english, "运行日志", "Runtime log"),
+            ("运行日志", "Runtime log"),
             about.run_log_available,
-            tr(
-                english,
+            (
                 "在文件管理器中显示运行日志",
                 "Open log location in file manager",
             ),
-            tr(
-                english,
+            (
                 "当前尚无已落盘的运行日志",
                 "No runtime log file recorded yet",
             ),
+            ("显示位置", "Reveal"),
             SettingsCommand::RevealRunLog,
         ),
         (
             "settings-about-events-log",
             "settings-about-events-log-btn",
-            tr(english, "诊断事件", "Diagnostic events"),
+            ("诊断事件", "Diagnostic events"),
             about.events_log_available,
-            tr(
-                english,
+            (
                 "供开发者排查问题的本机结构化事件",
                 "Structured local events for troubleshooting",
             ),
-            tr(
-                english,
+            (
                 "当前尚无已落盘的诊断事件",
                 "No diagnostic event file recorded yet",
             ),
+            ("显示位置", "Reveal"),
             SettingsCommand::RevealEventsLog,
         ),
-    ] {
-        items.push(action(
+    ];
+    for (id, btn_id, (tzh, ten), avail, on, off, (bzh, ben), cmd) in rows {
+        let (dzh, den) = if avail { on } else { off };
+        items.push(view.render_cmd_row(
             id,
             btn_id,
-            title,
-            if avail { on_desc } else { off_desc },
-            tr(english, "显示位置", "Reveal"),
+            tr(english, tzh, ten),
+            Some(tr(english, dzh, den)),
+            tr(english, bzh, ben),
             !avail,
             cmd,
+            t,
+            cx,
         ));
     }
 

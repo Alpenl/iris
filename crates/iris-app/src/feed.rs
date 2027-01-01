@@ -80,12 +80,9 @@ impl Feed {
                 revision: 1,
             },
             next: 1,
-            rows: Vec::with_capacity(PAGE),
+            rows: Vec::new(),
         };
-        for _ in 0..PAGE {
-            let row = feed.new_row();
-            feed.rows.push(row);
-        }
+        feed.rows = (0..PAGE).map(|_| feed.new_row()).collect();
         feed
     }
 
@@ -93,7 +90,7 @@ impl Feed {
         let occurrence = self.next;
         self.next += 1;
         // The eighth item deliberately reposts the first of each group.
-        let number = if occurrence.is_multiple_of(8) {
+        let n = if occurrence.is_multiple_of(8) {
             occurrence - 7
         } else {
             occurrence
@@ -106,11 +103,10 @@ impl Feed {
             revision: 1,
             representation: 1,
         };
-        let post = item(number);
-        let base = (1 << 48) + 2 * number;
+        let base = (1 << 48) + 2 * n;
         Row {
             occurrence,
-            post,
+            post: item(n),
             attachments: [item(base), item(base + 1)],
         }
     }
@@ -426,10 +422,9 @@ impl View {
         }
     }
     pub fn top(&self, feed: &Feed) -> Option<(usize, f32)> {
-        if !self.belongs_to(feed) {
-            return None;
-        }
-        Some((feed.index(self.top)?, self.inset))
+        self.belongs_to(feed)
+            .then(|| Some((feed.index(self.top)?, self.inset)))
+            .flatten()
     }
 }
 

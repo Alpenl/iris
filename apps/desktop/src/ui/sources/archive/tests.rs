@@ -129,68 +129,45 @@ fn picker_does_not_follow_a_last_component_alias() {
     );
 }
 
-// This is the same isolated source listener used by the browser. Every
-// requested range is independently fixed by the fixture layout above.
+fn sample_block(start: usize, end: usize) -> (String, Vec<u8>) {
+    let bytes = &SAMPLE[start..=end];
+    let range = format!("{start}-{end}");
+    let mut wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(bytes);
+    (range, wire)
+}
+
+fn remote_archive(size: u64) -> (std::net::TcpListener, session::Session, session::Selection) {
+    let (server, review) = session::tests::listener();
+    let (mut session, _) = session::tests::save::select_at(&server, review, 7, size, "v1");
+    let file = session.open(0).unwrap();
+    (server, session, file)
+}
+
+// Reuse session::tests::exchange_series rather than duplicating a second TCP accept loop.
 fn ranges<T: Send>(
     server: &std::net::TcpListener,
     ranges: &[(usize, usize)],
     run: impl FnOnce() -> T + Send,
 ) -> T {
-    use std::io::{BufRead, BufReader, ErrorKind, Write};
-    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    let result = std::thread::scope(|scope| {
-        let client = scope.spawn(run);
-        let until = Instant::now() + Duration::from_secs(5);
-        for &(start, end) in ranges {
-            let mut socket = loop {
-                match server.accept() {
-                    Ok((socket, peer)) => {
-                        assert!(peer.ip().is_loopback());
-                        break socket;
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        assert!(!client.is_finished() && Instant::now() < until);
-                        std::thread::park_timeout(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("loopback failed: {error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(headers.len() < 4096 && reader.read_line(&mut headers).unwrap() > 0);
-            }
-            assert!(headers.starts_with("GET /dav/opaque HTTP/1.1\r\n"));
-            assert!(headers.contains(&format!("\r\nRange: bytes={start}-{end}\r\n")));
-            assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
-            assert!(!headers.to_lowercase().contains("authorization:"));
-            assert!(!headers.to_lowercase().contains("cookie:"));
-            let bytes = &SAMPLE[start..=end];
-            write!(socket, "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n", bytes.len()).unwrap();
-            socket.write_all(bytes).unwrap();
-        }
-        client.join().unwrap()
-    });
-    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    result
+    let steps: Vec<(String, Vec<u8>)> = ranges
+        .iter()
+        .map(|&(start, end)| sample_block(start, end))
+        .collect();
+    let refs: Vec<(&str, &str, &[u8])> = steps
+        .iter()
+        .map(|(range, wire)| ("opaque", range.as_str(), wire.as_slice()))
+        .collect();
+    session::tests::exchange_series(server, &refs, || {}, run)
 }
 
 #[test]
 fn webdav_index_never_fetches_pages_and_one_authorized_preview_leaves_siblings_unread() {
-    use session::tests::{
-        listener,
-        save::{local, select_at},
-    };
-    let (server, review) = listener();
-    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
-    let file = session.open(0).unwrap();
+    let (server, session, file) = remote_archive(SAMPLE.len() as u64);
     let reader = grant(&file.source);
     let directory = ranges(&server, &[(387, 408), (216, 386)], || worker::list(reader)).unwrap();
     assert_eq!(directory.rows[0].name, "pages/01.png");
@@ -203,31 +180,30 @@ fn webdav_index_never_fetches_pages_and_one_authorized_preview_leaves_siblings_u
     drop(session);
     assert!(!directory.archive.is_active());
     assert_eq!(
-        local(&server, || worker::preview(&directory.archive, 1)).err(),
+        session::tests::save::local(&server, || worker::preview(&directory.archive, 1)).err(),
         Some(ReadError::Revoked)
     );
 }
 
 #[test]
 fn a_remote_whole_body_response_is_refused_with_no_second_request() {
-    use session::tests::{exchange, listener, save::select_at};
-    let (server, review) = listener();
-    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
-    let file = session.open(0).unwrap();
+    use session::tests::exchange;
+    let (server, _session, file) = remote_archive(SAMPLE.len() as u64);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: 409\r\nETag: \"v1\"\r\n\r\n{}",
         "x".repeat(409)
     );
-    let reader = grant(&file.source);
-    let result = exchange(&server, "387-408", &response, || worker::list(reader));
-    assert!(result.is_err());
+    assert!(
+        exchange(&server, "387-408", &response, || worker::list(grant(
+            &file.source
+        )))
+        .is_err()
+    );
 
     // Oversized / range-refused whole-archive 200 response (e.g. 512 MiB CBZ)
     // is rejected immediately from status/headers with zero body read and no retry.
-    let (server2, review2) = listener();
     let huge_size: u64 = 512 * 1024 * 1024;
-    let (mut session2, _) = select_at(&server2, review2, 7, huge_size, "v1");
-    let huge_file = session2.open(0).unwrap();
+    let (server2, _session2, huge_file) = remote_archive(huge_size);
     let tail_range = format!("{}-{}", huge_size - 22, huge_size - 1);
     let huge_200 =
         format!("HTTP/1.1 200 OK\r\nContent-Length: {huge_size}\r\nETag: \"v1\"\r\n\r\n");
@@ -237,10 +213,7 @@ fn a_remote_whole_body_response_is_refused_with_no_second_request() {
     assert_eq!(result2.err(), Some(ReadError::InvalidResponse));
 
     // Archives exceeding ZIP32 limit (> u32::MAX) are rejected before any network I/O.
-    let (server3, review3) = listener();
-    let over_u32: u64 = u64::from(u32::MAX) + 1;
-    let (mut session3, _) = select_at(&server3, review3, 7, over_u32, "v1");
-    let over_file = session3.open(0).unwrap();
+    let (_server3, _session3, over_file) = remote_archive(u64::from(u32::MAX) + 1);
     assert_eq!(
         worker::list(grant(&over_file.source)).err(),
         Some(ReadError::LimitExceeded)
@@ -252,19 +225,13 @@ fn fail_image(
     directory: &worker::Directory,
     status: &str,
 ) -> ReadError {
-    use session::tests::exchange_series;
-    let block = |start: usize, end: usize| {
-        let bytes = &SAMPLE[start..=end];
-        let mut data = format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n", bytes.len()).into_bytes();
-        data.extend_from_slice(bytes);
-        data
-    };
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-    exchange_series(
+    let ((_, b0), (_, b1)) = (sample_block(0, 29), sample_block(30, 41));
+    session::tests::exchange_series(
         server,
         &[
-            ("opaque", "0-29", &block(0, 29)),
-            ("opaque", "30-41", &block(30, 41)),
+            ("opaque", "0-29", &b0),
+            ("opaque", "30-41", &b1),
             ("opaque", "42-111", response.as_bytes()),
         ],
         || {},
@@ -276,14 +243,12 @@ fn fail_image(
 
 #[test]
 fn temporary_directory_and_member_failures_allow_only_a_manual_retry_of_the_same_selection() {
-    use session::tests::{exchange, listener, save::select_at};
-    let (server, review) = listener();
-    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
-    let stage = Stage::Review(session.open(0).unwrap());
+    let (server, session, file) = remote_archive(SAMPLE.len() as u64);
+    let stage = Stage::Review(file);
     let Stage::Review(file) = &stage else {
         unreachable!()
     };
-    let result = exchange(
+    let result = session::tests::exchange(
         &server,
         "387-408",
         "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
@@ -330,13 +295,8 @@ fn temporary_directory_and_member_failures_allow_only_a_manual_retry_of_the_same
 
 #[test]
 fn a_changed_member_retires_just_that_listing_and_never_invalidates_its_replacement() {
-    use session::tests::{
-        exchange, listener,
-        save::{local, select_at},
-    };
-    let (server, review) = listener();
-    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
-    let file = session.open(0).unwrap();
+    use session::tests::save::local;
+    let (server, mut session, file) = remote_archive(SAMPLE.len() as u64);
     let old = session.selection_key(0);
     let mut selected = Some(0);
     let directory = ranges(&server, &[(387, 408), (216, 386)], || {
@@ -362,17 +322,7 @@ fn a_changed_member_retires_just_that_listing_and_never_invalidates_its_replacem
     });
     // Only the user's explicit refresh replaces the listing. The same
     // address, size and row number are insufficient to accept an old reply.
-    let xml = r#"<multistatus xmlns="DAV:"><response><href>/dav/opaque</href><propstat>
-        <prop><getcontentlength>409</getcontentlength><getetag>"v2"</getetag></prop>
-        <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-    let reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
-    );
-    let request = session.request(session.folder().clone()).unwrap();
-    session
-        .receive(exchange(&server, "", &reply, || request.run()).unwrap())
-        .unwrap();
+    session::tests::seed_propfind(&server, &mut session, &[("opaque", 409, "\"v2\"")]);
     selected = Some(0);
     assert!(!old.current(Some(&session), selected));
     assert!(!old.invalidate(&mut session, &mut selected));

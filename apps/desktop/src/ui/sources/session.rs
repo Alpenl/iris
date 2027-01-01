@@ -6,7 +6,9 @@ use crate::platform::credentials::{CredentialVault, MAX_SECRET_BYTES, SystemVaul
 use iris_app::{
     account::{Authority, External, Id, Local, Retention, Slot, VaultError},
     resources::{
-        HttpDestination, HttpSelection, ReadError, ReadPurpose, ReadSource, ResourceId, http_scope,
+        HttpDestination, HttpSelection, ReadError, ReadPurpose, ReadSource, ResourceId,
+        hls::MAX_VOD_BYTES,
+        http_scope,
         related::{RelatedMember, RelatedSelection},
         strong_http_revision,
     },
@@ -108,6 +110,91 @@ fn encode_auth_payload(auth: &WebDavAuth) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+pub(super) fn classify_url_destination(url: &url::Url) -> Option<HttpDestination> {
+    let ip = match url.host()? {
+        Host::Domain(_) => None,
+        Host::Ipv4(ip) => Some(ip.into()),
+        Host::Ipv6(ip) => Some(ip.into()),
+    };
+    match ip {
+        Some(ip)
+            if matches!(
+                address_kind(ip),
+                AddressKind::Private | AddressKind::Loopback
+            ) =>
+        {
+            Some(HttpDestination::ConfirmedLocal(SocketAddr::new(
+                ip,
+                url.port_or_known_default()?,
+            )))
+        }
+        _ if url.scheme() == "https" => Some(HttpDestination::Public),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ListingIndex {
+    pub leaf_rows: HashMap<Box<str>, Option<usize>>,
+    pub audio_splits: Vec<(usize, u64)>,
+    pub min_audio_split_bytes: Option<u64>,
+    pub related_rows: Vec<usize>,
+    pub has_album_photo: bool,
+}
+
+impl ListingIndex {
+    fn build(folder_url: &str, rows: &[Entry], confirmed_local: bool) -> Self {
+        let mut leaf_rows: HashMap<Box<str>, Option<usize>> = HashMap::with_capacity(rows.len());
+        let mut audio_splits = Vec::new();
+        let mut min_audio_split_bytes: Option<u64> = None;
+        let mut related_rows = Vec::new();
+        let mut has_album_photo = false;
+        for (index, item) in rows.iter().enumerate() {
+            let Target::File { url, size, etag } = &item.target else {
+                continue;
+            };
+            let leaf = url.as_str().strip_prefix(folder_url);
+            if let Some(leaf) = leaf {
+                leaf_rows
+                    .entry(leaf.into())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
+            }
+            let (Some(bytes), Some(tag)) = (*size, etag.as_deref()) else {
+                continue;
+            };
+            if bytes == 0 || !strong_http_revision(tag) {
+                continue;
+            }
+            if !has_album_photo && super::album::is_album_photo(url, bytes) {
+                has_album_photo = true;
+            }
+            if related_rows.len() <= super::PAGE
+                && bytes <= super::RELATED_MAX_BYTES as u64
+                && super::sha256_stem(&item.name).is_some()
+            {
+                related_rows.push(index);
+            }
+            if confirmed_local
+                && bytes < MAX_VOD_BYTES as u64
+                && let Some(leaf) = leaf
+                && iris_app::resources::hls::SplitTracks::digest(leaf, true).is_some()
+            {
+                min_audio_split_bytes =
+                    Some(min_audio_split_bytes.map_or(bytes, |prev| prev.min(bytes)));
+                audio_splits.push((index, bytes));
+            }
+        }
+        Self {
+            leaf_rows,
+            audio_splits,
+            min_audio_split_bytes,
+            related_rows,
+            has_album_photo,
+        }
+    }
+}
+
 pub(in crate::ui) struct Review {
     pub folder: Folder,
     destination: HttpDestination,
@@ -126,24 +213,7 @@ impl Review {
     pub fn with_auth(raw: &str, auth: WebDavAuth) -> Result<Self, Error> {
         let folder = Folder::review(ProfileMode::Normal, raw)?;
         let url = folder.url();
-        let ip = match url.host().ok_or(Error::Address)? {
-            Host::Domain(_) => None,
-            Host::Ipv4(ip) => Some(ip.into()),
-            Host::Ipv6(ip) => Some(ip.into()),
-        };
-        let destination = match ip {
-            Some(ip)
-                if matches!(
-                    address_kind(ip),
-                    AddressKind::Private | AddressKind::Loopback
-                ) =>
-            {
-                let port = url.port_or_known_default().ok_or(Error::Address)?;
-                HttpDestination::ConfirmedLocal(SocketAddr::new(ip, port))
-            }
-            _ if url.scheme() == "https" => HttpDestination::Public,
-            _ => return Err(Error::Address),
-        };
+        let destination = classify_url_destination(url).ok_or(Error::Address)?;
         let confirmed_local = matches!(destination, HttpDestination::ConfirmedLocal(_));
         if !auth.scheme_allowed(url.scheme(), confirmed_local) {
             return Err(Error::Address);
@@ -262,6 +332,7 @@ impl Review {
             expires: Instant::now() + Duration::from_secs(30 * 60),
             listing: 0,
             rows: Vec::new(),
+            index: ListingIndex::default(),
             objects: HashMap::new(),
         })
     }
@@ -285,6 +356,7 @@ pub(in crate::ui) struct Session {
     folder: Folder,
     listing: u64,
     rows: Vec<Entry>,
+    pub(super) index: ListingIndex,
     objects: HashMap<String, identity::Object>,
 }
 
@@ -303,7 +375,10 @@ pub(in crate::ui) struct Request {
     expires: Instant,
 }
 
-pub(in crate::ui) struct Listing(Folder, Vec<Entry>);
+pub(in crate::ui) struct Listing(
+    pub(in crate::ui::sources) Folder,
+    pub(in crate::ui::sources) Vec<Entry>,
+);
 
 impl Request {
     pub fn run(self) -> Result<Listing, Error> {
@@ -373,6 +448,7 @@ impl SelectionKey {
             return false;
         };
         *etag = None;
+        session.rebuild_index();
         *selected = None;
         true
     }
@@ -431,16 +507,17 @@ impl Session {
         if !self.is_authenticated() || self.account() == 0 {
             return None;
         }
-        Some(match (self.retention(), english) {
-            (Some(Retention::System), false) => "已验证只读会话 · 系统凭据库（断开或到期即撤销）",
-            (Some(Retention::System), true) => {
-                "Authenticated read-only session · OS vault (revoked on disconnect or expiry)"
-            }
-            (_, false) => "已验证只读会话 · 仅本会话内存（不明文落盘，断开即清除）",
-            (_, true) => {
-                "Authenticated read-only session · session memory only (never plaintext on disk)"
-            }
-        })
+        let (zh, en) = match self.retention() {
+            Some(Retention::System) => (
+                "已验证只读会话 · 系统凭据库（断开或到期即撤销）",
+                "Authenticated read-only session · OS vault (revoked on disconnect or expiry)",
+            ),
+            _ => (
+                "已验证只读会话 · 仅本会话内存（不明文落盘，断开即清除）",
+                "Authenticated read-only session · session memory only (never plaintext on disk)",
+            ),
+        };
+        Some(if english { en } else { zh })
     }
 
     /// An approval involving multiple rows expires on any new listing,
@@ -455,6 +532,18 @@ impl Session {
 
     pub fn folder(&self) -> &Folder {
         &self.folder
+    }
+
+    pub(super) fn unique_leaf_row(&self, leaf: &str) -> Option<usize> {
+        self.index.leaf_rows.get(leaf).copied().flatten()
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = ListingIndex::build(
+            self.folder.url().as_str(),
+            &self.rows,
+            self.confirmed_local(),
+        );
     }
 
     fn check(&self, folder: &Folder) -> Result<(), Error> {
@@ -492,6 +581,7 @@ impl Session {
         self.listing = self.listing.checked_add(1).ok_or(Error::Limit)?;
         self.folder = folder;
         self.rows = rows;
+        self.rebuild_index();
         Ok(())
     }
 

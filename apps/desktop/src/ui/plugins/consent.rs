@@ -2,7 +2,7 @@
 //! confirmation model. Enforces `Requester::External` default-off, rejects
 //! simulated/page approvals (`Requester::Page` / `Requester::Test`), and binds
 //! every confirmation cryptographically to the exact shown parameters.
-use super::presentation::permission_name;
+use super::presentation::{capability_id, permission_label, permission_name};
 #[cfg(test)]
 use gpui::Role;
 use iris_base::{fs_util::new_file::checkpoint_digest, text::has_control_or_bidi};
@@ -19,40 +19,6 @@ fn valid_text(value: &str, max_chars: usize) -> bool {
         && trimmed.chars().count() <= max_chars
         && !has_control_or_bidi(trimmed)
         && !trimmed.contains(['\u{2028}', '\u{2029}'])
-}
-
-pub(super) fn permission_name_en(capability: Capability) -> &'static str {
-    use Capability::*;
-    match capability {
-        ReadState => "Read playback state",
-        ControlPlayback => "Control playback and window",
-        MediaSource => "Provide media source",
-        UrlResolver => "Resolve media URLs",
-        MediaEnhance => "Enhance media metadata",
-        Annotations => "Manage annotations",
-        Secrets => "Use credential storage",
-        Notifications => "Send notifications",
-        UiSidebar => "Show sidebar",
-        UiDockPanel => "Show dock panel",
-        UiTextChanges => "Receive text changes",
-        InsertVideoFrame => "Insert video frame",
-        ReadSubtitleCue => "Read subtitle cue",
-        TranscribeAudio => "Transcribe local audio",
-        ReadMediaAudio => "Read media audio segment",
-        ReadSelectedResource => "Read selected resource segment",
-        ReadLocalFiles => "Read selected local files",
-        UiStatus => "Show status item",
-        UiOverlay => "Show video overlay",
-        UiToolbar => "Show toolbar button",
-        UiModal => "Show dialog",
-        UiTheme => "Change theme",
-        NetHttp => "Send HTTP request",
-        UploadSelection => "Upload selected content",
-        NetWs => "Connect WebSocket",
-        NetTcp => "Open TCP connection",
-        ReadChapters => "Read chapters",
-        SubtitleTranslate => "Send subtitles for translation",
-    }
 }
 
 pub(super) fn is_outbound(capability: Capability) -> bool {
@@ -80,15 +46,15 @@ impl OutboundDisclosure {
             || self.recipient_id == 0
             || self.bytes == 0
             || access.delivery() != Some((self.recipient_id, self.bytes))
+            || self
+                .paid_service
+                .as_deref()
+                .is_some_and(|n| !valid_text(n, 200))
         {
-            return Err(ErrorCode::InvalidArgument);
+            Err(ErrorCode::InvalidArgument)
+        } else {
+            Ok(())
         }
-        if let Some(notice) = &self.paid_service
-            && !valid_text(notice, 200)
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        Ok(())
     }
 }
 
@@ -125,17 +91,12 @@ impl ConsentRequest {
         match self.requester {
             Requester::Page | Requester::Test => return Err(ErrorCode::Denied),
             Requester::External { .. } if !self.external_enabled => return Err(ErrorCode::Denied),
-            Requester::External { connection: 0, .. } | Requester::External { tool: 0, .. } => {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            Requester::Workflow(0) | Requester::Ai(0) | Requester::Plugin(0) => {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            Requester::User
-            | Requester::Workflow(_)
-            | Requester::Ai(_)
-            | Requester::Plugin(_)
-            | Requester::External { .. } => {}
+            Requester::External { connection: 0, .. }
+            | Requester::External { tool: 0, .. }
+            | Requester::Workflow(0)
+            | Requester::Ai(0)
+            | Requester::Plugin(0) => return Err(ErrorCode::InvalidArgument),
+            _ => {}
         }
         if self.access.requester() != self.requester
             || !valid_text(&self.plugin_id, 120)
@@ -145,12 +106,15 @@ impl ConsentRequest {
             return Err(ErrorCode::InvalidArgument);
         }
         if is_outbound(self.access.capability()) {
-            let outbound = self.outbound.as_ref().ok_or(ErrorCode::Denied)?;
-            outbound.validate(self.access)?;
-        } else if let Some(outbound) = &self.outbound {
-            outbound.validate(self.access)?;
+            self.outbound
+                .as_ref()
+                .ok_or(ErrorCode::Denied)?
+                .validate(self.access)
+        } else if self.outbound.is_some() || self.access.delivery().is_some() {
+            Err(ErrorCode::InvalidArgument)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     pub(super) fn fingerprint(&self) -> Result<[u8; 32], ErrorCode> {
@@ -163,9 +127,8 @@ impl ConsentRequest {
             Requester::External { connection, tool } => (5_u8, connection, tool),
             Requester::Page | Requester::Test => return Err(ErrorCode::Denied),
         };
-        let cap_bytes = format!("{:?}", self.access.capability());
         let (source_id, account_id) = self.access.source().unwrap_or((0, 0));
-        let (delivery_recipient, delivery_bytes) = self.access.delivery().unwrap_or((0, 0));
+        let (deliv_id, deliv_bytes) = self.access.delivery().unwrap_or((0, 0));
         let (recipient, recipient_id, bytes, paid) = match &self.outbound {
             Some(out) => (
                 out.recipient.as_bytes(),
@@ -181,13 +144,13 @@ impl ConsentRequest {
             &req_a.to_be_bytes(),
             &req_b.to_be_bytes(),
             self.plugin_id.as_bytes(),
-            cap_bytes.as_bytes(),
+            capability_id(self.access.capability()).as_bytes(),
             &source_id.to_be_bytes(),
             &account_id.to_be_bytes(),
             &self.access.resource().to_be_bytes(),
             &self.access.revision().to_be_bytes(),
-            &delivery_recipient.to_be_bytes(),
-            &delivery_bytes.to_be_bytes(),
+            &deliv_id.to_be_bytes(),
+            &deliv_bytes.to_be_bytes(),
             self.target_zh.as_bytes(),
             self.target_en.as_bytes(),
             recipient,
@@ -200,10 +163,7 @@ impl ConsentRequest {
     pub(super) fn bilingual_lines(&self) -> Result<Vec<String>, ErrorCode> {
         self.validate()?;
         let (req_zh, req_en) = match self.requester {
-            Requester::User => (
-                "当前窗口用户操作".to_owned(),
-                "Current window user".to_owned(),
-            ),
+            Requester::User => ("当前窗口用户操作".into(), "Current window user".into()),
             Requester::Workflow(id) => (format!("工作流 #{id}"), format!("Workflow #{id}")),
             Requester::Ai(id) => (format!("AI 任务 #{id}"), format!("AI task #{id}")),
             Requester::Plugin(id) => (format!("插件调用 #{id}"), format!("Plugin call #{id}")),
@@ -213,6 +173,7 @@ impl ConsentRequest {
             ),
             Requester::Page | Requester::Test => return Err(ErrorCode::Denied),
         };
+        let cap = self.access.capability();
         let mut lines = vec![
             format!(
                 "发起方 / Requester · {req_zh} ({req_en}) · {}",
@@ -220,20 +181,20 @@ impl ConsentRequest {
             ),
             format!(
                 "权限 / Capability · {} ({})",
-                permission_name(self.access.capability()),
-                permission_name_en(self.access.capability())
+                permission_name(cap),
+                permission_label(cap, true)
             ),
             format!(
                 "目标与范围 / Target & scope · {} / {}",
                 self.target_zh, self.target_en
             ),
         ];
-        if let Some(outbound) = &self.outbound {
+        if let Some(out) = &self.outbound {
             lines.push(format!(
                 "外发接收方 / Outbound recipient · {} · {} 字节 ({} bytes)",
-                outbound.recipient, outbound.bytes, outbound.bytes
+                out.recipient, out.bytes, out.bytes
             ));
-            if let Some(paid) = &outbound.paid_service {
+            if let Some(paid) = &out.paid_service {
                 lines.push(format!(
                     "付费服务说明 / Paid service cost disclosure · {paid}"
                 ));
@@ -241,7 +202,7 @@ impl ConsentRequest {
         } else {
             lines.push(
                 "数据流向 / Data flow · 仅限本机，不外发任何字节 / Local only, zero outbound bytes"
-                    .to_owned(),
+                    .into(),
             );
         }
         Ok(lines)
@@ -267,24 +228,15 @@ pub(super) struct ConsentDialog {
     #[cfg(test)]
     fingerprint: [u8; 32],
     lines: Vec<String>,
-    #[cfg(test)]
-    dialog_role: Role,
-    #[cfg(test)]
-    group_role: Role,
 }
 
 impl ConsentDialog {
     pub(super) fn present(request: &ConsentRequest) -> Result<Self, ErrorCode> {
         let _fingerprint = request.fingerprint()?;
-        let lines = request.bilingual_lines()?;
         Ok(Self {
             #[cfg(test)]
             fingerprint: _fingerprint,
-            lines,
-            #[cfg(test)]
-            dialog_role: Role::Dialog,
-            #[cfg(test)]
-            group_role: Role::Group,
+            lines: request.bilingual_lines()?,
         })
     }
 
@@ -299,7 +251,7 @@ impl ConsentDialog {
 
     #[cfg(test)]
     pub(super) fn roles(&self) -> (Role, Role) {
-        (self.dialog_role, self.group_role)
+        (Role::Dialog, Role::Group)
     }
 
     #[cfg(test)]
@@ -312,13 +264,12 @@ impl ConsentDialog {
             return Err(ErrorCode::Denied);
         }
         let fresh = current.fingerprint()?;
-        if fresh != self.fingerprint {
-            return Err(ErrorCode::StaleHandle);
-        }
-        Ok(ConsentGrant {
-            fingerprint: fresh,
-            access: current.access,
-        })
+        (fresh == self.fingerprint)
+            .then_some(ConsentGrant {
+                fingerprint: fresh,
+                access: current.access,
+            })
+            .ok_or(ErrorCode::StaleHandle)
     }
 }
 
@@ -327,24 +278,21 @@ mod tests {
     use super::*;
 
     fn nas_transcription_request() -> ConsentRequest {
-        let access =
-            Access::local(Capability::TranscribeAudio, Requester::User, 501, 3).with_source(77, 12);
         ConsentRequest::local_user(
             "studio.study",
-            access,
+            Access::local(Capability::TranscribeAudio, Requester::User, 501, 3).with_source(77, 12),
             "NAS 音频源 #77 的当前音轨（本地转写）",
             "Current audio track from NAS source #77 (local transcription)",
         )
     }
 
     fn cloud_translation_request(recipient: &str, recipient_id: u64, bytes: u64) -> ConsentRequest {
-        let access = Access::local(Capability::SubtitleTranslate, Requester::User, 501, 3)
-            .with_source(77, 12)
-            .to_recipient(recipient_id, bytes);
         ConsentRequest {
             requester: Requester::User,
             plugin_id: "studio.translate".into(),
-            access,
+            access: Access::local(Capability::SubtitleTranslate, Requester::User, 501, 3)
+                .with_source(77, 12)
+                .to_recipient(recipient_id, bytes),
             target_zh: "本次转写的字幕文本（仅选定段落）".into(),
             target_en: "Transcribed subtitle text (selected segments only)".into(),
             outbound: Some(OutboundDisclosure {
@@ -362,65 +310,59 @@ mod tests {
 
     #[test]
     fn m3_1f_nas_local_transcription_refuses_unapproved_cloud_translation_with_zero_egress() {
-        let mut outbound_bytes_sent = 0_u64;
-
-        // 1. NAS audio -> local transcription confirmation succeeds with zero egress
         let local_req = nas_transcription_request();
         let local_dialog = ConsentDialog::present(&local_req).unwrap();
         assert_eq!(local_dialog.roles(), (Role::Dialog, Role::Group));
         let local_aria = local_dialog.aria_summary();
-        assert!(local_aria.contains("studio.study"));
-        assert!(local_aria.contains("NAS 音频源 #77"));
-        assert!(local_aria.contains("NAS source #77"));
-        assert!(local_aria.contains("zero outbound bytes"));
+        for s in [
+            "studio.study",
+            "NAS 音频源 #77",
+            "NAS source #77",
+            "zero outbound bytes",
+        ] {
+            assert!(local_aria.contains(s));
+        }
         let local_grant = local_dialog.decide(&local_req, Decision::Approve).unwrap();
-        assert_eq!(local_grant.access.capability(), Capability::TranscribeAudio);
-        assert_eq!(local_grant.access.source(), Some((77, 12)));
-        assert_eq!(outbound_bytes_sent, 0);
+        assert_eq!(
+            (local_grant.access.capability(), local_grant.access.source()),
+            (Capability::TranscribeAudio, Some((77, 12)))
+        );
 
-        // 2. Cloud translation request displays exact requester, scope/target,
-        //    recipient, exact byte count, and paid-service cost disclosure.
         let cloud_req = cloud_translation_request("https://translate.example.invalid/v1", 901, 412);
         let cloud_dialog = ConsentDialog::present(&cloud_req).unwrap();
         let cloud_aria = cloud_dialog.aria_summary();
-        assert!(cloud_aria.contains("studio.translate"));
-        assert!(cloud_aria.contains("https://translate.example.invalid/v1"));
-        assert!(cloud_aria.contains("412 字节 (412 bytes)"));
-        assert!(cloud_aria.contains("Paid service cost disclosure"));
-        assert!(cloud_aria.contains("按字符计费"));
-
-        // 3. Keyboard Escape / Decline refuses cloud translation with 0 egress bytes
-        let declined = cloud_dialog.decide(&cloud_req, Decision::Decline);
-        assert_eq!(declined, Err(ErrorCode::Denied));
-        if declined.is_ok() {
-            outbound_bytes_sent += cloud_req.access.delivery().map_or(0, |(_, bytes)| bytes);
+        for s in [
+            "studio.translate",
+            "https://translate.example.invalid/v1",
+            "412 字节 (412 bytes)",
+            "Paid service cost disclosure",
+            "按字符计费",
+        ] {
+            assert!(cloud_aria.contains(s));
         }
-        assert_eq!(outbound_bytes_sent, 0);
+        assert_eq!(
+            cloud_dialog.decide(&cloud_req, Decision::Decline),
+            Err(ErrorCode::Denied)
+        );
 
-        // 4. Changing scope/target, recipient, or byte count requires fresh confirmation
-        let mut changed_recipient = cloud_req.clone();
-        changed_recipient.outbound.as_mut().unwrap().recipient =
-            "https://other.example.invalid/v1".into();
-        assert_eq!(
-            cloud_dialog.decide(&changed_recipient, Decision::Approve),
-            Err(ErrorCode::StaleHandle)
-        );
-        let mut changed_bytes = cloud_req.clone();
-        changed_bytes.access = changed_bytes.access.to_recipient(901, 512);
-        changed_bytes.outbound.as_mut().unwrap().bytes = 512;
-        assert_eq!(
-            cloud_dialog.decide(&changed_bytes, Decision::Approve),
-            Err(ErrorCode::StaleHandle)
-        );
-        let mut changed_target = cloud_req.clone();
-        changed_target.target_en = "Entire video library".into();
-        assert_eq!(
-            cloud_dialog.decide(&changed_target, Decision::Approve),
-            Err(ErrorCode::StaleHandle)
-        );
-        assert_eq!(outbound_bytes_sent, 0);
+        for mutate in [
+            (|r: &mut ConsentRequest| {
+                r.outbound.as_mut().unwrap().recipient = "https://other.example.invalid/v1".into()
+            }) as fn(&mut _),
+            |r| {
+                r.access = r.access.to_recipient(901, 512);
+                r.outbound.as_mut().unwrap().bytes = 512;
+            },
+            |r| r.target_en = "Entire video library".into(),
+        ] {
+            let mut mutated = cloud_req.clone();
+            mutate(&mut mutated);
+            assert_eq!(
+                cloud_dialog.decide(&mutated, Decision::Approve),
+                Err(ErrorCode::StaleHandle)
+            );
+        }
 
-        // 5. Requester::External is disabled by default; Page and Test are ALWAYS rejected
         for forbidden in [Requester::Page, Requester::Test] {
             let mut req = local_req.clone();
             req.requester = forbidden;
@@ -432,29 +374,27 @@ mod tests {
             connection: 1,
             tool: 2,
         };
-        let mut ext_default = local_req.clone();
-        ext_default.requester = external;
-        ext_default.access = Access::local(Capability::TranscribeAudio, external, 501, 3);
-        assert!(!ext_default.external_enabled);
-        assert_eq!(
-            ConsentDialog::present(&ext_default).err(),
-            Some(ErrorCode::Denied)
-        );
-        // Only after explicit opt-in can Requester::External even be shown for confirmation
-        ext_default.external_enabled = true;
-        let ext_dialog = ConsentDialog::present(&ext_default).unwrap();
+        let mut ext = local_req;
+        ext.requester = external;
+        ext.access = Access::local(Capability::TranscribeAudio, external, 501, 3);
+        assert_eq!(ConsentDialog::present(&ext).err(), Some(ErrorCode::Denied));
+        ext.external_enabled = true;
         assert!(
-            ext_dialog
+            ConsentDialog::present(&ext)
+                .unwrap()
                 .aria_summary()
                 .contains("External requester #1/2")
         );
-        assert_eq!(outbound_bytes_sent, 0);
     }
 
     #[test]
-    fn outbound_capabilities_reject_missing_disclosure_and_bidi_injection() {
-        let access = Access::local(Capability::NetHttp, Requester::User, 1, 1).to_recipient(42, 64);
-        let missing = ConsentRequest::local_user("sample.net", access, "远程同步", "Remote sync");
+    fn outbound_capabilities_reject_missing_disclosure_bidi_and_smuggled_local_delivery() {
+        let missing = ConsentRequest::local_user(
+            "sample.net",
+            Access::local(Capability::NetHttp, Requester::User, 1, 1).to_recipient(42, 64),
+            "远程同步",
+            "Remote sync",
+        );
         assert_eq!(
             ConsentDialog::present(&missing).err(),
             Some(ErrorCode::Denied)
@@ -464,6 +404,18 @@ mod tests {
         bidi.access = bidi.access.to_recipient(901, 64);
         assert_eq!(
             ConsentDialog::present(&bidi).err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+
+        let smuggled = ConsentRequest::local_user(
+            "studio.study",
+            Access::local(Capability::TranscribeAudio, Requester::User, 501, 3)
+                .to_recipient(901, 412),
+            "本地转写",
+            "Local transcription",
+        );
+        assert_eq!(
+            ConsentDialog::present(&smuggled).err(),
             Some(ErrorCode::InvalidArgument)
         );
     }

@@ -1,6 +1,17 @@
 use super::*;
 use crate::startup::parse_with_profile;
-use std::{ffi::OsString, fs, path::Path};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn normal_root() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    (temp, root)
+}
 
 fn scope(parent: &Path, action: Option<&str>) -> Scope {
     let args = [
@@ -31,13 +42,10 @@ fn interrupted(parent: &Path) {
 
 #[test]
 fn only_a_successful_ordinary_window_resets_its_own_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let (_temp, root) = normal_root();
     let other = root.join("other");
     fs::create_dir(&other).unwrap();
-    for parent in [&root, &other] {
-        Profile::create(parent, ProfileMode::Normal, false).unwrap();
-    }
+    Profile::create(&other, ProfileMode::Normal, false).unwrap();
     interrupted(&root);
     interrupted(&root);
     let review = inspect(&root);
@@ -50,9 +58,11 @@ fn only_a_successful_ordinary_window_resets_its_own_profile() {
     assert!(review.choose(Choice::Automatic).is_err());
     assert!(inspect(&root).choose(Choice::Cancel).unwrap().is_none());
     let safe = inspect(&root).choose(Choice::Safe).unwrap().unwrap();
-    assert_eq!(safe.scope.mode, Mode::Safe);
-    assert!(safe.scope.profile_parent().is_none());
-    assert!(safe.reserved.is_none());
+    assert!(
+        safe.scope.mode == Mode::Safe
+            && safe.scope.profile_parent().is_none()
+            && safe.reserved.is_none()
+    );
     safe.scope.finish().unwrap();
     let retry = inspect(&root);
     assert_eq!(retry.offer(), Some(Offer::Repeated));
@@ -67,9 +77,7 @@ fn only_a_successful_ordinary_window_resets_its_own_profile() {
 
 #[test]
 fn maintenance_and_restricted_windows_neither_count_nor_reset() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    let (_temp, root) = normal_root();
     interrupted(&root);
     for scope in [
         scope(&root, Some("--init-profile")),
@@ -83,8 +91,7 @@ fn maintenance_and_restricted_windows_neither_count_nor_reset() {
         let review = Review::inspect_with(scope, || false).unwrap();
         assert_eq!(review.offer(), None);
         let start = review.choose(Choice::Automatic).unwrap().unwrap();
-        assert!(start.reserved.is_none());
-        assert_eq!(start.scope.mode, mode);
+        assert!(start.reserved.is_none() && start.scope.mode == mode);
         start.scope.finish().unwrap();
     }
     interrupted(&root);
@@ -93,9 +100,7 @@ fn maintenance_and_restricted_windows_neither_count_nor_reset() {
 
 #[test]
 fn a_late_acknowledgement_cannot_clear_a_new_writer_even_in_the_same_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    let (_temp, root) = normal_root();
     let start = inspect(&root).choose(Choice::Automatic).unwrap().unwrap();
     let (writer, stale) = start.reserved.unwrap();
     drop(writer);
@@ -110,9 +115,7 @@ fn a_late_acknowledgement_cannot_clear_a_new_writer_even_in_the_same_profile() {
 
 #[test]
 fn a_changed_or_invalid_marker_is_preserved_and_only_safe_or_cancel_is_available() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    let (_temp, root) = normal_root();
     let marker = root.join("iris-next/startup-attempts");
     let start = inspect(&root).choose(Choice::Automatic).unwrap().unwrap();
     let (writer, acknowledgement) = start.reserved.unwrap();
@@ -182,9 +185,7 @@ fn shift_precedes_even_a_busy_profile_but_never_overrides_an_explicit_mode_or_co
 #[cfg(unix)]
 #[test]
 fn links_to_other_records_never_become_startup_state() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    let (_temp, root) = normal_root();
     let target = root.join("foreign");
     let marker = root.join("iris-next/startup-attempts");
     let value = b"iris-next-start-v1\n0\n";
@@ -201,44 +202,18 @@ fn links_to_other_records_never_become_startup_state() {
 
 #[test]
 fn only_a_busy_owner_can_receive_an_open_and_the_second_process_never_records_an_attempt() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    Profile::create(&root, ProfileMode::Normal, false).unwrap();
+    let (_temp, root) = normal_root();
     interrupted(&root);
-    let primary = Review::inspect_open(
-        scope(&root, None),
-        || false,
-        || unreachable!(),
-        |_| panic!("unlocked"),
-    )
-    .unwrap()
-    .unwrap();
-    let delivered = Review::inspect_open(
-        scope(&root, None),
-        || false,
-        || unreachable!(),
-        |_| Some(Ok(())),
-    )
-    .unwrap();
-    assert!(delivered.is_none());
+    let open = |shift: bool, send: fn(&Scope) -> Option<Result<(), &'static str>>| {
+        Review::inspect_open(scope(&root, None), || shift, || unreachable!(), send)
+    };
+    let primary = open(false, |_| panic!("unlocked")).unwrap().unwrap();
+    assert!(open(false, |_| Some(Ok(()))).unwrap().is_none());
     assert_eq!(
-        Review::inspect_open(
-            scope(&root, None),
-            || false,
-            || unreachable!(),
-            |_| Some(Err("no receipt"))
-        )
-        .err(),
+        open(false, |_| Some(Err("no receipt"))).err(),
         Some("no receipt")
     );
-    let safe = Review::inspect_open(
-        scope(&root, None),
-        || true,
-        || unreachable!(),
-        |_| panic!("safe mode"),
-    )
-    .unwrap()
-    .unwrap();
+    let safe = open(true, |_| panic!("safe mode")).unwrap().unwrap();
     safe.choose(Choice::Cancel).unwrap();
     primary.choose(Choice::Cancel).unwrap();
     let next = inspect(&root);

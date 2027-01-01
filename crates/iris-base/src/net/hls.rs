@@ -132,24 +132,31 @@ pub struct ParsedHlsLines<'a> {
 impl<'a> ParsedHlsLines<'a> {
     /// Checks whether any raw line in the document begins with `tag_colon` (e.g. `"#EXT-X-MAP:"`).
     pub fn any_line_starts_with(&self, prefix: &str) -> bool {
-        self.body.lines().any(|line| line.starts_with(prefix))
+        self.body.lines().any(|l| {
+            (if self.opts.trim_ascii_whitespace {
+                l.trim_ascii_start()
+            } else {
+                l
+            })
+            .starts_with(prefix)
+        })
     }
 }
 
 impl<'a> Iterator for ParsedHlsLines<'a> {
     type Item = Result<HlsLine<'a>, HlsError>;
-
     fn next(&mut self) -> Option<Self::Item> {
-        let raw = self.lines.next()?;
-        Some(classify_line(raw, self.opts))
+        self.lines.next().map(|raw| classify_line(raw, self.opts))
     }
+}
+
+const fn syn(msg: &'static str) -> HlsError {
+    HlsError::InvalidSyntax(msg)
 }
 
 /// Validates document-level invariants and the `#EXTM3U` header, returning a lazy line parser.
 pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'_>, HlsError> {
-    if let Some(limit) = opts.max_input_bytes
-        && input.len() > limit
-    {
+    if opts.max_input_bytes.is_some_and(|cap| input.len() > cap) {
         return Err(HlsError::QuotaExceeded("HLS manifest exceeds byte limit"));
     }
     let body = if opts.strip_multiple_bom {
@@ -158,14 +165,14 @@ pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'
         input.strip_prefix('\u{feff}').unwrap_or(input)
     };
     if body.contains('\0') || (opts.reject_variable_substitution && body.contains("{$")) {
-        return Err(HlsError::InvalidSyntax("unsupported HLS playlist syntax"));
+        return Err(syn("unsupported HLS playlist syntax"));
     }
     let mut lines = body.lines();
     let header_ok = if opts.trim_ascii_whitespace {
         loop {
             let Some(raw) = lines.next() else { break false };
             if !raw.bytes().all(|b| b >= 0x20 || b == b'\t') {
-                return Err(HlsError::InvalidSyntax("invalid HLS line"));
+                return Err(syn("invalid HLS line"));
             }
             let trimmed = raw.trim_ascii();
             if !trimmed.is_empty() {
@@ -175,45 +182,44 @@ pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'
     } else {
         lines.next() == Some("#EXTM3U")
     };
-    if !header_ok {
-        return Err(HlsError::InvalidSyntax("invalid HLS playlist"));
-    }
-    Ok(ParsedHlsLines { body, lines, opts })
+    header_ok
+        .then_some(ParsedHlsLines { body, lines, opts })
+        .ok_or(syn("invalid HLS playlist"))
 }
 
 fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, HlsError> {
     if opts.max_line_bytes.is_some_and(|cap| raw.len() > cap) {
-        return Err(HlsError::InvalidSyntax("HLS line exceeds byte limit"));
+        return Err(syn("HLS line exceeds byte limit"));
     }
     let line = if opts.trim_ascii_whitespace {
         if !raw.bytes().all(|b| b >= 0x20 || b == b'\t') {
-            return Err(HlsError::InvalidSyntax("invalid HLS line"));
+            return Err(syn("invalid HLS line"));
         }
         raw.trim_ascii()
     } else if raw.trim_ascii() != raw {
-        return Err(HlsError::InvalidSyntax("invalid HLS line whitespace"));
+        return Err(syn("invalid HLS line whitespace"));
     } else {
         raw
     };
     if opts.reject_unicode_controls && has_control_or_bidi(line) {
-        return Err(HlsError::InvalidSyntax("invalid HLS control character"));
+        return Err(syn("invalid HLS control character"));
     }
-    if line.is_empty() {
-        Ok(HlsLine::Empty)
+    Ok(if line.is_empty() {
+        HlsLine::Empty
     } else if line.starts_with("#EXT") {
         let (name, value) = line
             .split_once(':')
             .map_or((line, None), |(n, v)| (n, Some(v)));
-        Ok(HlsLine::Tag {
+        HlsLine::Tag {
             raw: line,
             name,
             value,
-        })
+        }
     } else if line.starts_with('#') {
-        Ok(HlsLine::Comment(line))
+        HlsLine::Comment(line)
     } else {
-        Ok(HlsLine::Uri(line))
-    }
+        HlsLine::Uri(line)
+    })
 }
 
 /// Allowed byte set for unquoted RFC 8216 attribute values.
@@ -272,30 +278,30 @@ pub fn parse_attributes(
     loop {
         let (name, rest) = input
             .split_once('=')
-            .ok_or(HlsError::InvalidSyntax("missing HLS attribute value"))?;
+            .ok_or(syn("missing HLS attribute value"))?;
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(HlsError::InvalidSyntax("invalid HLS attribute name"));
+            return Err(syn("invalid HLS attribute name"));
         }
         let (value, tail, quoted) = if let Some(rest) = rest.strip_prefix('"') {
             let (v, tail) = rest
                 .split_once('"')
-                .ok_or(HlsError::InvalidSyntax("unterminated HLS attribute"))?;
+                .ok_or(syn("unterminated HLS attribute"))?;
             if (!opts.allow_empty_quoted && v.is_empty())
                 || opts.max_quoted_value_bytes.is_some_and(|cap| v.len() > cap)
                 || v.contains(['\\', '\t'])
                 || (opts.reject_unicode_controls_in_quoted && has_control_or_bidi(v))
             {
-                return Err(HlsError::InvalidSyntax("invalid quoted HLS attribute"));
+                return Err(syn("invalid quoted HLS attribute"));
             }
             (v, tail, true)
         } else {
             let end = rest.find(',').unwrap_or(rest.len());
             let v = &rest[..end];
-            let valid_chars = match opts.unquoted_charset {
+            let ok = match opts.unquoted_charset {
                 UnquotedCharset::NonWhitespaceNoQuotes => v
                     .bytes()
                     .all(|b| !b.is_ascii_whitespace() && !matches!(b, b'=' | b'"' | b'\\')),
@@ -303,13 +309,13 @@ pub fn parse_attributes(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
             };
-            if v.is_empty() || !valid_chars {
-                return Err(HlsError::InvalidSyntax("invalid unquoted HLS attribute"));
+            if v.is_empty() || !ok {
+                return Err(syn("invalid unquoted HLS attribute"));
             }
             (v, &rest[end..], false)
         };
         if opts.max_attributes.is_some_and(|cap| out.len() >= cap) {
-            return Err(HlsError::InvalidSyntax("too many HLS attributes"));
+            return Err(syn("too many HLS attributes"));
         }
         out.push(HlsAttribute {
             name,
@@ -322,7 +328,7 @@ pub fn parse_attributes(
         input = tail
             .strip_prefix(',')
             .filter(|s| !s.is_empty())
-            .ok_or(HlsError::InvalidSyntax("invalid HLS attribute separator"))?;
+            .ok_or(syn("invalid HLS attribute separator"))?;
     }
 }
 
@@ -331,14 +337,13 @@ pub fn parse_attribute_map(
     input: &str,
     opts: AttributeOptions,
 ) -> Result<BTreeMap<String, (String, bool)>, HlsError> {
-    let list = parse_attributes(input, opts)?;
     let mut map = BTreeMap::new();
-    for attr in list {
+    for a in parse_attributes(input, opts)? {
         if map
-            .insert(attr.name.to_owned(), (attr.value.to_owned(), attr.quoted))
+            .insert(a.name.to_owned(), (a.value.to_owned(), a.quoted))
             .is_some()
         {
-            return Err(HlsError::InvalidSyntax("duplicate HLS attribute"));
+            return Err(syn("duplicate HLS attribute"));
         }
     }
     Ok(map)
@@ -346,12 +351,10 @@ pub fn parse_attribute_map(
 
 /// Parses `#EXT-X-VERSION:<n>`, requiring `version >= 1`.
 pub fn parse_version(value: &str) -> Result<u64, HlsError> {
-    let version =
-        parse_decimal_u64(value).map_err(|_| HlsError::NumberInvalid("invalid HLS version"))?;
-    if version == 0 {
-        return Err(HlsError::Unsupported("unsupported HLS version"));
+    match parse_decimal_u64(value).map_err(|_| HlsError::NumberInvalid("invalid HLS version"))? {
+        0 => Err(HlsError::Unsupported("unsupported HLS version")),
+        v => Ok(v),
     }
-    Ok(version)
 }
 
 /// Parses `#EXTINF:<duration>,[<title>]` into `(duration_ms, title)` (`1..=86_400_000` ms).
@@ -409,13 +412,14 @@ pub fn parse_byterange(value: &str) -> Result<(u64, Option<u64>), HlsError> {
 
 /// Validates an unquoted 128-bit hexadecimal HLS `IV=0x...` value and returns the 32 hex digits.
 pub fn parse_hex_iv_128(value: &str, quoted: bool) -> Result<&str, HlsError> {
-    let hex = value
+    value
         .strip_prefix("0x")
-        .ok_or(HlsError::InvalidSyntax("missing HLS IV 0x prefix"))?;
-    if quoted || hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HlsError::InvalidSyntax("invalid HLS IV hex value"));
-    }
-    Ok(hex)
+        .ok_or(syn("missing HLS IV 0x prefix"))
+        .and_then(|h| {
+            (!quoted && h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some(h)
+                .ok_or(syn("invalid HLS IV hex value"))
+        })
 }
 
 /// Parses an HLS `RESOLUTION=<width>x<height>` attribute value.
@@ -452,14 +456,19 @@ mod tests {
         assert!(!is_hls_prefix_undecided(b"  <?xml version=\"1.0\"?>"));
         assert!(!is_hls_prefix_undecided(b"   #EXTM3U\n"));
 
-        let padded = "\n  #EXTM3U  \n  #EXTINF:2.500,clip  \n\tseg0.ts  \n";
-        let core_lines: Vec<_> = parse_lines(padded, HlsLineOptions::CORE_REWRITE)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let padded =
+            "\n  #EXTM3U  \n  #EXT-X-MAP:URI=\"init.mp4\"  \n  #EXTINF:2.500,clip  \n\tseg0.ts  \n";
+        let parsed_padded = parse_lines(padded, HlsLineOptions::CORE_REWRITE).unwrap();
+        assert!(parsed_padded.any_line_starts_with("#EXT-X-MAP:"));
+        let core_lines: Vec<_> = parsed_padded.collect::<Result<_, _>>().unwrap();
         assert_eq!(
             core_lines,
             vec![
+                HlsLine::Tag {
+                    raw: "#EXT-X-MAP:URI=\"init.mp4\"",
+                    name: "#EXT-X-MAP",
+                    value: Some("URI=\"init.mp4\""),
+                },
                 HlsLine::Tag {
                     raw: "#EXTINF:2.500,clip",
                     name: "#EXTINF",

@@ -2,9 +2,10 @@
 use super::super::{Destination, is_own, valid_digest};
 use gpui::SharedString;
 use iris_app::resume::clock;
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{borrow::Cow, ops::Range, sync::Arc, time::Duration};
 
 const CAPTION: usize = 256;
+const MAX_LINK_DEST: usize = 2048;
 const SPECIAL: [bool; 256] = {
     let (mut t, b, mut i) = ([false; 256], b"\\`[]!*_~", 0);
     while i < b.len() {
@@ -15,11 +16,11 @@ const SPECIAL: [bool; 256] = {
 };
 
 #[inline]
-fn find_special(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && !SPECIAL[bytes[i] as usize] {
-        i += 1;
-    }
-    i
+fn find_special(bytes: &[u8], i: usize) -> usize {
+    bytes[i..]
+        .iter()
+        .position(|&b| SPECIAL[b as usize])
+        .map_or(bytes.len(), |rel| i + rel)
 }
 
 #[inline]
@@ -91,6 +92,11 @@ impl Rich {
     pub fn links(&self) -> &[Link] {
         self.links.as_deref().unwrap_or(&[])
     }
+
+    #[inline]
+    pub fn is_plain(&self) -> bool {
+        self.runs.len() <= 1 && self.runs.first().is_none_or(|r| r.1.0 == 0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,7 +108,7 @@ pub(super) enum Piece {
 fn plain_rich(source: &str) -> Option<Rich> {
     let t = source.trim();
     (!t.is_empty()).then(|| Rich {
-        text: t.to_owned().into(),
+        text: Arc::<str>::from(t).into(),
         runs: vec![(t.len(), Mark::default())],
         links: None,
     })
@@ -133,12 +139,15 @@ pub(super) fn rich(source: &str) -> Rich {
     }
 }
 
-pub(super) fn plain(source: &str) -> String {
+pub(super) fn plain_cow(source: &str) -> Cow<'_, str> {
     if is_plain(source) {
-        one_line(source.trim())
-    } else {
-        one_line(&rich(source).text)
+        return one_line_cow(source.trim());
     }
+    Cow::Owned(one_line(&rich(source).text))
+}
+
+pub(super) fn plain(source: &str) -> String {
+    plain_cow(source).into_owned()
 }
 
 pub(super) fn words_and_plain(source: &str) -> (String, String) {
@@ -162,12 +171,16 @@ pub(super) fn words_and_plain(source: &str) -> (String, String) {
     (one_line(words.trim()), plain)
 }
 
-fn one_line(text: &str) -> String {
+fn one_line_cow(text: &str) -> Cow<'_, str> {
     if text.as_bytes().contains(&b'\n') {
-        text.replace('\n', " ")
+        Cow::Owned(text.replace('\n', " "))
     } else {
-        text.to_owned()
+        Cow::Borrowed(text)
     }
+}
+
+fn one_line(text: &str) -> String {
+    one_line_cow(text).into_owned()
 }
 
 // Each `Delimiter` starts with `count <= 3`, and `count == 2` only pairs with
@@ -216,13 +229,13 @@ impl<'a> Ahead<'a> {
 
     #[inline]
     pub(super) fn from(&mut self, at: usize) -> usize {
-        if let Some(found) = self.found.filter(|&f| f >= at) {
-            return found;
+        if let Some(f) = self.found.filter(|&f| f >= at) {
+            return f;
         }
-        let found = self.source[at..]
+        let f = self.source[at..]
             .find(self.what)
             .map_or(self.source.len(), |i| at + i);
-        *self.found.insert(found)
+        *self.found.insert(f)
     }
 }
 
@@ -230,7 +243,7 @@ impl<'a> Ahead<'a> {
 struct Ticks {
     built: bool,
     small: [Vec<usize>; 4],
-    other: HashMap<usize, Vec<usize>>,
+    other: Vec<(usize, Vec<usize>)>,
 }
 
 impl Ticks {
@@ -243,8 +256,10 @@ impl Ticks {
                 let run = run_len(bytes, start, b'`');
                 if run < 4 {
                     self.small[run].push(start);
+                } else if let Some((_, list)) = self.other.iter_mut().find(|(k, _)| *k == run) {
+                    list.push(start);
                 } else {
-                    self.other.entry(run).or_default().push(start);
+                    self.other.push((run, vec![start]));
                 }
                 at = start + run;
             }
@@ -252,7 +267,7 @@ impl Ticks {
         let s = if len < 4 {
             &self.small[len]
         } else {
-            self.other.get(&len)?
+            &self.other.iter().find(|(k, _)| *k == len)?.1
         };
         s.get(s.partition_point(|x| *x < open)).copied()
     }
@@ -341,9 +356,9 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Vec<String>, bool) {
                 let bracket = brackets.pop().filter(|b| live || b.2);
                 inactive = inactive.min(brackets.len());
                 let target = (bracket.is_some() && bytes.get(at + 1) == Some(&b'('))
-                    .then(|| (at + 2, paren.from(at + 2)))
-                    .filter(|(_, end)| *end < source.len() && *end < newline.from(at))
-                    .map(|(s, e)| (destination(&source[s..e]), e + 1));
+                    .then(|| (at + 2, newline.from(at)))
+                    .filter(|&(s, line_end)| paren.from(s) < line_end)
+                    .and_then(|(s, line_end)| scan_destination(source, s, line_end));
                 if let (Some((tok, start, image)), Some((target, end))) = (bracket, target)
                     && !target.is_empty()
                 {
@@ -401,11 +416,39 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Vec<String>, bool) {
     (tokens, captions, has_open && has_close)
 }
 
-fn destination(raw: &str) -> &str {
-    let raw = raw.trim();
-    raw.strip_suffix('"')
-        .and_then(|r| r.rfind(" \""))
-        .map_or(raw, |end| raw[..end].trim_end())
+fn scan_destination(source: &str, start: usize, line_end: usize) -> Option<(&str, usize)> {
+    let slice = &source[start..line_end.min(start + MAX_LINK_DEST)];
+    let bytes = slice.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let url_start = skip_ws(0);
+    let (mut i, mut depth) = (url_start, 0u8);
+    while i < bytes.len() {
+        match bytes[i] {
+            b')' if depth == 0 => return Some((&slice[url_start..i], start + i + 1)),
+            b')' => depth -= 1,
+            b'(' if depth < 4 => depth += 1,
+            b'(' | b'[' | b'\r' | b'\n' => return None,
+            b' ' | b'\t' if depth == 0 => break,
+            b' ' | b'\t' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let url = &slice[url_start..i];
+    i = skip_ws(i);
+    if bytes.get(i) == Some(&b'"') {
+        let close = slice.get(i + 1..)?.find('"')?;
+        if slice[i + 1..i + 1 + close].contains(['\r', '\n']) {
+            return None;
+        }
+        i = skip_ws(i + 1 + close + 1);
+    }
+    (depth == 0 && bytes.get(i) == Some(&b')')).then_some((url, start + i + 1))
 }
 
 fn link<'a>(tokens: &mut Vec<Token<'a>>, start: usize, label: &str, target: &'a str) {
@@ -434,7 +477,15 @@ fn flatten(tokens: &[Token<'_>], captions: &[String]) -> String {
             break;
         }
         match token {
-            Token::Text(p) | Token::Code(p) => text.push_str(p),
+            Token::Text(p) | Token::Code(p) => {
+                let rem = (CAPTION + 1).saturating_sub(text.len());
+                let end = if p.len() <= rem {
+                    p.len()
+                } else {
+                    p.floor_char_boundary(rem)
+                };
+                text.push_str(&p[..end]);
+            }
             Token::Delimiter(d) => text.push_str(leftover(d.mark, d.count)),
             Token::Stamp(at, _) => text.push_str(&clock(Duration::from_millis(at))),
             Token::Image(idx, _) => {
@@ -454,12 +505,11 @@ fn flatten(tokens: &[Token<'_>], captions: &[String]) -> String {
 
 #[inline]
 fn leftover(mark: u8, count: u8) -> &'static str {
-    let s = match mark {
+    &(match mark {
         b'*' => "***",
         b'_' => "___",
         _ => "~~",
-    };
-    &s[..count as usize]
+    })[..count as usize]
 }
 
 #[derive(Default)]
@@ -471,11 +521,7 @@ struct Openers {
 impl Openers {
     #[inline]
     fn slot(mark: u8) -> usize {
-        match mark {
-            b'*' => 0,
-            b'_' => 1,
-            _ => 2,
-        }
+        usize::from(mark != b'*') + usize::from(mark == b'~')
     }
 
     #[inline]
@@ -622,27 +668,20 @@ fn emit(tokens: &[Token<'_>], captions: &[String], hint: usize, apart: bool) -> 
         );
         match token {
             Token::Text(t) => w.push(t, mark),
-            Token::Code(t) => {
-                let m = mark.with(Mark::CODE);
-                if t.as_bytes().contains(&b'\n') {
-                    w.push(&t.replace('\n', " "), m);
-                } else {
-                    w.push(t, m);
-                }
-            }
+            Token::Code(t) => w.push(&one_line_cow(t), mark.with(Mark::CODE)),
             Token::Delimiter(d) => {
                 if d.flags >= ON_BOLD {
-                    depth[0] -= usize::from(d.flags & OFF_BOLD != 0);
-                    depth[1] -= usize::from(d.flags & OFF_ITALIC != 0);
-                    depth[2] -= usize::from(d.flags & OFF_STRIKE != 0);
+                    for (i, bit) in [OFF_BOLD, OFF_ITALIC, OFF_STRIKE].into_iter().enumerate() {
+                        depth[i] -= usize::from(d.flags & bit != 0);
+                    }
                 }
                 if d.count > 0 {
                     w.push(leftover(d.mark, d.count), mark);
                 }
                 if d.flags >= ON_BOLD {
-                    depth[0] += usize::from(d.flags & ON_BOLD != 0);
-                    depth[1] += usize::from(d.flags & ON_ITALIC != 0);
-                    depth[2] += usize::from(d.flags & ON_STRIKE != 0);
+                    for (i, bit) in [ON_BOLD, ON_ITALIC, ON_STRIKE].into_iter().enumerate() {
+                        depth[i] += usize::from(d.flags & bit != 0);
+                    }
                 }
             }
             Token::LinkStart(target) => open = Some((w.text.len(), target)),

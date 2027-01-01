@@ -200,6 +200,11 @@ mod tests {
     #[test]
     fn search_must_not_create_playback_or_expose_pending_extensions() {
         use Command::*;
+        macro_rules! check {
+            ($t:expr, $p:expr, $( $cmd:expr => $pat:pat ),+ $(,)?) => {
+                $( assert!(matches!($t.plan($cmd, &$p, 5), $pat)); )+
+            };
+        }
         let mut player = Player::default();
         let idle = Target {
             owner: None,
@@ -208,10 +213,7 @@ mod tests {
         for cmd in [OpenSettings, OpenPalette, OpenFolder, OpenFile, NewWindow] {
             assert!(idle.plan(cmd, &player, 5).is_some());
         }
-        assert!(matches!(
-            idle.plan(TogglePrivacyMode, &player, 5),
-            Some(Operation::PrivateWindow)
-        ));
+        check!(idle, player, TogglePrivacyMode => Some(Operation::PrivateWindow));
         for cmd in [
             SeekBack,
             JumpToTime,
@@ -230,8 +232,9 @@ mod tests {
             owner: Some(id),
             content: Content::Video,
         };
-        assert!(video.plan(TogglePause, &player, 5).is_none());
-        assert!(video.plan(TakeScreenshot, &player, 5).is_none());
+        for cmd in [TogglePause, TakeScreenshot] {
+            assert!(video.plan(cmd, &player, 5).is_none());
+        }
         let mut state = State {
             duration: Some(Duration::from_secs(42)),
             chapter: Some(Chapter {
@@ -242,36 +245,32 @@ mod tests {
             ..State::default()
         };
         assert!(player.observe(id, state));
-        assert!(video.plan(PhotoTrash, &player, 5).is_none());
-        assert!(matches!(
-            video.plan(ZoomIn, &player, 5),
-            Some(Operation::Perform(Action::Video(VideoAction::ZoomIn)))
-        ));
-        assert!(matches!(
-            video.plan(ZoomOut, &player, 5),
-            Some(Operation::Perform(Action::Video(VideoAction::ZoomOut)))
-        ));
-        assert!(matches!(
-            video.plan(TakeScreenshot, &player, 5),
-            Some(Operation::Screenshot)
-        ));
+        for cmd in [
+            PhotoTrash,
+            NextChapter,
+            NextHighlight,
+            ToggleFilmstrip,
+            ToggleSlideshow,
+            PhotoShuffle,
+        ] {
+            assert!(video.plan(cmd, &player, 5).is_none());
+        }
+        for cmd in [PrevChapter, FrameForward] {
+            assert!(video.plan(cmd, &player, 5).is_some());
+        }
+        check!(
+            video, player,
+            ZoomIn => Some(Operation::Perform(Action::Video(VideoAction::ZoomIn))),
+            ZoomOut => Some(Operation::Perform(Action::Video(VideoAction::ZoomOut))),
+            TakeScreenshot => Some(Operation::Screenshot),
+            ToggleStatsHud => Some(Operation::Stats),
+            SpeedDown => Some(Operation::Perform(Action::SpeedPercent(95))),
+        );
         let audio = Target {
             content: Content::Audio,
             ..video
         };
         assert!(audio.plan(TakeScreenshot, &player, 5).is_none());
-        assert!(matches!(
-            video.plan(ToggleStatsHud, &player, 5),
-            Some(Operation::Stats)
-        ));
-        assert!(matches!(
-            video.plan(SpeedDown, &player, 5),
-            Some(Operation::Perform(Action::SpeedPercent(95)))
-        ));
-        assert!(video.plan(PrevChapter, &player, 5).is_some());
-        assert!(video.plan(NextChapter, &player, 5).is_none());
-        assert!(video.plan(NextHighlight, &player, 5).is_none());
-        assert!(video.plan(FrameForward, &player, 5).is_some());
         for command in [
             ToggleSubs,
             CycleSub,
@@ -282,23 +281,17 @@ mod tests {
             SubDelayReset,
             LoadSubtitle,
         ] {
-            assert!(matches!(
-                video.plan(command, &player, 5),
-                Some(Operation::Subtitle)
-            ));
+            check!(video, player, command => Some(Operation::Subtitle));
             assert!(idle.plan(command, &player, 5).is_none());
         }
-        assert!(video.plan(ToggleFilmstrip, &player, 5).is_none());
-        assert!(video.plan(ToggleSlideshow, &player, 5).is_none());
-        assert!(video.plan(PhotoShuffle, &player, 5).is_none());
         state.ended = true;
         assert!(player.observe(id, state));
         assert!(video.plan(FrameForward, &player, 5).is_none());
         assert!(video.plan(FrameBack, &player, 5).is_some());
         player.open("sample".into()).unwrap();
-        assert!(video.plan(CycleAspect, &player, 5).is_none());
-        assert!(video.plan(AddTimeMarker, &player, 5).is_none());
-        assert!(video.plan(TakeScreenshot, &player, 5).is_none());
+        for cmd in [CycleAspect, AddTimeMarker, TakeScreenshot] {
+            assert!(video.plan(cmd, &player, 5).is_none());
+        }
     }
 
     #[test]
@@ -349,6 +342,11 @@ mod tests {
     fn browsing_commands_does_not_move_the_queue_or_retarget_image_shortcuts() {
         use Command::*;
         use iris_app::{LocalBatch, LocalInput};
+        macro_rules! check {
+            ($t:expr, $p:expr, $( $cmd:expr => $pat:pat ),+ $(,)?) => {
+                $( assert!(matches!($t.plan($cmd, &$p, 1), $pat)); )+
+            };
+        }
         let batch = LocalBatch::route(
             ["first.png", "second.png"].map(|name| LocalInput::File(name.into())),
         );
@@ -365,36 +363,25 @@ mod tests {
             owner: Some(id),
             content: Content::Image,
         };
-        assert!(matches!(
-            photo.plan(OpenFolder, &player, 1),
-            Some(Operation::Choose { folder: true })
-        ));
-        assert!(matches!(
-            photo.plan(PhotoNext, &player, 1),
-            Some(Operation::Select(QueueStep::Next))
-        ));
-        assert!(matches!(
-            photo.plan(PhotoPrev, &player, 1),
-            Some(Operation::Select(QueueStep::Previous))
-        ));
-        assert!(matches!(
-            photo.plan(ToggleFilmstrip, &player, 1),
-            Some(Operation::Filmstrip)
-        ));
-        for cmd in [ToggleSlideshow, PhotoShuffle] {
-            assert!(matches!(
-                photo.plan(cmd, &player, 1),
-                Some(Operation::Slideshow)
-            ));
+        check!(
+            photo, player,
+            OpenFolder => Some(Operation::Choose { folder: true }),
+            PhotoNext => Some(Operation::Select(QueueStep::Next)),
+            PhotoPrev => Some(Operation::Select(QueueStep::Previous)),
+            ToggleFilmstrip => Some(Operation::Filmstrip),
+            ToggleSlideshow => Some(Operation::Slideshow),
+            PhotoShuffle => Some(Operation::Slideshow),
+            PhotoAdvance => Some(Operation::Select(QueueStep::Next)),
+        );
+        for cmd in [
+            LoadSubtitle,
+            TakeScreenshot,
+            AddTimeMarker,
+            TogglePause,
+            CycleAspect,
+        ] {
+            assert!(photo.plan(cmd, &player, 1).is_none());
         }
-        assert!(photo.plan(LoadSubtitle, &player, 1).is_none());
-        assert!(photo.plan(TakeScreenshot, &player, 1).is_none());
-        assert!(photo.plan(AddTimeMarker, &player, 1).is_none());
-        assert!(photo.plan(TogglePause, &player, 1).is_none());
-        assert!(matches!(
-            photo.plan(PhotoAdvance, &player, 1),
-            Some(Operation::Select(QueueStep::Next))
-        ));
         for paused in [false, true] {
             assert!(player.observe(
                 id,
@@ -405,25 +392,19 @@ mod tests {
                     ..State::default()
                 }
             ));
-            assert!(matches!(
-                photo.plan(PhotoAdvance, &player, 1),
-                Some(Operation::Perform(Action::Toggle))
-            ));
-            assert!(matches!(
-                photo.plan(PhotoNext, &player, 1),
-                Some(Operation::Select(QueueStep::Next))
-            ));
+            check!(
+                photo, player,
+                PhotoAdvance => Some(Operation::Perform(Action::Toggle)),
+                PhotoNext => Some(Operation::Select(QueueStep::Next)),
+            );
         }
-        assert!(photo.plan(CycleAspect, &player, 1).is_none());
         assert_eq!(player.queue_target(), Some(0));
         assert!(player.is_current(id));
-        assert!(matches!(
-            photo.plan(PhotoTrash, &player, 1),
-            Some(Operation::Trash)
-        ));
+        check!(photo, player, PhotoTrash => Some(Operation::Trash));
         player.open("different.png".into()).unwrap();
-        assert!(photo.plan(PhotoTrash, &player, 1).is_none());
-        assert!(photo.plan(ToggleStatsHud, &player, 1).is_none());
+        for cmd in [PhotoTrash, ToggleStatsHud] {
+            assert!(photo.plan(cmd, &player, 1).is_none());
+        }
     }
 
     #[test]

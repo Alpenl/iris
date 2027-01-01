@@ -1,5 +1,8 @@
-use iris_base::{fs_util::new_file::content_sha256, text::has_control_or_bidi};
+use iris_base::{
+    bounded_json::decode, fs_util::new_file::content_sha256, text::has_control_or_bidi,
+};
 use iris_core::audio_output::{DeviceChoice, OutputDevice};
+use serde_json::Value;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -64,6 +67,16 @@ impl Devices {
             .iter()
             .position(|id| id == name)
             .map(|i| self.menu[i].choice)
+    }
+
+    /// mpv's string representation of audio-device-list is a JSON array. Do
+    /// not keep untrusted names around after a failed or ambiguous refresh.
+    pub(super) fn update_json(&mut self, raw: &str) -> bool {
+        let rows = decode::<Value>(raw.as_bytes(), 1 << 20).unwrap_or(Value::Null);
+        self.replace(rows.as_array().into_iter().flatten().map(|row| {
+            let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            (field("name"), field("description"))
+        }))
     }
 
     pub(super) fn replace<'a>(&mut self, rows: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
@@ -159,6 +172,24 @@ mod tests {
         assert_eq!(devices.menu.len(), MAX_ROWS);
         assert_eq!(devices.find(&oversized), None);
         assert_eq!(devices.find("alsa/63"), None);
+    }
+
+    #[test]
+    fn missing_or_ambiguous_lists_revoke_cached_tokens_but_keep_automatic() {
+        let mut devices = Devices::default();
+        for invalid in [
+            "",
+            "{}",
+            r#"[{"name":"wasapi/A","name":"wasapi/B"}]"#,
+            "[false]",
+        ] {
+            assert!(devices.update_json(r#"[{"name":"wasapi/A","description":"Speaker"}]"#));
+            let token = devices.menu[1].choice;
+            assert!(devices.update_json(invalid));
+            assert_eq!(devices.menu.len(), 1);
+            assert_eq!(devices.resolve(token), None);
+            assert_eq!(devices.resolve(devices.menu[0].choice), Some("auto"));
+        }
     }
 }
 

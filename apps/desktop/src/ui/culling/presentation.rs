@@ -18,17 +18,22 @@ use iris_plugin_host::culling::{ColorLabel, PhotoColorFilter};
 
 const PAGE: usize = 8;
 
+const COLOR_SWATCHES: [(ColorLabel, &str, u32); 7] = [
+    (ColorLabel::Red, "红", 0xE75654),
+    (ColorLabel::Orange, "橙", 0xEF913A),
+    (ColorLabel::Yellow, "黄", 0xE7BE43),
+    (ColorLabel::Green, "绿", 0x48B683),
+    (ColorLabel::Blue, "蓝", 0x528DEA),
+    (ColorLabel::Purple, "紫", 0xA079D7),
+    (ColorLabel::Gray, "灰", 0x94979E),
+];
+
 // Theme-independent stored color-label swatches matching main (`annotations.rs`).
-const fn color_swatch_hex(label: ColorLabel) -> u32 {
-    match label {
-        ColorLabel::Red => 0xE75654,
-        ColorLabel::Orange => 0xEF913A,
-        ColorLabel::Yellow => 0xE7BE43,
-        ColorLabel::Green => 0x48B683,
-        ColorLabel::Blue => 0x528DEA,
-        ColorLabel::Purple => 0xA079D7,
-        ColorLabel::Gray => 0x94979E,
-    }
+fn color_swatch_hex(label: ColorLabel) -> u32 {
+    COLOR_SWATCHES
+        .iter()
+        .find_map(|&(c, _, hex)| (c == label).then_some(hex))
+        .unwrap_or(0x94979E)
 }
 
 // Luminous gold on dark themes (matching main's `viewport_cards.rs`); WCAG-safe
@@ -41,15 +46,10 @@ fn color_short(a: Appearance, label: ColorLabel) -> &'static str {
     if a.english() {
         return label.as_str();
     }
-    match label {
-        ColorLabel::Red => "红",
-        ColorLabel::Orange => "橙",
-        ColorLabel::Yellow => "黄",
-        ColorLabel::Green => "绿",
-        ColorLabel::Blue => "蓝",
-        ColorLabel::Purple => "紫",
-        ColorLabel::Gray => "灰",
-    }
+    COLOR_SWATCHES
+        .iter()
+        .find_map(|&(c, zh, _)| (c == label).then_some(zh))
+        .unwrap_or("灰")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,18 @@ fn color(a: Appearance, label: ColorLabel) -> String {
     }
 }
 
+fn zoom_badge(label: String, active: bool, t: ThemeTokens) -> Div {
+    badge(
+        label,
+        if active {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Neutral
+        },
+        t,
+    )
+}
+
 fn pill(gap: f32, px_pad: f32, bg: Rgba, border: Rgba, fg: Rgba, t: ThemeTokens) -> Div {
     hstack(gap)
         .flex_none()
@@ -184,18 +196,16 @@ fn pill(gap: f32, px_pad: f32, bg: Rgba, border: Rgba, fg: Rgba, t: ThemeTokens)
 }
 
 fn next_color(filter: PhotoColorFilter) -> PhotoColorFilter {
-    use ColorLabel::*;
-    use PhotoColorFilter::*;
     match filter {
-        Any => Unlabelled,
-        Unlabelled => Label(Red),
-        Label(Red) => Label(Orange),
-        Label(Orange) => Label(Yellow),
-        Label(Yellow) => Label(Green),
-        Label(Green) => Label(Blue),
-        Label(Blue) => Label(Purple),
-        Label(Purple) => Label(Gray),
-        Label(Gray) => Any,
+        PhotoColorFilter::Any => PhotoColorFilter::Unlabelled,
+        PhotoColorFilter::Unlabelled => PhotoColorFilter::Label(COLOR_SWATCHES[0].0),
+        PhotoColorFilter::Label(current) => COLOR_SWATCHES
+            .iter()
+            .position(|&(c, ..)| c == current)
+            .and_then(|idx| COLOR_SWATCHES.get(idx + 1))
+            .map_or(PhotoColorFilter::Any, |&(next, ..)| {
+                PhotoColorFilter::Label(next)
+            }),
     }
 }
 
@@ -205,29 +215,30 @@ impl Panel {
     }
 
     fn caption(&self, action: Action, a: Appearance) -> String {
-        match action {
-            Action::Close => a.label("关闭", "Close"),
-            Action::Step(false) => a.label("上一张", "Previous"),
-            Action::Step(true) => a.label("下一张", "Next"),
-            Action::Zoom(false) => a.label("缩小", "Zoom out"),
-            Action::Zoom(true) => a.label("放大", "Zoom in"),
-            Action::Link => match self.views.active() {
-                None => a.label("分开缩放", "Unlink zoom"),
-                Some(Side::Left) => a.label("按左图联动", "Link to left"),
-                Some(Side::Right) => a.label("按右图联动", "Link to right"),
+        let active = self.views.active();
+        let (zh, en) = match action {
+            Action::Close => ("关闭", "Close"),
+            Action::Step(false) => ("上一张", "Previous"),
+            Action::Step(true) => ("下一张", "Next"),
+            Action::Zoom(false) => ("缩小", "Zoom out"),
+            Action::Zoom(true) => ("放大", "Zoom in"),
+            Action::Link => match active {
+                None => ("分开缩放", "Unlink zoom"),
+                Some(Side::Left) => ("按左图联动", "Link to left"),
+                Some(Side::Right) => ("按右图联动", "Link to right"),
             },
-            Action::SwitchPane => match self.views.active() {
-                Some(Side::Left) => a.label("调整右图", "Adjust right"),
-                _ => a.label("调整左图", "Adjust left"),
+            Action::SwitchPane => match active {
+                Some(Side::Left) => ("调整右图", "Adjust right"),
+                _ => ("调整左图", "Adjust left"),
             },
-            Action::Pan(Direction::Left) => a.label("向左查看", "Look left"),
-            Action::Pan(Direction::Right) => a.label("向右查看", "Look right"),
-            Action::Pan(Direction::Up) => a.label("向上查看", "Look up"),
-            Action::Pan(Direction::Down) => a.label("向下查看", "Look down"),
-            Action::Fit => match self.views.active() {
-                None => a.label("适应窗口", "Fit both"),
-                Some(Side::Left) => a.label("左图适窗", "Fit left"),
-                Some(Side::Right) => a.label("右图适窗", "Fit right"),
+            Action::Pan(Direction::Left) => ("向左查看", "Look left"),
+            Action::Pan(Direction::Right) => ("向右查看", "Look right"),
+            Action::Pan(Direction::Up) => ("向上查看", "Look up"),
+            Action::Pan(Direction::Down) => ("向下查看", "Look down"),
+            Action::Fit => match active {
+                None => ("适应窗口", "Fit both"),
+                Some(Side::Left) => ("左图适窗", "Fit left"),
+                Some(Side::Right) => ("右图适窗", "Fit right"),
             },
             Action::Replay(redo) => {
                 let verb = if redo {
@@ -235,60 +246,46 @@ impl Panel {
                 } else {
                     a.label("撤销评分", "Undo rating")
                 };
-                let Some(record) = self.last_rating.as_ref() else {
-                    return verb.into();
-                };
-                return format!(
-                    "{verb} {} → {} · {}",
-                    record.snapshot.value().rating(),
-                    record.other,
-                    record.title()
-                );
-            }
-            Action::Rate(0) => a.label("清除评分", "Clear rating"),
-            Action::Rate(n) if a.english() => {
-                return if n == 1 {
-                    "1 star".into()
-                } else {
-                    format!("{n} stars")
+                return match self.last_rating.as_ref() {
+                    Some(r) => format!(
+                        "{verb} {} → {} · {}",
+                        r.snapshot.value().rating(),
+                        r.other,
+                        r.title()
+                    ),
+                    None => verb.into(),
                 };
             }
+            Action::Rate(0) => ("清除评分", "Clear rating"),
+            Action::Rate(1) if a.english() => return "1 star".into(),
+            Action::Rate(n) if a.english() => return format!("{n} stars"),
             Action::Rate(n) => return format!("{n} 星"),
-            Action::Reload => a.label("重新读取", "Reload"),
-            Action::Filter => {
-                return match self.filter.rating {
-                    PhotoRatingFilter::AtLeast(n) if a.english() => format!("Rating ≥ {n}"),
-                    PhotoRatingFilter::AtLeast(n) => format!("{n} 星及以上"),
-                    PhotoRatingFilter::Unrated => a.label("未评分", "Unrated").into(),
-                    _ => a.label("全部评分", "All ratings").into(),
-                };
-            }
-            Action::Color => {
-                return match self.filter.color {
-                    PhotoColorFilter::Any => a.label("全部色标", "All labels").into(),
-                    PhotoColorFilter::Unlabelled => a.label("无色标", "No label").into(),
-                    PhotoColorFilter::Label(label) => color(a, label),
-                };
-            }
-            Action::Rejects => {
-                if self.filter.hide_rejected {
-                    a.label("排除弃片", "Skip rejected")
-                } else {
-                    a.label("含弃片", "Include rejected")
-                }
-            }
-            Action::Pick => a.label("复制筛选结果", "Copy matches"),
-            Action::Commit => a.label("确认新建副本", "Confirm new copies"),
-            Action::Retry => a.label("核对剩余照片 R", "Review remaining R"),
-            Action::Results => a.label("查看上次复制结果", "View last copy results"),
-            Action::Back => a.label("返回挑片", "Back to comparison"),
-            Action::Cancel => a.label("取消复制", "Cancel copy"),
-            Action::Page(false) => a.label("上一页", "Previous page"),
-            Action::Page(true) => a.label("下一页", "Next page"),
-            Action::Restore => a.label("恢复快捷键", "Restore shortcut"),
-            Action::Unbind => a.label("撤销快捷键恢复", "Remove shortcut"),
-        }
-        .into()
+            Action::Reload => ("重新读取", "Reload"),
+            Action::Filter => match self.filter.rating {
+                PhotoRatingFilter::AtLeast(n) if a.english() => return format!("Rating ≥ {n}"),
+                PhotoRatingFilter::AtLeast(n) => return format!("{n} 星及以上"),
+                PhotoRatingFilter::Unrated => ("未评分", "Unrated"),
+                _ => ("全部评分", "All ratings"),
+            },
+            Action::Color => match self.filter.color {
+                PhotoColorFilter::Any => ("全部色标", "All labels"),
+                PhotoColorFilter::Unlabelled => ("无色标", "No label"),
+                PhotoColorFilter::Label(label) => return color(a, label),
+            },
+            Action::Rejects if self.filter.hide_rejected => ("排除弃片", "Skip rejected"),
+            Action::Rejects => ("含弃片", "Include rejected"),
+            Action::Pick => ("复制筛选结果", "Copy matches"),
+            Action::Commit => ("确认新建副本", "Confirm new copies"),
+            Action::Retry => ("核对剩余照片 R", "Review remaining R"),
+            Action::Results => ("查看上次复制结果", "View last copy results"),
+            Action::Back => ("返回挑片", "Back to comparison"),
+            Action::Cancel => ("取消复制", "Cancel copy"),
+            Action::Page(false) => ("上一页", "Previous page"),
+            Action::Page(true) => ("下一页", "Next page"),
+            Action::Restore => ("恢复快捷键", "Restore shortcut"),
+            Action::Unbind => ("撤销快捷键恢复", "Remove shortcut"),
+        };
+        a.label(zh, en).into()
     }
 
     fn images(&self, a: Appearance, t: ThemeTokens) -> Div {
@@ -362,48 +359,44 @@ impl Panel {
 
         let left_active = active_side == Some(Side::Left);
         let right_active = active_side == Some(Side::Right);
-        let left_zoom_label = format!("{:.0}%", pinned.zoom * 100.);
-        let right_zoom_label = format!("{:.0}%", candidate.zoom * 100.);
-
-        let pane_header = |tag: Div, title: String, trailing: gpui::AnyElement| {
-            div()
-                .w_full()
-                .min_h(t.row_h)
-                .flex_none()
-                .px(t.sp_2)
-                .py(px(3.))
-                .bg(t.surface)
-                .border_b_1()
-                .border_color(t.line)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(t.sp_2)
-                .child(
-                    hstack(6.).flex_1().min_w_0().child(tag).child(
-                        ellipsis_text(title)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(t.text),
-                    ),
-                )
-                .child(trailing)
-        };
-        let pane_card = |active_pane: bool, header: Div, body: gpui::Stateful<Div>| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .rounded(t.r_md)
-                .overflow_hidden()
-                .bg(t.surface)
-                .border_1()
-                .border_color(if active_pane { t.accent } else { t.line_strong })
-                .child(header)
-                .child(body)
-        };
+        let pane_card =
+            |active_pane: bool, tag: Div, title: String, trailing: gpui::AnyElement, body| {
+                let header = div()
+                    .w_full()
+                    .min_h(t.row_h)
+                    .flex_none()
+                    .px(t.sp_2)
+                    .py(px(3.))
+                    .bg(t.surface)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.sp_2)
+                    .child(
+                        hstack(6.).flex_1().min_w_0().child(tag).child(
+                            ellipsis_text(title)
+                                .flex_1()
+                                .text_size(t.text_sm)
+                                .text_color(t.text),
+                        ),
+                    )
+                    .child(trailing);
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(t.r_md)
+                    .overflow_hidden()
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(if active_pane { t.accent } else { t.line_strong })
+                    .child(header)
+                    .child(body)
+            };
 
         let left_tag = pill(
             4.,
@@ -425,100 +418,54 @@ impl Panel {
             t,
         ))
         .child(format!("A · {}", a.label("锁定", "Pinned")));
-        let left_header = pane_header(
-            left_tag,
-            left_title,
-            badge(
-                left_zoom_label,
-                if left_active || pinned.zoom > 1. {
-                    BadgeTone::Accent
-                } else {
-                    BadgeTone::Neutral
-                },
-                t,
-            )
-            .into_any_element(),
-        );
 
         let mut right_badges = hstack(4.).flex_none();
         if let Some(marks) = marks_value {
-            let rating = marks.rating();
-            right_badges = right_badges.child(
-                pill(
-                    3.,
-                    5.,
-                    t.bg,
-                    if rating > 0 { t.line_strong } else { t.line },
-                    if rating > 0 { t.text } else { t.text_faint },
-                    t,
+            let (r, rated) = (marks.rating(), marks.rating() > 0);
+            let star_glyph = if rated { Glyph::StarFill } else { Glyph::Star };
+            let star_fg = if rated { star_color(t) } else { t.text_faint };
+            right_badges = right_badges
+                .child(
+                    pill(
+                        3.,
+                        5.,
+                        t.bg,
+                        if rated { t.line_strong } else { t.line },
+                        if rated { t.text } else { t.text_faint },
+                        t,
+                    )
+                    .font_family(t.font_mono)
+                    .child(icons::render(star_glyph, IconSize::Sm, star_fg, t))
+                    .child(format!("{r}/5")),
                 )
-                .font_family(t.font_mono)
-                .child(icons::render(
-                    if rating > 0 {
-                        Glyph::StarFill
-                    } else {
-                        Glyph::Star
-                    },
-                    IconSize::Sm,
-                    if rating > 0 {
-                        star_color(t)
-                    } else {
-                        t.text_faint
-                    },
-                    t,
-                ))
-                .child(format!("{rating}/5")),
-            );
-            if let Some(label) = marks.color() {
-                right_badges = right_badges.child(
-                    pill(4., 5., t.bg, t.line_strong, t.text_muted, t)
-                        .child(color_dot(color_swatch_hex(label), 7., t))
-                        .child(color_short(a, label)),
-                );
-            }
-            if marks.rejected() {
-                right_badges = right_badges.child(
-                    pill(3., 5., t.danger_tint, t.danger, t.danger, t)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(icons::render(Glyph::Close, IconSize::Sm, t.danger, t))
-                        .child(a.label("弃片", "Rejected")),
-                );
-            }
+                .when_some(marks.color(), |b, label| {
+                    b.child(
+                        pill(4., 5., t.bg, t.line_strong, t.text_muted, t)
+                            .child(color_dot(color_swatch_hex(label), 7., t))
+                            .child(color_short(a, label)),
+                    )
+                })
+                .when(marks.rejected(), |b| {
+                    b.child(
+                        pill(3., 5., t.danger_tint, t.danger, t.danger, t)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(icons::render(Glyph::Close, IconSize::Sm, t.danger, t))
+                            .child(a.label("弃片", "Rejected")),
+                    )
+                });
         }
-        right_badges = right_badges.child(badge(
-            right_zoom_label,
-            if right_active || candidate.zoom > 1. {
-                BadgeTone::Accent
-            } else {
-                BadgeTone::Neutral
-            },
+        right_badges = right_badges.child(zoom_badge(
+            format!("{:.0}%", candidate.zoom * 100.),
+            right_active || candidate.zoom > 1.,
             t,
         ));
-
         let right_tag = pill(4., 6., t.accent_tint, t.accent, t.accent, t)
             .font_weight(FontWeight::MEDIUM)
             .child(format!("B · {}", a.label("右图", "Right")));
-        let right_header = pane_header(right_tag, right_title, right_badges.into_any_element());
-
-        let left_pane = pane_card(
-            left_active,
-            left_header,
-            pane_body(
-                "photo-compare-left",
-                left_aria,
-                pinned,
-                Some(self.left.clone()),
-            ),
-        );
-        let right_pane = pane_card(
-            right_active,
-            right_header,
-            pane_body(
-                "photo-compare-right",
-                right_aria,
-                candidate,
-                self.image.clone(),
-            ),
+        let left_zoom = zoom_badge(
+            format!("{:.0}%", pinned.zoom * 100.),
+            left_active || pinned.zoom > 1.,
+            t,
         );
 
         div()
@@ -528,12 +475,39 @@ impl Panel {
             .w_full()
             .p(t.sp_2)
             .gap(t.sp_2)
-            .child(left_pane)
-            .child(right_pane)
+            .child(pane_card(
+                left_active,
+                left_tag,
+                left_title,
+                left_zoom.into_any_element(),
+                pane_body(
+                    "photo-compare-left",
+                    left_aria,
+                    pinned,
+                    Some(self.left.clone()),
+                ),
+            ))
+            .child(pane_card(
+                right_active,
+                right_tag,
+                right_title,
+                right_badges.into_any_element(),
+                pane_body(
+                    "photo-compare-right",
+                    right_aria,
+                    candidate,
+                    self.image.clone(),
+                ),
+            ))
     }
 }
 
+fn clamp_page(page: usize, count: usize) -> usize {
+    page.min(count.saturating_sub(1) / PAGE)
+}
+
 fn pages(actions: &mut Vec<Action>, page: usize, count: usize) {
+    let page = clamp_page(page, count);
     if page > 0 {
         actions.push(Action::Page(false));
     }
@@ -558,6 +532,7 @@ fn files(
 ) -> gpui::Stateful<Div> {
     let t = a.tokens();
     let total_items = names.len();
+    let page = clamp_page(page, total_items);
     let count = total_items.div_ceil(PAGE).max(1);
     let heading = format!("{title} · {} / {count}", page + 1);
     let is_result = kind == "result";
@@ -612,83 +587,58 @@ fn files(
                 .child(heading),
         );
 
-    let rows = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children(items.into_iter().enumerate().map(|(index, name)| {
-            let ordinal = page * PAGE + index + 1;
-            let last = index + 1 == item_count;
-            let row = div()
-                .id(("copy-file", index))
-                .role(Role::Document)
-                .accessibility_id(format!("photo-compare-{kind}-{}", page * PAGE + index))
-                .aria_label(name.clone())
-                .w_full()
-                .min_h(t.row_h)
-                .px(t.sp_3)
-                .py(px(5.))
-                .when(!last, |el| el.border_b_1().border_color(t.line))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(t.sp_2);
-
-            let ordinal_el = div()
-                .flex_none()
-                .min_w(px(26.))
-                .font_family(t.font_mono)
-                .text_size(t.text_xs)
-                .text_color(t.text_faint)
-                .child(format!("{ordinal:02}"));
-            let inner = if is_result && let Some((status_text, file_part)) = name.split_once(" · ")
-            {
-                let (tone, icon_glyph) = match status_text {
-                    "在此停止" | "Stopped here" => (BadgeTone::Danger, Some(Glyph::Close)),
-                    "未开始" | "Not started" => (BadgeTone::Muted, None),
-                    _ => (BadgeTone::Neutral, Some(Glyph::Check)),
+    let rows = items.into_iter().enumerate().map(|(index, name)| {
+        let ordinal = page * PAGE + index + 1;
+        let last = index + 1 == item_count;
+        let (status_pill, mapping) =
+            if is_result && let Some((status_text, file_part)) = name.split_once(" · ") {
+                let (bg, border, fg, glyph) = match status_text {
+                    "在此停止" | "Stopped here" => {
+                        (t.danger_tint, t.danger, t.danger, Some(Glyph::Close))
+                    }
+                    "未开始" | "Not started" => (t.bg, t.line, t.text_faint, None),
+                    _ => (t.badge_bg, t.line_strong, t.text_muted, Some(Glyph::Check)),
                 };
-                let (pill_bg, pill_border, pill_fg) = match tone {
-                    BadgeTone::Danger => (t.danger_tint, t.danger, t.danger),
-                    BadgeTone::Muted => (t.bg, t.line, t.text_faint),
-                    _ => (t.badge_bg, t.line_strong, t.text_muted),
-                };
-                hstack(8.)
-                    .flex_1()
-                    .min_w_0()
-                    .child(ordinal_el)
-                    .child(
-                        pill(4., 6., pill_bg, pill_border, pill_fg, t)
-                            .when_some(icon_glyph, |el, g| {
-                                el.child(icons::render(g, IconSize::Sm, pill_fg, t))
-                            })
-                            .child(status_text.to_owned()),
-                    )
-                    .child(render_file_mapping(file_part, a, t))
+                let badge_el = pill(4., 6., bg, border, fg, t)
+                    .when_some(glyph, |el, g| {
+                        el.child(icons::render(g, IconSize::Sm, fg, t))
+                    })
+                    .child(status_text.to_owned());
+                (Some(badge_el), file_part)
             } else {
+                (None, name.as_str())
+            };
+        div()
+            .id(("copy-file", index))
+            .role(Role::Document)
+            .accessibility_id(format!("photo-compare-{kind}-{}", ordinal - 1))
+            .aria_label(name.clone())
+            .w_full()
+            .min_h(t.row_h)
+            .px(t.sp_3)
+            .py(px(5.))
+            .when(!last, |el| el.border_b_1().border_color(t.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t.sp_2)
+            .child(
                 hstack(8.)
                     .flex_1()
                     .min_w_0()
-                    .child(ordinal_el)
-                    .child(render_file_mapping(&name, a, t))
-            };
-            row.child(inner)
-        }));
-
-    let card = div()
-        .w_full()
-        .max_w(px(740.))
-        .mx_auto()
-        .rounded(t.r_md)
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line_strong)
-        .shadow(t.popover_shadow())
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(header)
-        .child(rows);
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(26.))
+                            .font_family(t.font_mono)
+                            .text_size(t.text_xs)
+                            .text_color(t.text_faint)
+                            .child(format!("{ordinal:02}")),
+                    )
+                    .children(status_pill)
+                    .child(render_file_mapping(mapping, a, t)),
+            )
+    });
 
     dialog.child(
         div()
@@ -700,7 +650,22 @@ fn files(
             .p(t.sp_3)
             .flex()
             .flex_col()
-            .child(card),
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(740.))
+                    .mx_auto()
+                    .rounded(t.r_md)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .shadow(t.popover_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(div().w_full().flex().flex_col().children(rows)),
+            ),
     )
 }
 
@@ -921,14 +886,21 @@ impl Desktop {
             Cancel => {
                 panel.plan = None;
                 panel.retry = None;
+                panel.page = 0;
                 panel.status = "已取消复制。此前完成的副本会保留。".into();
             }
             Page(next) => {
-                if next {
-                    panel.page += 1;
+                let total = panel
+                    .visible_receipt()
+                    .map(|r| r.count())
+                    .or_else(|| panel.plan.as_ref().map(|p| p.names().len()))
+                    .unwrap_or(0);
+                let current = clamp_page(panel.page, total);
+                panel.page = if next {
+                    clamp_page(current + 1, total)
                 } else {
-                    panel.page = panel.page.saturating_sub(1);
-                }
+                    current.saturating_sub(1)
+                };
             }
             Restore | Unbind => {
                 let Some(selected) = self.culling.selected.as_ref() else {
@@ -1096,127 +1068,116 @@ impl Desktop {
             );
         } else {
             let keys = self.keymap.recorded(COMPARE, Content::Image).join("、");
-            let culling_status = self.culling_status(cx);
-            let state = match culling_status {
-                Status::Conflict => format!(
-                    "{} · {keys}",
-                    a.label("快捷键冲突，请先修改绑定", "Resolve shortcut conflict")
+            let (state, status_tone) = match self.culling_status(cx) {
+                Status::Conflict => (
+                    format!(
+                        "{} · {keys}",
+                        a.label("快捷键冲突，请先修改绑定", "Resolve shortcut conflict")
+                    ),
+                    BadgeTone::Danger,
                 ),
-                Status::AwaitingConfirmation => {
-                    format!("{} · {keys}", a.label("待恢复", "Awaiting confirmation"))
-                }
-                Status::Restored => format!("{} · {keys}", a.label("已恢复", "Restored")),
-                _ => a.label("未绑定快捷键", "No shortcut").to_owned(),
+                Status::AwaitingConfirmation => (
+                    format!("{} · {keys}", a.label("待恢复", "Awaiting confirmation")),
+                    BadgeTone::Accent,
+                ),
+                Status::Restored => (
+                    format!("{} · {keys}", a.label("已恢复", "Restored")),
+                    BadgeTone::Neutral,
+                ),
+                _ => (
+                    a.label("未绑定快捷键", "No shortcut").to_owned(),
+                    BadgeTone::Muted,
+                ),
             };
             let zoom = panel.album.zoom();
             let [left_frame, right_frame] = panel.views.frames(&panel.album);
-            let mut info = if let Some(side) = panel.views.active() {
-                let target = match side {
-                    Side::Left => a.label("正在调整左图", "Adjusting left"),
-                    Side::Right => a.label("正在调整右图", "Adjusting right"),
-                };
-                format!(
-                    "{target} · {} {:.0}% · {} {:.0}% · {state}",
-                    a.label("左图", "Left"),
-                    left_frame.zoom * 100.,
-                    a.label("右图", "Right"),
-                    right_frame.zoom * 100.,
-                )
-            } else {
-                format!(
-                    "{} {:.0}% · {state}",
-                    a.label("并排比较 · 同步缩放", "Compare · Linked zoom"),
-                    zoom * 100.
-                )
+            let active_side = panel.views.active();
+            let (mode_label, mut info) = match active_side {
+                Some(side) => {
+                    let (mode, target) = match side {
+                        Side::Left => (
+                            a.label("独立 · 左图", "Independent · Left"),
+                            a.label("正在调整左图", "Adjusting left"),
+                        ),
+                        Side::Right => (
+                            a.label("独立 · 右图", "Independent · Right"),
+                            a.label("正在调整右图", "Adjusting right"),
+                        ),
+                    };
+                    let (lz, rz) = (left_frame.zoom * 100., right_frame.zoom * 100.);
+                    (
+                        mode,
+                        format!(
+                            "{target} · {} {lz:.0}% · {} {rz:.0}% · {state}",
+                            a.label("左图", "Left"),
+                            a.label("右图", "Right")
+                        ),
+                    )
+                }
+                None => (
+                    a.label("同步缩放", "Linked zoom"),
+                    format!(
+                        "{} {:.0}% · {state}",
+                        a.label("并排比较 · 同步缩放", "Compare · Linked zoom"),
+                        zoom * 100.
+                    ),
+                ),
             };
-            if panel.views.active() == Some(Side::Left) && panel.marks.is_some() {
+            if active_side == Some(Side::Left) && panel.marks.is_some() {
                 info.push_str(
                     a.label(" · 数字键给右图评分", " · Number keys rate the right photo"),
                 );
             }
             if zoom > 1. {
                 let [x, y] = panel.views.pan.center().map(|n| n * 100.);
-                let hint = a.label(
-                    "Shift + 方向键平移，Home 复位",
-                    "Shift + arrows to pan, Home to fit",
-                );
-                info.push_str(&format!(" · {x:.0}% × {y:.0}% · {hint}"));
-            }
-
-            let link_active = panel.views.active().is_none();
-            let mut left_cluster = hstack(8.)
-                .flex_wrap()
-                .child(
-                    hstack(6.)
-                        .flex_none()
-                        .child(div().flex_none().size(px(6.)).bg(t.accent))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(t.text_md)
-                                .text_color(t.text)
-                                .whitespace_nowrap()
-                                .child(a.label("双图挑片", "Photo Culling")),
-                        ),
-                )
-                .child(
-                    pill(
-                        4.,
-                        6.,
-                        if link_active {
-                            t.badge_bg
-                        } else {
-                            t.accent_tint
-                        },
-                        if link_active { t.line_strong } else { t.accent },
-                        if link_active { t.text_muted } else { t.accent },
-                        t,
+                info.push_str(&format!(
+                    " · {x:.0}% × {y:.0}% · {}",
+                    a.label(
+                        "Shift + 方向键平移，Home 复位",
+                        "Shift + arrows to pan, Home to fit"
                     )
-                    .child(icons::render(
-                        Glyph::Link,
-                        IconSize::Sm,
-                        if link_active { t.text_dim } else { t.accent },
-                        t,
-                    ))
-                    .child(match panel.views.active() {
-                        None => a.label("同步缩放", "Linked zoom"),
-                        Some(Side::Left) => a.label("独立 · 左图", "Independent · Left"),
-                        Some(Side::Right) => a.label("独立 · 右图", "Independent · Right"),
-                    }),
-                );
-
-            if let Some(side) = panel.views.active() {
-                left_cluster = left_cluster
-                    .child(badge(
-                        format!("A {:.0}%", left_frame.zoom * 100.),
-                        if side == Side::Left {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Neutral
-                        },
-                        t,
-                    ))
-                    .child(badge(
-                        format!("B {:.0}%", right_frame.zoom * 100.),
-                        if side == Side::Right {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Neutral
-                        },
-                        t,
-                    ));
-            } else {
-                left_cluster = left_cluster.child(badge(
-                    format!("{:.0}%", zoom * 100.),
-                    if zoom > 1. {
-                        BadgeTone::Accent
-                    } else {
-                        BadgeTone::Neutral
-                    },
-                    t,
                 ));
             }
 
+            let link_active = active_side.is_none();
+            let (pill_bg, pill_bd, pill_fg, link_fg) = if link_active {
+                (t.badge_bg, t.line_strong, t.text_muted, t.text_dim)
+            } else {
+                (t.accent_tint, t.accent, t.accent, t.accent)
+            };
+            let title_brand = hstack(6.)
+                .flex_none()
+                .child(div().flex_none().size(px(6.)).bg(t.accent))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(t.text_md)
+                        .text_color(t.text)
+                        .whitespace_nowrap()
+                        .child(a.label("双图挑片", "Photo Culling")),
+                );
+            let mut left_cluster = hstack(8.).flex_wrap().child(title_brand).child(
+                pill(4., 6., pill_bg, pill_bd, pill_fg, t)
+                    .child(icons::render(Glyph::Link, IconSize::Sm, link_fg, t))
+                    .child(mode_label),
+            );
+
+            left_cluster = match active_side {
+                Some(side) => left_cluster
+                    .child(zoom_badge(
+                        format!("A {:.0}%", left_frame.zoom * 100.),
+                        side == Side::Left,
+                        t,
+                    ))
+                    .child(zoom_badge(
+                        format!("B {:.0}%", right_frame.zoom * 100.),
+                        side == Side::Right,
+                        t,
+                    )),
+                None => {
+                    left_cluster.child(zoom_badge(format!("{:.0}%", zoom * 100.), zoom > 1., t))
+                }
+            };
             if zoom > 1. {
                 let [x, y] = panel.views.pan.center().map(|n| n * 100.);
                 left_cluster = left_cluster
@@ -1228,22 +1189,19 @@ impl Desktop {
                             .child(keycap("Home", t)),
                     );
             }
-
-            let status_tone = match culling_status {
-                Status::Conflict => BadgeTone::Danger,
-                Status::AwaitingConfirmation => BadgeTone::Accent,
-                Status::Restored => BadgeTone::Neutral,
-                _ => BadgeTone::Muted,
-            };
-            let mut right_cluster = hstack(6.).flex_wrap();
-            if panel.views.active() == Some(Side::Left) && panel.marks.is_some() {
-                right_cluster = right_cluster.child(badge(
-                    a.label("0–5 给右图评分", "0–5 rates right"),
-                    BadgeTone::Accent,
-                    t,
-                ));
-            }
-            right_cluster = right_cluster.child(badge(state, status_tone, t));
+            let right_cluster = hstack(6.)
+                .flex_wrap()
+                .when(
+                    active_side == Some(Side::Left) && panel.marks.is_some(),
+                    |el| {
+                        el.child(badge(
+                            a.label("0–5 给右图评分", "0–5 rates right"),
+                            BadgeTone::Accent,
+                            t,
+                        ))
+                    },
+                )
+                .child(badge(state, status_tone, t));
 
             let view_bar = div()
                 .id("comparison-view")
@@ -1272,10 +1230,9 @@ impl Desktop {
         }
 
         if live {
-            let status = panel.visible_receipt().map_or_else(
-                || panel.status.clone(),
-                |receipt| receipt.summary(a.english()),
-            );
+            let status = panel
+                .visible_receipt()
+                .map_or_else(|| panel.status.clone(), |r| r.summary(a.english()));
             let dot_color = if panel.retry.is_some() {
                 t.danger
             } else if panel.plan.is_some() || panel.pending.is_some() {
@@ -1420,49 +1377,37 @@ impl Desktop {
                     )
                     .child(ellipsis_text(caption)),
                 _ => {
+                    let dim = t.text_dim;
                     let (glyph, color) = match action {
-                        Action::Close | Action::Cancel => (Glyph::Close, t.text_dim),
+                        Action::Close | Action::Cancel => (Glyph::Close, dim),
                         Action::Back | Action::Step(false) | Action::Page(false) => {
-                            (Glyph::Prev, t.text_dim)
+                            (Glyph::Prev, dim)
                         }
-                        Action::Zoom(false) => (Glyph::Minus, t.text_dim),
-                        Action::Zoom(true) => (Glyph::Plus, t.text_dim),
-                        Action::Link => (Glyph::Link, if selected { t.text } else { t.text_dim }),
-                        Action::SwitchPane => (
-                            match active {
-                                Some(Side::Left) => Glyph::PanelRight,
-                                _ => Glyph::PanelLeft,
-                            },
-                            t.text_dim,
-                        ),
-                        Action::Fit => (Glyph::Fit, t.text_dim),
-                        Action::Reload | Action::Retry => (Glyph::Refresh, t.text_dim),
-                        Action::Rate(0) => {
-                            (Glyph::Close, if selected { t.text } else { t.text_dim })
+                        Action::Zoom(false) => (Glyph::Minus, dim),
+                        Action::Zoom(true) => (Glyph::Plus, dim),
+                        Action::Link => (Glyph::Link, if selected { t.text } else { dim }),
+                        Action::SwitchPane if active == Some(Side::Left) => {
+                            (Glyph::PanelRight, dim)
                         }
+                        Action::SwitchPane => (Glyph::PanelLeft, dim),
+                        Action::Fit => (Glyph::Fit, dim),
+                        Action::Reload | Action::Retry => (Glyph::Refresh, dim),
+                        Action::Rate(0) => (Glyph::Close, if selected { t.text } else { dim }),
                         Action::Rate(n) => {
                             let filled = current_rating.is_some_and(|r| r >= n);
                             (
                                 if filled { Glyph::StarFill } else { Glyph::Star },
-                                if filled { star_color(t) } else { t.text_dim },
+                                if filled { star_color(t) } else { dim },
                             )
                         }
-                        Action::Replay(_) => (Glyph::Restore, t.text_dim),
-                        Action::Filter => (
-                            if selected {
-                                Glyph::StarFill
-                            } else {
-                                Glyph::Star
-                            },
-                            if selected { star_color(t) } else { t.text_dim },
-                        ),
-                        Action::Rejects => {
-                            (Glyph::Close, if selected { t.danger } else { t.text_dim })
-                        }
-                        Action::Pick => (Glyph::CopyImage, t.text_dim),
+                        Action::Replay(_) => (Glyph::Restore, dim),
+                        Action::Filter if selected => (Glyph::StarFill, star_color(t)),
+                        Action::Filter => (Glyph::Star, dim),
+                        Action::Rejects => (Glyph::Close, if selected { t.danger } else { dim }),
+                        Action::Pick => (Glyph::CopyImage, dim),
                         Action::Commit => (Glyph::Check, t.on_accent),
-                        Action::Results => (Glyph::Info, t.text_dim),
-                        Action::Restore | Action::Unbind => (Glyph::Command, t.text_dim),
+                        Action::Results => (Glyph::Info, dim),
+                        Action::Restore | Action::Unbind => (Glyph::Command, dim),
                         Action::Step(true)
                         | Action::Page(true)
                         | Action::Pan(_)
@@ -1556,5 +1501,28 @@ mod tests {
         assert!(starts_control_group(Rate(0), Some(Reload)));
         assert!(!starts_control_group(Rate(1), Some(Rate(0))));
         assert!(starts_control_group(Pick, Some(Rejects)));
+    }
+
+    #[test]
+    fn copy_pagination_clamps_stale_pages_and_color_filter_cycles_all_labels() {
+        use super::{PhotoColorFilter, clamp_page, next_color};
+        assert_eq!(clamp_page(0, 0), 0);
+        assert_eq!(clamp_page(99, 0), 0);
+        assert_eq!(clamp_page(99, PAGE), 0);
+        assert_eq!(clamp_page(99, PAGE + 1), 1);
+        assert_eq!(result_controls(99, PAGE), [Back, Close]);
+        assert_eq!(result_controls(99, PAGE + 1), [Back, Close, Page(false)]);
+
+        let mut filter = PhotoColorFilter::Any;
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            seen.push(filter);
+            filter = next_color(filter);
+        }
+        assert_eq!(filter, PhotoColorFilter::Any);
+        assert_eq!(seen[0], PhotoColorFilter::Any);
+        assert_eq!(seen[1], PhotoColorFilter::Unlabelled);
+        assert_eq!(seen[2], PhotoColorFilter::Label(ColorLabel::Red));
+        assert_eq!(seen[8], PhotoColorFilter::Label(ColorLabel::Gray));
     }
 }

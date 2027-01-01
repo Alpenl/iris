@@ -141,29 +141,37 @@ pub(super) fn convert(
 mod tests {
     use super::*;
 
+    fn px(w: u32, raw: Vec<u8>) -> Pixels {
+        Pixels {
+            reduced_from: None,
+            size: (w, 1),
+            orientation: 1,
+            raw,
+        }
+    }
+
     #[test]
     fn only_an_actual_app2_declaration_requires_an_assembled_profile() {
         let app2 = b"\xff\xe2\0\x12ICC_PROFILE\0\x01\x02ab";
         for prefix in [
-            &b"\xff\xd8\xff\xfe\0\x16"[..], // nested in a comment
-            b"\xff\xd8\xff\xe1\0\x16",      // embedded EXIF thumbnail
-            b"\xff\xd8\xff\xda",            // past the first scan header
+            &b"\xff\xd8\xff\xfe\0\x16"[..],
+            b"\xff\xd8\xff\xe1\0\x16",
+            b"\xff\xd8\xff\xda",
         ] {
-            let input = [prefix, app2].concat();
-            assert_eq!(jpeg_profile(&input, None), Ok(None));
+            assert_eq!(jpeg_profile(&[prefix, app2].concat(), None), Ok(None));
         }
-        let input = [&b"\xff\xd8\xff"[..], app2].concat();
-        assert_eq!(jpeg_profile(&input, None), Err(Error::ImageProfile));
+        assert_eq!(
+            jpeg_profile(&[&b"\xff\xd8\xff"[..], app2].concat(), None),
+            Err(Error::ImageProfile)
+        );
     }
 
     #[test]
     fn srgb_preserves_each_code_including_fully_transparent_rgb() {
-        let mut pixels = Pixels {
-            reduced_from: None,
-            size: (256, 1),
-            orientation: 1,
-            raw: (0u8..=255).flat_map(|v| [v, 255 - v, v / 2, v]).collect(),
-        };
+        let mut pixels = px(
+            256,
+            (0u8..=255).flat_map(|v| [v, 255 - v, v / 2, v]).collect(),
+        );
         let expected = pixels.raw.clone();
         let data = ColorProfile::new_srgb().encode().unwrap();
         convert(&mut pixels, Some(&data), &CancelToken::new()).unwrap();
@@ -172,12 +180,7 @@ mod tests {
 
     #[test]
     fn grayscale_transfer_keeps_the_original_stride_and_alpha() {
-        let mut pixels = Pixels {
-            reduced_from: None,
-            size: (2, 1),
-            orientation: 1,
-            raw: vec![128, 17, 64, 219],
-        };
+        let mut pixels = px(2, vec![128, 17, 64, 219]);
         let data = ColorProfile::new_gray_with_gamma(1.).encode().unwrap();
         convert(&mut pixels, Some(&data), &CancelToken::new()).unwrap();
         assert!(
@@ -190,8 +193,7 @@ mod tests {
     #[test]
     fn oversized_or_ambiguous_profiles_are_rejected_before_conversion() {
         let mut data = ColorProfile::new_srgb().encode().unwrap();
-        assert!(profile(&data).is_ok());
-        assert!(profile(&data[..data.len() - 1]).is_err());
+        assert!(profile(&data).is_ok() && profile(&data[..data.len() - 1]).is_err());
         data[132..136].copy_from_slice(b"A2B0");
         assert!(matches!(profile(&data), Err(Error::ImageProfile)));
         data[128..132].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -204,13 +206,7 @@ mod tests {
 
     #[test]
     fn cancellation_precedes_profile_parsing() {
-        let mut pixels = Pixels {
-            reduced_from: None,
-            size: (1, 1),
-            orientation: 1,
-            raw: vec![1, 2, 3],
-        };
-        let stop = CancelToken::new();
+        let (mut pixels, stop) = (px(1, vec![1, 2, 3]), CancelToken::new());
         stop.cancel();
         assert_eq!(
             convert(&mut pixels, Some(b"bad"), &stop),

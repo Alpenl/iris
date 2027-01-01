@@ -11,7 +11,6 @@ use iris_core::{
     resource::ResourceId,
 };
 use std::{
-    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Weak},
 };
@@ -27,16 +26,17 @@ pub(super) enum Destination {
 
 impl Destination {
     pub(super) fn local(&self) -> Option<PathBuf> {
-        match self {
-            Self::Local(path) => Some(path.clone()),
-            Self::Registered { .. } => None,
+        if let Self::Local(path) = self {
+            Some(path.clone())
+        } else {
+            None
         }
     }
-
     fn registered(&self) -> Option<(RowId, MediaKey)> {
-        match self {
-            Self::Local(_) => None,
-            Self::Registered { id, media } => Some((*id, *media)),
+        if let Self::Registered { id, media } = self {
+            Some((*id, *media))
+        } else {
+            None
         }
     }
 }
@@ -166,20 +166,37 @@ impl Queue {
         origin: Origin,
         rows: impl Iterator<Item = (RowId, MediaKey)>,
         selected: RowId,
+        selected_hint: Option<usize>,
         restore: Option<PlaylistCheckpoint>,
     ) -> Result<PlaylistRequest, PlaylistError> {
         if restore.is_none() && self.playback.origin == Some(origin) {
-            let cursor = Self::registered_pos(&self.entries, selected)?;
+            let cursor = match selected_hint.and_then(|idx| self.find_row(idx)) {
+                Some(c)
+                    if self.entries[c]
+                        .destination
+                        .registered()
+                        .is_some_and(|(id, _)| id == selected) =>
+                {
+                    c
+                }
+                _ => Self::registered_pos(&self.entries, selected)?,
+            };
             self.select(cursor);
         } else {
+            let mut cursor = None;
             let entries: Vec<_> = rows
                 .enumerate()
-                .map(|(row, (id, media))| Entry {
-                    row,
-                    destination: Destination::Registered { id, media },
+                .map(|(row, (id, media))| {
+                    if id == selected {
+                        cursor = Some(row);
+                    }
+                    Entry {
+                        row,
+                        destination: Destination::Registered { id, media },
+                    }
                 })
                 .collect();
-            let cursor = Self::registered_pos(&entries, selected)?;
+            let cursor = cursor.ok_or(PlaylistError::Stale)?;
             *self = Self {
                 order: restore.map_or(PlaybackMode::Next, |state| state.order),
                 looping: restore.is_some_and(|state| state.looping),
@@ -258,6 +275,7 @@ impl Player {
             Origin::Playlist(list.version()),
             list.rows().iter().map(|r| (r.id, r.track.media)),
             selected.row,
+            list.position_of(selected.row),
             checkpoint,
         )
     }
@@ -269,11 +287,7 @@ impl Player {
             return None;
         };
         let confirmed = self.queue.confirmed?;
-        let entry = self
-            .queue
-            .entries
-            .iter()
-            .find(|entry| entry.row == confirmed)?;
+        let entry = &self.queue.entries[self.queue.find_row(confirmed)?];
         let (row, _) = entry.destination.registered()?;
         Some(PlaylistCheckpoint {
             selected: Selection { version, row },
@@ -303,26 +317,20 @@ impl Player {
             .destination
             .registered()
             .ok_or(PlaylistError::Stale)?;
-        let positions: HashMap<_, _> = list
-            .rows()
-            .iter()
-            .enumerate()
-            .map(|(row, item)| (item.id, (row, item.track.media)))
-            .collect();
-        if positions
-            .get(&anchor)
-            .is_none_or(|(_, target)| *target != media)
-        {
+        let rows = list.rows();
+        let Some(display) = list
+            .position_of(anchor)
+            .filter(|&r| rows[r].track.media == media)
+        else {
             *queue = Queue::default();
             return Ok(());
-        }
-        let mut entries = Vec::with_capacity(positions.len());
-        let mut kept = vec![false; positions.len()];
-        let mut confirmed = None;
+        };
+        let mut entries = Vec::with_capacity(rows.len());
+        let (mut kept, mut confirmed) = (vec![false; rows.len()], None);
         for entry in &queue.entries {
             let (id, media) = entry.destination.registered().ok_or(PlaylistError::Stale)?;
-            if let Some(&(row, key)) = positions.get(&id) {
-                if key != media {
+            if let Some(row) = list.position_of(id) {
+                if rows[row].track.media != media {
                     return Err(PlaylistError::Stale);
                 }
                 if Some(entry.row) == queue.confirmed {
@@ -335,25 +343,24 @@ impl Player {
                 kept[row] = true;
             }
         }
-        for (row, item) in list.rows().iter().enumerate() {
-            if !kept[row] {
-                entries.push(Entry {
-                    row,
-                    destination: Destination::Registered {
-                        id: item.id,
-                        media: item.track.media,
-                    },
-                });
-            }
+        for (row, item) in rows.iter().enumerate().filter(|&(r, _)| !kept[r]) {
+            entries.push(Entry {
+                row,
+                destination: Destination::Registered {
+                    id: item.id,
+                    media: item.track.media,
+                },
+            });
         }
-        if queue.order != PlaybackMode::Shuffle {
+        queue.cursor = if queue.order != PlaybackMode::Shuffle {
             entries.sort_unstable_by_key(|entry| entry.row);
-        }
-        let display = positions[&anchor].0;
-        queue.cursor = entries
-            .iter()
-            .position(|i| i.row == display)
-            .ok_or(PlaylistError::Stale)?;
+            display
+        } else {
+            entries
+                .iter()
+                .position(|i| i.row == display)
+                .ok_or(PlaylistError::Stale)?
+        };
         queue.entries = entries;
         queue.confirmed = confirmed;
         queue.playback.origin = Some(Origin::Playlist(current));
@@ -372,11 +379,10 @@ impl Player {
     /// After the named document is retired, revoke its pending opens and
     /// stop automatic advancement without revoking the current media load.
     pub fn detach_playlist(&mut self, version: ListVersion) -> bool {
-        if self.queue.playback.origin != Some(Origin::Playlist(version)) {
-            return false;
+        (self.queue.playback.origin == Some(Origin::Playlist(version))) && {
+            self.queue = Queue::default();
+            true
         }
-        self.queue = Queue::default();
-        true
     }
 
     pub fn awaiting_playlist(&self, request: &PlaylistRequest) -> bool {
@@ -406,23 +412,16 @@ impl Player {
             .filter(|entry| entry.available)
             .ok_or(PlaylistError::Unavailable)?;
         let (path, materialized) = match (&item.location, grant) {
-            (Location::Local(file), PlaylistGrant::Local(path)) if file.path == path => {
-                (path, false)
-            }
+            (Location::Local(f), PlaylistGrant::Local(p)) if f.path == p => (p, false),
             (
                 Location::Remote {
                     source,
                     account,
                     object,
                 },
-                PlaylistGrant::Materialized { identity, path },
-            ) if (
-                identity.profile,
-                identity.account,
-                identity.source,
-                identity.object,
-                identity.revision,
-            ) == (key.profile.0, *account, *source, *object, key.revision.0) =>
+                PlaylistGrant::Materialized { identity: i, path },
+            ) if (i.profile, i.account, i.source, i.object, i.revision)
+                == (key.profile.0, *account, *source, *object, key.revision.0) =>
             {
                 (path, true)
             }

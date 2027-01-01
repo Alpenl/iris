@@ -115,6 +115,52 @@ async fn prepare_plan(
         .unwrap()
 }
 
+async fn publish_plan(
+    plan: copy::Plan,
+    client: &ProfileClient,
+    photos: &Arc<[iris_plugin_host::culling::Photo]>,
+    filter: PhotoFilter,
+    job: &Job,
+) -> Result<copy::Publication, &'static str> {
+    plan.publish(client.clone(), photos.clone(), filter, job.clone())
+        .await
+}
+
+async fn review_retry(
+    retry: copy::Retry,
+    client: &ProfileClient,
+    photos: &Arc<[iris_plugin_host::culling::Photo]>,
+    filter: PhotoFilter,
+    job: &Job,
+) -> Result<copy::Plan, &'static str> {
+    retry
+        .review(client.clone(), photos.clone(), filter, job.clone())
+        .await
+}
+
+async fn set_rating(
+    client: &ProfileClient,
+    row: &iris_plugin_host::culling::Candidate,
+    stamp: iris_base::fs_util::FileStamp,
+    seen: iris_data::annotations::MarkSnapshot,
+    rating: u8,
+    job: &Job,
+) -> (
+    iris_data::annotations::MarkSnapshot,
+    Option<Box<reference::Rating>>,
+) {
+    reference::Rating::set(
+        client.clone(),
+        row.clone(),
+        stamp,
+        seen,
+        rating,
+        job.clone(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn setup_library(
     root: &std::path::Path,
     folder_name: &str,
@@ -227,16 +273,7 @@ where
         assert!(job.check().is_ok());
         album.magnify(true);
         let zoom = album.zoom();
-        let (saved, record) = reference::Rating::set(
-            client.clone(),
-            row.clone(),
-            ready.image.revision,
-            seen,
-            4,
-            job.clone(),
-        )
-        .await
-        .unwrap();
+        let (saved, record) = set_rating(&client, &row, ready.image.revision, seen, 4, &job).await;
         assert!(
             reference::rate(
                 client.clone(),
@@ -277,16 +314,15 @@ where
         assert!(album.current(&next));
         assert_eq!(album.left().media(), left);
         assert_eq!(album.zoom(), zoom);
-        let (_, unchanged) = reference::Rating::set(
-            client.clone(),
-            row.clone(),
+        let (_, unchanged) = set_rating(
+            &client,
+            &row,
             ready.image.revision,
             redone.snapshot,
             4,
-            job.clone(),
+            &job,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(unchanged.is_none());
         let photos = album.photos();
         let full = PhotoFilter::default();
@@ -302,8 +338,7 @@ where
         // A name occupied after review must stop the batch. No automatic
         // choice of a fourth unconfirmed name, no writes to the remaining rows.
         fs::write(bulk.join("b (2).jpg"), b"late").unwrap();
-        let interruption = plan
-            .publish(client.clone(), photos.clone(), full, job.clone())
+        let interruption = publish_plan(plan, &client, &photos, full, &job)
             .await
             .unwrap();
         assert!(interruption.status.contains("b (2).jpg"));
@@ -319,10 +354,7 @@ where
         assert_eq!(fs::read(bulk.join("b.jpg")).unwrap(), b"existing");
         assert_eq!(fs::read(bulk.join("b (2).jpg")).unwrap(), b"late");
         assert_eq!(bulk.read_dir().unwrap().count(), 3);
-        let retried = interruption
-            .retry
-            .unwrap()
-            .review(client.clone(), photos.clone(), full, job.clone())
+        let retried = review_retry(interruption.retry.unwrap(), &client, &photos, full, &job)
             .await
             .unwrap();
         assert_eq!(
@@ -339,7 +371,7 @@ where
             ["a.jpg → a (2).jpg", "b.jpg → b (3).jpg", "c.jpg"]
         );
         assert_eq!(bulk.read_dir().unwrap().count(), 3);
-        plan.publish(client.clone(), photos.clone(), full, job.clone())
+        publish_plan(plan, &client, &photos, full, &job)
             .await
             .unwrap();
         for leaf in ["a (2).jpg", "b (3).jpg", "c.jpg"] {
@@ -350,14 +382,10 @@ where
         fs::create_dir(&retry_folder).unwrap();
         let plan = prepare_plan(&client, &photos, full, &retry_folder, &job).await;
         fs::write(retry_folder.join("b.jpg"), b"late").unwrap();
-        let result = plan
-            .publish(client.clone(), photos.clone(), full, job.clone())
+        let result = publish_plan(plan, &client, &photos, full, &job)
             .await
             .unwrap();
-        let retry = result
-            .retry
-            .unwrap()
-            .review(client.clone(), photos.clone(), full, job.clone())
+        let retry = review_retry(result.retry.unwrap(), &client, &photos, full, &job)
             .await
             .unwrap();
         assert_eq!(
@@ -365,8 +393,7 @@ where
             ["b.jpg → b (2).jpg", "c.jpg"]
         );
         assert_eq!(retry_folder.read_dir().unwrap().count(), 2);
-        let result = retry
-            .publish(client.clone(), photos.clone(), full, job.clone())
+        let result = publish_plan(retry, &client, &photos, full, &job)
             .await
             .unwrap();
         assert!(result.retry.is_none());
@@ -394,7 +421,7 @@ where
         assert!(!output.join("b (2).jpg").exists());
         recolor(&client, right, ColorLabel::Red).await;
         assert!(
-            plan.publish(client.clone(), photos.clone(), filter, job.clone())
+            publish_plan(plan, &client, &photos, filter, &job)
                 .await
                 .is_err()
         );
@@ -402,7 +429,7 @@ where
 
         filter.color = PhotoColorFilter::Any;
         let plan = prepare_plan(&client, &photos, filter, &output, &job).await;
-        plan.publish(client.clone(), photos.clone(), filter, job.clone())
+        publish_plan(plan, &client, &photos, filter, &job)
             .await
             .unwrap();
         assert_eq!(fs::read(output.join("b.jpg")).unwrap(), b"keep");
@@ -412,7 +439,7 @@ where
         assert!(job.check().is_err());
         assert!(redone.replay(client.clone(), job.clone()).await.is_err());
         assert!(
-            plan.publish(client.clone(), photos.clone(), filter, job)
+            publish_plan(plan, &client, &photos, filter, &job)
                 .await
                 .is_err()
         );
@@ -475,15 +502,14 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
         assert!(review.prepare(target.clone(), other.clone()).is_err());
         let plan = prepare_plan(&client, &photos, full, &target, &job).await;
         assert!(
-            plan.publish(client.clone(), photos.clone(), full, other.clone())
+            publish_plan(plan, &client, &photos, full, &other)
                 .await
                 .is_err()
         );
         assert_eq!(target.read_dir().unwrap().count(), 0);
         let plan = prepare_plan(&client, &photos, full, &target, &job).await;
         fs::write(target.join("a.jpg"), b"late").unwrap();
-        let conflict = plan
-            .publish(client.clone(), photos.clone(), full, job.clone())
+        let conflict = publish_plan(plan, &client, &photos, full, &job)
             .await
             .unwrap();
         assert_eq!(
@@ -491,10 +517,7 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
             ["Stopped here · a.jpg", "Not started · b.jpg",]
         );
         assert!(
-            conflict
-                .retry
-                .unwrap()
-                .review(client.clone(), photos, full, other.clone())
+            review_retry(conflict.retry.unwrap(), &client, &photos, full, &other)
                 .await
                 .is_err()
         );
@@ -504,21 +527,9 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
             .await
             .unwrap();
         let stamp = ready.image.revision;
-        let (first, undo) = reference::Rating::set(
-            client.clone(),
-            row.clone(),
-            stamp,
-            ready.marks.unwrap(),
-            1,
-            job.clone(),
-        )
-        .await
-        .unwrap();
+        let (first, undo) = set_rating(&client, &row, stamp, ready.marks.unwrap(), 1, &job).await;
         assert!(undo.unwrap().replay(client.clone(), other).await.is_err());
-        let (_, undo) =
-            reference::Rating::set(client.clone(), row.clone(), stamp, first, 4, job.clone())
-                .await
-                .unwrap();
+        let (_, undo) = set_rating(&client, &row, stamp, first, 4, &job).await;
         let peer = client
             .submit(move |db| {
                 let mut history = MarkHistory::default();
@@ -536,10 +547,7 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
                 .await
                 .is_err()
         );
-        let (_, undo) =
-            reference::Rating::set(client.clone(), row.clone(), stamp, peer, 5, job.clone())
-                .await
-                .unwrap();
+        let (_, undo) = set_rating(&client, &row, stamp, peer, 5, &job).await;
         fs::rename(row.path(), root.join("original.jpg")).unwrap();
         fs::write(row.path(), IMAGE).unwrap();
         assert!(undo.unwrap().replay(client.clone(), job).await.is_err());

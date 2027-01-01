@@ -6,11 +6,18 @@ use super::{
 };
 use crate::ui::plugins::catalog::Lease;
 use gpui::{Context, Entity, Task, Window};
+use iris_app::resources::ReadSource;
 use iris_base::rt::CancelToken;
 use iris_plugin_host::runner::{Pending, Ready, ViewerResult};
 use std::{sync::Arc, time::Instant};
 
 const FAILED: &str = "查看器未返回可显示的内容。请核对文件格式、来源与授权，或返回原列表。";
+
+fn revoke_pdf_source(slot: &mut Option<Arc<ReadSource>>) {
+    if let Some(source) = slot.take() {
+        source.revoke_all();
+    }
+}
 
 pub(super) fn deadline(
     guard: CancelToken,
@@ -43,11 +50,8 @@ pub(super) struct Active {
 
 impl Active {
     pub(super) fn current(&self, center: &PluginCenter) -> bool {
-        center.inspect(|index, sessions| {
-            sessions
-                .iter()
-                .any(|session| self.lease.matches(index, session))
-        }) == Some(true)
+        center.inspect(|index, sessions| sessions.iter().any(|s| self.lease.matches(index, s)))
+            == Some(true)
     }
 }
 
@@ -58,8 +62,6 @@ impl Drop for Active {
 }
 
 impl Action {
-    /// Derive the target solely from the last validated response. A control
-    /// cannot inject a locator or reuse one after another page was mounted.
     pub(super) fn locator(self, page: Option<&ViewerResult>) -> Result<Option<String>> {
         match (self, page) {
             (Self::Open, None) => Ok(None),
@@ -94,7 +96,7 @@ impl Candidates {
         let offer = self
             .offers
             .get(self.row)
-            .filter(|offer| offer.viewer().is_some())
+            .filter(|o| o.viewer().is_some())
             .ok_or(CHANGED)?;
         let mut reader = self.selection.reader()?;
         let cancel = reader.cancel.clone();
@@ -122,7 +124,6 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> Result<()> {
-        // Revocation must also clear a displayed page when the runner is idle.
         let (send, receive) = async_channel::bounded(1);
         let registration = token
             .register_callback(Arc::new(move || {
@@ -164,23 +165,17 @@ impl Picker {
         cx: &mut Context<Desktop>,
     ) -> Result<Pending> {
         let locator = match action {
-            Action::LocatePage => Some(self.pending_locate.take().ok_or(CHANGED)?),
-            Action::Open => {
-                if self.active.is_some() {
-                    return Err(CHANGED);
-                }
-                self.pending_locate.take()
+            Action::LocatePage if self.active.is_some() => {
+                Some(self.pending_locate.take().ok_or(CHANGED)?)
             }
-            _ => {
-                if self.active.is_none() {
-                    return Err(CHANGED);
-                }
+            Action::LocatePage => return Err(CHANGED),
+            Action::Open if self.active.is_none() => self.pending_locate.take(),
+            Action::Open => return Err(CHANGED),
+            _ if self.active.is_some() => {
                 action.locator(self.active.as_ref().and_then(|a| a.page.as_ref()))?
             }
+            _ => return Err(CHANGED),
         };
-        if action == Action::LocatePage && self.active.is_none() {
-            return Err(CHANGED);
-        }
         self.release_activation(cx);
         self.reading.leave_page();
         let list = self.candidates.as_ref().ok_or(CHANGED)?;
@@ -189,11 +184,10 @@ impl Picker {
             cx.notify();
             started
         })?;
-        let invocation = pending.cancel_token();
         self.active = Some(Active {
             center,
             lease,
-            invocation,
+            invocation: pending.cancel_token(),
             page: None,
         });
         Ok(pending)
@@ -237,6 +231,44 @@ impl Picker {
         active.page = Some(page);
         Ok(())
     }
+
+    fn selected_local_pkg(&self, center: &PluginCenter) -> Option<(super::input::Local, [u8; 32])> {
+        let list = self.candidates.as_ref()?;
+        let local = list.selection.local()?;
+        let (_, selected, _) = list.current(center, self.target.profile)?;
+        Some((local, selected.sha256()))
+    }
+
+    fn take_pdf_open(
+        &mut self,
+        center: &PluginCenter,
+        local_src: &mut Option<Arc<ReadSource>>,
+    ) -> Result<crate::ui::document::PluginPdfOpen> {
+        let active = self.active.as_ref().ok_or(CHANGED)?;
+        let list = self.candidates.as_mut().ok_or(CHANGED)?;
+        let offer = list
+            .offers
+            .get(list.row)
+            .filter(|o| o.viewer().is_some_and(|s| s.matches(None, b"%PDF-")))
+            .ok_or(CHANGED)?;
+        let lease = center.take_pdf_lease(self.target.profile, &active.lease, offer)?;
+        let title = list.selection.title().to_owned();
+        let size = list.selection.input.size();
+        let expires = list.selection.input.expires().min(lease.expires);
+        let source = match local_src.take() {
+            Some(s) => s,
+            None => list.selection.take_authorized_source().ok_or(CHANGED)?,
+        };
+        (!source.is_revoked())
+            .then_some(crate::ui::document::PluginPdfOpen {
+                lease,
+                title,
+                source,
+                size,
+                expires,
+            })
+            .ok_or(CHANGED)
+    }
 }
 
 impl Desktop {
@@ -256,9 +288,8 @@ impl Desktop {
         let pdf_viewer = self
             .viewer_picker
             .as_ref()
-            .and_then(|picker| picker.candidates.as_ref())
-            .and_then(|list| list.offers.get(list.row))
-            .and_then(|offer| offer.viewer())
+            .and_then(|p| p.candidates.as_ref())
+            .and_then(|l| l.offers.get(l.row)?.viewer())
             .is_some_and(|spec| spec.matches(None, b"%PDF-"));
         if action == Action::Open
             && !pdf_viewer
@@ -266,15 +297,8 @@ impl Desktop {
             && let Some(mark) = self.viewer_bookmark.as_ref()
             && let Some(picker) = &mut self.viewer_picker
             && picker.pending_locate.is_none()
-            && let Some(list) = picker.candidates.as_ref()
-            && let Some(local) = list.selection.local()
-            && let Some((_, selected, _)) =
-                list.current(self.plugin_center.read(cx), picker.target.profile)
-            && mark.matches_file_and_viewer(
-                picker.target.profile,
-                local.revision(),
-                selected.sha256(),
-            )
+            && let Some((local, pkg)) = picker.selected_local_pkg(self.plugin_center.read(cx))
+            && mark.matches_file_and_viewer(picker.target.profile, local.revision(), pkg)
         {
             picker.pending_locate = Some(mark.locator().to_owned());
             picker.auto_restore_bookmark = true;
@@ -285,7 +309,7 @@ impl Desktop {
         let resource_id = picker
             .candidates
             .as_ref()
-            .map(|list| *list.selection.input.identity());
+            .map(|l| *l.selection.input.identity());
         let pending = match picker.submit(action, self.plugin_center.clone(), cx) {
             Ok(pending) => pending,
             Err(error) => return picker.stop(error, window, cx),
@@ -296,75 +320,52 @@ impl Desktop {
             picker._deadline = deadline(picker.cancel.clone(), active.lease.expires, window, cx);
         }
         let invocation = pending.cancel_token();
-        let local = picker
-            .candidates
-            .as_ref()
-            .and_then(|list| list.selection.local());
-        let lookup = if pdf_viewer {
-            None
-        } else {
-            self.profile
-                .as_ref()
-                .filter(|client| client.persistent())
-                .zip(local.as_ref())
-                .map(|(client, local)| {
-                    let profile = picker.target.profile;
-                    let slot = picker
-                        .candidates
-                        .as_ref()
-                        .and_then(|list| list.current(self.plugin_center.read(cx), profile))
-                        .and_then(|(_, selected, _)| {
-                            let pkg = selected.sha256();
-                            let id = local.reading_id(profile.0, &pkg)?;
-                            let mut slot = Slot::new(profile, id);
-                            if let Some(file_id) = local.file_id(profile.0) {
-                                slot = slot.with_file_meta(file_id, pkg, local.revision_digest());
-                            }
-                            Some(slot)
-                        });
-                    (client.clone(), slot, picker.cancel.clone())
-                })
-        };
+        let local = picker.candidates.as_ref().and_then(|l| l.selection.local());
+        let lookup = (!pdf_viewer)
+            .then(|| self.profile.as_ref().filter(|c| c.persistent()))
+            .flatten()
+            .filter(|_| local.is_some())
+            .map(|client| {
+                let profile = picker.target.profile;
+                let slot = picker
+                    .selected_local_pkg(self.plugin_center.read(cx))
+                    .and_then(|(loc, pkg)| {
+                        let mut s = Slot::new(profile, loc.reading_id(profile.0, &pkg)?);
+                        if let Some(fid) = loc.file_id(profile.0) {
+                            s = s.with_file_meta(fid, pkg, loc.revision_digest());
+                        }
+                        Some(s)
+                    });
+                (client.clone(), slot, picker.cancel.clone())
+            });
         picker.mount(Action::Back, window, cx);
         cx.spawn_in(window, async move |host, cx| {
             let ready = pending.recv().await.map_err(|_| FAILED);
-            let (ready, mut local_pdf_source) = if let Some(local) = local.filter(|_| ready.is_ok())
-            {
-                let verified = cx
+            let (ready, mut local_pdf_source) = match local.filter(|_| ready.is_ok()) {
+                Some(loc) => cx
                     .background_executor()
                     .spawn(async move {
-                        local.verify()?;
-                        if pdf_viewer {
-                            let id = resource_id.ok_or(CHANGED)?;
-                            local.open_read_source(id).map(Some)
-                        } else {
-                            Ok(None)
-                        }
+                        loc.verify()?;
+                        pdf_viewer
+                            .then(|| loc.open_read_source(resource_id.ok_or(CHANGED)?))
+                            .transpose()
                     })
-                    .await;
-                match verified {
-                    Ok(source) => (ready, source),
-                    Err(error) => (Err(error), None),
-                }
-            } else {
-                (ready, None)
+                    .await
+                    .map_or_else(|e| (Err(e), None), |src| (ready, src)),
+                None => (ready, None),
             };
             let displayed = host.update_in(cx, |host, window, cx| {
                 let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
                     p.active
                         .as_ref()
-                        .is_some_and(|active| active.invocation.same_token(&invocation))
+                        .is_some_and(|a| a.invocation.same_token(&invocation))
                 }) else {
-                    if let Some(source) = local_pdf_source.take() {
-                        source.revoke_all();
-                    }
+                    revoke_pdf_source(&mut local_pdf_source);
                     return false;
                 };
                 let current = host.viewer_current(picker, cx);
                 let Some(picker) = &mut host.viewer_picker else {
-                    if let Some(source) = local_pdf_source.take() {
-                        source.revoke_all();
-                    }
+                    revoke_pdf_source(&mut local_pdf_source);
                     return false;
                 };
                 let result = if current {
@@ -374,89 +375,43 @@ impl Desktop {
                 };
                 match result {
                     Ok(()) if pdf_viewer => {
-                        let handoff = (|| {
-                            let active = picker.active.as_ref().ok_or(CHANGED)?;
-                            let list = picker.candidates.as_mut().ok_or(CHANGED)?;
-                            let offer = list.offers.get(list.row).ok_or(CHANGED)?;
-                            if !offer
-                                .viewer()
-                                .is_some_and(|spec| spec.matches(None, b"%PDF-"))
-                            {
-                                return Err(CHANGED);
-                            }
-                            let lease = host.plugin_center.read(cx).take_pdf_lease(
-                                picker.target.profile,
-                                &active.lease,
-                                offer,
-                            )?;
-                            let title = list.selection.title().to_owned();
-                            let size = list.selection.input.size();
-                            let expires = list.selection.input.expires().min(lease.expires);
-                            let source = if let Some(source) = local_pdf_source.take() {
-                                source
-                            } else {
-                                list.selection.take_authorized_source().ok_or(CHANGED)?
-                            };
-                            if source.is_revoked() {
-                                return Err(CHANGED);
-                            }
-                            Ok((lease, title, source, size, expires))
-                        })();
-                        match handoff {
-                            Ok((lease, title, source, size, expires)) => {
+                        match picker
+                            .take_pdf_open(host.plugin_center.read(cx), &mut local_pdf_source)
+                        {
+                            Ok(open) => {
                                 if let Some(mut old) = host.viewer_picker.take() {
-                                    // Transfer the live PluginCenter session to Document
-                                    // without releasing the activation.
                                     old.active = None;
                                     let prior =
                                         old.prior.upgrade().unwrap_or_else(|| host.focus.clone());
                                     window.focus(&prior, cx);
                                 }
-                                host.open_plugin_pdf(
-                                    crate::ui::document::PluginPdfOpen {
-                                        lease,
-                                        title,
-                                        source,
-                                        size,
-                                        expires,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                host.open_plugin_pdf(open, window, cx);
                             }
                             Err(error) => {
-                                if let Some(source) = local_pdf_source.take() {
-                                    source.revoke_all();
-                                }
+                                revoke_pdf_source(&mut local_pdf_source);
                                 picker.stop(error, window, cx);
                             }
                         }
                         false
                     }
                     Ok(()) => {
-                        if let Some(source) = local_pdf_source.take() {
-                            source.revoke_all();
-                        }
-                        if picker.auto_restore_bookmark {
-                            picker.auto_restore_bookmark = false;
-                            if let Some(mark) = host.viewer_bookmark.as_ref()
-                                && let Some(list) = picker.candidates.as_ref()
-                                && let Some(local) = list.selection.local()
-                                && let Some((_, selected, _)) =
-                                    list.current(host.plugin_center.read(cx), picker.target.profile)
-                                && let Some(ViewerResult::Display { text, locator, .. }) =
-                                    picker.active.as_ref().and_then(|a| a.page.as_ref())
-                            {
-                                let chapter = super::reading::Chapter {
-                                    profile: picker.target.profile,
-                                    revision: local.revision(),
-                                    package: selected.sha256(),
-                                    locator: locator.clone(),
-                                };
-                                picker
-                                    .reading
-                                    .restore(host.appearance, mark, &chapter, text);
-                            }
+                        revoke_pdf_source(&mut local_pdf_source);
+                        if std::mem::take(&mut picker.auto_restore_bookmark)
+                            && let Some(mark) = host.viewer_bookmark.as_ref()
+                            && let Some((loc, package)) =
+                                picker.selected_local_pkg(host.plugin_center.read(cx))
+                            && let Some(ViewerResult::Display { text, locator, .. }) =
+                                picker.active.as_ref().and_then(|a| a.page.as_ref())
+                        {
+                            let chapter = super::reading::Chapter {
+                                profile: picker.target.profile,
+                                revision: loc.revision(),
+                                package,
+                                locator: locator.clone(),
+                            };
+                            picker
+                                .reading
+                                .restore(host.appearance, mark, &chapter, text);
                         }
                         if lookup.is_some() {
                             picker.reading.checking(host.appearance);
@@ -465,19 +420,13 @@ impl Desktop {
                         true
                     }
                     Err(error) => {
-                        if let Some(source) = local_pdf_source.take() {
-                            source.revoke_all();
-                        }
+                        revoke_pdf_source(&mut local_pdf_source);
                         picker.stop(error, window, cx);
                         false
                     }
                 }
             });
-            if let Some(source) = local_pdf_source.take() {
-                source.revoke_all();
-            }
-            // Finishing the guest receipt has its own deadline. A queued
-            // profile read must not consume it or delay the document.
+            revoke_pdf_source(&mut local_pdf_source);
             let Some((client, slot, guard)) = lookup.filter(|_| matches!(displayed, Ok(true)))
             else {
                 return;
@@ -487,22 +436,17 @@ impl Desktop {
                 None => Err(iris_data::db::DbError::Invalid),
             };
             let _ = host.update_in(cx, |host, _, cx| {
-                let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
+                let valid = host.viewer_picker.as_ref().is_some_and(|p| {
                     !p.reading.busy
                         && p.active
                             .as_ref()
-                            .is_some_and(|active| active.invocation.same_token(&invocation))
-                }) else {
-                    return;
-                };
-                if !host.viewer_current(picker, cx) {
-                    return;
-                }
-                if let Some(picker) = &mut host.viewer_picker
-                    && let Some(ViewerResult::Display { locator, .. }) = picker
-                        .active
-                        .as_ref()
-                        .and_then(|active| active.page.as_ref())
+                            .is_some_and(|a| a.invocation.same_token(&invocation))
+                        && host.viewer_current(p, cx)
+                });
+                if valid
+                    && let Some(picker) = &mut host.viewer_picker
+                    && let Some(ViewerResult::Display { locator, .. }) =
+                        picker.active.as_ref().and_then(|a| a.page.as_ref())
                 {
                     picker.reading.opened(bookmark, locator, host.appearance);
                     picker.refresh_reading(cx);
@@ -545,9 +489,6 @@ pub(super) mod tests {
 
     const KEY: Profile = (11, 13);
 
-    // Disposable Ed25519-signed third-party `.cards` script viewer (`vendor.cards-deck@0.0.1`)
-    // matching `.cards` OR magic prefix `CARDS1\n` (extensionless). The plugin also asserts
-    // `view.url`, `view.credentials`, and `view.headers` are all `undefined` inside the sandbox.
     pub(in crate::ui::plugins::viewers) const CARDS_TEST_PUBLIC_KEY: [u8; 32] = [
         0x74, 0xc8, 0x0c, 0x6d, 0x25, 0x0e, 0xba, 0x20, 0x22, 0x7e, 0x2d, 0x00, 0x4a, 0x01, 0x15,
         0x4c, 0xe3, 0x39, 0x43, 0xbf, 0x3b, 0x6b, 0x9a, 0x7b, 0xa7, 0x28, 0x04, 0x90, 0xa6, 0xa0,
@@ -641,34 +582,36 @@ pub(super) mod tests {
     ) -> InstallStore {
         if trust.verify("vendor.cards-deck", "0.0.1").is_err() {
             let now = SystemTime::now();
-            let approval = LocalApproval {
-                public_key: CARDS_TEST_PUBLIC_KEY,
-                repository: "vendor/cards-deck".into(),
-                plugin_id: "vendor.cards-deck".into(),
-                version: "0.0.1".into(),
-                sha256: CARDS_VIEWER_V1_SHA,
-                host_version: env!("CARGO_PKG_VERSION").into(),
-                approved_at: now - Duration::from_secs(30),
-                valid_until: now + Duration::from_secs(600),
-                allow_rollback: false,
-            };
             let sums = format!(
                 "{}  vendor.cards-deck-v0.0.1.irisplugin\n",
                 hex_encode(&CARDS_VIEWER_V1_SHA)
             );
             trust
-                .approve(approval, sums.as_bytes(), &CARDS_VIEWER_V1_SIG)
+                .approve(
+                    LocalApproval {
+                        public_key: CARDS_TEST_PUBLIC_KEY,
+                        repository: "vendor/cards-deck".into(),
+                        plugin_id: "vendor.cards-deck".into(),
+                        version: "0.0.1".into(),
+                        sha256: CARDS_VIEWER_V1_SHA,
+                        host_version: env!("CARGO_PKG_VERSION").into(),
+                        approved_at: now - Duration::from_secs(30),
+                        valid_until: now + Duration::from_secs(600),
+                        allow_rollback: false,
+                    },
+                    sums.as_bytes(),
+                    &CARDS_VIEWER_V1_SIG,
+                )
                 .unwrap();
         }
         let dir = root.join("plugins");
-        if !dir.exists() {
-            fs::create_dir(&dir).unwrap();
-        }
+        let _ = fs::create_dir(&dir);
         let path = root.join("vendor.cards-deck-v0.0.1.irisplugin");
         fs::write(&path, CARDS_VIEWER_V1).unwrap();
         let store = InstallStore::open(&dir, ProfileMode::Normal).unwrap();
-        let review = store.review(&path, trust).unwrap();
-        store.install(review, trust).unwrap();
+        store
+            .install(store.review(&path, trust).unwrap(), trust)
+            .unwrap();
         store
     }
 
@@ -685,8 +628,8 @@ pub(super) mod tests {
 
     fn wait_for(duration: Duration) {
         let deadline = Instant::now() + duration;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            std::thread::park_timeout(remaining);
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::park_timeout(rem);
         }
     }
 
@@ -728,20 +671,45 @@ pub(super) mod tests {
         let (lease, pending) = list.start(center, key, None)?;
         let ready =
             futures::executor::block_on(pending.recv()).map_err(|_| super::super::CHANGED)?;
-        let page = match center.finish_viewer(
+        match center.finish_viewer(
             key,
             &lease,
             &list.offers[list.row],
             &list.selection.input,
             ready,
         ) {
-            Ok(page) => page,
+            Ok(page) => Ok((list, lease, page)),
             Err(err) => {
                 center.release_activation(&lease.id);
-                return Err(err);
+                Err(err)
             }
-        };
-        Ok((list, lease, page))
+        }
+    }
+
+    fn verify_changes_abort_viewer(
+        center: &mut PluginCenter,
+        list: &Candidates,
+        preferred: Option<&iris_plugin_host::manifest::Registration>,
+        changes: &[Change],
+    ) {
+        for &change in changes {
+            let (lease, pending) = list.start(center, KEY, None).unwrap();
+            let ready = futures::executor::block_on(pending.recv()).unwrap();
+            let snap = center.snapshot(ProfileMode::Normal, Filters::default(), preferred);
+            assert!(center.apply(ProfileMode::Normal, &snap, change));
+            assert!(
+                center
+                    .finish_viewer(
+                        KEY,
+                        &lease,
+                        &list.offers[list.row],
+                        &list.selection.input,
+                        ready
+                    )
+                    .is_err()
+            );
+            center.release_activation(&lease.id);
+        }
     }
 
     #[test]
@@ -749,8 +717,7 @@ pub(super) mod tests {
      {
         let cards_payload = b"CARDS1\nSolar System\nEuropa Ocean\nTitan Haze\n";
         let extless_payload = b"CARDS1\nNo Extension Card\n";
-        let secret_user = "dav-cards-user";
-        let secret_pass = "VerySecret!CardsPass42";
+        let (secret_user, secret_pass) = ("dav-cards-user", "VerySecret!CardsPass42");
 
         for (server_mode, auth) in [
             (
@@ -770,18 +737,14 @@ pub(super) mod tests {
                     ("opaque-cards", extless_payload, "\"c2\""),
                 ],
             );
-
-            // Anonymous access rejected with 401 -> AuthRequired.
             assert_auth_required(&server.dav_url(), None, KEY.0);
 
-            // Authenticated session lists unknown `.cards` and extensionless files with zero suffix filtering.
             let vault = Arc::new(EphemeralVault::default());
             let mut session = listed_session(&server.dav_url(), auth, KEY.0, vault.clone());
-            assert!(session.is_authenticated());
-            assert_ne!(session.account(), 0);
-            assert_eq!(session.rows().len(), 2);
+            assert!(
+                session.is_authenticated() && session.account() != 0 && session.rows().len() == 2
+            );
 
-            // Install verified third-party `.cards` script viewer.
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let trust = LocalTrust::default();
@@ -789,11 +752,10 @@ pub(super) mod tests {
             let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
             scan(&mut center, &root);
 
-            // 1. Open both `study.cards` and extensionless `opaque-cards` through the viewer plugin.
             for (row, expected_text) in [(0usize, "Solar System"), (1usize, "No Extension Card")] {
                 let file = session.open(row).unwrap();
                 assert_eq!(file.source.identity().account, session.account());
-                let (list, lease, page) = run_viewer_display(
+                let (_list, lease, page) = run_viewer_display(
                     &mut center,
                     KEY,
                     Origin::Authorized(file.source, file.title),
@@ -807,70 +769,62 @@ pub(super) mod tests {
                 .unwrap();
                 let text = presentation::page_text("vendor.cards-deck", "0.0.1", &page).unwrap();
                 assert!(text.contains(expected_text), "got: {text}");
-                // Zero credentials or URL ever leaked into viewer output.
-                assert!(!text.contains(secret_user));
-                assert!(!text.contains(secret_pass));
-                assert!(!text.contains("http://"));
-                assert!(!text.contains("Authorization"));
+                for leaked in [secret_user, secret_pass, "http://", "Authorization"] {
+                    assert!(!text.contains(leaked));
+                }
                 assert!(matches!(page, ViewerResult::Display { .. }));
                 assert!(center.release_activation(&lease.id));
-                drop(list);
             }
 
-            // 2. Bounded RenewingReader lease renewal across reads over real authenticated WebDAV,
-            //    followed by immediate termination on disconnect/revoke (zero extra HTTP requests).
-            let file = session.open(0).unwrap();
-            let selection = bind_viewer_selection(
+            let bind_open =
+                |c: &mut PluginCenter, s: &mut crate::ui::sources::TestWebDavSession, win, exp| {
+                    let f = s.open(0).unwrap();
+                    bind_viewer_selection(c, KEY, Origin::Authorized(f.source, f.title), win, exp)
+                        .unwrap()
+                };
+            let sel = bind_open(
                 &mut center,
-                KEY,
-                Origin::Authorized(file.source, file.title),
+                &mut session,
                 110,
                 Instant::now() + Duration::from_secs(30),
-            )
-            .unwrap();
-            let mut reader = selection
+            );
+            let mut reader = sel
                 .reader_with_renewal(Duration::from_millis(25), Duration::from_millis(50), 2)
                 .unwrap();
-            assert_eq!(reader.read_at(0, 6).unwrap(), b"CARDS1");
-            assert_eq!(reader.renewals(), 0);
-            wait_for(Duration::from_millis(35));
-            assert_eq!(reader.read_at(7, 5).unwrap(), b"Solar");
-            assert_eq!(reader.renewals(), 1);
-            wait_for(Duration::from_millis(35));
-            assert_eq!(reader.read_at(13, 6).unwrap(), b"System");
-            assert_eq!(reader.renewals(), 2);
-            // Exceeding max_renewals fails closed with Expired (zero retry loop).
+            for (wait_ms, off, len, expected, renewals) in [
+                (0, 0, 6, &b"CARDS1"[..], 0),
+                (35, 7, 5, &b"Solar"[..], 1),
+                (35, 13, 6, &b"System"[..], 2),
+            ] {
+                if wait_ms > 0 {
+                    wait_for(Duration::from_millis(wait_ms));
+                }
+                assert_eq!(
+                    (
+                        reader.read_at(off, len).unwrap().as_slice(),
+                        reader.renewals()
+                    ),
+                    (expected, renewals)
+                );
+            }
             wait_for(Duration::from_millis(35));
             assert_eq!(reader.read_at(0, 6), Err(ReadError::Expired));
             assert!(!reader.is_active());
 
-            // 3. Expiry immediately stops reader without further network requests.
-            let exp_file = session.open(0).unwrap();
-            let exp_sel = bind_viewer_selection(
+            let exp_sel = bind_open(
                 &mut center,
-                KEY,
-                Origin::Authorized(exp_file.source, exp_file.title),
+                &mut session,
                 111,
                 Instant::now() + Duration::from_millis(25),
-            )
-            .unwrap();
+            );
             let mut exp_reader = exp_sel.reader().unwrap();
             wait_for(Duration::from_millis(40));
             let count_before_expired = server.request_count();
             assert_eq!(exp_reader.read_at(0, 6), Err(ReadError::Expired));
             assert_eq!(server.request_count(), count_before_expired);
 
-            // 4. Plugin lifecycle: Disable, Permission Revoke, Uninstall, Trust Revoke all
-            //    immediately block active authenticated WebDAV viewer invocations.
-            let live_file = session.open(0).unwrap();
-            let live_sel = bind_viewer_selection(
-                &mut center,
-                KEY,
-                Origin::Authorized(live_file.source, live_file.title),
-                112,
-                live_file.expires,
-            )
-            .unwrap();
+            let live_exp = session.open(0).unwrap().expires;
+            let live_sel = bind_open(&mut center, &mut session, 112, live_exp);
             let mut list = Candidates::collect(&center, KEY, live_sel).unwrap();
             check_package(
                 list.current(&center, KEY).unwrap(),
@@ -879,33 +833,24 @@ pub(super) mod tests {
             )
             .unwrap();
             list.checked = true;
-            for change in [
-                Change::Disable,
-                Change::Revoke(Capability::ReadSelectedResource),
-            ] {
-                let (lease, pending) = list.start(&mut center, KEY, None).unwrap();
-                let ready = futures::executor::block_on(pending.recv()).unwrap();
-                let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-                assert!(center.apply(ProfileMode::Normal, &snap, change));
-                assert!(
-                    center
-                        .finish_viewer(KEY, &lease, &list.offers[0], &list.selection.input, ready)
-                        .is_err()
-                );
-                center.release_activation(&lease.id);
-            }
+            verify_changes_abort_viewer(
+                &mut center,
+                &list,
+                None,
+                &[
+                    Change::Disable,
+                    Change::Revoke(Capability::ReadSelectedResource),
+                ],
+            );
 
-            // Disconnect WebDAV session -> reader & selection terminate immediately with zero extra GETs.
             let mut active_reader = list.selection.reader().unwrap();
             assert_eq!(active_reader.read_at(0, 6).unwrap(), b"CARDS1");
             session.revoke();
             let reqs_at_disconnect = server.request_count();
             assert_eq!(active_reader.read_at(0, 6), Err(ReadError::Revoked));
-            assert!(!list.selection.input.current());
-            assert!(list.start(&mut center, KEY, None).is_err());
+            assert!(!list.selection.input.current() && list.start(&mut center, KEY, None).is_err());
             assert_eq!(server.request_count(), reqs_at_disconnect);
 
-            // Uninstall + trust revoke blocks future opens even for a fresh session.
             let snap3 = center.snapshot(ProfileMode::Normal, Filters::default(), None);
             let selected = center.selected_release(KEY, &snap3).unwrap();
             let (center_store, _) = center.installer(KEY, &snap3).unwrap();
@@ -920,15 +865,8 @@ pub(super) mod tests {
                 _ => WebDavAuth::digest(secret_user, secret_pass).unwrap(),
             };
             let mut fresh = listed_session(&server.dav_url(), fresh_auth, KEY.0, vault);
-            let fresh_file = fresh.open(0).unwrap();
-            let fresh_sel = bind_viewer_selection(
-                &mut center,
-                KEY,
-                Origin::Authorized(fresh_file.source, fresh_file.title),
-                113,
-                fresh_file.expires,
-            )
-            .unwrap();
+            let fresh_exp = fresh.open(0).unwrap().expires;
+            let fresh_sel = bind_open(&mut center, &mut fresh, 113, fresh_exp);
             assert_eq!(
                 Candidates::collect(&center, KEY, fresh_sel).err(),
                 Some(EMPTY)
@@ -963,7 +901,6 @@ pub(super) mod tests {
         let mut reader = selection.reader().unwrap();
         assert_eq!(reader.read_at(0, 6).unwrap(), b"CARDS1");
 
-        // Server revokes user credentials; next authenticated GET gets 401 -> Denied -> cancels source.
         server.revoke_user("alice");
         assert_eq!(reader.read_at(7, 5), Err(ReadError::Denied));
         assert!(!selection.input.current());
@@ -1008,20 +945,7 @@ pub(super) mod tests {
 
     fn decode_hex_fixed<const N: usize>(hex: &str) -> [u8; N] {
         assert_eq!(hex.len(), N * 2, "invalid hex length");
-        let mut out = [0u8; N];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-        }
-        out
-    }
-
-    fn resolve_release_dir(packages_dir: &Path, release_dir: &str) -> std::path::PathBuf {
-        let p = Path::new(release_dir);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            packages_dir.join(p)
-        }
+        std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
     }
 
     fn approve_and_install_probe_pkg(
@@ -1030,17 +954,18 @@ pub(super) mod tests {
         trust: &LocalTrust,
         spec: &ProbePackageSpec,
     ) -> InstallStore {
-        let release_dir = resolve_release_dir(packages_dir, &spec.release_dir);
+        let p = Path::new(&spec.release_dir);
+        let release_dir = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            packages_dir.join(p)
+        };
         let archive_path = release_dir.join(&spec.archive);
         let dir = root.join("plugins");
-        if !dir.exists() {
-            fs::create_dir(&dir).unwrap();
-        }
+        let _ = fs::create_dir(&dir);
         let store = InstallStore::open(&dir, ProfileMode::Normal).unwrap();
-        // Verify unsigned/untrusted package is rejected first.
-        let empty_trust = LocalTrust::default();
         assert!(matches!(
-            store.review(&archive_path, &empty_trust),
+            store.review(&archive_path, &LocalTrust::default()),
             Err(iris_plugin_host::install::InstallError::Untrusted)
         ));
         if trust.verify(&spec.plugin_id, &spec.version).is_err() {
@@ -1062,8 +987,9 @@ pub(super) mod tests {
                 )
                 .unwrap();
         }
-        let review = store.review(&archive_path, trust).unwrap();
-        store.install(review, trust).unwrap();
+        store
+            .install(store.review(&archive_path, trust).unwrap(), trust)
+            .unwrap();
         store
     }
 
@@ -1086,9 +1012,6 @@ pub(super) mod tests {
         )
     }
 
-    /// Ordinary-build (zero-devtools) external probe hook for Batch 4 V02 & M3-2j/V04.
-    /// Consumes `IRIS_BATCH4_WEBDAV_SPEC` JSON pointing at live loopback Basic & Digest
-    /// WebDAV servers and externally signed `.irisplugin` packages.
     #[test]
     #[ignore = "invoked by scripts/probe_batch4_webdav_v02.py with live loopback WebDAV servers and signed .irisplugin packages"]
     fn probe_batch4_external_webdav_v02() {
@@ -1100,14 +1023,11 @@ pub(super) mod tests {
 
         let spec_path = std::env::var_os("IRIS_BATCH4_WEBDAV_SPEC")
             .expect("IRIS_BATCH4_WEBDAV_SPEC must be set");
-        let spec: ProbeWebDavSpec =
-            serde_json::from_slice(&fs::read(&spec_path).expect("read spec JSON"))
-                .expect("parse IRIS_BATCH4_WEBDAV_SPEC JSON");
+        let spec: ProbeWebDavSpec = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
         let packages_dir = std::path::PathBuf::from(&spec.packages_dir);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
 
-        // 1. Anonymous 401 (Error::AuthRequired) & wrong password rejected on Basic and Digest.
         for (url, auth) in [
             (&spec.basic_url, None),
             (&spec.digest_url, None),
@@ -1123,13 +1043,10 @@ pub(super) mod tests {
             assert_auth_required(url, auth, KEY.0);
         }
 
-        // 2. Authenticated Basic, Digest, and Auto PROPFIND enumerate pdf, extensionless pdf,
-        //    and unknown format with zero suffix filtering and nonzero account().
         let vault = Arc::new(EphemeralVault::default());
         let check_listing = |url: &str, auth: WebDavAuth| {
             let session = listed_session(url, auth, KEY.0, vault.clone());
-            assert!(session.is_authenticated());
-            assert_ne!(session.account(), 0);
+            assert!(session.is_authenticated() && session.account() != 0);
             let names: Vec<&str> = session.rows().iter().map(|r| r.name.as_str()).collect();
             for expected in [
                 &spec.pdf_filename,
@@ -1157,9 +1074,6 @@ pub(super) mod tests {
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
         );
 
-        // 3. Install signed PDF viewer, verify Basic & Digest PDF + extensionless PDF via
-        //    PluginCenter + RenewingReader + live iris-pdf-worker (pages 3, 80, rotated 2),
-        //    disconnect, account switch, disable/revoke/uninstall + restore.
         let trust = LocalTrust::default();
         let pdf_store =
             approve_and_install_probe_pkg(&root, &packages_dir, &trust, &spec.pdf_viewer);
@@ -1167,7 +1081,7 @@ pub(super) mod tests {
         scan(&mut center, &root);
 
         let pdf_stage = crate::platform::pdf::test_pdf_engine_if_available();
-        let engine = pdf_stage.as_ref().map(|(_, engine, _)| engine.clone());
+        let engine = pdf_stage.as_ref().map(|(_, e, _)| e.clone());
 
         let open_pdf = |center: &mut PluginCenter,
                         session: &mut crate::ui::sources::TestWebDavSession,
@@ -1196,7 +1110,6 @@ pub(super) mod tests {
             Ok::<_, &'static str>((pdf_lease, source, size, expires))
         };
 
-        // Basic PDF + extensionless PDF open cleanly.
         for (win, name) in [
             (401u64, spec.pdf_filename.as_str()),
             (402u64, spec.extensionless_pdf_filename.as_str()),
@@ -1204,14 +1117,11 @@ pub(super) mod tests {
             let (lease, src, size, exp) =
                 open_pdf(&mut center, &mut basic_session, name, win).unwrap();
             assert!(center.viewer_lease_current(&lease));
-            let view =
-                DocumentView::open(src.grant(ReadPurpose::Open, 0..size, exp).unwrap()).unwrap();
-            drop(view);
+            drop(DocumentView::open(src.grant(ReadPurpose::Open, 0..size, exp).unwrap()).unwrap());
             src.revoke_all();
             assert!(center.release_viewer_lease(&lease));
         }
 
-        // Digest PDF dual-window pages 3 & 80 + rotated page 2, then disconnect revokes both.
         let (lease1, src1, size1, exp1) =
             open_pdf(&mut center, &mut digest_session, &spec.pdf_filename, 403).unwrap();
         let (lease2, src2, size2, exp2) =
@@ -1234,15 +1144,13 @@ pub(super) mod tests {
                 }
             } else {
                 show(&mut win2, 80).unwrap();
-                assert_eq!(win1.page().unwrap().page, 3);
                 assert_eq!(
-                    win1.page().unwrap().text,
-                    PageText::Extracted("Page 3".into())
+                    (win1.page().unwrap().page, &win1.page().unwrap().text),
+                    (3, &PageText::Extracted("Page 3".into()))
                 );
-                assert_eq!(win2.page().unwrap().page, 80);
                 assert_eq!(
-                    win2.page().unwrap().text,
-                    PageText::Extracted("Page 80".into())
+                    (win2.page().unwrap().page, &win2.page().unwrap().text),
+                    (80, &PageText::Extracted("Page 80".into()))
                 );
                 show(&mut win1, 2).unwrap();
                 assert_eq!(
@@ -1260,10 +1168,8 @@ pub(super) mod tests {
                 Some(DocumentError::Read(ReadError::Revoked))
             );
         }
-        assert!(center.release_viewer_lease(&lease1));
-        assert!(center.release_viewer_lease(&lease2));
+        assert!(center.release_viewer_lease(&lease1) && center.release_viewer_lease(&lease2));
 
-        // Account switch / reconnect + plugin disable, revoke, uninstall, restore.
         let mut digest_session2 = check_listing(
             &spec.digest_url,
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
@@ -1275,30 +1181,33 @@ pub(super) mod tests {
             let (lease, src, _, _) =
                 open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, win).unwrap();
             let snap = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease.owner));
-            assert!(center.apply(ProfileMode::Normal, &snap, change));
-            assert!(!center.viewer_lease_current(&lease));
+            assert!(
+                center.apply(ProfileMode::Normal, &snap, change)
+                    && !center.viewer_lease_current(&lease)
+            );
             src.revoke_all();
             center.release_viewer_lease(&lease);
         }
 
-        let selected_pdf = pdf_store
-            .selected(&spec.pdf_viewer.plugin_id)
-            .unwrap()
+        let relist = |s: &mut crate::ui::sources::TestWebDavSession| {
+            let r = s.request(s.folder().clone()).unwrap().run().unwrap();
+            s.receive(r).unwrap();
+        };
+        pdf_store
+            .uninstall(
+                &pdf_store
+                    .selected(&spec.pdf_viewer.plugin_id)
+                    .unwrap()
+                    .unwrap(),
+            )
             .unwrap();
-        pdf_store.uninstall(&selected_pdf).unwrap();
         scan(&mut center, &root);
         assert_eq!(
             open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, 407).err(),
             Some(EMPTY)
         );
-        // Listing still works after PDF viewer uninstall.
-        let relist = digest_session2
-            .request(digest_session2.folder().clone())
-            .unwrap()
-            .run()
-            .unwrap();
-        digest_session2.receive(relist).unwrap();
-        // Restore PDF viewer.
+        relist(&mut digest_session2);
+
         approve_and_install_probe_pkg(&root, &packages_dir, &trust, &spec.pdf_viewer);
         scan(&mut center, &root);
         let (restored, restored_src, _, _) =
@@ -1307,7 +1216,6 @@ pub(super) mod tests {
         restored_src.revoke_all();
         assert!(center.release_viewer_lease(&restored));
 
-        // 4. Optional external-author package verification (M3-2j / V04).
         if let Some(ext) = &spec.external {
             let local_path = std::path::PathBuf::from(&ext.local_file)
                 .canonicalize()
@@ -1316,7 +1224,6 @@ pub(super) mod tests {
             let ext_store = approve_and_install_probe_pkg(&root, &packages_dir, &trust, &ext.spec);
             scan(&mut center, &root);
 
-            // Local file open + display assertion + optional paging.
             let (local_list, local_lease, local_page) = run_probe_display(
                 &mut center,
                 Origin::Local(local_path.clone()),
@@ -1327,41 +1234,35 @@ pub(super) mod tests {
             let local_text =
                 presentation::page_text(&ext.spec.plugin_id, &ext.spec.version, &local_page)
                     .unwrap();
-            assert!(
-                local_text.contains(&ext.expect_substr),
-                "local output missing {:?}: {local_text}",
-                ext.expect_substr
-            );
+            assert!(local_text.contains(&ext.expect_substr), "got: {local_text}");
             assert!(center.release_activation(&local_lease.id));
             if let ViewerResult::Display {
                 next: Some(next_loc),
                 ..
             } = local_page
             {
-                let (page2_lease, pending2) =
+                let (p2_lease, pending2) =
                     local_list.start(&mut center, KEY, Some(next_loc)).unwrap();
                 let ready2 = futures::executor::block_on(pending2.recv()).unwrap();
                 let page2 = center
                     .finish_viewer(
                         KEY,
-                        &page2_lease,
+                        &p2_lease,
                         &local_list.offers[local_list.row],
                         &local_list.selection.input,
                         ready2,
                     )
                     .unwrap();
                 assert!(matches!(page2, ViewerResult::Display { .. }));
-                assert!(center.release_activation(&page2_lease.id));
+                assert!(center.release_activation(&p2_lease.id));
             }
 
-            // Authenticated Digest WebDAV open + dual-window isolation + zero credential leak.
             let remote_row = digest_session2
                 .rows()
                 .iter()
                 .position(|r| r.name == ext.remote_filename)
-                .expect("remote_filename in authenticated WebDAV listing");
-            let remote_a = digest_session2.open(remote_row).unwrap();
-            let remote_b = digest_session2.open(remote_row).unwrap();
+                .unwrap();
+            let [remote_a, remote_b] = [0, 1].map(|_| digest_session2.open(remote_row).unwrap());
             let (list_a, lease_a, page_a) = run_probe_display(
                 &mut center,
                 Origin::Authorized(remote_a.source, remote_a.title),
@@ -1380,67 +1281,45 @@ pub(super) mod tests {
                 let text =
                     presentation::page_text(&ext.spec.plugin_id, &ext.spec.version, page).unwrap();
                 assert!(
-                    text.contains(&ext.expect_substr),
-                    "remote output missing {:?}: {text}",
-                    ext.expect_substr
+                    text.contains(&ext.expect_substr)
+                        && !text.contains(&spec.password)
+                        && !text.contains("Authorization")
                 );
-                assert!(!text.contains(&spec.password));
-                assert!(!text.contains("Authorization"));
             }
-            // Dual-window isolation: dropping list_a leaves list_b live.
             assert!(center.release_activation(&lease_a.id));
             drop(list_a);
-            assert!(list_b.current(&center, KEY).is_some());
-            assert!(center.release_activation(&lease_b.id));
+            assert!(
+                list_b.current(&center, KEY).is_some() && center.release_activation(&lease_b.id)
+            );
 
-            // Permission denial + disable + uninstall + restore.
             let ext_owner = list_b.offers[list_b.row].owner().clone();
-            for change in [
-                Change::Revoke(Capability::ReadSelectedResource),
-                Change::Disable,
-            ] {
-                let (lease, pending) = list_b.start(&mut center, KEY, None).unwrap();
-                let ready = futures::executor::block_on(pending.recv()).unwrap();
-                let snap =
-                    center.snapshot(ProfileMode::Normal, Filters::default(), Some(&ext_owner));
-                assert!(center.apply(ProfileMode::Normal, &snap, change));
-                assert!(
-                    center
-                        .finish_viewer(
-                            KEY,
-                            &lease,
-                            &list_b.offers[list_b.row],
-                            &list_b.selection.input,
-                            ready,
-                        )
-                        .is_err()
-                );
-                center.release_activation(&lease.id);
-            }
+            verify_changes_abort_viewer(
+                &mut center,
+                &list_b,
+                Some(&ext_owner),
+                &[
+                    Change::Revoke(Capability::ReadSelectedResource),
+                    Change::Disable,
+                ],
+            );
 
-            let sel_ext = ext_store.selected(&ext.spec.plugin_id).unwrap().unwrap();
-            ext_store.uninstall(&sel_ext).unwrap();
+            ext_store
+                .uninstall(&ext_store.selected(&ext.spec.plugin_id).unwrap().unwrap())
+                .unwrap();
             scan(&mut center, &root);
             assert_eq!(
                 run_probe_display(
                     &mut center,
                     Origin::Local(local_path.clone()),
                     504,
-                    &ext.spec.plugin_id,
+                    &ext.spec.plugin_id
                 )
                 .err(),
                 Some(EMPTY)
             );
-            // Local file untouched & WebDAV listing intact after uninstall.
             assert_eq!(fs::read(&local_path).unwrap(), local_before);
-            let relist2 = digest_session2
-                .request(digest_session2.folder().clone())
-                .unwrap()
-                .run()
-                .unwrap();
-            digest_session2.receive(relist2).unwrap();
+            relist(&mut digest_session2);
 
-            // Restore external viewer and verify clean open again.
             approve_and_install_probe_pkg(&root, &packages_dir, &trust, &ext.spec);
             scan(&mut center, &root);
             let (_rest_list, rest_lease, rest_page) = run_probe_display(
@@ -1450,10 +1329,11 @@ pub(super) mod tests {
                 &ext.spec.plugin_id,
             )
             .unwrap();
-            let rest_text =
+            assert!(
                 presentation::page_text(&ext.spec.plugin_id, &ext.spec.version, &rest_page)
-                    .unwrap();
-            assert!(rest_text.contains(&ext.expect_substr));
+                    .unwrap()
+                    .contains(&ext.expect_substr)
+            );
             assert!(center.release_activation(&rest_lease.id));
         }
 

@@ -4,17 +4,61 @@ use super::super::{
     preview::{self, Heading},
 };
 use iris_app::resume::{MediaKey, PointLink, References, TimeLink};
-use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
+use iris_base::{
+    fs_util::new_file::content_sha256,
+    text::{has_control_or_bidi, hex_encode},
+};
 use iris_plugin_host::highlights::{Addition, AppendTarget};
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, collections::HashSet, ops::Range, sync::Arc, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct Reading {
     pub title: String,
     pub outline: Vec<Heading>,
     pub words: usize,
     pub frames: Vec<String>,
-    times: Vec<TimeLink>,
-    points: Vec<PointLink>,
+    own_moments: Vec<Duration>,
+    media_moments: Vec<(String, Vec<Duration>)>,
+    media_points: Vec<(String, Vec<(f32, f32)>)>,
+    media_links: Arc<[Option<String>]>,
+    section_cursor: Cell<usize>,
+}
+
+pub(in crate::ui) fn cursor_index<T>(
+    slice: &[T],
+    cursor: &Cell<usize>,
+    le: impl Fn(&T) -> bool,
+) -> Option<usize> {
+    if !slice.first().is_some_and(&le) {
+        return None;
+    }
+    let c = cursor.get();
+    if slice.get(c).is_some_and(&le) {
+        if !slice.get(c + 1).is_some_and(&le) {
+            return Some(c);
+        }
+        if !slice.get(c + 2).is_some_and(&le) {
+            cursor.set(c + 1);
+            return Some(c + 1);
+        }
+    }
+    let idx = slice.partition_point(le) - 1;
+    cursor.set(idx);
+    Some(idx)
+}
+
+fn push_grouped<T>(groups: &mut Vec<(String, Vec<T>)>, key: String, item: T) {
+    match groups.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(i) => groups[i].1.push(item),
+        Err(i) => groups.insert(i, (key, vec![item])),
+    }
+}
+
+fn find_group<'a, T>(groups: &'a [(String, Vec<T>)], key: &str) -> &'a [T] {
+    groups
+        .binary_search_by(|(k, _)| k.as_str().cmp(key))
+        .ok()
+        .map_or(&[], |i| &groups[i].1)
 }
 
 impl Reading {
@@ -22,41 +66,89 @@ impl Reading {
         let refs = References::read(text);
         let frames = refs.frames().map(str::to_owned).collect();
         let (title, outline) = preview::title_and_outline(text);
+
+        let (mut own_moments, mut by_media_t) = (Vec::new(), Vec::new());
+        for link in refs.times {
+            let d = Duration::from_millis(link.position_ms);
+            match link.media {
+                None => own_moments.push(d),
+                Some(m) => push_grouped(&mut by_media_t, m, d),
+            }
+        }
+        own_moments.sort_unstable();
+        own_moments.dedup();
+        by_media_t.iter_mut().for_each(|(_, l)| {
+            l.sort_unstable();
+            l.dedup();
+        });
+
+        let (u, mut media_points) = (f32::from(PointLink::UNIT), Vec::new());
+        for p in refs.points {
+            push_grouped(
+                &mut media_points,
+                p.media,
+                (f32::from(p.x) / u, f32::from(p.y) / u),
+            );
+        }
+
+        let (mut seen_own, mut seen) = (false, HashSet::new());
+        let media_links = refs
+            .media
+            .into_iter()
+            .filter(|link| match link {
+                None => !std::mem::replace(&mut seen_own, true),
+                Some(d) => seen.insert(d.clone()),
+            })
+            .collect::<Vec<_>>()
+            .into();
+
         Self {
             title,
             outline,
             words: preview::count(text, is_own),
             frames,
-            times: refs.times,
-            points: refs.points,
+            own_moments,
+            media_moments: by_media_t,
+            media_points,
+            media_links,
+            section_cursor: Cell::new(0),
         }
     }
 
+    fn media_slice(&self, digest: Option<&str>) -> &[Duration] {
+        digest.map_or(&[], |d| find_group(&self.media_moments, d))
+    }
+
     pub fn moments(&self, digest: Option<&str>, own: bool) -> Vec<Duration> {
-        let mut at: Vec<_> = self
-            .times
-            .iter()
-            .filter(|l| l.media.as_deref().map_or(own, |m| digest == Some(m)))
-            .map(|l| Duration::from_millis(l.position_ms))
-            .collect();
-        at.sort_unstable();
-        at.dedup();
-        at
+        let by_digest = self.media_slice(digest);
+        if !own || self.own_moments.is_empty() {
+            return by_digest.to_vec();
+        }
+        if by_digest.is_empty() {
+            return self.own_moments.clone();
+        }
+        let mut merged = Vec::with_capacity(by_digest.len() + self.own_moments.len());
+        merged.extend_from_slice(by_digest);
+        merged.extend_from_slice(&self.own_moments);
+        merged.sort_unstable();
+        merged.dedup();
+        merged
     }
 
     pub fn points(&self, digest: &str) -> Vec<(f32, f32)> {
-        let u = f32::from(PointLink::UNIT);
-        self.points
-            .iter()
-            .filter(|l| l.media == digest)
-            .map(|l| (f32::from(l.x) / u, f32::from(l.y) / u))
-            .collect()
+        find_group(&self.media_points, digest).to_vec()
+    }
+
+    pub fn point_count(&self, digest: &str) -> usize {
+        find_group(&self.media_points, digest).len()
+    }
+
+    pub fn media_links(&self) -> &Arc<[Option<String>]> {
+        &self.media_links
     }
 
     pub fn section(&self, caret: usize) -> Option<usize> {
-        self.outline
-            .partition_point(|h| h.offset <= caret)
-            .checked_sub(1)
+        cursor_index(&self.outline, &self.section_cursor, |h| h.offset <= caret)
     }
 }
 
@@ -77,69 +169,71 @@ impl Piece {
         Self::Frame { at, jpeg, sha }
     }
 
+    #[cfg(test)]
     pub fn text(&self, media: MediaKey, digest: &str, note: &str, english: bool) -> Option<String> {
+        self.text_with_points(media, digest, None, note, english)
+    }
+
+    pub fn text_with_points(
+        &self,
+        media: MediaKey,
+        digest: &str,
+        known_points: Option<usize>,
+        note: &str,
+        english: bool,
+    ) -> Option<String> {
+        let target = AppendTarget {
+            profile: media.profile,
+            session: 0,
+            note: [0; 16],
+            draft: None,
+            caret: None,
+            revision: 0,
+            media: Some(media),
+        };
         let link = |at: Duration| {
             Some(TimeLink {
                 position_ms: at.as_millis().try_into().ok()?,
                 media: Some(digest.to_owned()),
             })
         };
-        let fragment = |addition: Addition, sha: Option<&str>| {
-            addition.fragment(
-                AppendTarget {
-                    profile: media.profile,
-                    session: 0,
-                    note: [0; 16],
-                    draft: None,
-                    caret: None,
-                    revision: 0,
-                    media: Some(media),
-                },
-                sha,
-            )
-        };
         match self {
             Self::Time(at) => {
-                let mut text = fragment(Addition::Highlight(link(*at)?), None)?;
+                let mut text = Addition::Highlight(link(*at)?).fragment(target, None)?;
                 text.truncate(text.find(')')? + 1);
                 text.push(' ');
                 Some(text)
             }
-            Self::Frame { at, sha, .. } => Some(
-                fragment(
-                    Addition::Frame {
-                        at: link(*at)?,
-                        jpeg: Vec::new(),
-                    },
-                    Some(sha),
-                )? + "\n",
-            ),
-            Self::Caption(at, words) => Some(
-                fragment(
-                    Addition::Excerpt {
-                        at: link(*at)?,
-                        text: words.clone(),
-                    },
-                    None,
-                )? + "\n\n",
-            ),
+            Self::Frame { at, sha, .. } => {
+                let add = Addition::Frame {
+                    at: link(*at)?,
+                    jpeg: Vec::new(),
+                };
+                Some(add.fragment(target, Some(sha))? + "\n")
+            }
+            Self::Caption(at, words) => {
+                let add = Addition::Excerpt {
+                    at: link(*at)?,
+                    text: words.clone(),
+                };
+                Some(add.fragment(target, None)? + "\n\n")
+            }
             Self::Point(x, y) => {
                 let scale = |v: f32| (v.clamp(0., 1.) * f32::from(PointLink::UNIT)).round() as u16;
-                let point = PointLink {
+                let pt = PointLink {
                     x: scale(*x),
                     y: scale(*y),
                     media: digest.to_owned(),
                 };
-                let n = References::read(note)
-                    .points
-                    .iter()
-                    .filter(|p| p.media == digest)
-                    .count()
-                    + 1;
-                Some(format!(
-                    "[{} {n}]({point})",
-                    if english { "Point" } else { "位置" }
-                ))
+                let count = known_points.unwrap_or_else(|| {
+                    References::read(note)
+                        .points
+                        .iter()
+                        .filter(|p| p.media == digest)
+                        .count()
+                }) + 1;
+                let label = if english { "Point" } else { "位置" };
+                Some(format!("[{label} {count}]({pt})"))
             }
         }
     }
@@ -199,17 +293,22 @@ pub(super) fn quote(excerpt: &str) -> String {
 }
 
 pub(super) fn file_name(title: &str, blank: &str) -> String {
-    let name: String = title
-        .chars()
-        .take(60)
-        .map(|c| {
-            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let (mut name, mut chars) = (String::new(), 0usize);
+    for g in title.graphemes(true) {
+        let len = g.chars().count();
+        if chars + len > 60 {
+            break;
+        }
+        chars += len;
+        if has_control_or_bidi(g)
+            || g.chars()
+                .any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+        {
+            name.push(' ');
+        } else {
+            name.push_str(g);
+        }
+    }
     let name = name.trim_matches(|c: char| c == '.' || c.is_whitespace());
     format!("{}.zip", if name.is_empty() { blank } else { name })
 }
@@ -242,12 +341,13 @@ mod tests {
 
     #[test]
     fn insertions_use_the_shared_link_format() {
-        let a = "a".repeat(64);
-        let at = Duration::from_millis(3_723_045);
+        let (a, sha, at) = (
+            "a".repeat(64),
+            "b".repeat(64),
+            Duration::from_millis(3_723_045),
+        );
         let time = format!("[1:02:03](#t=3723045&media={a})");
         assert_eq!(piece(&Piece::Time(at), ""), format!("{time} "));
-
-        let sha = "b".repeat(64);
         let frame = Piece::Frame {
             at,
             jpeg: Vec::new(),

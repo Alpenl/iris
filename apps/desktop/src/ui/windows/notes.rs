@@ -1,6 +1,6 @@
 //! One set of notes for the profile, and the one place where it is shown.
 //! The view outlives every move, so tabs and undo history stay with it.
-use super::{Windows, window_placement};
+use super::{Windows, settings_bridge::raise_window as raise, window_placement};
 use crate::{
     platform::window_placement as native,
     startup::Mode,
@@ -105,13 +105,6 @@ impl Leaving {
         self.refused = !leave;
         leave
     }
-}
-
-fn raise(window: &mut Window) {
-    #[cfg(windows)]
-    crate::platform::request_foreground(window);
-    #[cfg(not(windows))]
-    window.activate_window();
 }
 
 /// How much of the notes a player in front of them may hide before its button
@@ -663,7 +656,7 @@ impl Windows {
         let seat = Self::notes_seat(cx);
         Self::after_store(cx, move |stored, cx| {
             let beside = match seat {
-                Seat::Beside(handle) => Some(handle),
+                Seat::Beside(h) => Some(h),
                 _ => None,
             };
             if !stored {
@@ -689,11 +682,8 @@ impl Windows {
     /// Run `leave` once the text is stored. `false` when there is nothing to
     /// wait for and the caller may go on at once.
     pub(super) fn leave_notes(cx: &mut App, leave: impl FnOnce(&mut App) + 'static) -> bool {
-        let windows = cx.global_mut::<Self>();
-        let Some(host) = (!windows.quitting)
-            .then_some(windows.notes.as_mut())
-            .flatten()
-        else {
+        let w = cx.global_mut::<Self>();
+        let Some(host) = (!w.quitting).then_some(w.notes.as_mut()).flatten() else {
             return false;
         };
         if !host.leaving.begin() {
@@ -706,7 +696,6 @@ impl Windows {
             if host.leaving.may_leave(stored) {
                 return leave(cx);
             }
-            // Show the text that would be lost, wherever it was.
             match host.seat {
                 Seat::Away => Self::open_notes_window(cx),
                 Seat::Alone(handle) => Self::raise_notes(handle, cx),
@@ -726,7 +715,6 @@ impl Windows {
         true
     }
 
-    /// Quit from outside a player window.
     pub(super) fn quit_any(cx: &mut App) {
         match Self::find_desktop(cx, |_| true) {
             Some(player) => _ = player.update(cx, Desktop::request_quit),
@@ -748,16 +736,18 @@ impl Windows {
             let (player, view) = (host.player.take(), host.view.clone());
             detach_notes(player, Some(view), cx);
         } else if host.player.is_some_and(|p| p.window_id() == id) {
-            host.player = None;
-            host.fixed = false;
-            let (seat, view) = (host.seat, host.view.clone());
-            let tucked = std::mem::take(&mut host.tucked);
+            (host.player, host.fixed) = (None, false);
+            let (seat, view, tucked) = (
+                host.seat,
+                host.view.clone(),
+                std::mem::take(&mut host.tucked),
+            );
             view.update(cx, |v, cx| v.set_fixed(false, cx));
-            if tucked && let Seat::Alone(handle) = seat {
-                let own = handle.update(cx, |_, window, _| native::Stacked::of(window));
-                if let Ok(Some(own)) = own {
-                    cx.spawn(async move |_| own.show()).detach();
-                }
+            if tucked
+                && let Seat::Alone(h) = seat
+                && let Ok(Some(own)) = h.update(cx, |_, w, _| native::Stacked::of(w))
+            {
+                cx.spawn(async move |_| own.show()).detach();
             }
             match (seat != Seat::Away)
                 .then(|| Self::notes_player(cx))
@@ -771,7 +761,6 @@ impl Windows {
         own
     }
 
-    /// The process ends. The caller awaits the task before closing the profile.
     pub(super) fn finish_notes(cx: &mut App) -> Option<Task<bool>> {
         let view = cx.global::<Self>().notes.as_ref()?.view.clone();
         let stored = view.update(cx, NotesView::flush);
@@ -785,12 +774,10 @@ impl Windows {
     }
 }
 
-/// What happens to text that a plugin's draft leaves behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Keep {
     Nothing,
     Store,
-    /// It was written for a profile that is not open here.
     Foreign,
 }
 
@@ -842,24 +829,15 @@ impl Desktop {
 
     fn focus_notes(&self, cx: &mut Context<Self>) {
         cx.defer(|cx| {
-            let Some((handle, view)) =
-                cx.global::<Windows>()
-                    .notes
-                    .as_ref()
-                    .and_then(|host| match host.seat {
-                        Seat::Beside(handle) => Some((handle, host.view.clone())),
-                        _ => None,
-                    })
-            else {
-                return;
-            };
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| view.show(true, window, cx));
-            });
+            if let Some(host) = cx.global::<Windows>().notes.as_ref()
+                && let Seat::Beside(handle) = host.seat
+            {
+                let view = host.view.clone();
+                _ = handle.update(cx, |_, w, cx| view.update(cx, |v, cx| v.show(true, w, cx)));
+            }
         });
     }
 
-    /// Put away notes beside this player.
     pub(in crate::ui) fn close_notes(&self, cx: &mut Context<Self>) {
         if self.notes.docked() {
             cx.defer(Windows::close_notes);
@@ -873,7 +851,6 @@ impl Desktop {
             .is_some_and(|host| matches!(host.seat, Seat::Alone(_)) || host.open_gate.opening)
     }
 
-    /// This player was activated, minimized or shown again.
     pub(in crate::ui) fn lead_notes(&self, window: &Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
             self.offer_to_notes(window, cx);
@@ -899,8 +876,6 @@ impl Desktop {
         cx.defer(move |cx| Windows::hand_to_notes(piece, cx));
     }
 
-    /// Text goes to the shared view at once, also while everything is being
-    /// closed. The last flush before the profile closes then stores it.
     pub(in crate::ui) fn store_note_text(
         owner: (u64, u64),
         text: String,
@@ -910,13 +885,12 @@ impl Desktop {
             Keep::Nothing => None,
             Keep::Foreign => Some(false),
             Keep::Store => Some(Windows::notes_view(cx).is_some_and(|view| {
-                view.update(cx, |view, cx| view.keep(text, cx));
+                view.update(cx, |v, cx| v.keep(text, cx));
                 true
             })),
         }
     }
 
-    /// This window was activated or shows something new.
     pub(in crate::ui) fn offer_to_notes(&self, window: &Window, cx: &mut Context<Self>) {
         let open = cx
             .try_global::<Windows>()
@@ -931,7 +905,6 @@ impl Desktop {
         }
     }
 
-    /// Closing waits until the notes beside this player are stored.
     pub(in crate::ui) fn close_after_notes(
         &mut self,
         window: &mut Window,

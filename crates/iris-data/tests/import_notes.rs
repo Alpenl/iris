@@ -103,13 +103,11 @@ fn broken_preferences_cannot_overwrite_settings_or_prevent_separate_note_recover
     let mut plan = notes::preview(&old, &stem, &db, None).unwrap();
     assert_eq!(plan.target(), NoteTarget::Unmatched(stem.clone()));
     assert_eq!(plan.markdown(), text);
-    assert_eq!(
-        plan.issues(),
-        &[
-            FrameIssue::Missing(missing.clone()),
-            FrameIssue::Damaged(broken.clone())
-        ]
-    );
+    let exp_issues = [
+        FrameIssue::Missing(missing.clone()),
+        FrameIssue::Damaged(broken.clone()),
+    ];
+    assert_eq!(plan.issues(), &exp_issues);
     assert_eq!(plan.write_bytes(), (text.len() + jpeg.len()) as u64);
     assert_eq!(
         plan.source_bytes(),
@@ -123,8 +121,7 @@ fn broken_preferences_cannot_overwrite_settings_or_prevent_separate_note_recover
         plan.confirm(&mut db, None),
         Ok((Outcome::AlreadyMatches, id))
     );
-    assert_eq!(plan.transaction_id(), tx);
-    assert_eq!(plan.write_bytes(), 0);
+    assert_eq!((plan.transaction_id(), plan.write_bytes()), (tx, 0));
     assert_eq!(db.revision(), Ok(1));
     assert!(db.drafts().unwrap().open.is_empty());
     drop(db);
@@ -144,12 +141,8 @@ fn broken_preferences_cannot_overwrite_settings_or_prevent_separate_note_recover
     assert_eq!(note.frame(&db, &image).unwrap(), Some(jpeg));
     assert_eq!(note.frame(&db, &missing).unwrap(), None);
     assert_eq!(note.frame(&db, &broken).unwrap(), None);
-    assert_eq!(
-        note.export(&db, &tmp.path().join("recovered.zip"))
-            .unwrap()
-            .len(),
-        2
-    );
+    let zip = tmp.path().join("recovered.zip");
+    assert_eq!(note.export(&db, &zip).unwrap().len(), 2);
     assert_eq!(db.search_notes("").unwrap().matches, [id]);
     assert_eq!(profile.works_dir().unwrap().read_dir().unwrap().count(), 2);
     assert_eq!(db.revision(), Ok(1));
@@ -193,8 +186,10 @@ fn a_verified_cut_is_rechecked_and_two_edited_versions_remain_separate() {
     fs::write(&path, "new source").unwrap();
     let revision = db.revision().unwrap();
     let mut conflict = notes::preview(&old, &stem, &db, verified).unwrap();
-    assert_eq!(conflict.status(), Status::Conflict);
-    assert_eq!(conflict.note_id(), id);
+    assert_eq!(
+        (conflict.status(), conflict.note_id()),
+        (Status::Conflict, id)
+    );
     assert_eq!(conflict.markdown(), "new source");
     assert_eq!(db.note(conflict.note_id()).unwrap().markdown(), "new local");
     assert_eq!(
@@ -303,18 +298,13 @@ fn corrupt_or_linked_text_and_non_document_stems_are_never_read_as_other_works()
     let db = Database::open(&profile).unwrap();
     let old = source(tmp.path(), "notes", "ok");
     let path = old.join("notes/notes.md");
+    let bad_err = |s: &str| notes::preview(&old, s, &db, None).err();
     for stem in ["../notes", "notes.md", "media", &"A".repeat(64)] {
-        assert_eq!(
-            notes::preview(&old, stem, &db, None).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(bad_err(stem), Some(ImportError::InvalidSource));
     }
     for bad in [&b"a\0b"[..], b"a\xffb"] {
         fs::write(&path, bad).unwrap();
-        assert_eq!(
-            notes::preview(&old, "notes", &db, None).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(bad_err("notes"), Some(ImportError::InvalidSource));
     }
     fs::write(&path, "preserve").unwrap();
     fs::hard_link(&path, tmp.path().join("alias")).unwrap();

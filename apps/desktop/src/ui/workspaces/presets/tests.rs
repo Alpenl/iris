@@ -14,28 +14,22 @@ fn only_a_live_normal_window_with_an_identified_profile_may_use_presets() {
     ] {
         assert_eq!(active_scope(Mode::Normal, phase, profile, false), profile);
     }
-    for mode in [Mode::Private, Mode::Safe] {
-        assert_eq!(active_scope(mode, Phase::Playing, profile, false), None);
+    for (mode, phase, prof, choosing) in [
+        (Mode::Private, Phase::Playing, profile, false),
+        (Mode::Safe, Phase::Playing, profile, false),
+        (Mode::Normal, Phase::Closed, profile, false),
+        (Mode::Normal, Phase::Playing, profile, true),
+        (Mode::Normal, Phase::Playing, None, false),
+        (Mode::Normal, Phase::Playing, Some((0, 7)), false),
+        (Mode::Normal, Phase::Playing, Some((45, 0)), false),
+    ] {
+        assert_eq!(active_scope(mode, phase, prof, choosing), None);
     }
     #[cfg(feature = "devtools")]
     assert_eq!(
         active_scope(Mode::Probe, Phase::Playing, profile, false),
         None
     );
-    assert_eq!(
-        active_scope(Mode::Normal, Phase::Closed, profile, false),
-        None
-    );
-    assert_eq!(
-        active_scope(Mode::Normal, Phase::Playing, profile, true),
-        None
-    );
-    for absent in [None, Some((0, 7)), Some((45, 0))] {
-        assert_eq!(
-            active_scope(Mode::Normal, Phase::Playing, absent, false),
-            None
-        );
-    }
 }
 
 #[test]
@@ -251,24 +245,13 @@ fn a_personal_preset_cannot_name_a_plugin_theme_or_inject_colors() {
 fn preset_slot_label_matches_zh_and_en_for_all_slots() {
     let zh = Appearance::default();
     let en = Appearance::default().with_english(true);
-    assert_eq!(preset_slot_label(None, zh), ("默认", false));
-    assert_eq!(preset_slot_label(None, en), ("Default", false));
-    assert_eq!(preset_slot_label(Some(Slot::Browse), zh), ("浏览", true));
-    assert_eq!(preset_slot_label(Some(Slot::Browse), en), ("Browse", true));
-    assert_eq!(
-        preset_slot_label(Some(Slot::Compare), zh),
-        ("逐帧对照", true)
-    );
-    assert_eq!(
-        preset_slot_label(Some(Slot::Compare), en),
-        ("Compare frames", true)
-    );
-    assert_eq!(
-        preset_slot_label(Some(Slot::Personal), zh),
-        ("我的预设", true)
-    );
-    assert_eq!(
-        preset_slot_label(Some(Slot::Personal), en),
-        ("My preset", true)
-    );
+    for (slot, zh_label, en_label, active) in [
+        (None, "默认", "Default", false),
+        (Some(Slot::Browse), "浏览", "Browse", true),
+        (Some(Slot::Compare), "逐帧对照", "Compare frames", true),
+        (Some(Slot::Personal), "我的预设", "My preset", true),
+    ] {
+        assert_eq!(preset_slot_label(slot, zh), (zh_label, active));
+        assert_eq!(preset_slot_label(slot, en), (en_label, active));
+    }
 }

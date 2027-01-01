@@ -19,43 +19,42 @@ fn playing() -> (Player, LoadId, State) {
 fn five_stable_choices_emit_the_exact_playback_actions_in_two_languages() {
     let en = Appearance::default().with_english(true);
     let mut ids = std::collections::BTreeSet::new();
+    let all = DecodeChoice::ALL;
     for (choice, action, zh, english) in [
         (
-            DecodeChoice::ALL[0],
+            all[0],
             Action::Hwdec(Hwdec::AutoSafe),
             "硬件解码",
             "Hardware",
         ),
+        (all[1], Action::Hwdec(Hwdec::Off), "软件解码", "Software"),
         (
-            DecodeChoice::ALL[1],
-            Action::Hwdec(Hwdec::Off),
-            "软件解码",
-            "Software",
-        ),
-        (
-            DecodeChoice::ALL[2],
+            all[2],
             Action::Deinterlace(DeinterlaceMode::Auto),
             "去隔行",
             "Auto",
         ),
         (
-            DecodeChoice::ALL[3],
+            all[3],
             Action::Deinterlace(DeinterlaceMode::Yes),
             "开启",
             "On",
         ),
         (
-            DecodeChoice::ALL[4],
+            all[4],
             Action::Deinterlace(DeinterlaceMode::No),
             "关闭",
             "Off",
         ),
     ] {
         assert!(ids.insert(choice.id()));
-        assert_eq!(choice.action(), action);
-        assert_eq!(DecodeChoice::from_action(action), Some(choice));
-        assert!(choice.name(Appearance::default()).contains(zh));
-        assert!(choice.name(en).contains(english));
+        assert_eq!(
+            (choice.action(), DecodeChoice::from_action(action)),
+            (action, Some(choice))
+        );
+        assert!(
+            choice.name(Appearance::default()).contains(zh) && choice.name(en).contains(english)
+        );
     }
     assert_eq!(DecodeChoice::from_action(Action::Toggle), None);
 }
@@ -63,20 +62,20 @@ fn five_stable_choices_emit_the_exact_playback_actions_in_two_languages() {
 #[test]
 fn unknown_capabilities_disable_only_their_group_and_never_report_a_selection() {
     let (_, id, mut state) = playing();
-    let settings = Decoding::default();
-    let a = Appearance::default();
+    let (settings, a) = (Decoding::default(), Appearance::default());
     for decoding in [false, true] {
         state.hwdec = decoding.then_some(Hwdec::AutoSafe);
         state.deinterlace = (!decoding).then_some(DeinterlaceMode::Yes);
         for choice in DecodeChoice::ALL {
-            let control = settings.control(Some(id), state, choice, a);
-            let available = decoding == matches!(choice, DecodeChoice::Hardware(_));
-            assert_eq!(control.enabled(), available);
-            assert_eq!(control.selected.is_some(), available);
-            assert_eq!(control.reason().is_some(), !available);
+            let c = settings.control(Some(id), state, choice, a);
+            let ok = decoding == matches!(choice, DecodeChoice::Hardware(_));
+            assert_eq!(
+                (c.enabled(), c.selected.is_some(), c.reason().is_some()),
+                (ok, ok, !ok)
+            );
         }
     }
-    for invalid in [
+    for bad in [
         State {
             ended: true,
             ..state
@@ -91,7 +90,7 @@ fn unknown_capabilities_disable_only_their_group_and_never_report_a_selection() 
         },
     ] {
         for choice in DecodeChoice::ALL {
-            assert!(!settings.control(Some(id), invalid, choice, a).enabled());
+            assert!(!settings.control(Some(id), bad, choice, a).enabled());
         }
     }
     assert!(

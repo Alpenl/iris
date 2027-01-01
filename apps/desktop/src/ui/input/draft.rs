@@ -16,6 +16,22 @@ pub(crate) struct Draft {
     pub revision: u32,
 }
 
+fn snap_char_floor(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn snap_char_ceil(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 fn byte_at(text: &str, units: usize) -> usize {
     let mut remaining = units;
     for (index, ch) in text.char_indices() {
@@ -93,8 +109,13 @@ impl Draft {
     }
 
     pub fn units(&self, bytes: Range<usize>) -> Range<usize> {
-        let at = |i| self.text[..i].encode_utf16().count();
-        at(bytes.start)..at(bytes.end)
+        let at = |i| {
+            self.text[..snap_char_floor(&self.text, i)]
+                .encode_utf16()
+                .count()
+        };
+        let start = at(bytes.start);
+        start..at(bytes.end).max(start)
     }
 
     pub fn set_selection(&mut self, range: Range<usize>) {
@@ -121,11 +142,13 @@ impl Draft {
         composing: bool,
         selected: Option<Range<usize>>,
     ) {
-        let target = units
+        let raw = units
             .map(|r| self.bytes(r))
             .or_else(|| self.mark.clone())
             .unwrap_or_else(|| self.selection());
-        // Never execute a truncated paste as a command, timestamp or report.
+        let start = snap_char_floor(&self.text, raw.start);
+        let target = start..snap_char_ceil(&self.text, raw.end).max(start);
+        let tr = |en, zh, e| if en { e } else { zh };
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
             Purpose::PlaylistName { english } => (256, playlist_error(english)),
@@ -134,54 +157,55 @@ impl Draft {
             }
             Purpose::FeedDraft { english } => (
                 iris_app::feed::DRAFT_BYTES,
-                if english {
-                    "Use one line of up to 512 bytes."
-                } else {
-                    "请使用单行文字，最多 512 字节。"
-                },
+                tr(
+                    english,
+                    "请使用单行文字，最多 512 字节。",
+                    "Use one line of up to 512 bytes.",
+                ),
             ),
             Purpose::Source { english } => (
                 240,
-                if english {
-                    "Use one line of up to 240 bytes."
-                } else {
-                    "请使用单行地址，最多 240 字节。"
-                },
+                tr(
+                    english,
+                    "请使用单行地址，最多 240 字节。",
+                    "Use one line of up to 240 bytes.",
+                ),
             ),
             Purpose::Feedback { .. } | Purpose::Study => (
                 4 * FeedbackPreview::MAX_CHARS,
-                if matches!(self.purpose, Purpose::Feedback { english: true }) {
-                    "Enter a single line of up to 4,000 characters."
-                } else {
-                    "请使用单行文字，最多 4,000 字"
-                },
+                tr(
+                    matches!(self.purpose, Purpose::Feedback { english: true }),
+                    "请使用单行文字，最多 4,000 字",
+                    "Enter a single line of up to 4,000 characters.",
+                ),
             ),
         };
-        if text.len() > limit - (self.text.len() - target.len())
+        if self
+            .text
+            .len()
+            .saturating_sub(target.len())
+            .saturating_add(text.len())
+            > limit
             || iris_base::text::has_control_or_bidi(text)
             || text.contains(['\u{2028}', '\u{2029}'])
         {
             self.error = Some(error);
             return;
         }
-        // Reject a credential-bearing paste before it reaches the visible
-        // value, clipboard selection, IME context or accessibility tree.
         if let Purpose::Source { english } = self.purpose
             && text.contains(['@', '?', '#'])
         {
-            self.error = Some(if english {
-                "An address cannot contain an account, a query or a fragment."
-            } else {
-                "地址不能包含账号、查询参数或片段。"
-            });
+            self.error = Some(tr(
+                english,
+                "地址不能包含账号、查询参数或片段。",
+                "An address cannot contain an account, a query or a fragment.",
+            ));
             return;
         }
         if matches!(
             self.purpose,
             Purpose::Feedback { .. } | Purpose::Study | Purpose::FeedDraft { .. }
         ) {
-            // A replacement can join graphemes on either side. Validate the
-            // complete result before changing the draft, selection or IME mark.
             let mut next = self.text.clone();
             next.replace_range(target.clone(), text);
             if next.chars().nth(FeedbackPreview::MAX_CHARS).is_some() {
@@ -189,16 +213,15 @@ impl Draft {
                 return;
             }
             if next.graphemes(true).any(|g| g.len() > usize::from(u8::MAX)) {
-                self.error = Some(
-                    if matches!(
-                        self.purpose,
-                        Purpose::Feedback { english: true } | Purpose::FeedDraft { english: true }
-                    ) {
-                        "A combined character is too long. Simplify it and try again."
-                    } else {
-                        "单个组合字符过长，请简化后重试"
-                    },
+                let en = matches!(
+                    self.purpose,
+                    Purpose::Feedback { english: true } | Purpose::FeedDraft { english: true }
                 );
+                self.error = Some(tr(
+                    en,
+                    "单个组合字符过长，请简化后重试",
+                    "A combined character is too long. Simplify it and try again.",
+                ));
                 return;
             }
         }
@@ -207,14 +230,13 @@ impl Draft {
             self.revision = self.revision.wrapping_add(1);
         }
         self.error = None;
-        let start = target.start;
         let end = start + text.len();
         self.text.replace_range(target, text);
         self.mark = (composing && !text.is_empty()).then_some(start..end);
         self.set_selection(match selected {
-            Some(range) => {
-                let a = start + byte_at(text, range.start);
-                a..(start + byte_at(text, range.end)).max(a)
+            Some(r) => {
+                let a = start + byte_at(text, r.start);
+                a..(start + byte_at(text, r.end)).max(a)
             }
             None => end..end,
         });
@@ -495,5 +517,22 @@ mod tests {
         input.edit(None, "0", false, None);
         assert!(input.error.is_none());
         assert_eq!(input.text, "10");
+    }
+
+    #[test]
+    fn units_and_edit_never_underflow_or_split_utf8_boundaries() {
+        let mut draft = Draft {
+            text: "x".repeat(80),
+            ..Draft::default()
+        };
+        // Pre-populated draft larger than Purpose::Time's 64-byte limit must reject cleanly without underflow.
+        draft.edit(None, "1", false, None);
+        assert!(draft.error.is_some());
+        assert_eq!(draft.text.len(), 80);
+
+        let mut utf8 = Draft::default();
+        utf8.edit(None, "中🙂文", false, None);
+        assert_eq!(utf8.units(1..999), 0..4);
+        assert_eq!(utf8.units(Range { start: 8, end: 2 }), 3..3);
     }
 }

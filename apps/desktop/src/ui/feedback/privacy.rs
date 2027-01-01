@@ -62,7 +62,7 @@ pub(super) fn change_recording(
     enabled: bool,
     a: Appearance,
 ) -> &'static str {
-    if local_status(mode, diagnostics).is_none_or(|current| current.recording == enabled) {
+    if local_status(mode, diagnostics).is_none_or(|c| c.recording == enabled) {
         return a.label(
             "本窗口的诊断状态已变化，请重新查看。",
             "Diagnostics changed in this window. Review the current state.",
@@ -83,20 +83,21 @@ pub(super) fn change_recording(
 }
 
 pub(super) fn recording_note(recording: Option<bool>, a: Appearance) -> &'static str {
-    match recording {
-        Some(true) => a.label(
+    let (zh, en) = match recording {
+        Some(true) => (
             "本窗口正在记录错误计数，关闭窗口后清除。",
             "This window counts errors. Closing the window clears them.",
         ),
-        Some(false) => a.label(
+        Some(false) => (
             "本窗口的错误计数已暂停，关闭窗口后清除。",
             "Error counting is paused. Closing this window clears the counts.",
         ),
-        None => a.label(
+        None => (
             "本窗口不记录错误计数，也不会附加会话记录。",
             "This window keeps no error counts and attaches no session history.",
         ),
-    }
+    };
+    a.label(zh, en)
 }
 
 pub(super) fn services(mode: Mode, diagnostics: &Diagnostics) -> [Status; 2] {
@@ -238,14 +239,10 @@ mod tests {
         let mut d = Diagnostics::new(Scope::Normal);
         d.record_error(Fault::Audio);
         let details = document(services(Mode::Normal, &d), a);
-        for part in [
-            "off by default",
-            "No recipient",
-            "Nothing is sent",
-            "player open 1",
-            "Private windows",
-            "Safe mode",
-        ] {
+        for part in
+            "off by default|No recipient|Nothing is sent|player open 1|Private windows|Safe mode"
+                .split('|')
+        {
             assert!(details.contains(part), "{part}");
         }
         assert!(!details.contains("audio"));
@@ -263,18 +260,7 @@ mod tests {
         let mut d = Diagnostics::new(Scope::Normal);
         d.record_error(Fault::Audio);
         let help = document(services(Mode::Normal, &d), Appearance::default());
-        for part in [
-            "各自默认关闭",
-            "没有接收方",
-            "服务端无留存",
-            "字段示例",
-            "版本",
-            "平台",
-            "功能计数",
-            "性能区间",
-            "player open 1",
-            "不会补报",
-        ] {
+        for part in "各自默认关闭|没有接收方|服务端无留存|字段示例|版本|平台|功能计数|性能区间|player open 1|不会补报".split('|') {
             assert!(help.contains(part), "{part}");
         }
         assert!(!help.contains("audio") && !help.contains("天"));

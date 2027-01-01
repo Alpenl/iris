@@ -33,8 +33,7 @@ fn color(frame: &Frame) -> [u8; 4] {
             height,
             bgra,
         } => {
-            assert_eq!((*width, *height), (80, 48));
-            assert_eq!(bgra.len(), 80 * 48 * 4);
+            assert_eq!((*width, *height, bgra.len()), (80, 48, 80 * 48 * 4));
             let center = 4 * (80 * 24 + 40);
             bgra[center..center + 4].try_into().unwrap()
         }
@@ -50,12 +49,9 @@ fn wait_for(
 ) -> Update {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for observed media state"
-        );
-        wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap();
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for observed media state");
+        wake.recv_timeout(rem).unwrap();
         if let Some(result) = player.take() {
             let update = result.expect("video decoded");
             if check(&update) {
@@ -65,10 +61,9 @@ fn wait_for(
     }
 }
 
-#[test]
-fn pixels_and_transport_are_observed_on_the_real_backend() {
-    let dir = clip();
-    let path = dir.path().join("红 蓝;#1.y4m");
+fn start_player(
+    path: std::path::PathBuf,
+) -> (Session, iris_core::LoadId, Playback, mpsc::Receiver<()>) {
     let mut session = Session::default();
     let id = session.begin().unwrap();
     let (notify, wake) = mpsc::sync_channel(1);
@@ -76,14 +71,20 @@ fn pixels_and_transport_are_observed_on_the_real_backend() {
         let _ = notify.try_send(());
     })
     .unwrap();
-    let first = wait_for(&player, &wake, |update| {
-        update.frame.as_ref().is_some_and(|f| {
+    (session, id, player, wake)
+}
+
+#[test]
+fn pixels_and_transport_are_observed_on_the_real_backend() {
+    let dir = clip();
+    let (mut session, id, player, wake) = start_player(dir.path().join("红 蓝;#1.y4m"));
+    let first = wait_for(&player, &wake, |u| {
+        u.frame.as_ref().is_some_and(|f| {
             let [b, g, r, a] = color(f);
             r > 205 && g < 50 && b < 50 && a == 255
         })
     });
-    assert_eq!(first.id, id);
-    assert_eq!(first.state.volume, 0);
+    assert_eq!((first.id, first.state.volume), (id, 0));
     let running = wait_for(&player, &wake, |u| {
         !u.state.paused && u.state.position > Duration::from_millis(100)
     });
@@ -138,12 +139,7 @@ fn bad_input_and_immediate_close_release_the_worker() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("invalid.mp4");
     std::fs::write(&path, b"not a media stream").unwrap();
-    let id = Session::default().begin().unwrap();
-    let (notify, wake) = mpsc::sync_channel(1);
-    let player = Playback::start(id, path.clone(), 0, move || {
-        let _ = notify.try_send(());
-    })
-    .unwrap();
+    let (_, id, player, wake) = start_player(path.clone());
     wake.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(player.take(), Some(Err(iris_media::Error::Open))));
     player.shutdown().unwrap();
@@ -161,12 +157,7 @@ fn local_playlists_cannot_open_other_inputs_implicitly() {
     let dir = clip();
     let path = dir.path().join("other.m3u");
     std::fs::write(&path, "#EXTM3U\n红 蓝;#1.y4m\n").unwrap();
-    let id = Session::default().begin().unwrap();
-    let (notify, wake) = mpsc::sync_channel(1);
-    let player = Playback::start(id, path, 0, move || {
-        let _ = notify.try_send(());
-    })
-    .unwrap();
+    let (_, _, player, wake) = start_player(path);
     wake.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(player.take(), Some(Err(iris_media::Error::Open))));
     player.shutdown().unwrap();
@@ -175,13 +166,7 @@ fn local_playlists_cannot_open_other_inputs_implicitly() {
 #[test]
 fn restoring_a_hidden_surface_repaints_a_paused_seek() {
     let dir = clip();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (notify, wake) = mpsc::sync_channel(1);
-    let player = Playback::start(id, dir.path().join("红 蓝;#1.y4m"), 0, move || {
-        let _ = notify.try_send(());
-    })
-    .unwrap();
+    let (mut session, id, player, wake) = start_player(dir.path().join("红 蓝;#1.y4m"));
     let red = wait_for(&player, &wake, |u| {
         u.frame.as_ref().is_some_and(|f| color(f)[2] > 205)
     });
@@ -190,7 +175,6 @@ fn restoring_a_hidden_surface_repaints_a_paused_seek() {
     send(Action::Toggle);
     wait_for(&player, &wake, |u| u.state.paused);
     player.set_visible(false);
-    // The volume observation is a barrier after all earlier in-flight frames.
     send(Action::Volume(17));
     wait_for(&player, &wake, |u| u.state.volume == 17);
     send(Action::Seek(Duration::from_secs(3)));
@@ -202,8 +186,7 @@ fn restoring_a_hidden_surface_repaints_a_paused_seek() {
     let blue = wait_for(&player, &wake, |u| {
         u.frame.as_ref().is_some_and(|f| color(f)[0] > 205)
     });
-    assert!(blue.state.paused);
-    assert_eq!(blue.state.volume, 17);
+    assert!(blue.state.paused && blue.state.volume == 17);
     player.shutdown().unwrap();
     dir.close().unwrap();
 }

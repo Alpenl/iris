@@ -193,6 +193,23 @@ fn malformed_or_over_budget_responses_are_not_partial_successes() {
     assert!(matches!(parse(&dir, &overflow), Err(Error::Limit)));
 }
 
+#[test]
+fn webdav_rejects_rfc3986_scheme_prefixed_relative_hrefs_while_preserving_encoded_colons() {
+    let dir = folder();
+    let xml = [
+        row("javascript:alert(1)", ""),
+        row("file:secret.mp4", ""),
+        row("https:evil.example/video.mp4", ""),
+        row("urn:uuid:1234", ""),
+        row("/dav/clip%3A01.mp4", ""),
+        row("clip%3A02.mp4", ""),
+    ]
+    .concat();
+    let items = parse(&dir, &xml).unwrap();
+    let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["clip:01.mp4", "clip:02.mp4"]);
+}
+
 fn loopback_folder_and_scope(addr: std::net::SocketAddr) -> (Folder, NetworkScope) {
     let url = format!("http://{addr}/dav/");
     let dir = Folder::review(ProfileMode::Normal, &url).unwrap();

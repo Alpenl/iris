@@ -139,20 +139,24 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
 /// Surface exactly the reviewed selectors, including explicit empty defaults.
 /// A declaration describes a request. The CLI never opens a selected resource.
 pub(super) fn mark_viewer(report: &mut Value, wire: &Value) {
-    if let Some(viewer) = wire.get("viewer") {
-        report["experimental"] = serde_json::json!(true);
-        report["viewer"] = viewer.clone();
-        report["minimum_api"] = wire["api_version"].clone();
-        report["permissions"] = wire["permissions"].clone();
-        report["verification"] = serde_json::json!("UNVERIFIED");
-        report["publishable"] = serde_json::json!(false);
-        report["runtime_executed"] = serde_json::json!(false);
-        report["grants"] = serde_json::json!([]);
+    if let Some(viewer) = wire.get("viewer")
+        && let Some(obj) = report.as_object_mut()
+    {
+        for (k, v) in [
+            ("experimental", serde_json::json!(true)),
+            ("viewer", viewer.clone()),
+            ("minimum_api", wire["api_version"].clone()),
+            ("permissions", wire["permissions"].clone()),
+            ("verification", serde_json::json!("UNVERIFIED")),
+            ("publishable", serde_json::json!(false)),
+            ("runtime_executed", serde_json::json!(false)),
+            ("grants", serde_json::json!([])),
+        ] {
+            obj.insert(k.to_owned(), v);
+        }
     }
 }
 
-/// The terminal preview / sandboxed runner only consumes documents that passed
-/// the regular validators. Do not independently resolve or parse displayed assets.
 #[derive(Default)]
 pub(super) struct Display {
     pub main: Option<Value>,
@@ -247,12 +251,12 @@ impl<'a> Project<'a> {
 
     fn svg(&mut self, path: &str, field: &str) -> Result<(), Diagnostic> {
         let bytes = self.read(path, field, MAX_SVG_BYTES)?;
-        validate_safe_svg(&bytes).map_err(|reason| {
+        validate_safe_svg(&bytes).map_err(|r| {
             Diagnostic::new(
                 path,
                 field,
                 "IRIS-PLUGIN-004",
-                reason,
+                r,
                 "Use a supported static SVG.",
             )
         })
@@ -274,18 +278,11 @@ impl<'a> Project<'a> {
                     }
                     self.svg(path, "asset")?;
                 }
-                for child in obj.values() {
-                    self.svg_nodes(child, available)?;
-                }
+                obj.values().try_for_each(|c| self.svg_nodes(c, available))
             }
-            Value::Array(items) => {
-                for child in items {
-                    self.svg_nodes(child, available)?;
-                }
-            }
-            _ => (),
+            Value::Array(items) => items.iter().try_for_each(|c| self.svg_nodes(c, available)),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn view(
@@ -301,17 +298,15 @@ impl<'a> Project<'a> {
         self.svg_nodes(&wire, context.available_assets.get_or_insert_default())?;
         let scope = doc
             .validate_for_api(file, context, manifest.api_version.as_deref())
-            .map_err(|issues| {
-                let Some(first) = issues.first() else {
-                    return contract("view", "invalid workbench view");
-                };
-                Diagnostic::new(
+            .map_err(|issues| match issues.first() {
+                None => contract("view", "invalid workbench view"),
+                Some(first) => Diagnostic::new(
                     file,
                     &first.path,
                     first.code,
                     "invalid control, reference or API requirement",
                     "Check the ID, role, label, action and translations at this field.",
-                )
+                ),
             })?;
         if scope.has_content_panel && !manifest.has_content_api() {
             return Err(Diagnostic::new(
@@ -336,10 +331,7 @@ impl<'a> Project<'a> {
             )
         })?;
         if let Some(display) = self.display.as_deref_mut()
-            && manifest
-                .workbench
-                .as_ref()
-                .is_some_and(|workbench| workbench.view == file)
+            && manifest.workbench.as_ref().is_some_and(|w| w.view == file)
         {
             display.main = Some(wire);
             display.checked.push((file.into(), data.into_owned()));
@@ -354,14 +346,13 @@ impl<'a> Project<'a> {
             ..Default::default()
         };
         let mut components = ComponentContract::default();
-        let mut fonts = BTreeSet::new();
-        if let Some(theme) = &manifest.theme {
-            fonts.extend(theme.fonts.values());
-        }
-        if let Some(spec) = &manifest.workbench {
-            fonts.extend(spec.fonts.values());
-        }
-        for path in fonts {
+        let mut fonts: BTreeSet<_> = manifest
+            .theme
+            .iter()
+            .flat_map(|t| t.fonts.values())
+            .chain(manifest.workbench.iter().flat_map(|w| w.fonts.values()))
+            .collect();
+        for path in std::mem::take(&mut fonts) {
             let data = self.read(path, "fonts", MAX_FONT_BYTES)?;
             validate_sfnt_font(&data).map_err(|reason| {
                 Diagnostic::new(
@@ -374,10 +365,8 @@ impl<'a> Project<'a> {
             })?;
         }
         if let Some(workbench) = &manifest.workbench {
-            if !workbench.icons.is_empty() {
-                for path in workbench.icons.values().collect::<BTreeSet<_>>() {
-                    self.svg(path, "workbench.icons")?;
-                }
+            for path in workbench.icons.values().collect::<BTreeSet<_>>() {
+                self.svg(path, "workbench.icons")?;
             }
             ctx.auxiliary_ids = workbench.auxiliary_id_set();
             self.view(&workbench.view, &mut ctx, manifest, &mut components)?;
@@ -400,7 +389,7 @@ pub(super) fn inspect(
     data: &[u8],
     mode: Mode,
 ) -> Result<(&'static str, Value), Diagnostic> {
-    inspect_with_display(root, data, mode, None)
+    inspect_source(Root::Directory(root), data, mode, None)
 }
 
 pub(super) fn inspect_with_display(
@@ -422,9 +411,6 @@ pub(super) fn inspect_archive(
     inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|(_, wire)| wire)
 }
 
-// Only on a failed exact decode, distinguish a recognized but omitted
-// declaration from a typo. Derive the field from the installed API, so an
-// ordinary empty permissions list is never mistaken for an omitted key.
 fn omitted_field<'a>(data: &[u8], wire: &'a Value) -> Option<&'a str> {
     let manifest: Manifest = serde_json::from_slice(data).ok()?;
     let normalized = serde_json::to_value(manifest).ok()?;
@@ -446,8 +432,6 @@ fn inspect_source(
     {
         return Ok((samples::workspace(data, &wire)?, wire));
     }
-    // Lint permits drafts with empty root collections. Check, pack and ZIP
-    // readback must retain every key, just like SDK validate-manifest.
     let draft = (mode == Mode::Lint).then(|| {
         let mut draft = wire.clone();
         if let Some(root) = draft.as_object_mut() {
@@ -478,8 +462,7 @@ fn inspect_source(
     if display.is_some() && manifest.entry.as_deref() == Some(WASM_ENTRY) {
         return Err(preview_entry());
     }
-    let has_wasm = root.has_file(WASM_ENTRY)?;
-    let has_script = root.has_file(SCRIPT_ENTRY)?;
+    let (has_wasm, has_script) = (root.has_file(WASM_ENTRY)?, root.has_file(SCRIPT_ENTRY)?);
     if has_wasm && has_script {
         return Err(contract(
             "entry",

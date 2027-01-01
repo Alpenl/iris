@@ -32,14 +32,10 @@ struct Place {
 
 fn frame([x, y, w, h]: [f32; 4]) -> io::Result<Rect> {
     let normal = Rect::new(x, y, w, h);
-    if normal.valid() {
-        Ok(normal)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid saved window bounds",
-        ))
-    }
+    normal
+        .valid()
+        .then_some(normal)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid saved window bounds"))
 }
 
 impl TryFrom<Place> for Saved {
@@ -65,8 +61,10 @@ impl From<Saved> for Place {
 
 impl Snapshot {
     fn windows(self) -> io::Result<(Saved, Option<Saved>)> {
-        let notes = self.notes.map(Saved::try_from).transpose()?;
-        Ok((Saved::try_from(self)?, notes))
+        Ok((
+            Saved::try_from(self)?,
+            self.notes.map(Saved::try_from).transpose()?,
+        ))
     }
 
     fn new(player: Saved, notes: Option<Saved>) -> Self {
@@ -79,24 +77,25 @@ impl Snapshot {
 
 impl TryFrom<Snapshot> for Saved {
     type Error = io::Error;
-    fn try_from(record: Snapshot) -> io::Result<Self> {
-        let normal = frame(record.normal)?;
-        if record.fullscreen && record.maximized {
+    fn try_from(r: Snapshot) -> io::Result<Self> {
+        let normal = frame(r.normal)?;
+        if r.fullscreen && r.maximized {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid saved window bounds",
             ));
         }
+        let mode = if r.fullscreen {
+            Mode::Fullscreen
+        } else if r.maximized {
+            Mode::Maximized
+        } else {
+            Mode::Windowed
+        };
         Ok(Self {
             normal,
-            display: record.display,
-            mode: if record.fullscreen {
-                Mode::Fullscreen
-            } else if record.maximized {
-                Mode::Maximized
-            } else {
-                Mode::Windowed
-            },
+            display: r.display,
+            mode,
         })
     }
 }
@@ -327,27 +326,31 @@ mod tests {
     use super::*;
     use iris_data::config::Change;
 
+    fn saved(x: f32, y: f32, w: f32, h: f32, display: Option<DisplayKey>, mode: Mode) -> Saved {
+        Saved {
+            normal: Rect::new(x, y, w, h),
+            display,
+            mode,
+        }
+    }
+
+    fn normal_profile() -> (tempfile::TempDir, Profile) {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
+        (root, profile)
+    }
+
     #[test]
     fn only_the_last_active_window_publishes_and_shutdown_cannot_steal_ownership() {
         fn transferable<T: Send + 'static>() {}
         transferable::<LayoutState>();
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
+        let (_root, profile) = normal_profile();
         let mut config = Config::open(&profile).unwrap();
         let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
         let mut state = layout.state();
-        let a = WindowId::from(1u64);
-        let b = WindowId::from(2u64);
-        let first = Saved {
-            normal: Rect::new(24., 32., 1024., 576.),
-            display: None,
-            mode: Mode::Windowed,
-        };
-        let last = Saved {
-            normal: Rect::new(-1230., 40., 980., 630.),
-            display: Some([1; 16]),
-            mode: Mode::Fullscreen,
-        };
+        let (a, b) = (WindowId::from(1u64), WindowId::from(2u64));
+        let first = saved(24., 32., 1024., 576., None, Mode::Windowed);
+        let last = saved(-1230., 40., 980., 630., Some([1; 16]), Mode::Fullscreen);
         state.activate(a);
         state.remember(a, first);
         state.activate(b);
@@ -355,7 +358,6 @@ mod tests {
         state.freeze();
         state.activate(a);
         state.remember(a, first);
-        // A close or delayed resize on the selected window cannot move it either.
         state.remember(b, first);
         config
             .commit(config.revision(), &[Change::SeekStep(10.)])
@@ -368,20 +370,19 @@ mod tests {
 
     #[test]
     fn restricted_mode_cannot_restore_or_write_even_if_given_an_open_normal_profile() {
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
+        let (_root, profile) = normal_profile();
         let mut config = Config::open(&profile).unwrap();
-        for mode in [
+        let modes: &[startup::Mode] = &[
             startup::Mode::Safe,
             #[cfg(feature = "devtools")]
             startup::Mode::Private,
             #[cfg(feature = "devtools")]
             startup::Mode::Probe,
-        ] {
+        ];
+        for &mode in modes {
             let layout = Layout::open(mode, &profile, &config, true).unwrap();
             let state = layout.state();
-            assert!(!state.writable);
-            assert!(state.original.is_none());
+            assert!(!state.writable && state.original.is_none());
             layout.finish(Some(&profile), Some(&mut config)).unwrap();
             assert_eq!(config.preferences().always_on_top_mode, "never");
         }
@@ -389,10 +390,7 @@ mod tests {
 
     #[test]
     fn later_profile_cannot_publish_an_earlier_windows_preferences() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let first = Profile::open(a.path(), iris_data::ProfileMode::Normal).unwrap();
-        let second = Profile::open(b.path(), iris_data::ProfileMode::Normal).unwrap();
+        let ((_a, first), (_b, second)) = (normal_profile(), normal_profile());
         let mut config = Config::open(&first).unwrap();
         let layout = Layout::open(startup::Mode::Normal, &first, &config, false).unwrap();
         assert_eq!(
@@ -407,8 +405,7 @@ mod tests {
 
     #[test]
     fn disabling_restore_at_open_or_shutdown_keeps_the_device_file_untouched() {
-        let parent = tempfile::tempdir().unwrap();
-        let profile = Profile::open(parent.path(), iris_data::ProfileMode::Normal).unwrap();
+        let (_parent, profile) = normal_profile();
         let mut config = Config::open(&profile).unwrap();
         for enabled in [false, true] {
             let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
@@ -416,14 +413,7 @@ mod tests {
             assert_ne!(state.writable, enabled);
             let id = WindowId::from(1u64);
             state.activate(id);
-            state.remember(
-                id,
-                Saved {
-                    normal: Rect::new(42., 38., 1080., 624.),
-                    display: None,
-                    mode: Mode::Maximized,
-                },
-            );
+            state.remember(id, saved(42., 38., 1080., 624., None, Mode::Maximized));
             config
                 .commit(config.revision(), &[Change::RememberWindowSize(enabled)])
                 .unwrap();
@@ -455,8 +445,7 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
-        let parent = tempfile::tempdir().unwrap();
-        let profile = Profile::open(parent.path(), iris_data::ProfileMode::Normal).unwrap();
+        let (_parent, profile) = normal_profile();
         let mut config = Config::open(&profile).unwrap();
         let mut store = DeviceFile::layout(&profile).unwrap();
         assert!(store.read::<Snapshot>().unwrap().is_none());
@@ -472,14 +461,7 @@ mod tests {
         assert!(!state.writable && layout.store.is_none());
         let id = WindowId::from(1u64);
         state.activate(id);
-        state.remember(
-            id,
-            Saved {
-                normal: Rect::new(24., 32., 1024., 576.),
-                display: None,
-                mode: Mode::Windowed,
-            },
-        );
+        state.remember(id, saved(24., 32., 1024., 576., None, Mode::Windowed));
         layout.finish(Some(&profile), Some(&mut config)).unwrap();
         assert_eq!(
             DeviceFile::layout(&profile)
@@ -492,14 +474,9 @@ mod tests {
 
     #[test]
     fn the_notes_keep_their_place_beside_that_of_the_player() {
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
+        let (_root, profile) = normal_profile();
         let mut config = Config::open(&profile).unwrap();
-        let at = |x| Saved {
-            normal: Rect::new(x, 32., 1024., 576.),
-            display: Some([3; 16]),
-            mode: Mode::Windowed,
-        };
+        let at = |x| saved(x, 32., 1024., 576., Some([3; 16]), Mode::Windowed);
         let id = WindowId::from(1u64);
         let mut run = |player: Option<Saved>, notes: Option<Saved>| {
             let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();

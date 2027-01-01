@@ -91,15 +91,15 @@ fn tr<'a>(english: bool, zh: &'a str, en: &'a str) -> &'a str {
     if english { en } else { zh }
 }
 
+fn english_pref(cx: &App) -> bool {
+    preferences::resolved_english(&cx.global::<Windows>().preferences.language)
+}
+
 fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    let (bytes, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = bytes
-                .get(i + 1..i + 3)
-                .and_then(|s| std::str::from_utf8(s).ok())?;
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -111,15 +111,14 @@ fn percent_decode(input: &str) -> Option<String> {
 }
 
 fn local_uri_missing(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-        path_part.starts_with('/')
-            && percent_decode(path_part).is_some_and(|decoded| {
-                Path::new(&decoded).is_absolute() && !Path::new(&decoded).exists()
-            })
-    } else {
-        trimmed.starts_with('/') && Path::new(trimmed).is_absolute() && !Path::new(trimmed).exists()
+    let missing =
+        |p: &str| p.starts_with('/') && Path::new(p).is_absolute() && !Path::new(p).exists();
+    match raw.trim().strip_prefix("file://") {
+        Some(rest) => {
+            let p = rest.strip_prefix("localhost").unwrap_or(rest);
+            p.starts_with('/') && percent_decode(p).is_some_and(|d| missing(&d))
+        }
+        None => missing(raw.trim()),
     }
 }
 
@@ -148,6 +147,10 @@ fn scheme_label(scheme: Scheme) -> &'static str {
 
 fn content_from_id(id: &str) -> Option<Content> {
     Content::ALL.into_iter().find(|&c| content_id(c) == id)
+}
+
+fn scope_changed(id: &str) -> bool {
+    content_from_id(id).is_some()
 }
 
 fn group_labels(group: Group) -> (&'static str, &'static str) {
@@ -235,34 +238,26 @@ pub(super) fn find_target_window(
     owner: &WeakEntity<Desktop>,
     cx: &App,
 ) -> Option<WindowHandle<Desktop>> {
-    let owners = &cx.global::<Windows>().owners;
-    let owner_id = owner.entity_id();
-    let matching_owner = cx
+    let (owners, owner_id) = (&cx.global::<Windows>().owners, owner.entity_id());
+    let hit = cx
         .windows()
         .into_iter()
         .filter_map(|h| h.downcast::<Desktop>())
-        .find(|handle| {
+        .find(|h| {
             owners
-                .get(&handle.window_id())
+                .get(&h.window_id())
                 .is_some_and(|e| e.entity_id() == owner_id)
-                && handle
-                    .read(cx)
+                && h.read(cx)
                     .is_ok_and(|v| v.mode == mode && v.player.phase() != Phase::Closed)
         });
-    matching_owner.or_else(|| {
-        if mode != startup::Mode::Normal {
-            return None;
-        }
-        cx.windows()
-            .into_iter()
-            .filter_map(|h| h.downcast::<Desktop>())
-            .find(|handle| {
-                handle.read(cx).is_ok_and(|v| {
-                    v.mode == startup::Mode::Normal
-                        && v.reference.is_none()
-                        && v.player.phase() != Phase::Closed
-                })
+    hit.or_else(|| {
+        (mode == startup::Mode::Normal).then(|| {
+            Windows::preferred_desktop(cx, |v| {
+                v.mode == startup::Mode::Normal
+                    && v.reference.is_none()
+                    && v.player.phase() != Phase::Closed
             })
+        })?
     })
 }
 
@@ -270,26 +265,27 @@ fn build_gesture_rows(target: Option<&Desktop>) -> Vec<GestureRow> {
     let map = target.map(|v| &v.keymap);
     let mut rows = Vec::new();
     for content in [Content::Video, Content::Image] {
-        for &gesture in Gesture::ALL {
-            let choices = gesture.choices(content);
+        for &g in Gesture::ALL {
+            let choices = g.choices(content);
             if choices.is_empty() {
                 continue;
             }
-            let current = map
-                .and_then(|m| m.gesture(content, gesture))
-                .map_or("", GestureAction::id);
-            let mut options = vec![("".to_owned(), "无".to_owned(), "None".to_owned())];
+            let value = map
+                .and_then(|m| m.gesture(content, g))
+                .map_or("", GestureAction::id)
+                .to_owned();
+            let mut options = vec![(String::new(), "无".into(), "None".into())];
             options.extend(
                 choices
                     .iter()
-                    .map(|a| (a.id().to_owned(), a.zh().to_owned(), a.en().to_owned())),
+                    .map(|a| (a.id().into(), a.zh().into(), a.en().into())),
             );
             rows.push(GestureRow {
-                content: content_id(content).to_owned(),
-                slot: gesture.id().to_owned(),
-                label_zh: gesture.zh().to_owned(),
-                label_en: gesture.en().to_owned(),
-                value: current.to_owned(),
+                content: content_id(content).into(),
+                slot: g.id().into(),
+                label_zh: g.zh().into(),
+                label_en: g.en().into(),
+                value,
                 options,
             });
         }
@@ -298,56 +294,48 @@ fn build_gesture_rows(target: Option<&Desktop>) -> Vec<GestureRow> {
 }
 
 fn build_shortcuts_snapshot(target: Option<&Desktop>, bridge: &BridgeState) -> ShortcutsSnapshot {
-    let scope = bridge.shortcut_scope;
-    let map = target.map(|v| &v.keymap);
+    let (scope, map) = (bridge.shortcut_scope, target.map(|v| &v.keymap));
     let scheme = map.map_or(Scheme::Iris, |m| m.scheme()).id().to_owned();
     let schemes = Scheme::ALL
         .into_iter()
         .map(|s| {
-            let name = scheme_label(s);
-            (s.id().to_owned(), name.to_owned(), name.to_owned())
+            let n = scheme_label(s);
+            (s.id().into(), n.into(), n.into())
         })
         .collect();
     let scopes = Content::ALL
         .into_iter()
         .map(|c| {
             let (id, zh, en) = content_meta(c);
-            (id.to_owned(), zh.to_owned(), en.to_owned())
+            (id.into(), zh.into(), en.into())
         })
         .collect();
-    let mut modified_count = 0usize;
-    let mut rows = Vec::new();
-    for &cmd in Command::ALL {
-        if !cmd.applies(scope) {
-            continue;
-        }
+    let (mut modified_count, mut rows) = (0usize, Vec::new());
+    for &cmd in Command::ALL.iter().filter(|c| c.applies(scope)) {
         let customized = map.is_some_and(|m| m.customized(cmd, scope));
-        if customized {
-            modified_count += 1;
-        }
-        let (group_zh, group_en) = group_labels(cmd.group());
-        let keys = map.map(|m| m.keys(cmd, scope)).unwrap_or_default();
+        modified_count += usize::from(customized);
+        let (gzh, gen_l) = group_labels(cmd.group());
         rows.push(ShortcutRow {
-            id: cmd.id().to_owned(),
-            group_zh: group_zh.to_owned(),
-            group_en: group_en.to_owned(),
-            label_zh: cmd.zh().to_owned(),
-            label_en: cmd.en().to_owned(),
-            keys,
+            id: cmd.id().into(),
+            group_zh: gzh.into(),
+            group_en: gen_l.into(),
+            label_zh: cmd.zh().into(),
+            label_en: cmd.en().into(),
+            keys: map.map(|m| m.keys(cmd, scope)).unwrap_or_default(),
             customized,
         });
     }
     let conflict = bridge
         .pending_conflict
         .as_ref()
-        .map(|(_, cmd, key, _, displaced)| ShortcutConflict {
-            target_id: cmd.id().to_owned(),
+        .map(|(_, cmd, key, _, d)| ShortcutConflict {
+            target_id: cmd.id().into(),
             conflict_key: key.clone(),
-            displaced_label: displaced.clone(),
+            displaced_label: d.clone(),
         });
     ShortcutsSnapshot {
         scheme,
-        scope: content_id(scope).to_owned(),
+        scope: content_id(scope).into(),
         schemes,
         scopes,
         modified_count,
@@ -371,46 +359,44 @@ fn build_plugins_snapshot(
             ..Default::default()
         };
     };
-    let window_mode = view.plugins_profile_mode();
+    let wmode = view.plugins_profile_mode();
     let center = view.plugin_center.read(cx);
-    let plugins_list = center
-        .summaries(window_mode, english)
+    let sep = tr(english, "、", ", ");
+    let plugins = center
+        .summaries(wmode, english)
         .into_iter()
         .map(|p| PluginEntry {
             name: p.id.clone(),
             id: p.id,
             version: p.version.unwrap_or_else(|| "0.0.x".into()),
             enabled: p.enabled,
-            summary: p.tags.join(if english { ", " } else { "、" }),
-            status_label: Some(p.status_label.to_owned()),
+            summary: p.tags.join(sep),
+            status_label: Some(p.status_label.into()),
             is_error: p.is_error,
             can_uninstall: p.can_uninstall,
             permissions: p
                 .permissions
                 .into_iter()
-                .map(|perm| PluginPermission {
-                    capability: perm.capability_id.to_owned(),
-                    label_zh: perm.label_zh.to_owned(),
-                    label_en: perm.label_en.to_owned(),
-                    revocable: perm.revocable,
+                .map(|pm| PluginPermission {
+                    capability: pm.capability_id.into(),
+                    label_zh: pm.label_zh.into(),
+                    label_en: pm.label_en.into(),
+                    revocable: pm.revocable,
                 })
                 .collect(),
         })
         .collect();
     let audit = center
-        .permissions_audit(window_mode)
+        .permissions_audit(wmode)
         .into_iter()
         .map(|g| PermissionGroup {
-            capability: g.capability_id.to_owned(),
-            label_zh: g.label_zh.to_owned(),
-            label_en: g.label_en.to_owned(),
+            capability: g.capability_id.into(),
+            label_zh: g.label_zh.into(),
+            label_en: g.label_en.into(),
             plugins: g
                 .entries
                 .into_iter()
-                .map(|e| {
-                    let name = e.plugin_id.clone();
-                    (e.plugin_id, name)
-                })
+                .map(|e| (e.plugin_id.clone(), e.plugin_id))
                 .collect(),
         })
         .collect();
@@ -428,10 +414,10 @@ fn build_plugins_snapshot(
     let dir_label = bridge
         .profile_root
         .as_ref()
-        .map(|root| plugins::plugins_dir(root).display().to_string());
+        .map(|r| plugins::plugins_dir(r).display().to_string());
     PluginsSnapshot {
         available: view.mode == startup::Mode::Normal,
-        plugins: plugins_list,
+        plugins,
         audit,
         bundled,
         dir_label,
@@ -443,22 +429,23 @@ fn build_about_snapshot(english: bool) -> AboutSnapshot {
     let links = feedback::help_links()
         .into_iter()
         .map(|l| AboutLink {
-            id: l.id.to_owned(),
-            label_zh: l.label_zh.to_owned(),
-            label_en: l.label_en.to_owned(),
-            desc_zh: l.desc_zh.to_owned(),
-            desc_en: l.desc_en.to_owned(),
-            url: l.url.to_owned(),
+            id: l.id.into(),
+            label_zh: l.label_zh.into(),
+            label_en: l.label_en.into(),
+            desc_zh: l.desc_zh.into(),
+            desc_en: l.desc_en.into(),
+            url: l.url.into(),
         })
         .collect();
+    let update_status = tr(
+        english,
+        "离线构建 — 未启用自动下载更新，可前往发行说明手动查看新版本。",
+        "Offline build — automatic downloads are disabled. Check Releases manually.",
+    )
+    .to_owned();
     AboutSnapshot {
         version: env!("CARGO_PKG_VERSION"),
-        update_status: if english {
-            "Offline build — automatic downloads are disabled. Check Releases manually."
-        } else {
-            "离线构建 — 未启用自动下载更新，可前往发行说明手动查看新版本。"
-        }
-        .to_owned(),
+        update_status,
         run_log_available: false,
         events_log_available: false,
         links,
@@ -528,8 +515,9 @@ fn broadcast_keymap(cx: &mut App, exclude: Option<gpui::WindowId>, payload: &str
         .collect();
     for handle in targets {
         let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(preview) = shortcuts::preview_json(&view.keymap, payload.as_bytes()) {
-                let _ = view.keymap.confirm(preview);
+            if let Ok(preview) = shortcuts::preview_json(&view.keymap, payload.as_bytes())
+                && view.confirm_keymap(preview)
+            {
                 cx.notify();
             }
         });
@@ -584,71 +572,56 @@ impl Windows {
         if mode != startup::Mode::Normal {
             return;
         }
-        let client = {
-            let windows = cx.global::<Self>();
-            if windows.quitting || windows.bridge.counts_loaded {
-                return;
-            }
-            windows.profile.clone()
-        };
-        let Some(client) = client else {
+        let Some(client) = ({
+            let w = cx.global::<Self>();
+            (!w.quitting && !w.bridge.counts_loaded)
+                .then(|| w.profile.clone())
+                .flatten()
+        }) else {
             return;
         };
         let persistent = client.persistent();
         let Ok(reply) = client.submit(|db| {
-            let root = db.profile().root().ok().map(Path::to_path_buf);
+            let prof = db.profile();
+            let root = prof.root().ok().map(Path::to_path_buf);
             let recent = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
             let progress = db
                 .count_prefix(Collection::Progress, "progress/")
                 .unwrap_or(0);
-            let favorites: BTreeSet<String> = db
+            let favs: BTreeSet<String> = db
                 .list_favorites()
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            let saved_keymap = DeviceFile::keymap(db.profile())
+            let km = DeviceFile::keymap(prof)
                 .and_then(|mut f| f.read::<SavedKeymap>())
                 .ok()
                 .flatten();
-            let presets_persisted = DeviceFile::presets(db.profile())
+            let pr = DeviceFile::presets(prof)
                 .and_then(|mut f| f.read::<SavedPresets>())
                 .ok()
                 .flatten()
                 .is_some();
-            (
-                root,
-                recent,
-                progress,
-                favorites,
-                saved_keymap,
-                presets_persisted,
-            )
+            (root, recent, progress, favs, km, pr)
         }) else {
             return;
         };
         cx.spawn(async move |cx| {
-            let Ok((root, recent, progress, favorites, saved_keymap, presets_persisted)) =
-                reply.recv().await
-            else {
+            let Ok((root, recent, progress, favs, km, pr)) = reply.recv().await else {
                 return;
             };
             cx.update(|cx| {
-                let windows = cx.global_mut::<Self>();
-                if windows.quitting {
+                let w = cx.global_mut::<Self>();
+                if w.quitting {
                     return;
                 }
-                windows.bridge.profile_root = root;
-                windows.bridge.recent_count = recent;
-                windows.bridge.progress_count = progress;
-                windows.bridge.bookmarks_count = favorites.len();
-                windows.bridge.favorites = favorites;
-                windows.bridge.shortcuts_persisted = persistent;
-                windows.bridge.presets_persisted = presets_persisted;
-                if let Some(ref saved) = saved_keymap {
-                    windows.bridge.saved_keymap = Some(saved.clone());
-                }
-                windows.bridge.counts_loaded = true;
-                if let Some(saved) = saved_keymap {
+                let b = &mut w.bridge;
+                (b.profile_root, b.recent_count, b.progress_count) = (root, recent, progress);
+                (b.bookmarks_count, b.favorites) = (favs.len(), favs);
+                (b.shortcuts_persisted, b.presets_persisted, b.counts_loaded) =
+                    (persistent, pr, true);
+                if let Some(saved) = km {
+                    b.saved_keymap = Some(saved.clone());
                     broadcast_keymap(cx, None, &saved.payload);
                 }
                 Self::sync_settings_for(mode, None, None, cx);
@@ -755,6 +728,22 @@ impl Windows {
         }
     }
 
+    fn finish_keymap_cmd(
+        mode: startup::Mode,
+        owner: WeakEntity<Desktop>,
+        applied: bool,
+        clear_conflict: bool,
+        cx: &mut App,
+    ) {
+        if clear_conflict {
+            cx.global_mut::<Self>().bridge.pending_conflict = None;
+        }
+        if applied {
+            Self::persist_and_broadcast_keymap(mode, &owner, cx);
+        }
+        Self::sync_settings_for(mode, Some(owner), None, cx);
+    }
+
     pub(super) fn handle_settings_command(
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
@@ -765,13 +754,12 @@ impl Windows {
         if cx.global::<Self>().quitting {
             return;
         }
+        let _ = window;
         match command {
             SettingsCommand::Save(change) => {
-                Self::save_changes(mode, Some(owner), vec![change], cx);
+                Self::save_changes(mode, Some(owner), vec![change], cx)
             }
-            SettingsCommand::OpenFeedback => {
-                Self::open_feedback(mode, owner, cx);
-            }
+            SettingsCommand::OpenFeedback => Self::open_feedback(mode, owner, cx),
             SettingsCommand::SetLocalRecording(enabled) => {
                 with_target_sync(mode, &owner, cx, |view, _, cx| {
                     view.message = Some(feedback::set_local_diagnostics_recording(
@@ -785,7 +773,7 @@ impl Windows {
             }
             SettingsCommand::ClearErrorCounts => {
                 with_target_sync(mode, &owner, cx, |view, _, cx| {
-                    let summary = feedback::inspect_local_diagnostics(
+                    let s = feedback::inspect_local_diagnostics(
                         view.mode,
                         &view.diagnostics,
                         view.appearance,
@@ -793,7 +781,7 @@ impl Windows {
                     view.message = Some(feedback::clear_local_diagnostics(
                         view.mode,
                         &mut view.diagnostics,
-                        summary.preview,
+                        s.preview,
                         view.appearance,
                     ));
                     cx.notify();
@@ -806,12 +794,8 @@ impl Windows {
                     cx.reveal_path(&root);
                 }
             }
-            SettingsCommand::BackupExport(sections) => {
-                Self::run_backup_flow(mode, owner, true, sections, cx)
-            }
-            SettingsCommand::BackupRestore(sections) => {
-                Self::run_backup_flow(mode, owner, false, sections, cx)
-            }
+            SettingsCommand::BackupExport(s) => Self::run_backup_flow(mode, owner, true, s, cx),
+            SettingsCommand::BackupRestore(s) => Self::run_backup_flow(mode, owner, false, s, cx),
             SettingsCommand::PruneMissing => {
                 Self::run_history_op(mode, owner, HistoryOp::Prune, cx)
             }
@@ -822,30 +806,28 @@ impl Windows {
                 Self::run_history_op(mode, owner, HistoryOp::Progress, cx)
             }
             SettingsCommand::OpenFileAssociationsHelp => {
-                let english =
-                    preferences::resolved_english(&cx.global::<Self>().preferences.language);
-                let steps = file_associations::guidance_steps(english).join("\n");
+                let steps = file_associations::guidance_steps(english_pref(cx)).join("\n");
                 Self::sync_settings_for(mode, Some(owner), Some(steps.into()), cx);
             }
             SettingsCommand::PresetSelect(id) => {
-                with_target_sync(mode, &owner, cx, |view, window, cx| {
-                    let _ = view.select_preset_id(&id, window, cx);
+                with_target_sync(mode, &owner, cx, |v, w, cx| {
+                    _ = v.select_preset_id(&id, w, cx)
                 });
             }
             SettingsCommand::PresetSaveCurrent => {
-                with_target_sync(mode, &owner, cx, |view, window, cx| {
-                    let _ = view.save_current_preset(window, cx);
+                with_target_sync(mode, &owner, cx, |v, w, cx| {
+                    _ = v.save_current_preset(w, cx)
                 });
             }
             SettingsCommand::PresetDelete(id) => {
-                with_target_sync(mode, &owner, cx, |view, window, cx| {
-                    let _ = view.delete_preset_id(&id, window, cx);
+                with_target_sync(mode, &owner, cx, |v, w, cx| {
+                    _ = v.delete_preset_id(&id, w, cx)
                 });
             }
             SettingsCommand::PresetImport | SettingsCommand::PresetExport => {
                 let export = matches!(command, SettingsCommand::PresetExport);
-                raise_target(mode, &owner, cx, |view, window, cx| {
-                    view.start_preset_transfer(export, window, cx);
+                raise_target(mode, &owner, cx, |v, w, cx| {
+                    v.start_preset_transfer(export, w, cx)
                 });
             }
             SettingsCommand::SetGesture {
@@ -857,16 +839,14 @@ impl Windows {
                 if let (Some(content), Some(gesture)) =
                     (content_from_id(&content), Gesture::from_id(&slot))
                 {
-                    let parsed_action = action
+                    let parsed = action
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .and_then(GestureAction::from_id);
                     with_target(mode, &owner, cx, |view, _, cx| {
-                        if let Ok(preview) =
-                            view.keymap.edit_gesture(content, gesture, parsed_action)
-                        {
+                        if let Ok(preview) = view.keymap.edit_gesture(content, gesture, parsed) {
                             let changes = preview.gesture_changes().to_vec();
-                            if view.keymap.confirm(preview).is_ok() {
+                            if view.confirm_keymap(preview) {
                                 applied = true;
                                 if view.mode == startup::Mode::Normal
                                     && let Some(controls) = &view.device_controls
@@ -878,35 +858,24 @@ impl Windows {
                         }
                     });
                 }
-                if applied {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
             }
             SettingsCommand::PickScreenshotDir => {
-                let english =
-                    preferences::resolved_english(&cx.global::<Self>().preferences.language);
-                let picked = prompt_single_path(
-                    cx,
-                    false,
-                    true,
-                    tr(english, "选择默认截图目录", "Choose screenshot folder"),
-                );
+                let prompt = if english_pref(cx) {
+                    "Choose screenshot folder"
+                } else {
+                    "选择默认截图目录"
+                };
+                let picked = prompt_single_path(cx, false, true, prompt);
                 cx.spawn(async move |cx| {
                     if let Some(folder) = picked.await
-                        && let Some(text) = folder.to_str()
+                        && let Some(text) = folder.to_str().map(str::to_owned)
                     {
-                        let value = text.to_owned();
                         cx.update(|cx| {
-                            if cx.global::<Self>().quitting {
-                                return;
+                            if !cx.global::<Self>().quitting {
+                                let changes = vec![iris_data::config::Change::ScreenshotDir(text)];
+                                Self::save_changes(mode, Some(owner), changes, cx);
                             }
-                            Self::save_changes(
-                                mode,
-                                Some(owner),
-                                vec![iris_data::config::Change::ScreenshotDir(value)],
-                                cx,
-                            );
                         });
                     }
                 })
@@ -921,35 +890,26 @@ impl Windows {
                         .map(|e| e.read(cx).local_preferences.screenshot_dir.clone())
                         .unwrap_or_default()
                 };
-                if !dir.is_empty() {
-                    let path = PathBuf::from(dir);
-                    if path.is_absolute() && path.is_dir() {
-                        cx.reveal_path(&path);
-                    }
+                let path = PathBuf::from(&dir);
+                if !dir.is_empty() && path.is_absolute() && path.is_dir() {
+                    cx.reveal_path(&path);
                 }
             }
             SettingsCommand::ShortcutScheme(id) => {
                 let mut applied = false;
                 if let Some(scheme) = Scheme::from_id(&id) {
                     with_target(mode, &owner, cx, |view, _, cx| {
-                        let preview = view.keymap.switch(scheme);
-                        applied = view.keymap.confirm(preview).is_ok();
+                        applied = view.confirm_keymap(view.keymap.switch(scheme));
                         cx.notify();
                     });
                 }
-                if applied {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                cx.global_mut::<Self>().bridge.pending_conflict = None;
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, applied, true, cx);
             }
             SettingsCommand::ShortcutScope(id) => {
                 if let Some(scope) = content_from_id(&id) {
-                    let bridge = &mut cx.global_mut::<Self>().bridge;
-                    bridge.shortcut_scope = scope;
-                    bridge.pending_conflict = None;
+                    cx.global_mut::<Self>().bridge.shortcut_scope = scope;
                 }
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, false, scope_changed(&id), cx);
             }
             SettingsCommand::ShortcutRecord {
                 id,
@@ -960,103 +920,91 @@ impl Windows {
                 key,
             } => {
                 let scope = cx.global::<Self>().bridge.shortcut_scope;
-                let Some(cmd) = Command::ALL.iter().copied().find(|c| c.id() == id) else {
+                let Some(&cmd) = Command::ALL.iter().find(|c| c.id() == id) else {
                     return;
+                };
+                let invalid = |en| {
+                    tr(
+                        en,
+                        "此按键不可用于该命令。",
+                        "That key cannot be assigned here.",
+                    )
                 };
                 let Ok(chord) = Chord::from_parts(&key, platform, ctrl, alt, shift) else {
-                    return;
+                    cx.global_mut::<Self>().bridge.shortcut_status =
+                        Some(invalid(english_pref(cx)).into());
+                    return Self::sync_settings_for(mode, Some(owner), None, cx);
                 };
-                let mut status_msg = None;
-                let mut pending = None;
-                let mut applied = false;
+                let (mut status_msg, mut pending, mut applied) = (None, None, false);
                 with_target(mode, &owner, cx, |view, _, cx| {
-                    let english = view.appearance.english();
-                    let host = view.keymap.host();
-                    let spec = chord.portable(host);
-                    let display = chord.display(host);
+                    let (en, host) = (view.appearance.english(), view.keymap.host());
+                    let (spec, display) = (chord.portable(host), chord.display(host));
                     match view.keymap.edit(cmd, scope, Edit::Replace(&spec)) {
                         Ok(preview) if preview.conflicts().is_empty() => {
-                            if view.keymap.confirm(preview).is_ok() {
+                            if view.confirm_keymap(preview) {
                                 applied = true;
-                                status_msg = Some(
-                                    if english {
-                                        format!("Updated {} → {display}", cmd.en())
-                                    } else {
-                                        format!("已修改「{}」→ {display}", cmd.zh())
-                                    }
-                                    .into(),
-                                );
+                                let m = if en {
+                                    format!("Updated {} → {display}", cmd.en())
+                                } else {
+                                    format!("已修改「{}」→ {display}", cmd.zh())
+                                };
+                                status_msg = Some(m.into());
                             }
                             cx.notify();
                         }
                         Ok(preview) => {
+                            use iris_app::shortcuts::Blocker;
                             let displaced = preview
                                 .conflicts()
                                 .iter()
                                 .map(|c| match c.with {
-                                    iris_app::shortcuts::Blocker::Command(other) => {
-                                        tr(english, other.zh(), other.en())
+                                    Blocker::Command(o) => tr(en, o.zh(), o.en()),
+                                    Blocker::Host(_) => {
+                                        tr(en, "系统或界面保留", "System/UI reserved")
                                     }
-                                    iris_app::shortcuts::Blocker::Host(_) => {
-                                        tr(english, "系统或界面保留", "System/UI reserved")
-                                    }
-                                    iris_app::shortcuts::Blocker::Ambiguous => {
-                                        tr(english, "重复绑定", "Duplicate binding")
-                                    }
+                                    Blocker::Ambiguous => tr(en, "重复绑定", "Duplicate binding"),
                                 })
                                 .collect::<Vec<_>>()
                                 .join(" / ");
                             pending = Some((scope, cmd, display, preview, displaced));
                             cx.notify();
                         }
-                        Err(_) => {
-                            status_msg = Some(
-                                tr(
-                                    english,
-                                    "此按键不可用于该命令。",
-                                    "That key cannot be assigned here.",
-                                )
-                                .into(),
-                            );
-                        }
+                        Err(_) => status_msg = Some(invalid(en).into()),
                     }
                 });
                 let bridge = &mut cx.global_mut::<Self>().bridge;
                 bridge.pending_conflict = pending;
                 bridge.shortcut_status = status_msg;
-                if applied {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
             }
             SettingsCommand::ShortcutApplyConflict => {
                 let mut applied = false;
-                if let Some((_, _, _, preview, _)) =
-                    cx.global_mut::<Self>().bridge.pending_conflict.take()
-                {
+                let had = cx.global_mut::<Self>().bridge.pending_conflict.take();
+                if let Some((_, _, _, preview, _)) = had {
                     with_target(mode, &owner, cx, |view, _, cx| {
-                        applied = view.keymap.confirm(preview).is_ok();
+                        applied = view.confirm_keymap(preview);
                         cx.notify();
                     });
+                    if !applied {
+                        let msg = if english_pref(cx) {
+                            "Conflict preview expired. Record the key again."
+                        } else {
+                            "快捷键冲突预览已过期，请重新录制。"
+                        };
+                        cx.global_mut::<Self>().bridge.shortcut_status = Some(msg.into());
+                    }
                 }
-                if applied {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
             }
             SettingsCommand::ShortcutCancelConflict => {
-                cx.global_mut::<Self>().bridge.pending_conflict = None;
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                Self::finish_keymap_cmd(mode, owner, false, true, cx);
             }
             SettingsCommand::ShortcutResetAll => {
-                if with_target(mode, &owner, cx, |view, _, cx| {
-                    view.keymap.reset_all();
+                let applied = with_target(mode, &owner, cx, |view, _, cx| {
+                    view.reset_keymap();
                     cx.notify();
-                }) {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
-                }
-                cx.global_mut::<Self>().bridge.pending_conflict = None;
-                Self::sync_settings_for(mode, Some(owner), None, cx);
+                });
+                Self::finish_keymap_cmd(mode, owner, applied, true, cx);
             }
             SettingsCommand::ShortcutImport | SettingsCommand::ShortcutExport => {
                 let export = matches!(command, SettingsCommand::ShortcutExport);
@@ -1064,16 +1012,15 @@ impl Windows {
             }
             SettingsCommand::PluginToggle { id, enabled } => {
                 if enabled {
-                    raise_target(mode, &owner, cx, |view, window, cx| {
-                        view.begin_plugins_for(Some(&id), window, cx);
+                    raise_target(mode, &owner, cx, |v, w, cx| {
+                        v.begin_plugins_for(Some(&id), w, cx)
                     });
                     Self::sync_settings_for(mode, Some(owner), None, cx);
                 } else {
                     with_target_sync(mode, &owner, cx, |view, _, cx| {
                         let wmode = view.plugins_profile_mode();
-                        view.plugin_center.update(cx, |center, _| {
-                            let _ = center.disable_plugin(wmode, &id);
-                        });
+                        view.plugin_center
+                            .update(cx, |c, _| _ = c.disable_plugin(wmode, &id));
                         cx.notify();
                     });
                 }
@@ -1082,47 +1029,41 @@ impl Windows {
                 if let Some(cap) = plugins::parse_capability_id(&capability) {
                     with_target(mode, &owner, cx, |view, _, cx| {
                         let wmode = view.plugins_profile_mode();
-                        view.plugin_center.update(cx, |center, _| {
-                            let _ = center.revoke_plugin_permission(wmode, &id, cap);
-                        });
+                        view.plugin_center
+                            .update(cx, |c, _| _ = c.revoke_plugin_permission(wmode, &id, cap));
                         cx.notify();
                     });
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::PluginUninstall(id) => {
-                raise_target(mode, &owner, cx, |view, window, cx| {
-                    view.begin_plugin_uninstall(&id, window, cx);
+                raise_target(mode, &owner, cx, |v, w, cx| {
+                    v.begin_plugin_uninstall(&id, w, cx)
                 });
             }
             SettingsCommand::PluginCopyDiagnostics(id) => {
-                let text = find_target_window(mode, &owner, cx).and_then(|handle| {
-                    handle.read(cx).ok().and_then(|v| {
-                        v.plugin_center.read(cx).format_plugin_diagnostics(
-                            v.plugins_profile_mode(),
-                            &id,
-                            v.appearance.english(),
-                        )
-                    })
+                let text = find_target_window(mode, &owner, cx).and_then(|h| {
+                    let v = h.read(cx).ok()?;
+                    v.plugin_center.read(cx).format_plugin_diagnostics(
+                        v.plugins_profile_mode(),
+                        &id,
+                        v.appearance.english(),
+                    )
                 });
                 if let Some(text) = text {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    let english =
-                        preferences::resolved_english(&cx.global::<Self>().preferences.language);
-                    cx.global_mut::<Self>().bridge.plugin_status = Some(
-                        tr(
-                            english,
-                            "已复制插件诊断摘要。",
-                            "Diagnostics copied to clipboard.",
-                        )
-                        .into(),
-                    );
+                    let msg = if english_pref(cx) {
+                        "Diagnostics copied to clipboard."
+                    } else {
+                        "已复制插件诊断摘要。"
+                    };
+                    cx.global_mut::<Self>().bridge.plugin_status = Some(msg.into());
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::PluginInstallOffline | SettingsCommand::PluginInstallBundled(_) => {
-                raise_target(mode, &owner, cx, |view, window, cx| {
-                    view.begin_plugin_package_review(window, cx);
+                raise_target(mode, &owner, cx, |v, w, cx| {
+                    v.begin_plugin_package_review(w, cx)
                 });
             }
             SettingsCommand::PluginRevealDir => {
@@ -1132,9 +1073,7 @@ impl Windows {
                 }
             }
             SettingsCommand::PluginRescan => {
-                raise_target(mode, &owner, cx, |view, window, cx| {
-                    view.trigger_plugin_rescan(window, cx);
-                });
+                raise_target(mode, &owner, cx, |v, w, cx| v.trigger_plugin_rescan(w, cx));
             }
             SettingsCommand::OpenLink(url) => {
                 if feedback::help_links().iter().any(|link| link.url == url) {
@@ -1142,12 +1081,9 @@ impl Windows {
                 }
             }
             SettingsCommand::ExportDiagnostics => {
-                raise_target(mode, &owner, cx, |view, window, cx| {
-                    view.begin_feedback(window, cx);
-                });
+                raise_target(mode, &owner, cx, |v, w, cx| v.begin_feedback(w, cx));
             }
         }
-        let _ = window;
     }
 
     fn run_history_op(
@@ -1156,75 +1092,73 @@ impl Windows {
         op: HistoryOp,
         cx: &mut App,
     ) {
-        if mode != startup::Mode::Normal {
-            return;
-        }
-        let Some(client) = cx.global::<Self>().profile.clone() else {
+        let Some(client) = (mode == startup::Mode::Normal)
+            .then(|| cx.global::<Self>().profile.clone())
+            .flatten()
+        else {
             return;
         };
-        let english = preferences::resolved_english(&cx.global::<Self>().preferences.language);
-        let Ok(reply) = client.submit(
-            move |db| -> Result<(usize, Option<(usize, usize)>), iris_data::db::DbError> {
-                match op {
-                    HistoryOp::Recent => Ok((db.clear_recent(db.session_id())?, None)),
-                    HistoryOp::Progress => Ok((db.clear_progress(db.session_id())?, None)),
-                    HistoryOp::Prune => {
-                        let pruned = db.prune_missing(db.session_id(), local_uri_missing)?;
-                        let recent = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
-                        let progress = db
-                            .count_prefix(Collection::Progress, "progress/")
-                            .unwrap_or(0);
-                        Ok((pruned, Some((recent, progress))))
-                    }
+        let en = english_pref(cx);
+        let Ok(reply) = client.submit(move |db| -> Result<_, iris_data::db::DbError> {
+            match op {
+                HistoryOp::Recent => Ok((db.clear_recent(db.session_id())?, None)),
+                HistoryOp::Progress => Ok((db.clear_progress(db.session_id())?, None)),
+                HistoryOp::Prune => {
+                    let n = db.prune_missing(db.session_id(), local_uri_missing)?;
+                    let r = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
+                    let p = db
+                        .count_prefix(Collection::Progress, "progress/")
+                        .unwrap_or(0);
+                    Ok((n, Some((r, p))))
                 }
-            },
-        ) else {
+            }
+        }) else {
             return;
         };
         cx.spawn(async move |cx| {
             let result = reply.recv().await;
             cx.update(|cx| {
-                let windows = cx.global_mut::<Self>();
-                if windows.quitting {
+                let w = cx.global_mut::<Self>();
+                if w.quitting {
                     return;
                 }
-                windows.bridge.history_status = Some(match result {
-                    Ok(Ok((count, counts))) => {
+                let prune = matches!(op, HistoryOp::Prune);
+                w.bridge.history_status = Some(match result {
+                    Ok(Ok((n, counts))) => {
                         match (op, counts) {
-                            (HistoryOp::Recent, _) => windows.bridge.recent_count = 0,
-                            (HistoryOp::Progress, _) => windows.bridge.progress_count = 0,
-                            (HistoryOp::Prune, Some((recent, progress))) => {
-                                windows.bridge.recent_count = recent;
-                                windows.bridge.progress_count = progress;
+                            (HistoryOp::Recent, _) => w.bridge.recent_count = 0,
+                            (HistoryOp::Progress, _) => w.bridge.progress_count = 0,
+                            (HistoryOp::Prune, Some((r, p))) => {
+                                (w.bridge.recent_count, w.bridge.progress_count) = (r, p);
                             }
                             _ => {}
                         }
-                        if matches!(op, HistoryOp::Prune) {
-                            if english {
-                                format!("Removed {count} missing local record(s).")
+                        if prune {
+                            if en {
+                                format!("Removed {n} missing local record(s).")
                             } else {
-                                format!("已清理 {count} 条失效的本地记录。")
+                                format!("已清理 {n} 条失效的本地记录。")
                             }
-                        } else if english {
-                            format!("Cleared {count} record(s).")
+                        } else if en {
+                            format!("Cleared {n} record(s).")
                         } else {
-                            format!("已清除 {count} 条记录。")
+                            format!("已清除 {n} 条记录。")
                         }
                         .into()
                     }
-                    _ => if matches!(op, HistoryOp::Prune) {
-                        tr(
-                            english,
-                            "未能清理失效记录，请检查资料目录。",
-                            "Could not prune missing records. Check the profile folder.",
-                        )
-                    } else {
-                        tr(
-                            english,
-                            "未能清除记录，请检查资料目录。",
-                            "Could not clear history. Check the profile folder.",
-                        )
-                    }
+                    _ => tr(
+                        en,
+                        if prune {
+                            "未能清理失效记录，请检查资料目录。"
+                        } else {
+                            "未能清除记录，请检查资料目录。"
+                        },
+                        if prune {
+                            "Could not prune missing records. Check the profile folder."
+                        } else {
+                            "Could not clear history. Check the profile folder."
+                        },
+                    )
                     .into(),
                 });
                 if matches!(op, HistoryOp::Recent | HistoryOp::Prune) {
@@ -1243,41 +1177,32 @@ impl Windows {
         sections: BackupSections,
         cx: &mut App,
     ) {
-        if mode != startup::Mode::Normal || !sections.any() {
-            return;
-        }
-        let Some(client) = cx.global::<Self>().profile.clone() else {
+        let Some(client) = (mode == startup::Mode::Normal && sections.any())
+            .then(|| cx.global::<Self>().profile.clone())
+            .flatten()
+        else {
             return;
         };
-        let english = preferences::resolved_english(&cx.global::<Self>().preferences.language);
-        let picked = prompt_single_path(
-            cx,
-            false,
-            true,
-            if export {
-                tr(
-                    english,
-                    "选择备份保存文件夹",
-                    "Choose backup destination folder",
-                )
-            } else {
-                tr(
-                    english,
-                    "选择要恢复的备份文件夹",
-                    "Choose backup folder to restore",
-                )
-            },
-        );
+        let en = english_pref(cx);
+        let prompt = if export {
+            tr(en, "选择备份保存文件夹", "Choose backup destination folder")
+        } else {
+            tr(
+                en,
+                "选择要恢复的备份文件夹",
+                "Choose backup folder to restore",
+            )
+        };
+        let picked = prompt_single_path(cx, false, true, prompt);
         cx.spawn(async move |cx| {
-            let Some(folder) = picked.await else {
-                return;
-            };
+            let Some(folder) = picked.await else { return };
             let Ok(reply) = client.submit(move |db| {
-                if export {
-                    backup::export_selective(db, &folder, sections).map_err(|_| ())
+                let res = if export {
+                    backup::export_selective(db, &folder, sections)
                 } else {
-                    backup::restore_selective(db, &folder, sections).map_err(|_| ())
-                }
+                    backup::restore_selective(db, &folder, sections)
+                };
+                res.map_err(|_| ())
             }) else {
                 return;
             };
@@ -1291,34 +1216,34 @@ impl Windows {
                         if !export {
                             cx.global_mut::<Self>().bridge.counts_loaded = false;
                         }
-                        if english {
-                            let verb = if export { "Exported" } else { "Restored" };
-                            let yn = |b| if b { "yes" } else { "no" };
+                        let yn = |b: bool| {
+                            tr(
+                                en,
+                                if b { "是" } else { "否" },
+                                if b { "yes" } else { "no" },
+                            )
+                        };
+                        let (s, k) = (yn(r.settings), yn(r.shortcuts));
+                        if en {
+                            let v = if export { "Exported" } else { "Restored" };
                             format!(
-                                "{verb} (settings: {}, shortcuts: {}, presets: {}, bookmarks: {}).",
-                                yn(r.settings),
-                                yn(r.shortcuts),
-                                r.presets,
-                                r.bookmarks,
+                                "{v} (settings: {s}, shortcuts: {k}, presets: {}, bookmarks: {}).",
+                                r.presets, r.bookmarks
                             )
                         } else {
-                            let verb = if export {
+                            let v = if export {
                                 "已导出备份"
                             } else {
                                 "已恢复备份"
                             };
-                            let yn = |b| if b { "是" } else { "否" };
                             format!(
-                                "{verb}（设置：{}，快捷键：{}，预设：{}，收藏：{}）。",
-                                yn(r.settings),
-                                yn(r.shortcuts),
-                                r.presets,
-                                r.bookmarks,
+                                "{v}（设置：{s}，快捷键：{k}，预设：{}，收藏：{}）。",
+                                r.presets, r.bookmarks
                             )
                         }
                     }
                     _ => tr(
-                        english,
+                        en,
                         "备份操作失败，请检查文件夹及所选项目。",
                         "Backup operation failed. Check folder permissions and selected sections.",
                     )
@@ -1338,46 +1263,33 @@ impl Windows {
         export: bool,
         cx: &mut App,
     ) {
-        let scope = cx.global::<Self>().bridge.shortcut_scope;
-        let english = preferences::resolved_english(&cx.global::<Self>().preferences.language);
-        let picked = prompt_single_path(
-            cx,
-            !export,
-            export,
-            if export {
-                tr(
-                    english,
-                    "选择快捷键导出文件夹",
-                    "Choose folder to export shortcuts JSON",
-                )
-            } else {
-                tr(
-                    english,
-                    "选择快捷键 JSON 文件",
-                    "Choose shortcuts JSON file",
-                )
-            },
-        );
+        let (scope, en) = (cx.global::<Self>().bridge.shortcut_scope, english_pref(cx));
+        let prompt = if export {
+            tr(
+                en,
+                "选择快捷键导出文件夹",
+                "Choose folder to export shortcuts JSON",
+            )
+        } else {
+            tr(en, "选择快捷键 JSON 文件", "Choose shortcuts JSON file")
+        };
+        let picked = prompt_single_path(cx, !export, export, prompt);
         cx.spawn(async move |cx| {
-            let Some(path) = picked.await else {
-                return;
-            };
-            let target = cx.update(|cx| {
+            let Some(path) = picked.await else { return };
+            let Some(handle) = cx.update(|cx| {
                 (!cx.global::<Self>().quitting)
                     .then(|| find_target_window(mode, &owner, cx))
                     .flatten()
-            });
-            let Some(handle) = target else {
+            }) else {
                 return;
             };
             let (message, imported) = cx.update(|cx| {
                 handle
                     .update(cx, |view, _, cx| {
-                        let a = view.appearance;
-                        let token = CancelToken::new();
+                        let (a, token) = (view.appearance, CancelToken::new());
                         if export {
                             let dest = path.join("iris-shortcuts.json");
-                            match Desktop::export_keymap_file(
+                            return match Desktop::export_keymap_file(
                                 &dest,
                                 &view.keymap,
                                 Some(scope),
@@ -1385,36 +1297,35 @@ impl Windows {
                                 a,
                             ) {
                                 Ok(()) => (
-                                    a.label("已导出快捷键。", "Shortcuts exported.").to_owned(),
+                                    a.label("已导出快捷键。", "Shortcuts exported.").into(),
                                     false,
                                 ),
-                                Err(err) => (err.to_owned(), false),
-                            }
-                        } else {
-                            match Desktop::import_keymap_file(
-                                &path,
-                                &view.keymap,
-                                Some(scope),
-                                &token,
-                                a,
-                            ) {
-                                Ok(preview) => {
-                                    if view.keymap.confirm(preview).is_ok() {
-                                        cx.notify();
-                                        (Desktop::keymap_import_message(Some(scope), a), true)
-                                    } else {
-                                        (
-                                            a.label(
-                                                "快捷键预览已失效，请重新导入。",
-                                                "Shortcut preview expired. Please import again.",
-                                            )
-                                            .to_owned(),
-                                            false,
+                                Err(err) => (err.into(), false),
+                            };
+                        }
+                        match Desktop::import_keymap_file(
+                            &path,
+                            &view.keymap,
+                            Some(scope),
+                            &token,
+                            a,
+                        ) {
+                            Ok(preview) => {
+                                if view.confirm_keymap(preview) {
+                                    cx.notify();
+                                    (Desktop::keymap_import_message(Some(scope), a), true)
+                                } else {
+                                    (
+                                        a.label(
+                                            "快捷键预览已失效，请重新导入。",
+                                            "Shortcut preview expired. Please import again.",
                                         )
-                                    }
+                                        .into(),
+                                        false,
+                                    )
                                 }
-                                Err(err) => (err.to_owned(), false),
                             }
+                            Err(err) => (err.into(), false),
                         }
                     })
                     .unwrap_or_default()
@@ -1424,6 +1335,7 @@ impl Windows {
                     return;
                 }
                 if imported {
+                    cx.global_mut::<Self>().bridge.pending_conflict = None;
                     Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 cx.global_mut::<Self>().bridge.shortcut_status = Some(message.into());

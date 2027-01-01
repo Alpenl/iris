@@ -1,16 +1,15 @@
 //! Match two real WebDAV selections, not just two handles made from bytes.
 //! An identical address and validator never replace a window's authority.
 use super::*;
-use crate::ui::sources::{Review, session::tests::exchange_series};
+use crate::ui::sources::{
+    Review,
+    session::tests::{exchange_series, open_full_grant},
+};
 
 fn second_window(server: &TcpListener, size: u64) -> (Session, ReadSource, ReadHandle) {
     let url = format!("http://{}/dav", server.local_addr().unwrap());
     let (mut session, _) = select_at(server, Review::new(&url).unwrap(), 7, size, "v1");
-    let file = session.open(0).unwrap();
-    let grant = file
-        .source
-        .grant(ReadPurpose::Open, 0..size, file.expires)
-        .unwrap();
+    let (file, grant) = open_full_grant(&mut session, 0);
     (session, file.source, grant)
 }
 

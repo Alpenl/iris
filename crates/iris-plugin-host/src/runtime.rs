@@ -17,9 +17,12 @@ use iris_api::v2::{COMMAND_LIMIT, Capability, ErrorCode, HostCommand, HostEvent,
 use iris_base::{bounded_json, rt::CancelToken, text::has_control_or_bidi};
 use std::{collections::BTreeSet, time::Instant};
 
-/// A request to open the host's local comparison, using the existing v2
-/// command and modal. The guest receives neither file names nor pixels.
 pub const PHOTO_COMPARE: &str = "photo_compare";
+
+fn is_non_settings_script(manifest: &Manifest, id: &str) -> bool {
+    PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Script)
+        && manifest.settings_command_id.as_deref() != Some(id)
+}
 
 /// A static match in an already validated manifest. Neither a panel nor its
 /// subscription alone is a command, and a match confers no authority.
@@ -33,33 +36,22 @@ pub fn declares_panel(manifest: &Manifest, id: &str) -> bool {
         && manifest.dock_panels.iter().any(|p| p.id == id)
 }
 
-/// Static match for a declared command on a validated script (`plugin.js`) manifest.
-/// A declaration confers no authority to execute without a live user grant.
 pub fn declares_script_command(manifest: &Manifest, id: &str) -> bool {
-    PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Script)
-        && manifest.settings_command_id.as_deref() != Some(id)
-        && manifest.commands.iter().any(|c| c.id == id)
+    is_non_settings_script(manifest, id) && manifest.commands.iter().any(|c| c.id == id)
 }
 
-/// Static match for a declared UI panel on a validated script (`plugin.js`) manifest.
-/// A declaration confers no authority to mount or execute without a live user grant.
 pub fn declares_script_panel(manifest: &Manifest, id: &str) -> bool {
-    if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script)
-        || manifest.settings_command_id.as_deref() == Some(id)
-        || !iris_api::is_valid_id(id)
-    {
-        return false;
-    }
-    let dock = manifest.permissions.contains(&Capability::UiDockPanel)
-        && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
-        && manifest.dock_panels.iter().any(|p| p.id == id);
-    let surface = manifest.permissions.iter().any(|cap| {
-        matches!(
-            cap,
-            Capability::UiSidebar | Capability::UiModal | Capability::UiToolbar
-        )
-    });
-    dock || surface
+    is_non_settings_script(manifest, id)
+        && iris_api::is_valid_id(id)
+        && ((manifest.permissions.contains(&Capability::UiDockPanel)
+            && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
+            && manifest.dock_panels.iter().any(|p| p.id == id))
+            || manifest.permissions.iter().any(|c| {
+                matches!(
+                    c,
+                    Capability::UiSidebar | Capability::UiModal | Capability::UiToolbar
+                )
+            }))
 }
 
 pub(crate) fn panel_requested(
@@ -71,29 +63,24 @@ pub(crate) fn panel_requested(
         (Capability::UiDockPanel, Some(id), [HostCommand::OpenDockPanel { panel_id }]) => {
             panel_id == id
         }
-        (Capability::UiModal, Some(PHOTO_COMPARE), _) => comparison_requested(commands),
+        (Capability::UiModal, Some(PHOTO_COMPARE), [HostCommand::OpenModal { modal }]) => {
+            modal.id == PHOTO_COMPARE
+                && !modal.title.trim().is_empty()
+                && modal.title.chars().count() <= 80
+                && !has_control_or_bidi(&modal.title)
+                && modal.subtitle.is_none()
+                && modal.widgets.is_empty()
+                && modal.submit_label.is_none()
+                && modal.cancel_label.is_none()
+                && modal.secondary_actions.is_empty()
+                && modal.status.is_none()
+                && modal.timer.is_none()
+                && modal.width.is_none()
+                && modal.max_height.is_none()
+                && !modal.hide_footer
+        }
         _ => false,
     }
-}
-
-fn comparison_requested(commands: &[HostCommand]) -> bool {
-    let [HostCommand::OpenModal { modal }] = commands else {
-        return false;
-    };
-    modal.id == PHOTO_COMPARE
-        && !modal.title.trim().is_empty()
-        && modal.title.chars().count() <= 80
-        && !has_control_or_bidi(&modal.title)
-        && modal.subtitle.is_none()
-        && modal.widgets.is_empty()
-        && modal.submit_label.is_none()
-        && modal.cancel_label.is_none()
-        && modal.secondary_actions.is_empty()
-        && modal.status.is_none()
-        && modal.timer.is_none()
-        && modal.width.is_none()
-        && modal.max_height.is_none()
-        && !modal.hide_footer
 }
 
 /// This scope and registration never come from a worker. Session remains the
@@ -132,8 +119,6 @@ impl Runtime {
         self.session.bind(index, access)
     }
 
-    /// Run a session-scoped operation (such as submitting or finishing a runner
-    /// request) while preserving `Runtime`'s expiry and feed pruning invariants.
     pub fn with_session<R>(
         &mut self,
         index: &ManifestIndex,
@@ -162,8 +147,6 @@ impl Runtime {
         self.prune();
     }
 
-    /// Called by the existing host timer. Removing and re-registering the same
-    /// ID must retire both outstanding calls and the old subscription.
     pub fn expire(&mut self, index: &ManifestIndex) {
         if index.get(&self.registration).is_none() {
             self.disable();
@@ -190,8 +173,6 @@ impl Runtime {
         self.feed = None;
     }
 
-    /// Report an unexpected process exit even when the last command has finished.
-    /// An old process cannot fault a new activation.
     pub fn fault(&mut self, worker: &CancelToken) -> bool {
         let stopped = self.session.fault(worker);
         if stopped {
@@ -200,8 +181,6 @@ impl Runtime {
         stopped
     }
 
-    /// The local control lane accepts explicit user commands only. A service,
-    /// page or event cannot use this method to start a nested invocation.
     pub fn command(
         &mut self,
         index: &ManifestIndex,
@@ -212,8 +191,6 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Invocation, ErrorCode> {
         self.expire(index);
-        // Host panels require the installed runner's release check. A
-        // caller-supplied transport must never synthesize this activation.
         if matches!(
             actual.capability,
             Capability::UiModal | Capability::UiDockPanel
@@ -231,8 +208,6 @@ impl Runtime {
         )
     }
 
-    /// Consume a reply exactly once. The callback handles only the local,
-    /// non-recursive effects checked below, synchronously on the owner.
     pub fn finish<T>(
         &mut self,
         index: &ManifestIndex,
@@ -247,8 +222,6 @@ impl Runtime {
     }
 }
 
-/// Move to a managed worker. Dropping an abandoned job also cancels its
-/// reservation so the next host timer tick can recover its pending slot.
 pub struct Invocation {
     registration: Registration,
     scope: Scope,
@@ -266,13 +239,11 @@ impl Invocation {
     fn start(
         session: &mut Session,
         index: &ManifestIndex,
-        target: (&Registration, Option<String>),
-        grant: (&Binding, Scope, Access),
+        (owner, command): (&Registration, Option<String>),
+        (binding, current, actual): (&Binding, Scope, Access),
         deadline: Instant,
         declaration: [u8; 32],
     ) -> Result<Self, ErrorCode> {
-        let (owner, command) = target;
-        let (binding, current, actual) = grant;
         let call = session.begin(index, binding, current, actual, deadline)?;
         Ok(Self {
             registration: owner.clone(),
@@ -288,33 +259,30 @@ impl Invocation {
         })
     }
 
-    // Both Runtime and the desktop use the caller's existing grant holder.
     pub(crate) fn begin(
         session: &mut Session,
         index: &ManifestIndex,
-        command: (&Registration, &str),
+        (registration, id): (&Registration, &str),
         binding: &Binding,
         current: Scope,
         actual: Access,
         deadline: Instant,
     ) -> Result<Self, ErrorCode> {
-        let (registration, id) = command;
-        if actual.requester != Requester::User {
+        if actual.requester != Requester::User || !session.is_enabled(registration) {
             return Err(ErrorCode::Denied);
         }
         let (manifest, declaration) = index
             .get_with_fingerprint(registration)
             .ok_or(ErrorCode::StaleHandle)?;
-        match actual.capability {
-            Capability::ReadState | Capability::Notifications | Capability::MediaEnhance => {}
-            Capability::UiModal if id == PHOTO_COMPARE => {}
-            Capability::UiDockPanel if declares_panel(manifest, id) => {}
-            _ => return Err(ErrorCode::Denied),
-        }
-        if !session.is_enabled(registration) {
+        let allowed = matches!(
+            actual.capability,
+            Capability::ReadState | Capability::Notifications | Capability::MediaEnhance
+        ) || (actual.capability == Capability::UiModal && id == PHOTO_COMPARE)
+            || (actual.capability == Capability::UiDockPanel && declares_panel(manifest, id));
+        if !allowed {
             return Err(ErrorCode::Denied);
         }
-        let command = manifest
+        let cmd = manifest
             .commands
             .iter()
             .find(|c| c.id == id)
@@ -322,15 +290,13 @@ impl Invocation {
         Self::start(
             session,
             index,
-            (registration, Some(command.id.clone())),
+            (registration, Some(cmd.id.clone())),
             (binding, current, actual),
             deadline,
             declaration?,
         )
     }
 
-    /// Reserved for the installed viewer runner. Never synthesize a command
-    /// name or let a caller-provided command transport acquire this capability.
     pub(crate) fn begin_viewer(
         session: &mut Session,
         index: &ManifestIndex,
@@ -360,8 +326,6 @@ impl Invocation {
         )
     }
 
-    /// A managed worker has accepted this invocation. Dropping the first
-    /// queued operation now cancels only that operation, not its neighbors.
     pub(crate) fn assigned(&mut self) {
         self.assigned = true;
     }
@@ -400,19 +364,13 @@ impl Invocation {
         self.call.check_live()
     }
 
-    /// A trusted transport must obey both cancellation tokens and the absolute
-    /// deadline, and reject an oversized length before reading the body.
-    /// It returns the existing v2 control reply, never raw media.
     pub fn exchange(
         self,
         transport: impl FnOnce(&mut Self, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
     ) -> Completion {
         self.dispatch(|job| {
-            let event = HostEvent::Command {
-                id: job.command.clone().ok_or(ErrorCode::Denied)?,
-                snapshot: None,
-            };
-            transport(job, event)
+            let id = job.command.clone().ok_or(ErrorCode::Denied)?;
+            transport(job, HostEvent::Command { id, snapshot: None })
         })
     }
 
@@ -437,8 +395,6 @@ impl Invocation {
             let bytes = transport(&mut self);
             self.check().and(bytes)
         });
-        // A guest may report an operation error. Only the trusted transport
-        // can attribute a timeout or a process failure to this worker.
         let transport_fault = self.dispatched
             && matches!(
                 &response,
@@ -472,12 +428,14 @@ pub struct Completion {
 }
 
 impl Completion {
+    pub(crate) fn call(&self) -> &Call {
+        self.invocation.call()
+    }
+
     pub(crate) fn transport_error(&self) -> Option<ErrorCode> {
-        if self.transport_fault {
-            self.reply.as_ref().err().copied()
-        } else {
-            None
-        }
+        self.transport_fault
+            .then(|| self.reply.as_ref().err().copied())
+            .flatten()
     }
 
     pub(crate) fn finish<T>(
@@ -497,7 +455,7 @@ impl Completion {
         }
         let call = &self.invocation.call;
         let applied = session.execute(index, call, current, actual, || {
-            self.reply.map(|commands| apply(&commands))
+            self.reply.map(|cmds| apply(&cmds))
         });
         if self.transport_fault && (applied.is_ok() || matches!(applied, Err(ErrorCode::Timeout))) {
             session.fault(call.worker());
@@ -514,9 +472,9 @@ fn decode(
     if bytes.len() > MESSAGE_LIMIT {
         return Err(ErrorCode::QuotaExceeded);
     }
-    let reply: Reply<HostCommand> =
-        bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(|_| ErrorCode::InvalidArgument)?;
-    let ok = match reply {
+    let ok = match bounded_json::decode_exact::<Reply<HostCommand>>(bytes, MESSAGE_LIMIT)
+        .map_err(|_| ErrorCode::InvalidArgument)?
+    {
         Reply::Ok { ok } => ok,
         Reply::Error { error } => {
             return Err(ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::InvalidArgument));
@@ -541,15 +499,13 @@ fn decode(
     }
     if matches!(capability, Capability::UiModal | Capability::UiDockPanel) {
         if !panel_requested(capability, command_id, &ok)
-            || !ok.iter().all(|command| command.authorized(&grants))
+            || !ok.iter().all(|c| c.authorized(&grants))
         {
             return Err(ErrorCode::Denied);
         }
         return Ok(ok);
     }
     for command in &ok {
-        // Control completion is not a general-purpose command dispatcher.
-        // Delivery, networking, writes and service calls need separate grants.
         let (HostCommand::ShowToast { message } | HostCommand::ShowOsd { message }) = command
         else {
             return Err(ErrorCode::Denied);

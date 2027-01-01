@@ -57,35 +57,27 @@ fn resolve(session: &Session, names: &[String]) -> Result<(Vec<Segment>, u64), F
     if !session.confirmed_local() || !(1..=MAX_SEGMENTS).contains(&names.len()) {
         return Err(Failure::Hls);
     }
-    let folder = session.folder().url().as_str();
     let mut segments = Vec::with_capacity(names.len());
     let mut total = 0u64;
     for name in names {
-        let mut found = None;
-        for (index, item) in session.rows().iter().enumerate() {
-            let Target::File { url, size, etag } = &item.target else {
-                continue;
-            };
-            if url.as_str().strip_prefix(folder) != Some(name.as_str()) {
-                continue;
-            }
-            let (Some(size), Some(tag)) = (*size, etag.as_deref()) else {
-                return Err(Failure::Hls);
-            };
-            if found.is_some()
-                || !(1..=MAX_SEGMENT_BYTES as u64).contains(&size)
-                || !strong_http_revision(tag)
-            {
-                return Err(Failure::Hls);
-            }
-            found = Some(Segment { index, size });
+        let index = session.unique_leaf_row(name).ok_or(Failure::Hls)?;
+        let Target::File {
+            size: Some(size),
+            etag: Some(tag),
+            ..
+        } = &session.rows()[index].target
+        else {
+            return Err(Failure::Hls);
+        };
+        let size = *size;
+        if !(1..=MAX_SEGMENT_BYTES as u64).contains(&size) || !strong_http_revision(tag) {
+            return Err(Failure::Hls);
         }
-        let segment = found.ok_or(Failure::Hls)?;
         total = total
-            .checked_add(segment.size)
-            .filter(|&size| size <= MAX_VOD_BYTES as u64)
+            .checked_add(size)
+            .filter(|&sum| sum <= MAX_VOD_BYTES as u64)
             .ok_or(Failure::Hls)?;
-        segments.push(segment);
+        segments.push(Segment { index, size });
     }
     Ok((segments, total))
 }

@@ -12,40 +12,31 @@ fn strict_creation_and_reopen_do_not_replace_missing_data_or_recreate_locks() {
             assert!(Profile::create(parent, mode, portable).is_err());
             assert!(Profile::reopen(parent, mode, portable).is_err());
         }
-        assert!(reopen().is_err());
-        assert_eq!(parent.read_dir().unwrap().count(), 0);
+        assert!(reopen().is_err() && parent.read_dir().unwrap().count() == 0);
         let first = create().unwrap();
         let root = first.root().unwrap().to_owned();
-        assert_eq!(
-            root.file_name().unwrap(),
-            if portable {
-                "iris-next-portable"
-            } else {
-                "iris-next"
-            }
-        );
+        let exp_name = if portable {
+            "iris-next-portable"
+        } else {
+            "iris-next"
+        };
+        assert_eq!(root.file_name().unwrap(), exp_name);
         let (id, first_session) = (first.id(), first.session_id());
         assert_eq!(reopen().err().unwrap().kind(), ErrorKind::WouldBlock);
         drop(first);
         assert_eq!(create().err().unwrap().kind(), ErrorKind::AlreadyExists);
         let second = reopen().unwrap();
-        assert_eq!(second.id(), id);
-        assert_ne!(second.session_id(), first_session);
-        assert!(reopen().is_err());
+        assert!(second.id() == id && second.session_id() != first_session && reopen().is_err());
         drop(second);
         for name in ["profile.lock", "profile.id"] {
-            let file = root.join(name);
-            let original = parent.join("saved");
+            let (file, original) = (root.join(name), parent.join("saved"));
             fs::rename(&file, &original).unwrap();
-            assert!(create().is_err());
-            assert!(reopen().is_err());
-            assert!(!file.exists());
+            assert!(create().is_err() && reopen().is_err() && !file.exists());
             fs::rename(original, file).unwrap();
             assert_eq!(reopen().unwrap().id(), id);
         }
         fs::rename(&root, parent.join("moved")).unwrap();
-        assert!(reopen().is_err());
-        assert!(!root.exists());
+        assert!(reopen().is_err() && !root.exists());
     }
 }
 
@@ -177,17 +168,16 @@ fn an_old_profile_redirected_inside_the_next_location_is_not_adopted() {
 
 #[test]
 fn legacy_locks_and_unfinished_transactions_alone_block_a_new_profile() {
-    for marker in [
+    for m in [
         ".iris-instance.lock",
         ".iris-profile-restore.lock",
         ".iris-profile-restore",
         ".iris-portable-import",
     ] {
         let scratch = tempfile::tempdir().unwrap();
-        let path = scratch.path().join(marker);
+        let path = scratch.path().join(m);
         fs::write(&path, b"").unwrap();
         assert!(Profile::open(scratch.path(), ProfileMode::Normal).is_err());
-        assert!(!scratch.path().join("iris-next").exists());
-        assert_eq!(fs::read(path).unwrap(), b"");
+        assert!(!scratch.path().join("iris-next").exists() && fs::read(path).unwrap().is_empty());
     }
 }

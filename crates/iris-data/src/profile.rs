@@ -71,9 +71,10 @@ fn validate_directory(path: &Path, private: bool) -> io::Result<()> {
         return Err(ErrorKind::InvalidInput.into());
     }
     if private {
-        validate_private_dir_meta(path, &meta)?;
+        validate_private_dir_meta(path, &meta)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) fn validate_private_dir_meta(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
@@ -86,19 +87,15 @@ pub(crate) fn validate_private_dir_meta(path: &Path, meta: &fs::Metadata) -> io:
     }
     #[cfg(not(unix))]
     let _ = meta;
-    if path.canonicalize()? != path {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    Ok(())
+    (path.canonicalize()? == path)
+        .then_some(())
+        .ok_or_else(|| ErrorKind::InvalidInput.into())
 }
 
 fn private_directory(path: &Path) -> io::Result<bool> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
     let created = match builder.create(path) {
         Ok(()) => true,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => false,
@@ -118,27 +115,20 @@ pub(crate) fn single_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
         return Err(ErrorKind::InvalidInput.into());
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(ErrorKind::InvalidInput.into());
     }
     #[cfg(windows)]
-    {
-        let file = fs_util::open_regular_file(path)?.ok_or(ErrorKind::NotFound)?;
-        if !fs_util::has_single_link(&file)? {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+    if !fs_util::has_single_link(&fs_util::open_regular_file(path)?.ok_or(ErrorKind::NotFound)?)? {
+        return Err(ErrorKind::InvalidInput.into());
     }
     Ok(Some(meta))
 }
 
 pub(crate) fn validate_file(path: &Path) -> io::Result<()> {
-    if single_file(path)?.is_some_and(|meta| meta.permissions().readonly()) {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
+    (!single_file(path)?.is_some_and(|m| m.permissions().readonly()))
+        .then_some(())
+        .ok_or_else(|| ErrorKind::PermissionDenied.into())
 }
 
 // Inspect names only. Never read legacy contents or acquire its locks.
@@ -174,22 +164,25 @@ impl Profile {
     pub fn open(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
         Self::open_in(parent, mode, false, OpenMode::CreateOrOpen)
     }
-
     /// Explicit portable selection. No discovery or fallback if this volume fails.
     pub fn open_portable(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
         Self::open_in(parent, mode, true, OpenMode::CreateOrOpen)
     }
-
     /// Only initialize a fresh root. A partial or existing profile must
     /// never be repaired, reset or adopted by a repeated initialization.
     pub fn create(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
         Self::open_in(parent, mode, portable, OpenMode::Create)
     }
-
     /// Opening a selected profile cannot create a new root, identity or
     /// lock. Missing data and interrupted initialization require recovery.
     pub fn reopen(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
         Self::open_in(parent, mode, portable, OpenMode::Existing)
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn session_id(&self) -> u64 {
+        self.session
     }
 
     fn selected_root(parent: &Path, portable: bool) -> io::Result<PathBuf> {
@@ -302,14 +295,6 @@ impl Profile {
         Ok(profile)
     }
 
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn session_id(&self) -> u64 {
-        self.session
-    }
-
     /// Revalidate at the point of use. A replacement root, lock or identity
     /// invalidates this owner even when the replacement contains the same bytes.
     pub fn root(&self) -> io::Result<&Path> {
@@ -330,34 +315,28 @@ impl Profile {
     /// Validate an existing `works` directory without creating one.
     pub(crate) fn validated_works_dir(&self) -> io::Result<Option<PathBuf>> {
         let path = self.root()?.join("works");
-        let meta = match path.symlink_metadata() {
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-            Ok(meta) => meta,
-        };
-        if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
-            return Err(ErrorKind::InvalidInput.into());
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+            Ok(_) => validate_directory(&path, true).map(|()| Some(path)),
         }
-        validate_private_dir_meta(&path, &meta)?;
-        Ok(Some(path))
     }
 
     /// Only for the crate's fixed file names, never an imported or user path.
     pub(crate) fn checked_file(&self, name: &str) -> io::Result<PathBuf> {
-        if !name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-            || name.ends_with('.')
-            || !name
+        let ok = name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            && !name.ends_with('.')
+            && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || [ID_FILE, LOCK_FILE]
+            && ![ID_FILE, LOCK_FILE]
                 .iter()
-                .any(|s| name.eq_ignore_ascii_case(s))
-        {
+                .any(|s| name.eq_ignore_ascii_case(s));
+        if !ok {
             return Err(ErrorKind::InvalidInput.into());
         }
         let path = self.root()?.join(name);
-        validate_file(&path)?;
-        Ok(path)
+        validate_file(&path).map(|()| path)
     }
 
     pub(crate) fn publish_guard(&self) -> io::Result<MutexGuard<'_, ()>> {
@@ -372,15 +351,14 @@ impl Profile {
 fn occupied_only_resolves_the_selected_locked_profile() {
     let room = tempfile::tempdir().unwrap();
     let parent = room.path().canonicalize().unwrap();
-    assert!(Profile::occupied(&parent, false).is_err());
-    assert_eq!(parent.read_dir().unwrap().count(), 0);
+    assert!(Profile::occupied(&parent, false).is_err() && parent.read_dir().unwrap().count() == 0);
     let owner = Profile::create(&parent, ProfileMode::Normal, false).unwrap();
     let expected = (owner.root().unwrap().to_owned(), owner.id());
     assert_eq!(Profile::occupied(&parent, false).unwrap(), expected);
-    assert!(Profile::occupied(&parent, true).is_err());
-    assert!(Profile::reopen(&parent, ProfileMode::Normal, false).is_err());
-    // Model a parallel spawn that still holds the file description between
-    // fork and exec. A passive duplicate must not prolong the owner's lease.
+    assert!(
+        Profile::occupied(&parent, true).is_err()
+            && Profile::reopen(&parent, ProfileMode::Normal, false).is_err()
+    );
     let inherited = owner._lock.0.try_clone().unwrap();
     drop(owner);
     assert_eq!(

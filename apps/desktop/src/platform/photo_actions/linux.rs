@@ -156,25 +156,25 @@ fn percent_encode_path(path: &Path) -> String {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn check_real_dir(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(meta)
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn ensure_safe_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            Ok(())
-        }
+    match check_real_dir(path) {
+        Ok(_) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(false);
             #[cfg(unix)]
             builder.mode(0o700);
             builder.create(path)?;
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            Ok(())
+            check_real_dir(path).map(|_| ())
         }
         Err(err) => Err(err),
     }
@@ -196,19 +196,13 @@ pub(super) fn move_to_xdg_trash(
         .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\0'))
         .ok_or(ErrorKind::InvalidInput)?;
 
-    // Ensure parent of Trash exists without creating symlinks, then verify
-    // Trash, Trash/files, and Trash/info are real directories.
     if let Some(parent) = trash_root.parent() {
-        let meta = fs::symlink_metadata(parent)?;
-        if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
+        check_real_dir(parent)?;
     }
-    ensure_safe_dir(trash_root)?;
-    let files_dir = trash_root.join("files");
-    let info_dir = trash_root.join("info");
-    ensure_safe_dir(&files_dir)?;
-    ensure_safe_dir(&info_dir)?;
+    let (files_dir, info_dir) = (trash_root.join("files"), trash_root.join("info"));
+    for dir in [trash_root, &files_dir, &info_dir] {
+        ensure_safe_dir(dir)?;
+    }
 
     let src_meta = fs::symlink_metadata(source)?;
     if !src_meta.is_file() || is_symlink_or_reparse(&src_meta) {

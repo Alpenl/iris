@@ -31,7 +31,6 @@ impl MixLevel {
             Self::default()
         }
     }
-
     pub fn tenths(self) -> i8 {
         self.0
     }
@@ -158,21 +157,22 @@ impl OutputMenu {
 
 impl OutputSnapshot {
     pub fn menu(&self) -> Option<OutputMenu> {
-        match self.status {
-            OutputStatus::Reselect => {}
-            OutputStatus::Ready | OutputStatus::PcmFallback if self.actual.is_some() => {}
-            _ => return None,
-        }
-        Some(OutputMenu {
-            revision: self.devices.first()?.choice.revision,
-            count: u8::try_from(self.devices.len()).ok()?,
+        let ok = self.status == OutputStatus::Reselect
+            || (matches!(self.status, OutputStatus::Ready | OutputStatus::PcmFallback)
+                && self.actual.is_some());
+        ok.then(|| {
+            Some(OutputMenu {
+                revision: self.devices.first()?.choice.revision,
+                count: u8::try_from(self.devices.len()).ok()?,
+            })
         })
+        .flatten()
     }
 
     pub fn contains(&self, choice: DeviceChoice) -> bool {
         self.devices
             .get(usize::from(choice.index))
-            .is_some_and(|device| device.choice == choice)
+            .is_some_and(|d| d.choice == choice)
     }
 }
 

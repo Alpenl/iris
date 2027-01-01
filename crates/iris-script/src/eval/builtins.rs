@@ -2,11 +2,12 @@
 use super::{Vm, check_forbidden_prop, parse_array_index, parse_array_length};
 use crate::{
     error::{HostError, ScriptError, SourceSpan},
+    heap::{STRING_OVERHEAD_BYTES, VALUE_SLOT_BYTES},
     regex::{CompiledRegex, RegexScratch, RegexText},
     types::HostBridge,
     value::{
-        ArrId, ArrayOp, JsObject, MathOp, NativeFn, NumberOp, ObjectOp, RegexOp, StringOp, Value,
-        format_js_number, to_int32, to_uint32,
+        ArrId, ArrayOp, JsObject, JsStr, MathOp, NativeFn, NumberOp, ObjectOp, RegexOp, StringOp,
+        Value, format_js_number, to_int32, to_uint32,
     },
 };
 use std::sync::Arc;
@@ -34,15 +35,15 @@ impl Vm {
     }
 
     #[inline]
-    fn host_err(&self, err: HostError) -> ScriptError {
-        ScriptError::from_host(err, self.limits.timeout)
+    fn call_host<T>(&self, res: Result<T, HostError>) -> Result<T, ScriptError> {
+        res.map_err(|err| ScriptError::from_host(err, self.limits.timeout))
     }
 
     fn require_str_arg(
         args: &[Value],
         msg: &'static str,
         span: Option<SourceSpan>,
-    ) -> Result<Arc<str>, ScriptError> {
+    ) -> Result<JsStr, ScriptError> {
         match args.first() {
             Some(Value::String(s)) => Ok(s.clone()),
             _ => Err(ScriptError::runtime(msg, span)),
@@ -57,8 +58,22 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
         match args.get(idx) {
+            Some(Value::String(s)) => Ok(s.to_string()),
             Some(v) => self.value_to_string(v, host),
             None => Ok(default.to_owned()),
+        }
+    }
+
+    fn opt_arg_str(
+        &mut self,
+        arg: Option<&Value>,
+        default: &str,
+        host: &mut dyn HostBridge,
+    ) -> Result<String, ScriptError> {
+        match arg {
+            None | Some(Value::Undefined) => Ok(default.to_owned()),
+            Some(Value::String(s)) => Ok(s.to_string()),
+            Some(v) => self.value_to_string(v, host),
         }
     }
 
@@ -75,8 +90,13 @@ impl Vm {
             Some(v) => self.value_to_string(v, host)?,
             None => String::new(),
         };
-        let compiled = CompiledRegex::compile(&pat, "", span)?;
-        self.heap.alloc_regex(compiled)
+        self.heap
+            .alloc_regex(CompiledRegex::compile(&pat, "", span)?)
+    }
+
+    fn alloc_single_match(&mut self, matched: &str) -> Result<Value, ScriptError> {
+        let m = Value::String(self.heap.alloc_str(matched)?);
+        Ok(Value::Array(self.heap.alloc_array(vec![m])?))
     }
 
     pub(super) fn call_native(
@@ -88,41 +108,47 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
         self.step(host)?;
+        if matches!(
+            func,
+            NativeFn::CommandsRun
+                | NativeFn::MediaGet
+                | NativeFn::MediaSet
+                | NativeFn::MediaUpdate
+                | NativeFn::UiToast
+                | NativeFn::ResourceReadText
+        ) {
+            self.check_budget(host)?;
+        }
         match func {
             NativeFn::CreateElement => self.native_create_element(args, span, host),
             NativeFn::UiComponent(kind) => self.native_ui_component(kind, args, span, host),
             NativeFn::UiListHelper => self.native_ui_list_helper(args, span, host),
             NativeFn::UiTextHelper => self.native_ui_text_helper(args, span, host),
 
-            // Host bridge methods
             NativeFn::CommandsRun => {
-                self.check_budget(host)?;
                 let cmd =
                     Self::require_str_arg(args, "commands.run requires a string command id", span)?;
                 self.charge_command()?;
-                host.run_command(&cmd).map_err(|e| self.host_err(e))?;
-                Ok(Value::Undefined)
+                self.call_host(host.run_command(&cmd))
+                    .map(|()| Value::Undefined)
             }
             NativeFn::MediaGet => {
-                self.check_budget(host)?;
                 let key =
                     Self::require_str_arg(args, "state.media.get requires a string key", span)?;
-                match host.media_get(&key).map_err(|e| self.host_err(e))? {
+                match self.call_host(host.media_get(&key))? {
                     Some(json) => self.json_to_value(&json, 0, span, host),
                     None => Ok(args.get(1).cloned().unwrap_or(Value::Undefined)),
                 }
             }
             NativeFn::MediaSet => {
-                self.check_budget(host)?;
                 let key =
                     Self::require_str_arg(args, "state.media.set requires a string key", span)?;
                 let val = args.get(1).cloned().unwrap_or(Value::Undefined);
                 let json = self.value_to_json(&val, span, host)?;
-                host.media_set(&key, json).map_err(|e| self.host_err(e))?;
-                Ok(Value::Undefined)
+                self.call_host(host.media_set(&key, json))
+                    .map(|()| Value::Undefined)
             }
             NativeFn::MediaUpdate => {
-                self.check_budget(host)?;
                 let key =
                     Self::require_str_arg(args, "state.media.update requires a string key", span)?;
                 let (initial, updater) = match (args.get(1), args.get(2)) {
@@ -135,19 +161,17 @@ impl Vm {
                         ));
                     }
                 };
-                let current = match host.media_get(&key).map_err(|e| self.host_err(e))? {
+                let current = match self.call_host(host.media_get(&key))? {
                     Some(json) => self.json_to_value(&json, 0, span, host)?,
                     None => initial,
                 };
                 let next = self.call_value(updater, Value::Undefined, &[current], span, host)?;
                 self.check_budget(host)?;
                 let next_json = self.value_to_json(&next, span, host)?;
-                host.media_set(&key, next_json)
-                    .map_err(|e| self.host_err(e))?;
-                Ok(next)
+                self.call_host(host.media_set(&key, next_json))
+                    .map(|()| next)
             }
             NativeFn::UiToast => {
-                self.check_budget(host)?;
                 let text = self.arg_str(args, 0, "", host)?;
                 if text.len() > self.limits.max_string_bytes {
                     return Err(ScriptError::StringLimitExceeded {
@@ -155,11 +179,9 @@ impl Vm {
                     });
                 }
                 self.charge_command()?;
-                host.toast(&text).map_err(|e| self.host_err(e))?;
-                Ok(Value::Undefined)
+                self.call_host(host.toast(&text)).map(|()| Value::Undefined)
             }
             NativeFn::ResourceReadText => {
-                self.check_budget(host)?;
                 let max_bytes = self.limits.max_string_bytes;
                 let parse_limit = |v: Option<&Value>, msg: &str| match v {
                     None | Some(Value::Undefined | Value::Null) => Ok(max_bytes),
@@ -176,18 +198,13 @@ impl Vm {
                         "resource.readText expects an optional options object",
                     )?,
                 };
-                let text = host
-                    .read_text(requested.min(max_bytes))
-                    .map_err(|e| self.host_err(e))?;
+                let text = self.call_host(host.read_text(requested.min(max_bytes)))?;
                 Ok(Value::String(self.heap.alloc_string(text)?))
             }
 
-            // Global constructors / coercions
             NativeFn::ArrayCtor => {
-                if args.len() == 1
-                    && let Value::Number(n) = args[0]
-                {
-                    let len = parse_array_length(n, span)?;
+                if let [Value::Number(n)] = args {
+                    let len = parse_array_length(*n, span)?;
                     self.check_collection_len(len)?;
                     return Ok(Value::Array(
                         self.heap.alloc_array(vec![Value::Undefined; len])?,
@@ -195,23 +212,22 @@ impl Vm {
                 }
                 Ok(Value::Array(self.heap.alloc_array(args.to_vec())?))
             }
-            NativeFn::ObjectCtor => {
-                if let Some(val @ (Value::Object(_) | Value::Array(_))) = args.first() {
-                    return Ok(val.clone());
+            NativeFn::ObjectCtor => match args.first() {
+                Some(val @ (Value::Object(_) | Value::Array(_))) => Ok(val.clone()),
+                _ => Ok(Value::Object(self.heap.alloc_object(JsObject::new())?)),
+            },
+            NativeFn::StringCtor => match args.first() {
+                None => Ok(Value::String(JsStr::empty())),
+                Some(Value::String(s)) => Ok(Value::String(s.clone())),
+                Some(v) => {
+                    let s = self.value_to_string(v, host)?;
+                    Ok(Value::String(self.heap.alloc_string(s)?))
                 }
-                Ok(Value::Object(self.heap.alloc_object(JsObject::new())?))
-            }
-            NativeFn::StringCtor => {
-                let s = self.arg_str(args, 0, "", host)?;
-                Ok(Value::String(self.heap.alloc_string(s)?))
-            }
+            },
             NativeFn::NumberCtor => Ok(Value::Number(args.first().map_or(0.0, Value::to_number))),
             NativeFn::BooleanCtor => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
             NativeFn::ErrorCtor(kind) => {
-                let msg = match args.first() {
-                    Some(Value::Undefined) | None => String::new(),
-                    Some(v) => self.value_to_string(v, host)?,
-                };
+                let msg = self.opt_arg_str(args.first(), "", host)?;
                 self.alloc_error(kind, msg, span)
             }
             NativeFn::RegExpCtor => {
@@ -220,22 +236,18 @@ impl Vm {
                     Some(Value::Regex(re)) => (re.pattern.clone(), re.flags.clone()),
                     Some(v) => (self.value_to_string(v, host)?, String::new()),
                 };
-                let flags = match args.get(1) {
-                    None | Some(Value::Undefined) => default_flags,
-                    Some(v) => self.value_to_string(v, host)?,
-                };
+                let flags = self.opt_arg_str(args.get(1), &default_flags, host)?;
                 let compiled = CompiledRegex::compile(&pattern, &flags, span)?;
                 Ok(Value::Regex(self.heap.alloc_regex(compiled)?))
             }
             NativeFn::ParseInt | NativeFn::ParseFloat => match args.first() {
                 Some(v) => {
                     let s = self.value_to_string(v, host)?;
-                    let n = if func == NativeFn::ParseInt {
+                    Ok(Value::Number(if func == NativeFn::ParseInt {
                         js_parse_int(&s, args.get(1).map_or(0, |r| to_int32(r.to_number())))
                     } else {
                         js_parse_float(&s)
-                    };
-                    Ok(Value::Number(n))
+                    }))
                 }
                 None => Ok(Value::Number(f64::NAN)),
             },
@@ -249,7 +261,7 @@ impl Vm {
             }
             NativeFn::EncodeUriComponent => {
                 let s = self.arg_str(args, 0, "undefined", host)?;
-                let mut out = String::new();
+                let mut out = String::with_capacity(s.len());
                 const HEX: &[u8; 16] = b"0123456789ABCDEF";
                 for (i, &b) in s.as_bytes().iter().enumerate() {
                     if (i & 0xFF) == 0 {
@@ -265,16 +277,15 @@ impl Vm {
                     } else {
                         [b'%', HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]]
                     };
-                    let slice = &buf[..if unescaped { 1 } else { 3 }];
-                    self.push_bounded(&mut out, std::str::from_utf8(slice).unwrap_or(""))?;
+                    let len = if unescaped { 1 } else { 3 };
+                    self.push_bounded(&mut out, std::str::from_utf8(&buf[..len]).unwrap_or(""))?;
                 }
                 Ok(Value::String(self.heap.alloc_string(out)?))
             }
             NativeFn::DecodeUriComponent => {
                 let s = self.arg_str(args, 0, "undefined", host)?;
                 let bytes = s.as_bytes();
-                let mut out = Vec::with_capacity(bytes.len());
-                let mut i = 0;
+                let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
                 while i < bytes.len() {
                     if (i & 0xFF) == 0 {
                         self.step(host)?;
@@ -296,7 +307,6 @@ impl Vm {
                 Ok(Value::String(self.heap.alloc_string(decoded)?))
             }
 
-            // Static methods
             NativeFn::ArrayIsArray => {
                 Ok(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))
             }
@@ -308,9 +318,7 @@ impl Vm {
                     }
                     _ => Vec::new(),
                 };
-                if let Some(mapper) = args.get(1)
-                    && !matches!(mapper, Value::Undefined)
-                {
+                if let Some(mapper) = args.get(1).filter(|m| !matches!(m, Value::Undefined)) {
                     let mapper = require_callback(Some(mapper), "from", span)?;
                     let this_arg = args.get(2).cloned().unwrap_or(Value::Undefined);
                     for (idx, slot) in items.iter_mut().enumerate() {
@@ -331,11 +339,11 @@ impl Vm {
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
                     out.push(match func {
-                        NativeFn::ObjectKeys => Value::String(self.heap.alloc_arc_str(k)?),
+                        NativeFn::ObjectKeys => Value::String(self.heap.alloc_arc_str(&k)?),
                         NativeFn::ObjectValues => v,
                         _ => {
-                            let k_val = Value::String(self.heap.alloc_arc_str(k)?);
-                            Value::Array(self.heap.alloc_array(vec![k_val, v])?)
+                            let kv = Value::String(self.heap.alloc_arc_str(&k)?);
+                            Value::Array(self.heap.alloc_array(vec![kv, v])?)
                         }
                     });
                 }
@@ -348,40 +356,44 @@ impl Vm {
                         span,
                     ));
                 };
-                for src in args.iter().skip(1) {
-                    if let Value::Object(src_id) = src {
-                        let entries: Vec<(Arc<str>, Value)> = self
-                            .heap
-                            .obj(*src_id)
-                            .iter_arc()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        for (k, v) in entries {
-                            self.step(host)?;
-                            self.heap.obj_set_arc(target_id, k, v, span)?;
-                        }
+                for src in &args[1..] {
+                    let Value::Object(src_id) = *src else {
+                        continue;
+                    };
+                    if src_id == target_id {
+                        continue;
+                    }
+                    let entries: Vec<_> = self
+                        .heap
+                        .obj(src_id)
+                        .iter_arc()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    for (k, v) in entries {
+                        self.step(host)?;
+                        self.heap.obj_set_arc(target_id, k, v, span)?;
                     }
                 }
                 Ok(Value::Object(target_id))
             }
             NativeFn::ObjectFromEntries => {
-                let Some(Value::Array(aid)) = args.first() else {
+                let Some(&Value::Array(aid)) = args.first() else {
                     return Err(ScriptError::runtime(
                         "Object.fromEntries requires an array of [key, value] pairs",
                         span,
                     ));
                 };
-                let entries = self.heap.arr(*aid).to_vec();
-                let mut obj = JsObject::with_capacity(entries.len().min(64));
-                for entry in entries {
+                let len = self.heap.arr(aid).len();
+                let mut obj = JsObject::with_capacity(len.min(64));
+                for i in 0..len {
                     self.step(host)?;
-                    let Value::Array(pair_id) = entry else {
+                    let Value::Array(pair_id) = self.heap.arr(aid)[i] else {
                         return Err(ScriptError::runtime(
                             "Object.fromEntries entry must be a [key, value] array",
                             span,
                         ));
                     };
-                    let pair = self.heap.arr(pair_id).to_vec();
+                    let pair = self.heap.arr(pair_id);
                     let key_val = pair.first().cloned().unwrap_or(Value::Undefined);
                     let val = pair.get(1).cloned().unwrap_or(Value::Undefined);
                     let key = self.value_to_string(&key_val, host)?;
@@ -397,12 +409,11 @@ impl Vm {
             NativeFn::ObjectHasOwn => self.has_own_property(args.first(), args.get(1), span, host),
             NativeFn::ObjectFreeze => Ok(args.first().cloned().unwrap_or(Value::Undefined)),
             NativeFn::StringFromCharCode => {
-                let mut out = String::new();
-                let mut buf = [0u8; 4];
+                let (mut out, mut buf) = (String::with_capacity(args.len()), [0u8; 4]);
                 for arg in args {
                     self.step(host)?;
-                    let code = to_uint32(arg.to_number()) & 0xFFFF;
-                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    let ch =
+                        char::from_u32(to_uint32(arg.to_number()) & 0xFFFF).unwrap_or('\u{FFFD}');
                     self.push_bounded(&mut out, ch.encode_utf8(&mut buf))?;
                 }
                 Ok(Value::String(self.heap.alloc_string(out)?))
@@ -425,7 +436,6 @@ impl Vm {
             NativeFn::JsonStringify => self.native_json_stringify(args, span, host),
             NativeFn::Math(op) => Ok(Value::Number(eval_math(op, args))),
 
-            // Instance methods
             NativeFn::StringMethod(op) => self.call_string_method(op, this_val, args, span, host),
             NativeFn::ArrayMethod(op) => self.call_array_method(op, this_val, args, span, host),
             NativeFn::NumberMethod(op) => self.call_number_method(op, this_val, args, span),
@@ -491,15 +501,19 @@ impl Vm {
             ));
         };
         let arg = args.first().filter(|v| !matches!(v, Value::Undefined));
+        let check_range = |val: i32, range: std::ops::RangeInclusive<i32>, msg: &'static str| {
+            range
+                .contains(&val)
+                .then_some(val)
+                .ok_or_else(|| ScriptError::runtime(msg, span))
+        };
         let s = match op {
             NumberOp::Fixed => {
-                let d = arg.map_or(0, |v| to_int32(v.to_number()));
-                if !(0..=20).contains(&d) {
-                    return Err(ScriptError::runtime(
-                        "toFixed() digits argument must be between 0 and 20",
-                        span,
-                    ));
-                }
+                let d = check_range(
+                    arg.map_or(0, |v| to_int32(v.to_number())),
+                    0..=20,
+                    "toFixed() digits argument must be between 0 and 20",
+                )?;
                 if n.is_finite() {
                     format!("{:.*}", d as usize, n)
                 } else {
@@ -507,13 +521,11 @@ impl Vm {
                 }
             }
             NumberOp::RadixString => {
-                let r = arg.map_or(10, |v| to_int32(v.to_number()));
-                if !(2..=36).contains(&r) {
-                    return Err(ScriptError::runtime(
-                        "toString() radix must be between 2 and 36",
-                        span,
-                    ));
-                }
+                let r = check_range(
+                    arg.map_or(10, |v| to_int32(v.to_number())),
+                    2..=36,
+                    "toString() radix must be between 2 and 36",
+                )?;
                 if r == 10 || !n.is_finite() || n.fract() != 0.0 || n.abs() >= 1e38 {
                     format_js_number(n)
                 } else {
@@ -523,13 +535,11 @@ impl Vm {
             NumberOp::Precision => match arg {
                 None => format_js_number(n),
                 Some(v) => {
-                    let p = to_int32(v.to_number());
-                    if !(1..=21).contains(&p) {
-                        return Err(ScriptError::runtime(
-                            "toPrecision() argument must be between 1 and 21",
-                            span,
-                        ));
-                    }
+                    let p = check_range(
+                        to_int32(v.to_number()),
+                        1..=21,
+                        "toPrecision() argument must be between 1 and 21",
+                    )?;
                     if n.is_finite() {
                         format_js_precision(n, p as usize)
                     } else {
@@ -555,17 +565,20 @@ impl Vm {
                 span,
             ));
         };
-        let input = self.arg_str(args, 0, "undefined", host)?;
-        let found = re.find_from(&input, 0, || self.step(host))?;
-        match op {
-            RegexOp::Test => Ok(Value::Bool(found.is_some())),
-            RegexOp::Exec => match found {
-                None => Ok(Value::Null),
-                Some((s, e)) => {
-                    let matched = Value::String(self.heap.alloc_string(&input[s..e])?);
-                    Ok(Value::Array(self.heap.alloc_array(vec![matched])?))
-                }
-            },
+        let owned;
+        let input: &str = match args.first() {
+            Some(Value::String(s)) => s.as_str(),
+            Some(v) => {
+                owned = self.value_to_string(v, host)?;
+                owned.as_str()
+            }
+            None => "undefined",
+        };
+        let found = re.find_from(input, 0, || self.step(host))?;
+        match (op, found) {
+            (RegexOp::Test, _) => Ok(Value::Bool(found.is_some())),
+            (RegexOp::Exec, None) => Ok(Value::Null),
+            (RegexOp::Exec, Some((s, e))) => self.alloc_single_match(&input[s..e]),
         }
     }
 
@@ -584,19 +597,29 @@ impl Vm {
             ));
         };
         match op {
-            StringOp::Trim => Ok(Value::String(self.heap.alloc_str(s.trim())?)),
-            StringOp::TrimStart => Ok(Value::String(self.heap.alloc_str(s.trim_start())?)),
-            StringOp::TrimEnd => Ok(Value::String(self.heap.alloc_str(s.trim_end())?)),
-            StringOp::ToLowerCase => Ok(Value::String(self.heap.alloc_string(s.to_lowercase())?)),
-            StringOp::ToUpperCase => Ok(Value::String(self.heap.alloc_string(s.to_uppercase())?)),
+            StringOp::Trim | StringOp::TrimStart | StringOp::TrimEnd => {
+                let sub = match op {
+                    StringOp::Trim => s.trim(),
+                    StringOp::TrimStart => s.trim_start(),
+                    _ => s.trim_end(),
+                };
+                Ok(Value::String(self.heap.alloc_str(sub)?))
+            }
+            StringOp::ToLowerCase | StringOp::ToUpperCase => {
+                let mapped = if op == StringOp::ToLowerCase {
+                    s.to_lowercase()
+                } else {
+                    s.to_uppercase()
+                };
+                Ok(Value::String(self.heap.alloc_string(mapped)?))
+            }
             StringOp::Slice | StringOp::Substring => {
-                let is_slice = op == StringOp::Slice;
-                let units = (!s.is_ascii()).then(|| s.encode_utf16().collect::<Vec<u16>>());
-                let len = units.as_ref().map_or(s.len(), Vec::len);
-                let (lo, hi) = if is_slice {
-                    let start = normalize_index(args.first(), len as isize, 0);
-                    let end = normalize_index(args.get(1), len as isize, len as isize);
-                    (start, end)
+                let len = s.utf16_len();
+                let (lo, hi) = if op == StringOp::Slice {
+                    (
+                        normalize_index(args.first(), len as isize, 0),
+                        normalize_index(args.get(1), len as isize, len as isize),
+                    )
                 } else {
                     let a = clamp_usize(args.first().map_or(0.0, Value::to_number), len);
                     let b = args
@@ -605,16 +628,11 @@ impl Vm {
                         .map_or(len, |v| clamp_usize(v.to_number(), len));
                     if a <= b { (a, b) } else { (b, a) }
                 };
-                let sliced = if let Some(units) = units {
-                    let out = if lo < hi {
-                        String::from_utf16_lossy(&units[lo..hi])
-                    } else {
-                        String::new()
-                    };
-                    self.heap.alloc_string(out)?
-                } else {
-                    self.heap.alloc_str(if lo < hi { &s[lo..hi] } else { "" })?
-                };
+                let sliced = s.slice_utf16(lo, hi);
+                if sliced.len() > 1 {
+                    self.heap
+                        .charge_bytes(sliced.len().saturating_add(STRING_OVERHEAD_BYTES))?;
+                }
                 Ok(Value::String(sliced))
             }
             StringOp::Split => {
@@ -685,33 +703,49 @@ impl Vm {
                 }
                 Ok(Value::Array(self.heap.alloc_array(parts)?))
             }
-            StringOp::Includes | StringOp::StartsWith | StringOp::IndexOf => {
+            StringOp::Includes | StringOp::StartsWith | StringOp::EndsWith | StringOp::IndexOf => {
                 let needle = self.arg_str(args, 0, "undefined", host)?;
+                let u16_len = s.utf16_len();
+                if op == StringOp::EndsWith {
+                    let end_u16 = args
+                        .get(1)
+                        .filter(|v| !matches!(v, Value::Undefined))
+                        .map_or(u16_len, |v| clamp_usize(v.to_number(), u16_len));
+                    let hit = needle.is_empty()
+                        || s.utf16_to_byte_exact(end_u16)
+                            .is_ok_and(|byte_end| s[..byte_end].ends_with(&needle));
+                    return Ok(Value::Bool(hit));
+                }
                 let start = args
                     .get(1)
-                    .map_or(0, |v| clamp_usize(v.to_number(), s.len()));
-                let byte_start = utf16_offset_to_byte(&s, start);
+                    .map_or(0, |v| clamp_usize(v.to_number(), u16_len));
+                if needle.is_empty() {
+                    return Ok(if op == StringOp::IndexOf {
+                        Value::Number(start as f64)
+                    } else {
+                        Value::Bool(true)
+                    });
+                }
+                if op == StringOp::StartsWith {
+                    return Ok(Value::Bool(
+                        s.utf16_to_byte_exact(start)
+                            .is_ok_and(|b| s[b..].starts_with(&needle)),
+                    ));
+                }
+                let byte_start = s.utf16_to_byte_ceil(start);
                 let tail = &s[byte_start..];
-                Ok(match op {
-                    StringOp::Includes => Value::Bool(tail.contains(&needle)),
-                    StringOp::StartsWith => Value::Bool(tail.starts_with(&needle)),
-                    _ => Value::Number(tail.find(&needle).map_or(-1.0, |rel| {
-                        byte_offset_to_utf16(&s, byte_start + rel) as f64
-                    })),
+                Ok(if op == StringOp::Includes {
+                    Value::Bool(tail.contains(&needle))
+                } else {
+                    Value::Number(
+                        tail.find(&needle)
+                            .map_or(-1.0, |rel| s.byte_to_utf16(byte_start + rel) as f64),
+                    )
                 })
-            }
-            StringOp::EndsWith => {
-                let needle = self.arg_str(args, 0, "undefined", host)?;
-                let end_u16 = args
-                    .get(1)
-                    .filter(|v| !matches!(v, Value::Undefined))
-                    .map_or(usize::MAX, |v| clamp_usize(v.to_number(), s.len()));
-                let byte_end = utf16_offset_to_byte(&s, end_u16);
-                Ok(Value::Bool(s[..byte_end].ends_with(&needle)))
             }
             StringOp::LastIndexOf => {
                 let needle = self.arg_str(args, 0, "undefined", host)?;
-                let u16_len = str_utf16_len(&s);
+                let u16_len = s.utf16_len();
                 let pos_u16 = match args.get(1) {
                     None | Some(Value::Undefined) => u16_len,
                     Some(v) => {
@@ -726,17 +760,18 @@ impl Vm {
                 if needle.is_empty() {
                     return Ok(Value::Number(pos_u16 as f64));
                 }
-                let max_start_byte = utf16_offset_to_byte_floor(&s, pos_u16);
-                let mut search_end = max_start_byte.saturating_add(needle.len()).min(s.len());
-                // Every UTF-8 match starting at `<= max_start_byte` ends on a char boundary
-                // `<= max_start_byte + needle.len()`, so snapping down is exact.
+                let mut search_end = s
+                    .utf16_to_byte_floor(pos_u16)
+                    .saturating_add(needle.len())
+                    .min(s.len());
                 while search_end > 0 && !s.is_char_boundary(search_end) {
                     search_end -= 1;
                 }
-                let found = s[..search_end]
-                    .rfind(&needle)
-                    .map(|pos| byte_offset_to_utf16(&s, pos) as f64);
-                Ok(Value::Number(found.unwrap_or(-1.0)))
+                Ok(Value::Number(
+                    s[..search_end]
+                        .rfind(&needle)
+                        .map_or(-1.0, |pos| s.byte_to_utf16(pos) as f64),
+                ))
             }
             StringOp::Replace | StringOp::ReplaceAll => {
                 let replace_all = op == StringOp::ReplaceAll;
@@ -748,13 +783,10 @@ impl Vm {
                         let mut scratch = RegexScratch::default();
                         let mut out = String::new();
                         let (mut last, mut search) = (0usize, 0usize);
-                        loop {
+                        while let Some((ms, me)) = {
                             self.step(host)?;
-                            let Some((ms, me)) =
-                                re.find_in(&indexed, search, &mut scratch, || self.step(host))?
-                            else {
-                                break;
-                            };
+                            re.find_in(&indexed, search, &mut scratch, || self.step(host))?
+                        } {
                             self.push_bounded(&mut out, &s[last..ms])?;
                             self.push_bounded(&mut out, &replacement)?;
                             last = me;
@@ -791,7 +823,7 @@ impl Vm {
                                     self.push_bounded(&mut out, &replacement)?;
                                 }
                             } else {
-                                let mut rest = &*s;
+                                let mut rest: &str = &s;
                                 while let Some(pos) = rest.find(&needle) {
                                     self.step(host)?;
                                     self.push_bounded(&mut out, &rest[..pos])?;
@@ -802,19 +834,10 @@ impl Vm {
                             }
                             out
                         } else if let Some(pos) = s.find(&needle) {
-                            let new_len = s
-                                .len()
-                                .saturating_sub(needle.len())
-                                .saturating_add(replacement.len());
-                            if new_len > self.limits.max_string_bytes {
-                                return Err(ScriptError::StringLimitExceeded {
-                                    limit: self.limits.max_string_bytes,
-                                });
-                            }
-                            let mut out = String::with_capacity(new_len);
-                            out.push_str(&s[..pos]);
-                            out.push_str(&replacement);
-                            out.push_str(&s[pos + needle.len()..]);
+                            let mut out = String::new();
+                            self.push_bounded(&mut out, &s[..pos])?;
+                            self.push_bounded(&mut out, &replacement)?;
+                            self.push_bounded(&mut out, &s[pos + needle.len()..])?;
                             out
                         } else {
                             return Ok(Value::String(s));
@@ -825,55 +848,50 @@ impl Vm {
             }
             StringOp::Match => {
                 let re = self.arg_regex(args.first(), span, host)?;
-                if re.global {
-                    let indexed = RegexText::new(&s);
-                    let mut scratch = RegexScratch::default();
-                    let mut matches = Vec::new();
-                    let mut search = 0usize;
-                    while search <= s.len() {
-                        self.step(host)?;
-                        let Some((ms, me)) =
-                            re.find_in(&indexed, search, &mut scratch, || self.step(host))?
-                        else {
-                            break;
-                        };
-                        self.check_collection_len(matches.len().saturating_add(1))?;
-                        matches.push(Value::String(self.heap.alloc_str(&s[ms..me])?));
-                        search = if me > ms {
-                            me
-                        } else if let Some(next) = next_char_pos(&s, me) {
-                            next
-                        } else {
-                            break;
-                        };
-                    }
-                    if matches.is_empty() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Value::Array(self.heap.alloc_array(matches)?))
-                    }
-                } else {
-                    match re.find_from(&s, 0, || self.step(host))? {
+                if !re.global {
+                    return match re.find_from(&s, 0, || self.step(host))? {
                         None => Ok(Value::Null),
-                        Some((ms, me)) => {
-                            let m = Value::String(self.heap.alloc_str(&s[ms..me])?);
-                            Ok(Value::Array(self.heap.alloc_array(vec![m])?))
-                        }
-                    }
+                        Some((ms, me)) => self.alloc_single_match(&s[ms..me]),
+                    };
+                }
+                let indexed = RegexText::new(&s);
+                let mut scratch = RegexScratch::default();
+                let (mut matches, mut search) = (Vec::new(), 0usize);
+                while search <= s.len() {
+                    self.step(host)?;
+                    let Some((ms, me)) =
+                        re.find_in(&indexed, search, &mut scratch, || self.step(host))?
+                    else {
+                        break;
+                    };
+                    self.check_collection_len(matches.len().saturating_add(1))?;
+                    matches.push(Value::String(self.heap.alloc_str(&s[ms..me])?));
+                    search = if me > ms {
+                        me
+                    } else if let Some(next) = next_char_pos(&s, me) {
+                        next
+                    } else {
+                        break;
+                    };
+                }
+                if matches.is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Array(self.heap.alloc_array(matches)?))
                 }
             }
             StringOp::Search => {
                 let re = self.arg_regex(args.first(), span, host)?;
                 Ok(Value::Number(
                     re.find_from(&s, 0, || self.step(host))?
-                        .map_or(-1.0, |(ms, _)| byte_offset_to_utf16(&s, ms) as f64),
+                        .map_or(-1.0, |(ms, _)| s.byte_to_utf16(ms) as f64),
                 ))
             }
             StringOp::Repeat => {
                 let raw = args.first().map_or(0.0, Value::to_number);
                 let count_f = if raw.is_nan() { 0.0 } else { raw.trunc() };
                 if count_f == 0.0 {
-                    return Ok(Value::String(self.heap.alloc_str("")?));
+                    return Ok(Value::String(JsStr::empty()));
                 }
                 if count_f < 0.0 || !count_f.is_finite() {
                     return Err(ScriptError::runtime(
@@ -893,26 +911,20 @@ impl Vm {
                 Ok(Value::String(self.heap.alloc_string(s.repeat(count))?))
             }
             StringOp::PadStart | StringOp::PadEnd => {
-                // Clamp to `max_string_bytes + 1` so oversize requests trip `StringLimitExceeded`
-                // instead of silently truncating to `max_string_bytes`.
                 let max_bytes = self.limits.max_string_bytes;
                 let target_len = args.first().map_or(0, |v| {
                     clamp_usize(v.to_number(), max_bytes.saturating_add(1))
                 });
-                let cur_u16 = str_utf16_len(&s);
+                let cur_u16 = s.utf16_len();
                 if target_len <= cur_u16 {
                     return Ok(Value::String(s));
                 }
-                let fill = match args.get(1) {
-                    None | Some(Value::Undefined) => " ".to_owned(),
-                    Some(v) => self.value_to_string(v, host)?,
-                };
+                let fill = self.opt_arg_str(args.get(1), " ", host)?;
                 if fill.is_empty() {
                     return Ok(Value::String(s));
                 }
-                let need = target_len - cur_u16;
-                let max_pad = max_bytes.saturating_sub(s.len());
-                let pad_str = if s.is_ascii() && fill.is_ascii() {
+                let (need, max_pad) = (target_len - cur_u16, max_bytes.saturating_sub(s.len()));
+                let pad_str = if s.is_ascii_fast() && fill.is_ascii() {
                     if need > max_pad {
                         return Err(ScriptError::StringLimitExceeded { limit: max_bytes });
                     }
@@ -922,7 +934,6 @@ impl Vm {
                     }
                     p
                 } else {
-                    // Enforce exact UTF-8 byte bound while filling UTF-16 code units.
                     let fill_u16: Vec<u16> = fill.encode_utf16().collect();
                     let mut pad_u16 = Vec::with_capacity(need.min(max_pad));
                     while pad_u16.len() < need {
@@ -938,49 +949,42 @@ impl Vm {
                     }
                     p
                 };
-                let (first, second) = if op == StringOp::PadStart {
-                    (pad_str.as_str(), s.as_ref())
+                let joined = if op == StringOp::PadStart {
+                    [pad_str.as_str(), s.as_str()].concat()
                 } else {
-                    (s.as_ref(), pad_str.as_str())
+                    [s.as_str(), pad_str.as_str()].concat()
                 };
-                Ok(Value::String(
-                    self.heap.alloc_string([first, second].concat())?,
-                ))
+                Ok(Value::String(self.heap.alloc_string(joined)?))
             }
             StringOp::Concat => {
-                let mut out = s.to_string();
+                let mut cur = s;
                 for arg in args {
                     let piece = self.value_to_string(arg, host)?;
-                    self.push_bounded(&mut out, &piece)?;
+                    cur = self.heap.concat_js_str(cur, &piece)?;
                 }
-                Ok(Value::String(self.heap.alloc_string(out)?))
+                Ok(Value::String(cur))
             }
             StringOp::CharAt | StringOp::CharCodeAt => {
                 let raw = args.first().map_or(0.0, Value::to_number);
                 let idx = if raw.is_nan() { 0.0 } else { raw.trunc() };
                 let valid = (idx.is_finite() && idx >= 0.0).then_some(idx as usize);
-                if op == StringOp::CharAt {
-                    let ch = valid.and_then(|i| utf16_unit_str(&s, i));
-                    Ok(Value::String(
-                        self.heap.alloc_str(ch.as_deref().unwrap_or(""))?,
-                    ))
-                } else {
-                    Ok(Value::Number(
+                Ok(if op == StringOp::CharAt {
+                    Value::String(
                         valid
-                            .and_then(|i| utf16_unit_at(&s, i))
+                            .and_then(|i| s.utf16_unit_js_str(i))
+                            .unwrap_or_else(JsStr::empty),
+                    )
+                } else {
+                    Value::Number(
+                        valid
+                            .and_then(|i| s.utf16_unit_at(i))
                             .map_or(f64::NAN, f64::from),
-                    ))
-                }
-            }
-            StringOp::At => {
-                let Some(actual) = resolve_at_index(args.first(), str_utf16_len(&s)) else {
-                    return Ok(Value::Undefined);
-                };
-                Ok(match utf16_unit_str(&s, actual) {
-                    Some(ch) => Value::String(self.heap.alloc_str(&ch)?),
-                    None => Value::Undefined,
+                    )
                 })
             }
+            StringOp::At => Ok(resolve_at_index(args.first(), s.utf16_len())
+                .and_then(|i| s.utf16_unit_js_str(i))
+                .map_or(Value::Undefined, Value::String)),
         }
     }
 
@@ -1005,18 +1009,24 @@ impl Vm {
                 }
                 Ok(Value::Number(self.heap.arr(aid).len() as f64))
             }
-            ArrayOp::Pop => Ok(self.heap.arr_mut(aid).pop().unwrap_or(Value::Undefined)),
-            ArrayOp::Shift => {
-                let arr = self.heap.arr_mut(aid);
-                if arr.is_empty() {
-                    Ok(Value::Undefined)
-                } else {
-                    Ok(arr.remove(0))
+            ArrayOp::Pop => Ok(match self.heap.arr_mut(aid).pop() {
+                Some(v) => {
+                    self.heap.refund_slots(1);
+                    v
                 }
-            }
+                None => Value::Undefined,
+            }),
+            ArrayOp::Shift => Ok(if self.heap.arr(aid).is_empty() {
+                Value::Undefined
+            } else {
+                let v = self.heap.arr_mut(aid).remove(0);
+                self.heap.refund_slots(1);
+                v
+            }),
             ArrayOp::Unshift => {
                 self.check_collection_len(self.heap.arr(aid).len().saturating_add(args.len()))?;
-                self.heap.charge_bytes(args.len().saturating_mul(32))?;
+                self.heap
+                    .charge_bytes(args.len().saturating_mul(VALUE_SLOT_BYTES))?;
                 let arr = self.heap.arr_mut(aid);
                 arr.splice(0..0, args.iter().cloned());
                 Ok(Value::Number(arr.len() as f64))
@@ -1024,8 +1034,10 @@ impl Vm {
             ArrayOp::Slice => {
                 let items = self.heap.arr(aid);
                 let len = items.len() as isize;
-                let start = normalize_index(args.first(), len, 0);
-                let end = normalize_index(args.get(1), len, len);
+                let (start, end) = (
+                    normalize_index(args.first(), len, 0),
+                    normalize_index(args.get(1), len, len),
+                );
                 let out = if start < end {
                     items[start..end].to_vec()
                 } else {
@@ -1036,16 +1048,21 @@ impl Vm {
             ArrayOp::Splice => {
                 let len = self.heap.arr(aid).len() as isize;
                 let start = normalize_index(args.first(), len, len);
-                let delete_count = match args.get(1) {
-                    None => (len as usize).saturating_sub(start),
-                    Some(v) => clamp_usize(v.to_number(), (len as usize).saturating_sub(start)),
-                };
+                let rem_cap = (len as usize).saturating_sub(start);
+                let delete_count = args
+                    .get(1)
+                    .map_or(rem_cap, |v| clamp_usize(v.to_number(), rem_cap));
                 let insert_items = args.get(2..).unwrap_or(&[]);
                 self.check_collection_len(
                     ((len as usize) - delete_count).saturating_add(insert_items.len()),
                 )?;
-                self.heap
-                    .charge_bytes(insert_items.len().saturating_mul(32))?;
+                if insert_items.len() > delete_count {
+                    self.heap.charge_bytes(
+                        (insert_items.len() - delete_count).saturating_mul(VALUE_SLOT_BYTES),
+                    )?;
+                } else {
+                    self.heap.refund_slots(delete_count - insert_items.len());
+                }
                 let removed: Vec<Value> = self
                     .heap
                     .arr_mut(aid)
@@ -1071,10 +1088,7 @@ impl Vm {
                 Ok(Value::Array(self.heap.alloc_array(out)?))
             }
             ArrayOp::Join => {
-                let sep = match args.first() {
-                    None | Some(Value::Undefined) => ",".to_owned(),
-                    Some(v) => self.value_to_string(v, host)?,
-                };
+                let sep = self.opt_arg_str(args.first(), ",", host)?;
                 let mut seen = std::collections::HashSet::new();
                 let joined = self.join_array(aid, &sep, &mut seen, host)?;
                 Ok(Value::String(self.heap.alloc_string(joined)?))
@@ -1090,11 +1104,12 @@ impl Vm {
                     });
                     Ok(Value::Bool(found))
                 } else {
-                    let pos = items[start..]
-                        .iter()
-                        .position(|v| v.strict_eq(&target))
-                        .map_or(-1.0, |p| (start + p) as f64);
-                    Ok(Value::Number(pos))
+                    Ok(Value::Number(
+                        items[start..]
+                            .iter()
+                            .position(|v| v.strict_eq(&target))
+                            .map_or(-1.0, |p| (start + p) as f64),
+                    ))
                 }
             }
             ArrayOp::LastIndexOf => {
@@ -1116,15 +1131,14 @@ impl Vm {
                         }
                     },
                 };
-                let found = if end < 0 {
+                Ok(Value::Number(if end < 0 {
                     -1.0
                 } else {
                     items[..=end as usize]
                         .iter()
                         .rposition(|v| v.strict_eq(&target))
                         .map_or(-1.0, |p| p as f64)
-                };
-                Ok(Value::Number(found))
+                }))
             }
             ArrayOp::At => {
                 let items = self.heap.arr(aid);
@@ -1152,27 +1166,18 @@ impl Vm {
             | ArrayOp::Some
             | ArrayOp::Every
             | ArrayOp::ForEach => {
-                let method = match op {
-                    ArrayOp::FlatMap => "flatMap",
-                    ArrayOp::Map => "map",
-                    ArrayOp::Filter => "filter",
-                    ArrayOp::Find => "find",
-                    ArrayOp::FindIndex => "findIndex",
-                    ArrayOp::Some => "some",
-                    ArrayOp::Every => "every",
-                    ArrayOp::ForEach => "forEach",
-                    _ => unreachable!(),
-                };
-                let cb = require_callback(args.first(), method, span)?;
+                let cb = require_callback(args.first(), op.as_str(), span)?;
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let items = self.heap.arr(aid).to_vec();
-                let mut out = if matches!(op, ArrayOp::Map) {
-                    Vec::with_capacity(items.len())
-                } else {
-                    Vec::new()
-                };
-                for (i, item) in items.into_iter().enumerate() {
+                let init_len = self.heap.arr(aid).len();
+                let mut out = Vec::with_capacity(if op == ArrayOp::Map { init_len } else { 0 });
+                for i in 0..init_len {
                     self.step(host)?;
+                    let item = self
+                        .heap
+                        .arr(aid)
+                        .get(i)
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
                     let res = self.call_value(
                         cb.clone(),
                         this_arg.clone(),
@@ -1182,11 +1187,7 @@ impl Vm {
                     )?;
                     match op {
                         ArrayOp::Map => out.push(res),
-                        ArrayOp::Filter => {
-                            if res.is_truthy() {
-                                out.push(item);
-                            }
-                        }
+                        ArrayOp::Filter if res.is_truthy() => out.push(item),
                         ArrayOp::FlatMap => match res {
                             Value::Array(inner) => {
                                 let slice = self.heap.arr(inner);
@@ -1220,33 +1221,32 @@ impl Vm {
             }
             ArrayOp::Reduce | ArrayOp::ReduceRight => {
                 let cb = require_callback(args.first(), "reduce", span)?;
-                let items = self.heap.arr(aid).to_vec();
-                let forward = op == ArrayOp::Reduce;
-                let len = items.len();
-                let mut step_idx = 0usize;
+                let (forward, len) = (op == ArrayOp::Reduce, self.heap.arr(aid).len());
+                let mut start_k = 0usize;
                 let mut acc = if args.len() >= 2 {
                     args[1].clone()
                 } else if len > 0 {
-                    step_idx = 1;
-                    items[if forward { 0 } else { len - 1 }].clone()
+                    start_k = 1;
+                    self.heap.arr(aid)[if forward { 0 } else { len - 1 }].clone()
                 } else {
                     return Err(ScriptError::runtime(
                         "Reduce of empty array with no initial value",
                         span,
                     ));
                 };
-                for k in step_idx..len {
+                for k in start_k..len {
                     self.step(host)?;
                     let idx = if forward { k } else { len - 1 - k };
+                    let elem = self
+                        .heap
+                        .arr(aid)
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
                     acc = self.call_value(
                         cb.clone(),
                         Value::Undefined,
-                        &[
-                            acc,
-                            items[idx].clone(),
-                            Value::Number(idx as f64),
-                            Value::Array(aid),
-                        ],
+                        &[acc, elem, Value::Number(idx as f64), Value::Array(aid)],
                         span,
                         host,
                     )?;
@@ -1264,21 +1264,21 @@ impl Vm {
                         ));
                     }
                 };
-                let items = self.heap.arr(aid).to_vec();
-                let sorted = self.bounded_merge_sort(items, cmp.as_ref(), span, host)?;
-                *self.heap.arr_mut(aid) = sorted;
+                let mut items = self.heap.arr(aid).to_vec();
+                let mut scratch = vec![Value::Undefined; items.len()];
+                self.merge_sort_in_place(&mut items, &mut scratch, cmp.as_ref(), span, host)?;
+                *self.heap.arr_mut(aid) = items;
                 Ok(Value::Array(aid))
             }
             ArrayOp::Fill => {
                 let fill_val = args.first().cloned().unwrap_or(Value::Undefined);
                 let len = self.heap.arr(aid).len() as isize;
-                let start = normalize_index(args.get(1), len, 0);
-                let end = normalize_index(args.get(2), len, len);
+                let (start, end) = (
+                    normalize_index(args.get(1), len, 0),
+                    normalize_index(args.get(2), len, len),
+                );
                 if start < end {
-                    let arr = self.heap.arr_mut(aid);
-                    for slot in &mut arr[start..end] {
-                        *slot = fill_val.clone();
-                    }
+                    self.heap.arr_mut(aid)[start..end].fill(fill_val);
                 }
                 Ok(Value::Array(aid))
             }
@@ -1292,9 +1292,10 @@ impl Vm {
         out: &mut Vec<Value>,
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
-        let items = self.heap.arr(aid).to_vec();
-        for item in items {
+        let len = self.heap.arr(aid).len();
+        for i in 0..len {
             self.step(host)?;
+            let item = self.heap.arr(aid)[i].clone();
             if depth > 0
                 && let Value::Array(inner) = item
             {
@@ -1307,35 +1308,38 @@ impl Vm {
         Ok(())
     }
 
-    fn bounded_merge_sort(
+    fn merge_sort_in_place(
         &mut self,
-        items: Vec<Value>,
+        items: &mut [Value],
+        scratch: &mut [Value],
         cmp: Option<&Value>,
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
-    ) -> Result<Vec<Value>, ScriptError> {
-        if items.len() <= 1 {
-            return Ok(items);
+    ) -> Result<(), ScriptError> {
+        let len = items.len();
+        if len <= 1 {
+            return Ok(());
         }
-        let mid = items.len() / 2;
-        let left = self.bounded_merge_sort(items[..mid].to_vec(), cmp, span, host)?;
-        let right = self.bounded_merge_sort(items[mid..].to_vec(), cmp, span, host)?;
-        let mut out = Vec::with_capacity(left.len() + right.len());
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < left.len() && j < right.len() {
+        let mid = len / 2;
+        self.merge_sort_in_place(&mut items[..mid], &mut scratch[..mid], cmp, span, host)?;
+        self.merge_sort_in_place(&mut items[mid..], &mut scratch[mid..], cmp, span, host)?;
+        let (mut i, mut j, mut k) = (0usize, mid, 0usize);
+        while i < mid && j < len {
             self.step(host)?;
-            let ord = self.compare_sort_values(&left[i], &right[j], cmp, span, host)?;
-            if ord <= 0.0 {
-                out.push(left[i].clone());
+            if self.compare_sort_values(&items[i], &items[j], cmp, span, host)? <= 0.0 {
+                scratch[k] = items[i].clone();
                 i += 1;
             } else {
-                out.push(right[j].clone());
+                scratch[k] = items[j].clone();
                 j += 1;
             }
+            k += 1;
         }
-        out.extend_from_slice(&left[i..]);
-        out.extend_from_slice(&right[j..]);
-        Ok(out)
+        scratch[k..k + (mid - i)].clone_from_slice(&items[i..mid]);
+        k += mid - i;
+        scratch[k..k + (len - j)].clone_from_slice(&items[j..len]);
+        items.clone_from_slice(&scratch[..len]);
+        Ok(())
     }
 
     fn compare_sort_values(
@@ -1346,33 +1350,27 @@ impl Vm {
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<f64, ScriptError> {
-        if matches!(a, Value::Undefined) && matches!(b, Value::Undefined) {
-            return Ok(0.0);
-        }
-        if matches!(a, Value::Undefined) {
-            return Ok(1.0);
-        }
-        if matches!(b, Value::Undefined) {
-            return Ok(-1.0);
+        match (matches!(a, Value::Undefined), matches!(b, Value::Undefined)) {
+            (true, true) => return Ok(0.0),
+            (true, false) => return Ok(1.0),
+            (false, true) => return Ok(-1.0),
+            (false, false) => {}
         }
         if let Some(func) = cmp {
-            let res = self.call_value(
-                func.clone(),
-                Value::Undefined,
-                &[a.clone(), b.clone()],
-                span,
-                host,
-            )?;
-            let n = res.to_number();
+            let n = self
+                .call_value(
+                    func.clone(),
+                    Value::Undefined,
+                    &[a.clone(), b.clone()],
+                    span,
+                    host,
+                )?
+                .to_number();
             Ok(if n.is_nan() { 0.0 } else { n })
         } else {
             let sa = self.value_to_string(a, host)?;
             let sb = self.value_to_string(b, host)?;
-            Ok(match sa.cmp(&sb) {
-                std::cmp::Ordering::Less => -1.0,
-                std::cmp::Ordering::Equal => 0.0,
-                std::cmp::Ordering::Greater => 1.0,
-            })
+            Ok(f64::from(sa.cmp(&sb) as i8))
         }
     }
 
@@ -1438,13 +1436,13 @@ fn normalize_index(arg: Option<&Value>, len: isize, default: isize) -> usize {
         Some(v) => v.to_number(),
     };
     if raw.is_nan() || raw == f64::NEG_INFINITY {
-        return 0;
+        0
+    } else if raw == f64::INFINITY {
+        len as usize
+    } else {
+        let idx = raw.trunc() as isize;
+        (if idx < 0 { len + idx } else { idx }).clamp(0, len) as usize
     }
-    if raw == f64::INFINITY {
-        return len as usize;
-    }
-    let idx = raw.trunc() as isize;
-    (if idx < 0 { len + idx } else { idx }).clamp(0, len) as usize
 }
 
 fn clamp_usize(n: f64, max: usize) -> usize {
@@ -1457,94 +1455,17 @@ fn clamp_usize(n: f64, max: usize) -> usize {
     }
 }
 
-pub(super) fn str_utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.encode_utf16().count()
-    }
-}
-
-pub(super) fn utf16_unit_at(s: &str, idx: usize) -> Option<u16> {
-    if s.is_ascii() {
-        return s.as_bytes().get(idx).map(|&b| u16::from(b));
-    }
-    let mut u16_pos = 0usize;
-    let mut buf = [0u16; 2];
-    for ch in s.chars() {
-        let units = ch.encode_utf16(&mut buf);
-        if idx < u16_pos + units.len() {
-            return Some(units[idx - u16_pos]);
-        }
-        u16_pos += units.len();
-    }
-    None
-}
-
-pub(super) fn utf16_unit_str(s: &str, idx: usize) -> Option<std::borrow::Cow<'_, str>> {
-    if s.is_ascii() {
-        return (idx < s.len()).then(|| std::borrow::Cow::Borrowed(&s[idx..idx + 1]));
-    }
-    let code = utf16_unit_at(s, idx)?;
-    Some(std::borrow::Cow::Owned(String::from_utf16_lossy(&[code])))
-}
-
-fn byte_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
-    if s.is_ascii() {
-        byte_offset.min(s.len())
-    } else {
-        s[..byte_offset].encode_utf16().count()
-    }
-}
-
-fn utf16_offset_to_byte(s: &str, u16_offset: usize) -> usize {
-    if s.is_ascii() {
-        return u16_offset.min(s.len());
-    }
-    let mut u16_pos = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if u16_pos >= u16_offset {
-            return byte_idx;
-        }
-        u16_pos += ch.len_utf16();
-    }
-    s.len()
-}
-
-fn utf16_offset_to_byte_floor(s: &str, u16_offset: usize) -> usize {
-    if s.is_ascii() {
-        return u16_offset.min(s.len());
-    }
-    let mut last_byte = 0usize;
-    let mut u16_pos = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if u16_pos > u16_offset {
-            return last_byte;
-        }
-        last_byte = byte_idx;
-        u16_pos += ch.len_utf16();
-    }
-    if u16_offset >= u16_pos {
-        s.len()
-    } else {
-        last_byte
-    }
-}
-
 fn format_int_radix(n: i128, radix: u32) -> String {
     if n == 0 {
         return "0".into();
     }
-    let neg = n < 0;
-    let mut val = n.unsigned_abs();
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut chars = Vec::new();
+    let (mut val, mut chars) = (n.unsigned_abs(), Vec::new());
     while val > 0 {
-        let rem = (val % u128::from(radix)) as usize;
-        chars.push(DIGITS[rem] as char);
+        chars.push(DIGITS[(val % u128::from(radix)) as usize] as char);
         val /= u128::from(radix);
     }
-    if neg {
+    if n < 0 {
         chars.push('-');
     }
     chars.into_iter().rev().collect()
@@ -1558,43 +1479,35 @@ fn format_js_precision(n: f64, p: usize) -> String {
             format!("0.{}", "0".repeat(p - 1))
         };
     }
-    let prefix = if n.is_sign_negative() { "-" } else { "" };
-    let abs = n.abs();
+    let (prefix, abs) = (if n.is_sign_negative() { "-" } else { "" }, n.abs());
     let sci = format!("{:.*e}", p - 1, abs);
     let (mantissa, raw_exp) = sci.split_once('e').unwrap();
     let exp_val: i32 = raw_exp.parse().unwrap_or(0);
     if exp_val < -6 || exp_val >= p as i32 {
-        if exp_val >= 0 {
-            format!("{prefix}{mantissa}e+{exp_val}")
-        } else {
-            format!("{prefix}{mantissa}e{exp_val}")
-        }
+        let sign = if exp_val >= 0 { "+" } else { "" };
+        format!("{prefix}{mantissa}e{sign}{exp_val}")
     } else {
-        let frac = ((p as i32) - 1 - exp_val).max(0) as usize;
-        format!("{prefix}{:.*}", frac, abs)
+        format!(
+            "{prefix}{:.*}",
+            ((p as i32) - 1 - exp_val).max(0) as usize,
+            abs
+        )
     }
 }
 
 fn js_parse_int(s: &str, radix: i32) -> f64 {
-    let mut trimmed = s.trim_start();
-    let neg = if let Some(rest) = trimmed.strip_prefix('-') {
-        trimmed = rest;
-        true
-    } else {
-        if let Some(rest) = trimmed.strip_prefix('+') {
-            trimmed = rest;
-        }
-        false
-    };
     if radix != 0 && !(2..=36).contains(&radix) {
         return f64::NAN;
     }
+    let trimmed = s.trim_start();
+    let (neg, mut rest) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
     let hex_stripped = (radix == 0 || radix == 16)
-        && if let Some(rest) = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-        {
-            trimmed = rest;
+        && if let Some(tail) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            rest = tail;
             true
         } else {
             false
@@ -1604,12 +1517,9 @@ fn js_parse_int(s: &str, radix: i32) -> f64 {
     } else {
         radix as u32
     };
-    let mut acc = 0f64;
-    let mut any = false;
-    for ch in trimmed.chars() {
-        let Some(d) = ch.to_digit(r) else {
-            break;
-        };
+    let (mut acc, mut any) = (0f64, false);
+    for ch in rest.chars() {
+        let Some(d) = ch.to_digit(r) else { break };
         any = true;
         acc = acc * f64::from(r) + f64::from(d);
     }
@@ -1631,33 +1541,28 @@ fn js_parse_float(s: &str) -> f64 {
         return f64::NEG_INFINITY;
     }
     let bytes = trimmed.as_bytes();
-    let mut i = usize::from(bytes.first().is_some_and(|b| matches!(b, b'+' | b'-')));
-    let d0 = i;
-    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-    }
-    let mut has_digits = i > d0;
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        let d1 = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
+    let scan_digits = |mut idx: usize| {
+        let start = idx;
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
         }
-        has_digits |= i > d1;
+        (idx, idx > start)
+    };
+    let i0 = usize::from(bytes.first().is_some_and(|b| matches!(b, b'+' | b'-')));
+    let (mut i, mut has_digits) = scan_digits(i0);
+    if bytes.get(i) == Some(&b'.') {
+        let (next, frac_digits) = scan_digits(i + 1);
+        i = next;
+        has_digits |= frac_digits;
     }
     if !has_digits {
         return f64::NAN;
     }
-    let before_exp = i;
     if bytes.get(i).is_some_and(|b| matches!(b, b'e' | b'E')) {
-        i += 1;
-        i += usize::from(bytes.get(i).is_some_and(|b| matches!(b, b'+' | b'-')));
-        let exp_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == exp_start {
-            i = before_exp;
+        let exp_sign = usize::from(bytes.get(i + 1).is_some_and(|b| matches!(b, b'+' | b'-')));
+        let (end, exp_digits) = scan_digits(i + 1 + exp_sign);
+        if exp_digits {
+            i = end;
         }
     }
     trimmed[..i].parse::<f64>().unwrap_or(f64::NAN)
@@ -1727,13 +1632,17 @@ fn eval_math(op: MathOp, args: &[Value]) -> f64 {
                 }
             }
             if has_nan {
-                return f64::NAN;
+                f64::NAN
+            } else if max_abs == 0.0 {
+                0.0
+            } else {
+                max_abs
+                    * args
+                        .iter()
+                        .map(|v| (v.to_number() / max_abs).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
             }
-            if max_abs == 0.0 {
-                return 0.0;
-            }
-            let sum: f64 = args.iter().map(|v| (v.to_number() / max_abs).powi(2)).sum();
-            max_abs * sum.sqrt()
         }
     }
 }

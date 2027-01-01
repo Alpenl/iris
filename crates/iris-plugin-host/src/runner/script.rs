@@ -185,13 +185,10 @@ impl<T> ScriptReady<T> {
     fn check(&self) -> Result<(), ScriptRuntimeError> {
         self.ticket.check()?;
         trusted(&self.selected, &self.trust)?;
-        if let Some(token) = &self.callback_token
-            && !token.is_live()
-        {
+        if self.callback_token.as_ref().is_some_and(|t| !t.is_live()) {
             return Err(ScriptError::Closed.into());
         }
-        self.ticket.check()?;
-        Ok(())
+        self.ticket.check().map_err(Into::into)
     }
 
     pub fn finish(
@@ -234,10 +231,12 @@ impl<T> ScriptReady<T> {
                 }
                 return Err(ErrorCode::StaleHandle.into());
             }
-            for (access, binding) in &self.extra_grants {
-                if !session.holds(index, *access, binding) {
-                    return Err(ErrorCode::Denied.into());
-                }
+            if !self
+                .extra_grants
+                .iter()
+                .all(|(a, b)| session.holds(index, *a, b))
+            {
+                return Err(ErrorCode::Denied.into());
             }
             Ok(())
         })();
@@ -245,24 +244,24 @@ impl<T> ScriptReady<T> {
             session.cancel(&self.call);
             return Err(err);
         }
-        let execution = self
-            .execution
-            .take()
-            .ok_or(ScriptRuntimeError::Host(ErrorCode::StaleHandle))?;
         let ScriptExecution {
             value,
             plugin_id,
             media_key,
             media_writes,
-        } = execution;
+        } = self
+            .execution
+            .take()
+            .ok_or(ScriptRuntimeError::Host(ErrorCode::StaleHandle))?;
         let media_state = self.media_state.clone();
-        let committed = session.execute(index, &self.call, scope, self.primary_access, || {
-            if let Some(key) = media_key {
-                media_state.apply_delta(&plugin_id, key, media_writes)?;
-            }
-            Ok::<T, ErrorCode>(value)
-        })?;
-        committed.map_err(ScriptRuntimeError::from)
+        session
+            .execute(index, &self.call, scope, self.primary_access, || {
+                if let Some(key) = media_key {
+                    media_state.apply_delta(&plugin_id, key, media_writes)?;
+                }
+                Ok::<T, ErrorCode>(value)
+            })?
+            .map_err(ScriptRuntimeError::from)
     }
 }
 
@@ -288,7 +287,7 @@ impl ScriptReady<ScriptViewerResult> {
         if !self
             .viewer_input
             .as_ref()
-            .is_some_and(|token| token.same_token(input.token()))
+            .is_some_and(|t| t.same_token(input.token()))
             || offer.viewer().is_none()
             || !offer.current(index, current, input)
         {
@@ -300,20 +299,12 @@ impl ScriptReady<ScriptViewerResult> {
 }
 
 fn is_normal_window_scope(scope: Scope) -> bool {
-    matches!(
-        scope,
-        Scope::Normal {
-            profile,
-            window,
-            view,
-            ..
-        } if profile != 0 && window != 0 && view != 0
-    )
+    matches!(scope, Scope::Normal { profile, window, view, .. } if profile != 0 && window != 0 && view != 0)
 }
 
-fn is_script_command_capability(capability: Capability) -> bool {
+fn is_script_command_capability(cap: Capability) -> bool {
     matches!(
-        capability,
+        cap,
         Capability::Notifications
             | Capability::ReadState
             | Capability::Annotations
@@ -321,9 +312,9 @@ fn is_script_command_capability(capability: Capability) -> bool {
     )
 }
 
-fn is_script_panel_capability(capability: Capability) -> bool {
+fn is_script_panel_capability(cap: Capability) -> bool {
     matches!(
-        capability,
+        cap,
         Capability::UiDockPanel
             | Capability::UiSidebar
             | Capability::UiModal
@@ -335,25 +326,24 @@ fn collect_grants(
     index: &ManifestIndex,
     session: &Session,
     owner: &Registration,
-    primary: (Access, &Binding),
+    (primary_access, primary_binding): (Access, &Binding),
     extra_grants: &[(Access, Binding)],
     allow_primary: fn(Capability) -> bool,
 ) -> Result<PermissionGrant, ScriptRuntimeError> {
-    let (primary_access, primary_binding) = primary;
-    if primary_access.requester() != Requester::User
-        || primary_access.is_outbound()
+    let valid_user_grant = |a: Access, b: &Binding| {
+        a.requester() == Requester::User && !a.is_outbound() && session.holds(index, a, b)
+    };
+    if !session.is_enabled(owner)
         || !allow_primary(primary_access.capability())
-        || !session.is_enabled(owner)
-        || !session.holds(index, primary_access, primary_binding)
+        || !valid_user_grant(primary_access, primary_binding)
     {
         return Err(ErrorCode::Denied.into());
     }
-    let mut caps = vec![primary_access.capability()];
+    let mut caps = Vec::with_capacity(1 + extra_grants.len());
+    caps.push(primary_access.capability());
     for (access, binding) in extra_grants {
-        if access.requester() != Requester::User
-            || access.is_outbound()
-            || access.capability() == Capability::ReadSelectedResource
-            || !session.holds(index, *access, binding)
+        if access.capability() == Capability::ReadSelectedResource
+            || !valid_user_grant(*access, binding)
         {
             return Err(ErrorCode::Denied.into());
         }
@@ -363,27 +353,12 @@ fn collect_grants(
 }
 
 fn validate_panel_declaration(manifest: &Manifest, panel_id: &str, primary: Capability) -> bool {
-    if !declares_script_panel(manifest, panel_id) {
-        return false;
-    }
-    match primary {
-        Capability::UiDockPanel => manifest.dock_panels.iter().any(|p| p.id == panel_id),
-        Capability::UiSidebar | Capability::UiModal | Capability::UiToolbar => true,
-        _ => false,
-    }
-}
-
-fn script_manifest<'a>(
-    index: &'a ManifestIndex,
-    owner: &Registration,
-) -> Result<(&'a Manifest, Result<[u8; 32], ErrorCode>), ScriptRuntimeError> {
-    let (manifest, declaration) = index
-        .get_with_fingerprint(owner)
-        .ok_or(ErrorCode::StaleHandle)?;
-    if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script) {
-        return Err(ErrorCode::Unsupported.into());
-    }
-    Ok((manifest, declaration))
+    declares_script_panel(manifest, panel_id)
+        && match primary {
+            Capability::UiDockPanel => manifest.dock_panels.iter().any(|p| p.id == panel_id),
+            Capability::UiSidebar | Capability::UiModal | Capability::UiToolbar => true,
+            _ => false,
+        }
 }
 
 struct ScriptCallArgs<'a> {
@@ -416,17 +391,21 @@ impl Runner {
 
     fn submit_script_action<T>(
         &mut self,
-        ctx: (&ManifestIndex, &mut Session, Installation),
+        (index, session, installation): (&ManifestIndex, &mut Session, Installation),
         args: ScriptCallArgs<'_>,
-        policy: (fn(Capability) -> bool, bool),
-        check_manifest: impl FnOnce(&Manifest) -> Result<(), ScriptRuntimeError>,
+        (allow_primary, require_existing): (fn(Capability) -> bool, bool),
+        check_manifest: impl FnOnce(&Manifest) -> bool,
         action: ScriptAction,
         wrap_reply: WrapReply<T>,
     ) -> Result<ScriptPending<T>, ScriptRuntimeError> {
-        let (index, session, installation) = ctx;
-        let (allow_primary, require_existing) = policy;
-        let (manifest, declaration) = script_manifest(index, args.owner)?;
-        check_manifest(manifest)?;
+        let (manifest, declaration) = index
+            .get_with_fingerprint(args.owner)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script)
+            || !check_manifest(manifest)
+        {
+            return Err(ErrorCode::Unsupported.into());
+        }
         let grants = collect_grants(
             index,
             session,
@@ -474,11 +453,7 @@ impl Runner {
             (index, session, installation),
             call_args!(request),
             (is_script_command_capability, false),
-            |m| {
-                declares_script_command(m, request.command_id)
-                    .then_some(())
-                    .ok_or_else(|| ErrorCode::Unsupported.into())
-            },
+            |m| declares_script_command(m, request.command_id),
             ScriptAction::Command {
                 entry: request.entry,
             },
@@ -504,11 +479,7 @@ impl Runner {
             (index, session, installation),
             call_args!(request),
             (is_script_panel_capability, false),
-            |m| {
-                validate_panel_declaration(m, request.panel_id, primary_cap)
-                    .then_some(())
-                    .ok_or_else(|| ErrorCode::Unsupported.into())
-            },
+            |m| validate_panel_declaration(m, request.panel_id, primary_cap),
             ScriptAction::RenderPanel,
             ReplySlot::ScriptPanel,
         )
@@ -533,12 +504,11 @@ impl Runner {
         {
             return Err(ErrorCode::StaleHandle.into());
         }
-        // Callbacks MUST target the existing live lane; never spawn a fresh instance.
         self.submit_script_action(
             (index, session, installation),
             call_args!(request),
             (is_script_panel_capability, true),
-            |_| Ok(()),
+            |_| true,
             ScriptAction::InvokeCallback {
                 token: request.token.clone(),
                 callback_id: request.callback_id,
@@ -664,16 +634,21 @@ impl Runner {
 
     fn enqueue_script<T>(
         &mut self,
-        ctx: (&Session, Installation, Option<lane::Reservation>, Call),
-        meta: (ScriptCallArgs<'_>, [u8; 32], PermissionGrant),
+        (session, installation, existing, call): (
+            &Session,
+            Installation,
+            Option<lane::Reservation>,
+            Call,
+        ),
+        (args, declaration, grants): (ScriptCallArgs<'_>, [u8; 32], PermissionGrant),
         action: ScriptAction,
         wrap_reply: WrapReply<T>,
     ) -> Result<ScriptPending<T>, ScriptRuntimeError> {
-        let (session, installation, existing, call) = ctx;
-        let (args, declaration, grants) = meta;
-        let worker = call.worker().clone();
-        let cancel = call.cancel_token().clone();
-        let deadline = call.deadline();
+        let (worker, cancel, deadline) = (
+            call.worker().clone(),
+            call.cancel_token().clone(),
+            call.deadline(),
+        );
         let slot = match self.acquire_slot(session, &installation.1, args.scope, &worker, existing)
         {
             Ok(slot) => slot,

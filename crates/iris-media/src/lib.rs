@@ -480,6 +480,28 @@ impl Drop for Playback {
 }
 
 #[cfg(test)]
+impl Update {
+    pub(crate) fn empty(id: LoadId) -> Self {
+        Self {
+            id,
+            state: State::default(),
+            still_revision: None,
+            embedded_sensor: None,
+            full_size: None,
+            timeline: None,
+            source_color: None,
+            output: Default::default(),
+            audio_names: Default::default(),
+            subtitles: Default::default(),
+            stats: PlaybackStats::default(),
+            frame: None,
+            video: None,
+            receipts: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod receipt_tests {
     use super::*;
     use iris_core::{Action, Session};
@@ -498,21 +520,9 @@ mod receipt_tests {
         let (sender, receiver) = sync_channel(1);
         let publish = |receipts| {
             shared.publish(Ok(Update {
-                id,
-                state: State::default(),
-                still_revision: None,
-                embedded_sensor: None,
-                full_size: None,
-                timeline: None,
-                source_color: None,
-                output: Default::default(),
-                audio_names: Default::default(),
-                subtitles: Default::default(),
-                stats: PlaybackStats::default(),
-                frame: None,
-                video: None,
                 receipts,
-            }));
+                ..Update::empty(id)
+            }))
         };
         let mut expected = Vec::new();
         for index in 0..COMMAND_LIMIT {

@@ -3,7 +3,7 @@
 //! transport. Neither losing a race nor losing a receipt can trigger a retry.
 
 use super::{
-    Counts, Error, Host, Jobs, MAX_AUDIO_BYTES, Request, Selection, Visibility, linear,
+    Counts, Error, Host, Jobs, MAX_AUDIO_BYTES, Request, Selection, Visibility, Work, linear,
     resource_identity, sha256,
 };
 use crate::{
@@ -18,9 +18,6 @@ use serde::{Deserialize, Serialize};
 mod local;
 pub use local::LocalCheckpoint;
 
-/// Adapter to the current normal profile's SQLite writer. The key is the
-/// stable job id within that profile. None means insert only. Successful
-/// revisions strictly increase and cannot be reused after deletion.
 pub trait Journal {
     fn load(&self, profile: u64, id: u64) -> Result<Option<(u64, Vec<u8>)>, Error>;
     fn commit(
@@ -42,7 +39,6 @@ pub enum Persistence<'a> {
         journal: &'a mut dyn Journal,
         recipient: Option<u64>,
     },
-    /// An explicit choice of the particular local progress shown to the user.
     ResumeLocal {
         journal: &'a mut dyn Journal,
         checkpoint: LocalCheckpoint,
@@ -66,13 +62,10 @@ struct Definition {
     license: String,
     weights: [u64; 6],
     weights_sha256: [u8; 32],
-    // Only an explicit null identifies a local result. Missing data must
-    // never convert an outbound checkpoint into a local one.
     #[serde(deserialize_with = "Option::deserialize")]
     recipient: Option<u64>,
 }
 
-// A missing terminal marker must fail decoding, never mean "resumable".
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 enum Status {
     Running,
@@ -164,7 +157,6 @@ impl Record {
                 record = previous;
                 record.status = Status::Running;
             }
-            // Fence older instances, including a suspended transport preview.
             record.save(journal)?;
         }
         Ok(record)
@@ -174,6 +166,7 @@ impl Record {
         let (revision, bytes) = journal.load(profile, id)?.ok_or(Error::Journal)?;
         let mut record: Self =
             bounded_json::decode_exact(&bytes, MESSAGE_LIMIT).map_err(|_| Error::Journal)?;
+        let total_frames = record.definition.input_bytes / linear::FRAME_BYTES;
         if revision == 0
             || profile == 0
             || id == 0
@@ -188,11 +181,10 @@ impl Record {
             || record.definition.recipient == Some(0)
             || record.id() != id
             || record.counts.positive > record.counts.frames
-            || record.counts.frames > record.definition.input_bytes / linear::FRAME_BYTES
+            || record.counts.frames > total_frames
             || (matches!(record.status, Status::Cancelled | Status::Paused)
                 && record.definition.recipient.is_some())
-            || (matches!(record.status, Status::Closed(_))
-                && record.counts.frames != record.definition.input_bytes / linear::FRAME_BYTES)
+            || (matches!(record.status, Status::Closed(_)) && record.counts.frames != total_frames)
         {
             return Err(Error::Journal);
         }
@@ -211,8 +203,6 @@ impl Record {
     }
 }
 
-/// Display the exact immutable payload to the user. A separate outbound
-/// session must have both grants for this destination and checkpoint revision.
 #[derive(PartialEq, Eq)]
 pub struct Review {
     id: u64,
@@ -248,6 +238,22 @@ impl Jobs {
             .ok_or(Error::Changed)
     }
 
+    fn ready_work(
+        &self,
+        host: &Host<'_, impl ReleaseVerifier>,
+        id: u64,
+        session: &Session,
+        scope: Scope,
+    ) -> Result<(usize, &Work), Error> {
+        let i = self.position(id)?;
+        let work = &self.work[i];
+        work.check(host, session, scope)?;
+        if !work.ready() || work.control.paused() {
+            return Err(Error::Pending);
+        }
+        Ok((i, work))
+    }
+
     pub fn checkpoint(
         &mut self,
         host: &Host<'_, impl ReleaseVerifier>,
@@ -262,7 +268,6 @@ impl Jobs {
         work.record.save(journal)
     }
 
-    /// Local results cannot also be consumed as outbound work.
     pub fn finish(
         &mut self,
         host: &Host<'_, impl ReleaseVerifier>,
@@ -271,23 +276,13 @@ impl Jobs {
         scope: Scope,
         journal: Option<&mut dyn Journal>,
     ) -> Result<Counts, Error> {
-        let i = self.position(id)?;
-        let work = &self.work[i];
-        work.check(host, session, scope)?;
-        if !work.ready() || work.control.paused() {
-            return Err(Error::Pending);
-        }
+        let (i, work) = self.ready_work(host, id, session, scope)?;
         if work.record.definition.recipient.is_some()
             || work.record.revision.is_some() != journal.is_some()
-        {
-            return Err(Error::Denied);
-        }
-        // The retained archive can change independently of its selection
-        // while waiting for the desktop to collect a completed local job.
-        if !work
-            .selection
-            .release
-            .same_selection(&host.current(&work.selection.owner)?)
+            || !work
+                .selection
+                .release
+                .same_selection(&host.current(&work.selection.owner)?)
         {
             return Err(Error::Denied);
         }
@@ -303,7 +298,6 @@ impl Jobs {
             .map_err(|_| Error::Denied)?
     }
 
-    /// No raw PCM is a deliverable. The payload is limited to the two counts.
     pub fn review(
         &self,
         host: &Host<'_, impl ReleaseVerifier>,
@@ -311,11 +305,7 @@ impl Jobs {
         source: &Session,
         scope: Scope,
     ) -> Result<Review, Error> {
-        let work = &self.work[self.position(id)?];
-        work.check(host, source, scope)?;
-        if !work.ready() || work.control.paused() {
-            return Err(Error::Pending);
-        }
+        let (_, work) = self.ready_work(host, id, source, scope)?;
         let recipient = work.record.definition.recipient.ok_or(Error::Denied)?;
         let revision = work.record.revision.ok_or(Error::Denied)?;
         let bytes = bounded_json::encode(&work.record.counts, 128).map_err(|_| Error::Journal)?;
@@ -331,21 +321,18 @@ impl Jobs {
         })
     }
 
-    /// The callback is the irreversible handoff to the trusted host. It must
-    /// enforce destination/network policy. No automatic fallback or retry.
     pub fn send(
         &mut self,
         host: &Host<'_, impl ReleaseVerifier>,
-        dispatch: Dispatch<'_>,
-        review: Review,
-        send: impl FnOnce(u64, &[u8]) -> DeliveryOutcome,
-    ) -> Result<DeliveryOutcome, Error> {
-        let Dispatch {
+        Dispatch {
             scope,
             source,
             outbound,
             journal,
-        } = dispatch;
+        }: Dispatch<'_>,
+        review: Review,
+        send: impl FnOnce(u64, &[u8]) -> DeliveryOutcome,
+    ) -> Result<DeliveryOutcome, Error> {
         if self.review(host, review.id, source, scope)? != review {
             return Err(Error::Changed);
         }
@@ -376,8 +363,6 @@ impl Jobs {
             outbound.cancel(&send_call);
             return Err(error);
         }
-        // The durable operation can block. Validate all authority again at
-        // the handoff. Only the outbound session runs the final effect.
         let outcome = if work.check(host, source, scope).is_ok()
             && source
                 .execute(host.index, &work.call, scope, work.binding.access(), || ())
@@ -409,8 +394,6 @@ impl Jobs {
         Ok(outcome)
     }
 
-    /// A trusted receipt can close an uncertain operation. No transition
-    /// back to resumable exists, including for a negative receipt.
     pub fn reconcile(
         &self,
         journal: &mut dyn Journal,

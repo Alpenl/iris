@@ -102,11 +102,11 @@ impl Meter {
             if position != self.origin || blue {
                 return Err("paused frame changed before the seek");
             }
-            if elapsed >= entered + self.delay {
+            if elapsed >= entered.saturating_add(self.delay) {
                 self.forwarded = Some(elapsed);
                 return Ok(Step::Forward(command));
             }
-        } else if position.abs_diff(self.origin + Duration::from_secs(5))
+        } else if position.abs_diff(self.origin.saturating_add(Duration::from_secs(5)))
             <= Duration::from_millis(100)
         {
             // The fixture has one frame per 100 ms. Old red pixels can still

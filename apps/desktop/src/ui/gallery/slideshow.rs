@@ -184,10 +184,11 @@ impl Desktop {
         let Some(mut slot) = self.gallery.rows.target() else {
             return false;
         };
-        // The playing photo can be hidden by a mark filter. Only an
+        // The playing photo can be hidden by a mark or search filter. Only an
         // explicit start may move playback to the visible selection.
-        if self.gallery.marks.active() && self.gallery.rows.photo_at_slot(slot).is_none() {
-            let Some(selected) = self.gallery.rows.selected() else {
+        if self.gallery.rows.has_active_filter() && self.gallery.rows.photo_at_slot(slot).is_none()
+        {
+            let Some(selected) = self.gallery.rows.selected().filter(|row| row.photo) else {
                 return false;
             };
             slot = selected.slot;
@@ -213,7 +214,7 @@ impl Desktop {
             return;
         };
         let mut photos = self.inputs.gallery_photos(&self.player, anchor);
-        if self.gallery.marks.active() {
+        if self.gallery.rows.has_active_filter() {
             self.gallery.rows.retain_visible_photos(&mut photos);
         }
         let Some(sequence) = Sequence::new(photos, span, start, shuffle) else {
@@ -307,15 +308,13 @@ impl Desktop {
         let Some(row) = self.gallery.rows.photo_at_slot(slot) else {
             return self.stop_slideshow(window, cx);
         };
-        match (self.gallery.source, self.inputs.gallery_source()) {
-            (None, None) => self.open_gallery_row(slot, window, cx),
-            (Some(grant), Some(browser)) => {
-                let Some(selected) = grant.selected(browser, row) else {
-                    return self.stop_slideshow(window, cx);
-                };
-                self.open_source_row(slot, selected, window, cx);
-            }
-            _ => return self.stop_slideshow(window, cx),
+        let Some(selection) = self.resolve_gallery_selection(row) else {
+            return self.stop_slideshow(window, cx);
+        };
+        if let Some(selected) = selection {
+            self.open_source_row(slot, selected, window, cx);
+        } else {
+            self.open_gallery_row(slot, window, cx);
         }
         if self.gallery.slides.active.as_ref().is_some_and(|run| {
             matches!(run.binding, Binding::Dispatch { .. })

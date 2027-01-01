@@ -15,7 +15,7 @@ use std::{
 
 #[path = "thumbnail/raster.rs"]
 mod raster;
-pub(super) use raster::resample;
+pub(in crate::worker) use raster::resample;
 
 /// GPUI-compatible pixels with the identity of the source file. Ordinary
 /// gallery tiles are at most 160 pixels on the long edge.
@@ -60,11 +60,7 @@ pub(super) fn decoder(header: &[u8]) -> Option<Decoder> {
 }
 
 fn checkpoint(stop: &CancelToken) -> Result<(), Error> {
-    if stop.is_cancelled() {
-        Err(Error::Closed)
-    } else {
-        Ok(())
-    }
+    (!stop.is_cancelled()).then_some(()).ok_or(Error::Closed)
 }
 
 fn verify(path: &Path, revision: FileStamp, stop: &CancelToken) -> Result<(), Error> {
@@ -72,10 +68,32 @@ fn verify(path: &Path, revision: FileStamp, stop: &CancelToken) -> Result<(), Er
     FileStamp::verify(path, Some(&revision)).map_err(|_| Error::Open)
 }
 
+fn finish_bgra(
+    mut pixels: Pixels,
+    reduce: bool,
+    stop: &CancelToken,
+) -> Result<(u32, u32, Vec<u8>), Error> {
+    if reduce {
+        let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled())
+        else {
+            checkpoint(stop)?;
+            return Err(Error::Open);
+        };
+        pixels.size = size;
+        pixels.raw = raw;
+    }
+    match pixels.into_frame(stop)? {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => Ok((width, height, bgra)),
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => Err(Error::Render),
+    }
+}
+
 /// One signature probe and one bounded snapshot for the native decoder.
-/// A movie or unknown signature stays available to the clocked player.
-/// Explicit previews additionally revalidate their non-symlink grant before
-/// decoding and fail closed if no still was found.
 pub(super) fn read_pixels(
     file: &mut File,
     revision: FileStamp,
@@ -87,14 +105,15 @@ pub(super) fn read_pixels(
     let count = revision.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
-    let decoder = if grant.is_some_and(super::dng::accepts) {
-        super::dng::signature(&header[..count]).then_some(super::dng::tile as Decoder)
+    let header = &header[..count];
+    let decode = if grant.is_some_and(super::dng::accepts) {
+        super::tiff::signature(header).then_some(super::dng::tile as Decoder)
     } else if grant.is_some_and(super::tiff::accepts) {
-        super::tiff::signature(&header[..count]).then_some(super::tiff::decode as Decoder)
+        super::tiff::signature(header).then_some(super::tiff::decode as Decoder)
     } else {
-        decoder(&header[..count])
+        decoder(header)
     };
-    let Some(decode) = decoder else {
+    let Some(decode) = decode else {
         return Ok(None);
     };
     file.rewind().map_err(|_| Error::Open)?;
@@ -115,7 +134,6 @@ pub(super) fn read_pixels(
 
 /// Called only on a worker for an already granted local still. A cache hit
 /// returns Ok(None) after validating the open object's identity and revision.
-/// Unsupported, changed and oversized inputs never fall back to another codec.
 pub fn load(
     path: &Path,
     previous: Option<FileStamp>,
@@ -124,8 +142,7 @@ pub fn load(
     read(path, None, previous, stop, true)
 }
 
-/// Load only the file observed by the committed directory scan. A cached tile
-/// cannot authorize a different version, even if its own revision is current.
+/// Load only the file observed by the committed directory scan.
 pub fn load_indexed(
     path: &Path,
     observed: FileStamp,
@@ -135,15 +152,12 @@ pub fn load_indexed(
     read(path, Some(observed), previous, stop, true)
 }
 
-/// Explicit reference image for a comparison. This keeps the oriented
-/// original at the size playback shows it. Never use for list rows.
+/// Explicit reference image for a comparison. Never use for list rows.
 pub fn reference(path: &Path, stop: &CancelToken) -> Result<Thumbnail, Error> {
     read(path, None, None, stop, false)?.ok_or(Error::Open)
 }
 
-/// Decode and downscale already-bounded in-memory still image bytes (e.g., an
-/// authorized remote `ReadHandle` snapshot) to a 160px BGRA thumbnail without
-/// touching the local filesystem or falling back to an unbounded decoder.
+/// Decode and downscale already-bounded in-memory still image bytes to a 160px BGRA thumbnail.
 pub fn decode_bytes(bytes: &[u8], stop: &CancelToken) -> Result<(u32, u32, Vec<u8>), Error> {
     checkpoint(stop)?;
     if bytes.is_empty() {
@@ -155,29 +169,11 @@ pub fn decode_bytes(bytes: &[u8], stop: &CancelToken) -> Result<(u32, u32, Vec<u
     if super::is_jxl_signature(bytes) {
         return Err(Error::ImageUnsupported);
     }
-    let decode: Decoder = if let Some(d) = decoder(bytes) {
-        d
-    } else if super::tiff::signature(bytes) {
-        super::tiff::decode
-    } else {
-        return Err(Error::Open);
-    };
-    let mut pixels = decode(bytes, stop)?.ok_or(Error::Open)?;
-    let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled()) else {
-        checkpoint(stop)?;
-        return Err(Error::Open);
-    };
-    pixels.size = size;
-    pixels.raw = raw;
-    match pixels.into_frame(stop)? {
-        Frame::Bgra {
-            width,
-            height,
-            bgra,
-        } => Ok((width, height, bgra)),
-        #[cfg(target_os = "macos")]
-        Frame::Surface(_) => Err(Error::Render),
-    }
+    let decode: Decoder = decoder(bytes)
+        .or_else(|| super::tiff::signature(bytes).then_some(super::tiff::decode))
+        .ok_or(Error::Open)?;
+    let pixels = decode(bytes, stop)?.ok_or(Error::Open)?;
+    finish_bgra(pixels, true, stop)
 }
 
 fn read(
@@ -213,28 +209,8 @@ fn read(
         verify(path, revision, stop)?;
         return Ok(None);
     }
-    let mut pixels = read_pixels(&mut file, revision, stop, Some(path))?.ok_or(Error::Open)?;
-
-    // Reduce raw channels first. Converting the full source to a second
-    // full-resolution BGRA allocation is unnecessary for a 160-pixel tile.
-    if reduce {
-        let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled())
-        else {
-            checkpoint(stop)?;
-            return Err(Error::Open);
-        };
-        pixels.size = size;
-        pixels.raw = raw;
-    }
-    let (width, height, bgra) = match pixels.into_frame(stop)? {
-        Frame::Bgra {
-            width,
-            height,
-            bgra,
-        } => (width, height, bgra),
-        #[cfg(target_os = "macos")]
-        Frame::Surface(_) => return Err(Error::Render),
-    };
+    let pixels = read_pixels(&mut file, revision, stop, Some(path))?.ok_or(Error::Open)?;
+    let (width, height, bgra) = finish_bgra(pixels, reduce, stop)?;
     verify(path, revision, stop)?;
     Ok(Some(Thumbnail {
         revision,

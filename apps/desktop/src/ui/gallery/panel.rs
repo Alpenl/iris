@@ -141,6 +141,81 @@ pub(super) fn bind_page_scroll(
     listbox
 }
 
+pub(super) fn subview_header_bar(
+    left: impl IntoElement,
+    count: Option<usize>,
+    t: ThemeTokens,
+) -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .min_h(px(30.))
+        .px(px(COLUMN_PAD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .text_color(t.text_dim)
+        .child(left)
+        .when_some(count, |el, count| {
+            el.child(
+                div()
+                    .flex_none()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .child(count.to_string()),
+            )
+        })
+}
+
+pub(super) fn subview_action_button<S: Into<SharedString>>(
+    (id, spoken, caption): (String, S, &'static str),
+    focus: &FocusHandle,
+    (variant, selected): (ButtonVariant, bool),
+    t: ThemeTokens,
+    cx: &Context<Desktop>,
+    on_click: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+) -> Stateful<Div> {
+    let btn = command_button(id, spoken, focus, cx, on_click);
+    let style = ButtonStyle::new(variant, ButtonSize::Xs).selected(selected);
+    kit::style_button(btn, style, t).child(caption)
+}
+
+pub(super) fn subview_review_frame(
+    id: &'static str,
+    aria_label: String,
+    danger: bool,
+    t: ThemeTokens,
+    build: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    let card = build(
+        div()
+            .id(id)
+            .role(Role::Status)
+            .aria_label(aria_label)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p(px(10.))
+            .rounded(t.r_md)
+            .bg(t.bg)
+            .border_1()
+            .border_color(if danger { t.danger } else { t.line_strong })
+            .flex()
+            .flex_col()
+            .gap(px(8.)),
+    );
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .child(card)
+}
+
 pub(super) fn subview_footer_bar() -> Div {
     div()
         .flex_none()

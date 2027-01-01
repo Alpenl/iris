@@ -135,24 +135,34 @@ impl AuthField {
     }
 
     fn validation_error(&self) -> &'static str {
-        let a = self.appearance;
-        match self.kind {
-            AuthFieldKind::Username => a.label(
+        let (zh, en) = match self.kind {
+            AuthFieldKind::Username => (
                 "用户名须为单行，最多 256 字节，不能含控制字符。",
                 "Username must be a single line up to 256 bytes without control characters.",
             ),
-            AuthFieldKind::Password => a.label(
+            AuthFieldKind::Password => (
                 "密码须为单行，最多 4096 字节，不能含控制字符。",
                 "Password must be a single line up to 4096 bytes without control characters.",
             ),
-        }
+        };
+        self.appearance.label(zh, en)
     }
 
-    fn field_meta(&self) -> (&'static str, &'static str, &'static str, &'static str, Role) {
+    fn field_meta(
+        &self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        Role,
+    ) {
         let a = self.appearance;
         match self.kind {
             AuthFieldKind::Username => (
                 "source-auth-username",
+                "source-auth-username-error",
                 a.label("用户名", "Username"),
                 a.label(
                     "输入 WebDAV 用户名，不写入链接或日志。",
@@ -161,10 +171,8 @@ impl AuthField {
                 "source-auth-username-text",
                 Role::TextInput,
             ),
-            AuthFieldKind::Password => (
-                "source-auth-password",
-                a.label("密码", "Password"),
-                if self.bytes.is_empty() {
+            AuthFieldKind::Password => {
+                let hint = if self.bytes.is_empty() {
                     a.label(
                         "请输入密码。仅用于本会话验证，不明文落盘或暴露。",
                         "Enter password. Used for this session only; never stored in plaintext.",
@@ -174,23 +182,21 @@ impl AuthField {
                         "已输入密码（已隐藏）。仅用于本会话验证，不明文落盘或暴露。",
                         "Password entered (hidden). Used for this session only; never stored in plaintext.",
                     )
-                },
-                "source-auth-password-text",
-                Role::PasswordInput,
-            ),
+                };
+                (
+                    "source-auth-password",
+                    "source-auth-password-error",
+                    a.label("密码", "Password"),
+                    hint,
+                    "source-auth-password-text",
+                    Role::PasswordInput,
+                )
+            }
         }
     }
 
     fn replace_all_text(&mut self, value: &str) -> bool {
-        if !valid_credential_text(value, self.max_bytes()) {
-            self.error = Some(self.validation_error());
-            return false;
-        }
-        zero_bytes(&mut self.bytes);
-        self.bytes.extend_from_slice(value.as_bytes());
-        self.error = None;
-        self.layout = None;
-        true
+        self.splice_range(Some(0..self.unit_len()), value)
     }
 
     fn splice_range(&mut self, units: Option<Range<usize>>, insert: &str) -> bool {
@@ -335,7 +341,7 @@ impl Render for AuthField {
         let field = cx.entity();
         let editor = cx.weak_entity();
         let t = self.appearance.tokens();
-        let (id, label, hint, run_name, role) = self.field_meta();
+        let (id, err_id, label, hint, run_name, role) = self.field_meta();
         let message = self.error.unwrap_or(hint);
         // Never emit plaintext password characters into the AccessKit / ARIA tree.
         let accessible_value = self.masked_display();
@@ -423,19 +429,7 @@ impl Render for AuthField {
                     ),
             )
             .when_some(self.error, |container, err| {
-                let err_id = match self.kind {
-                    AuthFieldKind::Username => "source-auth-username-error",
-                    AuthFieldKind::Password => "source-auth-password-error",
-                };
-                container.child(
-                    div()
-                        .id(err_id)
-                        .role(Role::Status)
-                        .aria_label(err)
-                        .text_size(t.text_sm)
-                        .text_color(t.danger)
-                        .child(err),
-                )
+                container.child(status_line(err_id, err.to_owned(), t).text_color(t.danger))
             })
     }
 }
@@ -498,11 +492,11 @@ impl EntityInputHandler for AuthField {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.splice_range(range, text) {
-            self.notify_change(window, cx);
+            self.notify_change(w, cx);
         } else {
             cx.notify();
         }
@@ -510,23 +504,23 @@ impl EntityInputHandler for AuthField {
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
+        r: Option<Range<usize>>,
+        t: &str,
         _: Option<Range<usize>>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace_text_in_range(range, text, window, cx);
+        self.replace_text_in_range(r, t, w, cx);
     }
 
     fn bounds_for_range(
         &mut self,
         _: Range<usize>,
-        bounds: Bounds<Pixels>,
+        b: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(bounds.origin, size(px(1.), bounds.size.height)))
+        Some(Bounds::new(b.origin, size(px(1.), b.size.height)))
     }
 
     fn character_index_for_point(
@@ -561,18 +555,12 @@ fn is_archive_name(name: &str) -> bool {
 }
 
 fn hint(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
-    div()
-        .text_size(t.text_sm)
-        .text_color(t.text_dim)
-        .child(text.into())
+    archive::display::note(text, t)
 }
 
 /// What a page says first.
 fn lead(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
-    div()
-        .text_size(t.text_md)
-        .text_color(t.text)
-        .child(text.into())
+    archive::display::lead(text, t)
 }
 
 /// What sets a row apart, at its end.
@@ -649,6 +637,13 @@ fn transfer_progress_bar(confirmed: u64, total: u64, t: ThemeTokens) -> Div {
     };
     let pct = (frac * 100.).round() as u32;
     let end_r = t.timeline_end_radius();
+    let mono = |text: String| {
+        div()
+            .font_family(t.font_mono)
+            .text_size(t.text_xs)
+            .text_color(t.text_dim)
+            .child(text)
+    };
     vstack(4.)
         .w_full()
         .child(
@@ -662,24 +657,12 @@ fn transfer_progress_bar(confirmed: u64, total: u64, t: ThemeTokens) -> Div {
         )
         .child(
             hbetween(8.)
-                .child(
-                    div()
-                        .font_family(t.font_mono)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(format!(
-                            "{} / {}",
-                            format_bytes(confirmed),
-                            format_bytes(total)
-                        )),
-                )
-                .child(
-                    div()
-                        .font_family(t.font_mono)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(format!("{pct}%")),
-                ),
+                .child(mono(format!(
+                    "{} / {}",
+                    format_bytes(confirmed),
+                    format_bytes(total)
+                )))
+                .child(mono(format!("{pct}%"))),
         )
 }
 
@@ -734,30 +717,32 @@ fn session_auth_status_row(
 impl Panel {
     fn heading(&self, a: Appearance) -> &'static str {
         if let Some(browser) = &self.archive {
-            browser.heading(a.english())
-        } else if self.playing.is_some() {
-            a.label("WebDAV 点播", "WebDAV playback")
-        } else if self.direct_cancel.is_some() {
-            a.label("正在准备直链点播", "Preparing direct URL playback")
-        } else if self.direct_review.is_some() {
-            a.label("确认直链点播", "Confirm direct URL playback")
-        } else if self.related_draft.is_some() {
-            a.label("选择关联依赖", "Select related dependencies")
-        } else if self.split.is_some() {
-            a.label("分轨播放", "Split playback")
-        } else if self.playlist.is_some() {
-            a.label("核对 HLS 分片", "Review HLS segments")
-        } else if self.reading.is_some() {
-            a.label("正在准备点播", "Preparing playback")
-        } else if self.save.is_some() {
-            a.label("另存单个文件", "Save single file")
-        } else if self.review.is_some() {
-            a.label("确认只读浏览", "Confirm read-only browse")
-        } else if self.selected.is_some() {
-            a.label("所选文件", "Selected file")
-        } else {
-            a.label("浏览 WebDAV 来源", "Browse WebDAV sources")
+            return browser.heading(a.english());
         }
+        let (zh, en) = if self.playing.is_some() {
+            ("WebDAV 点播", "WebDAV playback")
+        } else if self.direct_cancel.is_some() {
+            ("正在准备直链点播", "Preparing direct URL playback")
+        } else if self.direct_review.is_some() {
+            ("确认直链点播", "Confirm direct URL playback")
+        } else if self.related_draft.is_some() {
+            ("选择关联依赖", "Select related dependencies")
+        } else if self.split.is_some() {
+            ("分轨播放", "Split playback")
+        } else if self.playlist.is_some() {
+            ("核对 HLS 分片", "Review HLS segments")
+        } else if self.reading.is_some() {
+            ("正在准备点播", "Preparing playback")
+        } else if self.save.is_some() {
+            ("另存单个文件", "Save single file")
+        } else if self.review.is_some() {
+            ("确认只读浏览", "Confirm read-only browse")
+        } else if self.selected.is_some() {
+            ("所选文件", "Selected file")
+        } else {
+            ("浏览 WebDAV 来源", "Browse WebDAV sources")
+        };
+        a.label(zh, en)
     }
 
     /// Which rows of a longer list this page shows.
@@ -770,7 +755,8 @@ impl Panel {
             return None;
         } else {
             let all = self.session.as_ref()?.rows().len();
-            (self.offset, all.saturating_sub(self.offset).min(PAGE), all)
+            let first = super::clamp_page_offset(self.offset, all);
+            (first, all.saturating_sub(first).min(PAGE), all)
         };
         Some(match (shown < all, a.english()) {
             (true, false) => format!("第 {}–{} 项，共 {all} 项", first + 1, first + shown),
@@ -875,36 +861,29 @@ impl Panel {
     fn contents(&self, a: Appearance, mode: Option<Stateful<Div>>) -> Div {
         let en = a.english();
         let t = a.tokens();
+        let lead_l = |zh, english| lead(a.label(zh, english), t);
+        let hint_l = |zh, english| hint(a.label(zh, english), t);
         if let Some(browser) = &self.archive {
             return browser.contents(|address| canonical_address(address, None, t), a);
         }
         let body = vstack(12.).flex_none();
         if self.playing.is_some() {
             return body
-                .child(lead(
-                    a.label(
-                        "当前窗口持有所选媒体的临时点播授权。",
-                        "This window holds a temporary playback lease for the selected media.",
-                    ),
-                    t,
+                .child(lead_l(
+                    "当前窗口持有所选媒体的临时点播授权。",
+                    "This window holds a temporary playback lease for the selected media.",
                 ))
-                .child(hint(
-                    a.label(
-                        "断开会立即停播并清理临时文件。返回播放会保留授权，直至换片、关闭窗口或授权到期。",
-                        "Disconnecting stops playback and cleans up temporary files immediately. Returning keeps the lease until track change, window close, or expiry.",
-                    ),
-                    t,
+                .child(hint_l(
+                    "断开会立即停播并清理临时文件。返回播放会保留授权，直至换片、关闭窗口或授权到期。",
+                    "Disconnecting stops playback and cleans up temporary files immediately. Returning keeps the lease until track change, window close, or expiry.",
                 ));
         }
         if self.direct_cancel.is_some() {
             return body.child(match self.media_progress {
                 Some(progress) => reading_progress(progress, en, t),
-                None => hint(
-                    a.label(
-                        "正在核对直链来源并读取到本次会话的私有临时目录。取消会中止请求并清理临时文件。",
-                        "Verifying direct URL and staging into this session's private temp directory. Cancel aborts and cleans up.",
-                    ),
-                    t,
+                None => hint_l(
+                    "正在核对直链来源并读取到本次会话的私有临时目录。取消会中止请求并清理临时文件。",
+                    "Verifying direct URL and staging into this session's private temp directory. Cancel aborts and cleans up.",
                 ),
             });
         }
@@ -917,34 +896,22 @@ impl Panel {
                     t,
                 ))
                 .when_some(direct.redirected_from(), |body, from| {
-                    body.child(hint(
-                        if en {
-                            format!("Redirected from: {from}")
-                        } else {
-                            format!("重定向自：{from}")
-                        },
-                        t,
-                    ))
+                    let msg = if en {
+                        format!("Redirected from: {from}")
+                    } else {
+                        format!("重定向自：{from}")
+                    };
+                    body.child(hint(msg, t))
                 })
-                .child(warning(
-                    direct.warning(en),
-                    address.starts_with("http://"),
-                    t,
-                ))
+                .child(warning(direct.warning(en), address.starts_with("http://"), t))
                 .child(divider_h(t))
-                .child(lead(
-                    a.label(
-                        "同意后仅按范围读取此地址（最多 32 MiB，需强版本标识）并写入本次会话的私有临时目录。",
-                        "Approval fetches only this URL by byte range (up to 32 MiB with a strong ETag) into this session's private temp directory.",
-                    ),
-                    t,
+                .child(lead_l(
+                    "同意后仅按范围读取此地址（最多 32 MiB，需强版本标识）并写入本次会话的私有临时目录。",
+                    "Approval fetches only this URL by byte range (up to 32 MiB with a strong ETag) into this session's private temp directory.",
                 ))
-                .child(hint(
-                    a.label(
-                        "跨来源重定向会自动清除凭据并再次确认。仅限本窗口，不写入播放列表导出或本地库。",
-                        "Cross-origin redirects strip credentials and ask for fresh approval. Window-scoped only; never exported to playlists.",
-                    ),
-                    t,
+                .child(hint_l(
+                    "跨来源重定向会自动清除凭据并再次确认。仅限本窗口，不写入播放列表导出或本地库。",
+                    "Cross-origin redirects strip credentials and ask for fresh approval. Window-scoped only; never exported to playlists.",
                 ));
         }
         if let Some(review) = &self.review {
@@ -957,39 +924,25 @@ impl Panel {
                 .child(
                     vstack(4.)
                         .w_full()
-                        .child(status_line(
-                            "source-review-auth",
-                            review.auth_label(en).to_owned(),
-                            t,
-                        ))
-                        .child(warning(
-                            review.warning(en),
-                            review.folder.url().scheme() == "http",
-                            t,
-                        )),
+                        .child(status_line("source-review-auth", review.auth_label(en).to_owned(), t))
+                        .child(warning(review.warning(en), review.folder.url().scheme() == "http", t)),
                 )
                 .child(divider_h(t))
-                .child(lead(
-                    a.label(
-                        "允许在此目录及子目录中逐层列出名称、大小和版本。打开文件前会再次确认。",
-                        "Allows listing names, sizes, and revisions one level at a time in this folder and subfolders. Opening a file requires a second approval.",
-                    ),
-                    t,
+                .child(lead_l(
+                    "允许在此目录及子目录中逐层列出名称、大小和版本。打开文件前会再次确认。",
+                    "Allows listing names, sizes, and revisions one level at a time in this folder and subfolders. Opening a file requires a second approval.",
                 ))
-                .child(hint(
-                    if review.is_authenticated() {
-                        a.label(
-                            "仅限本窗口，30 分钟后到期。断开、切换账号、关闭浏览或到期会立即撤销授权并清除凭据。查看器插件无法获取地址或凭据。",
-                            "Limited to this window for 30 minutes. Disconnecting, switching accounts, closing, or expiry revokes access and clears credentials immediately. Viewer plugins never receive URLs or credentials.",
-                        )
-                    } else {
-                        a.label(
-                            "仅限本窗口，30 分钟后到期。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。",
-                            "Limited to this window for 30 minutes. Closing or disconnecting revokes access. You can disconnect during playback from Sources.",
-                        )
-                    },
-                    t,
-                ));
+                .child(if review.is_authenticated() {
+                    hint_l(
+                        "仅限本窗口，30 分钟后到期。断开、切换账号、关闭浏览或到期会立即撤销授权并清除凭据。查看器插件无法获取地址或凭据。",
+                        "Limited to this window for 30 minutes. Disconnecting, switching accounts, closing, or expiry revokes access and clears credentials immediately. Viewer plugins never receive URLs or credentials.",
+                    )
+                } else {
+                    hint_l(
+                        "仅限本窗口，30 分钟后到期。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。",
+                        "Limited to this window for 30 minutes. Closing or disconnecting revokes access. You can disconnect during playback from Sources.",
+                    )
+                });
         }
         let Some(session) = &self.session else {
             return self.address_form(a, mode);
@@ -1007,20 +960,14 @@ impl Panel {
             .child(session_breadcrumbs(session.folder(), t))
             .children(session_auth_status_row(session, en, t));
         if self.loading.is_some() {
-            body.child(hint(
-                a.label(
-                    "正在读取目录，可随时断开。",
-                    "Reading directory. You may disconnect at any time.",
-                ),
-                t,
+            body.child(hint_l(
+                "正在读取目录，可随时断开。",
+                "Reading directory. You may disconnect at any time.",
             ))
         } else if session.rows().is_empty() {
-            body.child(hint(
-                a.label(
-                    "此目录没有可浏览的项目。",
-                    "No browsable items in this folder.",
-                ),
-                t,
+            body.child(hint_l(
+                "此目录没有可浏览的项目。",
+                "No browsable items in this folder.",
             ))
         } else {
             body
@@ -1038,23 +985,23 @@ impl Panel {
     ) -> Div {
         let en = a.english();
         let t = a.tokens();
+        let lead_l = |zh, english| lead(a.label(zh, english), t);
+        let hint_l = |zh, english| hint(a.label(zh, english), t);
         let address = canonical_address(url, None, t);
         let body = vstack(12.).flex_none();
         if let Some(draft) = &self.related_draft {
             let approved = draft.candidates.iter().filter(|c| c.approved).count();
             let all = draft.candidates.len();
-            return body.child(address).child(hint(
-                if en {
-                    format!(
-                        "Selected {approved} of {all} SHA-256-named sibling dependencies. Declined items stay unauthorized."
-                    )
-                } else {
-                    format!(
-                        "已勾选 {approved} / {all} 个 SHA-256 命名同级依赖。未勾选的文件不会获得授权。"
-                    )
-                },
-                t,
-            ));
+            let msg = if en {
+                format!(
+                    "Selected {approved} of {all} SHA-256-named sibling dependencies. Declined items stay unauthorized."
+                )
+            } else {
+                format!(
+                    "已勾选 {approved} / {all} 个 SHA-256 命名同级依赖。未勾选的文件不会获得授权。"
+                )
+            };
+            return body.child(address).child(hint(msg, t));
         }
         if let Some(split) = &self.split {
             let track = |label: &'static str, address: &str, bytes: u64| {
@@ -1083,23 +1030,18 @@ impl Panel {
                         url.as_str(),
                         *bytes,
                     ))
-                    .child(lead(
-                        a.label(
-                            "同意后才读取并校验这两个文件，合计最多 16 MiB。临时文件仅供本次播放，任一轨撤权即一起停止并清理。",
-                            "Approval reads and verifies both files, up to 16 MiB total. These temporary files are for this playback only. Revoking either stops both and cleans up.",
-                        ),
-                        t,
+                    .child(lead_l(
+                        "同意后才读取并校验这两个文件，合计最多 16 MiB。临时文件仅供本次播放，任一轨撤权即一起停止并清理。",
+                        "Approval reads and verifies both files, up to 16 MiB total. These temporary files are for this playback only. Revoking either stops both and cleans up.",
                     )),
-                _ => body.child(hint(
-                    a.label(
-                        "选择同目录的单音轨 M4A 或 PCM WAV，文件名须为内容的 SHA-256。核对前不会读取。",
-                        "Select a single-track M4A or PCM WAV named by its SHA-256 digest in this folder. No media read before review.",
-                    ),
-                    t,
+                _ => body.child(hint_l(
+                    "选择同目录的单音轨 M4A 或 PCM WAV，文件名须为内容的 SHA-256。核对前不会读取。",
+                    "Select a single-track M4A or PCM WAV named by its SHA-256 digest in this folder. No media read before review.",
                 )),
             };
         }
         if let Some(playlist) = &self.playlist {
+            let unit = a.label("字节", "B");
             let segments = playlist
                 .entries()
                 .enumerate()
@@ -1123,32 +1065,23 @@ impl Panel {
                                 .text_color(t.text_muted)
                                 .child(name.to_owned()),
                         )
-                        .child(remark(
-                            if en {
-                                format!("{bytes} B")
-                            } else {
-                                format!("{bytes} 字节")
-                            },
-                            t,
-                        ))
+                        .child(remark(format!("{bytes} {unit}"), t))
                 });
+            let policy = if playlist.live() {
+                hint_l(
+                    "直播会定期重读此目录和同一清单，只读取并校验连续的新分片。每窗最多 6 段、120 秒、16 MiB，首次窗口临时写盘，后续不录制。会话最多 30 分钟、512 个对象，停止或断开即清理。",
+                    "Live refreshes this folder and manifest and verifies only consecutive new segments. Up to 6 segments, 120 s and 16 MiB per window. Only the first window is staged. Session limit 30 min and 512 objects. Stop or disconnect to clean up.",
+                )
+            } else {
+                hint_l(
+                    "确认后逐段核验 SHA-256 并写入会话私有临时目录，最多 16 MiB。停止、断开、换片、退出或到期后清理。",
+                    "Verify SHA-256 for each segment and stage up to 16 MiB in private temporary storage. Cleaned up on stop, disconnect, track change, exit or expiry.",
+                )
+            };
             return body
                 .child(address)
                 .child(lead(playlist.summary(en), t))
-                .child(hint(
-                    if playlist.live() {
-                        a.label(
-                            "直播会定期重读此目录和同一清单，只读取并校验连续的新分片。每窗最多 6 段、120 秒、16 MiB，首次窗口临时写盘，后续不录制。会话最多 30 分钟、512 个对象，停止或断开即清理。",
-                            "Live refreshes this folder and manifest and verifies only consecutive new segments. Up to 6 segments, 120 s and 16 MiB per window. Only the first window is staged. Session limit 30 min and 512 objects. Stop or disconnect to clean up.",
-                        )
-                    } else {
-                        a.label(
-                            "确认后逐段核验 SHA-256 并写入会话私有临时目录，最多 16 MiB。停止、断开、换片、退出或到期后清理。",
-                            "Verify SHA-256 for each segment and stage up to 16 MiB in private temporary storage. Cleaned up on stop, disconnect, track change, exit or expiry.",
-                        )
-                    },
-                    t,
-                ))
+                .child(policy)
                 .child(canonical_address(
                     session.folder().url().as_str(),
                     Some(a.label("清单所在目录", "Manifest folder")),
@@ -1158,43 +1091,46 @@ impl Panel {
                 .child(vstack(6.).w_full().children(segments));
         }
         if self.reading.is_some() {
-            return body.child(address).child(match self.media_progress {
-                Some(progress) => reading_progress(progress, en, t),
-                None if self.manifest_selected() => hint(
-                    a.label(
-                        "正在按本次授权读取 HLS 内容。取消将中止当前请求并清理临时文件。",
-                        "Reading authorized HLS content. Cancel aborts the request and cleans up temporary files.",
-                    ),
-                    t,
-                ),
-                None if en => hint(
-                    format!(
-                        "Reading {size} bytes by range into this session's private temp directory. Cancel cleans up this read."
-                    ),
-                    t,
-                ),
-                None => hint(
-                    format!(
-                        "正按范围读取 {size} 字节到本次会话的私有临时目录。取消会清理本次读取。"
-                    ),
-                    t,
-                ),
-            });
+            if let Some(progress) = self.media_progress {
+                return body.child(address).child(reading_progress(progress, en, t));
+            }
+            let msg = if self.manifest_selected() {
+                a.label(
+                    "正在按本次授权读取 HLS 内容。取消将中止当前请求并清理临时文件。",
+                    "Reading authorized HLS content. Cancel aborts the request and cleans up temporary files.",
+                )
+                .to_owned()
+            } else if en {
+                format!(
+                    "Reading {size} bytes by range into this session's private temp directory. Cancel cleans up this read."
+                )
+            } else {
+                format!("正按范围读取 {size} 字节到本次会话的私有临时目录。取消会清理本次读取。")
+            };
+            return body.child(address).child(hint(msg, t));
         }
         if let Some(save) = &self.save {
             let second = save.second_target();
+            let save_hint = if second.is_some() {
+                hint_l(
+                    "可写的持久普通资料可在所有未完成项暂停后保留允许续传的断点。关闭或断开会清理未保留的临时文件，已保存的文件不受影响。",
+                    "Writable persistent profiles can keep resumable checkpoints once unfinished targets are paused. Closing or disconnecting removes unkept temp files without affecting saved files.",
+                )
+            } else {
+                hint_l(
+                    "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。",
+                    "Only writable persistent profiles keep checkpoints across restarts. Cancelling, closing, or disconnecting removes unkept temporary files.",
+                )
+            };
             return body
                 .child(address)
                 .when_some(save.target(), |body, path| {
-                    body.child(canonical_address(
-                        path,
-                        Some(if second.is_some() {
-                            a.label("保存目标 1", "Save target 1")
-                        } else {
-                            a.label("保存目标", "Save target")
-                        }),
-                        t,
-                    ))
+                    let title = if second.is_some() {
+                        a.label("保存目标 1", "Save target 1")
+                    } else {
+                        a.label("保存目标", "Save target")
+                    };
+                    body.child(canonical_address(path, Some(title), t))
                 })
                 .when_some(second, |body, path| {
                     body.child(canonical_address(
@@ -1210,20 +1146,7 @@ impl Panel {
                 .when_some(save.progress_counts(size), |body, (confirmed, total)| {
                     body.child(transfer_progress_bar(confirmed, total, t))
                 })
-                .child(hint(
-                    if second.is_some() {
-                        a.label(
-                            "可写的持久普通资料可在所有未完成项暂停后保留允许续传的断点。关闭或断开会清理未保留的临时文件，已保存的文件不受影响。",
-                            "Writable persistent profiles can keep resumable checkpoints once unfinished targets are paused. Closing or disconnecting removes unkept temp files without affecting saved files.",
-                        )
-                    } else {
-                        a.label(
-                            "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。",
-                            "Only writable persistent profiles keep checkpoints across restarts. Cancelling, closing, or disconnecting removes unkept temporary files.",
-                        )
-                    },
-                    t,
-                ));
+                .child(save_hint);
         }
         let hls = self.manifest_selected();
         let playback = if hls
@@ -1231,44 +1154,36 @@ impl Panel {
                 .selected
                 .is_some_and(|index| media::offered(session, index))
         {
-            a.label(
+            hint_l(
                 "首次仅读取清单，确认后才读取分片。仅限本地直连 HLS，清单最多 64 KiB。点播最多 32 段、30 分钟，直播每窗最多 6 段、120 秒。仅同目录 SHA-256 命名的 TS，每段最多 8 MiB，合计最多 16 MiB。拒绝加密和外部地址。",
                 "Read manifest only (64 KiB). Segments require separate approval. Local HLS VOD up to 32 segments and 30 min, live up to 6 and 120 s per window. Same-folder SHA-256 TS only, 8 MiB each and 16 MiB total. No encryption or external URLs.",
             )
         } else if hls {
-            a.label(
+            hint_l(
                 "HLS 仅支持已确认的本地直连目录和 64 KiB 以内的非空清单，文件须有明确版本。",
                 "HLS requires a confirmed local folder, a non-empty manifest up to 64 KiB, and a strong file revision.",
             )
         } else if size <= media::MAX_BYTES {
-            a.label(
+            hint_l(
                 "点播会先按范围读取整个文件，写入本次会话的私有临时目录。仅支持 32 MiB 内的标准 16 位 PCM WAV 和自含 MP4（H.264、HEVC 或 AAC）。在“浏览 WebDAV 来源”中停止并断开，或换片、退出、授权到期后清理。",
                 "Playback reads the verified file by range into this session's private temp directory (up to 32 MiB standard 16-bit PCM WAV or self-contained MP4). Cleaned up on stop/disconnect, track change, exit, or expiry.",
             )
         } else {
-            a.label(
+            hint_l(
                 "文件超过 32 MiB，无法临时点播。",
                 "File exceeds 32 MiB and cannot be played temporarily.",
             )
         };
         let mut about: Vec<(SharedString, bool)> = vec![(format_bytes(size).into(), false)];
         if size >= 1024 {
-            about.push((
-                if en {
-                    format!("{size} bytes")
-                } else {
-                    format!("{size} 字节")
-                }
-                .into(),
-                false,
-            ));
+            about.push((format!("{size} {}", a.label("字节", "bytes")).into(), false));
         }
         if hls {
             about.push(("HLS".into(), false));
         }
         if self
             .selected
-            .is_some_and(|index| media::Split::offer(session, index).is_some())
+            .is_some_and(|index| media::Split::has_offer(session, index))
         {
             about.push((a.label("分轨", "Split tracks").into(), false));
         }
@@ -1293,28 +1208,19 @@ impl Panel {
         )
         .child(address)
         .children(session_auth_status_row(session, en, t))
-        .child(hint(playback, t))
-        .child(hint(
-            a.label(
-                "文档或其他格式请先核对已安装的查看器插件，经单独授权后再读取。另存需要单独选择位置并确认。",
-                "Review installed viewer plugins before reading documents or other formats. Saving requires choosing a destination separately.",
-            ),
-            t,
+        .child(playback)
+        .child(hint_l(
+            "文档或其他格式请先核对已安装的查看器插件，经单独授权后再读取。另存需要单独选择位置并确认。",
+            "Review installed viewer plugins before reading documents or other formats. Saving requires choosing a destination separately.",
         ))
     }
 
     fn label(&self, action: Action, a: Appearance) -> String {
         let en = a.english();
-        match action {
+        let (zh, english) = match action {
             Action::Archive(command) => return command.label(self.archive.as_ref(), en),
             Action::CycleAuthMode => return self.auth_mode.button_label(en),
-            Action::Check => a.label("检查地址", "Check address"),
-            Action::CheckDirectUrl => a.label("检查直链播放", "Check direct URL"),
-            Action::Approve => a.label("同意只读浏览", "Approve read-only browse"),
-            Action::ApproveDirectUrl => a.label("同意临时读取并播放", "Approve temporary playback"),
-            Action::Back => a.label("返回", "Back"),
-            Action::Viewers => a.label("核对查看器（不读取内容）", "Review viewers (no read)"),
-            Action::ChooseRelated => a.label("选择关联依赖", "Select related files"),
+            Action::Pair(command) => return command.label(en),
             Action::ToggleRelated(idx) => {
                 let Some(item) = self
                     .related_draft
@@ -1323,65 +1229,28 @@ impl Panel {
                 else {
                     return String::new();
                 };
-                return match (item.approved, en) {
-                    (true, true) => format!("[Approved]  {}", item.name),
-                    (false, true) => format!("[Declined]  {}", item.name),
-                    (true, false) => format!("［已允许］{}", item.name),
-                    (false, false) => format!("［未授权］{}", item.name),
+                let tag = if item.approved {
+                    a.label("［已允许］", "[Approved]  ")
+                } else {
+                    a.label("［未授权］", "[Declined]  ")
                 };
+                return format!("{tag}{}", item.name);
             }
-            Action::ApproveRelated => a.label("确认关联授权", "Approve related access"),
-            Action::Play if self.manifest_selected() => {
-                a.label("仅读取 HLS 清单", "Read HLS manifest only")
+            Action::CancelSave => {
+                return self
+                    .save
+                    .as_ref()
+                    .map_or(a.label("取消另存", "Cancel save"), |save| {
+                        save.cancel_label(en)
+                    })
+                    .to_owned();
             }
-            Action::ChooseAudio => a.label("选择独立音轨", "Choose separate audio"),
-            Action::ApproveSplit => a.label("允许读取两轨并播放", "Allow both tracks & play"),
-            Action::Play => a.label("允许临时读取并播放", "Allow temporary playback"),
-            Action::Gallery => a.label(
-                "允许图库按需读取本目录图片（每张最多 4 MiB）",
-                "Allow on-demand gallery photos from this folder (4 MiB each)",
-            ),
-            Action::Enqueue => a.label("加入下一首播放", "Queue play next"),
-            Action::ApprovePlaylist
-                if self.playlist.as_ref().is_some_and(media::Playlist::live) =>
-            {
-                a.label("允许定期刷新并播放直播", "Allow refresh & play live")
-            }
-            Action::ApprovePlaylist => {
-                a.label("允许读取列出的分片并播放", "Allow listed segments & play")
-            }
-            Action::CancelPlay => a.label("取消点播", "Cancel playback"),
-            Action::Stop => a.label("停止点播并断开", "Stop & disconnect"),
-            Action::SaveAs => a.label("另存为", "Save as"),
-            Action::Pair(command) => return command.label(en),
-            Action::ConfirmSave => a.label("确认下载", "Confirm download"),
-            Action::PauseSave => a.label("暂停", "Pause"),
-            Action::ResumeSave => a.label("继续下载", "Resume download"),
-            Action::KeepSave => a.label("保留断点并断开", "Keep checkpoint & disconnect"),
-            Action::RestoreSave => a.label("确认恢复下载", "Confirm resume"),
-            Action::ReviewDiscard => a.label("核对要丢弃的断点", "Review checkpoint to discard"),
-            Action::DiscardSave => a.label("确认丢弃此断点", "Confirm discard checkpoint"),
-            Action::CancelSave => self
-                .save
-                .as_ref()
-                .map_or(a.label("取消另存", "Cancel save"), |save| {
-                    save.cancel_label(en)
-                }),
-            Action::Up => a.label("上级目录", "Parent folder"),
-            Action::Refresh => a.label("刷新", "Refresh"),
-            Action::Previous => a.label("上一页", "Previous page"),
-            Action::Next => a.label("下一页", "Next page"),
-            Action::SwitchAccount => a.label("切换账号", "Switch account"),
-            Action::Disconnect => a.label("断开", "Disconnect"),
-            Action::Close if self.playing.is_some() => a.label("返回播放", "Return to playback"),
-            Action::Close => a.label("关闭", "Close"),
             Action::Row(index) | Action::Audio(index) => {
                 let Some(item) = self.session.as_ref().and_then(|s| s.rows().get(index)) else {
                     return String::new();
                 };
                 return match &item.target {
-                    Target::Folder(_) if en => format!("Folder  {}", item.name),
-                    Target::Folder(_) => format!("目录　{}", item.name),
+                    Target::Folder(_) => format!("{}{}", a.label("目录　", "Folder  "), item.name),
                     Target::File {
                         size: Some(size),
                         etag: Some(_),
@@ -1392,12 +1261,59 @@ impl Panel {
                         etag: Some(_),
                         ..
                     } => format!("文件　{}　·　{size} 字节", item.name),
-                    Target::File { .. } if en => format!("File  {} · Browse-only", item.name),
-                    Target::File { .. } => format!("文件　{}　·　仅浏览", item.name),
+                    Target::File { .. } => format!(
+                        "{}{}{}",
+                        a.label("文件　", "File  "),
+                        item.name,
+                        a.label("　·　仅浏览", " · Browse-only")
+                    ),
                 };
             }
-        }
-        .to_owned()
+            Action::Check => ("检查地址", "Check address"),
+            Action::CheckDirectUrl => ("检查直链播放", "Check direct URL"),
+            Action::Approve => ("同意只读浏览", "Approve read-only browse"),
+            Action::ApproveDirectUrl => ("同意临时读取并播放", "Approve temporary playback"),
+            Action::Back => ("返回", "Back"),
+            Action::Viewers => ("核对查看器（不读取内容）", "Review viewers (no read)"),
+            Action::ChooseRelated => ("选择关联依赖", "Select related files"),
+            Action::ApproveRelated => ("确认关联授权", "Approve related access"),
+            Action::Play if self.manifest_selected() => {
+                ("仅读取 HLS 清单", "Read HLS manifest only")
+            }
+            Action::Play => ("允许临时读取并播放", "Allow temporary playback"),
+            Action::ChooseAudio => ("选择独立音轨", "Choose separate audio"),
+            Action::ApproveSplit => ("允许读取两轨并播放", "Allow both tracks & play"),
+            Action::Gallery => (
+                "允许图库按需读取本目录图片（每张最多 4 MiB）",
+                "Allow on-demand gallery photos from this folder (4 MiB each)",
+            ),
+            Action::Enqueue => ("加入下一首播放", "Queue play next"),
+            Action::ApprovePlaylist
+                if self.playlist.as_ref().is_some_and(media::Playlist::live) =>
+            {
+                ("允许定期刷新并播放直播", "Allow refresh & play live")
+            }
+            Action::ApprovePlaylist => ("允许读取列出的分片并播放", "Allow listed segments & play"),
+            Action::CancelPlay => ("取消点播", "Cancel playback"),
+            Action::Stop => ("停止点播并断开", "Stop & disconnect"),
+            Action::SaveAs => ("另存为", "Save as"),
+            Action::ConfirmSave => ("确认下载", "Confirm download"),
+            Action::PauseSave => ("暂停", "Pause"),
+            Action::ResumeSave => ("继续下载", "Resume download"),
+            Action::KeepSave => ("保留断点并断开", "Keep checkpoint & disconnect"),
+            Action::RestoreSave => ("确认恢复下载", "Confirm resume"),
+            Action::ReviewDiscard => ("核对要丢弃的断点", "Review checkpoint to discard"),
+            Action::DiscardSave => ("确认丢弃此断点", "Confirm discard checkpoint"),
+            Action::Up => ("上级目录", "Parent folder"),
+            Action::Refresh => ("刷新", "Refresh"),
+            Action::Previous => ("上一页", "Previous page"),
+            Action::Next => ("下一页", "Next page"),
+            Action::SwitchAccount => ("切换账号", "Switch account"),
+            Action::Disconnect => ("断开", "Disconnect"),
+            Action::Close if self.playing.is_some() => ("返回播放", "Return to playback"),
+            Action::Close => ("关闭", "Close"),
+        };
+        a.label(zh, english).to_owned()
     }
 
     /// One line of a list: what it is, its name, what sets it apart, and
@@ -1439,8 +1355,8 @@ impl Panel {
                             } else if media::is_manifest(session, index) {
                                 Some("HLS")
                             } else {
-                                media::Split::offer(session, index)
-                                    .map(|_| a.label("分轨", "Split tracks"))
+                                media::Split::has_offer(session, index)
+                                    .then(|| a.label("分轨", "Split tracks"))
                             };
                             let size = format_bytes(*size);
                             let about = match kind {
@@ -1507,36 +1423,32 @@ impl Desktop {
         let panel = self.sources.as_ref()?;
         let dialog_id = panel.controls.first()?.1.clone();
         let heading = panel.heading(a);
-        let button =
-            |el: Stateful<Div>, variant: ButtonVariant, size: ButtonSize, label: String| {
-                style_button(el, ButtonStyle::new(variant, size), t)
-                    .max_w_full()
-                    .child(ellipsis_text(label))
-            };
+        let button = |el: Stateful<Div>, variant, size, label: String| {
+            style_button(el, ButtonStyle::new(variant, size), t)
+                .max_w_full()
+                .child(ellipsis_text(label))
+        };
         let (mut back, mut mode) = (None, None);
         let (mut rows, mut turns, mut choices) = (Vec::new(), Vec::new(), Vec::new());
         let (mut aside, mut answers, mut top) = (Vec::new(), Vec::new(), Vec::new());
         for (slot, (action, focus)) in panel.controls.iter().enumerate() {
-            let action = *action;
+            let (action, controls) = (*action, panel.controls.clone());
             let label = panel.label(action, a);
-            let controls = panel.controls.clone();
             let base = command_button(
                 format!("source-action-{slot}"),
                 label.clone(),
                 focus,
                 cx,
-                move |host, window, cx| {
-                    if host
-                        .sources
+                move |h, w, cx| {
+                    if h.sources
                         .as_ref()
-                        .is_some_and(|active| Rc::ptr_eq(&active.controls, &controls))
+                        .is_some_and(|p| Rc::ptr_eq(&p.controls, &controls))
                     {
-                        host.source_action(action, window, cx);
+                        h.source_action(action, w, cx);
                     }
                 },
             );
             match action.place() {
-                // While something plays, going back to it is the main answer.
                 Place::Header if action == Action::Close && panel.playing.is_some() => {
                     answers.push(button(base, ButtonVariant::Primary, ButtonSize::Md, label));
                 }
@@ -1551,13 +1463,13 @@ impl Desktop {
                     ));
                 }
                 Place::Header => {
-                    top.push(button(base, ButtonVariant::Ghost, ButtonSize::Md, label));
+                    top.push(button(base, ButtonVariant::Ghost, ButtonSize::Md, label))
                 }
                 Place::Back => back = Some(style_back_button(base, t).into_any_element()),
                 Place::Field => mode = Some(panel.auth_choice(base, a, cx)),
                 Place::Row => rows.push(panel.list_line(base, action, label, a)),
                 Place::Turn => {
-                    turns.push(button(base, ButtonVariant::Ghost, ButtonSize::Xs, label));
+                    turns.push(button(base, ButtonVariant::Ghost, ButtonSize::Xs, label))
                 }
                 Place::Choice => choices.push(
                     style_list_row(base, ListRowStyle::new(RowDensity::Standard), t)
@@ -1566,23 +1478,19 @@ impl Desktop {
                         .child(menu_arrow(false, t)),
                 ),
                 Place::Aside => {
-                    aside.push(button(base, ButtonVariant::Ghost, ButtonSize::Md, label));
+                    aside.push(button(base, ButtonVariant::Ghost, ButtonSize::Md, label))
                 }
-                Place::Answer => {
-                    answers.push(button(
-                        base,
-                        ButtonVariant::Secondary,
-                        ButtonSize::Md,
-                        label,
-                    ));
+                Place::Answer => answers.push(button(
+                    base,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    label,
+                )),
+                Place::Main if action == Action::DiscardSave => {
+                    answers.push(button(base, ButtonVariant::Danger, ButtonSize::Md, label));
                 }
                 Place::Main => {
-                    let variant = if action == Action::DiscardSave {
-                        ButtonVariant::Danger
-                    } else {
-                        ButtonVariant::Primary
-                    };
-                    answers.push(button(base, variant, ButtonSize::Md, label));
+                    answers.push(button(base, ButtonVariant::Primary, ButtonSize::Md, label))
                 }
             }
         }

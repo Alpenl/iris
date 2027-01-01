@@ -42,20 +42,16 @@ impl LocalBatch {
     /// Rows granted together by selecting this occurrence. Listed folders
     /// remain separate even when one gesture also granted individual files.
     pub fn queue_members(&self, row: usize) -> impl Iterator<Item = (usize, &std::path::Path)> {
-        let selected = self
-            .items()
-            .get(row)
-            .filter(|item| item.intent().can_play());
+        let sel = self.items().get(row).filter(|i| i.intent().can_play());
         self.items()
             .iter()
             .enumerate()
-            .filter_map(move |(row, item)| {
-                let selected = selected?;
-                let path = item.path()?;
+            .filter_map(move |(r, item)| {
+                let (sel, path) = (sel?, item.path()?);
                 (item.intent().can_play()
-                    && item.listed == selected.listed
-                    && (!item.listed || path.parent() == selected.path()?.parent()))
-                .then_some((row, path))
+                    && item.listed == sel.listed
+                    && (!item.listed || path.parent() == sel.path()?.parent()))
+                .then_some((r, path))
             })
     }
 }
@@ -63,14 +59,20 @@ impl LocalBatch {
 impl Queue {
     fn from_batch(batch: &LocalBatch, row: usize) -> Option<Self> {
         let selected = batch.items().get(row)?;
+        let mut cursor = None;
         let entries: Vec<_> = batch
             .queue_members(row)
-            .map(|(row, path)| Entry {
-                row,
-                destination: Destination::Local(path.to_owned()),
+            .enumerate()
+            .map(|(idx, (r, path))| {
+                if r == row {
+                    cursor = Some(idx);
+                }
+                Entry {
+                    row: r,
+                    destination: Destination::Local(path.to_owned()),
+                }
             })
             .collect();
-        let cursor = entries.iter().position(|entry| entry.row == row)?;
         let order = if !selected.listed && entries.len() > 1 {
             PlaybackMode::Next
         } else {
@@ -79,10 +81,21 @@ impl Queue {
         Some(Self {
             gesture: Arc::downgrade(&batch.gesture),
             entries,
-            cursor,
+            cursor: cursor?,
             order,
             ..Self::default()
         })
+    }
+
+    pub(super) fn find_row(&self, row: usize) -> Option<usize> {
+        if self.entries.get(row).is_some_and(|e| e.row == row) {
+            return Some(row);
+        }
+        if self.order != PlaybackMode::Shuffle {
+            self.entries.binary_search_by_key(&row, |e| e.row).ok()
+        } else {
+            self.entries.iter().position(|e| e.row == row)
+        }
     }
 
     pub(super) fn confirm(&mut self) {
@@ -162,7 +175,7 @@ impl Player {
         // The same gesture may also contain rows from a different directory.
         // Only an existing queue member keeps the last confirmation and mode.
         if self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture))
-            && let Some(cursor) = self.queue.entries.iter().position(|item| item.row == row)
+            && let Some(cursor) = self.queue.find_row(row)
         {
             let request = self.begin(self.queue.entries[cursor].destination.local()?)?;
             self.queue.select(cursor);
@@ -174,40 +187,33 @@ impl Player {
         Some(request)
     }
 
-    /// Recover an interrupted local video without selecting a new occurrence.
-    /// Selection would discard pending inserts. Their grants must still be
-    /// resolved as usual when playback reaches them.
     pub fn recover_local(&mut self, batch: &LocalBatch, row: usize) -> Option<OpenRequest> {
-        if self.phase() != Phase::Failed
-            || !self.follows_batch(batch)
-            || self.queue.playback.waiting()
-            || self.queue_row() != Some(row)
-            || self.queue_target() != Some(row)
-        {
-            return None;
-        }
-        let path = self
-            .queue
-            .entries
-            .get(self.queue.cursor)?
-            .destination
-            .local()?;
-        self.begin(path)
+        (self.phase() == Phase::Failed
+            && self.follows_batch(batch)
+            && !self.queue.playback.waiting()
+            && self.queue_row() == Some(row)
+            && self.queue_target() == Some(row))
+        .then(|| {
+            self.queue
+                .entries
+                .get(self.queue.cursor)?
+                .destination
+                .local()
+        })
+        .flatten()
+        .and_then(|path| self.begin(path))
     }
 
-    /// Current queue permutation in occurrence order. Callers must first
-    /// verify that the displayed browser still owns this queue.
+    /// Current queue permutation in occurrence order.
     pub fn queue_order(&self) -> impl ExactSizeIterator<Item = usize> {
         self.queue.entries.iter().map(|entry| entry.row)
     }
 
     /// Last row confirmed by the active queue's backend, in original batch order.
     pub fn queue_row(&self) -> Option<usize> {
-        if self.queue.playback.interrupted() {
-            None
-        } else {
-            self.queue.confirmed
-        }
+        (!self.queue.playback.interrupted())
+            .then_some(self.queue.confirmed)
+            .flatten()
     }
 
     /// A failed switch stays navigable without pretending that it played.

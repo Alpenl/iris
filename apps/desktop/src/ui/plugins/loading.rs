@@ -14,10 +14,18 @@ use iris_plugin_host::{ProfileMode, install::InstallError};
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingOpen {
+    Select(String),
+    PackageReview,
+    Uninstall(String),
+}
+
 pub(super) struct Loading {
     pub(super) cancel: CancelToken,
     pub(super) scope: Option<(u64, u64)>,
     pub(super) label: &'static str,
+    pub(super) pending: Option<PendingOpen>,
 }
 
 impl Drop for Loading {
@@ -54,9 +62,6 @@ async fn open_store(
                 return Err(InstallError::Stale);
             }
             let request = request.open(db.profile().root()?)?;
-            // An absent store has no records or revocations to inspect. Return
-            // its profile scope immediately. Even an empty existing directory
-            // must still go through the background worker.
             Ok(match request.missing_scan() {
                 Some(empty) => Opened::Empty(empty),
                 None => Opened::Check(request),
@@ -75,6 +80,17 @@ impl Desktop {
         &mut self,
         directory: bool,
         notice: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_plugins_with(directory, notice, None, window, cx);
+    }
+
+    pub(super) fn read_plugins_with(
+        &mut self,
+        directory: bool,
+        notice: Option<&'static str>,
+        pending: Option<PendingOpen>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -112,6 +128,7 @@ impl Desktop {
             } else {
                 "正在核验本机安装记录…"
             },
+            pending,
         });
         panel.page.focus(Action::Close, window, cx);
         cx.notify();
@@ -186,7 +203,9 @@ impl Desktop {
         {
             return;
         }
-        let scope = panel.loading.take().and_then(|work| work.scope);
+        let finished_work = panel.loading.take();
+        let scope = finished_work.as_ref().and_then(|work| work.scope);
+        let pending = finished_work.and_then(|mut work| work.pending.take());
         let mode = profile(self.mode);
         let old = &panel.page.snapshot;
         if self.player.phase() == Phase::Closed
@@ -204,7 +223,7 @@ impl Desktop {
         }
         let mut directory = old.directory.clone();
         let mut filters = old.filters;
-        let mut preferred = old.current().map(|item| &item.owner);
+        let mut preferred = old.current().map(|item| item.owner.clone());
         let mut message = None;
         match loaded {
             Loaded::Directory(Ok(list)) => {
@@ -226,23 +245,64 @@ impl Desktop {
                 });
             }
         }
-        let snapshot = self
-            .plugin_center
-            .read(cx)
-            .project(mode, filters, preferred, directory);
-        let focus = if snapshot.can_filter() {
+        let mut snapshot =
+            self.plugin_center
+                .read(cx)
+                .project(mode, filters, preferred.as_ref(), directory);
+        if let Some(PendingOpen::Select(ref target_id) | PendingOpen::Uninstall(ref target_id)) =
+            pending
+            && let Some(idx) = snapshot
+                .items
+                .iter()
+                .position(|item| item.owner.id() == target_id)
+        {
+            snapshot.selected = idx;
+            snapshot.offers = self.plugin_center.read(cx).offers(&snapshot);
+        }
+        let default_focus = if snapshot.can_filter() {
             Action::Tag
         } else {
             Action::Browse
         };
-        panel.page = Page::new(
+        let focus = match &pending {
+            Some(PendingOpen::Select(target_id))
+                if snapshot
+                    .current()
+                    .is_some_and(|item| item.owner.id() == target_id) =>
+            {
+                Action::Select(snapshot.selected)
+            }
+            _ => default_focus,
+        };
+        let next_page = Page::new(
             snapshot,
             message,
             #[cfg(feature = "devtools")]
             fixture,
             cx,
         );
-        panel.page.focus(focus, window, cx);
+        next_page.focus(focus, window, cx);
+        panel.page = next_page.clone();
+        match pending {
+            Some(PendingOpen::PackageReview)
+                if message.is_none() && next_page.has(Action::ReviewPackage) =>
+            {
+                self.plugin_action(&next_page, Action::ReviewPackage, window, cx);
+                return;
+            }
+            Some(PendingOpen::Uninstall(target_id))
+                if message.is_none()
+                    && next_page
+                        .snapshot
+                        .current()
+                        .is_some_and(|item| item.owner.id() == target_id)
+                    && next_page.has(Action::ReviewUninstall) =>
+            {
+                self.plugin_action(&next_page, Action::ReviewUninstall, window, cx);
+                return;
+            }
+            _ => {}
+        }
         cx.notify();
     }
 }

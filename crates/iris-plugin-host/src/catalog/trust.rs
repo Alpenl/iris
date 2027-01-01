@@ -99,9 +99,16 @@ impl Records {
         if self.revoked.version_blocked(id, version) {
             return Err(InstallError::Revoked);
         }
+        let lower;
+        let key = if id.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = id.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            id
+        };
         let record = self
             .approvals
-            .get(&id.to_ascii_lowercase())
+            .get(key)
             .and_then(|versions| versions.get(version))
             .filter(|record| record.release.plugin_id == id)
             .ok_or(InstallError::Untrusted)?;

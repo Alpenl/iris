@@ -129,34 +129,34 @@ impl Input {
         if !self.current() {
             return Vec::new();
         }
-        let mut offers = Vec::new();
-        let access = |capability| {
-            Access::local(capability, Requester::User, self.serial, self.id.revision)
-                .with_source(self.id.source, self.id.account)
+        let mk = |owner: &Registration, kind, cap| Offer {
+            owner: owner.clone(),
+            kind,
+            access: Access::local(cap, Requester::User, self.serial, self.id.revision)
+                .with_source(self.id.source, self.id.account),
+            input: self.cancel.clone(),
         };
-        for (owner, manifest) in index.declarations() {
-            if crate::manifest::supports_viewer(manifest)
-                && let Some(spec) = &manifest.viewer
-            {
-                offers.push(Offer {
-                    owner: owner.clone(),
-                    kind: Kind::Reader(spec.clone()),
-                    access: access(Capability::ReadSelectedResource),
-                    input: self.cancel.clone(),
-                });
-            }
-        }
-        for surface in [
+        let mut offers: Vec<_> = index
+            .declarations()
+            .filter(|(_, m)| crate::manifest::supports_viewer(m))
+            .filter_map(|(o, m)| {
+                Some(mk(
+                    o,
+                    Kind::Reader(m.viewer.as_ref()?.clone()),
+                    Capability::ReadSelectedResource,
+                ))
+            })
+            .collect();
+        for s in [
             ViewerSurface::Sidebar,
             ViewerSurface::Dock,
             ViewerSurface::Modal,
         ] {
-            offers.extend(index.content_viewers(surface).map(|owner| Offer {
-                owner: owner.clone(),
-                kind: Kind::Panel(surface),
-                access: access(surface.capability()),
-                input: self.cancel.clone(),
-            }));
+            offers.extend(
+                index
+                    .content_viewers(s)
+                    .map(|o| mk(o, Kind::Panel(s), s.capability())),
+            );
         }
         offers
     }
@@ -189,15 +189,17 @@ impl Offer {
         &self.owner
     }
     pub fn surface(&self) -> Option<ViewerSurface> {
-        match &self.kind {
-            Kind::Panel(surface) => Some(*surface),
-            Kind::Reader(_) => None,
+        if let Kind::Panel(s) = &self.kind {
+            Some(*s)
+        } else {
+            None
         }
     }
     pub fn viewer(&self) -> Option<&ViewerSpec> {
-        match &self.kind {
-            Kind::Reader(spec) => Some(spec),
-            Kind::Panel(_) => None,
+        if let Kind::Reader(s) = &self.kind {
+            Some(s)
+        } else {
+            None
         }
     }
     pub fn capability(&self) -> Capability {

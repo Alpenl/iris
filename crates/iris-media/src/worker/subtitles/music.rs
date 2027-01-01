@@ -84,6 +84,7 @@ impl Subtitles {
             if next != *field {
                 *field = next;
                 tags.changed = true;
+                self.invalidate_cache();
             }
         } else if !tags.tried && tags.pending.is_none() {
             tags.pending = value.filter(|s| s.len() <= MAX_TEXT && !s.trim().is_empty());
@@ -98,6 +99,9 @@ impl Subtitles {
         if !audio {
             if let Some(id) = self.tags.embedded {
                 self.remove(id);
+            }
+            if changed {
+                self.invalidate_cache();
             }
             return changed;
         }
@@ -115,6 +119,9 @@ impl Subtitles {
                 }
                 changed = true;
             }
+        }
+        if changed {
+            self.invalidate_cache();
         }
         changed
     }

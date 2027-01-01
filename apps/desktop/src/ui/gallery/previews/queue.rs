@@ -76,14 +76,18 @@ impl<F> Queue<F> {
         }
     }
 
+    fn is_pending(&self, id: u64) -> bool {
+        !self.complete.contains_key(&id) && !self.working.iter().any(|active| active.row.id == id)
+    }
+
     pub fn claim(&mut self) -> Option<Job> {
         if self.working.len() >= PARALLEL {
             return None;
         }
-        let (index, row) = *self.visible.iter().find(|(_, row)| {
-            !self.complete.contains_key(&row.id)
-                && !self.working.iter().any(|active| active.row.id == row.id)
-        })?;
+        let (index, row) = *self
+            .visible
+            .iter()
+            .find(|(_, row)| self.is_pending(row.id))?;
         let job = Job {
             index,
             row,
@@ -149,10 +153,7 @@ impl<F> Queue<F> {
     pub fn pending_count(&self) -> usize {
         self.visible
             .iter()
-            .filter(|(_, row)| {
-                !self.complete.contains_key(&row.id)
-                    && !self.working.iter().any(|active| active.row.id == row.id)
-            })
+            .filter(|(_, row)| self.is_pending(row.id))
             .count()
     }
 }

@@ -36,30 +36,26 @@ fn fresh(player: &Player, target: Target) -> Resume {
 
 fn saved(at: u64) -> Progress {
     Progress {
-        position: Duration::from_secs(at),
-        duration: Duration::from_secs(1024),
+        position: sec(at),
+        duration: sec(1024),
         watched: Watched::default(),
     }
 }
-
 fn skip(intro_seconds: u16, outro_seconds: u16) -> FolderSkip {
     FolderSkip {
         intro_seconds,
         outro_seconds,
     }
 }
-
 fn open_with(player: &Player, target: Target, rev: u64, at_secs: u64) -> Resume {
     Resume::open(player, target, |_| {
         Ok::<_, ()>(Some((rev, encode(&[saved(at_secs)]))))
     })
     .unwrap()
 }
-
 fn sec(s: u64) -> Duration {
     Duration::from_secs(s)
 }
-
 fn play(
     resume: &mut Resume,
     player: &Player,
@@ -69,7 +65,6 @@ fn play(
 ) -> Option<Action> {
     resume.observe(player, t, owner, Activity::Playback, at)
 }
-
 fn assert_no_flush(resume: &mut Resume, player: &Player, t: Target, owner: Owner) {
     assert!(
         !resume

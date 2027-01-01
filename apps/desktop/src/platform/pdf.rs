@@ -271,8 +271,7 @@ mod tests {
         let trunc = b"%PDF-1.7\ntruncated".to_vec();
         let trunc_src = ReadSource::from_bytes(id, trunc.clone().into());
         let mut trunc_view = open_view(&trunc_src, trunc.len() as u64);
-        assert!(show(&engine, &mut trunc_view, 1).is_err());
-        assert!(trunc_view.page().is_none());
+        assert!(show(&engine, &mut trunc_view, 1).is_err() && trunc_view.page().is_none());
 
         // Revoking installation invalidates engine immediately; revoking source clears views.
         revoke.cancel();
@@ -281,32 +280,24 @@ mod tests {
         src.revoke_all();
         assert!(a.page().is_none() && b.page().is_none());
 
-        // On macOS, verify packaged `.app` bundle layout (`Contents/MacOS/iris-pdf-worker`
-        // + `Contents/Resources/iris-pdf-worker.sha256` + `Contents/Info.plist`) renders
-        // cleanly under `sandbox-exec` BUNDLE_POLICY.
         #[cfg(target_os = "macos")]
         {
             use std::fs;
             let bundle_dir = tempfile::tempdir().unwrap();
-            let app = bundle_dir.path().canonicalize().unwrap().join("Iris.app");
-            let contents = app.join("Contents");
-            let macos = contents.join("MacOS");
-            let resources = contents.join("Resources");
+            let contents = bundle_dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("Iris.app/Contents");
+            let (macos, resources) = (contents.join("MacOS"), contents.join("Resources"));
             fs::create_dir_all(&macos).unwrap();
             fs::create_dir_all(&resources).unwrap();
             fs::write(
                 contents.join("Info.plist"),
-                br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>iris</string>
-<key>CFBundleIdentifier</key><string>io.github.alpenl.iris.test</string>
-<key>CFBundleName</key><string>Iris</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.0.67</string>
-<key>CFBundleVersion</key><string>0.0.67</string>
-</dict></plist>
-"#,
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+                  <key>CFBundleExecutable</key><string>iris</string>\
+                  <key>CFBundleIdentifier</key><string>io.github.alpenl.iris.test</string>\
+                  <key>CFBundlePackageType</key><string>APPL</string></dict></plist>",
             )
             .unwrap();
             let bundle_exe = macos.join("iris");

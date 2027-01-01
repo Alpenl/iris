@@ -19,15 +19,13 @@ const FORMAT: u8 = 1;
 fn key(id: PlaylistId) -> String {
     format!("{PREFIX}{:020}", id.0)
 }
-
 fn safe_labels(list: &Playlist) -> bool {
     !has_control_or_bidi(list.name())
         && !list
             .rows()
             .iter()
-            .any(|row| row.track.title.as_deref().is_some_and(has_control_or_bidi))
+            .any(|r| r.track.title.as_deref().is_some_and(has_control_or_bidi))
 }
-
 fn domain(error: PlaylistError) -> DbError {
     match error {
         PlaylistError::Limit => DbError::Limit,
@@ -83,12 +81,26 @@ enum Order {
     Shuffle,
 }
 
-const ORDERS: [(Order, PlaybackMode); 4] = [
-    (Order::Pause, PlaybackMode::Pause),
-    (Order::Next, PlaybackMode::Next),
-    (Order::RepeatAll, PlaybackMode::RepeatAll),
-    (Order::Shuffle, PlaybackMode::Shuffle),
-];
+impl Order {
+    fn from_mode(mode: PlaybackMode) -> Option<Self> {
+        Some(match mode {
+            PlaybackMode::Pause => Self::Pause,
+            PlaybackMode::Next => Self::Next,
+            PlaybackMode::RepeatAll => Self::RepeatAll,
+            PlaybackMode::Shuffle => Self::Shuffle,
+            _ => return None,
+        })
+    }
+
+    fn mode(self) -> PlaybackMode {
+        match self {
+            Self::Pause => PlaybackMode::Pause,
+            Self::Next => PlaybackMode::Next,
+            Self::RepeatAll => PlaybackMode::RepeatAll,
+            Self::Shuffle => PlaybackMode::Shuffle,
+        }
+    }
+}
 
 impl Document {
     fn snapshot(list: &Playlist, checkpoint: Option<PlaylistCheckpoint>) -> Result<Self, DbError> {
@@ -98,13 +110,9 @@ impl Document {
         let checkpoint = checkpoint
             .map(|state| {
                 state.validate(list).map_err(domain)?;
-                let order = ORDERS
-                    .into_iter()
-                    .find_map(|(o, m)| (m == state.order).then_some(o))
-                    .ok_or(DbError::Invalid)?;
                 Ok::<_, DbError>(Position {
                     row: state.selected.row.0,
-                    order,
+                    order: Order::from_mode(state.order).ok_or(DbError::Invalid)?,
                     looping: state.looping,
                 })
             })
@@ -128,11 +136,11 @@ impl Document {
     }
 }
 
-fn encode(version: ListVersion, document: Document) -> Result<Vec<u8>, DbError> {
+fn encode(v: ListVersion, document: Document) -> Result<Vec<u8>, DbError> {
     serde_json::to_vec(&Stored {
         format: FORMAT,
-        profile: version.profile.0,
-        id: version.id.0,
+        profile: v.profile.0,
+        id: v.id.0,
         document,
     })
     .map_err(|_| DbError::Invalid)
@@ -148,12 +156,12 @@ fn commit(
     if session != db.session_id() || version.profile.0 != db.profile_id() {
         return Err(DbError::Stale);
     }
-    let value = encode(version, document)?;
+    let (k, value) = (key(version.id), encode(version, document)?);
     db.commit(
         session,
         &[Change {
             collection: Collection::Queue,
-            key: &key(version.id),
+            key: &k,
             expected,
             value: &value,
         }],
@@ -181,10 +189,14 @@ impl PlaylistStore {
         name: String,
         tracks: Vec<Track>,
     ) -> Result<Self, DbError> {
-        let list = Self::new_list(db, name, tracks)?;
-        let session = db.session_id();
-        let snapshot = Document::snapshot(&list, None)?;
-        let revision = commit(db, session, list.version(), None, snapshot)?;
+        let (list, session) = (Self::new_list(db, name, tracks)?, db.session_id());
+        let revision = commit(
+            db,
+            session,
+            list.version(),
+            None,
+            Document::snapshot(&list, None)?,
+        )?;
         Ok(Self {
             session,
             revision,
@@ -208,22 +220,17 @@ impl PlaylistStore {
         tracks: Vec<Track>,
     ) -> Result<(String, Vec<u8>), DbError> {
         let list = Self::new_list(db, name, tracks)?;
-        let version = list.version();
-        Ok((
-            key(version.id),
-            encode(version, Document::snapshot(&list, None)?)?,
-        ))
+        let v = list.version();
+        Ok((key(v.id), encode(v, Document::snapshot(&list, None)?)?))
     }
 
     pub fn open(db: &Database<'_>, id: PlaylistId) -> Result<Option<Self>, DbError> {
-        if id.0 == 0 {
-            return Err(DbError::Invalid);
-        }
+        (id.0 != 0).then_some(()).ok_or(DbError::Invalid)?;
         let name = key(id);
-        let Some(record) = db.get(Collection::Queue, &name)? else {
-            return Ok(None);
-        };
-        Self::decode(db, &name, record.revision, &record.value)
+        match db.get(Collection::Queue, &name)? {
+            Some(r) => Self::decode(db, &name, r.revision, &r.value),
+            None => Ok(None),
+        }
     }
 
     fn decode(
@@ -233,11 +240,10 @@ impl PlaylistStore {
         value: &[u8],
     ) -> Result<Option<Self>, DbError> {
         let stored: Stored = serde_json::from_slice(value).map_err(|_| DbError::Corrupt)?;
-        if stored.format != FORMAT {
-            return Err(DbError::Unsupported);
-        }
-        let id = PlaylistId(stored.id);
-        let profile = ProfileId(stored.profile);
+        (stored.format == FORMAT)
+            .then_some(())
+            .ok_or(DbError::Unsupported)?;
+        let (id, profile) = (PlaylistId(stored.id), ProfileId(stored.profile));
         if id.0 == 0 || id.0 > record_revision || profile.0 != db.profile_id() || key(id) != name {
             return Err(DbError::Corrupt);
         }
@@ -272,9 +278,7 @@ impl PlaylistStore {
             .collect();
         let list =
             Playlist::restore(version, name, last_row, rows).map_err(|_| DbError::Corrupt)?;
-        if !safe_labels(&list) {
-            return Err(DbError::Corrupt);
-        }
+        safe_labels(&list).then_some(()).ok_or(DbError::Corrupt)?;
         let checkpoint = checkpoint
             .map(|s| {
                 let cp = PlaylistCheckpoint {
@@ -282,11 +286,12 @@ impl PlaylistStore {
                         version,
                         row: RowId(s.row),
                     },
-                    order: ORDERS.into_iter().find(|(o, _)| *o == s.order).unwrap().1,
+                    order: s.order.mode(),
                     looping: s.looping,
                 };
-                cp.validate(&list).map_err(|_| DbError::Corrupt)?;
-                Ok::<_, DbError>(cp)
+                cp.validate(&list)
+                    .map_err(|_| DbError::Corrupt)
+                    .map(|()| cp)
             })
             .transpose()?;
         Ok(Some(Self {
@@ -318,7 +323,6 @@ impl PlaylistStore {
     pub fn checkpoint(&self) -> Option<PlaylistCheckpoint> {
         self.checkpoint
     }
-
     /// SQLite revision also advances on checkpoint changes. This is distinct
     /// from the logical list version used for edits and row selection.
     pub fn revision(&self) -> u64 {
@@ -369,18 +373,13 @@ impl PlaylistStore {
     }
 
     fn check_current(&self, db: &Database<'_>) -> Result<(), DbError> {
-        let version = self.list.version();
-        if db.session_id() != self.session || db.profile_id() != version.profile.0 {
+        let v = self.list.version();
+        if db.session_id() != self.session || db.profile_id() != v.profile.0 {
             return Err(DbError::Stale);
         }
-        if db
-            .get(Collection::Queue, &key(version.id))?
-            .map(|record| record.revision)
-            != Some(self.revision)
-        {
-            return Err(DbError::Conflict);
-        }
-        Ok(())
+        (db.get(Collection::Queue, &key(v.id))?.map(|r| r.revision) == Some(self.revision))
+            .then_some(())
+            .ok_or(DbError::Conflict)
     }
 
     pub fn save_checkpoint(
@@ -391,13 +390,13 @@ impl PlaylistStore {
         if checkpoint == self.checkpoint {
             return self.check_current(db);
         }
-        let snapshot = Document::snapshot(&self.list, checkpoint)?;
+        let snap = Document::snapshot(&self.list, checkpoint)?;
         self.revision = commit(
             db,
             self.session,
             self.list.version(),
             Some(self.revision),
-            snapshot,
+            snap,
         )?;
         self.checkpoint = checkpoint;
         Ok(())
@@ -405,14 +404,8 @@ impl PlaylistStore {
 
     /// Retire only the named document. Source media and the library survive.
     pub fn delete(self, db: &mut Database<'_>) -> Result<(), DbError> {
-        commit(
-            db,
-            self.session,
-            self.list.version(),
-            Some(self.revision),
-            Document::Deleted,
-        )?;
-        Ok(())
+        let v = self.list.version();
+        commit(db, self.session, v, Some(self.revision), Document::Deleted).map(drop)
     }
 }
 

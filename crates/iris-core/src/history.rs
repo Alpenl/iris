@@ -21,6 +21,10 @@ impl TimeMarker {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
             && self.label.len() <= 256
+            && !self.label.chars().any(|ch| {
+                !matches!(ch, '\t' | '\n')
+                    && (ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+            })
     }
 
     pub fn key(media: crate::library::MediaKey) -> String {
@@ -35,19 +39,22 @@ impl TimeMarker {
     pub fn encode(digest: &str, items: &[Self]) -> Option<Vec<u8>> {
         if !valid_digest(digest)
             || items.len() > Self::LIMIT
-            || items.iter().any(|m| !m.valid_fields())
+            || !items.iter().all(Self::valid_fields)
         {
             return None;
         }
         let mut bytes = vec![1];
         bytes.extend(digest.as_bytes());
-        bytes.extend(u16::try_from(items.len()).ok()?.to_le_bytes());
-        for marker in items {
-            bytes.extend(marker.position_ms.to_le_bytes());
-            let color = marker.color.map(ColorLabel::as_str).unwrap_or_default();
-            for field in [marker.id.as_str(), marker.label.as_str(), color] {
-                bytes.extend(u16::try_from(field.len()).ok()?.to_le_bytes());
-                bytes.extend(field.as_bytes());
+        bytes.extend((items.len() as u16).to_le_bytes());
+        for m in items {
+            bytes.extend(m.position_ms.to_le_bytes());
+            for f in [
+                m.id.as_str(),
+                m.label.as_str(),
+                m.color.map_or("", ColorLabel::as_str),
+            ] {
+                bytes.extend(u16::try_from(f.len()).ok()?.to_le_bytes());
+                bytes.extend(f.as_bytes());
             }
         }
         Some(bytes)
@@ -211,10 +218,9 @@ pub fn clock(at: Duration) -> String {
 impl fmt::Display for TimeLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#t={}", self.position_ms)?;
-        if let Some(media) = &self.media {
-            write!(f, "&media={media}")?;
-        }
-        Ok(())
+        self.media
+            .as_deref()
+            .map_or(Ok(()), |m| write!(f, "&media={m}"))
     }
 }
 

@@ -51,18 +51,16 @@ impl Grant {
             height: tile.height,
             bgra: tile.bgra,
         };
-        match self {
-            Self::Local if video => {
-                iris_media::poster(path, None, known, stop).map(|opt| opt.map(map))
+        match (self, video) {
+            (Self::Local, true) => iris_media::poster(path, None, known, stop).map(|o| o.map(map)),
+            (Self::Indexed(s), true) => {
+                iris_media::poster(path, Some(s), known, stop).map(|o| o.map(map))
             }
-            Self::Indexed(stamp) if video => {
-                iris_media::poster(path, Some(stamp), known, stop).map(|opt| opt.map(map))
+            (Self::Local, false) => thumbnail::load(path, known, stop).map(|o| o.map(map)),
+            (Self::Indexed(s), false) => {
+                thumbnail::load_indexed(path, s, known, stop).map(|o| o.map(map))
             }
-            Self::Local => thumbnail::load(path, known, stop).map(|opt| opt.map(map)),
-            Self::Indexed(stamp) => {
-                thumbnail::load_indexed(path, stamp, known, stop).map(|opt| opt.map(map))
-            }
-            Self::Remote(handle) => load_remote(handle, stop).map(Some),
+            (Self::Remote(handle), _) => load_remote(handle, stop).map(Some),
         }
     }
 }
@@ -71,12 +69,14 @@ impl Grant {
 /// `ReadHandle`. Links cancellation to `stop`, enforces `ReadPurpose::Open`
 /// and `MAX_REMOTE_THUMBNAIL_BYTES`, and rechecks authority after decode.
 pub(super) fn load_remote(handle: ReadHandle, stop: &CancelToken) -> Result<TilePixels, Error> {
-    if stop.is_cancelled() {
-        return Err(Error::Closed);
-    }
-    if handle.check().is_err() {
-        return Err(Error::Open);
-    }
+    let check = || {
+        if stop.is_cancelled() {
+            Err(Error::Closed)
+        } else {
+            handle.check().map_err(|_| Error::Open)
+        }
+    };
+    check()?;
     handle.cancel_with(stop).map_err(|_| Error::Closed)?;
     let size = handle.size();
     if handle.purpose() != ReadPurpose::Open || handle.range() != (0..size) || size == 0 {
@@ -91,32 +91,21 @@ pub(super) fn load_remote(handle: ReadHandle, stop: &CancelToken) -> Result<Tile
         .map_err(|_| Error::ImageLimit)?;
     let mut offset = 0u64;
     while offset < size {
-        if stop.is_cancelled() {
-            handle.revoke();
-            return Err(Error::Closed);
-        }
-        if handle.check().is_err() {
-            return Err(Error::Open);
+        if let Err(err) = check() {
+            if matches!(err, Error::Closed) {
+                handle.revoke();
+            }
+            return Err(err);
         }
         let chunk_len = ((size - offset) as usize).min(MAX_READ_BYTES);
         let chunk = handle.read_at(offset, chunk_len).map_err(|_| Error::Open)?;
         bytes.extend_from_slice(&chunk);
         offset += chunk.len() as u64;
     }
-    if stop.is_cancelled() {
-        return Err(Error::Closed);
-    }
-    if handle.check().is_err() {
-        return Err(Error::Open);
-    }
+    check()?;
     let (width, height, bgra) = thumbnail::decode_bytes(&bytes, stop)?;
     drop(bytes);
-    if stop.is_cancelled() {
-        return Err(Error::Closed);
-    }
-    if handle.check().is_err() {
-        return Err(Error::Open);
-    }
+    check()?;
     Ok(TilePixels {
         revision: None,
         width,
@@ -327,11 +316,12 @@ mod tests {
         assert!(queue.claim().is_none(), "must honor PARALLEL = 3 cap");
         assert_eq!((queue.active_count(), queue.pending_count()), (3, 1));
 
+        let open_grant = |src: &ReadSource| {
+            src.grant(ReadPurpose::Open, 0..src.size(), expires)
+                .unwrap()
+        };
         let src_a = make_source(390, Arc::clone(&png_bytes));
-        let handle_a = src_a
-            .grant(ReadPurpose::Open, 0..src_a.size(), expires)
-            .unwrap();
-        let tile = Grant::Remote(handle_a)
+        let tile = Grant::Remote(open_grant(&src_a))
             .load(Path::new("/unused"), false, None, &job_a.stop)
             .unwrap()
             .unwrap();
@@ -345,9 +335,7 @@ mod tests {
 
         // Revoking source B stops remote thumbnail loading immediately.
         let src_b = make_source(392, Arc::clone(&png_bytes));
-        let handle_b = src_b
-            .grant(ReadPurpose::Open, 0..src_b.size(), expires)
-            .unwrap();
+        let handle_b = open_grant(&src_b);
         src_b.revoke_all();
         assert!(matches!(
             Grant::Remote(handle_b).load(Path::new("/unused"), false, None, &job_b.stop),
@@ -366,11 +354,8 @@ mod tests {
             999,
             vec![0u8; MAX_REMOTE_THUMBNAIL_BYTES as usize + 1].into(),
         );
-        let huge_handle = huge_src
-            .grant(ReadPurpose::Open, 0..huge_src.size(), expires)
-            .unwrap();
         assert!(matches!(
-            load_remote(huge_handle, &job_c.stop),
+            load_remote(open_grant(&huge_src), &job_c.stop),
             Err(Error::ImageLimit)
         ));
 

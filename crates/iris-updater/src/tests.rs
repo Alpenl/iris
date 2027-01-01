@@ -57,11 +57,100 @@ impl Drop for TestDir {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    digest(&SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    super::delta::hex_encode(digest(&SHA256, bytes).as_ref())
+}
+
+enum ZipItem<'a> {
+    File(&'a str, &'a [u8]),
+    Link(&'a str, &'a str),
+}
+
+fn build_zip_bytes(method: zip::CompressionMethod, entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(method);
+        for &(name, body) in entries {
+            w.start_file(name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn write_test_zip(path: &std::path::Path, items: &[ZipItem<'_>]) {
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts = SimpleFileOptions::default();
+    for item in items {
+        match *item {
+            ZipItem::File(name, body) => {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body).unwrap();
+            }
+            ZipItem::Link(name, target) => w.add_symlink(name, target, opts).unwrap(),
+        }
+    }
+    w.finish().unwrap();
+}
+
+struct LoopbackServer {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackServer {
+    fn start(listener: TcpListener, routes: Vec<(String, Vec<u8>)>) -> Self {
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                let hit = routes.iter().find(|(r, _)| {
+                    if r.ends_with('/') {
+                        path.starts_with(r.as_str())
+                    } else {
+                        path == r
+                    }
+                });
+                let (status, body): (&str, &[u8]) = match hit {
+                    Some((_, b)) => ("200 OK", b),
+                    None => ("404 Not Found", b"not found"),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream
+                    .write_all(head.as_bytes())
+                    .and_then(|()| stream.write_all(body));
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -127,29 +216,16 @@ fn build_mock_mac_zip(dir: &TestDir) -> Vec<u8> {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn build_mock_mac_zip(_dir: &TestDir) -> Vec<u8> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut writer = zip::ZipWriter::new(&mut buf);
-        let opts = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(0o755);
-        writer
-            .start_file("Iris.app/Contents/MacOS/iris", opts)
-            .unwrap();
-        // Valid 64-bit Mach-O little-endian magic (`MH_MAGIC_64`) + payload.
-        writer
-            .write_all(&[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01])
-            .unwrap();
-        writer
-            .start_file(
-                "Iris.app/Contents/Info.plist",
-                SimpleFileOptions::default().unix_permissions(0o644),
-            )
-            .unwrap();
-        writer.write_all(MOCK_INFO_PLIST.as_bytes()).unwrap();
-        writer.finish().unwrap();
-    }
-    buf.into_inner()
+    build_zip_bytes(
+        zip::CompressionMethod::Deflated,
+        &[
+            (
+                "Iris.app/Contents/MacOS/iris",
+                &[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01],
+            ),
+            ("Iris.app/Contents/Info.plist", MOCK_INFO_PLIST.as_bytes()),
+        ],
+    )
 }
 
 #[test]
@@ -180,157 +256,122 @@ fn semver_parses_stable_tags_and_rejects_prerelease_or_malformed_strings() {
 
 #[test]
 fn trusted_url_policy_and_canonical_target_asset_selection() {
-    assert!(
-        parse_trusted_update_url(
+    for (url, loop_ok, expected) in [
+        (
             "https://github.com/Alpenl/iris/releases/latest/download/latest.json",
-            false
-        )
-        .is_ok()
-    );
-    assert!(parse_trusted_update_url("http://github.com/Alpenl/iris", false).is_err());
-    assert!(parse_trusted_update_url("https://evil.example.com/latest.json", false).is_err());
-    assert!(parse_trusted_update_url("http://127.0.0.1:18080/latest.json", false).is_err());
-    assert!(parse_trusted_update_url("http://127.0.0.1:18080/latest.json", true).is_ok());
-    assert!(
-        parse_trusted_update_url(
+            false,
+            true,
+        ),
+        ("http://github.com/Alpenl/iris", false, false),
+        ("https://evil.example.com/latest.json", false, false),
+        ("http://127.0.0.1:18080/latest.json", false, false),
+        ("http://127.0.0.1:18080/latest.json", true, true),
+        (
             "https://user:pass@github.com/Alpenl/iris/releases/latest/download/latest.json",
-            false
+            false,
+            false,
+        ),
+        ("http://user@127.0.0.1:18080/latest.json", true, false),
+    ] {
+        assert_eq!(
+            parse_trusted_update_url(url, loop_ok).is_ok(),
+            expected,
+            "{url}"
+        );
+    }
+
+    let make_asset = |(name, ch, size): (&str, &str, u64)| LatestManifestAsset {
+        name: name.into(),
+        url: format!("https://github.com/Alpenl/iris/releases/download/v0.0.7/{name}"),
+        sha256: ch.repeat(64),
+        size: Some(size),
+    };
+    let mut assets: Vec<_> = [
+        ("Iris-0.0.7-macos-arm64.dmg", "9", 350),
+        ("Iris-0.0.7-macos-arm64.zip", "1", 300),
+        ("Iris-0.0.7-macos-x86_64.dmg", "8", 390),
+        ("Iris-0.0.7-macos-x86_64.zip", "2", 335),
+        ("Iris-0.0.7-windows-x86_64-setup.exe", "3", 250),
+    ]
+    .into_iter()
+    .map(make_asset)
+    .collect();
+
+    let mac_target = InstallTargetKind::MacAppBundle {
+        app_bundle: PathBuf::from("/Applications/Iris.app"),
+    };
+    let win_inno_target = InstallTargetKind::WindowsInnoInstaller {
+        app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
+        exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
+    };
+    let win_port_target = InstallTargetKind::WindowsPortableDir {
+        app_dir: PathBuf::from(r"D:\Tools\Iris"),
+        exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
+    };
+
+    for (plat, tgt, name, kind, ch) in [
+        (
+            PlatformTarget::MacosArm64,
+            &mac_target,
+            "Iris-0.0.7-macos-arm64.zip",
+            TargetAssetKind::MacAppZip,
+            "1",
+        ),
+        (
+            PlatformTarget::MacosX86_64,
+            &mac_target,
+            "Iris-0.0.7-macos-x86_64.zip",
+            TargetAssetKind::MacAppZip,
+            "2",
+        ),
+        (
+            PlatformTarget::WindowsX86_64,
+            &win_inno_target,
+            "Iris-0.0.7-windows-x86_64-setup.exe",
+            TargetAssetKind::WindowsSetupExe,
+            "3",
+        ),
+    ] {
+        let hit = select_asset_for_target("0.0.7", plat, tgt, &assets).unwrap();
+        assert_eq!(
+            (hit.name.as_str(), hit.kind, hit.sha256),
+            (name, kind, ch.repeat(64))
+        );
+    }
+
+    assert!(
+        select_asset_for_target(
+            "0.0.7",
+            PlatformTarget::WindowsX86_64,
+            &win_port_target,
+            &assets
         )
-        .is_err()
+        .is_none()
     );
-    assert!(parse_trusted_update_url("http://user@127.0.0.1:18080/latest.json", true).is_err());
-
-    let sha_clean_arm = "1".repeat(64);
-    let sha_clean_x64 = "2".repeat(64);
-    let sha_clean_setup = "3".repeat(64);
-    let sha_clean_portable = "6".repeat(64);
-
-    let assets = vec![
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64.dmg".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.dmg".into(),
-            sha256: "9".repeat(64),
-            size: Some(350),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-arm64.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64.zip".into(),
-            sha256: sha_clean_arm.clone(),
-            size: Some(300),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-x86_64.dmg".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-x86_64.dmg".into(),
-            sha256: "8".repeat(64),
-            size: Some(390),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-macos-x86_64.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-x86_64.zip".into(),
-            sha256: sha_clean_x64.clone(),
-            size: Some(335),
-        },
-        LatestManifestAsset {
-            name: "Iris-0.0.7-windows-x86_64-setup.exe".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-windows-x86_64-setup.exe".into(),
-            sha256: sha_clean_setup.clone(),
-            size: Some(250),
-        },
-    ];
-
-    // Canonical macOS ARM64 & Intel zip names match and ignore `.dmg`.
-    let mac_arm = select_asset_for_target(
-        "0.0.7",
-        PlatformTarget::MacosArm64,
-        &InstallTargetKind::MacAppBundle {
-            app_bundle: PathBuf::from("/Applications/Iris.app"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(mac_arm.name, "Iris-0.0.7-macos-arm64.zip");
-    assert_eq!(mac_arm.kind, TargetAssetKind::MacAppZip);
-    assert_eq!(mac_arm.sha256, sha_clean_arm);
-
-    let mac_x64 = select_asset_for_target(
-        "0.0.7",
-        PlatformTarget::MacosX86_64,
-        &InstallTargetKind::MacAppBundle {
-            app_bundle: PathBuf::from("/Applications/Iris.app"),
-        },
-        &assets,
-    )
-    .unwrap();
-    assert_eq!(mac_x64.name, "Iris-0.0.7-macos-x86_64.zip");
-    assert_eq!(mac_x64.kind, TargetAssetKind::MacAppZip);
-    assert_eq!(mac_x64.sha256, sha_clean_x64);
-
-    let win_inno = select_asset_for_target(
+    assets.push(make_asset(("Iris-0.0.7-windows-x86_64.zip", "6", 370)));
+    let win_port = select_asset_for_target(
         "0.0.7",
         PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsInnoInstaller {
-            app_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris"),
-            exe_path: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\Iris\iris.exe"),
-        },
+        &win_port_target,
         &assets,
     )
     .unwrap();
-    assert_eq!(win_inno.name, "Iris-0.0.7-windows-x86_64-setup.exe");
-    assert_eq!(win_inno.kind, TargetAssetKind::WindowsSetupExe);
-    assert_eq!(win_inno.sha256, sha_clean_setup);
-
-    // Windows portable installs MUST return `None` when no portable `.zip` exists
-    // (never falling back to `WindowsSetupExe`, which `spawn_in_place_relaunch` rejects).
-    let win_portable_missing = select_asset_for_target(
-        "0.0.7",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsPortableDir {
-            app_dir: PathBuf::from(r"D:\Tools\Iris"),
-            exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
-        },
-        &assets,
+    assert_eq!(
+        (win_port.name.as_str(), win_port.kind, win_port.sha256),
+        (
+            "Iris-0.0.7-windows-x86_64.zip",
+            TargetAssetKind::WindowsPortableZip,
+            "6".repeat(64)
+        )
     );
-    assert!(win_portable_missing.is_none());
 
-    // When a canonical Windows portable `.zip` IS listed, portable installs select it.
-    let mut with_portable = assets;
-    with_portable.push(LatestManifestAsset {
-        name: "Iris-0.0.7-windows-x86_64.zip".into(),
-        url:
-            "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-windows-x86_64.zip"
-                .into(),
-        sha256: sha_clean_portable.clone(),
-        size: Some(370),
-    });
-    let win_portable_clean = select_asset_for_target(
-        "0.0.7",
-        PlatformTarget::WindowsX86_64,
-        &InstallTargetKind::WindowsPortableDir {
-            app_dir: PathBuf::from(r"D:\Tools\Iris"),
-            exe_path: PathBuf::from(r"D:\Tools\Iris\iris.exe"),
-        },
-        &with_portable,
-    )
-    .unwrap();
-    assert_eq!(win_portable_clean.name, "Iris-0.0.7-windows-x86_64.zip");
-    assert_eq!(win_portable_clean.kind, TargetAssetKind::WindowsPortableZip);
-    assert_eq!(win_portable_clean.sha256, sha_clean_portable);
-
-    // Non-canonical suffixed filenames are not matched.
-    let non_canonical = vec![LatestManifestAsset {
-        name: "Iris-0.0.7-macos-arm64-release.zip".into(),
-        url: "https://github.com/Alpenl/iris/releases/download/v0.0.7/Iris-0.0.7-macos-arm64-release.zip".into(),
-        sha256: "4".repeat(64),
-        size: Some(305),
-    }];
+    let non_canonical = [make_asset(("Iris-0.0.7-macos-arm64-release.zip", "4", 305))];
     assert!(
         select_asset_for_target(
             "0.0.7",
             PlatformTarget::MacosArm64,
-            &InstallTargetKind::MacAppBundle {
-                app_bundle: PathBuf::from("/Applications/Iris.app"),
-            },
-            &non_canonical,
+            &mac_target,
+            &non_canonical
         )
         .is_none()
     );
@@ -340,15 +381,7 @@ fn trusted_url_policy_and_canonical_target_asset_selection() {
 fn zip_extractor_blocks_path_traversal_and_detects_install_target() {
     let dir = TestDir::new("updater-zip-guard");
     let bad_zip_path = dir.join("bad.zip");
-    {
-        let f = std::fs::File::create(&bad_zip_path).unwrap();
-        let mut writer = zip::ZipWriter::new(f);
-        writer
-            .start_file("../escape.txt", SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"nope").unwrap();
-        writer.finish().unwrap();
-    }
+    write_test_zip(&bad_zip_path, &[ZipItem::File("../escape.txt", b"nope")]);
     let out_dir = dir.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     assert!(extract_zip_pure_rust(&bad_zip_path, &out_dir).is_err());
@@ -521,7 +554,19 @@ fn outcome_handoff_signed_update_restarts_in_place_and_rechecks() {
     };
     let good_json = manifest_with_sha(&valid_sha);
     let tampered_json = manifest_with_sha(&"f".repeat(64));
-    let mut routes: Vec<(String, Vec<u8>)> = vec![
+    let api_stub = serde_json::json!({
+        "tag_name": "v0.0.5", "html_url": format!("{base}/releases/v0.0.5"),
+        "draft": false, "prerelease": false
+    });
+    let api_signed = serde_json::json!({
+        "tag_name": "v0.0.5", "html_url": format!("{base}/releases/v0.0.5"),
+        "draft": false, "prerelease": false,
+        "assets": [
+            {"name": "latest.json", "browser_download_url": format!("{base}/latest.json")},
+            {"name": "latest.json.sig", "browser_download_url": format!("{base}/latest.json.sig")}
+        ]
+    });
+    let routes: Vec<(String, Vec<u8>)> = vec![
         ("/latest.json.sig".into(), sign_manifest(&key, &good_json)),
         ("/latest.json".into(), good_json.clone()),
         (
@@ -540,71 +585,14 @@ fn outcome_handoff_signed_update_restarts_in_place_and_rechecks() {
         ),
         ("/tampered.json".into(), tampered_json),
         ("/download/".into(), zip_bytes),
+        ("/api/latest".into(), serde_json::to_vec(&api_stub).unwrap()),
+        (
+            "/api/signed-latest".into(),
+            serde_json::to_vec(&api_signed).unwrap(),
+        ),
     ];
-    routes.push((
-        "/api/latest".into(),
-        serde_json::to_vec(&serde_json::json!({
-            "tag_name": "v0.0.5",
-            "html_url": format!("{base}/releases/v0.0.5"),
-            "draft": false,
-            "prerelease": false
-        }))
-        .unwrap(),
-    ));
-    routes.push((
-        "/api/signed-latest".into(),
-        serde_json::to_vec(&serde_json::json!({
-            "tag_name": "v0.0.5",
-            "html_url": format!("{base}/releases/v0.0.5"),
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {
-                    "name": "latest.json",
-                    "browser_download_url": format!("{base}/latest.json")
-                },
-                {
-                    "name": "latest.json.sig",
-                    "browser_download_url": format!("{base}/latest.json.sig")
-                }
-            ]
-        }))
-        .unwrap(),
-    ));
 
-    let (stop, shutdown) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            if shutdown.try_recv().is_ok() {
-                break;
-            }
-            stream
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
-            let mut req_buf = [0u8; 2048];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let path = req.split_whitespace().nth(1).unwrap_or("");
-            let hit = routes.iter().find(|(route, _)| {
-                if route.ends_with('/') {
-                    path.starts_with(route.as_str())
-                } else {
-                    path == route
-                }
-            });
-            let (status, body): (&str, &[u8]) = match hit {
-                Some((_, body)) => ("200 OK", body),
-                None => ("404 Not Found", b"not found"),
-            };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-        }
-    });
+    let _server = LoopbackServer::start(listener, routes);
 
     let target_app = dir
         .join("test install")
@@ -742,9 +730,6 @@ fn outcome_handoff_signed_update_restarts_in_place_and_rechecks() {
         );
         assert!(!staged.staging_dir.exists());
     }
-    stop.send(()).unwrap();
-    drop(std::net::TcpStream::connect(addr).unwrap());
-    server.join().unwrap();
 }
 
 #[cfg(unix)]
@@ -762,14 +747,17 @@ impl Drop for ChildGuard {
 #[test]
 fn macos_swap_aborts_without_touching_files_when_old_process_lives() {
     let dir = TestDir::new("swap-live");
-    let target = dir.join("Iris.app");
-    let stage = dir.join("updates/v1");
+    let (target, stage) = (dir.join("Iris.app"), dir.join("updates/v1"));
     let payload = stage.join("extracted/Iris.app");
     std::fs::create_dir_all(&target).unwrap();
     std::fs::create_dir_all(&payload).unwrap();
-    std::fs::write(target.join("sentinel"), "old").unwrap();
-    std::fs::write(payload.join("sentinel"), "new").unwrap();
-    std::fs::write(stage.join("ready.json"), "ready").unwrap();
+    for (p, v) in [
+        (target.join("sentinel"), "old"),
+        (payload.join("sentinel"), "new"),
+        (stage.join("ready.json"), "ready"),
+    ] {
+        std::fs::write(p, v).unwrap();
+    }
     let child = ChildGuard(
         std::process::Command::new("sleep")
             .arg("30")
@@ -782,24 +770,20 @@ fn macos_swap_aborts_without_touching_files_when_old_process_lives() {
             .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains(&child.0.id().to_string()), "{stderr}");
-    assert!(stderr.contains("0.3 seconds"), "{stderr}");
-    assert!(
-        stderr.contains(&stage.to_string_lossy().to_string()),
-        "{stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(target.join("sentinel")).unwrap(),
-        "old"
-    );
-    assert_eq!(
-        std::fs::read_to_string(payload.join("sentinel")).unwrap(),
-        "new"
-    );
-    assert_eq!(
-        std::fs::read_to_string(stage.join("ready.json")).unwrap(),
-        "ready"
-    );
+    for s in [
+        &child.0.id().to_string(),
+        "0.3 seconds",
+        &stage.to_string_lossy(),
+    ] {
+        assert!(stderr.contains(s), "{stderr}");
+    }
+    for (p, v) in [
+        (target.join("sentinel"), "old"),
+        (payload.join("sentinel"), "new"),
+        (stage.join("ready.json"), "ready"),
+    ] {
+        assert_eq!(std::fs::read_to_string(p).unwrap(), v);
+    }
     for entry in std::fs::read_dir(&*dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.contains(".old.") && !name.contains(".new."), "{name}");
@@ -856,50 +840,36 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
         }
     });
 
-    let cfg = UpdaterConfig {
-        current_version: "0.0.4".into(),
+    let (handle, mut rx) = UpdaterHandle::new(UpdaterConfig {
         latest_json_url: format!("http://{addr}/hang"),
-        github_api_latest_url: String::new(),
-        updates_root: None,
-        install_target: InstallTargetKind::Unsupported {
-            reason: crate::FallbackReason::Custom("test".into()),
-        },
-        platform_target: None,
         allow_loopback_http: true,
-        manifest_keys: Vec::new(),
-    };
-    let (handle, mut rx) = UpdaterHandle::new(cfg);
+        ..stub_unsupported_cfg("0.0.4")
+    });
     let job1 = handle.start_check(true).expect("job 1 started");
-    // Wait until the worker has connected so the AppUpdater thread slot is actively occupied.
     accepted_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("worker connected");
-    // Drain the initial Checking event from job 1.
     assert!(matches!(
         rx.try_recv(),
-        Ok(UpdaterEvent::StateChanged {
-            job_id,
-            state: UpdaterState::Checking { manual: true },
-        }) if job_id == job1
+        Ok(UpdaterEvent::StateChanged { job_id, state: UpdaterState::Checking { manual: true } }) if job_id == job1
     ));
 
-    // Cancel job 1 and immediately try to start job 2 while the singleton thread slot may
-    // still be winding down (`WouldBlock`): if `start_check` returns `None`, it must NOT emit
-    // a spurious `Checking` event that wedges the UI.
     handle.shutdown();
     if let Some(job2) = handle.start_check(true) {
         assert!(job2 > job1);
         handle.shutdown();
     } else {
-        assert!(!handle.is_busy());
-        assert!(
-            rx.try_recv().is_err(),
-            "WouldBlock must not leave Checking stuck in channel"
-        );
+        assert!(!handle.is_busy() && rx.try_recv().is_err());
     }
     let _ = release_tx.send(());
     let _ = server.join();
     wait_for_app_updater_idle();
+}
+
+fn push_ctrl_rec(ctrl: &mut Vec<u8>, extra_len: u32, add_len: u32, seek: i64) {
+    ctrl.extend_from_slice(&extra_len.to_le_bytes());
+    ctrl.extend_from_slice(&add_len.to_le_bytes());
+    ctrl.extend_from_slice(&seek.to_le_bytes());
 }
 
 #[test]
@@ -907,45 +877,29 @@ fn binary_patch_applies_exact_roundtrip_and_rejects_corrupt_streams() {
     use super::apply_binary_patch;
 
     let old = b"MZ-HEADER-0123456789-OLD-PAYLOAD-ABCDEF";
-    // Build a patch that:
-    // 1. Inserts 3 literal bytes "NEW"
-    // 2. Seeks to offset 10 ("0123456789") and adds +1 to each byte ("123456789:")
-    // 3. Seeks backwards -20 to offset 0 ("MZ-HEADER-") and copies unchanged (diff = 0)
-    // 4. Inserts trailing literal "-END"
-    let mut ctrl = Vec::new();
-    let mut diff = Vec::new();
-    let mut extra = Vec::new();
+    let (mut ctrl, mut diff, mut extra) = (Vec::new(), Vec::new(), Vec::new());
 
     extra.extend_from_slice(b"NEW");
-    ctrl.extend_from_slice(&3u32.to_le_bytes());
-    ctrl.extend_from_slice(&10u32.to_le_bytes());
-    ctrl.extend_from_slice(&10i64.to_le_bytes());
+    push_ctrl_rec(&mut ctrl, 3, 10, 10);
     diff.extend_from_slice(&[1u8; 10]);
 
-    ctrl.extend_from_slice(&0u32.to_le_bytes());
-    ctrl.extend_from_slice(&10u32.to_le_bytes());
-    ctrl.extend_from_slice(&(-20i64).to_le_bytes());
+    push_ctrl_rec(&mut ctrl, 0, 10, -20);
     diff.extend_from_slice(&[0u8; 10]);
 
     extra.extend_from_slice(b"-END");
-    ctrl.extend_from_slice(&4u32.to_le_bytes());
-    ctrl.extend_from_slice(&0u32.to_le_bytes());
-    ctrl.extend_from_slice(&0i64.to_le_bytes());
+    push_ctrl_rec(&mut ctrl, 4, 0, 0);
 
     let expected = b"NEW123456789:MZ-HEADER--END";
     let patched = apply_binary_patch(old, &ctrl, &diff, &extra, expected.len()).unwrap();
     assert_eq!(patched.as_slice(), expected);
 
-    // Negative cases: misaligned ctrl, truncated diff/extra, wrong expected_size, OOB seek.
     assert!(apply_binary_patch(old, &[0u8; 7], &diff, &extra, expected.len()).is_err());
     assert!(apply_binary_patch(old, &ctrl, &diff[..5], &extra, expected.len()).is_err());
     assert!(apply_binary_patch(old, &ctrl, &diff, &extra[..2], expected.len()).is_err());
     assert!(apply_binary_patch(old, &ctrl, &diff, &extra, expected.len() + 1).is_err());
 
     let mut bad_seek = Vec::new();
-    bad_seek.extend_from_slice(&0u32.to_le_bytes());
-    bad_seek.extend_from_slice(&4u32.to_le_bytes());
-    bad_seek.extend_from_slice(&(-5i64).to_le_bytes());
+    push_ctrl_rec(&mut bad_seek, 0, 4, -5);
     assert!(apply_binary_patch(old, &bad_seek, &[0u8; 4], &[], 4).is_err());
 }
 
@@ -955,123 +909,135 @@ fn delta_selection_enforces_version_platform_inno_compat_and_size_savings() {
     use super::{DeltaTargetKind, ReleaseAssetSpec, select_delta_for_target};
 
     let dir = TestDir::new("delta-select");
-    let full_mac = ReleaseAssetSpec {
-        name: "Iris-0.0.18-macos-arm64.zip".into(),
-        url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.18-macos-arm64.zip"
-            .into(),
-        sha256: "a".repeat(64),
-        size: Some(30_000_000),
-        kind: TargetAssetKind::MacAppZip,
+    let full = |name: &str, ch: &str, size: u64, kind| ReleaseAssetSpec {
+        name: name.into(),
+        url: format!("https://github.com/Alpenl/iris/releases/download/v0.0.18/{name}"),
+        sha256: ch.repeat(64),
+        size: Some(size),
+        kind,
     };
-    let full_win = ReleaseAssetSpec {
-        name: "Iris-0.0.18-windows-x86_64-setup.exe".into(),
-        url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.18-windows-x86_64-setup.exe".into(),
-        sha256: "b".repeat(64),
-        size: Some(25_000_000),
-        kind: TargetAssetKind::WindowsSetupExe,
+    let full_mac = full(
+        "Iris-0.0.18-macos-arm64.zip",
+        "a",
+        30_000_000,
+        TargetAssetKind::MacAppZip,
+    );
+    let full_win = full(
+        "Iris-0.0.18-windows-x86_64-setup.exe",
+        "b",
+        25_000_000,
+        TargetAssetKind::WindowsSetupExe,
+    );
+    let make_delta = |plat: &str, kind, inno, size, full_sz, s1: &str, s2: &str| {
+        LatestManifestDelta {
+            from_version: "0.0.17".into(),
+            platform: plat.into(),
+            target_kind: kind,
+            inno_compatible: inno,
+            name: format!("Iris-0.0.17-to-0.0.18-{plat}.delta.zip"),
+            url: format!(
+                "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.17-to-0.0.18-{plat}.delta.zip"
+            ),
+            sha256: s1.repeat(64),
+            size,
+            full_size: Some(full_sz),
+            target_tree_sha256: s2.repeat(64),
+        }
     };
     let deltas = vec![
-        LatestManifestDelta {
-            from_version: "0.0.17".into(),
-            platform: "macos-arm64".into(),
-            target_kind: DeltaTargetKind::MacAppZip,
-            inno_compatible: false,
-            name: "Iris-0.0.17-to-0.0.18-macos-arm64.delta.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.17-to-0.0.18-macos-arm64.delta.zip".into(),
-            sha256: "1".repeat(64),
-            size: 4_200_000,
-            full_size: Some(30_000_000),
-            target_tree_sha256: "2".repeat(64),
-        },
-        LatestManifestDelta {
-            from_version: "0.0.17".into(),
-            platform: "windows-x86_64".into(),
-            target_kind: DeltaTargetKind::WindowsDir,
-            inno_compatible: true,
-            name: "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
-            url: "https://github.com/Alpenl/iris/releases/download/v0.0.18/Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
-            sha256: "3".repeat(64),
-            size: 3_900_000,
-            full_size: Some(25_000_000),
-            target_tree_sha256: "4".repeat(64),
-        },
+        make_delta(
+            "macos-arm64",
+            DeltaTargetKind::MacAppZip,
+            false,
+            4_200_000,
+            30_000_000,
+            "1",
+            "2",
+        ),
+        make_delta(
+            "windows-x86_64",
+            DeltaTargetKind::WindowsDir,
+            true,
+            3_900_000,
+            25_000_000,
+            "3",
+            "4",
+        ),
     ];
 
-    let mac_target = InstallTargetKind::MacAppBundle {
+    let mac_tgt = InstallTargetKind::MacAppBundle {
         app_bundle: dir.join("Iris.app"),
     };
-    // Matching base version selects delta.
+    let inno_tgt = InstallTargetKind::WindowsInnoInstaller {
+        app_dir: dir.to_path_buf(),
+        exe_path: dir.join("iris.exe"),
+    };
+    let port_tgt = InstallTargetKind::WindowsPortableDir {
+        app_dir: dir.to_path_buf(),
+        exe_path: dir.join("iris.exe"),
+    };
+
     assert!(
         select_delta_for_target(
             "0.0.17",
             PlatformTarget::MacosArm64,
-            &mac_target,
+            &mac_tgt,
             &full_mac,
             &deltas
         )
         .is_some()
     );
-    // Older base version skips delta cleanly.
     assert!(
         select_delta_for_target(
             "0.0.16",
             PlatformTarget::MacosArm64,
-            &mac_target,
+            &mac_tgt,
             &full_mac,
             &deltas
         )
         .is_none()
     );
-    // Writable Inno install selects inno_compatible delta; incompatible delta is skipped.
-    let inno_target = InstallTargetKind::WindowsInnoInstaller {
-        app_dir: dir.to_path_buf(),
-        exe_path: dir.join("iris.exe"),
-    };
     assert!(
         select_delta_for_target(
             "0.0.17",
             PlatformTarget::WindowsX86_64,
-            &inno_target,
+            &inno_tgt,
             &full_win,
             &deltas
         )
         .is_some()
     );
-    let mut non_inno_deltas = deltas.clone();
-    non_inno_deltas[1].inno_compatible = false;
+
+    let mut non_inno = deltas.clone();
+    non_inno[1].inno_compatible = false;
     assert!(
         select_delta_for_target(
             "0.0.17",
             PlatformTarget::WindowsX86_64,
-            &inno_target,
+            &inno_tgt,
             &full_win,
-            &non_inno_deltas
+            &non_inno
         )
         .is_none()
     );
-    // Portable dir still accepts inno_compatible=false WindowsDir delta.
-    let portable_target = InstallTargetKind::WindowsPortableDir {
-        app_dir: dir.to_path_buf(),
-        exe_path: dir.join("iris.exe"),
-    };
     assert!(
         select_delta_for_target(
             "0.0.17",
             PlatformTarget::WindowsX86_64,
-            &portable_target,
+            &port_tgt,
             &full_win,
-            &non_inno_deltas
+            &non_inno
         )
         .is_some()
     );
-    // Delta not smaller than full package is rejected.
+
     let mut oversized = deltas;
     oversized[0].size = 30_000_000;
     assert!(
         select_delta_for_target(
             "0.0.17",
             PlatformTarget::MacosArm64,
-            &mac_target,
+            &mac_tgt,
             &full_mac,
             &oversized
         )
@@ -1117,22 +1083,14 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
     std::fs::write(installed_dir.join("compliance/notice.txt"), b"old notice").unwrap();
 
     // Build full portable ZIP (v0.0.18).
-    let full_zip_bytes = {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        {
-            let mut w = zip::ZipWriter::new(&mut buf);
-            let opts =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            w.start_file("Iris/iris.exe", opts).unwrap();
-            w.write_all(&new_exe).unwrap();
-            w.start_file("Iris/libmpv-2.dll", opts).unwrap();
-            w.write_all(&unchanged_dll).unwrap();
-            w.start_file("Iris/compliance/notice.txt", opts).unwrap();
-            w.write_all(new_notice).unwrap();
-            w.finish().unwrap();
-        }
-        buf.into_inner()
-    };
+    let full_zip_bytes = build_zip_bytes(
+        zip::CompressionMethod::Stored,
+        &[
+            ("Iris/iris.exe", &new_exe),
+            ("Iris/libmpv-2.dll", &unchanged_dll),
+            ("Iris/compliance/notice.txt", new_notice),
+        ],
+    );
 
     // Build delta ZIP (v0.0.17 -> v0.0.18): copy libmpv-2.dll, patch iris.exe, replace notice.txt, delete obsolete.dll.
     let diff_bytes: Vec<u8> = old_exe
@@ -1142,12 +1100,8 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         .collect();
     let extra_bytes = &new_exe[old_exe.len()..];
     let mut ctrl_bytes = Vec::new();
-    ctrl_bytes.extend_from_slice(&0u32.to_le_bytes());
-    ctrl_bytes.extend_from_slice(&(old_exe.len() as u32).to_le_bytes());
-    ctrl_bytes.extend_from_slice(&0i64.to_le_bytes());
-    ctrl_bytes.extend_from_slice(&(extra_bytes.len() as u32).to_le_bytes());
-    ctrl_bytes.extend_from_slice(&0u32.to_le_bytes());
-    ctrl_bytes.extend_from_slice(&0i64.to_le_bytes());
+    push_ctrl_rec(&mut ctrl_bytes, 0, old_exe.len() as u32, 0);
+    push_ctrl_rec(&mut ctrl_bytes, extra_bytes.len() as u32, 0, 0);
 
     let delta_doc = DeltaManifestDoc {
         schema: DELTA_MANIFEST_SCHEMA,
@@ -1181,27 +1135,17 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         deleted: vec!["obsolete.dll".into()],
     };
     let tree_sha = compute_canonical_tree_sha256(&delta_doc).unwrap();
-    let delta_zip_bytes = {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        {
-            let mut w = zip::ZipWriter::new(&mut buf);
-            let opts =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            w.start_file("delta-manifest.json", opts).unwrap();
-            w.write_all(&serde_json::to_vec(&delta_doc).unwrap())
-                .unwrap();
-            w.start_file("patches/0.ctrl", opts).unwrap();
-            w.write_all(&ctrl_bytes).unwrap();
-            w.start_file("patches/0.diff", opts).unwrap();
-            w.write_all(&diff_bytes).unwrap();
-            w.start_file("patches/0.extra", opts).unwrap();
-            w.write_all(extra_bytes).unwrap();
-            w.start_file("blobs/0", opts).unwrap();
-            w.write_all(new_notice).unwrap();
-            w.finish().unwrap();
-        }
-        buf.into_inner()
-    };
+    let delta_doc_raw = serde_json::to_vec(&delta_doc).unwrap();
+    let delta_zip_bytes = build_zip_bytes(
+        zip::CompressionMethod::Deflated,
+        &[
+            ("delta-manifest.json", &delta_doc_raw),
+            ("patches/0.ctrl", &ctrl_bytes),
+            ("patches/0.diff", &diff_bytes),
+            ("patches/0.extra", extra_bytes),
+            ("blobs/0", new_notice),
+        ],
+    );
     assert!(delta_zip_bytes.len() < full_zip_bytes.len());
 
     let key = test_signing_key();
@@ -1251,38 +1195,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         ),
     ];
 
-    let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_flag = stop_server.clone();
-    let server = std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let mut req_buf = [0u8; 2048];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body);
-            } else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        }
-    });
+    let _server = LoopbackServer::start(listener, routes);
 
     // Subtest A: Happy-path incremental reconstruction.
     let updates_delta = dir.join("updates-delta");
@@ -1300,64 +1213,76 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         manifest_keys: vec![public_key(&key)],
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg.clone());
-    let state = check_then_stage(&handle, &mut rx);
-    match state {
-        UpdaterState::ReadyToRestart { staged, .. } => {
-            assert!(staged.used_delta);
-            assert_eq!(staged.kind, TargetAssetKind::WindowsDirDelta);
-            assert_eq!(staged.deleted_rel_paths, vec!["obsolete.dll"]);
-            assert_eq!(
-                std::fs::read(staged.payload_path.join("iris.exe")).unwrap(),
-                new_exe
-            );
-            assert_eq!(
-                std::fs::read(staged.payload_path.join("libmpv-2.dll")).unwrap(),
-                unchanged_dll
-            );
-            assert_eq!(
-                std::fs::read(staged.payload_path.join("compliance/notice.txt")).unwrap(),
-                new_notice
-            );
-            assert_eq!(
-                std::fs::read_to_string(staged.staging_dir.join("delete-list.txt"))
-                    .unwrap()
-                    .trim(),
-                "obsolete.dll"
-            );
-        }
-        other => panic!("expected ReadyToRestart from delta, got {other:?}"),
+    let UpdaterState::ReadyToRestart { staged, .. } = check_then_stage(&handle, &mut rx) else {
+        panic!("expected ReadyToRestart from delta");
+    };
+    assert!(staged.used_delta && staged.kind == TargetAssetKind::WindowsDirDelta);
+    assert_eq!(staged.deleted_rel_paths, ["obsolete.dll"]);
+    for (rel, expected) in [
+        ("iris.exe", new_exe.as_slice()),
+        ("libmpv-2.dll", &unchanged_dll),
+        ("compliance/notice.txt", new_notice),
+    ] {
+        assert_eq!(
+            std::fs::read(staged.payload_path.join(rel)).unwrap(),
+            expected
+        );
     }
+    assert_eq!(
+        std::fs::read_to_string(staged.staging_dir.join("delete-list.txt"))
+            .unwrap()
+            .trim(),
+        "obsolete.dll"
+    );
     wait_for_app_updater_idle();
 
     // Subtest B: Tamper local installed base file -> delta fails SHA-256 and automatically falls back to full ZIP!
     std::fs::write(installed_dir.join("libmpv-2.dll"), b"tampered-by-user").unwrap();
-    let updates_fallback = dir.join("updates-fallback");
-    let mut cfg_fallback = cfg;
-    cfg_fallback.updates_root = Some(updates_fallback);
-    let (handle2, mut rx2) = UpdaterHandle::new(cfg_fallback);
-    let state2 = check_then_stage(&handle2, &mut rx2);
-    match state2 {
-        UpdaterState::ReadyToRestart { staged, .. } => {
-            assert!(
-                !staged.used_delta,
-                "tampered base must fall back to full archive"
-            );
-            assert_eq!(staged.kind, TargetAssetKind::WindowsPortableZip);
-            assert_eq!(
-                std::fs::read(staged.payload_path.join("iris.exe")).unwrap(),
-                new_exe
-            );
-            assert_eq!(
-                std::fs::read(staged.payload_path.join("libmpv-2.dll")).unwrap(),
-                unchanged_dll
-            );
-        }
-        other => panic!("expected automatic fallback to ReadyToRestart, got {other:?}"),
-    }
+    let (handle2, mut rx2) = UpdaterHandle::new(UpdaterConfig {
+        updates_root: Some(dir.join("updates-fallback")),
+        ..cfg
+    });
+    let UpdaterState::ReadyToRestart { staged: fb, .. } = check_then_stage(&handle2, &mut rx2)
+    else {
+        panic!("expected automatic fallback to ReadyToRestart");
+    };
+    assert!(!fb.used_delta && fb.kind == TargetAssetKind::WindowsPortableZip);
+    assert_eq!(
+        std::fs::read(fb.payload_path.join("iris.exe")).unwrap(),
+        new_exe
+    );
+    assert_eq!(
+        std::fs::read(fb.payload_path.join("libmpv-2.dll")).unwrap(),
+        unchanged_dll
+    );
     wait_for_app_updater_idle();
-    stop_server.store(true, std::sync::atomic::Ordering::Release);
-    let _ = std::net::TcpStream::connect(addr);
-    let _ = server.join();
+}
+
+fn stub_info(version: &str) -> super::ReleaseUpdateInfo {
+    super::ReleaseUpdateInfo {
+        version: version.into(),
+        tag: format!("v{version}"),
+        html_url: String::new(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    }
+}
+
+fn stub_unsupported_cfg(version: &str) -> UpdaterConfig {
+    UpdaterConfig {
+        current_version: version.into(),
+        latest_json_url: String::new(),
+        github_api_latest_url: String::new(),
+        updates_root: None,
+        install_target: InstallTargetKind::Unsupported {
+            reason: crate::FallbackReason::UnsupportedPlatform,
+        },
+        platform_target: None,
+        allow_loopback_http: false,
+        manifest_keys: Vec::new(),
+    }
 }
 
 #[test]
@@ -1375,18 +1300,23 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
 
     let make_zip = |name: &str, doc: &DeltaManifestDoc, blob: Option<(&str, &[u8])>| {
         let path = dir.join(name);
-        let file = std::fs::File::create(&path).unwrap();
-        let mut w = zip::ZipWriter::new(file);
-        let opts = SimpleFileOptions::default();
-        w.start_file("delta-manifest.json", opts).unwrap();
-        w.write_all(&serde_json::to_vec(doc).unwrap()).unwrap();
+        let raw = serde_json::to_vec(doc).unwrap();
+        let mut items = vec![ZipItem::File("delta-manifest.json", &raw)];
         if let Some((bname, data)) = blob {
-            w.start_file(bname, opts).unwrap();
-            w.write_all(data).unwrap();
+            items.push(ZipItem::File(bname, data));
         }
-        w.finish().unwrap();
+        write_test_zip(&path, &items);
         path
     };
+    fn expect(tree: &str) -> DeltaReconstructExpectation<'_> {
+        DeltaReconstructExpectation {
+            from_version: "0.0.17",
+            to_version: "0.0.18",
+            platform: "windows-x86_64",
+            root_dir: "Iris",
+            target_tree_sha256: tree,
+        }
+    }
 
     // 1. Traversal path in entries rejected.
     let bad_entry_doc = DeltaManifestDoc {
@@ -1406,28 +1336,12 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
     };
     let z1 = make_zip("bad1.zip", &bad_entry_doc, Some(("blobs/0", payload)));
     assert!(
-        reconstruct_from_delta_zip(
-            &z1,
-            &base_dir,
-            &dir.join("out1"),
-            &DeltaReconstructExpectation {
-                from_version: "0.0.17",
-                to_version: "0.0.18",
-                platform: "windows-x86_64",
-                root_dir: "Iris",
-                target_tree_sha256: &"0".repeat(64),
-            }
-        )
-        .is_err()
+        reconstruct_from_delta_zip(&z1, &base_dir, &dir.join("out1"), &expect(&"0".repeat(64)))
+            .is_err()
     );
 
     // 2. Deleting reserved Inno uninstaller rejected even with valid tree hash.
     let del_unins_doc = DeltaManifestDoc {
-        schema: DELTA_MANIFEST_SCHEMA,
-        from_version: "0.0.17".into(),
-        to_version: "0.0.18".into(),
-        platform: "windows-x86_64".into(),
-        root_dir: "Iris".into(),
         entries: vec![DeltaEntry::Copy {
             path: "ok.bin".into(),
             sha256: hex_sha256(payload),
@@ -1435,24 +1349,11 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
             mode: None,
         }],
         deleted: vec!["unins000.exe".into()],
+        ..bad_entry_doc
     };
     let tree = compute_canonical_tree_sha256(&del_unins_doc).unwrap();
     let z2 = make_zip("bad2.zip", &del_unins_doc, None);
-    assert!(
-        reconstruct_from_delta_zip(
-            &z2,
-            &base_dir,
-            &dir.join("out2"),
-            &DeltaReconstructExpectation {
-                from_version: "0.0.17",
-                to_version: "0.0.18",
-                platform: "windows-x86_64",
-                root_dir: "Iris",
-                target_tree_sha256: &tree,
-            }
-        )
-        .is_err()
-    );
+    assert!(reconstruct_from_delta_zip(&z2, &base_dir, &dir.join("out2"), &expect(&tree)).is_err());
 
     // 3. Wrong target_tree_sha256 rejected fail-closed.
     let good_doc = DeltaManifestDoc {
@@ -1461,19 +1362,8 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
     };
     let z3 = make_zip("bad3.zip", &good_doc, None);
     assert!(
-        reconstruct_from_delta_zip(
-            &z3,
-            &base_dir,
-            &dir.join("out3"),
-            &DeltaReconstructExpectation {
-                from_version: "0.0.17",
-                to_version: "0.0.18",
-                platform: "windows-x86_64",
-                root_dir: "Iris",
-                target_tree_sha256: &"f".repeat(64),
-            }
-        )
-        .is_err()
+        reconstruct_from_delta_zip(&z3, &base_dir, &dir.join("out3"), &expect(&"f".repeat(64)))
+            .is_err()
     );
 }
 
@@ -1498,22 +1388,14 @@ fn macos_swap_script_includes_icon_cache_refresh_hooks() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_delta_cache_revalidates_the_signed_resources() {
-    use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
+    use super::{DeltaTargetKind, ReleaseDeltaSpec};
     use iris_base::rt::CancelToken;
 
     let dir = TestDir::new("delta-signature");
     let stage = dir.join("v0.0.5");
     let payload = stage.join("extracted/Iris.app");
     sign_mock_mac_bundle(&payload);
-    let info = ReleaseUpdateInfo {
-        version: "0.0.5".into(),
-        tag: "v0.0.5".into(),
-        html_url: String::new(),
-        notes: String::new(),
-        published_at: None,
-        asset: None,
-        delta: None,
-    };
+    let info = stub_info("0.0.5");
     let delta = ReleaseDeltaSpec {
         from_version: "0.0.4".into(),
         platform: "macos-arm64".into(),
@@ -1729,8 +1611,7 @@ exec /bin/mv "$@"
             .filter(|p| p.to_string_lossy().contains(".old."))
             .collect();
         if matches!(case, "restore" | "aside") {
-            assert_eq!(backups.len(), 1);
-            assert_eq!(version(&backups[0]), "old");
+            assert_eq!((backups.len(), version(&backups[0]).as_str()), (1, "old"));
             assert!(
                 stderr.contains("Rollback incomplete")
                     && stderr.contains(&*backups[0].to_string_lossy())
@@ -1739,19 +1620,25 @@ exec /bin/mv "$@"
             assert!(backups.is_empty());
         }
         if matches!(case, "replace" | "launch") {
-            assert_eq!(version(&target), "old");
-            assert_eq!(version(&payload), "new");
-            assert!(stderr.contains("Rollback restored"));
+            assert!(
+                version(&target) == "old"
+                    && version(&payload) == "new"
+                    && stderr.contains("Rollback restored")
+            );
         } else if case == "restore" {
             assert_eq!(version(&payload), "new");
         } else {
             assert_eq!(version(&target), "new");
         }
         if success {
-            assert!(!stage.exists());
-            assert!(!dir.join("updates/v0.9").exists());
-            assert!(!dir.join("updates/old-package.zip.part").exists());
-            assert!(!dir.join("updates/.old-swap.log").exists());
+            for rel in [
+                "updates/v1",
+                "updates/v0.9",
+                "updates/old-package.zip.part",
+                "updates/.old-swap.log",
+            ] {
+                assert!(!dir.join(rel).exists(), "{rel}");
+            }
         } else if relaunch {
             assert!(stderr.contains("Update relaunch failed"));
         }
@@ -1761,44 +1648,27 @@ exec /bin/mv "$@"
 #[test]
 fn macos_swap_script_enforces_safety_invariants() {
     let mac = super::apply::MACOS_SWAP_SCRIPT;
-    let ditto_pos = mac
-        .find("/usr/bin/ditto \"$STAGED_APP\" \"$STAGE_LOCAL\"")
-        .expect("macOS swap script must have ditto cross-FS fallback");
-    let cp_pos = mac
-        .find("cp -Rp \"$STAGED_APP\" \"$STAGE_LOCAL\"")
-        .expect("macOS swap script must have cp -Rp cross-FS fallback");
-    let exec_check_pos = mac
-        .find("[ -x \"$STAGE_LOCAL/Contents/MacOS/iris\" ]")
-        .expect("macOS swap script must assert executable binary before swapping TARGET_APP");
-    let signature_check_pos = mac
-        .find("/usr/bin/codesign --verify --deep --strict")
-        .expect("verify the final bundle before moving the original");
-    let backup_move_pos = mac
-        .find("mv \"$TARGET_APP\" \"$BACKUP_APP\"")
-        .expect("macOS swap script must move TARGET_APP to BACKUP_APP");
+    let pos = |needle: &str| {
+        mac.find(needle)
+            .unwrap_or_else(|| panic!("missing: {needle}"))
+    };
+    let ditto_pos = pos("/usr/bin/ditto \"$STAGED_APP\" \"$STAGE_LOCAL\"");
+    let cp_pos = pos("cp -Rp \"$STAGED_APP\" \"$STAGE_LOCAL\"");
+    let exec_check_pos = pos("[ -x \"$STAGE_LOCAL/Contents/MacOS/iris\" ]");
+    let signature_check_pos = pos("/usr/bin/codesign --verify --deep --strict");
+    let backup_move_pos = pos("mv \"$TARGET_APP\" \"$BACKUP_APP\"");
+    let swap_move_pos = pos("if mv \"$STAGE_LOCAL\" \"$TARGET_APP\"");
 
-    // Both ditto and cp -Rp fallbacks must clean STAGE_LOCAL first to prevent nested Iris.app/Iris.app.
-    assert!(
-        mac[..ditto_pos].contains("rm -rf \"$STAGE_LOCAL\" && "),
-        "rm -rf \"$STAGE_LOCAL\" must precede ditto fallback"
-    );
-    assert!(
-        mac[ditto_pos..cp_pos].contains("rm -rf \"$STAGE_LOCAL\""),
-        "rm -rf \"$STAGE_LOCAL\" must precede cp -Rp fallback"
-    );
+    assert!(mac[..ditto_pos].contains("rm -rf \"$STAGE_LOCAL\" && "));
+    assert!(mac[ditto_pos..cp_pos].contains("rm -rf \"$STAGE_LOCAL\""));
     assert!(
         cp_pos < exec_check_pos
             && exec_check_pos < signature_check_pos
-            && signature_check_pos < backup_move_pos,
-        "executable check must run after staging and before moving TARGET_APP to BACKUP_APP"
+            && signature_check_pos < backup_move_pos
     );
-    let swap_move_pos = mac
-        .find("if mv \"$STAGE_LOCAL\" \"$TARGET_APP\"")
-        .expect("macOS swap script must move STAGE_LOCAL into TARGET_APP");
     assert!(
         mac[backup_move_pos..swap_move_pos].contains("rollback")
-            && mac.contains("mv \"$STAGE_LOCAL\" \"$STAGED_APP\""),
-        "failed TARGET_APP backup must return the replacement to staging"
+            && mac.contains("mv \"$STAGE_LOCAL\" \"$STAGED_APP\"")
     );
 }
 
@@ -1833,70 +1703,41 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
     };
 
     let dir = TestDir::new("symlink-sec");
-
-    // 1. Escaping symlink inside ZIP rejected by preflight_zip_entries AND extract_zip_pure_rust.
-    let escape_zip = dir.join("escape-link.zip");
-    {
-        let f = std::fs::File::create(&escape_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.add_symlink(
-            "Iris.app/link",
-            "../../etc/passwd",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.finish().unwrap();
+    for (name, items) in [
+        (
+            "escape-link.zip",
+            &[ZipItem::Link("Iris.app/link", "../../etc/passwd")][..],
+        ),
+        (
+            "ancestor-link.zip",
+            &[
+                ZipItem::Link("Iris.app/a/b", ".."),
+                ZipItem::File("Iris.app/a/b/evil.txt", b"evil"),
+            ],
+        ),
+        (
+            "chain-link.zip",
+            &[
+                ZipItem::Link("Iris.app/a/up", "../.."),
+                ZipItem::Link("Iris.app/a/esc", "up/.."),
+            ],
+        ),
+        (
+            "dup.zip",
+            &[
+                ZipItem::File("Iris.app/file.txt", b"first"),
+                ZipItem::File("Iris.app/./file.txt", b"second"),
+            ],
+        ),
+    ] {
+        let z = dir.join(name);
+        write_test_zip(&z, items);
+        let out = dir.join(format!("out-{name}"));
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(preflight_zip_entries(&z, true).is_err(), "{name}");
+        assert!(extract_zip_pure_rust(&z, &out).is_err(), "{name}");
+        assert!(!out.join("Iris.app/a/evil.txt").exists());
     }
-    assert!(preflight_zip_entries(&escape_zip, true).is_err());
-    assert!(extract_zip_pure_rust(&escape_zip, &dir.join("out-escape")).is_err());
-
-    // 2. Symlink directory followed by child entry through that symlink rejected before creating files.
-    let ancestor_zip = dir.join("ancestor-link.zip");
-    {
-        let f = std::fs::File::create(&ancestor_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.add_symlink("Iris.app/a/b", "..", SimpleFileOptions::default())
-            .unwrap();
-        w.start_file("Iris.app/a/b/evil.txt", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"evil").unwrap();
-        w.finish().unwrap();
-    }
-    let out_anc = dir.join("out-anc");
-    std::fs::create_dir_all(&out_anc).unwrap();
-    assert!(preflight_zip_entries(&ancestor_zip, true).is_err());
-    assert!(extract_zip_pure_rust(&ancestor_zip, &out_anc).is_err());
-    assert!(!out_anc.join("Iris.app/a/evil.txt").exists());
-
-    // 3. Chained symlinks escaping extraction root rejected.
-    let chain_zip = dir.join("chain-link.zip");
-    {
-        let f = std::fs::File::create(&chain_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.add_symlink("Iris.app/a/up", "../..", SimpleFileOptions::default())
-            .unwrap();
-        w.add_symlink("Iris.app/a/esc", "up/..", SimpleFileOptions::default())
-            .unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&chain_zip, true).is_err());
-    assert!(extract_zip_pure_rust(&chain_zip, &dir.join("out-chain")).is_err());
-
-    // 4. Duplicate normalized entry paths in ZIP rejected.
-    let dup_zip = dir.join("dup.zip");
-    {
-        let f = std::fs::File::create(&dup_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.start_file("Iris.app/file.txt", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"first").unwrap();
-        w.start_file("Iris.app/./file.txt", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"second").unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&dup_zip, true).is_err());
-    assert!(extract_zip_pure_rust(&dup_zip, &dir.join("out-dup")).is_err());
 
     // 5. Delta reconstruction rejects symlink-as-ancestor entry before creating any files.
     let payload = b"evil";
@@ -1923,18 +1764,14 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
     };
     let tree = compute_canonical_tree_sha256(&delta_doc).unwrap();
     let delta_zip = dir.join("bad-delta-link.zip");
-    {
-        let f = std::fs::File::create(&delta_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.start_file("delta-manifest.json", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(&serde_json::to_vec(&delta_doc).unwrap())
-            .unwrap();
-        w.start_file("blobs/0", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(payload).unwrap();
-        w.finish().unwrap();
-    }
+    let delta_doc_bytes = serde_json::to_vec(&delta_doc).unwrap();
+    write_test_zip(
+        &delta_zip,
+        &[
+            ZipItem::File("delta-manifest.json", &delta_doc_bytes),
+            ZipItem::File("blobs/0", payload),
+        ],
+    );
     let out_delta = dir.join("out-delta");
     assert!(
         reconstruct_from_delta_zip(
@@ -1955,29 +1792,23 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
 
     // 6. Legitimate macOS framework symlink structure passes preflight (and extraction on Unix).
     let good_zip = dir.join("good-framework.zip");
-    {
-        let f = std::fs::File::create(&good_zip).unwrap();
-        let mut w = zip::ZipWriter::new(f);
-        w.add_symlink(
-            "Iris.app/Contents/Frameworks/F.framework/F",
-            "Versions/Current/F",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.add_symlink(
-            "Iris.app/Contents/Frameworks/F.framework/Versions/Current",
-            "A",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.start_file(
-            "Iris.app/Contents/Frameworks/F.framework/Versions/A/F",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.write_all(b"dylib").unwrap();
-        w.finish().unwrap();
-    }
+    write_test_zip(
+        &good_zip,
+        &[
+            ZipItem::Link(
+                "Iris.app/Contents/Frameworks/F.framework/F",
+                "Versions/Current/F",
+            ),
+            ZipItem::Link(
+                "Iris.app/Contents/Frameworks/F.framework/Versions/Current",
+                "A",
+            ),
+            ZipItem::File(
+                "Iris.app/Contents/Frameworks/F.framework/Versions/A/F",
+                b"dylib",
+            ),
+        ],
+    );
     preflight_zip_entries(&good_zip, true).unwrap();
     #[cfg(unix)]
     {
@@ -1993,10 +1824,6 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
 
 #[test]
 fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
-    use super::apply::{DeltaStageRequest, download_and_stage_delta_update};
-    use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
-    use iris_base::rt::CancelToken;
-
     let dir = TestDir::new("delta-cache-delete-list");
     let updates_root = dir.join("updates");
     let stage_dir = updates_root.join("v0.0.18");
@@ -2022,19 +1849,11 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
     let list = stage_dir.join("delete-list.txt");
     std::fs::write(&list, "obsolete.dll\nsub/old.txt\n").unwrap();
 
-    let info = ReleaseUpdateInfo {
-        version: "0.0.18".into(),
-        tag: "v0.0.18".into(),
-        html_url: String::new(),
-        notes: String::new(),
-        published_at: None,
-        asset: None,
-        delta: None,
-    };
-    let delta = ReleaseDeltaSpec {
+    let info = stub_info("0.0.18");
+    let delta = super::ReleaseDeltaSpec {
         from_version: "0.0.17".into(),
         platform: "windows-x86_64".into(),
-        target_kind: DeltaTargetKind::WindowsDir,
+        target_kind: super::DeltaTargetKind::WindowsDir,
         inno_compatible: true,
         name: "Iris-0.0.17-to-0.0.18-windows-x86_64.delta.zip".into(),
         url: "http://127.0.0.1:1/unreachable.delta.zip".into(),
@@ -2047,8 +1866,8 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
         app_dir: dir.join("app"),
         exe_path: dir.join("app/iris.exe"),
     };
-    let cancel = CancelToken::new();
-    let req = DeltaStageRequest {
+    let cancel = iris_base::rt::CancelToken::new();
+    let req = super::apply::DeltaStageRequest {
         updates_root: &updates_root,
         install_target: &target,
         current_version: "0.0.17",
@@ -2056,14 +1875,11 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
         delta: &delta,
         allow_loopback_http: true,
     };
-    let staged = download_and_stage_delta_update(&req, &cancel, &mut |_, _| {})
+    let staged = super::apply::download_and_stage_delta_update(&req, &cancel, &mut |_, _| {})
         .expect("valid cache with delete-list.txt should hit without network");
+    assert_eq!(staged.deleted_rel_paths, ["obsolete.dll", "sub/old.txt"]);
     assert_eq!(
-        staged.deleted_rel_paths,
-        vec!["obsolete.dll", "sub/old.txt"]
-    );
-    assert_eq!(
-        std::fs::read_to_string(stage_dir.join("delete-list.txt")).unwrap(),
+        std::fs::read_to_string(&list).unwrap(),
         "obsolete.dll\nsub/old.txt\n"
     );
 
@@ -2077,13 +1893,10 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
         std::fs::write(&list, changed).unwrap();
         assert!(staged.verify_for_handoff().is_err(), "{changed:?}");
     }
-    // A stale file is never a deletion source when the marker specifies no removals.
     let mut empty = staged.clone();
     empty.deleted_rel_paths.clear();
     assert!(empty.verify_for_handoff().is_ok());
 
-    // The helper must get its length and digest from the staged transaction,
-    // even though the file now contains an extra entry.
     let helper_exe = dir.join("updates/.iris-updater-test.exe");
     for (update, expected) in [(&staged, "obsolete.dll\nsub/old.txt\n"), (&empty, "")] {
         let cmd = super::apply::windows_swap_command(
@@ -2106,69 +1919,50 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
             .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
             .collect();
         assert_eq!(env["IRIS_UPD_DELETE_BYTES"], expected.len().to_string());
-        let hash = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
         assert_eq!(
             env["IRIS_UPD_DELETE_SHA256"],
-            super::delta::hex_encode(hash.as_ref())
+            hex_sha256(expected.as_bytes())
         );
     }
 
-    // Removing delete-list.txt invalidates the cache hit (so download is attempted and fails on unreachable URL).
-    std::fs::remove_file(stage_dir.join("delete-list.txt")).unwrap();
-    assert!(download_and_stage_delta_update(&req, &cancel, &mut |_, _| {}).is_err());
+    std::fs::remove_file(&list).unwrap();
+    assert!(super::apply::download_and_stage_delta_update(&req, &cancel, &mut |_, _| {}).is_err());
 }
 
 #[test]
 fn preflight_rejects_case_colliding_entries_and_case_insensitive_symlink_chains() {
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
     let dir = TestDir::new("case-collision-and-chain");
-
-    // 1. Mixed-case symlink chain escape: L1 -> ../.., L2 -> l1/../victim.txt.
-    let chain_zip = dir.join("case-chain.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&chain_zip).unwrap());
-        w.add_symlink("Iris.app/a/L1", "../..", SimpleFileOptions::default())
-            .unwrap();
-        w.add_symlink(
-            "Iris.app/a/L2",
-            "l1/../victim.txt",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.finish().unwrap();
+    for (name, mac, items) in [
+        (
+            "case-chain.zip",
+            true,
+            &[
+                ZipItem::Link("Iris.app/a/L1", "../.."),
+                ZipItem::Link("Iris.app/a/L2", "l1/../victim.txt"),
+            ][..],
+        ),
+        (
+            "case-collide.zip",
+            false,
+            &[
+                ZipItem::File("Iris/iris.exe", b"MZ1"),
+                ZipItem::File("Iris/IRIS.EXE", b"MZ2"),
+            ],
+        ),
+        (
+            "case-anc.zip",
+            true,
+            &[
+                ZipItem::Link("Iris.app/a/L1", ".."),
+                ZipItem::File("Iris.app/a/l1/payload.txt", b"hi"),
+            ],
+        ),
+    ] {
+        let z = dir.join(name);
+        write_test_zip(&z, items);
+        assert!(preflight_zip_entries(&z, mac).is_err(), "{name}");
+        assert!(extract_zip_pure_rust(&z, &dir.join(format!("out-{name}"))).is_err());
     }
-    assert!(preflight_zip_entries(&chain_zip, true).is_err());
-    assert!(extract_zip_pure_rust(&chain_zip, &dir.join("out-chain")).is_err());
-
-    // 2. Case-colliding file entries (Iris/iris.exe + Iris/IRIS.EXE).
-    let collide_zip = dir.join("case-collide.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&collide_zip).unwrap());
-        w.start_file("Iris/iris.exe", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"MZ1").unwrap();
-        w.start_file("Iris/IRIS.EXE", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"MZ2").unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&collide_zip, false).is_err());
-    assert!(extract_zip_pure_rust(&collide_zip, &dir.join("out-collide")).is_err());
-
-    // 3. Case-colliding symlink ancestor (Iris.app/a/L1 symlink + Iris.app/a/l1/payload).
-    let anc_zip = dir.join("case-anc.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&anc_zip).unwrap());
-        w.add_symlink("Iris.app/a/L1", "..", SimpleFileOptions::default())
-            .unwrap();
-        w.start_file("Iris.app/a/l1/payload.txt", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(b"hi").unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&anc_zip, true).is_err());
 }
 
 #[test]
@@ -2185,16 +1979,12 @@ fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass()
         "Iris/sub./file.dll",
         "C:iris.exe",
     ] {
-        assert!(
-            super::validate_relative_zip_path(bad).is_err(),
-            "expected unsafe ZIP path to fail: {bad:?}"
-        );
+        assert!(super::validate_relative_zip_path(bad).is_err(), "{bad:?}");
         assert!(
             super::delta::sanitize_delete_rel_path(bad).is_none(),
-            "expected unsafe delete path to fail: {bad:?}"
+            "{bad:?}"
         );
     }
-    // Leading dotfiles and normal relative paths remain valid.
     assert!(super::validate_relative_zip_path("Iris.app/Contents/.hidden").is_ok());
     assert!(super::delta::sanitize_delete_rel_path("sub/old.dll").is_some());
     assert!(super::delta::sanitize_delete_rel_path("sub/old.dll\nother.dll").is_none());
@@ -2203,38 +1993,22 @@ fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass()
 
 #[test]
 fn macos_zip_staging_uses_pure_rust_extractor_and_ignores_lfh_path_divergence() {
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
     let dir = TestDir::new("lfh-cd-split");
     let zip_path = dir.join("lfh-split.zip");
     let cd_name = "Iris.app/aaaa.txt";
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        w.start_file(cd_name, SimpleFileOptions::default()).unwrap();
-        w.write_all(b"payload").unwrap();
-        w.finish().unwrap();
-    }
-    // Mutate ONLY the Local File Header filename (offset 30) to a traversal path of identical length,
-    // leaving the Central Directory filename intact — ditto extracts the LFH traversal, whereas
-    // pure-Rust extraction extracts strictly to the validated CD path.
+    write_test_zip(&zip_path, &[ZipItem::File(cd_name, b"payload")]);
+
     let mut raw = std::fs::read(&zip_path).unwrap();
     assert_eq!(&raw[0..4], b"PK\x03\x04");
     let lfh_name_len = u16::from_le_bytes([raw[26], raw[27]]) as usize;
-    assert_eq!(lfh_name_len, cd_name.len());
     assert_eq!(&raw[30..30 + lfh_name_len], cd_name.as_bytes());
-    let evil_lfh = b"../pwned_lfh.txt!";
-    assert_eq!(evil_lfh.len(), lfh_name_len);
-    raw[30..30 + lfh_name_len].copy_from_slice(evil_lfh);
+    raw[30..30 + lfh_name_len].copy_from_slice(b"../pwned_lfh.txt!");
     std::fs::write(&zip_path, &raw).unwrap();
 
     let extract_dir = dir.join("extract");
     std::fs::create_dir_all(&extract_dir).unwrap();
     extract_zip_pure_rust(&zip_path, &extract_dir).unwrap();
-    assert!(
-        !dir.join("pwned_lfh.txt!").exists(),
-        "LFH-renamed traversal path must never be written"
-    );
+    assert!(!dir.join("pwned_lfh.txt!").exists());
     assert_eq!(
         std::fs::read(extract_dir.join(cd_name)).unwrap(),
         b"payload"
@@ -2243,21 +2017,8 @@ fn macos_zip_staging_uses_pure_rust_extractor_and_ignores_lfh_path_divergence() 
 
 #[test]
 fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent() {
-    let cfg = UpdaterConfig {
-        current_version: "0.0.4".into(),
-        latest_json_url: String::new(),
-        github_api_latest_url: String::new(),
-        updates_root: None,
-        install_target: InstallTargetKind::Unsupported {
-            reason: crate::FallbackReason::Custom("test".into()),
-        },
-        platform_target: None,
-        allow_loopback_http: false,
-        manifest_keys: Vec::new(),
-    };
-    let (handle, mut rx) = UpdaterHandle::new(cfg);
+    let (handle, mut rx) = UpdaterHandle::new(stub_unsupported_cfg("0.0.4"));
 
-    // 1. WouldBlock returns None, releases busy slot, and emits nothing.
     let would_block = handle.start_job_with_spawner(
         UpdaterState::Checking { manual: true },
         super::UpdaterErrorKind::SpawnCheckThread,
@@ -2267,12 +2028,8 @@ fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent(
         |_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy")),
     );
     assert_eq!(would_block, None);
-    assert!(!handle.is_busy());
-    assert!(rx.try_recv().is_err());
+    assert!(!handle.is_busy() && rx.try_recv().is_err());
 
-    // 2. Non-WouldBlock OS spawn error returns Some(job_id), releases busy slot, and emits
-    //    a matching StateChanged { job_id, state: Error { SpawnCheckThread, .. } } so callers
-    //    fencing on job_id never swallow the spawn failure.
     let failed_job = handle
         .start_job_with_spawner(
             UpdaterState::Checking { manual: true },
@@ -2304,15 +2061,7 @@ fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent(
 fn direct_download_rejects_noncanonical_release_versions_before_staging() {
     let dir = TestDir::new("updater-version-path");
     let updates_root = dir.join("updates");
-    let info = super::ReleaseUpdateInfo {
-        version: "1/../../outside".into(),
-        tag: "v0.0.5".into(),
-        html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.5".into(),
-        notes: String::new(),
-        published_at: None,
-        asset: None,
-        delta: None,
-    };
+    let info = stub_info("1/../../outside");
     let asset = super::ReleaseAssetSpec {
         name: "Iris-0.0.5-macos-arm64.zip".into(),
         url: "http://127.0.0.1:1/unreachable.zip".into(),
@@ -2330,8 +2079,7 @@ fn direct_download_rejects_noncanonical_release_versions_before_staging() {
     )
     .expect_err("noncanonical release version must be rejected before filesystem staging");
     assert!(err.to_string().contains("canonical semver"));
-    assert!(!dir.join("outside").exists());
-    assert!(!updates_root.exists());
+    assert!(!dir.join("outside").exists() && !updates_root.exists());
 }
 
 #[test]
@@ -2343,19 +2091,7 @@ fn cancelled_worker_accepts_one_successor_before_staging_returns() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     wait_for_app_updater_idle();
-    let (handle, mut events) = UpdaterHandle::new(UpdaterConfig {
-        // A manual check gets a deterministic terminal result without network access.
-        current_version: "invalid".into(),
-        latest_json_url: String::new(),
-        github_api_latest_url: String::new(),
-        updates_root: None,
-        install_target: InstallTargetKind::Unsupported {
-            reason: crate::FallbackReason::UnsupportedPlatform,
-        },
-        platform_target: None,
-        allow_loopback_http: false,
-        manifest_keys: Vec::new(),
-    });
+    let (handle, mut events) = UpdaterHandle::new(stub_unsupported_cfg("invalid"));
     let (entered, started) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     let (done, finished) = mpsc::channel();
@@ -2368,7 +2104,6 @@ fn cancelled_worker_accepts_one_successor_before_staging_returns() {
             false,
             move |_, cancel, _| {
                 entered.send(()).unwrap();
-                // Simulate platform verification that cannot observe cancellation yet.
                 let released = blocked.recv_timeout(timeout).is_ok();
                 done.send((released, cancel.is_cancelled())).unwrap();
                 UpdaterState::Idle
@@ -2383,14 +2118,12 @@ fn cancelled_worker_accepts_one_successor_before_staging_returns() {
     handle.cancel();
     assert!(!handle.is_busy());
     let second = handle.start_check(true).unwrap();
-    assert!(handle.is_busy());
-    assert_eq!(handle.start_check(true), None);
+    assert!(handle.is_busy() && handle.start_check(true).is_none());
     handle.cancel();
     let third = handle.start_check(true).unwrap();
     assert!(first < second && second < third);
     assert_eq!(live_threads(ThreadRole::AppUpdater), 1);
-    assert!(finished.try_recv().is_err());
-    assert!(events.try_recv().is_err());
+    assert!(finished.try_recv().is_err() && events.try_recv().is_err());
 
     release.send(()).unwrap();
     assert_eq!(finished.recv_timeout(timeout).unwrap(), (true, true));
@@ -2401,8 +2134,7 @@ fn cancelled_worker_accepts_one_successor_before_staging_returns() {
     assert!(matches!(events.try_recv(), Ok(UpdaterEvent::StateChanged {
         job_id, state: UpdaterState::Error { kind: super::UpdaterErrorKind::InvalidCurrentVersion, manual: true, .. },
     }) if job_id == third));
-    assert!(events.try_recv().is_err());
-    assert!(!handle.is_busy());
+    assert!(events.try_recv().is_err() && !handle.is_busy());
 }
 
 #[test]
@@ -2428,7 +2160,12 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg);
 
-    // 1. Worker panic must release the worker slot and complete the controller's request.
+    let spawn_app_updater = |task: Box<dyn FnOnce() + Send>| {
+        Ok(Some(iris_base::rt::spawn_thread(
+            iris_base::rt::ThreadRole::AppUpdater,
+            task,
+        )?))
+    };
     let job1 = handle
         .start_job_with_spawner(
             UpdaterState::Checking { manual: true },
@@ -2436,12 +2173,7 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
             None,
             true,
             |_, _, _| panic!("simulated worker panic"),
-            |task| {
-                Ok(Some(iris_base::rt::spawn_thread(
-                    iris_base::rt::ThreadRole::AppUpdater,
-                    task,
-                )?))
-            },
+            spawn_app_updater,
         )
         .expect("panicking job should start");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2452,27 +2184,18 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!handle.is_busy());
-    // Drain initial Checking event from job1.
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UpdaterEvent::StateChanged { job_id, .. }) if job_id == job1
-    ));
-
+    assert!(
+        matches!(rx.try_recv(), Ok(UpdaterEvent::StateChanged { job_id, .. }) if job_id == job1)
+    );
     wait_for_app_updater_idle();
     assert!(matches!(
         rx.try_recv(),
         Ok(UpdaterEvent::StateChanged {
             job_id,
-            state: UpdaterState::Error {
-                kind: super::UpdaterErrorKind::CheckFailed,
-                manual: true,
-                ..
-            },
+            state: UpdaterState::Error { kind: super::UpdaterErrorKind::CheckFailed, manual: true, .. },
         }) if job_id == job1
     ));
 
-    // 2. Subsequent job starts cleanly, and immediate shutdown -> respawn never hits WouldBlock.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let job2 = handle
         .start_job_with_spawner(
@@ -2485,42 +2208,25 @@ fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
                 let _ = cancel.sleep_until(iris_base::rt::Deadline::after(Duration::from_secs(5)));
                 UpdaterState::Idle
             },
-            |task| {
-                Ok(Some(iris_base::rt::spawn_thread(
-                    iris_base::rt::ThreadRole::AppUpdater,
-                    task,
-                )?))
-            },
+            spawn_app_updater,
         )
         .expect("second job after panic must start");
     assert_ne!(job1, job2);
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     handle.shutdown();
-    assert!(!handle.is_busy());
-    assert_eq!(
-        iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater),
-        0
+    assert!(
+        !handle.is_busy()
+            && iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater) == 0
     );
 
-    // 3. Immediate download with missing asset on a valid install target yields non-contradictory
-    //    `ReplacementCapability::Manual(FallbackReason::NoPlatformAsset)`.
-    let missing_asset_info = super::ReleaseUpdateInfo {
-        version: "0.0.5".into(),
-        tag: "v0.0.5".into(),
-        html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.5".into(),
-        notes: String::new(),
-        published_at: None,
-        asset: None,
-        delta: None,
-    };
+    // 3. Immediate download with missing asset on a valid install target yields Manual(NoPlatformAsset).
     let job3 = handle
-        .start_download(missing_asset_info, true)
+        .start_download(stub_info("0.0.5"), true)
         .expect("immediate respawn right after shutdown must not hit WouldBlock");
     assert!(job3 > job2);
-    let state = wait_for_terminal_state(&mut rx);
     assert!(matches!(
-        state,
+        wait_for_terminal_state(&mut rx),
         UpdaterState::Available {
             replacement: super::ReplacementCapability::Manual(
                 super::FallbackReason::NoPlatformAsset
@@ -2552,64 +2258,41 @@ fn safe_single_filename_mac_bundle_symlink_containment_and_probe_seq_avoid_colli
         "setup\x7f.exe",
         "setup\u{202e}exe.txt",
     ] {
-        assert!(
-            !is_safe_single_filename(unsafe_name),
-            "expected unsafe filename to be rejected: {unsafe_name:?}"
-        );
+        assert!(!is_safe_single_filename(unsafe_name), "{unsafe_name:?}");
     }
 
     let dir = TestDir::new("mac-bundle-symlink-escape");
-
-    // 1. Direct relative symlink `Iris.app/Contents/link -> ../..` reaches `extract_dir`
-    //    (outside `Iris.app`!) and MUST be rejected so moving `Iris.app` to `/Applications`
-    //    cannot plant a symlink pointing to `/Applications`.
-    let direct_escape = dir.join("direct-bundle-escape.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&direct_escape).unwrap());
-        w.add_symlink(
-            "Iris.app/Contents/link",
-            "../..",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.finish().unwrap();
+    for (name, check_extract, items) in [
+        (
+            "direct-bundle-escape.zip",
+            true,
+            &[ZipItem::Link("Iris.app/Contents/link", "../..")][..],
+        ),
+        (
+            "chain-bundle-escape.zip",
+            true,
+            &[
+                ZipItem::Link("Iris.app/Contents/L1", ".."),
+                ZipItem::Link("Iris.app/Contents/L2", "L1/.."),
+            ],
+        ),
+        (
+            "root-bundle-link.zip",
+            false,
+            &[ZipItem::Link("Iris.app", ".")],
+        ),
+    ] {
+        let z = dir.join(name);
+        write_test_zip(&z, items);
+        assert!(preflight_zip_entries(&z, true).is_err(), "{name}");
+        if check_extract {
+            assert!(extract_zip_pure_rust(&z, &dir.join(format!("out-{name}"))).is_err());
+        }
     }
-    assert!(preflight_zip_entries(&direct_escape, true).is_err());
-    assert!(extract_zip_pure_rust(&direct_escape, &dir.join("out-direct")).is_err());
 
-    // 2. Two-hop symlink chain `Iris.app/Contents/L1 -> ..` + `Iris.app/Contents/L2 -> L1/..`
-    //    escapes `Iris.app` on the second hop and MUST also be rejected.
-    let chain_escape = dir.join("chain-bundle-escape.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&chain_escape).unwrap());
-        w.add_symlink("Iris.app/Contents/L1", "..", SimpleFileOptions::default())
-            .unwrap();
-        w.add_symlink(
-            "Iris.app/Contents/L2",
-            "L1/..",
-            SimpleFileOptions::default(),
-        )
-        .unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&chain_escape, true).is_err());
-    assert!(extract_zip_pure_rust(&chain_escape, &dir.join("out-chain")).is_err());
-
-    // 3. Top-level `Iris.app` itself as a symlink must be rejected.
-    let root_link = dir.join("root-bundle-link.zip");
-    {
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&root_link).unwrap());
-        w.add_symlink("Iris.app", ".", SimpleFileOptions::default())
-            .unwrap();
-        w.finish().unwrap();
-    }
-    assert!(preflight_zip_entries(&root_link, true).is_err());
-
-    // 4. `probe_dir_writable` uses an AtomicU64 sequence and retries past stale probe files.
     let probe_dir = dir.join("writable-probe");
     std::fs::create_dir_all(&probe_dir).unwrap();
-    let pid = std::process::id();
-    let base_seq = super::current_probe_seq();
+    let (pid, base_seq) = (std::process::id(), super::current_probe_seq());
     for seq in base_seq..base_seq + 4 {
         std::fs::write(
             probe_dir.join(format!(".iris-upd-probe-{pid}-{seq}")),
@@ -2617,16 +2300,15 @@ fn safe_single_filename_mac_bundle_symlink_containment_and_probe_seq_avoid_colli
         )
         .unwrap();
     }
-    let mut workers = Vec::with_capacity(4);
-    for _ in 0..4 {
-        let dir_clone = probe_dir.clone();
-        workers.push(
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let d = probe_dir.clone();
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::PluginUpdater, move || {
-                assert!(super::probe_dir_writable(&dir_clone));
+                assert!(super::probe_dir_writable(&d));
             })
-            .unwrap(),
-        );
-    }
+            .unwrap()
+        })
+        .collect();
     for worker in workers {
         worker.join().unwrap();
     }
@@ -2661,9 +2343,12 @@ fn streaming_delta_patch_reconstructs_multi_chunk_payload_and_cleans_up_on_strea
     let target_sha = hex_sha256(&expected_new);
 
     let mut ctrl = Vec::with_capacity(16);
-    ctrl.extend_from_slice(&(extra_head.len() as u32).to_le_bytes());
-    ctrl.extend_from_slice(&(old_bytes.len() as u32).to_le_bytes());
-    ctrl.extend_from_slice(&0i64.to_le_bytes());
+    push_ctrl_rec(
+        &mut ctrl,
+        extra_head.len() as u32,
+        old_bytes.len() as u32,
+        0,
+    );
 
     let doc = DeltaManifestDoc {
         schema: DELTA_MANIFEST_SCHEMA,
@@ -2682,65 +2367,42 @@ fn streaming_delta_patch_reconstructs_multi_chunk_payload_and_cleans_up_on_strea
         deleted: Vec::new(),
     };
     let tree_sha = compute_canonical_tree_sha256(&doc).unwrap();
+    let expect = DeltaReconstructExpectation {
+        from_version: "0.0.1",
+        to_version: "0.0.2",
+        platform: "windows-x86_64",
+        root_dir: "Iris",
+        target_tree_sha256: &tree_sha,
+    };
 
+    let doc_bytes = serde_json::to_vec(&doc).unwrap();
     let build_zip = |name: &str, diff_slice: &[u8]| -> PathBuf {
         let path = dir.join(name);
-        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-        w.start_file("delta-manifest.json", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
-        w.start_file("patches/p0.ctrl", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(&ctrl).unwrap();
-        w.start_file("patches/p0.diff", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(diff_slice).unwrap();
-        w.start_file("patches/p0.extra", SimpleFileOptions::default())
-            .unwrap();
-        w.write_all(extra_head).unwrap();
-        w.finish().unwrap();
+        write_test_zip(
+            &path,
+            &[
+                ZipItem::File("delta-manifest.json", &doc_bytes),
+                ZipItem::File("patches/p0.ctrl", &ctrl),
+                ZipItem::File("patches/p0.diff", diff_slice),
+                ZipItem::File("patches/p0.extra", extra_head),
+            ],
+        );
         path
     };
 
-    let ok_zip = build_zip("ok.delta.zip", &diff_bytes);
-    let out_ok = dir.join("out-ok");
-    reconstruct_from_delta_zip(
-        &ok_zip,
-        &base_dir,
-        &out_ok,
-        &DeltaReconstructExpectation {
-            from_version: "0.0.1",
-            to_version: "0.0.2",
-            platform: "windows-x86_64",
-            root_dir: "Iris",
-            target_tree_sha256: &tree_sha,
-        },
-    )
-    .unwrap();
+    let (ok_zip, out_ok) = (build_zip("ok.delta.zip", &diff_bytes), dir.join("out-ok"));
+    reconstruct_from_delta_zip(&ok_zip, &base_dir, &out_ok, &expect).unwrap();
     assert_eq!(
         std::fs::read(out_ok.join("Iris/iris.exe")).unwrap(),
         expected_new
     );
 
-    // Trailing unconsumed byte in `patches/p0.diff` must fail closed and remove the partial output.
     let mut trailing_diff = diff_bytes;
     trailing_diff.push(0xAA);
-    let bad_zip = build_zip("trailing.delta.zip", &trailing_diff);
-    let out_bad = dir.join("out-bad");
-    assert!(
-        reconstruct_from_delta_zip(
-            &bad_zip,
-            &base_dir,
-            &out_bad,
-            &DeltaReconstructExpectation {
-                from_version: "0.0.1",
-                to_version: "0.0.2",
-                platform: "windows-x86_64",
-                root_dir: "Iris",
-                target_tree_sha256: &tree_sha,
-            },
-        )
-        .is_err()
+    let (bad_zip, out_bad) = (
+        build_zip("trailing.delta.zip", &trailing_diff),
+        dir.join("out-bad"),
     );
+    assert!(reconstruct_from_delta_zip(&bad_zip, &base_dir, &out_bad, &expect).is_err());
     assert!(!out_bad.join("Iris/iris.exe").exists());
 }

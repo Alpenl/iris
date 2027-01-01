@@ -58,7 +58,6 @@ impl Original {
     pub fn markdown(&self) -> &str {
         &self.text
     }
-
     pub fn available(&self) -> bool {
         self.available
     }

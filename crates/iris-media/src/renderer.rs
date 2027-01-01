@@ -18,20 +18,37 @@ enum Backend {
     Surface(MacRenderer),
 }
 
+macro_rules! backend_call {
+    ($b:expr, $m:ident $(, $arg:expr)*) => {
+        match $b {
+            Backend::Software(r) => r.$m($($arg),*),
+            #[cfg(target_os = "macos")]
+            Backend::Surface(r) => r.$m($($arg),*),
+        }
+    };
+}
+
 impl Backend {
     fn new(handle: RenderHandle, output: VideoOutput) -> Result<Self, Error> {
-        match output {
-            VideoOutput::Software => {}
-            #[cfg(target_os = "macos")]
-            VideoOutput::PreferSurface => {
-                if let Ok(renderer) = MacRenderer::new(handle.clone()) {
-                    return Ok(Self::Surface(renderer));
-                }
-            }
+        #[cfg(target_os = "macos")]
+        if matches!(output, VideoOutput::PreferSurface)
+            && let Ok(renderer) = MacRenderer::new(handle.clone())
+        {
+            return Ok(Self::Surface(renderer));
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = output;
         SoftwareRenderer::new(handle)
             .map(Self::Software)
             .map_err(|_| Error::Render)
+    }
+
+    fn error(&self) -> Error {
+        match self {
+            Self::Software(_) => Error::Render,
+            #[cfg(target_os = "macos")]
+            Self::Surface(_) => Error::Surface,
+        }
     }
 }
 
@@ -39,12 +56,7 @@ impl Renderer {
     pub(super) fn new(handle: RenderHandle, output: VideoOutput) -> Result<Self, Error> {
         let mut backend = Backend::new(handle, output)?;
         let pump = thread::current();
-        let wake = move || pump.unpark();
-        match &mut backend {
-            Backend::Software(renderer) => renderer.set_update_callback(wake),
-            #[cfg(target_os = "macos")]
-            Backend::Surface(renderer) => renderer.set_update_callback(wake),
-        }
+        backend_call!(&mut backend, set_update_callback, move || pump.unpark());
         Ok(Self {
             backend,
             blocked_since: None,
@@ -53,9 +65,6 @@ impl Renderer {
     }
 
     pub(super) fn load(&self, client: &iris_mpv::Mpv, path: &str) -> Result<(), Error> {
-        // Keep the software path independent of hardware decoding. Attach
-        // this option only after the native context and its FBO have passed
-        // preflight. Unaccelerated codecs can still fall back inside mpv.
         let command: &[&str] = match self.backend {
             Backend::Software(_) => &["loadfile", path, "replace"],
             #[cfg(target_os = "macos")]
@@ -88,31 +97,19 @@ impl Renderer {
         redraw: bool,
         _now: Instant,
     ) -> Result<Option<Frame>, Error> {
-        let changed = match &mut self.backend {
-            Backend::Software(renderer) => renderer.update(),
-            #[cfg(target_os = "macos")]
-            Backend::Surface(renderer) => renderer.update(),
-        };
-        // A resize, empty redraw or configured video output can precede
-        // the first decoded picture. Remember a real picture even if it
-        // was skipped while hidden or while waiting for its geometry.
+        let err = self.backend.error();
+        let changed = backend_call!(&mut self.backend, update);
         if changed && !self.decoded {
-            self.decoded = match &mut self.backend {
-                Backend::Software(renderer) => {
-                    renderer.next_is_video().map_err(|_| Error::Render)?
-                }
-                #[cfg(target_os = "macos")]
-                Backend::Surface(renderer) => {
-                    renderer.next_is_video().map_err(|_| Error::Surface)?
-                }
-            };
+            self.decoded = backend_call!(&mut self.backend, next_is_video).map_err(|_| err)?;
         }
         let blocked_since = self.blocked_since.take();
-        let requested = self.decoded && (changed || redraw || blocked_since.is_some());
-        if requested && let Some((width, height)) = size {
+        if self.decoded
+            && (changed || redraw || blocked_since.is_some())
+            && let Some((width, height)) = size
+        {
             match &mut self.backend {
-                Backend::Software(renderer) => {
-                    let bgra = renderer.render(width, height).map_err(|_| Error::Render)?;
+                Backend::Software(r) => {
+                    let bgra = r.render(width, height).map_err(|_| Error::Render)?;
                     return Ok(Some(Frame::Bgra {
                         width,
                         height,
@@ -120,29 +117,20 @@ impl Renderer {
                     }));
                 }
                 #[cfg(target_os = "macos")]
-                Backend::Surface(renderer) => {
-                    match renderer.render(width, height).map_err(|_| Error::Surface)? {
-                        Some(frame) => return Ok(Some(Frame::Surface(frame))),
-                        None => {
-                            // CA may retain a surface after its last application
-                            // lease. Bound retries for a stalled compositor. A
-                            // hidden view or successful draw resets the clock.
-                            let start = blocked_since.unwrap_or(_now);
-                            if _now.duration_since(start) >= std::time::Duration::from_secs(15) {
-                                return Err(Error::Surface);
-                            }
-                            self.blocked_since = Some(start);
+                Backend::Surface(r) => match r.render(width, height).map_err(|_| Error::Surface)? {
+                    Some(frame) => return Ok(Some(Frame::Surface(frame))),
+                    None => {
+                        let start = blocked_since.unwrap_or(_now);
+                        if _now.duration_since(start) >= std::time::Duration::from_secs(15) {
+                            return Err(Error::Surface);
                         }
+                        self.blocked_since = Some(start);
                     }
-                }
+                },
             }
         }
         if changed {
-            match &mut self.backend {
-                Backend::Software(renderer) => renderer.skip_frame().map_err(|_| Error::Render)?,
-                #[cfg(target_os = "macos")]
-                Backend::Surface(renderer) => renderer.skip_frame().map_err(|_| Error::Surface)?,
-            }
+            backend_call!(&mut self.backend, skip_frame).map_err(|_| err)?;
         }
         Ok(None)
     }

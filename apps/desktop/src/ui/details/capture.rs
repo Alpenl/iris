@@ -45,16 +45,10 @@ impl Desktop {
         let visible = subtitle.visible;
         Some(Cues {
             owner: self.command_owner()?,
-            primary: if visible {
-                subtitle.snapshot.primary.clone()
-            } else {
-                None
-            },
-            secondary: if visible {
-                subtitle.snapshot.secondary.clone()
-            } else {
-                None
-            },
+            primary: visible.then(|| subtitle.snapshot.primary.clone()).flatten(),
+            secondary: visible
+                .then(|| subtitle.snapshot.secondary.clone())
+                .flatten(),
             follow: subtitle.follow_primary(),
             gap: subtitle.lyric_gap(),
             scale: subtitle.lyric_scale(),
@@ -155,17 +149,13 @@ impl Desktop {
         let Some(dialog) = self.share_details(&token) else {
             return;
         };
-        let fonts = if include { Fonts::current(cx) } else { None };
-        let clip_fonts = if include && clip_shot.is_some() {
-            Fonts::current(cx)
-        } else {
-            None
-        };
-        let before = if file.is_none() || auto_copy {
-            clipboard_epoch()
-        } else {
-            None
-        };
+        let fonts = include.then(|| Fonts::current(cx)).flatten();
+        let clip_fonts = (include && clip_shot.is_some())
+            .then(|| Fonts::current(cx))
+            .flatten();
+        let before = (file.is_none() || auto_copy)
+            .then(clipboard_epoch)
+            .flatten();
         dialog.busy = true;
         dialog.status = "正在读取当前显示的画面…";
         window.focus(&dialog.close, cx);
@@ -321,22 +311,15 @@ impl Desktop {
                                 "已保存截图，无叠加字幕"
                             },
                         ),
-                        Err(error) if error.kind() == ErrorKind::AlreadyExists => (
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists && is_default => (
                             false,
-                            if is_default {
-                                "默认目录已有同名文件或目标已更改，请换目录或手动选择。"
-                            } else {
-                                "已有同名文件或目标已更改，请选择其他文件夹。"
-                            },
+                            "默认目录已有同名文件或目标已更改，请换目录或手动选择。",
                         ),
-                        Err(_) => (
-                            false,
-                            if is_default {
-                                "无法保存到默认截图目录，请检查权限。"
-                            } else {
-                                "无法保存截图，请检查目录权限。"
-                            },
-                        ),
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                            (false, "已有同名文件或目标已更改，请选择其他文件夹。")
+                        }
+                        Err(_) if is_default => (false, "无法保存到默认截图目录，请检查权限。"),
+                        Err(_) => (false, "无法保存截图，请检查目录权限。"),
                     }
                 }
             };

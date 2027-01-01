@@ -86,16 +86,7 @@ impl Exercise<'_> {
 pub(in crate::ui::plugins) fn exercise(center: &mut PluginCenter, key: Profile, root: &Path) {
     let path = root.join("untitled-leaf");
     fs::write(&path, CARDS).unwrap();
-    let view = center.reserve_viewer(key).unwrap();
-    let selection = Origin::Local(path.clone())
-        .prepare(key.0, view)
-        .unwrap()
-        .bind(
-            Scope::normal(key.0, 51, view, 0),
-            Instant::now() + Duration::from_secs(60),
-            &CancelToken::new(),
-        )
-        .unwrap();
+    let selection = bind_local(path.clone(), key.0, 51, center.reserve_viewer(key).unwrap());
     let mut local = Candidates::collect(center, key, selection).unwrap();
     assert_eq!(local.offers.len(), 1);
     assert!(local.start(center, key, None).is_err());

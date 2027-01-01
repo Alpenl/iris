@@ -42,24 +42,15 @@ macro_rules! define_glyphs {
 
             /// Resolves a glyph by canonical name (case-insensitive, plus `star_fill` alias).
             pub fn from_name(name: &str) -> Option<Self> {
-                let normalized = name.trim();
-                let bytes = normalized.as_bytes();
+                let bytes = name.trim().as_bytes();
                 if bytes.is_empty() || bytes.len() > 24 {
                     return None;
                 }
-                if !bytes.iter().any(u8::is_ascii_uppercase) {
-                    return match normalized {
-                        $($file => Some(Self::$variant),)*
-                        "star_fill" => Some(Self::StarFill),
-                        _ => None,
-                    };
-                }
                 let mut lower = [0u8; 24];
-                for (dst, &src) in lower.iter_mut().zip(bytes.iter()) {
+                for (dst, &src) in lower.iter_mut().zip(bytes) {
                     *dst = src.to_ascii_lowercase();
                 }
-                let lower_str = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
-                match lower_str {
+                match std::str::from_utf8(&lower[..bytes.len()]).ok()? {
                     $($file => Some(Self::$variant),)*
                     "star_fill" => Some(Self::StarFill),
                     _ => None,
@@ -160,22 +151,14 @@ pub fn file_glyph(name: &str) -> Glyph {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return Glyph::AlignLeft;
     };
-    if ["mp4", "mkv", "webm", "mov", "avi", "ts", "m3u8"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
-    {
+    let has = |list: &[&str]| list.iter().any(|e| ext.eq_ignore_ascii_case(e));
+    if has(&["mp4", "mkv", "webm", "mov", "avi", "ts", "m3u8"]) {
         Glyph::Video
-    } else if ["wav", "m4a", "mp3", "flac", "aac", "ogg", "opus"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
-    {
+    } else if has(&["wav", "m4a", "mp3", "flac", "aac", "ogg", "opus"]) {
         Glyph::Music
-    } else if ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "dng"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
-    {
+    } else if has(&["jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "dng"]) {
         Glyph::Photo
-    } else if ["zip", "cbz"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+    } else if has(&["zip", "cbz"]) {
         Glyph::Layers
     } else {
         Glyph::AlignLeft

@@ -159,12 +159,17 @@ impl Painter<'_> {
                 (None, None) => (div().text_color(t.text_muted).child("•"), width),
             };
             let state = task.map(|done| {
-                self.label(
-                    if done { "已完成" } else { "未完成" },
-                    if done { "Done" } else { "Not done" },
-                )
+                let (zh, en) = if done {
+                    ("已完成", "Done")
+                } else {
+                    ("未完成", "Not done")
+                };
+                self.label(zh, en)
             });
             let (id, content) = (self.id("note-item"), self.stack(item_body, true));
+            let body_el = content
+                .flex_1()
+                .when(*task == Some(true), |d| d.text_color(t.text_muted));
             list = list.child(
                 div()
                     .id(id)
@@ -174,11 +179,7 @@ impl Painter<'_> {
                     .flex()
                     .items_start()
                     .child(mark.flex_none().min_w(min_w).pr(t.sp_1))
-                    .child(
-                        content
-                            .flex_1()
-                            .when(*task == Some(true), |d| d.text_color(t.text_muted)),
-                    ),
+                    .child(body_el),
             );
         }
         list.into_any_element()
@@ -237,19 +238,20 @@ impl Painter<'_> {
             Picture::Ready(image) => {
                 let size = image.size(0);
                 let (w, h) = (size.width.0 as f32, size.height.0 as f32);
-                base.aria_label(if caption.is_empty() {
+                let alt = if caption.is_empty() {
                     self.label("图片", "Picture").into()
                 } else {
                     caption.clone()
-                })
-                .max_w(px(w))
-                .aspect_ratio(w.max(1.) / h.max(1.))
-                .child(
-                    img(image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .rounded(t.r_md),
-                )
+                };
+                base.aria_label(alt)
+                    .max_w(px(w))
+                    .aspect_ratio(w.max(1.) / h.max(1.))
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(t.r_md),
+                    )
             }
             Picture::Loading => base
                 .aria_label(self.label("正在读取图片", "Loading picture"))

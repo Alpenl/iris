@@ -123,29 +123,27 @@ pub(crate) fn valid_namespace(namespace: &str) -> bool {
 /// Intentionally excludes `slot.credential` so successive logins overwrite the
 /// same slot while `remove_if_matches` guards against stale deletion.
 pub(crate) fn slot_key(slot: Slot) -> String {
-    let l = slot.local;
+    let p = format!(
+        "v1:c{}:p{}:d{}",
+        slot.local.channel, slot.local.profile, slot.local.device
+    );
     match slot.authority {
-        Authority::Iris(space) => format!(
-            "v1:c{}:p{}:d{}:iris:{}:{}:{}",
-            l.channel, l.profile, l.device, space.service, space.account, space.space
-        ),
+        Authority::Iris(s) => format!("{p}:iris:{}:{}:{}", s.service, s.account, s.space),
         Authority::External(External::PrivateRepository {
             installation,
             account,
             repository,
-        }) => format!(
-            "v1:c{}:p{}:d{}:repo:{}:{}:{}",
-            l.channel, l.profile, l.device, installation, account, repository
-        ),
+        }) => {
+            format!("{p}:repo:{installation}:{account}:{repository}")
+        }
         Authority::External(External::Source {
             installation,
             service,
             account,
             endpoint,
-        }) => format!(
-            "v1:c{}:p{}:d{}:src:{}:{}:{}:{}",
-            l.channel, l.profile, l.device, installation, service, account, endpoint
-        ),
+        }) => {
+            format!("{p}:src:{installation}:{service}:{account}:{endpoint}")
+        }
     }
 }
 
@@ -162,25 +160,15 @@ pub(crate) fn encode_envelope(credential: Id, secret: &[u8]) -> Result<Vec<u8>, 
 }
 
 pub(crate) fn decode_envelope(bytes: &[u8]) -> Result<(Id, Vec<u8>), VaultError> {
-    if bytes.len() <= ENVELOPE_HEADER_BYTES || bytes.len() > MAX_ENVELOPE_BYTES {
+    if !(ENVELOPE_HEADER_BYTES + 1..=MAX_ENVELOPE_BYTES).contains(&bytes.len())
+        || &bytes[..4] != ENVELOPE_MAGIC
+    {
         return Err(VaultError::ChangedOrUnreadable);
     }
-    if &bytes[..4] != ENVELOPE_MAGIC {
-        return Err(VaultError::ChangedOrUnreadable);
-    }
-    let cred_raw = u64::from_be_bytes(
-        bytes[4..12]
-            .try_into()
-            .map_err(|_| VaultError::ChangedOrUnreadable)?,
-    );
-    let credential = Id::new(cred_raw).ok_or(VaultError::ChangedOrUnreadable)?;
-    let declared_len = u32::from_be_bytes(
-        bytes[12..16]
-            .try_into()
-            .map_err(|_| VaultError::ChangedOrUnreadable)?,
-    ) as usize;
-    if declared_len == 0
-        || declared_len > MAX_SECRET_BYTES
+    let credential = Id::new(u64::from_be_bytes(bytes[4..12].try_into().unwrap()))
+        .ok_or(VaultError::ChangedOrUnreadable)?;
+    let declared_len = u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if !(1..=MAX_SECRET_BYTES).contains(&declared_len)
         || bytes.len() != ENVELOPE_HEADER_BYTES + declared_len
     {
         return Err(VaultError::ChangedOrUnreadable);

@@ -32,15 +32,16 @@ fn refresh(client: &ProfileClient, center: &mut PluginCenter, reopens: usize) ->
     center.reconcile(scan)
 }
 
+fn start_worker(path: &std::path::Path) -> (ProfileWorker, ProfileClient) {
+    let w = block_on(ProfileWorker::start(path.to_owned(), ProfileMode::Normal)).unwrap();
+    let c = w.client();
+    (w, c)
+}
+
 #[test]
 fn opening_a_fresh_profile_needs_no_scan_job_or_installation_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        tmp.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
-    let client = writer.client();
+    let (writer, client) = start_worker(tmp.path());
     let mut center = PluginCenter::new(Mode::Normal);
     let path = root(&client).join("plugins");
     assert!(!path.exists());
@@ -48,32 +49,30 @@ fn opening_a_fresh_profile_needs_no_scan_job_or_installation_directory() {
         panic!("nothing to dispatch to the archive worker")
     };
     assert_eq!(empty.reopens, 0);
-    assert!(!center.reconcile(empty));
-    assert!(!path.exists());
+    assert!(!center.reconcile(empty) && !path.exists());
     let first = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(first.items.is_empty() && first.offers.is_empty());
+    let scope = (client.profile_id(), client.session_id());
     assert!(
-        center
-            .installer((client.profile_id(), client.session_id()), &first)
-            .is_some()
+        first.items.is_empty()
+            && first.offers.is_empty()
+            && center.installer(scope, &first).is_some()
     );
 
     fs::create_dir(&path).unwrap();
-    assert!(!refresh(&client, &mut center, 0));
-    assert!(center.current(ProfileMode::Normal, &first));
+    assert!(!refresh(&client, &mut center, 0) && center.current(ProfileMode::Normal, &first));
     assert!(
         center
-            .inspect(|index, sessions| { index.declarations().len() == 0 && sessions.is_empty() })
+            .inspect(|i, s| i.declarations().len() == 0 && s.is_empty())
             .unwrap()
     );
     assert_eq!(fs::read_dir(path).unwrap().count(), 0);
     writer.shutdown().unwrap();
     let cancel = CancelToken::new();
-    let scope = (client.profile_id(), client.session_id());
     drop(Loading {
         cancel: cancel.clone(),
         scope: Some(scope),
         label: "",
+        pending: None,
     });
     let request = center.scan_request(scope).unwrap();
     assert!(matches!(
@@ -83,17 +82,36 @@ fn opening_a_fresh_profile_needs_no_scan_job_or_installation_directory() {
 }
 
 #[test]
+fn pending_open_preserves_target_intent_until_taken_and_cancels_on_drop() {
+    let cancel = CancelToken::new();
+    let mut loading = Loading {
+        cancel: cancel.clone(),
+        scope: Some((4, 9)),
+        label: "正在核验…",
+        pending: Some(PendingOpen::Uninstall("example.content-reader".into())),
+    };
+    assert!(!cancel.is_cancelled());
+    assert_eq!(
+        loading.pending.take(),
+        Some(PendingOpen::Uninstall("example.content-reader".into()))
+    );
+    assert_eq!(loading.pending, None);
+    for next in [
+        PendingOpen::PackageReview,
+        PendingOpen::Select("example.slate-minimal".into()),
+    ] {
+        loading.pending = Some(next.clone());
+        assert_eq!(loading.pending, Some(next));
+    }
+    drop(loading);
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
 fn a_hundred_records_reopen_only_the_approved_package_and_leave_it_disabled() {
     let tmp = tempfile::tempdir().unwrap();
-    let writer = block_on(ProfileWorker::start(
-        tmp.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
-    let client = writer.client();
+    let (writer, client) = start_worker(tmp.path());
     let directory = root(&client);
-    // Reuse one existing signed installation. The other 99 records refer
-    // to the same digest under unapproved identities. None can claim it.
     let (_, trust) = viewers::tests::installed(&directory);
     let path = directory.join("plugins");
     let original = fs::read(path.join("sample.viewer.json")).unwrap();
@@ -123,44 +141,29 @@ fn a_hundred_records_reopen_only_the_approved_package_and_leave_it_disabled() {
     assert!(item.permissions.iter().all(|(_, grant)| !grant.granted()));
     assert!(
         checked
-            .inspect(|index, sessions| index.declarations().len() == 1 && sessions.is_empty())
+            .inspect(|i, s| i.declarations().len() == 1 && s.is_empty())
             .unwrap()
     );
-    assert!(!refresh(&client, &mut checked, 1));
-    assert!(checked.current(ProfileMode::Normal, &disabled));
+    assert!(!refresh(&client, &mut checked, 1) && checked.current(ProfileMode::Normal, &disabled));
     drop(checked);
     writer.shutdown().unwrap();
 
-    // Reopening the ordinary profile never restores the test approval.
-    let writer = block_on(ProfileWorker::start(
-        tmp.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
-    let client = writer.client();
+    let (writer, client) = start_worker(tmp.path());
     let mut center = PluginCenter::new(Mode::Normal);
     let start = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(start.items.is_empty() && start.offers.is_empty());
-    assert!(refresh(&client, &mut center, 0));
+    assert!(start.items.is_empty() && start.offers.is_empty() && refresh(&client, &mut center, 0));
     let page = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert_eq!(page.items.len(), 100);
-    assert_eq!(page.page().len(), PAGE_SIZE);
-    assert!(
-        page.items
-            .iter()
-            .all(|item| item.status == Status::Unverified
-                && !item.can_disable()
-                && item.owner.registration().is_none())
-    );
+    assert_eq!((page.items.len(), page.page().len()), (100, PAGE_SIZE));
+    assert!(page.items.iter().all(|it| {
+        it.status == Status::Unverified && !it.can_disable() && it.owner.registration().is_none()
+    }));
     assert!(page.offers.is_empty());
     assert!(
         center
-            .inspect(|index, sessions| index.declarations().len() == 0 && sessions.is_empty())
+            .inspect(|i, s| i.declarations().len() == 0 && s.is_empty())
             .unwrap()
     );
-    assert!(!refresh(&client, &mut center, 0));
-    assert!(center.current(ProfileMode::Normal, &page));
-
+    assert!(!refresh(&client, &mut center, 0) && center.current(ProfileMode::Normal, &page));
     assert_eq!(fs::read(path.join("sample.viewer.json")).unwrap(), original);
     writer.shutdown().unwrap();
 }

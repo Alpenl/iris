@@ -3,15 +3,12 @@
 //! confirmation, and JSON import/export.
 
 use super::{
-    ConfirmSpec, SettingsWindow, cmd_button, confirm_buttons, line_with_placeholder, muted_note,
-    on_activate, segment_item, status_box, tr, types::SettingsCommand,
+    ConfirmSpec, SettingsWindow, a11y_button, catalog, cmd_button, confirm_buttons, muted_note,
+    on_activate, search_field_box, segment_item, segmented_group, status_box, tr,
+    types::SettingsCommand,
 };
-use crate::ui::kit::{
-    self, ButtonVariant, Glyph, IconSize, ThemeTokens, form::segmented_bar, icons,
-};
-use gpui::{
-    AnyElement, Context, FontWeight, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px,
-};
+use crate::ui::kit::{self, ButtonVariant, ThemeTokens};
+use gpui::{AnyElement, Context, KeyDownEvent, SharedString, Window, div, prelude::*, px};
 
 pub(super) fn handle_recorder_key(
     view: &mut SettingsWindow,
@@ -22,6 +19,12 @@ pub(super) fn handle_recorder_key(
     let Some(target_id) = view.recording_shortcut.clone() else {
         return false;
     };
+    // Never hijack typing or IME composition inside a focused text input.
+    if view.any_input_focused(window, cx) || view.any_input_composing(cx) {
+        view.recording_shortcut = None;
+        cx.notify();
+        return false;
+    }
     if event.is_held {
         window.prevent_default();
         cx.stop_propagation();
@@ -98,8 +101,6 @@ pub(super) fn render_shortcuts_page(
         ConfirmSpec {
             key: "shortcuts-reset-all".into(),
             ask_id: "settings-shortcuts-reset-all".into(),
-            cancel_id: "settings-shortcuts-reset-all-cancel".into(),
-            confirm_id: "settings-shortcuts-reset-all-confirm".into(),
             ask_label: tr(english, "恢复全部默认", "Reset all"),
             confirm_label: tr(english, "确认恢复", "Confirm"),
             ask_variant: ButtonVariant::Secondary,
@@ -122,25 +123,16 @@ pub(super) fn render_shortcuts_page(
             .gap(px(8.))
             .mb(px(8.))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .min_h(px(30.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(t.r_sm)
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(if search_focused { t.accent } else { t.line })
-                    .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
-                    .child(line_with_placeholder(
-                        view.shortcut_search.clone(),
-                        tr(english, "搜索名称或按键", "Search name or key"),
-                        t,
-                        cx,
-                    )),
+                search_field_box(
+                    view.shortcut_search.clone(),
+                    tr(english, "搜索名称或按键", "Search name or key"),
+                    t.bg,
+                    search_focused,
+                    t,
+                    cx,
+                )
+                .flex_1()
+                .min_w(px(180.)),
             )
             .child(
                 kit::Button::secondary("settings-shortcuts-modified", modified_label, t)
@@ -149,6 +141,7 @@ pub(super) fn render_shortcuts_page(
                     .on_press(move |_, cx| {
                         let _ = entity_mod.update(cx, |this, cx| {
                             this.shortcuts_only_modified = !this.shortcuts_only_modified;
+                            this.reconcile_ephemeral();
                             cx.notify();
                         });
                     }),
@@ -185,12 +178,11 @@ pub(super) fn render_shortcuts_page(
                    px_pad: f32,
                    make_cmd: fn(String) -> SettingsCommand| {
         let entity = cx.entity().downgrade();
-        let control = segmented_bar(t)
-            .id(bar_id)
-            .flex_none()
-            .role(Role::Group)
-            .aria_label(title.to_owned())
-            .children(entries.iter().enumerate().map(|(i, (id, zh, en))| {
+        let control = segmented_group(
+            bar_id,
+            title.to_owned(),
+            t,
+            entries.iter().enumerate().map(|(i, (id, zh, en))| {
                 let sid = id.clone();
                 let e = entity.clone();
                 segment_item(
@@ -208,8 +200,9 @@ pub(super) fn render_shortcuts_page(
                 )
                 .h(t.control_h_md)
                 .px(px(px_pad))
-            }))
-            .into_any_element();
+            }),
+        )
+        .into_any_element();
         view.render_action_row(row_id, title, None, control, t)
     };
     if !snap.schemes.is_empty() {
@@ -255,47 +248,28 @@ pub(super) fn render_shortcuts_page(
         t,
     ));
 
-    // Filter rows by query and modified-only toggle.
-    let needle = view.shortcut_query.trim().to_lowercase();
-    let mut last_group: Option<String> = None;
+    // Filter rows by query and modified-only toggle without per-row heap allocations.
+    let terms = catalog::QueryTerms::parse(&view.shortcut_query);
+    let mut last_group: Option<&str> = None;
     let mut shown = 0usize;
 
     for (idx, row) in snap.rows.iter().enumerate() {
         if only_modified && !row.customized {
             continue;
         }
-        if !needle.is_empty() {
-            let joined_keys = row.keys.join(" ").to_lowercase();
-            let hay_zh = row.label_zh.to_lowercase();
-            let hay_en = row.label_en.to_lowercase();
-            if !hay_zh.contains(&needle)
-                && !hay_en.contains(&needle)
-                && !joined_keys.contains(&needle)
-            {
-                continue;
-            }
+        if !terms.is_empty() && !catalog::shortcut_row_matches_terms(row, &terms) {
+            continue;
         }
         shown += 1;
 
         let group_label = if english {
-            &row.group_en
+            row.group_en.as_str()
         } else {
-            &row.group_zh
+            row.group_zh.as_str()
         };
-        if last_group.as_deref() != Some(group_label.as_str()) {
-            last_group = Some(group_label.clone());
-            items.push(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .mt(px(24.))
-                    .mb(px(4.))
-                    .text_size(t.text_sm)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_dim)
-                    .child(group_label.clone())
-                    .into_any_element(),
-            );
+        if last_group != Some(group_label) {
+            last_group = Some(group_label);
+            items.push(view.render_section_heading(group_label, false, t));
         }
 
         let label = if english {
@@ -340,37 +314,34 @@ pub(super) fn render_shortcuts_page(
             } else {
                 row.keys.join(" / ")
             };
-            let btn_id = SharedString::from(format!("settings-key-rec-{idx}"));
             let key_btn = on_activate(
-                div()
-                    .id(btn_id.clone())
-                    .accessibility_id(btn_id)
-                    .role(Role::Button)
-                    .aria_label(if english {
+                a11y_button(
+                    format!("settings-key-rec-{idx}"),
+                    if english {
                         format!("Change shortcut for {label}")
                     } else {
                         format!("修改{label}的快捷键")
-                    })
-                    .cursor_pointer()
-                    .min_w(px(32.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(t.r_sm)
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(if is_rec { t.accent } else { gpui::rgba(0) })
-                    .font_family(t.font_mono)
-                    .text_size(t.text_sm)
-                    .text_color(if !is_rec && row.keys.is_empty() {
-                        t.text_dim
-                    } else {
-                        t.text
-                    })
-                    .hover(move |s| s.bg(t.hover))
-                    .focus_visible(move |s| s.border_color(t.accent)),
+                    },
+                    t,
+                )
+                .min_w(px(32.))
+                .h(px(26.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(t.r_sm)
+                .bg(t.bg)
+                .border_1()
+                .border_color(if is_rec { t.accent } else { gpui::rgba(0) })
+                .font_family(t.font_mono)
+                .text_size(t.text_sm)
+                .text_color(if !is_rec && row.keys.is_empty() {
+                    t.text_dim
+                } else {
+                    t.text
+                })
+                .hover(move |s| s.bg(t.hover)),
                 move |window, cx| {
                     let _ = e_rec.update(cx, |this, cx| {
                         let start = this.recording_shortcut.as_deref() != Some(rec_id.as_str());

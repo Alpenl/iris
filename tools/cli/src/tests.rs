@@ -375,6 +375,68 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
 }
 
 #[test]
+fn cli_comment_permission_inference_toast_parity_and_utf8_diff_columns() {
+    // 1. AST-backed infer_permissions handles comments, regex literals, and `${...}` templates.
+    use iris_api::v2::Capability;
+    for (src, expected) in [
+        (
+            r#"// iris.ui.toast("commented out");
+            /* iris.commands.run("bookmark.add"); iris.state.media.get("x"); */
+            export function run(iris) { iris.commands.run(`playback.toggle`); }"#,
+            vec![Capability::ControlPlayback],
+        ),
+        (
+            r#"export function run(iris) {
+              const u = "https://example.com";
+              if (/https?:\/\//.test(u)) iris.ui.toast("ok");
+            }"#,
+            vec![Capability::Notifications],
+        ),
+        (
+            r#"export function run(iris) {
+              const r = /foo"bar/; // iris.commands.run('bookmark.add')
+              if (!r.test("x")) iris.ui.toast("ok");
+            }"#,
+            vec![Capability::Notifications],
+        ),
+        (
+            r#"export function run() {
+              const a = `${ /* iris.commands.run("bookmark.add") */ "clean" }`;
+              const b = `${"a`b"}`; // iris.ui.toast("commented")
+              return a + b;
+            }"#,
+            vec![],
+        ),
+    ] {
+        let module = samples::compile_static("plugin.js", src).unwrap();
+        assert_eq!(samples::infer_permissions(None, &module), expected, "{src}");
+    }
+
+    // 2. CliHostBridge::toast rejects empty/whitespace and control/BiDi characters matching host.
+    let toast_manifest = json!({
+        "id": "demo.toast", "name": "Toast", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["notifications"]
+    });
+    for bad_toast in [
+        r#"export function run(iris) { iris.ui.toast("   "); }"#,
+        r#"export function run(iris) { iris.ui.toast("line1\nline2"); }"#,
+        r#"export function run(iris) { iris.ui.toast("spoof\u202Etxt"); }"#,
+    ] {
+        assert_eq!(
+            sandbox::run_script_tests("plugin.js", &toast_manifest, bad_toast, None)
+                .unwrap_err()
+                .field,
+            "runtime"
+        );
+    }
+
+    // 3. author::diff_position snaps mid-UTF8 scalar differences to char boundary & char column.
+    // '①' = [0xE2, 0x91, 0xA0], '②' = [0xE2, 0x91, 0xA1] share their first 2 UTF-8 bytes!
+    let pos = author::diff_position("标题\n中文①".as_bytes(), "标题\n中文②".as_bytes());
+    assert_eq!(pos, Position { line: 2, column: 3 });
+}
+
+#[test]
 #[ignore = "perf benchmark: run with --ignored --nocapture"]
 fn perf_bench_iris_cli() {
     use std::time::Instant;
@@ -448,7 +510,28 @@ fn perf_bench_iris_cli() {
     }
     let sandbox_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
+    // 5. Capability parsing (100k)
+    let cap_names = [
+        "read_state",
+        "control_playback",
+        "annotations",
+        "notifications",
+        "ui_sidebar",
+        "ui_dock_panel",
+        "read_selected_resource",
+        "invalid_cap",
+    ];
+    let t4 = Instant::now();
+    let mut cap_hits = 0usize;
+    for i in 0..100_000 {
+        if samples::parse_capability(cap_names[i & 7]).is_some() {
+            cap_hits += 1;
+        }
+    }
+    assert_eq!(cap_hits, 87_500);
+    let parse_cap_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
     eprintln!(
-        "BENCH iris-cli: wasm_validate_x400={wasm_ms:.2}ms archive_wasm_x100={archive_ms:.2}ms inspect_board_x500={inspect_ms:.2}ms sandbox_counter_x50={sandbox_ms:.2}ms"
+        "BENCH iris-cli: wasm_validate_x400={wasm_ms:.2}ms archive_wasm_x100={archive_ms:.2}ms inspect_board_x500={inspect_ms:.2}ms sandbox_counter_x50={sandbox_ms:.2}ms parse_cap_100k={parse_cap_ms:.2}ms"
     );
 }

@@ -254,14 +254,12 @@ impl Account {
     /// Use only for a successfully opened normal profile. An unconfigured
     /// Iris service does not disable independently chosen external sources.
     pub fn for_profile(mode: ProfileMode, local: Local, opening: Id, service: Option<Id>) -> Self {
-        if mode != ProfileMode::Normal {
-            return Self::default();
+        let mut out = Self::default();
+        if mode == ProfileMode::Normal {
+            out.profile = Some((local, opening));
+            out.service = service;
         }
-        Self {
-            profile: Some((local, opening)),
-            service,
-            ..Self::default()
-        }
+        out
     }
 
     pub fn identity(&self, now: Instant) -> Option<Identity> {
@@ -329,11 +327,7 @@ impl Account {
     }
 
     pub fn cancel(&mut self, req: &Request) -> bool {
-        if !self.matches(req) {
-            return false;
-        }
-        self.pending = None;
-        true
+        self.matches(req) && self.pending.take().is_some()
     }
 
     fn check_request(&mut self, req: &Request, now: Instant) -> Result<&mut Pending, Error> {
@@ -359,11 +353,9 @@ impl Account {
         if req.action.browser() != Some(provider) {
             return Err(Error::WrongTarget);
         }
-        if pending.callback_used {
-            return Err(Error::Stale);
-        }
-        pending.callback_used = true;
-        Ok(())
+        (!std::mem::replace(&mut pending.callback_used, true))
+            .then_some(())
+            .ok_or(Error::Stale)
     }
 
     /// Bind one asynchronous service operation to the original request. A
@@ -397,9 +389,11 @@ impl Account {
         now: Instant,
         remember: impl FnOnce(Slot) -> Result<(), VaultError>,
     ) -> Result<Retention, Error> {
-        if !response.origin.ptr_eq(&req.lifetime) {
-            return Err(Error::Stale);
-        }
+        response
+            .origin
+            .ptr_eq(&req.lifetime)
+            .then_some(())
+            .ok_or(Error::Stale)?;
         self.complete(req, response.value, true, now, remember)
     }
 
@@ -491,22 +485,20 @@ impl Account {
     }
 
     pub fn lease(&self, target: Authority, now: Instant) -> Option<Lease> {
-        let permission = match target {
-            Authority::Iris(space) => {
-                let (identity, permission) = self.signed_in.as_ref()?;
-                if identity.space != space {
-                    return None;
-                }
-                permission
-            }
-            Authority::External(key) => self.external.get(&key)?,
+        let p = match target {
+            Authority::Iris(s) => self
+                .signed_in
+                .as_ref()
+                .filter(|(id, _)| id.space == s)
+                .map(|(_, p)| p)?,
+            Authority::External(k) => self.external.get(&k)?,
         };
-        (now < permission.expires_at).then(|| Lease {
-            permission: Arc::downgrade(&permission.lifetime),
+        (now < p.expires_at).then(|| Lease {
+            permission: Arc::downgrade(&p.lifetime),
             session: Arc::downgrade(&self.session),
-            expires_at: permission.expires_at,
-            slot: permission.slot,
-            retention: permission.retention,
+            expires_at: p.expires_at,
+            slot: p.slot,
+            retention: p.retention,
         })
     }
 
@@ -514,8 +506,7 @@ impl Account {
         lease.live(now) && lease.session.ptr_eq(&Arc::downgrade(&self.session))
     }
 
-    /// Resolve the handle only at a trusted dispatch or delivery boundary,
-    /// with the actual recipient selected independently of the lease.
+    /// Resolve the handle only at a trusted dispatch or delivery boundary.
     pub fn resolve(&self, lease: &Lease, target: Authority, now: Instant) -> Option<Slot> {
         (target == lease.slot.authority && self.current(lease, now)).then_some(lease.slot)
     }
@@ -538,29 +529,26 @@ impl Account {
     /// deliveries on a user switch, but never silently unlink other services.
     #[must_use = "clear this credential locally and show remote revocation as pending until confirmed"]
     pub fn logout(&mut self) -> Option<Slot> {
-        // Cancelling an Iris login while still a guest is not a user switch.
-        // Keep the guest's independent transfers and authorization requests.
-        let Some((_, permission)) = self.signed_in.take() else {
-            if self
+        let slot = self.signed_in.take().map(|(_, p)| {
+            self.session = Arc::new(());
+            p.slot
+        });
+        if slot.is_some()
+            || self
                 .pending
                 .as_ref()
                 .is_some_and(|p| matches!(p.action, Action::Login(_)))
-            {
-                self.pending = None;
-            }
-            return None;
-        };
-        self.pending = None;
-        self.session = Arc::new(());
-        Some(permission.slot)
+        {
+            self.pending = None;
+        }
+        slot
     }
 
     #[must_use = "clear the revoked credential in the device adapter"]
     pub fn device_revoked(&mut self, lease: &Lease, now: Instant) -> Option<Slot> {
-        if !self.current(lease, now) || !matches!(lease.slot.authority, Authority::Iris(_)) {
-            return None;
-        }
-        self.logout()
+        (self.current(lease, now) && matches!(lease.slot.authority, Authority::Iris(_)))
+            .then(|| self.logout())
+            .flatten()
     }
 }
 

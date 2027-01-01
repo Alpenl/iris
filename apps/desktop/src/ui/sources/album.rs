@@ -13,28 +13,32 @@ pub(in crate::ui) struct Album {
     pub(in crate::ui) deadline: Option<gpui::Task<()>>,
 }
 
+pub(super) fn is_album_photo(url: &url::Url, size: u64) -> bool {
+    (1..=MAX_REMOTE_THUMBNAIL_BYTES).contains(&size)
+        && url.path().rsplit_once('.').is_some_and(|(_, ext)| {
+            ["jpg", "jpeg", "png", "webp"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+}
+
 impl Album {
     fn candidates(session: &Session) -> impl Iterator<Item = usize> + '_ {
         session.rows().iter().enumerate().filter_map(|(i, entry)| {
             let Target::File {
                 url,
-                size: Some(1..=MAX_REMOTE_THUMBNAIL_BYTES),
+                size: Some(size),
                 etag: Some(tag),
             } = &entry.target
             else {
                 return None;
             };
-            let (_, ext) = url.path().rsplit_once('.')?;
-            (strong_http_revision(tag)
-                && ["jpg", "jpeg", "png", "webp"]
-                    .iter()
-                    .any(|e| ext.eq_ignore_ascii_case(e)))
-            .then_some(i)
+            (strong_http_revision(tag) && is_album_photo(url, *size)).then_some(i)
         })
     }
 
     pub(super) fn offered(session: &Session) -> bool {
-        Self::candidates(session).next().is_some()
+        session.index.has_album_photo
     }
 
     pub(super) fn new(mut session: Session, profile: (u64, u64)) -> Result<Self, Error> {
@@ -93,7 +97,7 @@ pub(in crate::ui) mod tests {
         ui::sources::{
             Mode, SourceRoot,
             media::prepare_photo,
-            session::tests::{exchange, exchange_series, listener},
+            session::tests::{exchange_series, listener, seed_propfind},
         },
     };
     use std::{fs, io::ErrorKind, net::TcpListener};
@@ -101,24 +105,8 @@ pub(in crate::ui) mod tests {
     pub(in crate::ui) fn loopback_album(files: &[(&str, usize, &str)]) -> (TcpListener, Album) {
         let (server, review) = listener();
         let mut session = review.approve(7).unwrap();
-        let rows: String = files
-            .iter()
-            .map(|(name, size, tag)| {
-                format!(
-                    "<response><href>/dav/{name}</href><propstat><prop>\
-                     <getcontentlength>{size}</getcontentlength><getetag>{tag}</getetag>\
-                     </prop><status>HTTP/1.1 200 OK</status></propstat></response>"
-                )
-            })
-            .collect();
-        let xml = format!(r#"<multistatus xmlns="DAV:">{rows}</multistatus>"#);
-        let reply = format!(
-            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-            xml.len()
-        );
-        let request = session.request(session.folder().clone()).unwrap();
-        let listing = exchange(&server, "", &reply, || request.run()).unwrap();
-        session.receive(listing).unwrap();
+        let items: Vec<_> = files.iter().map(|&(n, sz, t)| (n, sz as u64, t)).collect();
+        seed_propfind(&server, &mut session, &items);
         assert!(Album::offered(&session));
         let album = Album::new(session, (7, 1)).unwrap();
         (server, album)

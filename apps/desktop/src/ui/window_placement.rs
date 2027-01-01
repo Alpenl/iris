@@ -78,20 +78,30 @@ fn configure(options: &mut WindowOptions, id: DisplayId, work: Rect, saved: Save
     });
 }
 
+fn restore_on_displays(
+    options: &mut WindowOptions,
+    saved: Option<Saved>,
+    default: Size,
+    min: Size,
+    cx: &App,
+) {
+    let list = displays(cx);
+    let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
+    if let Some((index, saved)) = restore(saved, &screens, default, min) {
+        configure(options, list[index].id(), screens[index].work, saved);
+    }
+}
+
 pub(super) fn initial(mode: startup::Mode, cx: &App) -> WindowOptions {
     let mut options = platform::options(cx);
     let (default, min) = limits(&options);
-    let list = displays(cx);
-    let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
     let saved = if mode == startup::Mode::Normal {
         let state = cx.global::<LayoutState>();
         (!state.start_default).then_some(state.original).flatten()
     } else {
         None
     };
-    if let Some((index, saved)) = restore(saved, &screens, default, min) {
-        configure(&mut options, list[index].id(), screens[index].work, saved);
-    }
+    restore_on_displays(&mut options, saved, default, min, cx);
     options
 }
 
@@ -111,11 +121,7 @@ pub(super) fn panel(
 ) -> WindowOptions {
     let mut options = platform::options(cx);
     options.window_min_size = Some(size(px(min.0), px(min.1)));
-    let list = displays(cx);
-    let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
-    if let Some((index, saved)) = restore(saved, &screens, default, min) {
-        configure(&mut options, list[index].id(), screens[index].work, saved);
-    }
+    restore_on_displays(&mut options, saved, default, min, cx);
     options
 }
 
@@ -170,6 +176,7 @@ fn mode(window: &Window) -> Mode {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq)]
 struct Output {
     id: DisplayId,
@@ -214,10 +221,15 @@ impl Placement {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> Self {
-        let policy = if launch == startup::Mode::Normal {
-            cx.global::<LayoutState>().policy
+        let (policy, initial_saved) = if launch == startup::Mode::Normal {
+            let state = cx.global::<LayoutState>();
+            let saved = (!state.start_default)
+                .then_some(state.original)
+                .flatten()
+                .filter(|s| s.normal.valid());
+            (state.policy, saved)
         } else {
-            Policy::default()
+            (Policy::default(), None)
         };
         let (default, min) = limits(&platform::options(cx));
         cx.observe_window_bounds(window, Desktop::settle_placement)
@@ -259,7 +271,7 @@ impl Placement {
             policy,
             default,
             min,
-            saved: None,
+            saved: initial_saved,
             last: None,
             cycle: Cycle::default(),
             pin,
@@ -276,6 +288,19 @@ impl Placement {
             _displays: displays,
         }
     }
+}
+
+/// Tracks the last observed output across fullscreen/maximized transitions so
+/// exiting fullscreen onto the same display/DPI does not trigger a false
+/// display-recovery resize, while moving to a different output still does.
+fn track_output<O: Copy + PartialEq>(
+    last: &mut Option<O>,
+    now: O,
+    fullscreen: bool,
+    maximized: bool,
+) -> Option<bool> {
+    let previous = last.replace(now);
+    (!fullscreen && !maximized).then_some(previous != Some(now))
 }
 
 impl Desktop {
@@ -374,23 +399,26 @@ impl Desktop {
         let Some(now) = output(window, cx) else {
             return;
         };
-        let previous = self.placement.last.replace(now);
-        if window.is_fullscreen() {
-            self.placement.last = None;
+        let fullscreen = window.is_fullscreen();
+        if fullscreen {
             self.placement.audience.get_or_insert(now.id);
-            return;
+        } else {
+            self.placement.audience = None;
         }
-        self.placement.audience = None;
-        if window.is_maximized() {
-            self.placement.last = None;
+        let Some(output_changed) = track_output(
+            &mut self.placement.last,
+            now,
+            fullscreen,
+            window.is_maximized(),
+        ) else {
             return;
-        }
+        };
         let current = rect(window.bounds());
         if !current.valid() {
             return;
         }
         let requested = self.placement.requested.take();
-        if previous != Some(now) {
+        if output_changed {
             let scale =
                 self.placement
                     .zoom
@@ -403,7 +431,8 @@ impl Desktop {
                     self.place(commands::Goal::Bounds(planned), window, cx);
                 }
             }
-        } else if let Some(saved) = requested.or(prior.map(|s| s.normal))
+        } else if prior.is_none_or(|s| s.mode == Mode::Windowed)
+            && let Some(saved) = requested.or(prior.map(|s| s.normal))
             && ((saved.w - current.w).abs() > 1. || (saved.h - current.h).abs() > 1.)
         {
             self.placement.zoom = None;
@@ -495,5 +524,42 @@ impl Desktop {
         {
             self.place(commands::Goal::Scale(scale, id), window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_normal_frame_survives_fullscreen_launch_and_same_output_exit() {
+        let normal = Rect::new(140., 96., 1120., 680.);
+        let mut saved = Some(Saved {
+            normal,
+            display: Some([7; 16]),
+            mode: Mode::Fullscreen,
+        });
+        record(
+            &mut saved,
+            Saved {
+                normal: Rect::new(0., 0., 2560., 1440.),
+                display: Some([9; 16]),
+                mode: Mode::Fullscreen,
+            },
+        );
+        assert_eq!(
+            saved.map(|s| (s.normal, s.display, s.mode)),
+            Some((normal, Some([7; 16]), Mode::Fullscreen))
+        );
+
+        let (out_a, out_b) = (
+            (1u64, Rect::new(0., 0., 2560., 1400.), 200u32),
+            (2u64, Rect::new(2560., 0., 1920., 1040.), 100u32),
+        );
+        let mut last = Some(out_a);
+        assert_eq!(track_output(&mut last, out_a, true, false), None);
+        assert_eq!(track_output(&mut last, out_a, false, false), Some(false));
+        assert_eq!(track_output(&mut last, out_a, true, false), None);
+        assert_eq!(track_output(&mut last, out_b, false, false), Some(true));
     }
 }

@@ -140,6 +140,7 @@ impl Ready {
             || offer.viewer().is_none()
             || !offer.current(index, current, input)
         {
+            session.cancel(self.completion.call());
             return Err(ErrorCode::StaleHandle);
         }
         self.apply(

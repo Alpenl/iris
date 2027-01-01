@@ -98,10 +98,24 @@ pub(crate) fn create_truncated_regular_file(path: &Path) -> io::Result<std::fs::
 /// never be overwritten or removed during delta updates (`[CORE-24]`).
 pub(crate) fn is_protected_inno_uninstaller_name(name: &str) -> bool {
     let trimmed = name.trim_end_matches(['.', ' ']);
-    trimmed.eq_ignore_ascii_case("unins000.exe")
-        || trimmed.eq_ignore_ascii_case("unins000.dat")
-        || trimmed.eq_ignore_ascii_case("unins001.exe")
-        || trimmed.eq_ignore_ascii_case("unins001.dat")
+    [
+        "unins000.exe",
+        "unins000.dat",
+        "unins001.exe",
+        "unins001.dat",
+    ]
+    .iter()
+    .any(|u| trimmed.eq_ignore_ascii_case(u))
+}
+
+/// Returns `true` when a normalized POSIX relative path targets a protected Inno Setup
+/// uninstaller file or the user's `portable_data/` profile directory.
+pub(crate) fn is_protected_update_rel_path(rel_posix: &str) -> bool {
+    is_protected_inno_uninstaller_name(rel_posix)
+        || rel_posix
+            .split('/')
+            .next()
+            .is_some_and(|top| top.eq_ignore_ascii_case(iris_base::fs_util::PORTABLE_DATA_DIR_NAME))
 }
 
 /// Kind of platform distribution archive selected for update staging.
@@ -262,16 +276,18 @@ impl ReplacementCapability {
     }
 
     pub const fn fallback_reason(&self) -> Option<&FallbackReason> {
-        match self {
-            Self::InPlace => None,
-            Self::Manual(reason) => Some(reason),
+        if let Self::Manual(reason) = self {
+            Some(reason)
+        } else {
+            None
         }
     }
 
     fn require_manual(self, reason: FallbackReason) -> Self {
-        match self {
-            Self::InPlace => Self::Manual(reason),
-            manual @ Self::Manual(_) => manual,
+        if matches!(self, Self::InPlace) {
+            Self::Manual(reason)
+        } else {
+            self
         }
     }
 }
@@ -678,8 +694,8 @@ fn run_check(config: &UpdaterConfig, manual: bool, cancel: &CancelToken) -> Upda
             manual,
         };
     };
-    let discovered = match manifest::fetch_latest_release(config, cancel) {
-        Ok(rel) => rel,
+    let Some(discovered) = (match manifest::fetch_latest_release(config, cancel) {
+        Ok(rel) => Some(rel),
         Err(err) => {
             log::debug!("update check failed: {err:#}");
             return UpdaterState::Error {
@@ -689,14 +705,13 @@ fn run_check(config: &UpdaterConfig, manual: bool, cancel: &CancelToken) -> Upda
                 manual,
             };
         }
-    };
-    let Some(remote_ver) = parse_semver(&discovered.version).filter(|v| *v > current_ver) else {
+    })
+    .filter(|rel| parse_semver(&rel.version).is_some_and(|v| v > current_ver)) else {
         return UpdaterState::UpToDate {
             current_version: config.current_version.clone(),
             manual,
         };
     };
-    let _ = remote_ver;
     let mut replacement = config.install_target.replacement_capability();
     if discovered.asset.is_none() {
         replacement = replacement.require_manual(FallbackReason::UnsignedRelease);
@@ -902,30 +917,64 @@ pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
     false
 }
 
+#[inline]
+pub(crate) fn is_windows_device_stem(stem: &str) -> bool {
+    let stem = stem.trim_end_matches(' ');
+    if !matches!(stem.len(), 3..=7) {
+        return false;
+    }
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|dev| stem.eq_ignore_ascii_case(dev))
+    {
+        return true;
+    }
+    stem.split_at_checked(3).is_some_and(|(port, n)| {
+        (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+    })
+}
+
+pub(crate) fn is_safe_path_segment(seg: &str) -> bool {
+    let invalid_chars = if seg.is_ascii() {
+        seg.bytes()
+            .any(|b| b < 0x20 || matches!(b, 0x7F | b'/' | b'\\' | b':'))
+    } else {
+        seg.contains(['/', '\\', ':']) || iris_base::text::has_control_or_bidi(seg)
+    };
+    !seg.is_empty()
+        && !matches!(seg, "." | "..")
+        && !seg.ends_with([' ', '.'])
+        && !invalid_chars
+        && !is_windows_device_stem(seg.split('.').next().unwrap_or(""))
+}
+
 pub(crate) fn is_safe_single_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 160
-        && !name.contains("..")
-        && !name.contains(['/', '\\', ':'])
-        && !name.ends_with([' ', '.'])
-        && !iris_base::text::has_control_or_bidi(name)
+    name.len() <= 160 && !name.contains("..") && is_safe_path_segment(name)
+}
+
+fn reject_unsafe_raw_rel(raw: &str, label: &str) -> anyhow::Result<()> {
+    (!raw.is_empty()
+        && !raw.contains(['\\', '\0'])
+        && !raw.starts_with('/')
+        && !iris_base::text::has_control_or_bidi(raw))
+    .then_some(())
+    .ok_or_else(|| invalid_archive(format!("unsafe {label}: {raw}")))
 }
 
 pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw.is_empty() || raw.contains(['\\', '\0']) || raw.starts_with('/') {
-        return Err(invalid_archive(format!("unsafe ZIP entry path: {raw}")));
-    }
+    reject_unsafe_raw_rel(raw, "ZIP entry path")?;
     let mut clean = PathBuf::new();
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                let seg_str = seg
-                    .to_str()
-                    .ok_or_else(|| invalid_archive(format!("non-UTF-8 ZIP path segment: {raw}")))?;
-                if seg_str.is_empty() || seg_str.ends_with(['.', ' ']) || seg_str.contains(':') {
+                let Some(s) = seg.to_str().filter(|s| is_safe_path_segment(s)) else {
                     return Err(invalid_archive(format!("unsafe ZIP path segment: {raw}")));
-                }
-                clean.push(seg);
+                };
+                clean.push(s);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -935,10 +984,9 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
             }
         }
     }
-    if clean.as_os_str().is_empty() {
-        return Err(invalid_archive(format!("empty ZIP entry path: {raw}")));
-    }
-    Ok(clean)
+    (!clean.as_os_str().is_empty())
+        .then_some(clean)
+        .ok_or_else(|| invalid_archive(format!("empty ZIP entry path: {raw}")))
 }
 
 pub(crate) fn validate_relative_symlink_target(
@@ -950,11 +998,8 @@ pub(crate) fn validate_relative_symlink_target(
             "ZIP symlink target exceeds 4096 byte limit",
         ));
     }
-    if raw_target.is_empty()
-        || raw_target.contains(['\0', '\\'])
-        || raw_target.starts_with('/')
-        || Path::new(raw_target).is_absolute()
-    {
+    reject_unsafe_raw_rel(raw_target, "symlink target")?;
+    if Path::new(raw_target).is_absolute() {
         return Err(invalid_archive(format!(
             "unsafe symlink target: {raw_target}"
         )));
@@ -964,13 +1009,12 @@ pub(crate) fn validate_relative_symlink_target(
         match comp {
             Component::Normal(seg) => resolved.push(seg),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !resolved.pop() {
-                    return Err(invalid_archive(format!(
-                        "symlink escapes extraction root: {raw_target}"
-                    )));
-                }
+            Component::ParentDir if !resolved.pop() => {
+                return Err(invalid_archive(format!(
+                    "symlink escapes extraction root: {raw_target}"
+                )));
             }
+            Component::ParentDir => {}
             Component::RootDir | Component::Prefix(_) => {
                 return Err(invalid_archive(format!(
                     "invalid symlink target prefix: {raw_target}"

@@ -16,41 +16,36 @@ const WAIT: Duration = Duration::from_secs(5);
 
 fn gif(frames: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    {
-        let mut writer = gif::Encoder::new(&mut out, 1, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
-        writer.set_repeat(gif::Repeat::Infinite).unwrap();
-        for i in 0..frames {
-            writer
-                .write_frame(&gif::Frame {
-                    width: 1,
-                    height: 1,
-                    delay: 15,
-                    buffer: Cow::Owned(vec![(i % 2) as u8]),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
+    let mut writer = gif::Encoder::new(&mut out, 1, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    writer.set_repeat(gif::Repeat::Infinite).unwrap();
+    for i in 0..frames {
+        let frame = gif::Frame {
+            width: 1,
+            height: 1,
+            delay: 15,
+            buffer: Cow::Owned(vec![(i % 2) as u8]),
+            ..Default::default()
+        };
+        writer.write_frame(&frame).unwrap();
     }
+    drop(writer);
     out
 }
 
 fn apng(frames: u32, plays: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_animated(frames, plays).unwrap();
-        encoder.set_sep_def_img(true).unwrap();
-        encoder.set_frame_delay(15, 100).unwrap();
-        let mut writer = encoder.write_header().unwrap();
-        // The green poster is not a frame in the animation.
-        writer.write_image_data(&[0, 255, 0, 255]).unwrap();
-        writer.write_image_data(&[255, 0, 0, 255]).unwrap();
-        if frames == 2 {
-            writer.write_image_data(&[0, 0, 255, 255]).unwrap();
-        }
-        writer.finish().unwrap();
+    let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_animated(frames, plays).unwrap();
+    enc.set_sep_def_img(true).unwrap();
+    enc.set_frame_delay(15, 100).unwrap();
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&[0, 255, 0, 255]).unwrap();
+    writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+    if frames == 2 {
+        writer.write_image_data(&[0, 0, 255, 255]).unwrap();
     }
+    writer.finish().unwrap();
     bytes
 }
 
@@ -100,13 +95,10 @@ impl Picture {
         let start = Instant::now();
         loop {
             if let Some(result) = self.playback.take() {
-                if let Ok(update) = &result {
-                    assert!(self.session.observe(update.id, update.state));
-                    assert!(update.state.still_image);
-                    assert!(!update.state.can_step_frames);
-                    assert!(update.state.duration.is_none() && !update.state.ended);
-                    assert_eq!(update.state.volume, 38);
-                    assert!(update.video.is_none());
+                if let Ok(u) = &result {
+                    assert!(self.session.observe(u.id, u.state) && u.state.still_image);
+                    assert!(!u.state.can_step_frames && u.state.duration.is_none());
+                    assert!(!u.state.ended && u.state.volume == 38 && u.video.is_none());
                 }
                 return Some(result);
             }
@@ -123,21 +115,19 @@ impl Picture {
     }
 
     fn toggle(&mut self, paused: bool) {
-        let command = self.session.command(Action::Toggle).unwrap();
-        self.playback.send(command).unwrap();
+        let cmd = self.session.command(Action::Toggle).unwrap();
+        self.playback.send(cmd).unwrap();
         let start = Instant::now();
         loop {
-            let update = self
+            let u = self
                 .receive(WAIT.saturating_sub(start.elapsed()))
                 .unwrap()
                 .unwrap();
-            if update.receipts.is_empty() {
-                continue;
+            if !u.receipts.is_empty() {
+                assert_eq!(u.receipts, [Receipt::Applied(cmd)]);
+                assert!(u.state.can_toggle_animation() && u.state.paused == paused);
+                return;
             }
-            assert_eq!(update.receipts, [Receipt::Applied(command)]);
-            assert!(update.state.can_toggle_animation());
-            assert_eq!(update.state.paused, paused);
-            return;
         }
     }
 }
@@ -165,21 +155,21 @@ fn three_formats_advance_pause_resume_and_loop_from_the_opened_bytes() {
         ("photo.webp", webp(2)),
     ] {
         let path = dir.path().join(name);
-        let mut picture = Picture::open(&path, &bytes);
-        let first = picture.next();
+        let mut pic = Picture::open(&path, &bytes);
+        let first = pic.next();
         assert_eq!(pixels(&first), RED, "{name}");
         assert!(first.state.can_toggle_animation() && !first.state.paused);
-        let second = picture.next();
+        let second = pic.next();
         assert_eq!(pixels(&second), BLUE, "{name}");
         assert_eq!(first.still_revision, second.still_revision);
-        picture.toggle(true);
+        pic.toggle(true);
         fs::write(&path, b"another file").unwrap();
-        assert!(picture.receive(Duration::from_millis(320)).is_none());
-        picture.toggle(false);
-        let third = picture.next();
+        assert!(pic.receive(Duration::from_millis(320)).is_none());
+        pic.toggle(false);
+        let third = pic.next();
         assert_eq!(pixels(&third), RED, "{name}");
         assert_eq!(first.still_revision, third.still_revision);
-        picture.playback.shutdown().unwrap();
+        pic.playback.shutdown().unwrap();
     }
 }
 
@@ -191,36 +181,30 @@ fn one_frame_is_a_still_even_with_loop_metadata() {
         ("one.png", apng(1, 0)),
         ("one.webp", webp(1)),
     ] {
-        let mut picture = Picture::open(&dir.path().join(name), &bytes);
-        let update = picture.next();
-        assert_eq!(pixels(&update), RED, "{name}");
-        assert!(update.state.paused);
-        assert!(!update.state.animated_image && !update.state.animation_failed);
-        assert!(picture.session.command(Action::Toggle).is_none());
-        picture.playback.shutdown().unwrap();
+        let mut pic = Picture::open(&dir.path().join(name), &bytes);
+        let u = pic.next();
+        assert_eq!(pixels(&u), RED, "{name}");
+        assert!(u.state.paused && !u.state.animated_image && !u.state.animation_failed);
+        assert!(pic.session.command(Action::Toggle).is_none());
+        pic.playback.shutdown().unwrap();
     }
 }
 
 #[test]
 fn finite_picture_stops_on_the_last_frame_and_toggle_replays_without_eof() {
     let dir = tempfile::tempdir().unwrap();
-    let mut picture = Picture::open(&dir.path().join("finite.png"), &apng(2, 1));
-    assert_eq!(pixels(&picture.next()), RED);
-    assert_eq!(pixels(&picture.next()), BLUE);
-    let done = picture.next();
-    assert!(done.state.paused && done.state.can_toggle_animation());
-    assert!(done.frame.is_none());
-    let command = picture.session.command(Action::Toggle).unwrap();
-    picture.playback.send(command).unwrap();
-    let result = picture.next();
-    assert_eq!(result.receipts, [Receipt::Applied(command)]);
-    assert!(!result.state.paused);
-    if result.frame.is_some() {
-        assert_eq!(pixels(&result), RED);
-    } else {
-        assert_eq!(pixels(&picture.next()), RED);
-    }
-    picture.playback.shutdown().unwrap();
+    let mut pic = Picture::open(&dir.path().join("finite.png"), &apng(2, 1));
+    assert_eq!(pixels(&pic.next()), RED);
+    assert_eq!(pixels(&pic.next()), BLUE);
+    let done = pic.next();
+    assert!(done.state.paused && done.state.can_toggle_animation() && done.frame.is_none());
+    let cmd = pic.session.command(Action::Toggle).unwrap();
+    pic.playback.send(cmd).unwrap();
+    let res = pic.next();
+    assert!(res.receipts == [Receipt::Applied(cmd)] && !res.state.paused);
+    let shown = if res.frame.is_some() { res } else { pic.next() };
+    assert_eq!(pixels(&shown), RED);
+    pic.playback.shutdown().unwrap();
 }
 
 #[test]
@@ -240,8 +224,7 @@ fn hidden_and_paused_clocks_cancel_without_reusing_their_command_or_pixels() {
     let frame = fresh.next();
     assert_ne!(frame.id, stale.id());
     assert_eq!(fresh.playback.send(stale), Err(Error::Closed));
-    assert!(frame.state.paused && !frame.state.animated_image);
-    assert_eq!(pixels(&frame), RED);
+    assert!(frame.state.paused && !frame.state.animated_image && pixels(&frame) == RED);
     fresh.playback.shutdown().unwrap();
 }
 
@@ -251,24 +234,21 @@ fn damaged_second_frame_retains_the_first_and_reports_interruption() {
     let mut bytes = apng(2, 0);
     let offset = bytes.windows(4).rposition(|s| s == b"fdAT").unwrap();
     bytes[offset + 8] ^= 0xff;
-    let mut picture = Picture::open(&dir.path().join("bad.png"), &bytes);
-    assert_eq!(pixels(&picture.next()), RED);
-    let broken = picture.next();
-    assert!(broken.frame.is_none());
-    assert!(broken.state.animation_failed && broken.state.paused);
-    assert!(!broken.state.can_toggle_animation());
-    assert!(picture.session.command(Action::Toggle).is_none());
-    assert!(picture.receive(Duration::from_millis(220)).is_none());
-    // Still commands (e.g. rotate) keep working on the retained frame after interruption.
-    let rotate = picture
+    let mut pic = Picture::open(&dir.path().join("bad.png"), &bytes);
+    assert_eq!(pixels(&pic.next()), RED);
+    let broken = pic.next();
+    assert!(broken.frame.is_none() && broken.state.animation_failed && broken.state.paused);
+    assert!(!broken.state.can_toggle_animation() && pic.session.command(Action::Toggle).is_none());
+    assert!(pic.receive(Duration::from_millis(220)).is_none());
+    let rotate = pic
         .session
         .command(Action::Video(iris_core::VideoAction::RotateClockwise))
         .unwrap();
-    picture.playback.send(rotate).unwrap();
-    let rotated = picture.next();
+    pic.playback.send(rotate).unwrap();
+    let rotated = pic.next();
     assert_eq!(rotated.receipts, [Receipt::Applied(rotate)]);
     assert_eq!(pixels(&rotated), RED);
-    picture.playback.shutdown().unwrap();
+    pic.playback.shutdown().unwrap();
 }
 
 #[test]
@@ -278,78 +258,70 @@ fn rejects_excess_frames_and_a_webp_subframe_larger_than_its_declared_surface() 
     let offset = hidden.windows(4).position(|s| s == b"VP8L").unwrap();
     hidden[offset + 9..offset + 13].copy_from_slice(&4096_u32.to_le_bytes());
     for (name, bytes) in [("many.gif", gif(4097)), ("nested.webp", hidden)] {
-        let mut picture = Picture::open(&dir.path().join(name), &bytes);
-        assert_eq!(
-            picture.receive(WAIT).unwrap().unwrap_err(),
-            Error::ImageLimit
-        );
-        picture.playback.shutdown().unwrap();
+        let mut pic = Picture::open(&dir.path().join(name), &bytes);
+        assert_eq!(pic.receive(WAIT).unwrap().unwrap_err(), Error::ImageLimit);
+        pic.playback.shutdown().unwrap();
     }
 }
 
 #[test]
 fn gif_previous_and_background_disposals_apply_before_the_following_patch() {
+    use gif::DisposalMethod::*;
     let dir = tempfile::tempdir().unwrap();
     let mut bytes = Vec::new();
-    {
-        use gif::DisposalMethod::*;
-        let mut encoder = gif::Encoder::new(&mut bytes, 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
-        for (left, indices, dispose) in [
-            (0, &[0, 0][..], Keep),
-            (0, &[1][..], Previous),
-            (1, &[1][..], Background),
-            (0, &[0][..], Keep),
-        ] {
-            encoder
-                .write_frame(&gif::Frame {
-                    left,
-                    width: indices.len() as u16,
-                    height: 1,
-                    delay: 12,
-                    dispose,
-                    buffer: Cow::Borrowed(indices),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
+    let mut enc = gif::Encoder::new(&mut bytes, 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+    for (left, indices, dispose) in [
+        (0, &[0, 0][..], Keep),
+        (0, &[1][..], Previous),
+        (1, &[1][..], Background),
+        (0, &[0][..], Keep),
+    ] {
+        let frame = gif::Frame {
+            left,
+            width: indices.len() as u16,
+            height: 1,
+            delay: 12,
+            dispose,
+            buffer: Cow::Borrowed(indices),
+            ..Default::default()
+        };
+        enc.write_frame(&frame).unwrap();
     }
-    let mut picture = Picture::open(&dir.path().join("rect.gif"), &bytes);
+    drop(enc);
+    let mut pic = Picture::open(&dir.path().join("rect.gif"), &bytes);
     for expected in [[RED, RED], [BLUE, RED], [RED, BLUE], [RED, [0; 4]]] {
-        assert_eq!(pixels(&picture.next()), expected.as_flattened());
+        assert_eq!(pixels(&pic.next()), expected.as_flattened());
     }
-    picture.playback.shutdown().unwrap();
+    pic.playback.shutdown().unwrap();
 }
 
 #[test]
 fn apng_over_and_source_modes_keep_unpremultiplied_alpha_and_offsets() {
     let dir = tempfile::tempdir().unwrap();
     let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_animated(3, 1).unwrap();
-        encoder.set_frame_delay(12, 100).unwrap();
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&[255, 0, 0, 255, 255, 0, 0, 128])
-            .unwrap();
-        writer.set_frame_dimension(1, 1).unwrap();
-        writer.set_frame_position(1, 0).unwrap();
-        writer.set_blend_op(png::BlendOp::Over).unwrap();
-        writer.set_dispose_op(png::DisposeOp::Background).unwrap();
-        writer.write_image_data(&[0, 0, 255, 128]).unwrap();
-        writer.set_frame_position(0, 0).unwrap();
-        writer.set_blend_op(png::BlendOp::Source).unwrap();
-        writer.write_image_data(&[0, 255, 0, 37]).unwrap();
-        writer.finish().unwrap();
-    }
-    let mut picture = Picture::open(&dir.path().join("blend.png"), &bytes);
+    let mut enc = png::Encoder::new(&mut bytes, 2, 1);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_animated(3, 1).unwrap();
+    enc.set_frame_delay(12, 100).unwrap();
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(&[255, 0, 0, 255, 255, 0, 0, 128])
+        .unwrap();
+    w.set_frame_dimension(1, 1).unwrap();
+    w.set_frame_position(1, 0).unwrap();
+    w.set_blend_op(png::BlendOp::Over).unwrap();
+    w.set_dispose_op(png::DisposeOp::Background).unwrap();
+    w.write_image_data(&[0, 0, 255, 128]).unwrap();
+    w.set_frame_position(0, 0).unwrap();
+    w.set_blend_op(png::BlendOp::Source).unwrap();
+    w.write_image_data(&[0, 255, 0, 37]).unwrap();
+    w.finish().unwrap();
+    let mut pic = Picture::open(&dir.path().join("blend.png"), &bytes);
     for expected in [
         [RED, [0, 0, 255, 128]],
         [RED, [170, 0, 85, 192]],
         [[0, 255, 0, 37], [0; 4]],
     ] {
-        assert_eq!(pixels(&picture.next()), expected.as_flattened());
+        assert_eq!(pixels(&pic.next()), expected.as_flattened());
     }
-    picture.playback.shutdown().unwrap();
+    pic.playback.shutdown().unwrap();
 }

@@ -1,28 +1,42 @@
 use super::{
     JumpState, appearance_from_preferences,
     catalog::{
-        ControlKind, SETTINGS, SearchTarget, SettingId, advanced_count, change_for_segment,
-        change_for_stepper, change_for_toggle, scroll_slot_for, search, selected_index,
-        stepper_value, toggle_value,
+        ControlKind, QueryTerms, SETTINGS, SearchTarget, SettingId, advanced_count,
+        change_for_segment, change_for_stepper, change_for_toggle, scroll_slot_for, search,
+        selected_index, shortcut_row_matches_terms, stepper_value, toggle_value,
     },
     types::{
         AboutLink, AboutSnapshot, Category, GeneralSnapshot, GestureRow, PluginEntry,
-        PluginsSnapshot, PresetsSnapshot, SettingsState, ShortcutRow, ShortcutsSnapshot, Subpage,
+        PluginsSnapshot, PresetEntry, PresetsSnapshot, SettingsState, ShortcutConflict,
+        ShortcutRow, ShortcutsSnapshot, Subpage,
     },
+    valid_confirm_key, valid_recording_target,
 };
 use crate::ui::kit::UiSize;
 use iris_data::config::{Change, Preferences};
 
+fn make_shortcut_row(
+    id: &str,
+    zh: String,
+    en: String,
+    key: String,
+    customized: bool,
+) -> ShortcutRow {
+    ShortcutRow {
+        id: id.into(),
+        group_zh: "播放".into(),
+        group_en: "Playback".into(),
+        label_zh: zh,
+        label_en: en,
+        keys: vec![key],
+        customized,
+    }
+}
+
 fn sample_state() -> SettingsState {
     SettingsState {
-        preferences: Preferences::default(),
         persisted: true,
-        resolved_english: false,
-        notice: None,
         alternate_mono: Some("Menlo"),
-        plugin_themes: Vec::new(),
-        general: GeneralSnapshot::default(),
-        presets: PresetsSnapshot::default(),
         gestures: vec![GestureRow {
             content: "video".into(),
             slot: "wheel".into(),
@@ -32,16 +46,14 @@ fn sample_state() -> SettingsState {
             options: Vec::new(),
         }],
         shortcuts: ShortcutsSnapshot {
-            rows: vec![ShortcutRow {
-                id: "toggle_pause".into(),
-                group_zh: "播放".into(),
-                group_en: "Playback".into(),
-                label_zh: "播放或暂停".into(),
-                label_en: "Play or pause".into(),
-                keys: vec!["Space".into()],
-                customized: false,
-            }],
-            ..ShortcutsSnapshot::default()
+            rows: vec![make_shortcut_row(
+                "toggle_pause",
+                "播放或暂停".into(),
+                "Play or pause".into(),
+                "Space".into(),
+                false,
+            )],
+            ..Default::default()
         },
         plugins: PluginsSnapshot {
             available: true,
@@ -56,7 +68,7 @@ fn sample_state() -> SettingsState {
                 can_uninstall: true,
                 permissions: Vec::new(),
             }],
-            ..PluginsSnapshot::default()
+            ..Default::default()
         },
         about: AboutSnapshot {
             version: "0.0.67",
@@ -69,48 +81,58 @@ fn sample_state() -> SettingsState {
                 desc_en: "Release notes".into(),
                 url: "https://github.com/Alpenl/iris/releases".into(),
             }],
-            ..AboutSnapshot::default()
+            ..Default::default()
         },
+        ..SettingsState {
+            preferences: Preferences::default(),
+            persisted: false,
+            resolved_english: false,
+            notice: None,
+            alternate_mono: None,
+            plugin_themes: Vec::new(),
+            general: GeneralSnapshot::default(),
+            presets: PresetsSnapshot::default(),
+            gestures: Vec::new(),
+            shortcuts: ShortcutsSnapshot::default(),
+            plugins: PluginsSnapshot::default(),
+            about: AboutSnapshot::default(),
+        }
     }
+}
+
+fn has_hit(state: &SettingsState, q: &str, en: bool, f: impl Fn(&SearchTarget) -> bool) -> bool {
+    search(state, q, en).iter().any(|h| f(&h.target))
 }
 
 #[test]
 fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
-    let state = sample_state();
-
-    // Hardware decoding alias "硬解"
-    let hw = search(&state, "硬解", false);
-    assert!(hw.iter().any(|hit| matches!(
-        hit.target,
+    let s = sample_state();
+    assert!(has_hit(&s, "硬解", false, |t| matches!(
+        t,
         SearchTarget::Setting {
             id: SettingId::HardwareDecoding,
             category: Category::Playback,
             advanced: true
         }
     )));
-
-    // Tracks subtitle advanced item + breadcrumb
-    let ass = search(&state, "ASS", true);
+    let ass = search(&s, "ASS", true);
     let hit = ass
         .iter()
-        .find(|hit| {
+        .find(|h| {
             matches!(
-                hit.target,
+                h.target,
                 SearchTarget::Setting {
                     id: SettingId::AssOverride,
-                    category: Category::Tracks,
-                    advanced: true
+                    ..
                 }
             )
         })
         .expect("ass_override hit");
     assert_eq!(hit.breadcrumb, "Tracks & Audio › Advanced");
 
-    // Theme keyword & built-in names
-    for q in ["主题", "theme", "冰川", "glacier", "OLED", "Warm Paper"] {
-        let hits = search(&state, q, false);
+    for q in "主题|theme|冰川|glacier|OLED|Warm Paper".split('|') {
         assert!(
-            hits.first().is_some_and(|h| matches!(
+            search(&s, q, false).first().is_some_and(|h| matches!(
                 h.target,
                 SearchTarget::Setting {
                     id: SettingId::Theme,
@@ -121,45 +143,34 @@ fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
             "expected Theme hit first for {q:?}"
         );
     }
-
-    // Subpage search
-    assert!(search(&state, "备份", false).iter().any(|h| matches!(
-        h.target,
+    assert!(has_hit(&s, "备份", false, |t| matches!(
+        t,
         SearchTarget::Subpage {
             category: Category::General,
             subpage: Subpage::Backup
         }
     )));
-
-    // Shortcuts & Plugins & About live entries
-    assert!(
-        search(&state, "播放或暂停", false)
-            .iter()
-            .any(|h| matches!(h.target, SearchTarget::ShortcutQuery(_)))
-    );
-    assert!(search(&state, "WebDAV", false).iter().any(|h| matches!(
-        h.target,
+    assert!(has_hit(&s, "播放或暂停", false, |t| matches!(
+        t,
+        SearchTarget::ShortcutQuery(_)
+    )));
+    assert!(has_hit(&s, "WebDAV", false, |t| matches!(
+        t,
         SearchTarget::Subpage {
             category: Category::Plugins,
             subpage: Subpage::PluginDetail(_)
         }
     )));
-    assert!(
-        search(&state, "更新日志", false)
-            .iter()
-            .any(|h| matches!(h.target, SearchTarget::Category(Category::About)))
-    );
-
-    // Empty / unmatched
-    assert!(search(&state, "   ", false).is_empty());
-    assert!(search(&state, "definitely-no-such-setting-xyz", true).is_empty());
-
-    // Gesture search targets Playback -> Advanced -> Mouse & Gestures
-    assert!(
-        search(&state, "滚轮", false)
-            .iter()
-            .any(|h| matches!(h.target, SearchTarget::Gestures))
-    );
+    assert!(has_hit(&s, "更新日志", false, |t| matches!(
+        t,
+        SearchTarget::Category(Category::About)
+    )));
+    assert!(has_hit(&s, "滚轮", false, |t| matches!(
+        t,
+        SearchTarget::Gestures
+    )));
+    assert!(search(&s, "   ", false).is_empty());
+    assert!(search(&s, "definitely-no-such-setting-xyz", true).is_empty());
 }
 
 #[test]
@@ -299,54 +310,219 @@ fn appearance_projection_mirrors_preferences() {
     assert_eq!(custom_a.mono_font_name(), "JetBrains Mono");
 }
 
+#[test]
+fn multi_term_search_and_ephemeral_recorder_confirm_reconciliation() {
+    let mut state = sample_state();
+    for (q, en) in [("字幕 粗细", false), ("subtitle width", true)] {
+        assert!(search(&state, q, en).iter().any(|h| matches!(
+            h.target,
+            SearchTarget::Setting {
+                id: SettingId::SubBorder,
+                ..
+            }
+        )));
+    }
+    let mut nav = JumpState::default();
+    assert!(!valid_recording_target(
+        &state,
+        &nav,
+        "",
+        false,
+        "toggle_pause"
+    ));
+    nav.select_category(Category::Shortcuts);
+    for (q, mod_only, ok) in [
+        ("", false, true),
+        ("play space", false, true),
+        ("nonexistent", false, false),
+        ("", true, false),
+    ] {
+        assert_eq!(
+            valid_recording_target(&state, &nav, q, mod_only, "toggle_pause"),
+            ok
+        );
+    }
+    state.shortcuts.conflict = Some(ShortcutConflict {
+        target_id: "toggle_pause".into(),
+        conflict_key: "Space".into(),
+        displaced_label: "Other".into(),
+    });
+    assert!(!valid_recording_target(
+        &state,
+        &nav,
+        "",
+        false,
+        "toggle_pause"
+    ));
+
+    for (key, ok) in [
+        ("uninstall:webdav", true),
+        ("uninstall:missing", false),
+        ("shortcuts-reset-all", false),
+        ("clear-recent", false),
+    ] {
+        assert_eq!(valid_confirm_key(&state, key), ok);
+    }
+    state.shortcuts.modified_count = 2;
+    state.general.recent_count = 3;
+    state.presets.items.push(PresetEntry {
+        id: "user-1".into(),
+        label: "Custom".into(),
+        desc: String::new(),
+        active: false,
+        deletable: true,
+    });
+    for key in ["shortcuts-reset-all", "clear-recent", "preset-del:user-1"] {
+        assert!(valid_confirm_key(&state, key));
+    }
+    state.persisted = false;
+    assert!(!valid_confirm_key(&state, "clear-recent"));
+    assert!(!valid_confirm_key(&state, "prune-missing"));
+}
+
+#[test]
+fn bench_after_palette_settings_and_feedback_hotspots() {
+    use crate::ui::{
+        feedback::pixels::flatten,
+        kit::Appearance,
+        palette::catalog_bench_probe,
+        settings::preview::{build_preview_scene, rasterize_preview_pixels},
+    };
+    use std::{hint::black_box, time::Instant};
+
+    let mut big = sample_state();
+    big.shortcuts.rows = (0..10_000)
+        .map(|i| {
+            let mut r = make_shortcut_row(
+                &format!("cmd_{i}"),
+                format!("动作说明 {i}"),
+                format!("Playback action item {i}"),
+                format!("Ctrl+Shift+F{}", i % 12 + 1),
+                i % 5 == 0,
+            );
+            r.keys.push("Alt+K".into());
+            r
+        })
+        .collect();
+    big.plugins.plugins = (0..10_000)
+        .map(|i| PluginEntry {
+            id: format!("org.plugin.{i}"),
+            name: format!("Plugin Extension {i}"),
+            version: "0.0.1".into(),
+            enabled: true,
+            summary: format!(" Offline media helper {i} "),
+            status_label: None,
+            is_error: false,
+            can_uninstall: true,
+            permissions: Vec::new(),
+        })
+        .collect();
+
+    let queries = [
+        "硬解",
+        "Playback action item 9999",
+        "Plugin Extension 9999",
+        "ctrl+shift+f12",
+        "definitely-missing-xyz",
+    ];
+    let t0 = Instant::now();
+    let total_hits: usize = (0..4)
+        .flat_map(|_| queries)
+        .map(|q| search(black_box(&big), black_box(q), false).len())
+        .sum();
+    let settings_search_us = t0.elapsed().as_micros();
+    assert_eq!(total_hits, 3344);
+
+    let rows_20k: Vec<ShortcutRow> = (0..20_000)
+        .map(|i| {
+            let mut r = make_shortcut_row(
+                &format!("cmd_{i}"),
+                format!("播放动作 {i}"),
+                format!("Playback shortcut {i}"),
+                format!("Ctrl+Alt+{}", i % 9),
+                false,
+            );
+            r.keys.push("Shift+P".into());
+            r
+        })
+        .collect();
+    let t1 = Instant::now();
+    let matched_rows: usize = (0..10)
+        .map(|_| {
+            let terms = QueryTerms::parse(black_box("ctrl+alt+7"));
+            rows_20k
+                .iter()
+                .filter(|r| shortcut_row_matches_terms(r, &terms))
+                .count()
+        })
+        .sum();
+    let shortcuts_filter_us = t1.elapsed().as_micros();
+    assert_eq!(matched_rows, 22220);
+
+    let (palette_us, palette_hits) = catalog_bench_probe(Appearance::default());
+    assert_eq!(palette_hits, 708);
+
+    let tr_raw = Instant::now();
+    for _ in 0..20 {
+        black_box(rasterize_preview_pixels());
+    }
+    let preview_raw_us = tr_raw.elapsed().as_micros();
+
+    black_box(build_preview_scene());
+    let t3 = Instant::now();
+    for _ in 0..20 {
+        black_box(build_preview_scene());
+    }
+    let preview_scene_us = t3.elapsed().as_micros();
+
+    let mut template = vec![0u8; 3840 * 2160 * 4];
+    for (i, px) in template.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *px = [
+            (i & 0xff) as u8,
+            ((i >> 3) & 0xff) as u8,
+            ((i >> 6) & 0xff) as u8,
+            if i % 20 == 0 { (i % 255) as u8 } else { 255 },
+        ];
+    }
+    let mut flatten_4k_us = 0u128;
+    for _ in 0..3 {
+        let mut buf = template.clone();
+        let tf = Instant::now();
+        flatten(black_box(&mut buf));
+        flatten_4k_us += tf.elapsed().as_micros();
+        black_box(buf[0]);
+    }
+    eprintln!(
+        "AFTER_BENCH: settings_search_20kx20={settings_search_us}us (hits={total_hits}) | shortcuts_filter_20kx10={shortcuts_filter_us}us (hits={matched_rows}) | palette_20kx5={palette_us}us (hits={palette_hits}) | preview_raw_x20={preview_raw_us}us | preview_scene_x20={preview_scene_us}us | flatten_4k_x3={flatten_4k_us}us"
+    );
+}
+
 fn apply_change(prefs: &mut Preferences, change: Change) {
-    match change {
-        Change::SeekStep(v) => prefs.seek_step = v,
-        Change::ResumePlayback(v) => prefs.resume_playback = v,
-        Change::SimultaneousPlayback(v) => prefs.simultaneous_playback = v,
-        Change::RememberWindowSize(v) => prefs.remember_window_size = v,
-        Change::AlwaysOnTopMode(v) => prefs.always_on_top_mode = v,
-        Change::OpenWindowSize(v) => prefs.open_window_size = v,
-        Change::FitWindowToVideo(v) => prefs.fit_window_to_video = v,
-        Change::FramelessWindow(v) => prefs.frameless_window = v,
-        Change::FullscreenHideMs(v) => prefs.fullscreen_hide_ms = v,
-        Change::Theme(v) => prefs.theme = v,
-        Change::UiSize(v) => prefs.ui_size = v,
-        Change::Language(v) => prefs.language = v,
-        Change::UiFont(v) => prefs.ui_font = v,
-        Change::MonoFont(v) => prefs.mono_font = v,
-        Change::TimelineStyle(v) => prefs.timeline_style = v,
-        Change::TimelineVisibility(v) => prefs.timeline_visibility = v,
-        Change::EndBehavior(v) => prefs.end_behavior = v,
-        Change::HoldSpeed(v) => prefs.hold_speed = v,
-        Change::SpeedStep(v) => prefs.speed_step = v,
-        Change::SingleWindow(v) => prefs.single_window = v,
-        Change::HardwareDecoding(v) => prefs.hardware_decoding = v,
-        Change::ScreenshotFormat(v) => prefs.screenshot_format = v,
-        Change::ScreenshotSubtitles(v) => prefs.screenshot_subtitles = v,
-        Change::StartWindow(v) => prefs.start_window = v,
-        Change::MusicModeFit(v) => prefs.music_mode_fit = v,
-        Change::FineTools(v) => prefs.fine_tools = v,
-        Change::OsdPosition(v) => prefs.osd_position = v,
-        Change::FullscreenClock(v) => prefs.fullscreen_clock = v,
-        Change::ScreenshotDir(v) => prefs.screenshot_dir = v,
-        Change::ScreenshotClipboard(v) => prefs.screenshot_clipboard = v,
-        Change::PhotoDefaultView(v) => prefs.photo_default_view = v,
-        Change::PhotoDblclick(v) => prefs.photo_dblclick = v,
-        Change::PhotoFilmstrip(v) => prefs.photo_filmstrip = v,
-        Change::SubLang(v) => prefs.sub_lang = v,
-        Change::SubFont(v) => prefs.sub_font = v,
-        Change::SubBorder(v) => prefs.sub_border = v,
-        Change::SubShadow(v) => prefs.sub_shadow = v,
-        Change::SubBgOpacity(v) => prefs.sub_bg_opacity = v,
-        Change::AssOverride(v) => prefs.ass_override = v,
-        Change::AudioPitch(v) => prefs.audio_pitch = v,
-        Change::AudioPassthrough(v) => prefs.audio_passthrough = v,
-        Change::AudioGain(v) => prefs.audio_gain = v,
-        Change::DownmixNormalize(v) => prefs.downmix_normalize = v,
-        Change::DownmixLfe(v) => prefs.downmix_lfe = v,
-        Change::DownmixCenter(v) => prefs.downmix_center = v,
-        Change::DownmixSurround(v) => prefs.downmix_surround = v,
-        Change::SecondarySubPos(v) => prefs.secondary_sub_pos = v,
+    macro_rules! assign {
+        ($( $variant:ident => $field:ident ),+ $(,)?) => {
+            match change { $( Change::$variant(v) => prefs.$field = v, )+ }
+        };
+    }
+    assign! {
+        SeekStep => seek_step, ResumePlayback => resume_playback,
+        SimultaneousPlayback => simultaneous_playback, RememberWindowSize => remember_window_size,
+        AlwaysOnTopMode => always_on_top_mode, OpenWindowSize => open_window_size,
+        FitWindowToVideo => fit_window_to_video, FramelessWindow => frameless_window,
+        FullscreenHideMs => fullscreen_hide_ms, Theme => theme, UiSize => ui_size,
+        Language => language, UiFont => ui_font, MonoFont => mono_font,
+        TimelineStyle => timeline_style, TimelineVisibility => timeline_visibility,
+        EndBehavior => end_behavior, HoldSpeed => hold_speed, SpeedStep => speed_step,
+        SingleWindow => single_window, HardwareDecoding => hardware_decoding,
+        ScreenshotFormat => screenshot_format, ScreenshotSubtitles => screenshot_subtitles,
+        StartWindow => start_window, MusicModeFit => music_mode_fit, FineTools => fine_tools,
+        OsdPosition => osd_position, FullscreenClock => fullscreen_clock,
+        ScreenshotDir => screenshot_dir, ScreenshotClipboard => screenshot_clipboard,
+        PhotoDefaultView => photo_default_view, PhotoDblclick => photo_dblclick,
+        PhotoFilmstrip => photo_filmstrip, SubLang => sub_lang, SubFont => sub_font,
+        SubBorder => sub_border, SubShadow => sub_shadow, SubBgOpacity => sub_bg_opacity,
+        AssOverride => ass_override, AudioPitch => audio_pitch, AudioPassthrough => audio_passthrough,
+        AudioGain => audio_gain, DownmixNormalize => downmix_normalize, DownmixLfe => downmix_lfe,
+        DownmixCenter => downmix_center, DownmixSurround => downmix_surround,
+        SecondarySubPos => secondary_sub_pos,
     }
 }

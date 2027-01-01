@@ -93,13 +93,14 @@ impl Navigation {
         Some(&self.directory.as_ref()?.browser)
     }
 
+    fn active_directory(&self, session: u64, profile: ProfileId) -> Option<&Directory> {
+        let (dir, active) = (self.directory.as_ref()?, self.active.as_ref()?);
+        (Rc::ptr_eq(dir, active) && dir.session == session && dir.browser.profile() == profile)
+            .then_some(dir.as_ref())
+    }
+
     pub fn recovery_source(&self, session: u64, profile: ProfileId) -> Option<&SourceBrowser> {
-        let directory = self.directory.as_ref()?;
-        let active = self.active.as_ref()?;
-        (Rc::ptr_eq(directory, active)
-            && directory.session == session
-            && directory.browser.profile() == profile)
-            .then_some(&directory.browser)
+        Some(&self.active_directory(session, profile)?.browser)
     }
 
     pub fn source_path(
@@ -108,15 +109,10 @@ impl Navigation {
         profile: ProfileId,
         source_row: usize,
     ) -> Option<&Path> {
-        let directory = self.directory.as_ref()?;
-        let active = self.active.as_ref()?;
-        if !Rc::ptr_eq(directory, active)
-            || directory.session != session
-            || directory.browser.profile() != profile
-        {
-            return None;
-        }
-        directory.paths.get(source_row).map(PathBuf::as_path)
+        self.active_directory(session, profile)?
+            .paths
+            .get(source_row)
+            .map(PathBuf::as_path)
     }
 
     pub fn select_source(
@@ -395,6 +391,13 @@ mod tests {
         request
     }
 
+    fn ended() -> State {
+        State {
+            ended: true,
+            ..State::default()
+        }
+    }
+
     #[test]
     fn browsing_another_folder_does_not_rebind_the_old_queue() {
         let mut rows = Navigation::default();
@@ -414,20 +417,18 @@ mod tests {
         assert!(rows.accept(folder, &mut player).is_none());
         let next = next(&mut player);
         assert_eq!(rows.follow(&player, &next), Some(true));
-        assert_eq!(rows.row, 0);
-        assert_eq!(rows.batch.start_row(), None);
+        assert_eq!((rows.row, rows.batch.start_row()), (0, None));
         rows.row = 2;
         let manual = rows.select(&mut player).unwrap();
         assert_eq!(manual.path(), next.path());
         assert_eq!(rows.follow(&player, &manual), Some(false));
         assert_eq!(rows.batch.start_row(), Some(2));
         assert_eq!(rows.follow(&player, &next), None);
-        assert!(!player.failed(next.id()));
-        assert!(player.failed(manual.id()));
-        assert!(rows.can_select(&player));
+        assert!(
+            !player.failed(next.id()) && player.failed(manual.id()) && rows.can_select(&player)
+        );
         let retry = rows.select(&mut player).unwrap();
-        assert_ne!(retry.id(), manual.id());
-        assert_eq!(retry.path(), Path::new("a/2.jpg"));
+        assert!(retry.id() != manual.id() && retry.path() == Path::new("a/2.jpg"));
     }
 
     #[test]
@@ -439,24 +440,18 @@ mod tests {
         assert!(player.observe(first.id(), State::default()));
         let second = next(&mut player);
         assert_eq!(rows.follow(&player, &second), Some(true));
-        assert_eq!(rows.row, 2);
-        assert_eq!(rows.batch.start_row(), Some(2));
+        assert_eq!((rows.row, rows.batch.start_row()), (2, Some(2)));
         assert_eq!(rows.batch.items()[1].intent(), OpenIntent::Image);
-        assert!(!rows.can_select(&player));
-        assert!(player.failed(second.id()));
-        assert_eq!(rows.row, 2);
-        assert_eq!(player.queue_row(), Some(1));
+        assert!(!rows.can_select(&player) && player.failed(second.id()));
+        assert_eq!((rows.row, player.queue_row()), (2, Some(1)));
         let third = next(&mut player);
-        assert_eq!(rows.follow(&player, &third), Some(false));
-        assert_eq!(rows.row, 3);
-        assert_eq!(rows.follow(&player, &second), None);
-        assert_eq!(rows.row, 3);
+        assert_eq!((rows.follow(&player, &third), rows.row), (Some(false), 3));
+        assert_eq!((rows.follow(&player, &second), rows.row), (None, 3));
     }
 
     #[test]
     fn autoplay_preserves_the_directory_row_the_user_is_browsing() {
-        let mut player = Player::default();
-        let mut rows = Navigation::default();
+        let (mut player, mut rows) = (Player::default(), Navigation::default());
         let mixed = LocalBatch::route([
             LocalInput::File("first.mp4".into()),
             LocalInput::Directory {
@@ -470,64 +465,45 @@ mod tests {
         let first = rows.accept(mixed, &mut player).unwrap();
         assert_eq!(rows.follow(&player, &first), Some(false));
         assert!(player.observe(first.id(), State::default()));
-        // Browsing a listed candidate does not request it yet.
         rows.row = 2;
-        assert!(rows.can_select(&player));
-        assert!(player.observe(
-            first.id(),
-            State {
-                ended: true,
-                ..State::default()
-            }
-        ));
+        assert!(rows.can_select(&player) && player.observe(first.id(), ended()));
         let Some(QueueAction::Open(auto)) = player.advance_on_eof(first.id()) else {
             panic!("expected the next explicit file");
         };
         assert_eq!(auto.path(), Path::new("second.mp4"));
         assert_eq!(rows.follow(&player, &auto), Some(false));
-        assert_eq!(rows.batch.start_row(), Some(4));
-        assert_eq!(rows.row, 2);
+        assert_eq!((rows.batch.start_row(), rows.row), (Some(4), 2));
         let picked = rows.select(&mut player).unwrap();
         assert_eq!(picked.path(), Path::new("set/still.png"));
         assert_eq!(rows.follow(&player, &picked), Some(false));
-        assert!(!player.failed(auto.id()));
-        assert!(player.advance_on_eof(first.id()).is_none());
+        assert!(!player.failed(auto.id()) && player.advance_on_eof(first.id()).is_none());
         assert_eq!(next(&mut player).path(), Path::new("set/take.mp4"));
     }
 
     #[test]
     fn a_document_batch_remains_visible_across_eof_and_a_failed_queue_switch() {
-        let mut player = Player::default();
-        let mut rows = Navigation::default();
-        let batch = LocalBatch::route(
-            ["a.mp4", "bad.mp4", "c.mp4"].map(|path| LocalInput::File(path.into())),
-        );
+        let (mut player, mut rows) = (Player::default(), Navigation::default());
+        let batch =
+            LocalBatch::route(["a.mp4", "bad.mp4", "c.mp4"].map(|p| LocalInput::File(p.into())));
         let first = rows.accept(batch, &mut player).unwrap();
         assert_eq!(rows.follow(&player, &first), Some(false));
-        let docs = LocalBatch::route(
-            ["a.pdf", "b.pdf", "c.pdf"].map(|path| LocalInput::File(path.into())),
-        );
+        let docs =
+            LocalBatch::route(["a.pdf", "b.pdf", "c.pdf"].map(|p| LocalInput::File(p.into())));
         assert!(rows.accept(docs, &mut player).is_none());
         rows.row = 2;
-        assert!(player.observe(
-            first.id(),
-            State {
-                ended: true,
-                ..State::default()
-            }
-        ));
+        assert!(player.observe(first.id(), ended()));
         let Some(QueueAction::Open(bad)) = player.advance_on_eof(first.id()) else {
             panic!("expected auto-advance");
         };
-        assert_eq!(rows.follow(&player, &bad), Some(false));
-        assert_eq!(rows.row, 2);
-        assert!(player.failed(bad.id()));
-        assert!(!rows.can_select(&player));
+        assert_eq!((rows.follow(&player, &bad), rows.row), (Some(false), 2));
+        assert!(player.failed(bad.id()) && !rows.can_select(&player));
         assert!(player.advance_on_eof(bad.id()).is_none());
         let third = next(&mut player);
         assert_eq!(third.path(), Path::new("c.mp4"));
-        assert_eq!(rows.follow(&player, &third), Some(false));
-        assert_eq!(rows.batch.start_row(), None);
+        assert_eq!(
+            (rows.follow(&player, &third), rows.batch.start_row()),
+            (Some(false), None)
+        );
         assert_eq!(
             rows.batch.items()[rows.row].path(),
             Some(Path::new("c.pdf"))

@@ -14,17 +14,11 @@ const CHECK_GUTTER: f32 = 18.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum MenuEntry {
-    Action {
+    Item {
         id: &'static str,
         label: SharedString,
         shortcut: Option<SharedString>,
-        enabled: bool,
-    },
-    Toggle {
-        id: &'static str,
-        label: SharedString,
-        shortcut: Option<SharedString>,
-        checked: bool,
+        checked: Option<bool>,
         enabled: bool,
     },
     Separator,
@@ -32,10 +26,11 @@ pub(in crate::ui) enum MenuEntry {
 
 impl MenuEntry {
     pub(in crate::ui) fn action(id: &'static str, label: impl Into<SharedString>) -> Self {
-        Self::Action {
+        Self::Item {
             id,
             label: label.into(),
             shortcut: None,
+            checked: None,
             enabled: true,
         }
     }
@@ -45,47 +40,38 @@ impl MenuEntry {
         label: impl Into<SharedString>,
         checked: bool,
     ) -> Self {
-        Self::Toggle {
+        Self::Item {
             id,
             label: label.into(),
             shortcut: None,
-            checked,
+            checked: Some(checked),
             enabled: true,
         }
     }
 
     pub(in crate::ui) fn shortcut(mut self, hint: impl Into<SharedString>) -> Self {
-        match &mut self {
-            Self::Action { shortcut, .. } | Self::Toggle { shortcut, .. } => {
-                *shortcut = Some(hint.into());
-            }
-            Self::Separator => {}
+        if let Self::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(hint.into());
         }
         self
     }
 
     pub(in crate::ui) fn enabled(mut self, value: bool) -> Self {
-        match &mut self {
-            Self::Action { enabled, .. } | Self::Toggle { enabled, .. } => {
-                *enabled = value;
-            }
-            Self::Separator => {}
+        if let Self::Item { enabled, .. } = &mut self {
+            *enabled = value;
         }
         self
     }
 
     pub(in crate::ui) fn id(&self) -> Option<&'static str> {
         match self {
-            Self::Action { id, .. } | Self::Toggle { id, .. } => Some(id),
+            Self::Item { id, .. } => Some(id),
             Self::Separator => None,
         }
     }
 
     pub(in crate::ui) fn selectable(&self) -> bool {
-        matches!(
-            self,
-            Self::Action { enabled: true, .. } | Self::Toggle { enabled: true, .. }
-        )
+        matches!(self, Self::Item { enabled: true, .. })
     }
 }
 
@@ -148,25 +134,35 @@ pub(in crate::ui) fn move_selection(
     selected: Option<usize>,
     key: &str,
 ) -> Option<usize> {
-    let selectable: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, entry)| entry.selectable().then_some(i))
-        .collect();
-    if selectable.is_empty() {
-        return None;
-    }
+    let first = entries.iter().position(MenuEntry::selectable)?;
+    let last = entries.iter().rposition(MenuEntry::selectable)?;
     match key {
-        "home" => selectable.first().copied(),
-        "end" => selectable.last().copied(),
-        "down" => match selected.and_then(|cur| selectable.iter().position(|&i| i == cur)) {
-            Some(pos) => Some(selectable[(pos + 1) % selectable.len()]),
-            None => selectable.first().copied(),
-        },
-        "up" => match selected.and_then(|cur| selectable.iter().position(|&i| i == cur)) {
-            Some(pos) => Some(selectable[(pos + selectable.len() - 1) % selectable.len()]),
-            None => selectable.last().copied(),
-        },
+        "home" => Some(first),
+        "end" => Some(last),
+        "down" => Some(
+            selected
+                .filter(|&cur| entries.get(cur).is_some_and(MenuEntry::selectable))
+                .and_then(|cur| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .skip(cur + 1)
+                        .find_map(|(i, e)| e.selectable().then_some(i))
+                })
+                .unwrap_or(first),
+        ),
+        "up" => Some(
+            selected
+                .filter(|&cur| entries.get(cur).is_some_and(MenuEntry::selectable))
+                .and_then(|cur| {
+                    entries[..cur]
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, e)| e.selectable().then_some(i))
+                })
+                .unwrap_or(last),
+        ),
         _ => selected,
     }
 }
@@ -177,7 +173,7 @@ pub(in crate::ui) fn estimate_height(entries: &[MenuEntry], t: ThemeTokens) -> f
         .iter()
         .map(|entry| match entry {
             MenuEntry::Separator => SEPARATOR_H,
-            MenuEntry::Action { .. } | MenuEntry::Toggle { .. } => row_h,
+            MenuEntry::Item { .. } => row_h,
         })
         .sum();
     body + MENU_PAD * 2. + 2.
@@ -192,8 +188,7 @@ pub(in crate::ui) fn clamp_position(
     let clamp_axis = |pos: f32, size: f32, view: f32| {
         let safe_view = if view.is_finite() { view.max(0.) } else { 0. };
         let safe_pos = if pos.is_finite() { pos } else { margin };
-        let max_pos = (safe_view - size - margin).max(margin);
-        safe_pos.clamp(margin, max_pos)
+        safe_pos.clamp(margin, (safe_view - size - margin).max(margin))
     };
     [
         clamp_axis(origin[0], menu_size[0], viewport[0]),
@@ -213,8 +208,7 @@ pub(in crate::ui) fn render_context_menu(
     on_dismiss: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let t = a.tokens();
-    let scale = t.ui_scale.max(1.0);
-    let width = (MENU_WIDTH * scale).round();
+    let width = (MENU_WIDTH * t.ui_scale.max(1.0)).round();
     let max_h = (viewport[1] - MENU_MARGIN * 2.).max(f32::from(t.row_h) + 8.);
     let height = estimate_height(entries, t).min(max_h);
     let [left, top] = clamp_position(origin, [width, height], viewport, MENU_MARGIN);
@@ -223,39 +217,27 @@ pub(in crate::ui) fn render_context_menu(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let (entry_id, label, shortcut, checked, enabled) = match entry {
-                MenuEntry::Separator => return kit::menu_divider(t).into_any_element(),
-                MenuEntry::Action {
-                    id,
-                    label,
-                    shortcut,
-                    enabled,
-                } => (*id, label, shortcut, None, *enabled),
-                MenuEntry::Toggle {
-                    id,
-                    label,
-                    shortcut,
-                    checked,
-                    enabled,
-                } => (*id, label, shortcut, Some(*checked), *enabled),
+            let MenuEntry::Item {
+                id: entry_id,
+                label,
+                shortcut,
+                checked,
+                enabled,
+            } = entry
+            else {
+                return kit::menu_divider(t).into_any_element();
             };
+            let (entry_id, checked, enabled) = (*entry_id, *checked, *enabled);
             let active = enabled && selected == Some(index);
-            let ink = if !enabled { t.text_faint } else { t.text };
-            let on_click = on_select.clone();
-            let on_ax = on_select.clone();
-            let gutter = match checked {
-                Some(is_checked) => div()
-                    .w(px(CHECK_GUTTER - 6.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(is_checked, |el| {
-                        el.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
-                    }),
-                None => div().w(px(CHECK_GUTTER - 6.)).flex_none(),
-            };
-            div()
+            let (on_click, on_ax) = (on_select.clone(), on_select.clone());
+            let gutter = kit::hstack(0.)
+                .w(px(CHECK_GUTTER - 6.))
+                .flex_none()
+                .justify_center()
+                .when(checked == Some(true), |el| {
+                    el.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+                });
+            kit::hstack(6.)
                 .id((id, index))
                 .accessibility_id(entry_id)
                 .role(Role::MenuItem)
@@ -265,12 +247,9 @@ pub(in crate::ui) fn render_context_menu(
                 .w_full()
                 .flex_none()
                 .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
                 .rounded(t.r_sm)
                 .text_size(t.text_sm)
-                .text_color(ink)
+                .text_color(if enabled { t.text } else { t.text_faint })
                 .when(active, |el| el.bg(t.selected))
                 .when(enabled, |el| {
                     el.cursor_pointer()
@@ -291,15 +270,7 @@ pub(in crate::ui) fn render_context_menu(
                 .child(gutter)
                 .child(kit::ellipsis_text(label.clone()).flex_1().min_w_0())
                 .when_some(shortcut.clone(), |el, hint| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .font_family(a.mono())
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .whitespace_nowrap()
-                            .child(hint),
-                    )
+                    el.child(kit::menu_value(hint, t).font_family(a.mono()))
                 })
                 .into_any_element()
         })
@@ -314,7 +285,7 @@ pub(in crate::ui) fn render_context_menu(
             on_dismiss,
         ))
         .child(
-            div()
+            kit::vstack(0.)
                 .id(SharedString::from(format!("{id}-panel")))
                 .role(Role::Menu)
                 .occlude()
@@ -325,8 +296,6 @@ pub(in crate::ui) fn render_context_menu(
                 .max_h(px(max_h))
                 .overflow_y_scroll()
                 .p(px(MENU_PAD))
-                .flex()
-                .flex_col()
                 .rounded(t.r_md)
                 .bg(t.surface_raised)
                 .border_1()

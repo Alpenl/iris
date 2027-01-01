@@ -3,7 +3,7 @@
 use super::*;
 use crate::ui::sources::session::tests::{exchange_bytes, exchange_series};
 use iris_app::download::DownloadStep;
-use std::fs;
+use std::{fs, path::PathBuf};
 
 const SIZE: u64 = 3;
 const RANGE: &str = "0-2";
@@ -23,14 +23,30 @@ fn start(file: &Selection, target: &Path) -> Download {
     .unwrap()
 }
 
+type PairFixture = (
+    TcpListener,
+    Session,
+    Selection,
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    Download,
+    Download,
+);
+
+fn pair_fixture() -> PairFixture {
+    let (server, review) = listener();
+    let (session, file) = select_at(&server, review, 7, SIZE, "v1");
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("one"), dir.path().join("two"));
+    let (a, b) = (start(&file, &first), start(&file, &second));
+    (server, session, file, dir, first, second, a, b)
+}
+
 #[test]
 fn first_non_reusable_response_belongs_to_one_live_save_even_when_the_second_get_is_denied() {
     for policy in ["no-store", "private, max-age=60\r\nVary: Accept-Language"] {
-        let (server, review) = listener();
-        let (_session, file) = select_at(&server, review, 7, SIZE, "v1");
-        let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("one"), dir.path().join("two"));
-        let (mut a, mut b) = (start(&file, &first), start(&file, &second));
+        let (server, _session, file, dir, first, second, mut a, mut b) = pair_fixture();
         let body = reply(RANGE, SIZE, "abc", policy);
         let denied = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
         let (left, right) = exchange_series(
@@ -49,19 +65,14 @@ fn first_non_reusable_response_belongs_to_one_live_save_even_when_the_second_get
         assert_eq!(right, Err(DownloadError::Read(ReadError::Denied)));
         file.source.clear_cache();
         assert_eq!(fs::read(first).unwrap(), b"abc");
-        assert!(!second.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(!second.exists() && fs::read_dir(dir.path()).unwrap().count() == 1);
     }
 }
 
 #[test]
 fn cancelled_peer_never_forces_a_live_save_to_repeat_the_non_reusable_get() {
     for cancel_left in [true, false] {
-        let (server, review) = listener();
-        let (_session, file) = select_at(&server, review, 7, SIZE, "v1");
-        let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("one"), dir.path().join("two"));
-        let (mut a, mut b) = (start(&file, &first), start(&file, &second));
+        let (server, _session, _file, dir, first, second, mut a, mut b) = pair_fixture();
         let owner = if cancel_left {
             a.cancellation()
         } else {
@@ -94,11 +105,7 @@ fn cancelled_peer_never_forces_a_live_save_to_repeat_the_non_reusable_get() {
 
 #[test]
 fn a_conflicting_target_does_not_consume_the_only_response_or_replace_the_new_file() {
-    let (server, review) = listener();
-    let (_session, file) = select_at(&server, review, 7, SIZE, "v1");
-    let dir = tempfile::tempdir().unwrap();
-    let (first, second) = (dir.path().join("one"), dir.path().join("two"));
-    let (mut a, mut b) = (start(&file, &first), start(&file, &second));
+    let (server, _session, _file, dir, first, second, mut a, mut b) = pair_fixture();
     let body = reply(RANGE, SIZE, "abc", "no-store");
     let (left, right) = exchange_bytes(
         &server,
@@ -122,11 +129,7 @@ fn a_conflicting_target_does_not_consume_the_only_response_or_replace_the_new_fi
 
 #[test]
 fn an_uncacheable_outage_is_not_a_reason_to_issue_two_automatic_retries() {
-    let (server, review) = listener();
-    let (_session, file) = select_at(&server, review, 7, SIZE, "v1");
-    let dir = tempfile::tempdir().unwrap();
-    let mut a = start(&file, &dir.path().join("one"));
-    let mut b = start(&file, &dir.path().join("two"));
+    let (server, _session, _file, dir, _, _, mut a, mut b) = pair_fixture();
     let offline =
         "HTTP/1.1 503 Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n";
     let failed = Err(DownloadError::WaitingForNetwork);

@@ -1,7 +1,10 @@
 //! The same typed command and keymap supply labels, search and activation.
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
 use crate::ui::kit::Appearance;
+pub(super) use crate::ui::settings::catalog::{QueryTerm, QueryTerms};
+#[cfg(test)]
+use crate::ui::settings::catalog::{contains_ci as contains_ascii_ci, highlight_range_utf8};
 use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
 use crate::ui::windows::ReferenceMode;
 use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Group, Keymap, Scheme};
@@ -130,27 +133,20 @@ pub(super) struct Shortcuts {
 
 impl Shortcuts {
     fn text(&self) -> String {
-        match (self.keys.as_slice(), &self.held) {
-            ([], None) => String::new(),
-            ([only], None) => only.clone(),
-            ([], Some((_, text))) => text.clone(),
-            _ => {
-                let mut out = String::new();
-                for key in &self.keys {
-                    if !out.is_empty() {
-                        out.push_str(" · ");
-                    }
-                    out.push_str(key);
-                }
-                if let Some((_, text)) = &self.held {
-                    if !out.is_empty() {
-                        out.push_str(" · ");
-                    }
-                    out.push_str(text);
-                }
-                out
-            }
+        let mut parts = self
+            .keys
+            .iter()
+            .map(String::as_str)
+            .chain(self.held.iter().map(|(_, text)| text.as_str()));
+        let Some(first) = parts.next() else {
+            return String::new();
+        };
+        let mut out = String::from(first);
+        for part in parts {
+            out.push_str(" · ");
+            out.push_str(part);
         }
+        out
     }
 }
 
@@ -201,22 +197,34 @@ pub(super) fn scheme_name(scheme: Scheme) -> &'static str {
 }
 
 impl Page {
-    pub(super) fn title(self, a: Appearance) -> String {
-        match self {
-            Self::Commands => a.label("命令面板", "Command palette").into(),
-            Self::Decode => a
-                .label("解码与隔行修复", "Decoding and deinterlacing")
-                .into(),
-            Self::Color => a.label("画面调节", "Picture adjustments").into(),
-            Self::Account => a.label("账号与同步", "Account and sync").into(),
+    fn static_info(self) -> Option<(&'static str, &'static str, &'static str)> {
+        macro_rules! pages {
+            ($( $(#[$meta:meta])* $v:ident => ($zh:literal, $en:literal, $al:literal) ),+ $(,)?) => {
+                match self {
+                    $( $(#[$meta])* Self::$v => Some(($zh, $en, $al)), )+
+                    Self::Keys(_) | Self::Gesture(..) | Self::Editor(..) => None,
+                }
+            };
+        }
+        pages! {
+            Commands => ("命令面板", "Command palette", "command palette"),
+            Decode => ("解码与隔行修复", "Decoding and deinterlacing", "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 去隔行 反交错"),
+            Color => ("画面调节", "Picture adjustments", "video color colour brightness contrast saturation gamma 视频色彩 调色 亮度 对比度 饱和度 伽马"),
+            Account => ("账号与同步", "Account and sync", "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权 diagnostics usage statistics automatic error reports 本机诊断 使用统计 自动错误摘要 清空错误计数"),
             #[cfg(feature = "devtools")]
-            Self::AccountTrial => a.label("离线账号演练", "Offline account exercise").into(),
-            Self::Guide => a.label("帮助与入门", "Getting started").into(),
-            Self::Maintenance => a.label("资料导入与恢复", "Import and recovery").into(),
-            Self::Repairs => a
-                .label("检查并修复启动问题", "Check and repair startup")
-                .into(),
-            Self::Schemes => a.label("快捷键方案", "Shortcut schemes").into(),
+            AccountTrial => ("离线账号演练", "Offline account exercise", "offline account exercise 模拟账号"),
+            Guide => ("帮助与入门", "Getting started", "help getting started tutorial 引导"),
+            Maintenance => ("资料导入与恢复", "Import and recovery", "import and recovery backup back up restore repair legacy profile location folder queue favorites preferences settings 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记 资料位置 资料目录 备份偏好 备份设置 恢复偏好 恢复设置"),
+            Repairs => ("检查并修复启动问题", "Check and repair startup", "safe mode repair startup suspend plugins 安全模式 停用插件 隔离损坏偏好"),
+            Schemes => ("快捷键方案", "Shortcut schemes", "keyboard shortcuts keymap bindings import export 导入 导出"),
+        }
+    }
+
+    fn title_cow(self, a: Appearance) -> Cow<'static, str> {
+        if let Some((zh, en, _)) = self.static_info() {
+            return Cow::Borrowed(a.label(zh, en));
+        }
+        Cow::Owned(match self {
             Self::Keys(c) if a.english() => format!("{} shortcuts", content_en(c)),
             Self::Keys(c) => format!("{}快捷键", content_name(c)),
             Self::Gesture(scope, g) => {
@@ -225,203 +233,362 @@ impl Page {
             Self::Editor(c, cmd) => {
                 format!("{} · {}", content_label(c, a), a.label(cmd.zh(), cmd.en()))
             }
-        }
+            _ => unreachable!(),
+        })
     }
+
+    pub(super) fn title(self, a: Appearance) -> String {
+        self.title_cow(a).into_owned()
+    }
+}
+
+macro_rules! static_item_table {
+    ($self:expr, $a:expr; $( $(#[$meta:meta])* $pat:pat => ($zh:expr, $en:expr, $aliases:expr) ),+ $(,)?) => {
+        match $self {
+            $( $(#[$meta])* $pat => {
+                let (zh, en, aliases) = ($zh, $en, $aliases);
+                (Cow::Borrowed(zh), Cow::Borrowed($a.label(zh, en)), aliases)
+            } )+
+            Self::Page(_) | Self::Decode(_) | Self::Color(_) | Self::FolderSkip(_) | Self::Resume(_) => unreachable!(),
+        }
+    };
 }
 
 impl Item {
     fn describe(self, a: Appearance) -> (Cow<'static, str>, Cow<'static, str>, &'static str) {
-        let pick = |zh: &'static str, en: &'static str, aliases: &'static str| {
-            (Cow::Borrowed(zh), Cow::Borrowed(a.label(zh, en)), aliases)
-        };
+        let b = Cow::Borrowed;
         match self {
-            Self::Run(Command::TogglePrivacyMode) => pick(
-                "新建隐私窗口",
-                "New private window",
-                "new private window 隐私模式",
-            ),
-            Self::Run(cmd) | Self::Page(Page::Editor(_, cmd)) => pick(cmd.zh(), cmd.en(), cmd.en()),
+            Self::Page(Page::Editor(_, cmd)) => {
+                return (b(cmd.zh()), b(a.label(cmd.zh(), cmd.en())), cmd.en());
+            }
             Self::Page(page) => {
-                let zh = page.title(Appearance::default());
+                if let Some((zh, en, aliases)) = page.static_info() {
+                    return (b(zh), b(a.label(zh, en)), aliases);
+                }
+                let zh = page.title_cow(Appearance::default());
                 let name = if a.english() {
-                    page.title(a)
+                    page.title_cow(a)
                 } else {
                     zh.clone()
                 };
                 let aliases = match page {
-                    Page::Commands => "command palette",
-                    Page::Decode => {
-                        "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 去隔行 反交错"
+                    Page::Keys(Content::Audio) => {
+                        "audio shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
                     }
-                    Page::Color => {
-                        "video color colour brightness contrast saturation gamma 视频色彩 调色 亮度 对比度 饱和度 伽马"
+                    Page::Keys(Content::Video) => {
+                        "video shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
                     }
-                    Page::Account => {
-                        "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权 diagnostics usage statistics automatic error reports 本机诊断 使用统计 自动错误摘要 清空错误计数"
+                    Page::Keys(Content::Image) => {
+                        "image photo shortcuts mouse gestures pointer 鼠标 手势 侧键 中键"
                     }
-                    #[cfg(feature = "devtools")]
-                    Page::AccountTrial => "offline account exercise 模拟账号",
-                    Page::Guide => "help getting started tutorial 引导",
-                    Page::Repairs => {
-                        "safe mode repair startup suspend plugins 安全模式 停用插件 隔离损坏偏好"
-                    }
-                    Page::Maintenance => {
-                        "import and recovery backup back up restore repair legacy profile location folder queue favorites preferences settings 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记 资料位置 资料目录 备份偏好 备份设置 恢复偏好 恢复设置"
-                    }
-                    Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
-                    Page::Keys(scope) => match scope {
-                        Content::Audio => {
-                            "audio shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
-                        }
-                        Content::Image => {
-                            "image photo shortcuts mouse gestures pointer 鼠标 手势 侧键 中键"
-                        }
-                        Content::Document => "document shortcuts",
-                        Content::Video => {
-                            "video shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
-                        }
-                        Content::Idle => "idle shortcuts",
-                    },
-                    Page::Editor(_, cmd) => cmd.en(),
-                    Page::Gesture(_, gesture) => gesture.en(),
+                    Page::Keys(Content::Document) => "document shortcuts",
+                    Page::Keys(Content::Idle) => "idle shortcuts",
+                    Page::Gesture(_, g) => g.en(),
+                    _ => unreachable!(),
                 };
-                (Cow::Owned(zh), Cow::Owned(name), aliases)
+                return (zh, name, aliases);
             }
-            Self::Audio => pick(
-                "音轨与音频设置",
-                "Audio settings",
-                "audio tracks volume delay 音量 延迟",
-            ),
-            Self::Speed => pick(
-                "播放速度设置",
-                "Playback speed",
-                "playback speed pitch 倍速 音调",
-            ),
-            Self::Decode(c) => (
-                Cow::Borrowed(c.name(Appearance::default())),
-                Cow::Borrowed(c.name(a)),
-                c.keywords(),
-            ),
-            Self::Color(c) => (
-                Cow::Borrowed(c.names().0),
-                Cow::Borrowed(c.name(a)),
-                c.names().1,
-            ),
-            Self::FolderSkip(e) => (
-                Cow::Owned(e.label(false)),
-                Cow::Owned(e.label(a.english())),
-                "skip intro outro credits folder 片头 片尾 跳过 文件夹",
-            ),
-            Self::Reference(ReferenceMode::Play) => pick(
-                "新建参考窗",
-                "New reference window",
-                "new reference window compare 对比",
-            ),
-            Self::Reference(ReferenceMode::Preview) => pick(
-                "新建静音预览窗",
-                "New silent preview window",
-                "new silent preview window muted reference 参考窗",
-            ),
-            Self::LocalRecording(false) => pick(
-                "暂停本窗口的错误计数",
-                "Pause error counts in this window",
-                "pause local error counts diagnostics 本机诊断",
-            ),
-            Self::LocalRecording(true) => pick(
-                "恢复本窗口的错误计数",
-                "Resume error counts in this window",
-                "resume local error counts diagnostics 本机诊断",
-            ),
+            Self::Decode(c) => {
+                return (b(c.name(Appearance::default())), b(c.name(a)), c.keywords());
+            }
+            Self::Color(c) => return (b(c.names().0), b(c.name(a)), c.names().1),
+            Self::FolderSkip(e) => {
+                return (
+                    Cow::Owned(e.label(false)),
+                    Cow::Owned(e.label(a.english())),
+                    "skip intro outro credits folder 片头 片尾 跳过 文件夹",
+                );
+            }
+            Self::Resume(c) => {
+                return (
+                    Cow::Owned(c.label(false)),
+                    Cow::Owned(c.label(a.english())),
+                    "resume position conflict candidate playback 进度 冲突 候选",
+                );
+            }
+            _ => {}
+        }
+        static_item_table! { self, a;
+            Self::Run(Command::TogglePrivacyMode) => ("新建隐私窗口", "New private window", "new private window 隐私模式"),
+            Self::Run(cmd) => (cmd.zh(), cmd.en(), cmd.en()),
+            Self::Audio => ("音轨与音频设置", "Audio settings", "audio tracks volume delay 音量 延迟"),
+            Self::Speed => ("播放速度设置", "Playback speed", "playback speed pitch 倍速 音调"),
+            Self::Reference(ReferenceMode::Play) => ("新建参考窗", "New reference window", "new reference window compare 对比"),
+            Self::Reference(ReferenceMode::Preview) => ("新建静音预览窗", "New silent preview window", "new silent preview window muted reference 参考窗"),
+            Self::LocalRecording(false) => ("暂停本窗口的错误计数", "Pause error counts in this window", "pause local error counts diagnostics 本机诊断"),
+            Self::LocalRecording(true) => ("恢复本窗口的错误计数", "Resume error counts in this window", "resume local error counts diagnostics 本机诊断"),
             #[cfg(feature = "devtools")]
-            Self::Trial(c) => pick(c.names().0, c.names().1, c.names().1),
-            Self::Repair(_) => pick("核对修复", "Review repair", "review repair"),
-            Self::Maintenance(t) => pick(t.title(false), t.title(true), t.aliases()),
-            Self::Feedback => pick(
-                "离线反馈",
-                "Offline feedback",
-                "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
-            ),
-            Self::Plugins => pick("插件中心", "Plugin center", "plugins extensions 扩展"),
-            Self::PhotoMarks => pick(
-                "当前照片评分与色标",
-                "Current photo rating and color label",
-                "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做",
-            ),
-            Self::Resume(c) => (
-                Cow::Owned(c.label(false)),
-                Cow::Owned(c.label(a.english())),
-                "resume position conflict candidate playback 进度 冲突 候选",
-            ),
-            Self::TimeMarkers => pick(
-                "时间标记与导出",
-                "Time markers and export",
-                "time markers chapters copy export markdown ffmetadata 逐枚 章节 复制 跳转",
-            ),
-            Self::Notes => pick(
-                "笔记",
-                "Notes",
-                "notes markdown media history draft edit window dock right split preview insert time frame caption photo point link jump recover original export 作品 随手记 媒体笔记 历史 草稿 编辑 独立窗口 贴右侧 分屏 预览 插入 时间 画面 字幕 图片位置 链接 点时间跳转 找回原文 导出",
-            ),
-            Self::Sources => pick(
-                "浏览 WebDAV 来源",
-                "Browse WebDAV sources",
-                "browse webdav source",
-            ),
-            Self::Feed => pick("浏览合成信息流", "Browse sample feed", "browse sample feed"),
-            Self::Scheme(s) => pick(scheme_name(s), scheme_name(s), s.id()),
-            Self::AssignGesture(Some(act)) => pick(act.zh(), act.en(), act.en()),
-            Self::AssignGesture(None) => {
-                pick("清除此手势", "Clear this gesture", "clear reset gesture")
-            }
-            Self::Record { add: false } => {
-                pick("录制主快捷键", "Record primary shortcut", "record replace")
-            }
-            Self::Record { add: true } => {
-                pick("添加备用快捷键", "Add alternate shortcut", "record add")
-            }
-            Self::Reset => pick(
-                "恢复此项默认键位",
-                "Restore default shortcut",
-                "reset default",
-            ),
-            Self::Disable => pick(
-                "清除此项自定义与默认绑定",
-                "Clear all shortcuts for this command",
-                "disable clear",
-            ),
-            Self::Import(_) => pick("导入快捷键", "Import shortcuts", "import json"),
-            Self::Export(_) => pick("导出快捷键", "Export shortcuts", "export json"),
+            Self::Trial(c) => (c.names().0, c.names().1, c.names().1),
+            Self::Repair(_) => ("核对修复", "Review repair", "review repair"),
+            Self::Maintenance(t) => (t.title(false), t.title(true), t.aliases()),
+            Self::Feedback => ("离线反馈", "Offline feedback", "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数"),
+            Self::Plugins => ("插件中心", "Plugin center", "plugins extensions 扩展"),
+            Self::PhotoMarks => ("当前照片评分与色标", "Current photo rating and color label", "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做"),
+            Self::TimeMarkers => ("时间标记与导出", "Time markers and export", "time markers chapters copy export markdown ffmetadata 逐枚 章节 复制 跳转"),
+            Self::Notes => ("笔记", "Notes", "notes markdown media history draft edit window dock right split preview insert time frame caption photo point link jump recover original export 作品 随手记 媒体笔记 历史 草稿 编辑 独立窗口 贴右侧 分屏 预览 插入 时间 画面 字幕 图片位置 链接 点时间跳转 找回原文 导出"),
+            Self::Sources => ("浏览 WebDAV 来源", "Browse WebDAV sources", "browse webdav source"),
+            Self::Feed => ("浏览合成信息流", "Browse sample feed", "browse sample feed"),
+            Self::Scheme(s) => (scheme_name(s), scheme_name(s), s.id()),
+            Self::AssignGesture(Some(act)) => (act.zh(), act.en(), act.en()),
+            Self::AssignGesture(None) => ("清除此手势", "Clear this gesture", "clear reset gesture"),
+            Self::Record { add: false } => ("录制主快捷键", "Record primary shortcut", "record replace"),
+            Self::Record { add: true } => ("添加备用快捷键", "Add alternate shortcut", "record add"),
+            Self::Reset => ("恢复此项默认键位", "Restore default shortcut", "reset default"),
+            Self::Disable => ("清除此项自定义与默认绑定", "Clear all shortcuts for this command", "disable clear"),
+            Self::Import(_) => ("导入快捷键", "Import shortcuts", "import json"),
+            Self::Export(_) => ("导出快捷键", "Export shortcuts", "export json"),
         }
     }
 }
 
-/// Zero-heap-allocation ASCII case-insensitive substring check against a pre-lowercased needle.
-/// Copies short strings into a stack buffer and uses precompiled `make_ascii_lowercase` + `str::contains`.
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
+pub(super) fn query_terms(query: &str) -> QueryTerms {
+    QueryTerms::parse(query)
+}
+
+fn static_item_hint(
+    a: Appearance,
+    page: Page,
+    item: Item,
+    map: &Keymap,
+) -> Option<Cow<'static, str>> {
+    Some(match item {
+        Item::Page(Page::Gesture(scope, gesture)) => {
+            Cow::Borrowed(map.gesture(scope, gesture).map_or_else(
+                || a.label("未设置", "Unassigned"),
+                |action| a.label(action.zh(), action.en()),
+            ))
+        }
+        Item::AssignGesture(action) if matches!(page, Page::Gesture(scope, gesture) if map.gesture(scope, gesture) == action) => {
+            Cow::Borrowed(a.label("当前设置", "Current"))
+        }
+        Item::Scheme(scheme) if scheme == map.scheme() => {
+            Cow::Borrowed(a.label("当前方案", "Current"))
+        }
+        Item::Page(Page::Account) => {
+            Cow::Borrowed(a.label("访客 · 登录未启用", "Guest · Sign-in unavailable"))
+        }
+        Item::Page(Page::Schemes) => Cow::Borrowed(scheme_name(map.scheme())),
+        Item::Import(Some(scope)) | Item::Export(Some(scope)) => Cow::Owned(if a.english() {
+            format!("{} only", content_en(scope))
+        } else {
+            format!("仅{}", content_name(scope))
+        }),
+        Item::Maintenance(topic) => Cow::Borrowed(topic.hint(a.english())),
+        Item::Reference(ReferenceMode::Play) => Cow::Borrowed(a.label(
+            "队列独立，随主窗关闭",
+            "Separate queue, closes with this window",
+        )),
+        Item::Reference(ReferenceMode::Preview) => {
+            Cow::Borrowed(a.label("取消静音后转为参考播放", "Unmute for reference playback"))
+        }
+        _ => return None,
+    })
+}
+
+fn build_nav_held(originals: &[String], english: bool) -> Option<(Held, String)> {
+    let mut held_text = String::new();
+    for orig in originals {
+        let nav = if orig.eq_ignore_ascii_case("tab") {
+            Some("TAB")
+        } else if orig.eq_ignore_ascii_case("f6") {
+            Some("F6")
+        } else {
+            None
+        };
+        if let Some(key) = nav {
+            if !held_text.is_empty() {
+                held_text.push_str(" · ");
+            }
+            if english {
+                held_text.push_str(key);
+                held_text.push_str(" now navigates");
+            } else {
+                held_text.push_str("原 ");
+                held_text.push_str(key);
+                held_text.push_str(" 用于导航");
+            }
+        }
     }
-    let bytes = haystack.as_bytes();
-    if needle_lower.len() > bytes.len() {
-        return false;
+    (!held_text.is_empty()).then_some((Held::Navigation, held_text))
+}
+
+struct CmdCacheEntry {
+    originals: Vec<String>,
+    shortcuts: Shortcuts,
+    hint: String,
+    query_score: Option<Option<u16>>,
+}
+
+/// Per-search lazy cache of `(Command, Content)` shortcut bindings and match score.
+pub(super) struct CmdCache {
+    slots: Vec<Option<CmdCacheEntry>>,
+}
+
+impl CmdCache {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: std::iter::repeat_with(|| None)
+                .take(Command::ALL.len() * Content::ALL.len())
+                .collect(),
+        }
     }
-    if bytes.len() <= 256 {
-        let mut buf = [0_u8; 256];
-        let slice = &mut buf[..bytes.len()];
-        slice.copy_from_slice(bytes);
-        slice.make_ascii_lowercase();
-        // Lowercasing ASCII bytes preserves valid UTF-8.
-        std::str::from_utf8(slice).is_ok_and(|lower| lower.contains(needle_lower))
-    } else {
-        haystack.to_ascii_lowercase().contains(needle_lower)
+
+    #[inline]
+    fn get_mut<'a>(
+        &'a mut self,
+        map: &Keymap,
+        english: bool,
+        cmd: Command,
+        scope: Content,
+    ) -> &'a mut CmdCacheEntry {
+        let idx = (cmd as usize) * Content::ALL.len() + (scope as usize);
+        self.slots[idx].get_or_insert_with(|| {
+            let originals = map.recorded(cmd, scope);
+            let shortcuts = Shortcuts {
+                keys: map.keys(cmd, scope),
+                held: build_nav_held(&originals, english),
+            };
+            let hint = shortcuts.text();
+            CmdCacheEntry {
+                originals,
+                shortcuts,
+                hint,
+                query_score: None,
+            }
+        })
     }
 }
 
-pub(super) fn query_terms(query: &str) -> Vec<(&str, String)> {
-    query
-        .split_whitespace()
-        .map(|term| (term, term.to_ascii_lowercase()))
-        .collect()
+#[inline]
+fn base_term_score(name: &str, zh: &str, english: bool, terms: &QueryTerms) -> u16 {
+    let mut score = 0u16;
+    let _ = terms.all(|term| {
+        let best = term
+            .find_in(name)
+            .into_iter()
+            .map(|pos| (name, pos))
+            .chain(
+                english
+                    .then(|| term.find_in(zh).map(|pos| (zh, pos)))
+                    .flatten(),
+            )
+            .map(|(hay, pos)| {
+                if pos == 0 && hay.len() == term.lower().len() {
+                    400u16
+                } else if pos == 0 {
+                    250
+                } else if hay.as_bytes()[pos - 1].is_ascii_whitespace() {
+                    160
+                } else {
+                    100
+                }
+            })
+            .max()
+            .unwrap_or(40);
+        score = score.saturating_add(best);
+        true
+    });
+    score
+}
+
+fn candidate_scored_cached(
+    a: Appearance,
+    page: Page,
+    item: Item,
+    content: Content,
+    map: &Keymap,
+    terms: &QueryTerms,
+    cache: &mut CmdCache,
+) -> Option<(Candidate, u16)> {
+    let key = match item {
+        Item::Run(cmd) => Some((cmd, content)),
+        Item::Page(Page::Editor(scope, cmd)) => Some((cmd, scope)),
+        _ => None,
+    };
+    let primary_bonus = if matches!(item, Item::Run(c) if PRIMARY.contains(&c)) {
+        15u16
+    } else {
+        0u16
+    };
+
+    if let Some((cmd, scope)) = key
+        && cmd != Command::TogglePrivacyMode
+    {
+        let english = a.english();
+        let entry = cache.get_mut(map, english, cmd, scope);
+        let base = if terms.is_empty() {
+            0
+        } else {
+            (*entry.query_score.get_or_insert_with(|| {
+                let (zh, en) = (cmd.zh(), cmd.en());
+                let name = a.label(zh, en);
+                let matched = terms.all(|term| {
+                    term.matches(name)
+                        || (english && term.matches(zh))
+                        || term.matches(en)
+                        || (term.lower_is_ascii() && cmd.id().contains(term.lower()))
+                        || term.matches(&entry.hint)
+                        || entry.originals.iter().any(|o| term.matches(o))
+                });
+                matched.then(|| base_term_score(name, zh, english, terms))
+            }))?
+        };
+        return Some((
+            Candidate {
+                item,
+                name: a.label(cmd.zh(), cmd.en()).to_owned(),
+                hint: entry.hint.clone(),
+                shortcuts: entry.shortcuts.clone(),
+            },
+            base.saturating_add(primary_bonus),
+        ));
+    }
+
+    let (zh, name, aliases) = item.describe(a);
+    let non_cmd_hint = key
+        .is_none()
+        .then(|| static_item_hint(a, page, item, map))
+        .flatten();
+    let score = if terms.is_empty() {
+        0
+    } else {
+        let matched = terms.all(|term| {
+            term.matches(&name)
+                || (a.english() && term.matches(&zh))
+                || term.matches(aliases)
+                || non_cmd_hint.as_deref().is_some_and(|h| term.matches(h))
+                || key.is_some_and(|(cmd, scope)| {
+                    (term.lower_is_ascii() && cmd.id().contains(term.lower())) || {
+                        let entry = cache.get_mut(map, a.english(), cmd, scope);
+                        term.matches(&entry.hint) || entry.originals.iter().any(|o| term.matches(o))
+                    }
+                })
+        });
+        if !matched {
+            return None;
+        }
+        base_term_score(&name, &zh, a.english(), terms).saturating_add(primary_bonus)
+    };
+
+    let (hint, shortcuts) = match key {
+        Some((cmd, scope)) => {
+            let entry = cache.get_mut(map, a.english(), cmd, scope);
+            (entry.hint.clone(), entry.shortcuts.clone())
+        }
+        None => (
+            non_cmd_hint.map_or_else(String::new, Cow::into_owned),
+            Shortcuts::default(),
+        ),
+    };
+    Some((
+        Candidate {
+            item,
+            name: name.into_owned(),
+            hint,
+            shortcuts,
+        },
+        score,
+    ))
 }
 
 pub(super) fn candidate(
@@ -430,101 +597,10 @@ pub(super) fn candidate(
     item: Item,
     content: Content,
     map: &Keymap,
-    terms: &[(&str, String)],
+    terms: &QueryTerms,
 ) -> Option<Candidate> {
-    let (zh, name, aliases) = item.describe(a);
-    let key = match item {
-        Item::Run(cmd) => Some((cmd, content)),
-        Item::Page(Page::Editor(scope, cmd)) => Some((cmd, scope)),
-        _ => None,
-    };
-    let mut originals = Vec::new();
-    let mut shortcuts = Shortcuts::default();
-    let hint = match (key, item) {
-        (Some((cmd, scope)), _) => {
-            originals = map.recorded(cmd, scope);
-            // These migrated keys are now navigation. Never advertise them
-            // as an effective shortcut for the command they used to invoke.
-            let mut held_text = String::new();
-            for orig in &originals {
-                let nav = if orig.eq_ignore_ascii_case("tab") {
-                    Some("TAB")
-                } else if orig.eq_ignore_ascii_case("f6") {
-                    Some("F6")
-                } else {
-                    None
-                };
-                if let Some(key) = nav {
-                    if !held_text.is_empty() {
-                        held_text.push_str(" · ");
-                    }
-                    if a.english() {
-                        held_text.push_str(key);
-                        held_text.push_str(" now navigates");
-                    } else {
-                        held_text.push_str("原 ");
-                        held_text.push_str(key);
-                        held_text.push_str(" 用于导航");
-                    }
-                }
-            }
-            shortcuts = Shortcuts {
-                keys: map.keys(cmd, scope),
-                held: (!held_text.is_empty()).then_some((Held::Navigation, held_text)),
-            };
-            shortcuts.text()
-        }
-        (_, Item::Page(Page::Gesture(scope, gesture))) => map
-            .gesture(scope, gesture)
-            .map_or_else(
-                || a.label("未设置", "Unassigned"),
-                |action| a.label(action.zh(), action.en()),
-            )
-            .into(),
-        (_, Item::AssignGesture(action)) if matches!(page, Page::Gesture(scope, gesture) if map.gesture(scope, gesture) == action) => {
-            a.label("当前设置", "Current").into()
-        }
-        (_, Item::Scheme(scheme)) if scheme == map.scheme() => {
-            a.label("当前方案", "Current").into()
-        }
-        (_, Item::Page(Page::Account)) => a
-            .label("访客 · 登录未启用", "Guest · Sign-in unavailable")
-            .into(),
-        (_, Item::Page(Page::Schemes)) => scheme_name(map.scheme()).into(),
-        (_, Item::Import(Some(scope)) | Item::Export(Some(scope))) => {
-            if a.english() {
-                format!("{} only", content_en(scope))
-            } else {
-                format!("仅{}", content_name(scope))
-            }
-        }
-        (_, Item::Maintenance(topic)) => topic.hint(a.english()).into(),
-        (_, Item::Reference(ReferenceMode::Play)) => a
-            .label(
-                "队列独立，随主窗关闭",
-                "Separate queue, closes with this window",
-            )
-            .into(),
-        (_, Item::Reference(ReferenceMode::Preview)) => a
-            .label("取消静音后转为参考播放", "Unmute for reference playback")
-            .into(),
-        _ => String::new(),
-    };
-    let matches = terms.is_empty()
-        || terms.iter().all(|(raw, lower)| {
-            contains_ascii_ci(&name, lower)
-                || (a.english() && contains_ascii_ci(&zh, lower))
-                || contains_ascii_ci(aliases, lower)
-                || contains_ascii_ci(&hint, lower)
-                || originals.iter().any(|o| contains_ascii_ci(o, lower))
-                || key.is_some_and(|(cmd, _)| cmd.matches(raw))
-        });
-    matches.then(|| Candidate {
-        item,
-        name: name.into_owned(),
-        hint,
-        shortcuts,
-    })
+    let mut cache = CmdCache::new();
+    candidate_scored_cached(a, page, item, content, map, terms, &mut cache).map(|(c, _)| c)
 }
 
 /// Stored extension bindings are not active shortcuts until this exact
@@ -564,15 +640,14 @@ pub(super) fn extension_shortcuts(
     }
 }
 
-/// Commands in the order of their groups, so that each heading appears once.
-fn grouped(keep: impl Fn(Command) -> bool) -> Vec<Command> {
-    let mut commands: Vec<_> = Command::ALL
-        .iter()
-        .copied()
-        .filter(|cmd| keep(*cmd))
-        .collect();
-    commands.sort_by_key(|cmd| cmd.group() as u8);
-    commands
+/// Commands pre-ordered once by their groups so each heading appears once with zero per-call sort.
+fn commands_by_group() -> &'static [Command] {
+    static ORDERED: OnceLock<Vec<Command>> = OnceLock::new();
+    ORDERED.get_or_init(|| {
+        let mut commands = Command::ALL.to_vec();
+        commands.sort_by_key(|cmd| cmd.group() as u8);
+        commands
+    })
 }
 
 /// The heading a row belongs under while nothing is being searched for.
@@ -612,7 +687,7 @@ pub(super) fn results(
     available: impl Fn(Command) -> bool,
 ) -> Vec<Candidate> {
     use Command::{OpenFile, OpenFolder, OpenPalette, OpenSettings};
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(64);
     if menu.repair && matches!(page, Page::Commands | Page::Maintenance) {
         items.push(Item::Page(Page::Repairs));
     }
@@ -637,9 +712,13 @@ pub(super) fn results(
                 Item::Sources,
                 Item::Feed,
             ]);
-            let rest =
-                grouped(|cmd| !PRIMARY.contains(&cmd) && cmd != OpenPalette && available(cmd));
-            items.extend(rest.into_iter().map(Item::Run));
+            items.extend(
+                commands_by_group()
+                    .iter()
+                    .copied()
+                    .filter(|&cmd| !PRIMARY.contains(&cmd) && cmd != OpenPalette && available(cmd))
+                    .map(Item::Run),
+            );
             if available(Command::TogglePause) {
                 items.extend([Item::Speed, Item::Audio]);
                 if content == Content::Video {
@@ -677,8 +756,6 @@ pub(super) fn results(
                 }
             }
             if menu.normal {
-                // Existing local permission controls and the anonymous
-                // address review. Opening either page never signs in.
                 items.extend([Item::Plugins, Item::Sources]);
             }
             if let Some(recording) = menu.local_recording {
@@ -713,10 +790,11 @@ pub(super) fn results(
                     .filter(|gesture| !gesture.choices(scope).is_empty())
                     .map(|gesture| Item::Page(Page::Gesture(scope, gesture))),
             );
-            let commands = grouped(|cmd| cmd.applies(scope) && !cmd.awaits_extension());
             items.extend(
-                commands
-                    .into_iter()
+                commands_by_group()
+                    .iter()
+                    .copied()
+                    .filter(|cmd| cmd.applies(scope) && !cmd.awaits_extension())
                     .map(|cmd| Item::Page(Page::Editor(scope, cmd))),
             );
         }
@@ -740,11 +818,80 @@ pub(super) fn results(
         ]),
     }
     let terms = query_terms(query);
-    items
+    let mut cache = CmdCache::new();
+    let iter = items
         .into_iter()
         .filter(|item| menu.permits(*item))
-        .filter_map(|item| candidate(menu.appearance, page, item, content, map, &terms))
-        .collect()
+        .filter_map(|item| {
+            candidate_scored_cached(
+                menu.appearance,
+                page,
+                item,
+                content,
+                map,
+                &terms,
+                &mut cache,
+            )
+        });
+    if terms.is_empty() {
+        return iter.map(|(c, _)| c).collect();
+    }
+    let mut scored: Vec<(Candidate, u16)> = iter.collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
+    scored.into_iter().map(|(c, _)| c).collect()
+}
+
+#[cfg(test)]
+pub(super) fn bench_probe_after(a: Appearance) -> (u128, usize) {
+    use std::{hint::black_box, time::Instant};
+    let map = Keymap::default();
+    let extras = [
+        Item::Notes,
+        Item::Plugins,
+        Item::Feedback,
+        Item::TimeMarkers,
+        Item::PhotoMarks,
+        Item::Page(Page::Decode),
+        Item::Page(Page::Color),
+        Item::Page(Page::Account),
+        Item::Page(Page::Maintenance),
+        Item::Page(Page::Schemes),
+    ];
+    let pool: Vec<Item> = Command::ALL
+        .iter()
+        .copied()
+        .map(Item::Run)
+        .chain(extras)
+        .cycle()
+        .take(20_000)
+        .collect();
+    let t0 = Instant::now();
+    let mut hits = 0usize;
+    for q in [
+        "点时间跳转 export",
+        "打开 FILE",
+        "tab 目录",
+        "硬件 解码",
+        "missing_command_xyz",
+    ] {
+        let mut cache = CmdCache::new();
+        let terms = query_terms(black_box(q));
+        for &item in &pool {
+            hits += usize::from(
+                candidate_scored_cached(
+                    a,
+                    Page::Commands,
+                    black_box(item),
+                    Content::Video,
+                    &map,
+                    &terms,
+                    &mut cache,
+                )
+                .is_some(),
+            );
+        }
+    }
+    (t0.elapsed().as_micros(), hits)
 }
 
 #[cfg(test)]
@@ -759,8 +906,29 @@ mod tests {
         }
     }
 
+    fn blocked_menus(base: Menu) -> [Menu; 3] {
+        [
+            Menu {
+                normal: false,
+                ..base
+            },
+            Menu {
+                profile: false,
+                ..base
+            },
+            Menu {
+                reference: Some(ReferenceMode::Preview),
+                ..base
+            },
+        ]
+    }
+
     fn rows_none(menu: Menu, page: Page, content: Content, q: &str) -> Vec<Candidate> {
         results(menu, page, content, &Keymap::default(), q, |_| false)
+    }
+
+    fn rows_all(menu: Menu, page: Page, content: Content, map: &Keymap, q: &str) -> Vec<Candidate> {
+        results(menu, page, content, map, q, |_| true)
     }
 
     fn items_of(rows: &[Candidate]) -> Vec<Item> {
@@ -829,20 +997,7 @@ mod tests {
         assert!(shown(menu, Content::Image, true, "photo color"));
         assert!(!shown(menu, Content::Image, false, ""));
         assert!(!shown(menu, Content::Video, true, ""));
-        for blocked in [
-            Menu {
-                normal: false,
-                ..menu
-            },
-            Menu {
-                profile: false,
-                ..menu
-            },
-            Menu {
-                reference: Some(ReferenceMode::Preview),
-                ..menu
-            },
-        ] {
+        for blocked in blocked_menus(menu) {
             assert!(!shown(blocked, Content::Image, true, ""));
         }
     }
@@ -861,20 +1016,7 @@ mod tests {
         for other in [Content::Image, Content::Idle] {
             assert!(!offered(menu, other, ""));
         }
-        for blocked in [
-            Menu {
-                normal: false,
-                ..menu
-            },
-            Menu {
-                profile: false,
-                ..menu
-            },
-            Menu {
-                reference: Some(ReferenceMode::Preview),
-                ..menu
-            },
-        ] {
+        for blocked in blocked_menus(menu) {
             assert!(!blocked.permits(Item::TimeMarkers));
             assert!(!offered(blocked, Content::Video, ""));
         }
@@ -889,13 +1031,8 @@ mod tests {
                     profile,
                     ..Menu::default()
                 };
-                for query in [
-                    "媒体笔记 导出",
-                    "notes export",
-                    "草稿",
-                    "点时间跳转",
-                    "dock right",
-                ] {
+                for query in "媒体笔记 导出|notes export|草稿|点时间跳转|dock right".split('|')
+                {
                     let rows = rows_none(menu, Page::Commands, Content::Idle, query);
                     assert_eq!(
                         rows.iter().filter(|row| row.item == Item::Notes).count(),
@@ -910,13 +1047,12 @@ mod tests {
     fn bilingual_search_matches_every_term_and_preserves_displaced_bindings() {
         let mut map = Keymap::default();
         let find = |map: &Keymap, q: &str| {
-            items_of(&results(
+            items_of(&rows_all(
                 Menu::default(),
                 Page::Commands,
                 Content::Video,
                 map,
                 q,
-                |_| true,
             ))
         };
         assert!(find(&map, "打开 FILE").contains(&Item::Run(Command::OpenFile)));
@@ -954,12 +1090,12 @@ mod tests {
                 idle,
             ))
         };
-        assert!(!entries(Page::Commands).contains(&Item::Speed));
-        assert!(!entries(Page::Commands).contains(&Item::Audio));
+        for absent in [Item::Speed, Item::Audio, Item::Run(Command::NextHighlight)] {
+            assert!(!entries(Page::Commands).contains(&absent));
+        }
         assert!(entries(Page::Commands).contains(&Item::Page(Page::Guide)));
         assert!(entries(Page::Guide).contains(&Item::Feedback));
         assert!(entries(Page::Guide).contains(&Item::Run(Command::OpenFolder)));
-        assert!(!entries(Page::Commands).contains(&Item::Run(Command::NextHighlight)));
     }
 
     #[cfg(feature = "devtools")]
@@ -976,28 +1112,16 @@ mod tests {
                 .any(|row| row.item == entry)
         };
         assert!(visible(active));
-        for blocked in [
+        for blocked in blocked_menus(active).into_iter().chain([
             Menu {
                 trial: false,
-                ..active
-            },
-            Menu {
-                normal: false,
-                ..active
-            },
-            Menu {
-                profile: false,
-                ..active
-            },
-            Menu {
-                reference: Some(ReferenceMode::Preview),
                 ..active
             },
             Menu {
                 reference: Some(ReferenceMode::Play),
                 ..active
             },
-        ] {
+        ]) {
             assert!(!visible(blocked));
             assert!(!blocked.permits(entry));
             for choice in crate::ui::account::trial::Choice::ALL {
@@ -1065,13 +1189,12 @@ mod tests {
             assert!(account.hint.contains("登录未启用"));
         }
         for profile in [false, true] {
-            let rows = results(
+            let rows = rows_all(
                 Menu { profile, ..menu },
                 Page::Account,
                 Content::Idle,
                 &map,
                 "",
-                |_| true,
             );
             assert_eq!(
                 items_of(&rows),
@@ -1084,7 +1207,7 @@ mod tests {
                 ]
             );
         }
-        let restricted = results(
+        let restricted = rows_all(
             Menu {
                 normal: false,
                 profile: true,
@@ -1094,7 +1217,6 @@ mod tests {
             Content::Idle,
             &map,
             "",
-            |_| true,
         );
         assert!(restricted.iter().all(|row| matches!(
             row.item,
@@ -1119,11 +1241,9 @@ mod tests {
             "中键 middle",
             |_| false,
         );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].item, Item::Page(page));
+        assert_eq!(items_of(&rows), [Item::Page(page)]);
         let actions = results(menu, page, Content::Idle, &map, "mute", |_| false);
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].item, choose);
+        assert_eq!(items_of(&actions), [choose]);
         map.confirm(
             map.edit_gesture(Content::Video, Gesture::Middle, Some(GestureAction::Mute))
                 .unwrap(),
@@ -1156,14 +1276,7 @@ mod tests {
     #[test]
     fn settings_expose_real_schemes_and_independent_content_scopes() {
         let map = Keymap::default();
-        let schemes = results(
-            Menu::default(),
-            Page::Schemes,
-            Content::Video,
-            &map,
-            "",
-            |_| true,
-        );
+        let schemes = rows_all(Menu::default(), Page::Schemes, Content::Video, &map, "");
         for scheme in Scheme::ALL {
             assert!(schemes.iter().any(|row| row.item == Item::Scheme(scheme)));
         }
@@ -1192,13 +1305,12 @@ mod tests {
                     .any(|row| row.item == Item::Page(Page::Keys(scope)))
             );
         }
-        let directory = results(
+        let directory = rows_all(
             Menu::default(),
             Page::Commands,
             Content::Idle,
             &map,
             "tab 目录",
-            |_| true,
         );
         assert_eq!(directory.len(), 1);
         assert_eq!(directory[0].name, Command::ToggleDirectory.zh());
@@ -1214,7 +1326,7 @@ mod tests {
             .chain(Content::ALL.map(Page::Keys))
         {
             for content in Content::ALL {
-                let mut runs: Vec<_> = results(menu, page, content, &map, "", |_| true)
+                let mut runs: Vec<_> = rows_all(menu, page, content, &map, "")
                     .iter()
                     .map(|row| section(page, row.item, menu.appearance))
                     .collect();
@@ -1284,10 +1396,48 @@ mod tests {
     fn ascii_ci_matcher_handles_cjk_mixed_case_and_long_haystacks() {
         assert!(contains_ascii_ci("打开 File", "file"));
         assert!(contains_ascii_ci("打开 File", "打开"));
+        assert!(contains_ascii_ci("İSTANBUL", "İ"));
+        assert!(contains_ascii_ci("İstanbul", "i") && contains_ascii_ci("Wİ", "wi"));
+        assert!(contains_ascii_ci("KELVIN", "kelvin"));
         assert!(!contains_ascii_ci("打开", "file"));
         assert!(contains_ascii_ci("abc", ""));
         let long = format!("{}TargetWord{}", "x".repeat(300), "y".repeat(20));
         assert!(contains_ascii_ci(&long, "targetword"));
         assert!(!contains_ascii_ci(&long, "missing"));
+    }
+
+    #[test]
+    fn utf8_multibyte_highlight_and_ranking_never_slice_mid_codepoint() {
+        // Emoji (4B) + CJK (3B) + Turkish dotted İ (2B -> 3B lowercased) + Latin-1 Ü (2B).
+        for (haystack, needle, expected) in [
+            ("🎬 播放 File 窗口", "file", Some("File")),
+            ("🎬 播放 File 窗口", "窗口", Some("窗口")),
+            ("Über Stream", "über", Some("Über")),
+            ("İris的视频播放器", "视频", Some("视频")),
+        ] {
+            let range = highlight_range_utf8(haystack, needle).expect("matched range");
+            assert!(haystack.is_char_boundary(range.start));
+            assert!(haystack.is_char_boundary(range.end));
+            assert_eq!(Some(&haystack[range]), expected);
+        }
+        // Relevance ranking puts exact/prefix title matches ahead of deep alias matches.
+        let en = Menu {
+            appearance: Appearance::default().with_english(true),
+            normal: true,
+            profile: true,
+            ..Menu::default()
+        };
+        let ranked = results(
+            en,
+            Page::Commands,
+            Content::Video,
+            &Keymap::default(),
+            "open file",
+            |_| true,
+        );
+        assert_eq!(
+            ranked.first().map(|c| c.item),
+            Some(Item::Run(Command::OpenFile))
+        );
     }
 }

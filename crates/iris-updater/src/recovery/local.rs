@@ -77,13 +77,27 @@ fn parse_hex_digest(hex: &str) -> Result<Digest> {
 
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    {
-        File::open(path)?.sync_all()?;
-    }
+    File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
-    {
-        let _ = path;
+    let _ = path;
+    Ok(())
+}
+
+fn write_zip_entries(
+    dest: &Path,
+    method: zip::CompressionMethod,
+    entries: &[(&str, &[u8])],
+) -> Result<()> {
+    let mut zip = zip::ZipWriter::new(create_new_regular_file(dest)?);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+    for (name, body) in entries {
+        zip.start_file(*name, opts)
+            .map_err(|_| Failure::DamagedPackage)?;
+        zip.write_all(body)?;
     }
+    zip.finish()
+        .map_err(|_| Failure::DamagedPackage)?
+        .sync_all()?;
     Ok(())
 }
 
@@ -286,26 +300,54 @@ impl LocalLauncher {
     pub fn control_dir(&self) -> PathBuf {
         self.control.clone()
     }
-
     pub fn staging_dir(&self) -> &Path {
         &self.staging
     }
-
     pub fn program_slot(&self, sequence: u64) -> PathBuf {
         self.programs.join(format!("slot-{sequence}"))
     }
-
     pub fn profile_generation(&self, profile: u64, generation: u64) -> PathBuf {
-        self.profiles
-            .join(format!("p{profile}"))
-            .join(format!("g{generation}"))
+        self.profiles.join(format!("p{profile}/g{generation}"))
+    }
+    pub fn register_package(&mut self, url: impl Into<String>, path: PathBuf) {
+        self.packages.insert(url.into(), path);
+    }
+    pub fn revoke_program(&mut self, tree: Digest) {
+        self.revoked_programs.insert(tree);
+    }
+    pub fn set_trust_denied(&mut self, denied: bool) {
+        self.trust_denied = denied;
+    }
+    pub fn approve_repair_source(&mut self, protected: Pair) {
+        if !self.approved_repair_sources.contains(&protected) {
+            self.approved_repair_sources.push(protected);
+        }
+    }
+    pub fn set_platform_failure(&mut self, failure: Option<Failure>) {
+        self.platform_failure = failure;
+    }
+    pub fn set_probe_failure(&mut self, failure: Option<Failure>) {
+        self.probe_failure = failure;
+    }
+    pub fn fail_optional_extension_once(&mut self) {
+        self.fail_extension_once = true;
+    }
+    pub fn extension_disabled(&self) -> bool {
+        self.extension_disabled
+    }
+    pub fn requests(&self) -> &[String] {
+        &self.requests
+    }
+    pub fn clear_requests(&mut self) {
+        self.requests.clear();
     }
 
     /// Measure the recursive regular-file canonical SHA-256 of a program directory.
     pub fn measure_program_tree(dir: &Path) -> Result<Digest> {
         checked_root(dir)?;
-        let hex = compute_dir_canonical_tree_sha256(dir).map_err(|_| Failure::DamagedPackage)?;
-        parse_hex_digest(&hex)
+        parse_hex_digest(
+            &compute_dir_canonical_tree_sha256(dir).map_err(|_| Failure::DamagedPackage)?,
+        )
     }
 
     /// Populate a clean immutable program slot on disk and return its measured `Program`.
@@ -343,9 +385,8 @@ impl LocalLauncher {
         if gen_dir.exists() {
             return Err(Failure::Replay);
         }
-        fs::create_dir(&gen_dir)?;
         let work_dir = gen_dir.join("work");
-        fs::create_dir(&work_dir)?;
+        fs::create_dir_all(&work_dir)?;
         write_regular_files(&work_dir, work_files, Failure::BadProfile)?;
         write_format_file(&gen_dir, format)?;
         sync_dir(&gen_dir)?;
@@ -358,28 +399,17 @@ impl LocalLauncher {
 
     /// Create a regular ZIP archive rooted at `app/` for full-package staging.
     pub fn build_full_zip(dest: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-        let file = create_new_regular_file(dest)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let mut owned = Vec::with_capacity(files.len());
         for (raw_rel, body) in files {
             let rel = validate_relative_zip_path(raw_rel).map_err(|_| Failure::DamagedPackage)?;
-            let mut parts = vec![PACKAGE_ROOT_DIR.to_owned()];
+            let mut parts = vec![PACKAGE_ROOT_DIR];
             for comp in rel.components() {
-                parts.push(
-                    comp.as_os_str()
-                        .to_str()
-                        .ok_or(Failure::DamagedPackage)?
-                        .to_owned(),
-                );
+                parts.push(comp.as_os_str().to_str().ok_or(Failure::DamagedPackage)?);
             }
-            zip.start_file(parts.join("/"), options)
-                .map_err(|_| Failure::DamagedPackage)?;
-            zip.write_all(body)?;
+            owned.push((parts.join("/"), *body));
         }
-        let finished = zip.finish().map_err(|_| Failure::DamagedPackage)?;
-        finished.sync_all()?;
-        Ok(())
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        write_zip_entries(dest, zip::CompressionMethod::Deflated, &refs)
     }
 
     /// Measure a regular package file on disk and construct its verified `Package` descriptor.
@@ -389,55 +419,12 @@ impl LocalLauncher {
         }
         let mut file = fs_util::open_regular_file(path)?.ok_or(Failure::DamagedPackage)?;
         let size = file.metadata()?.len();
-        let (_, digest) = super::packages::hash_file(&mut file, size, || Ok(()))?;
+        let (_, sha256) = super::packages::hash_file(&mut file, size, || Ok(()))?;
         Ok(Package {
             url: url.into(),
             size,
-            sha256: digest,
+            sha256,
         })
-    }
-
-    /// Bind an approved package URL to a local regular file (never derives paths from URLs).
-    pub fn register_package(&mut self, url: impl Into<String>, path: PathBuf) {
-        self.packages.insert(url.into(), path);
-    }
-
-    pub fn revoke_program(&mut self, tree: Digest) {
-        self.revoked_programs.insert(tree);
-    }
-
-    pub fn set_trust_denied(&mut self, denied: bool) {
-        self.trust_denied = denied;
-    }
-
-    pub fn approve_repair_source(&mut self, protected: Pair) {
-        if !self.approved_repair_sources.contains(&protected) {
-            self.approved_repair_sources.push(protected);
-        }
-    }
-
-    pub fn set_platform_failure(&mut self, failure: Option<Failure>) {
-        self.platform_failure = failure;
-    }
-
-    pub fn set_probe_failure(&mut self, failure: Option<Failure>) {
-        self.probe_failure = failure;
-    }
-
-    pub fn fail_optional_extension_once(&mut self) {
-        self.fail_extension_once = true;
-    }
-
-    pub fn extension_disabled(&self) -> bool {
-        self.extension_disabled
-    }
-
-    pub fn requests(&self) -> &[String] {
-        &self.requests
-    }
-
-    pub fn clear_requests(&mut self) {
-        self.requests.clear();
     }
 
     fn next_work_label(&mut self, prefix: &str, id: u64) -> String {
@@ -585,16 +572,15 @@ impl Artifacts for LocalLauncher {
                     let df = fs_util::open_regular_file(&staged_delta)?
                         .ok_or(Failure::DamagedPackage)?;
                     let mut z = zip::ZipArchive::new(df).map_err(|_| Failure::DamagedPackage)?;
-                    let manifest_entry = z
-                        .by_name("delta-manifest.json")
-                        .map_err(|_| Failure::DamagedPackage)?;
-                    if manifest_entry.size() > DELTA_MANIFEST_LIMIT as u64 {
-                        return Err(Failure::DamagedPackage);
-                    }
-                    let mut raw = Vec::new();
-                    manifest_entry
-                        .take(DELTA_MANIFEST_LIMIT as u64 + 1)
-                        .read_to_end(&mut raw)?;
+                    let mut buf = [0u8; 64 * 1024];
+                    let raw = crate::delta::read_zip_entry_bounded(
+                        &mut z,
+                        "delta-manifest.json",
+                        DELTA_MANIFEST_LIMIT as u64,
+                        &mut buf,
+                        &CancelToken::new(),
+                    )
+                    .map_err(|_| Failure::DamagedPackage)?;
                     let doc: DeltaManifestDoc = bounded_json::decode(&raw, DELTA_MANIFEST_LIMIT)
                         .map_err(|_| Failure::DamagedPackage)?;
                     if doc.schema != DELTA_MANIFEST_SCHEMA || doc.root_dir != PACKAGE_ROOT_DIR {
@@ -747,55 +733,23 @@ mod tests {
     use super::*;
     use crate::delta::{DeltaEntry, compute_canonical_tree_sha256};
     use crate::recovery::Coordinator;
-    use crate::recovery::engine::{Delta, Mode, Pending, Policy, Readiness, Request, Startup};
+    use crate::recovery::engine::{Delta, Mode, Pending, Policy, Request, Startup};
     use crate::recovery::journal::Journal;
-    use crate::recovery::packages::{Feed, Release, Signed, Target, sha256};
+    use crate::recovery::packages::{Feed, Release, Signed, sha256};
     use crate::recovery::status::{self, Phase};
     use crate::tests::{public_key, sign_manifest};
     use ring::signature::Ed25519KeyPair;
     use tempfile::TempDir;
 
     const FEED_URL: &str = "https://github.com/fixture/next/releases/download/next-v1/feed.json";
-    const READY: Readiness = Readiness {
-        confirmed: true,
-        playback_stopped: true,
-        drafts_saved: true,
-        jobs_resolved: true,
-    };
-
-    fn host_target() -> Target {
-        let (platform, arch, install_type) = if cfg!(windows) {
-            ("windows", "x86_64", "windows-zip")
-        } else if cfg!(target_os = "linux") {
-            ("linux", "x86_64", "linux-appimage")
-        } else if cfg!(target_arch = "x86_64") {
-            ("macos", "x86_64", "macos-app")
-        } else {
-            ("macos", "arm64", "macos-app")
-        };
-        Target {
-            app_id: "io.github.alpenl.iris-next.dev".into(),
-            channel: "dev".into(),
-            platform: platform.into(),
-            arch: arch.into(),
-            install_type: install_type.into(),
-            repository: "fixture/next".into(),
-        }
-    }
+    use crate::recovery::{TEST_READY as READY, test_host_target as host_target};
 
     fn file_package(url: &str, path: &Path) -> Package {
         LocalLauncher::file_package(url, path).unwrap()
     }
 
     fn write_stored_zip(dest: &Path, entries: &[(&str, &[u8])]) {
-        let mut zip = zip::ZipWriter::new(create_new_regular_file(dest).unwrap());
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, body) in entries {
-            zip.start_file(*name, stored).unwrap();
-            zip.write_all(body).unwrap();
-        }
-        zip.finish().unwrap().sync_all().unwrap();
+        write_zip_entries(dest, zip::CompressionMethod::Stored, entries).unwrap();
     }
 
     fn sign_and_check(
@@ -886,27 +840,23 @@ mod tests {
         let tree_hex = compute_canonical_tree_sha256(&doc).unwrap();
         let tree_digest = parse_hex_digest(&tree_hex).unwrap();
 
-        let file = create_new_regular_file(dest).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file("delta-manifest.json", opts).unwrap();
-        zip.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
-        zip.start_file("patches/p0.ctrl", opts).unwrap();
-        zip.write_all(&ctrl).unwrap();
-        zip.start_file("patches/p0.diff", opts).unwrap();
+        let manifest_raw = serde_json::to_vec(&doc).unwrap();
+        let mut diff_payload = diff;
         if corrupt_patch {
-            let mut bad = diff;
-            bad[0] ^= 0xFF;
-            zip.write_all(&bad).unwrap();
-        } else {
-            zip.write_all(&diff).unwrap();
+            diff_payload[0] ^= 0xFF;
         }
-        zip.start_file("patches/p0.extra", opts).unwrap();
-        zip.write_all(b"").unwrap();
-        zip.start_file("blobs/b0", opts).unwrap();
-        zip.write_all(new_asset).unwrap();
-        zip.finish().unwrap().sync_all().unwrap();
+        write_zip_entries(
+            dest,
+            zip::CompressionMethod::Deflated,
+            &[
+                ("delta-manifest.json", &manifest_raw),
+                ("patches/p0.ctrl", &ctrl),
+                ("patches/p0.diff", &diff_payload),
+                ("patches/p0.extra", b""),
+                ("blobs/b0", new_asset),
+            ],
+        )
+        .unwrap();
         tree_digest
     }
 
@@ -995,6 +945,16 @@ mod tests {
         (delta_zip, full_zip, delta_url, full_url, v2_tree)
     }
 
+    fn read_work(local: &LocalLauncher, profile: u64, generation: u64, rel: &str) -> Vec<u8> {
+        fs::read(
+            local
+                .profile_generation(profile, generation)
+                .join("work")
+                .join(rel),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn delta_apply_succeeds_over_real_files_and_commits_paired_upgrade() {
         let shared = vec![0x42u8; 4096];
@@ -1060,10 +1020,7 @@ mod tests {
             fs::read(local.program_slot(8).join("bin/iris")).unwrap(),
             v2_bin
         );
-        assert_eq!(
-            fs::read(local.profile_generation(10, 2).join("work/bookmarks.tsv")).unwrap(),
-            b"bookmark-1"
-        );
+        assert_eq!(read_work(&local, 10, 2, "bookmarks.tsv"), b"bookmark-1");
         for excluded in EXCLUDED_PROFILE_DIRS {
             assert!(!local.profile_generation(10, 2).join(excluded).exists());
         }
@@ -1201,26 +1158,25 @@ mod tests {
         let mut reopened =
             Coordinator::open(&local.control_dir(), target.clone(), Mode::Online).unwrap();
         assert_eq!(reopened.resume(&mut local).unwrap(), Startup::Active(pair1));
-        assert_eq!(
-            fs::read(local.profile_generation(10, 1).join("work/favorites.tsv")).unwrap(),
-            b"orig-fav"
-        );
+        assert_eq!(read_work(&local, 10, 1, "favorites.tsv"), b"orig-fav");
         assert_eq!(fs::read_dir(local.staging_dir()).unwrap().count(), 0);
         drop(reopened);
 
         // Also verify pre-commit power loss at Phase::Prepared(8) rolls back identically.
         let mut journal = Journal::open(&local.control_dir(), target.clone()).unwrap();
         let mut state = journal.state().unwrap();
+        let next_prog = Program {
+            sequence: 8,
+            tree: v2_tree,
+        };
+        let next_data = Data {
+            profile: 10,
+            generation: 2,
+            format: 2,
+        };
         state.pending = Some(Pending::Prepared(Pair {
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data: Data {
-                profile: 10,
-                generation: 2,
-                format: 2,
-            },
+            program: next_prog,
+            data: next_data,
         }));
         journal.publish(state).unwrap();
         drop(journal);
@@ -1342,18 +1298,10 @@ mod tests {
             }
         );
         assert_eq!(
-            fs::read(
-                local
-                    .profile_generation(10, 3)
-                    .join("work/post-upgrade-work.md")
-            )
-            .unwrap(),
+            read_work(&local, 10, 3, "post-upgrade-work.md"),
             b"important user work after v2 commit"
         );
-        assert_eq!(
-            fs::read(local.profile_generation(10, 3).join("work/notes.md")).unwrap(),
-            b"v1-note"
-        );
+        assert_eq!(read_work(&local, 10, 3, "notes.md"), b"v1-note");
         assert_eq!(fs::read_dir(local.staging_dir()).unwrap().count(), 0);
     }
 

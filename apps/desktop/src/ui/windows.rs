@@ -59,6 +59,7 @@ struct Windows {
     playback: Playback,
     edits: Option<preferences::Writes>,
     latest_playing: Option<iris_app::LoadId>,
+    last_active_normal: Option<WindowId>,
     quitting: bool,
     cleanup_failed: bool,
     startup: Option<startup::safe::Attempt>,
@@ -561,11 +562,67 @@ pub fn launch(
     )
 }
 
+pub(super) fn select_preferred_window_id(
+    active: Option<WindowId>,
+    last_active: Option<WindowId>,
+    candidates: &[(WindowId, bool)],
+) -> Option<WindowId> {
+    if let Some(active) = active
+        && candidates.iter().any(|&(id, _)| id == active)
+    {
+        return Some(active);
+    }
+    if let Some(last) = last_active
+        && candidates.iter().any(|&(id, ready)| id == last && ready)
+    {
+        return Some(last);
+    }
+    if let Some(&(id, _)) = candidates.iter().find(|&&(_, ready)| ready) {
+        return Some(id);
+    }
+    if let Some(last) = last_active
+        && candidates.iter().any(|&(id, _)| id == last)
+    {
+        return Some(last);
+    }
+    candidates.first().map(|&(id, _)| id)
+}
+
+pub(super) fn remember_active_normal(id: WindowId, cx: &mut App) {
+    if cx.has_global::<Windows>() {
+        cx.global_mut::<Windows>().last_active_normal = Some(id);
+    }
+}
+
 impl Windows {
     // Window mode belongs to the destination. A private peer opened by a
     // normal process cannot inherit any of that process's profile services.
     fn normal(&self, mode: startup::Mode) -> Option<&Self> {
         (mode == startup::Mode::Normal && !self.quitting).then_some(self)
+    }
+
+    pub(super) fn preferred_desktop(
+        cx: &App,
+        eligible: impl Fn(&Desktop) -> bool,
+    ) -> Option<WindowHandle<Desktop>> {
+        let handles: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<Desktop>())
+            .collect();
+        let mut candidates = Vec::with_capacity(handles.len());
+        for &handle in &handles {
+            if let Ok(view) = handle.read(cx)
+                && eligible(view)
+            {
+                let ready = !view.choosing && !view.modal_open();
+                candidates.push((handle.window_id(), ready));
+            }
+        }
+        let active = cx.active_window().map(|h| h.window_id());
+        let last_active = cx.try_global::<Self>().and_then(|w| w.last_active_normal);
+        let chosen = select_preferred_window_id(active, last_active, &candidates)?;
+        handles.into_iter().find(|h| h.window_id() == chosen)
     }
 
     fn open_forwarded(cx: &mut App, open: startup::forward::Open) {
@@ -701,9 +758,11 @@ impl Windows {
                 )
             });
             let windows = cx.global_mut::<Self>();
-            windows
-                .owners
-                .insert(window.window_handle().window_id(), root.clone());
+            let win_id = window.window_handle().window_id();
+            windows.owners.insert(win_id, root.clone());
+            if mode == startup::Mode::Normal && windows.last_active_normal.is_none() {
+                windows.last_active_normal = Some(win_id);
+            }
             if !windows.quitting {
                 initialize(&root, window, cx);
                 Self::refresh_settings_metadata(mode, cx);
@@ -909,6 +968,9 @@ impl Windows {
     fn closed(cx: &mut App, id: WindowId) {
         {
             let windows = cx.global_mut::<Self>();
+            if windows.last_active_normal == Some(id) {
+                windows.last_active_normal = None;
+            }
             if windows
                 .settings
                 .as_ref()

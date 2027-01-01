@@ -32,13 +32,22 @@ fn track(session: &Session, row: usize, audio: bool) -> Option<(&str, u64)> {
 }
 
 impl Split {
+    pub(in crate::ui::sources) fn has_offer(session: &Session, video: usize) -> bool {
+        track(session, video, false).is_some_and(|(_, bytes)| {
+            session
+                .index
+                .min_audio_split_bytes
+                .is_some_and(|min_audio| min_audio + bytes <= MAX_VOD_BYTES as u64)
+        })
+    }
+
     pub(in crate::ui::sources) fn offer(session: &Session, video: usize) -> Option<Self> {
         let (_, bytes) = track(session, video, false)?;
-        let options: Vec<_> = (0..session.rows().len())
-            .filter(|i| {
-                track(session, *i, true)
-                    .is_some_and(|(_, size)| size + bytes <= MAX_VOD_BYTES as u64)
-            })
+        let options: Vec<_> = session
+            .index
+            .audio_splits
+            .iter()
+            .filter_map(|&(i, size)| (size + bytes <= MAX_VOD_BYTES as u64).then_some(i))
             .collect();
         (!options.is_empty()).then(|| Self {
             listing: session.listing_id(),

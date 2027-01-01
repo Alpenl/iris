@@ -5,22 +5,16 @@ use super::{OsProxySnapshot, parse_proxy_endpoint};
 
 pub(super) fn probe_os_system_proxy() -> OsProxySnapshot {
     #[cfg(target_os = "macos")]
-    {
-        if let Some(snap) = probe_macos_scutil() {
-            return snap;
-        }
+    if let Some(s) = probe_macos_scutil() {
+        return s;
     }
     #[cfg(target_os = "windows")]
-    {
-        if let Some(snap) = probe_windows_registry() {
-            return snap;
-        }
+    if let Some(s) = probe_windows_registry() {
+        return s;
     }
     #[cfg(target_os = "linux")]
-    {
-        if let Some(snap) = probe_linux_kioslaverc() {
-            return snap;
-        }
+    if let Some(s) = probe_linux_kioslaverc() {
+        return s;
     }
     OsProxySnapshot::default()
 }
@@ -38,29 +32,23 @@ fn format_host_port_proxy(scheme: &str, host: &str, port: &str) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_macos_scutil_output(text: &str) -> OsProxySnapshot {
-    let mut kv = std::collections::BTreeMap::new();
-    let mut exceptions = Vec::new();
-    let mut in_exceptions = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    let (mut kv, mut exceptions, mut in_exc) =
+        (std::collections::BTreeMap::new(), Vec::new(), false);
+    for line in text.lines().map(str::trim) {
         if line.starts_with("ExceptionsList :") {
-            in_exceptions = true;
-            continue;
-        }
-        if in_exceptions {
-            if line == "}" {
-                in_exceptions = false;
-            } else if let Some((_, val)) = line.split_once(':') {
-                exceptions.push(val.trim());
+            in_exc = true;
+        } else if in_exc && line == "}" {
+            in_exc = false;
+        } else if let Some((k, v)) = line.split_once(':') {
+            if in_exc {
+                exceptions.push(v.trim());
+            } else {
+                kv.insert(k.trim(), v.trim());
             }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            kv.insert(k.trim(), v.trim());
         }
     }
-    let build = |en: &str, host: &str, port: &str, scheme: &str| {
-        (kv.get(en).copied() == Some("1"))
+    let build = |en, host, port, scheme| {
+        (kv.get(en) == Some(&"1"))
             .then(|| Some(format_host_port_proxy(scheme, kv.get(host)?, kv.get(port)?)))
             .flatten()
             .and_then(|s| parse_proxy_endpoint(&s))
@@ -79,11 +67,11 @@ fn probe_macos_scutil() -> Option<OsProxySnapshot> {
         .arg("--proxy")
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    Some(parse_macos_scutil_output(&text))
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())
+        .flatten()
+        .map(|t| parse_macos_scutil_output(&t))
 }
 
 #[cfg(any(target_os = "windows", test))]

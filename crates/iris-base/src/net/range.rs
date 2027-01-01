@@ -46,23 +46,19 @@ impl ByteRangeSpec {
             .ok_or(RangeError)?;
         match (start.is_empty(), end.is_empty()) {
             (true, true) => Err(RangeError),
-            (true, false) => {
-                let len = parse_decimal_u64(end)?;
-                if len == 0 {
-                    return Err(RangeError);
-                }
-                Ok(Self::Suffix { len })
-            }
+            (true, false) => parse_decimal_u64(end)
+                .ok()
+                .filter(|&n| n != 0)
+                .map(|len| Self::Suffix { len })
+                .ok_or(RangeError),
             (false, true) => Ok(Self::From {
                 start: parse_decimal_u64(start)?,
             }),
             (false, false) => {
-                let start = parse_decimal_u64(start)?;
-                let end = parse_decimal_u64(end)?;
-                if start > end {
-                    return Err(RangeError);
-                }
-                Ok(Self::Closed { start, end })
+                let (s, e) = (parse_decimal_u64(start)?, parse_decimal_u64(end)?);
+                (s <= e)
+                    .then_some(Self::Closed { start: s, end: e })
+                    .ok_or(RangeError)
             }
         }
     }

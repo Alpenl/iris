@@ -247,6 +247,14 @@ impl View {
         g.at(ratio, origin)
     }
 
+    fn zoom_mode(self, g: Geometry, ratio: f64, anchor: Option<[f64; 2]>) -> Mode {
+        if (ratio / g.fit() - 1.).abs() <= 1e-9 {
+            Mode::Fit
+        } else {
+            self.anchored(g, ratio, anchor.unwrap_or_else(|| g.size.map(|n| n * 0.5)))
+        }
+    }
+
     fn pan(&mut self, delta: [f64; 2], g: Geometry) {
         let old = self.layout(g);
         match self.mode {
@@ -320,23 +328,14 @@ impl View {
                 } else {
                     target
                 };
-                if (ratio / g.fit() - 1.).abs() <= 1e-9 {
-                    Mode::Fit
-                } else {
-                    self.anchored(g, ratio, anchor.unwrap_or_else(|| g.size.map(|n| n * 0.5)))
-                }
+                self.zoom_mode(g, ratio, anchor)
             }
             ZoomTo(target) => {
                 if !target.is_finite() || target <= 0. {
                     return;
                 }
                 let [min, max] = g.limits();
-                let ratio = target.clamp(min, max);
-                if (ratio / g.fit() - 1.).abs() <= 1e-9 {
-                    Mode::Fit
-                } else {
-                    self.anchored(g, ratio, g.size.map(|n| n * 0.5))
-                }
+                self.zoom_mode(g, target.clamp(min, max), None)
             }
         };
         // Explicit changes supersede the temporary view, even if Z is held.

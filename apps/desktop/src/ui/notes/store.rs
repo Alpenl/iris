@@ -1,9 +1,6 @@
 //! Everything notes read from or write to the profile (worker thread only).
 use super::{Kind, Place, preview};
-use iris_app::{
-    OpenIntent, file_intent, is_video,
-    resume::{MediaKey, References},
-};
+use iris_app::{OpenIntent, file_intent, is_video, resume::MediaKey};
 use iris_base::{
     fs_util::new_file::{NewFile, content_sha256},
     text::hex_encode,
@@ -59,8 +56,7 @@ pub(super) struct Row {
 
 impl Row {
     fn make(key: Key, markdown: &str, target: &NoteTarget, conflict: bool) -> Self {
-        let title = preview::title(markdown);
-        let excerpt = preview::excerpt(markdown, &title);
+        let (title, excerpt) = preview::title_and_excerpt(markdown);
         Self {
             key,
             title,
@@ -71,38 +67,52 @@ impl Row {
         }
     }
 
-    fn draft(draft: &Draft) -> Option<Self> {
+    fn draft(d: &Draft) -> Option<Self> {
+        let key = Key::Draft(d.id(), d.revision()?);
         Some(Self::make(
-            Key::Draft(draft.id(), draft.revision()?),
-            &draft.markdown,
-            &draft.target(),
-            draft.conflict_of().is_some(),
+            key,
+            &d.markdown,
+            &d.target(),
+            d.conflict_of().is_some(),
         ))
     }
 
-    fn saved(note: &Note) -> Self {
+    fn saved(n: &Note) -> Self {
         Self::make(
-            Key::Saved(note.id()),
-            note.markdown(),
-            &note.target(),
-            note.conflict_of().is_some(),
+            Key::Saved(n.id()),
+            n.markdown(),
+            &n.target(),
+            n.conflict_of().is_some(),
         )
     }
 }
 
-fn mark_twins(rows: &mut [Row]) {
-    let (mut first, mut twin) = (
-        HashMap::<&str, usize>::with_capacity(rows.len()),
-        vec![false; rows.len()],
-    );
+fn mark_twins<T>(rows: &mut [T], title: fn(&T) -> &str, set: fn(&mut T, bool)) {
+    let mut first = HashMap::<&str, usize>::with_capacity(rows.len());
+    let mut twin = vec![false; rows.len()];
     for (i, row) in rows.iter().enumerate() {
-        if let Some(&prev) = first.get(row.title.as_str()) {
+        let t = title(row);
+        if let Some(&prev) = first.get(t) {
             (twin[prev], twin[i]) = (true, true);
         } else {
-            first.insert(row.title.as_str(), i);
+            first.insert(t, i);
         }
     }
-    rows.iter_mut().zip(twin).for_each(|(r, t)| r.twin = t);
+    rows.iter_mut().zip(twin).for_each(|(r, t)| set(r, t));
+}
+
+fn mark_row_twins(rows: &mut [Row]) {
+    mark_twins(rows, |r| &r.title, |r, t| r.twin = t);
+}
+
+#[cfg(test)]
+pub(super) fn bench_twins(notes: &[String]) -> usize {
+    let mut rows: Vec<_> = notes
+        .iter()
+        .map(|md| (preview::title_and_excerpt(md), false))
+        .collect();
+    mark_twins(&mut rows, |r| &r.0.0, |r, t| r.1 = t);
+    rows.len()
 }
 
 #[derive(Default)]
@@ -170,7 +180,7 @@ pub(super) fn list(db: &Database<'_>, query: &str) -> Result<Listing> {
     })?;
     saved.sort_by_key(|(rev, _)| Reverse(*rev));
     listing.rows.extend(saved.into_iter().map(|(_, row)| row));
-    mark_twins(&mut listing.rows);
+    mark_row_twins(&mut listing.rows);
     listing.unavailable += missed.damaged_index_rows + missed.notes.len();
     Ok(listing)
 }
@@ -194,11 +204,9 @@ pub(super) fn open(db: &Database<'_>, key: Key) -> Result<Opened> {
 pub(super) fn create(db: &Database<'_>, target: NoteTarget) -> Result<Opened> {
     Ok(Opened::new(Draft::new(db, target)?, false))
 }
-
 pub(super) fn checkpoint(db: &mut Database<'_>, work: &Work, text: String) -> Result<()> {
     work.with_text(text)?.checkpoint(db)
 }
-
 pub(super) fn save(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
     let mut d = work.with_text(text)?;
     let before = d.id();
@@ -208,12 +216,10 @@ pub(super) fn save(db: &mut Database<'_>, work: &Work, text: String) -> Result<S
         copied: id != before,
     })
 }
-
 pub(super) fn save_copy(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
     let id = work.with_text(text)?.save_as_copy(db)?.id();
     Ok(Saved { id, copied: true })
 }
-
 pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<()> {
     let mut d = work.with_text(text)?;
     d.attach(db, &hex_encode(&content_sha256(jpeg)), jpeg)?;
@@ -226,13 +232,15 @@ pub(super) fn picture(
     work: &Work,
     digest: &str,
 ) -> Result<Option<image::RgbaImage>> {
-    let mut picture = work.lock()?.picture(db, digest)?;
-    if let Some(image) = &mut picture {
-        for px in image.as_mut().as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+    let mut pic = work.lock()?.picture(db, digest)?;
+    if let Some(img) = &mut pic {
+        img.as_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|px| px.swap(0, 2));
     }
-    Ok(picture)
+    Ok(pic)
 }
 
 fn describe(file: &LibraryFile) -> Place {
@@ -293,12 +301,21 @@ pub(super) fn mentions(db: &Database<'_>, key: MediaKey) -> Result<Vec<Row>> {
             Latest::Saved(note) => Some(Row::saved(note)),
         })
         .collect();
-    mark_twins(&mut rows);
+    mark_row_twins(&mut rows);
     Ok(rows)
 }
 
+#[cfg(test)]
 pub(super) fn related(db: &Database<'_>, text: &str, note: NoteTarget) -> Result<Vec<Place>> {
-    let (links, own) = (References::read(text).media, bound(&note));
+    related_links(db, &iris_app::resume::References::read(text).media, note)
+}
+
+pub(super) fn related_links(
+    db: &Database<'_>,
+    links: &[Option<String>],
+    note: NoteTarget,
+) -> Result<Vec<Place>> {
+    let own = bound(&note);
     let wanted: HashSet<&str> = links.iter().flatten().map(String::as_str).collect();
     let files = if wanted.is_empty() {
         Vec::new()
@@ -316,7 +333,7 @@ pub(super) fn related(db: &Database<'_>, text: &str, note: NoteTarget) -> Result
         }
     }
     let (mut own_checked, mut seen, mut places) = (false, HashSet::new(), Vec::new());
-    for link in &links {
+    for link in links {
         match link {
             Some(d) => {
                 if let Some(&f) = best.get(d.as_str())
@@ -355,13 +372,12 @@ pub(super) fn restore(db: &mut Database<'_>, original: &Original) -> Result<Open
 }
 
 pub(super) fn export(db: &Database<'_>, id: NoteId, path: PathBuf) -> Result<Vec<FrameIssue>> {
-    let (name, parent) = (
-        path.file_name().ok_or(DbError::Invalid)?,
-        path.parent().ok_or(DbError::Invalid)?,
-    );
     if !crate::startup::is_local_path(&path) {
         return Err(DbError::Invalid);
     }
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return Err(DbError::Invalid);
+    };
     let path = crate::startup::resolve_local(parent)
         .ok_or(DbError::Invalid)?
         .join(name);

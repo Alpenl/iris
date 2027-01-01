@@ -2,7 +2,7 @@
 use super::{Action, MediaKey};
 use iris_base::text::is_unsafe_line_char;
 use iris_core::history::{TimeLink, valid_digest};
-use std::{fmt::Write, time::Duration};
+use std::{collections::HashSet, fmt::Write, time::Duration};
 
 pub use iris_core::history::TimeMarker;
 
@@ -50,13 +50,17 @@ impl Markers {
         Duration::from_millis(marker.position_ms) <= self.duration && self.restore(marker)
     }
 
-    pub(super) fn restore(&mut self, marker: TimeMarker) -> bool {
-        if self.sorted.len() >= Self::LIMIT
-            || !marker.valid_fields()
-            || marker
+    fn valid_marker(marker: &TimeMarker) -> bool {
+        marker.valid_fields()
+            && !marker
                 .label
                 .chars()
                 .any(|ch| is_unsafe_line_char(ch) && !matches!(ch, '\t' | '\n'))
+    }
+
+    pub(super) fn restore(&mut self, marker: TimeMarker) -> bool {
+        if self.sorted.len() >= Self::LIMIT
+            || !Self::valid_marker(&marker)
             || self.sorted.iter().any(|m| m.id == marker.id)
         {
             return false;
@@ -68,21 +72,35 @@ impl Markers {
         true
     }
 
-    pub fn remove(&mut self, id: &str) -> bool {
-        let Some(index) = self.sorted.iter().position(|m| m.id == id) else {
+    pub(super) fn restore_batch(&mut self, mut items: Vec<TimeMarker>) -> bool {
+        if !self.sorted.is_empty() || items.len() > Self::LIMIT {
             return false;
-        };
-        self.sorted.remove(index);
+        }
+        let mut seen = HashSet::with_capacity(items.len());
+        if !items
+            .iter()
+            .all(|m| Self::valid_marker(m) && seen.insert(m.id.as_str()))
+        {
+            return false;
+        }
+        drop(seen);
+        items.sort_unstable_by(|a, b| (a.position_ms, &a.id).cmp(&(b.position_ms, &b.id)));
+        self.sorted = items;
         true
     }
 
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.sorted
+            .iter()
+            .position(|m| m.id == id)
+            .map(|i| self.sorted.remove(i))
+            .is_some()
+    }
+
     pub fn neighbor(&self, selected: &str, forward: bool) -> Option<&TimeMarker> {
-        let index = self.sorted.iter().position(|m| m.id == selected)?;
-        self.sorted.get(if forward {
-            index + 1
-        } else {
-            index.checked_sub(1)?
-        })
+        let i = self.sorted.iter().position(|m| m.id == selected)?;
+        self.sorted
+            .get(if forward { i + 1 } else { i.checked_sub(1)? })
     }
 
     pub fn seek(&self, current: MediaKey, id: &str) -> Option<Action> {
@@ -91,11 +109,10 @@ impl Markers {
     }
 
     /// Project the already checked record, including out-of-range points.
-    /// Preserve the original ordinal of an unnamed marker on single export.
     pub fn for_export(mut self, selected: Option<&str>) -> Self {
-        for (index, point) in self.sorted.iter_mut().enumerate() {
+        for (i, point) in self.sorted.iter_mut().enumerate() {
             if point.label.is_empty() {
-                point.label = format!("Marker {}", index + 1);
+                point.label = format!("Marker {}", i + 1);
             }
         }
         if let Some(id) = selected {
@@ -105,13 +122,13 @@ impl Markers {
     }
 
     fn chapters<'a>(&self, input: &[(u64, &'a str)]) -> Vec<(u64, &'a str)> {
-        let mut chapters = input
+        let mut out: Vec<_> = input
             .iter()
             .copied()
             .filter(|(ms, _)| Duration::from_millis(*ms) <= self.duration)
-            .collect::<Vec<_>>();
-        chapters.sort_by_key(|c| c.0);
-        chapters
+            .collect();
+        out.sort_by_key(|c| c.0);
+        out
     }
 
     pub fn markdown(&self, title: &str, chapters: &[(u64, &str)]) -> String {
@@ -121,23 +138,25 @@ impl Markers {
             for m in &self.sorted {
                 let color = m
                     .color
-                    .as_ref()
-                    .map(|c| format!("[{}] ", c.as_str()))
-                    .unwrap_or_default();
-                let label = markdown_text(&m.label, "Marker");
+                    .map_or(String::new(), |c| format!("[{}] ", c.as_str()));
                 let _ = writeln!(
                     out,
-                    "- {} {color}{label}",
-                    self.markdown_link(m.position_ms)
+                    "- {} {color}{}",
+                    self.markdown_link(m.position_ms),
+                    markdown_text(&m.label, "Marker")
                 );
             }
         }
         let chapters = self.chapters(chapters);
         if !chapters.is_empty() {
             out.push_str("\n## Chapters\n");
-            for (index, (ms, name)) in chapters.into_iter().enumerate() {
-                let name = markdown_text(name.trim(), &format!("Chapter {}", index + 1));
-                let _ = writeln!(out, "- {} {name}", self.markdown_link(ms));
+            for (i, (ms, name)) in chapters.into_iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "- {} {}",
+                    self.markdown_link(ms),
+                    markdown_text(name.trim(), &format!("Chapter {}", i + 1))
+                );
             }
         }
         out
@@ -147,11 +166,14 @@ impl Markers {
         if Duration::from_millis(position_ms) > self.duration {
             return format!("{} (outside playback duration)", stamp(position_ms));
         }
-        let link = TimeLink {
-            position_ms,
-            media: Some(self.digest.clone()),
-        };
-        format!("[{}]({link})", stamp(position_ms))
+        format!(
+            "[{}]({})",
+            stamp(position_ms),
+            TimeLink {
+                position_ms,
+                media: Some(self.digest.clone())
+            }
+        )
     }
 
     /// None means a nonfinal title would continue into the record separator

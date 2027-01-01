@@ -36,10 +36,9 @@ impl Source {
         trust: LocalTrust,
         cancel: &CancelToken,
     ) -> Result<Self> {
-        let store = open_store(profile, scope, existing, cancel)?;
         Ok(Self {
             scope,
-            store,
+            store: open_store(profile, scope, existing, cancel)?,
             trust,
         })
     }
@@ -63,8 +62,6 @@ impl Source {
         {
             return Err(InstallError::Stale);
         }
-        // Compare on the picker worker. A selection record alone cannot tell us
-        // what the prior package declared or whether it is still trusted.
         let changes = match &prior {
             None => String::new(),
             Some(selected) => match self.store.current(selected.id(), &self.trust) {
@@ -74,7 +71,6 @@ impl Source {
                     &package.manifest().permissions,
                 ),
                 Ok(_) | Err(InstallError::Stale) => return Err(InstallError::Stale),
-                // A damaged or revoked old package must not block its replacement.
                 Err(_) => {
                     if self
                         .store
@@ -99,10 +95,10 @@ impl Source {
 
     fn check(&self, profile: &Profile, cancel: &CancelToken) -> Result<()> {
         let root = current_root(profile, self.scope, cancel)?;
-        if !self.store.belongs_to(&root.join("plugins")) {
-            return Err(InstallError::Stale);
-        }
-        Ok(())
+        self.store
+            .belongs_to(&root.join("plugins"))
+            .then_some(())
+            .ok_or(InstallError::Stale)
     }
 }
 
@@ -193,23 +189,19 @@ impl Review {
             }
             Operation::Install(..) => return super::STALE.to_owned(),
         };
-        // An unverified selection may contain an arbitrary publisher or version.
-        // Never display those labels as authority, even on a removal prompt.
         let trust = &self.source.trust;
         let source = trust
             .verify(active.id(), active.version())
             .ok()
-            .filter(|release| {
-                release.sha256 == active.sha256() && &release.source == active.source()
-            })
-            .and_then(|release| {
+            .filter(|r| r.sha256 == active.sha256() && &r.source == active.source())
+            .and_then(|r| {
                 let approved = trust.approved_at(active.id(), active.version()).ok()?;
                 Some(format!(
                     "已核来源 · {}\n公钥 SHA-256 · {}\n审批时间 {} · 到期时间 {}\n未联网查询最新撤销状态。",
-                    release.source.repository,
-                    grouped(&release.source.publisher),
+                    r.source.repository,
+                    grouped(&r.source.publisher),
                     utc(approved),
-                    utc(release.valid_until),
+                    utc(r.valid_until),
                 ))
             })
             .unwrap_or_else(|| "来源未核验".to_owned());
@@ -263,8 +255,6 @@ impl Review {
                 Ok("已卸载，归档、固定记录和用户作品均保留。")
             }
             Operation::Manage(Management::Revoke) => {
-                // The center must already have stopped instances and blocked the
-                // reviewed identity. Persist that decision even if it was removed.
                 if !matches!(
                     source.trust.verify(selected.id(), selected.version()),
                     Err(InstallError::Revoked)
@@ -298,17 +288,22 @@ impl ReleaseVerifier for Guard<'_> {
     }
 }
 
-pub(super) fn grouped(value: &str) -> String {
-    value
-        .as_bytes()
-        .chunks(16)
-        .map(String::from_utf8_lossy)
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Group hex digests or publisher identifiers every 16 Unicode scalar values
+/// without ever splitting multi-byte UTF-8 sequences across chunk boundaries.
+pub(in crate::ui::plugins) fn grouped(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(value.len() + value.len() / 16);
+    for (idx, ch) in value.chars().enumerate() {
+        if idx > 0 && idx.is_multiple_of(16) {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
-/// Show the exact UTC second, with no dependence on a profile's locale or
-/// system time zone. The supported calendar range also bounds the year loop.
 pub(super) fn utc(time: SystemTime) -> String {
     let Ok(elapsed) = time.duration_since(UNIX_EPOCH) else {
         return "1970 年以前".into();
@@ -346,15 +341,16 @@ pub(super) fn utc(time: SystemTime) -> String {
     )
 }
 
-fn permission_list(permissions: &[Capability]) -> String {
+pub(super) fn permission_list(permissions: &[Capability]) -> String {
     if permissions.is_empty() {
-        return "无".to_owned();
+        "无".to_owned()
+    } else {
+        permissions
+            .iter()
+            .map(|&c| permission_name(c))
+            .collect::<Vec<_>>()
+            .join("、")
     }
-    permissions
-        .iter()
-        .map(|&cap| permission_name(cap))
-        .collect::<Vec<_>>()
-        .join("、")
 }
 
 fn update_summary(
@@ -372,7 +368,7 @@ fn update_summary(
     let removed: Vec<_> = before
         .iter()
         .copied()
-        .filter(|cap| !after.contains(cap))
+        .filter(|c| !after.contains(c))
         .collect();
     if !removed.is_empty() {
         lines.push(format!("移除权限 · {}", permission_list(&removed)));
@@ -384,15 +380,16 @@ fn update_summary(
         (changes.dependencies_changed, "可选依赖"),
     ]
     .into_iter()
-    .filter_map(|(changed, name)| changed.then_some(name))
+    .filter_map(|(on, name)| on.then_some(name))
     .collect();
     if !fields.is_empty() {
         lines.push(format!("声明变化 · {}", fields.join("、")));
     }
     if lines.is_empty() {
-        return "权限、网络访问、本地文件、字幕传输和可选依赖声明未变化。\n".to_owned();
+        "权限、网络访问、本地文件、字幕传输和可选依赖声明未变化。\n".to_owned()
+    } else {
+        format!("{}\n", lines.join("\n"))
     }
-    format!("{}\n", lines.join("\n"))
 }
 
 fn installation_summary(
@@ -406,21 +403,20 @@ fn installation_summary(
         || "安装".to_owned(),
         |prior| format!("从 {prior} 更新，停止已有功能并收回本次授权"),
     );
-    let permissions = permission_list(&manifest.permissions);
     let dependencies = if manifest.dependencies.is_empty() {
         "无".to_owned()
     } else {
         manifest
             .dependencies
             .iter()
-            .map(|dep| format!("{} ≥ {}", dep.id, dep.min_version))
+            .map(|d| format!("{} ≥ {}", d.id, d.min_version))
             .collect::<Vec<_>>()
             .join("、")
     };
     format!(
         "{operation} · {} {} · {} 字节\n{changes}社区来源 · {}\n公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
          宿主 {} · 仅限本资料的此版本及摘要\n审批时间 {} · 到期时间 {}\n\
-         已核验本地签名记录，未联网查询最新撤销状态。\n声明权限 · {permissions}\n\
+         已核验本地签名记录，未联网查询最新撤销状态。\n声明权限 · {}\n\
          可选依赖 · {dependencies}。不会自动安装依赖。\n安装不会运行插件。启用和授权须另行确认。",
         manifest.id,
         manifest.version,
@@ -431,5 +427,6 @@ fn installation_summary(
         env!("CARGO_PKG_VERSION"),
         utc(approved),
         utc(until),
+        permission_list(&manifest.permissions),
     )
 }

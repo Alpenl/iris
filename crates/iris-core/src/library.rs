@@ -95,18 +95,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(key: MediaKey, location: Location, title: String) -> Self {
-        Self {
-            key,
-            location,
-            title,
-            available: true,
-            favorite: false,
-            bookmarked: false,
-            last_opened: None,
-        }
-    }
-
     pub fn captured(&self) -> Option<i64> {
         match &self.location {
             Location::Local(file) => file.captured,
@@ -142,14 +130,53 @@ pub enum Sort {
     Recent,
 }
 
-#[derive(Clone)]
-pub struct Library {
-    profile: ProfileId,
-    rows: BTreeMap<ContentId, Entry>,
+#[derive(Clone, Default)]
+struct LibraryIndex {
     local_paths: HashMap<PathBuf, ContentId>,
     remote_keys: HashMap<(u64, u64, u64), ContentId>,
     max_last_opened: u64,
     offline_local_count: usize,
+}
+
+impl LibraryIndex {
+    fn update(&mut self, id: ContentId, entry: &Entry, add: bool) {
+        if add && let Some(opened) = entry.last_opened {
+            self.max_last_opened = self.max_last_opened.max(opened);
+        }
+        match &entry.location {
+            Location::Local(f) if entry.available => {
+                if add {
+                    self.local_paths.insert(f.path.clone(), id);
+                } else if self.local_paths.get(&f.path) == Some(&id) {
+                    self.local_paths.remove(&f.path);
+                }
+            }
+            Location::Local(_) => {
+                self.offline_local_count =
+                    self.offline_local_count
+                        .wrapping_add_signed(if add { 1 } else { -1 });
+            }
+            &Location::Remote {
+                source,
+                account,
+                object,
+            } => {
+                let key = (source, account, object);
+                if add {
+                    self.remote_keys.insert(key, id);
+                } else if self.remote_keys.get(&key) == Some(&id) {
+                    self.remote_keys.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Library {
+    profile: ProfileId,
+    rows: Vec<Entry>,
+    idx: LibraryIndex,
     undo: Option<Vec<(ContentId, Option<Entry>)>>,
 }
 
@@ -184,80 +211,71 @@ impl Library {
         profile: ProfileId,
         rows: impl IntoIterator<Item = Entry>,
     ) -> Result<Self, LibraryError> {
-        let iter = rows.into_iter();
-        let hint = iter.size_hint().0;
+        let mut collected: Vec<Entry> = rows.into_iter().collect();
+        collected.sort_unstable_by_key(|r| r.key.content);
         let mut result = Self {
             profile,
-            rows: BTreeMap::new(),
-            local_paths: HashMap::with_capacity(hint),
-            remote_keys: HashMap::new(),
-            max_last_opened: 0,
-            offline_local_count: 0,
+            rows: Vec::with_capacity(collected.len()),
+            idx: LibraryIndex {
+                local_paths: HashMap::with_capacity(collected.len()),
+                ..LibraryIndex::default()
+            },
             undo: None,
         };
-        for row in iter {
+        let mut prev_id = ContentId(0);
+        for row in collected {
             let duplicate = match &row.location {
-                Location::Local(f) => row.available && result.local_paths.contains_key(&f.path),
+                Location::Local(f) => row.available && result.idx.local_paths.contains_key(&f.path),
                 &Location::Remote {
                     source,
                     account,
                     object,
-                } => result.remote_keys.contains_key(&(source, account, object)),
+                } => result
+                    .idx
+                    .remote_keys
+                    .contains_key(&(source, account, object)),
             };
-            if !Self::is_valid_entry(profile, &row)
-                || result.rows.contains_key(&row.key.content)
-                || duplicate
-            {
+            if !Self::is_valid_entry(profile, &row) || row.key.content == prev_id || duplicate {
                 return Err(LibraryError::Invalid);
             }
-            let id = row.key.content;
-            result.index_update(id, &row, true);
-            result.rows.insert(id, row);
+            prev_id = row.key.content;
+            result.idx.update(prev_id, &row, true);
+            result.rows.push(row);
         }
         Ok(result)
     }
 
-    fn index_update(&mut self, id: ContentId, entry: &Entry, add: bool) {
-        if add && let Some(opened) = entry.last_opened {
-            self.max_last_opened = self.max_last_opened.max(opened);
+    #[inline]
+    fn find_idx(&self, id: ContentId) -> Result<usize, usize> {
+        if let Some(guess) =
+            id.0.checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| self.rows.get(i).is_some_and(|r| r.key.content == id))
+        {
+            return Ok(guess);
         }
-        match &entry.location {
-            Location::Local(f) if entry.available => {
-                if add {
-                    self.local_paths.insert(f.path.clone(), id);
-                } else if self.local_paths.get(&f.path) == Some(&id) {
-                    self.local_paths.remove(&f.path);
-                }
-            }
-            Location::Local(_) => {
-                self.offline_local_count =
-                    self.offline_local_count
-                        .wrapping_add_signed(if add { 1 } else { -1 });
-            }
-            &Location::Remote {
-                source,
-                account,
-                object,
-            } => {
-                let key = (source, account, object);
-                if add {
-                    self.remote_keys.insert(key, id);
-                } else if self.remote_keys.get(&key) == Some(&id) {
-                    self.remote_keys.remove(&key);
-                }
-            }
-        }
+        self.rows.binary_search_by_key(&id, |r| r.key.content)
     }
 
     fn replace_row(&mut self, id: ContentId, next: Option<Entry>) -> Option<Entry> {
-        let old = self.rows.remove(&id);
-        if let Some(ref prev) = old {
-            self.index_update(id, prev, false);
-        }
-        if let Some(entry) = next {
-            self.index_update(id, &entry, true);
-            self.rows.insert(id, entry);
-        }
+        let old = match (self.find_idx(id), next) {
+            (Ok(i), Some(entry)) => {
+                self.idx.update(id, &self.rows[i], false);
+                self.idx.update(id, &entry, true);
+                Some(std::mem::replace(&mut self.rows[i], entry))
+            }
+            (Ok(i), None) => {
+                let prev = self.rows.remove(i);
+                self.idx.update(id, &prev, false);
+                Some(prev)
+            }
+            (Err(ins), Some(entry)) => {
+                self.idx.update(id, &entry, true);
+                self.rows.insert(ins, entry);
+                None
+            }
+            (Err(_), None) => None,
+        };
         if let Some(undo) = &mut self.undo {
             undo.push((id, old.clone()));
         }
@@ -268,7 +286,7 @@ impl Library {
         for (id, original) in undo.into_iter().rev() {
             self.replace_row(id, original);
         }
-        self.max_last_opened = prev_max_opened;
+        self.idx.max_last_opened = prev_max_opened;
     }
 
     /// Run `edit` in place and then `commit` with only the IDs whose row value
@@ -278,7 +296,7 @@ impl Library {
         edit: impl FnOnce(&mut Self) -> Result<T, E>,
         commit: impl FnOnce(&Self, &[ContentId]) -> Result<(), E>,
     ) -> Result<T, E> {
-        let prev_max_opened = self.max_last_opened;
+        let prev_max_opened = self.idx.max_last_opened;
         self.undo = Some(Vec::new());
         let edit_result = edit(self);
         let undo = self.undo.take().unwrap_or_default();
@@ -294,7 +312,7 @@ impl Library {
             Vec::with_capacity(undo.len()),
         );
         for (id, original) in &undo {
-            if seen.insert(*id) && self.rows.get(id) != original.as_ref() {
+            if seen.insert(*id) && self.get_by_id(*id) != original.as_ref() {
                 changed.push(*id);
             }
         }
@@ -313,22 +331,24 @@ impl Library {
         self.rows.is_empty()
     }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.rows.values()
+        self.rows.iter()
     }
+    #[inline]
     pub fn get(&self, key: MediaKey) -> Option<&Entry> {
-        self.rows.get(&key.content).filter(|entry| entry.key == key)
+        self.get_by_id(key.content).filter(|entry| entry.key == key)
     }
+    #[inline]
     pub fn get_by_id(&self, id: ContentId) -> Option<&Entry> {
-        self.rows.get(&id)
+        self.find_idx(id).ok().map(|idx| &self.rows[idx])
     }
 
     /// O(1) lookup for the currently available local entry at `path`.
     pub fn local_by_path(&self, path: &Path) -> Option<&Entry> {
-        self.rows.get(self.local_paths.get(path)?)
+        self.get_by_id(*self.idx.local_paths.get(path)?)
     }
 
     fn last_id(&self) -> u64 {
-        self.rows.last_key_value().map_or(0, |(id, _)| id.0)
+        self.rows.last().map_or(0, |row| row.key.content.0)
     }
 
     /// The caller supplies a complete successful listing of one selected
@@ -371,18 +391,37 @@ impl Library {
             .ok_or(LibraryError::Exhausted)
     }
 
+    fn make_entry(
+        &self,
+        content: ContentId,
+        revision: u64,
+        location: Location,
+        title: String,
+    ) -> Entry {
+        Entry {
+            key: MediaKey {
+                profile: self.profile,
+                content,
+                revision: ContentRevision(revision),
+            },
+            location,
+            title,
+            available: true,
+            favorite: false,
+            bookmarked: false,
+            last_opened: None,
+        }
+    }
+
     fn insert_new_local(
         &mut self,
         file: LocalFile,
         name: String,
     ) -> Result<MediaKey, LibraryError> {
         let content = self.next_content_id()?;
-        let key = MediaKey {
-            profile: self.profile,
-            content,
-            revision: ContentRevision(1),
-        };
-        self.replace_row(content, Some(Entry::new(key, Location::Local(file), name)));
+        let entry = self.make_entry(content, 1, Location::Local(file), name);
+        let key = entry.key;
+        self.replace_row(content, Some(entry));
         Ok(key)
     }
 
@@ -400,9 +439,9 @@ impl Library {
     /// about its neighbors, so their rows stay as they are.
     pub fn add(&mut self, file: LocalFile) -> Result<MediaKey, LibraryError> {
         let name = title(&file.path)?;
-        if self.offline_local_count == 0 {
-            if let Some(&id) = self.local_paths.get(&file.path) {
-                let row = &self.rows[&id];
+        if self.idx.offline_local_count == 0 {
+            if let Some(&id) = self.idx.local_paths.get(&file.path) {
+                let row = self.get_by_id(id).expect("indexed row");
                 if matches!(
                     &row.location,
                     Location::Local(old) if old.object == file.object && old.digest == file.digest
@@ -415,13 +454,11 @@ impl Library {
                     return Ok(key);
                 }
                 self.next_content_id()?;
-                self.replace_row(
-                    id,
-                    Some(Entry {
-                        available: false,
-                        ..row.clone()
-                    }),
-                );
+                let offline = Entry {
+                    available: false,
+                    ..row.clone()
+                };
+                self.replace_row(id, Some(offline));
             }
             return self.insert_new_local(file, name);
         }
@@ -442,7 +479,8 @@ impl Library {
     ) -> Result<(), LibraryError> {
         let (mut updates, mut missing) = (Vec::new(), Vec::new());
         let (mut candidates, mut observed) = (BTreeMap::new(), BTreeSet::new());
-        for (&id, row) in &self.rows {
+        for row in &self.rows {
+            let id = row.key.content;
             let Location::Local(old) = &row.location else {
                 continue;
             };
@@ -452,9 +490,9 @@ impl Library {
                 }
                 continue;
             }
-            if incoming
-                .get(&old.path)
-                .is_some_and(|(_, new)| new.object == old.object && new.digest == old.digest)
+            if let Some((_, new)) = incoming.get(&old.path)
+                && new.object == old.object
+                && new.digest == old.digest
             {
                 let (name, file) = incoming.remove(&old.path).unwrap();
                 if let Some(object) = file.object {
@@ -500,12 +538,12 @@ impl Library {
         for id in missing {
             let row = Entry {
                 available: false,
-                ..self.rows[&id].clone()
+                ..self.get_by_id(id).expect("missing row").clone()
             };
             self.replace_row(id, Some(row));
         }
         for (content, name, file) in updates {
-            let next_row = match self.rows.get(&content) {
+            let next_row = match self.get_by_id(content) {
                 Some(existing) => {
                     let row = Self::refreshed_local(existing, file, name);
                     if row == *existing {
@@ -513,15 +551,7 @@ impl Library {
                     }
                     row
                 }
-                None => Entry::new(
-                    MediaKey {
-                        profile: self.profile,
-                        content,
-                        revision: ContentRevision(1),
-                    },
-                    Location::Local(file),
-                    name,
-                ),
+                None => self.make_entry(content, 1, Location::Local(file), name),
             };
             self.replace_row(content, Some(next_row));
         }
@@ -538,7 +568,7 @@ impl Library {
         if !matches!(&old.location, Location::Local(source) if source.digest == file.digest) {
             return Err(LibraryError::Mismatch);
         }
-        if self.local_paths.contains_key(&file.path) {
+        if self.idx.local_paths.contains_key(&file.path) {
             return Err(LibraryError::Occupied);
         }
         Ok(())
@@ -548,7 +578,7 @@ impl Library {
         self.check_relink(key, &file)?;
         let name = title(&file.path)?;
         let updated = Self::refreshed_local(
-            self.rows.get(&key.content).expect("checked row"),
+            self.get_by_id(key.content).expect("checked row"),
             file,
             name,
         );
@@ -568,8 +598,12 @@ impl Library {
             return Err(LibraryError::Invalid);
         }
         let revision = ContentRevision(id.revision);
-        if let Some(&content) = self.remote_keys.get(&(id.source, id.account, id.object)) {
-            let existing = &self.rows[&content];
+        if let Some(&content) = self
+            .idx
+            .remote_keys
+            .get(&(id.source, id.account, id.object))
+        {
+            let existing = self.get_by_id(content).expect("indexed remote row");
             let row = Entry {
                 key: MediaKey {
                     revision,
@@ -586,17 +620,14 @@ impl Library {
             return Ok(key);
         }
         let content = self.next_content_id()?;
-        let key = MediaKey {
-            profile: self.profile,
-            content,
-            revision,
-        };
-        let location = Location::Remote {
+        let loc = Location::Remote {
             source: id.source,
             account: id.account,
             object: id.object,
         };
-        self.replace_row(content, Some(Entry::new(key, location, title)));
+        let entry = self.make_entry(content, id.revision, loc, title);
+        let key = entry.key;
+        self.replace_row(content, Some(entry));
         Ok(key)
     }
 
@@ -627,6 +658,7 @@ impl Library {
             return Err(LibraryError::Invalid);
         }
         if self
+            .idx
             .remote_keys
             .get(&(source, account, new_id.object))
             .is_some_and(|&other| other != key.content)
@@ -663,7 +695,8 @@ impl Library {
     pub fn mark(&mut self, key: MediaKey, mark: Mark) -> Result<(), LibraryError> {
         let sequence = matches!(mark, Mark::Opened)
             .then(|| {
-                self.max_last_opened
+                self.idx
+                    .max_last_opened
                     .checked_add(1)
                     .ok_or(LibraryError::Exhausted)
             })
@@ -690,19 +723,22 @@ impl Library {
         sort: Sort,
         descending: bool,
     ) -> Vec<&Entry> {
-        let query_lower = query.trim().to_lowercase();
-        let query_is_ascii = query_lower.is_ascii();
-        let ascii_anchor = query_is_ascii
-            .then(|| {
-                query_lower
-                    .split(|c: char| c.is_ascii_alphabetic())
-                    .filter(|s| !s.is_empty())
-                    .max_by_key(|s| s.len())
-            })
-            .flatten();
-        let mut rows: Vec<(&Entry, Option<String>)> = self
+        let query_trimmed = query.trim();
+        let query_lower = if query_trimmed.is_ascii() {
+            query_trimmed.to_ascii_lowercase()
+        } else {
+            query_trimmed.to_lowercase()
+        };
+        let has_uni = !query_lower.is_ascii()
+            && query_lower
+                .chars()
+                .any(|c| !c.is_ascii() && (c.is_lowercase() || c == '\u{0307}'));
+        let has_alpha = query_lower.as_bytes().iter().any(u8::is_ascii_alphabetic);
+        let check_ik = query_lower.bytes().any(|b| matches!(b, b'i' | b'k'));
+        let (mut anchor, mut scratch) = (query_lower.len().saturating_sub(1), String::new());
+        let mut rows: Vec<&Entry> = self
             .entries()
-            .filter_map(|row| {
+            .filter(|row| {
                 let in_scope = match (&scope, &row.location) {
                     (Scope::Local, Location::Local(_)) => true,
                     (Scope::Directory(dir), Location::Local(f)) => f.path.parent() == Some(*dir),
@@ -716,7 +752,7 @@ impl Library {
                     ) => source == s && account == a,
                     _ => false,
                 };
-                let matches_filter = match filter {
+                let ok_filter = match filter {
                     Filter::All => true,
                     Filter::Available => row.available,
                     Filter::Missing => !row.available,
@@ -724,66 +760,84 @@ impl Library {
                     Filter::Bookmarks => row.bookmarked,
                     Filter::Recent => row.last_opened.is_some(),
                 };
-                if !in_scope
-                    || !matches_filter
-                    || ascii_anchor.is_some_and(|part| !row.title.contains(part))
-                {
-                    return None;
+                if !in_scope || !ok_filter {
+                    return false;
                 }
                 if query_lower.is_empty() {
-                    return Some((
-                        row,
-                        (!row.title.is_ascii()).then(|| row.title.to_lowercase()),
-                    ));
+                    return true;
                 }
-                if row.title.is_ascii() {
-                    (query_is_ascii
-                        && contains_ascii_ignore_case(
-                            &row.title,
-                            &query_lower,
-                            ascii_anchor.is_some(),
-                        ))
-                    .then_some((row, None))
-                } else {
-                    let folded = row.title.to_lowercase();
-                    folded.contains(&query_lower).then_some((row, Some(folded)))
+                if has_uni && row.title.is_ascii() {
+                    return false;
                 }
+                contains_adaptive(&row.title, &query_lower, has_uni || !has_alpha, &mut anchor)
+                    || (!row.title.is_ascii()
+                        && (has_uni || (check_ik && row.title.contains(['İ', 'K'])))
+                        && {
+                            scratch.clear();
+                            scratch.push_str(&row.title.to_lowercase());
+                            scratch.contains(&query_lower)
+                        })
             })
             .collect();
         let order = |value: Ordering| if descending { value.reverse() } else { value };
-        rows.sort_unstable_by(|(l, a), (r, b)| {
-            match sort {
-                Sort::Name => Ordering::Equal,
-                Sort::Captured => optional(l.captured(), r.captured(), order),
-                Sort::Recent => optional(l.last_opened, r.last_opened, order),
-            }
-            .then_with(|| {
-                order(natural_ci(
-                    a.as_deref().unwrap_or(&l.title),
-                    b.as_deref().unwrap_or(&r.title),
-                ))
-            })
-            .then_with(|| l.key.cmp(&r.key))
-        });
-        rows.into_iter().map(|(row, _)| row).collect()
+        let tie = |l: &Entry, r: &Entry| {
+            order(natural_ci_titles(&l.title, &r.title)).then_with(|| l.key.cmp(&r.key))
+        };
+        match sort {
+            Sort::Name => rows.sort_unstable_by(|l, r| tie(l, r)),
+            Sort::Captured => rows.sort_unstable_by(|l, r| {
+                optional(l.captured(), r.captured(), order).then_with(|| tie(l, r))
+            }),
+            Sort::Recent => rows.sort_unstable_by(|l, r| {
+                optional(l.last_opened, r.last_opened, order).then_with(|| tie(l, r))
+            }),
+        }
+        rows
     }
 }
 
-fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str, anchored: bool) -> bool {
+#[inline]
+fn contains_adaptive(haystack: &str, needle_lower: &str, exact: bool, anchor: &mut usize) -> bool {
     let (h, n) = (haystack.as_bytes(), needle_lower.as_bytes());
-    if h.len() < n.len() {
+    let Some(last) = h.len().checked_sub(n.len()) else {
         return false;
+    };
+    if n.is_empty() {
+        return true;
     }
-    if !anchored {
-        let tail = n[n.len() - 1];
-        if !haystack.contains(tail as char) && !haystack.contains(tail.to_ascii_uppercase() as char)
-        {
+    let mut start = 0;
+    while start <= last {
+        let idx = *anchor;
+        let key = n[idx];
+        let slice = &h[start + idx..=last + idx];
+        let delta = if !exact && key.is_ascii_lowercase() {
+            slice.iter().position(|&b| (b | 0x20) == key)
+        } else {
+            slice.iter().position(|&b| b == key)
+        };
+        let Some(delta) = delta else {
             return false;
-        }
+        };
+        start += delta;
+        let win = &h[start..start + n.len()];
+        let mismatch = if exact {
+            (win != n).then(|| win.iter().zip(n).position(|(a, b)| a != b).unwrap())
+        } else {
+            win.iter().zip(n).position(|(&a, &b)| {
+                if b.is_ascii_lowercase() {
+                    (a | 0x20) != b
+                } else {
+                    a != b
+                }
+            })
+        };
+        let Some(m) = mismatch else {
+            return true;
+        };
+        *anchor = m;
+        start += 1;
     }
-    let (lo, hi) = (n[0], n[0].to_ascii_uppercase());
-    (0..=h.len() - n.len())
-        .any(|i| (h[i] == lo || h[i] == hi) && h[i..i + n.len()].eq_ignore_ascii_case(n))
+    false
 }
 
 fn optional<T: Ord>(a: Option<T>, b: Option<T>, order: impl Fn(Ordering) -> Ordering) -> Ordering {
@@ -793,33 +847,62 @@ fn optional<T: Ord>(a: Option<T>, b: Option<T>, order: impl Fn(Ordering) -> Orde
     }
 }
 
-/// Compare digit runs without parsing into a finite-width integer.
-/// ASCII letters are compared case-insensitively; non-ASCII strings are
-/// pre-folded by the caller so ordering matches `natural(&a.to_lowercase(), &b.to_lowercase())`.
-fn natural_ci(left: &str, right: &str) -> Ordering {
-    let (mut a, mut b) = (left.as_bytes(), right.as_bytes());
-    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+fn digits(s: &[u8]) -> (&[u8], &[u8]) {
+    let end = s.iter().take_while(|n| n.is_ascii_digit()).count();
+    let zeros = s[..end].iter().take_while(|&&n| n == b'0').count();
+    (&s[zeros..end], &s[end..])
+}
+
+/// Compare digit runs without parsing into a finite-width integer, folding case
+/// lazily from byte 0 only when comparison reaches a cased non-ASCII scalar.
+fn natural_ci_titles(left: &str, right: &str) -> Ordering {
+    natural_cmp(left, right, false)
+}
+
+fn natural_cmp(orig_left: &str, orig_right: &str, folded: bool) -> Ordering {
+    let (mut left, mut right) = (orig_left, orig_right);
+    let keep_or_fold = |c: char| {
+        if c.is_ascii() {
+            Some(c.to_ascii_lowercase())
+        } else if folded || c.to_lowercase().eq([c]) {
+            Some(c)
+        } else {
+            None
+        }
+    };
+    loop {
+        let (a, b) = (left.as_bytes(), right.as_bytes());
+        let (Some(&x), Some(&y)) = (a.first(), b.first()) else {
+            return a.len().cmp(&b.len());
+        };
         if x.is_ascii_digit() && y.is_ascii_digit() {
-            fn digits(s: &[u8]) -> (&[u8], &[u8]) {
-                let end = s.iter().take_while(|n| n.is_ascii_digit()).count();
-                let zeros = s[..end].iter().take_while(|&&n| n == b'0').count();
-                (&s[zeros..end], &s[end..])
-            }
             let ((n, ra), (m, rb)) = (digits(a), digits(b));
             let ord = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
             if !ord.is_eq() {
                 return ord;
             }
-            (a, b) = (ra, rb);
-        } else {
-            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            (left, right) = (&left[a.len() - ra.len()..], &right[b.len() - rb.len()..]);
+        } else if x < 0x80 && y < 0x80 {
+            let ord = if folded {
+                x.cmp(&y)
+            } else {
+                x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
+            };
             if !ord.is_eq() {
                 return ord;
             }
-            (a, b) = (&a[1..], &b[1..]);
+            (left, right) = (&left[1..], &right[1..]);
+        } else {
+            let (ca, cb) = (left.chars().next().unwrap(), right.chars().next().unwrap());
+            let (Some(fa), Some(fb)) = (keep_or_fold(ca), keep_or_fold(cb)) else {
+                return natural_cmp(&orig_left.to_lowercase(), &orig_right.to_lowercase(), true);
+            };
+            if fa != fb {
+                return fa.cmp(&fb);
+            }
+            (left, right) = (&left[ca.len_utf8()..], &right[cb.len_utf8()..]);
         }
     }
-    a.len().cmp(&b.len())
 }
 
 #[cfg(test)]

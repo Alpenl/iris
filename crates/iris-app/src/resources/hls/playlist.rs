@@ -23,10 +23,10 @@ pub(super) struct Live {
 }
 
 fn integer(text: &str) -> Result<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Invalid);
-    }
-    text.parse().map_err(|_| Invalid)
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+        .ok_or(Invalid)
 }
 
 // Parse integral microseconds. Exponents, signs, NaN and rounding a tiny
@@ -122,15 +122,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
     {
         return Err(Invalid);
     }
-    // A truncated or otherwise invalid VOD cannot become a live grant.
-    // Only an explicitly sequenced, untyped window may omit ENDLIST.
     let live = if ended {
         None
     } else {
-        let seconds = target.ok_or(Invalid)?;
-        if vod || seconds > 30 {
-            return Err(Invalid);
-        }
+        let secs = target.filter(|&s| !vod && s <= 30).ok_or(Invalid)?;
         if names.len() > MAX_LIVE_WINDOW_SEGMENTS
             || duration > Duration::from_secs(MAX_LIVE_WINDOW_SECS)
         {
@@ -138,7 +133,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
         }
         Some(Live {
             sequence: sequence.ok_or(Invalid)?,
-            target: Duration::from_secs(seconds),
+            target: Duration::from_secs(secs),
         })
     };
     Ok(Playlist {

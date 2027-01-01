@@ -1,6 +1,5 @@
-//! Bounded classic TIFF still decoding (IFD0 only). Rejects Bayer DNG,
-//! BigTIFF, unsupported compressions or color spaces, and oversized inputs
-//! before allocating pixel storage.
+//! Bounded classic TIFF still decoding (IFD0 only) and shared classic-TIFF
+//! header endianness helpers used across EXIF, DNG, and TIFF preflight.
 use super::{CancelToken, Error, MAX_INPUT, MAX_PIXELS, Pixels, buffer, decoded, pixel_count};
 use std::{io::Cursor, path::Path};
 use tiff::{
@@ -12,6 +11,47 @@ use tiff::{
 const DNG_VERSION: Tag = Tag::Unknown(50706);
 const MAX_ICC_BYTES: usize = 1024 * 1024;
 const MAX_IFD_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy)]
+pub(in crate::worker::still) struct TiffHeader {
+    little: bool,
+    pub(in crate::worker::still) first_ifd: usize,
+}
+
+impl TiffHeader {
+    pub(in crate::worker::still) fn parse(data: &[u8]) -> Option<Self> {
+        let little = match data.get(..4)? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        let raw_off: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+        let first_ifd = if little {
+            u32::from_le_bytes(raw_off)
+        } else {
+            u32::from_be_bytes(raw_off)
+        } as usize;
+        (first_ifd >= 8).then_some(Self { little, first_ifd })
+    }
+
+    #[inline]
+    pub(in crate::worker::still) fn u16(self, bytes: [u8; 2]) -> u16 {
+        if self.little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    }
+
+    #[inline]
+    pub(in crate::worker::still) fn u32(self, bytes: [u8; 4]) -> u32 {
+        if self.little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    }
+}
 
 pub(super) fn accepts(path: &Path) -> bool {
     path.extension()
@@ -36,36 +76,20 @@ fn validate_ifd0(data: &[u8]) -> Result<(), Error> {
             Error::Open
         });
     }
-    let short = if data[0] == b'I' {
-        u16::from_le_bytes
-    } else {
-        u16::from_be_bytes
-    };
-    let long = if data[0] == b'I' {
-        u32::from_le_bytes
-    } else {
-        u32::from_be_bytes
-    };
-    let offset = long(
-        data.get(4..8)
-            .ok_or(Error::Open)?
-            .try_into()
-            .map_err(|_| Error::Open)?,
-    ) as usize;
-    if offset < 8 || offset >= data.len() {
-        return Err(Error::Open);
-    }
-    let bytes = data.get(offset..).ok_or(Error::Open)?;
-    let count = usize::from(short(*bytes.first_chunk().ok_or(Error::Open)?));
+    let hdr = TiffHeader::parse(data).ok_or(Error::Open)?;
+    let bytes = data.get(hdr.first_ifd..).ok_or(Error::Open)?;
+    let count = usize::from(hdr.u16(*bytes.first_chunk().ok_or(Error::Open)?));
     if !(1..=MAX_IFD_ENTRIES).contains(&count) {
         return Err(Error::ImageLimit);
     }
     let len = 6 + count * 12;
-    let body = bytes.get(2..len - 4).ok_or(Error::Open)?;
-    let _ = bytes.get(..len).ok_or(Error::Open)?;
+    let body = bytes
+        .get(..len)
+        .and_then(|s| s.get(2..len - 4))
+        .ok_or(Error::Open)?;
     for entry in body.as_chunks::<12>().0 {
-        let tag = short([entry[0], entry[1]]);
-        let values = long(entry[4..8].try_into().map_err(|_| Error::Open)?) as usize;
+        let tag = hdr.u16([entry[0], entry[1]]);
+        let values = hdr.u32([entry[4], entry[5], entry[6], entry[7]]) as usize;
         let max_values = if tag == 34675 { MAX_ICC_BYTES } else { 65_536 };
         if values > max_values {
             return Err(Error::ImageLimit);
@@ -96,10 +120,9 @@ fn read_icc(decoder: &mut Decoder<Cursor<&[u8]>>) -> Result<Option<Vec<u8>>, Err
         .find_tag_bytes(Tag::IccProfile, &mut bytes, 0)
         .map_err(|_| Error::ImageProfile)?
         .ok_or(Error::ImageProfile)?;
-    if read != count {
-        return Err(Error::ImageProfile);
-    }
-    Ok(Some(bytes))
+    (read == count)
+        .then_some(Some(bytes))
+        .ok_or(Error::ImageProfile)
 }
 
 pub(super) fn decode(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
@@ -141,12 +164,9 @@ pub(super) fn decode(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, 
     }
     let expected = pixels.checked_mul(channels).ok_or(Error::ImageLimit)?;
     let raw = match (bits, decoder.read_image().map_err(map_error)?) {
-        (8, DecodingResult::U8(bytes)) => {
-            if bytes.len() != expected {
-                return Err(Error::Open);
-            }
-            bytes
-        }
+        (8, DecodingResult::U8(bytes)) => (bytes.len() == expected)
+            .then_some(bytes)
+            .ok_or(Error::Open)?,
         (16, DecodingResult::U16(words)) => {
             if words.len() != expected {
                 return Err(Error::Open);

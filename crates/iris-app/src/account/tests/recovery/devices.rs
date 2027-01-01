@@ -1,7 +1,7 @@
 //! Four distinct local clients, one paired space. These are synthetic
 //! client-side snapshots, not a service storing plaintext records.
 use super::*;
-use crate::account::sync::{Batch, Cost, Delivery, Quota};
+use crate::account::sync::{Batch, Cost, Delivery, Merged};
 
 struct Client {
     account: Account,
@@ -35,14 +35,13 @@ impl Client {
     }
 
     fn snapshot<'a>(&self, revision: u64, rows: &'a [RemoteRow]) -> Snapshot<'a, RemoteRow> {
-        Snapshot {
-            stamp: Stamp {
+        snap(
+            Stamp {
                 revision: id(revision),
                 ..self.local
             },
             rows,
-            coverage: Coverage::Full,
-        }
+        )
     }
 
     fn review(
@@ -58,11 +57,7 @@ impl Client {
             &self.account,
             lease,
             CATEGORIES,
-            Snapshot {
-                stamp: self.local,
-                rows,
-                coverage: Coverage::Full,
-            },
+            snap(self.local, rows),
             remote,
             self.now,
         )
@@ -74,7 +69,7 @@ impl Client {
             self.local,
             head,
             self.now,
-            Quota { used: 8, limit: 16 },
+            quota(8, 16),
             costs,
         )
         .unwrap()
@@ -90,20 +85,38 @@ impl Client {
             })
             .unwrap()
     }
-}
 
-fn cost(change: u64, previous: u64, next: u64) -> Cost {
-    Cost {
-        change: id(change),
-        previous,
-        next,
+    fn send_and_ack(&mut self, plan: Preview, head: Stamp, costs: &[Cost], expected: &[Id]) {
+        let batch = self.approve(plan, head, costs);
+        let (delivery, reply) = self.send(batch, head, expected);
+        delivery
+            .acknowledge(
+                &mut self.account,
+                self.local,
+                head,
+                self.now,
+                reply,
+                |ids| ids == expected,
+            )
+            .unwrap();
     }
-}
 
-fn published(record: Record, revision: u64) -> RemoteRow {
-    RemoteRow {
-        record,
-        revision: id(revision),
+    fn merge_at(
+        &mut self,
+        plan: Preview,
+        head: Stamp,
+        choices: &[(Key, Resolution)],
+        commit: impl FnOnce(&[Merged]) -> Option<Id>,
+    ) -> crate::account::sync::Cursor {
+        plan.merge(
+            &mut self.account,
+            self.local,
+            head,
+            self.now,
+            choices,
+            commit,
+        )
+        .unwrap()
     }
 }
 
@@ -122,31 +135,18 @@ fn rewatch(windows: &mut Client, mac: &mut Client, baseline: RemoteRow) -> Remot
     let plan = windows.review(&[hour, hour], first).unwrap();
     let summary = plan.review(&windows.account, now).unwrap();
     assert_eq!((summary.local_count, summary.remote_count), (1, 1));
-    let batch = windows.approve(plan, first.stamp, &[cost(11, 0, 1)]);
-    let (delivery, reply) = windows.send(batch, first.stamp, &[id(11)]);
-    delivery
-        .acknowledge(
-            &mut windows.account,
-            windows.local,
-            first.stamp,
-            now,
-            reply,
-            |ids| ids == [id(11)],
-        )
-        .unwrap();
-    let watched = published(hour.record, 3);
+    windows.send_and_ack(plan, first.stamp, &[cost(11, 0, 1)], &[id(11)]);
+    let watched = remote_row(hour.record, 3);
 
     let incoming = [baseline, watched, watched];
     let head = mac.snapshot(3, &incoming);
     let plan = mac.review(&[rewind], head).unwrap();
     assert_eq!(plan.review(&mac.account, now).unwrap().conflicts(), 1);
-    let cursor = plan
-        .merge(&mut mac.account, mac.local, head.stamp, now, &[], |rows| {
-            assert_eq!(rows.len(), 2);
-            assert!(rows[1].local == rewind && rows[1].alternate == Some(watched));
-            Some(id(5))
-        })
-        .unwrap();
+    let cursor = mac.merge_at(plan, head.stamp, &[], |rows| {
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].local == rewind && rows[1].alternate == Some(watched));
+        Some(id(5))
+    });
     mac.local.revision = id(5);
     assert!(
         cursor
@@ -161,18 +161,10 @@ fn rewatch(windows: &mut Client, mac: &mut Client, baseline: RemoteRow) -> Remot
         ..rewind
     };
     let plan = mac.review(&[rewind], head).unwrap();
-    plan.merge(
-        &mut mac.account,
-        mac.local,
-        head.stamp,
-        now,
-        &choice,
-        |rows| {
-            assert!(rows[1].local == rebased && rows[1].alternate.is_none());
-            Some(id(6))
-        },
-    )
-    .unwrap();
+    mac.merge_at(plan, head.stamp, &choice, |rows| {
+        assert!(rows[1].local == rebased && rows[1].alternate.is_none());
+        Some(id(6))
+    });
     // Choosing this position created a new local change even though the
     // offline client never attempted to send the earlier edit.
     assert_eq!(mac.account.pending_count(now), Some(1));
@@ -183,15 +175,9 @@ fn rewatch(windows: &mut Client, mac: &mut Client, baseline: RemoteRow) -> Remot
     );
     mac.local.revision = id(6);
     let plan = mac.review(&[rebased], head).unwrap();
-    let batch = mac.approve(plan, head.stamp, &[cost(13, 1, 1)]);
-    let (delivery, reply) = mac.send(batch, head.stamp, &[id(13)]);
-    delivery
-        .acknowledge(&mut mac.account, mac.local, head.stamp, now, reply, |ids| {
-            ids == [id(13)]
-        })
-        .unwrap();
+    mac.send_and_ack(plan, head.stamp, &[cost(13, 1, 1)], &[id(13)]);
     assert_eq!(mac.account.pending_count(now), Some(0));
-    let chosen = published(rewind.record, 4);
+    let chosen = remote_row(rewind.record, 4);
 
     let saved = LocalRow {
         record: hour.record,
@@ -204,19 +190,16 @@ fn rewatch(windows: &mut Client, mac: &mut Client, baseline: RemoteRow) -> Remot
     let conflict = &plan.review(&windows.account, now).unwrap().rows[1];
     assert_eq!(conflict.decision, Decision::Conflict);
     assert!(conflict.local == Some(saved) && conflict.remote == Some(chosen));
-    plan.merge(
-        &mut windows.account,
-        windows.local,
+    windows.merge_at(
+        plan,
         head.stamp,
-        now,
         &[(saved.record.key, Resolution::Remote)],
         |rows| {
             assert!(rows[1].local.record == rewind.record);
             assert_eq!(rows[1].local.change, None);
             Some(id(5))
         },
-    )
-    .unwrap();
+    );
     chosen
 }
 
@@ -225,7 +208,7 @@ fn four_clients_reconcile_offline_favorites_after_rewatch_and_a_lost_reply() {
     let now = Instant::now();
     let [mut windows, mut mac, mut wayland, mut x11] =
         [1, 2, 3, 4].map(|device| Client::open(device, now));
-    let baseline = published(favorite(true), 2);
+    let baseline = remote_row(favorite(true), 2);
     let mut second = favorite(true);
     second.key.id = id(9);
     let remove = LocalRow {
@@ -289,26 +272,18 @@ fn four_clients_reconcile_offline_favorites_after_rewatch_and_a_lost_reply() {
 
     // The original attempt had reached its destination. A fresh full pull
     // can confirm both changes without dispatching a duplicate.
-    let tombstone = published(remove.record, 5);
-    let added = published(second, 6);
+    let tombstone = remote_row(remove.record, 5);
+    let added = remote_row(second, 6);
     let received = [chosen, tombstone, added, added];
     let head = wayland.snapshot(6, &received);
     let plan = wayland.review(&edits, head).unwrap();
     let check = plan.review(&wayland.account, now).unwrap();
     assert_eq!(check.remote_count, 3);
     assert_eq!(check.conflicts(), 0);
-    plan.merge(
-        &mut wayland.account,
-        wayland.local,
-        head.stamp,
-        now,
-        &[],
-        |rows| {
-            assert!(rows.iter().all(|row| row.local.change.is_none()));
-            Some(id(5))
-        },
-    )
-    .unwrap();
+    wayland.merge_at(plan, head.stamp, &[], |rows| {
+        assert!(rows.iter().all(|row| row.local.change.is_none()));
+        Some(id(5))
+    });
     assert_eq!(wayland.account.pending_count(now), Some(0));
 
     let head = x11.snapshot(6, &received);
@@ -317,12 +292,11 @@ fn four_clients_reconcile_offline_favorites_after_rewatch_and_a_lost_reply() {
     assert_eq!(summary.conflicts(), 1);
     assert_eq!(summary.rows[0].decision, Decision::Conflict);
     assert_eq!(summary.rows[1].decision, Decision::Equivalent);
-    plan.merge(&mut x11.account, x11.local, head.stamp, now, &[], |rows| {
+    x11.merge_at(plan, head.stamp, &[], |rows| {
         assert_eq!(rows.len(), 3);
         assert!(rows[0].local == restore && rows[0].alternate == Some(tombstone));
         assert!(rows[1].local.record == second && rows[1].local.change.is_none());
         assert!(rows[2].local.record == chosen.record);
         Some(id(5))
-    })
-    .unwrap();
+    });
 }

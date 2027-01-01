@@ -98,28 +98,36 @@ impl Edit {
     }
 
     pub(in crate::ui) fn label(self, english: bool) -> String {
-        let intro = self.rule.intro_seconds;
-        let outro = self.rule.outro_seconds;
-        match (self.cut, english) {
-            (Cut::Intro, false) => format!("本目录 · 跳过片头至当前位置（现为 {intro} 秒）"),
-            (Cut::Intro, true) => {
-                format!("Folder · Skip intro to current position (now {intro} s)")
+        let (intro, outro) = (self.rule.intro_seconds, self.rule.outro_seconds);
+        let (zh, en) = match self.cut {
+            Cut::Intro if english => {
+                return format!("Folder · Skip intro to current position (now {intro} s)");
             }
-            (Cut::Outro, false) => format!("本目录 · 从当前位置跳过片尾（现为 {outro} 秒）"),
-            (Cut::Outro, true) => format!("Folder · Skip credits from here (now {outro} s)"),
-            (Cut::NoIntro, false) => "本目录 · 取消跳过片头".into(),
-            (Cut::NoIntro, true) => "Folder · Stop skipping intros".into(),
-            (Cut::NoOutro, false) => "本目录 · 取消跳过片尾".into(),
-            (Cut::NoOutro, true) => "Folder · Stop skipping credits".into(),
-            (Cut::Clear, false) => "本目录 · 清除片头片尾规则".into(),
-            (Cut::Clear, true) => "Folder · Clear intro and credits skips".into(),
-            (Cut::Undo, false) => "本目录 · 撤销上一次跳过规则更改".into(),
-            (Cut::Undo, true) => "Folder · Undo last skip change".into(),
-            (Cut::Retry, false) => "本目录 · 核对待保存的跳过规则".into(),
-            (Cut::Retry, true) => "Folder · Review pending skip change".into(),
-            (Cut::Discard, false) => "本目录 · 放弃本窗待保存的跳过规则".into(),
-            (Cut::Discard, true) => "Folder · Discard this window’s pending skip change".into(),
-        }
+            Cut::Intro => return format!("本目录 · 跳过片头至当前位置（现为 {intro} 秒）"),
+            Cut::Outro if english => {
+                return format!("Folder · Skip credits from here (now {outro} s)");
+            }
+            Cut::Outro => return format!("本目录 · 从当前位置跳过片尾（现为 {outro} 秒）"),
+            Cut::NoIntro => ("本目录 · 取消跳过片头", "Folder · Stop skipping intros"),
+            Cut::NoOutro => ("本目录 · 取消跳过片尾", "Folder · Stop skipping credits"),
+            Cut::Clear => (
+                "本目录 · 清除片头片尾规则",
+                "Folder · Clear intro and credits skips",
+            ),
+            Cut::Undo => (
+                "本目录 · 撤销上一次跳过规则更改",
+                "Folder · Undo last skip change",
+            ),
+            Cut::Retry => (
+                "本目录 · 核对待保存的跳过规则",
+                "Folder · Review pending skip change",
+            ),
+            Cut::Discard => (
+                "本目录 · 放弃本窗待保存的跳过规则",
+                "Folder · Discard this window’s pending skip change",
+            ),
+        };
+        (if english { en } else { zh }).to_owned()
     }
 }
 
@@ -351,12 +359,27 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::ProfileWorker;
-    use crate::progress::folders::Folder;
+    use crate::{
+        profile::{ProfileClient, ProfileWorker},
+        progress::folders::{Folder, Snapshot},
+    };
     use futures::executor::block_on;
     use iris_app::Player;
     use iris_data::ProfileMode;
     use tempfile::TempDir;
+
+    pub(super) async fn write_rule(
+        snap: Snapshot,
+        client: &ProfileClient,
+        rule: FolderSkip,
+    ) -> Snapshot {
+        snap.write(client, rule)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap()
+    }
 
     #[test]
     fn cuts_use_playback_seconds_keep_a_gap_and_can_be_removed_from_a_short_episode() {
@@ -384,8 +407,7 @@ mod tests {
             };
             let choose =
                 |choices: Choices, cut| choices.edits().find(|entry| entry.cut == cut).unwrap();
-            let intro = choose(initial, Cut::Intro);
-            let outro = choose(initial, Cut::Outro);
+            let (intro, outro) = (choose(initial, Cut::Intro), choose(initial, Cut::Outro));
             assert_eq!(initial.edits().count(), 2);
             assert!(initial.selected(intro, at(999, 100)).is_none());
             assert!(initial.selected(outro, at(100_001, 100)).is_none());
@@ -403,13 +425,7 @@ mod tests {
                 intro_seconds: 10,
                 outro_seconds: 15,
             };
-            let snapshot = empty
-                .write(&client, both)
-                .unwrap()
-                .recv()
-                .await
-                .unwrap()
-                .unwrap();
+            let snapshot = write_rule(empty, &client, both).await;
             let active = Choices(
                 Published {
                     snapshot,
@@ -481,13 +497,7 @@ mod conflicts {
                 intro_seconds: 10,
                 outro_seconds: 0,
             };
-            let base = initial
-                .write(&client, original)
-                .unwrap()
-                .recv()
-                .await
-                .unwrap()
-                .unwrap();
+            let base = super::tests::write_rule(initial, &client, original).await;
             let held = Review {
                 load: open.id(),
                 duration: Duration::from_secs(100),
@@ -498,13 +508,7 @@ mod conflicts {
                 },
                 cut: Cut::Outro,
             };
-            let cleared = base
-                .write(&client, FolderSkip::default())
-                .unwrap()
-                .recv()
-                .await
-                .unwrap()
-                .unwrap();
+            let cleared = super::tests::write_rule(base, &client, FolderSkip::default()).await;
             assert_eq!(
                 base.write(&client, held.next)
                     .unwrap()
@@ -522,8 +526,7 @@ mod conflicts {
             );
             let items = choices.edits().collect::<Vec<_>>();
             assert_eq!(items.len(), 2);
-            assert!(matches!(items[0].cut, Cut::Retry));
-            assert!(matches!(items[1].cut, Cut::Discard));
+            assert!(matches!(items[0].cut, Cut::Retry) && matches!(items[1].cut, Cut::Discard));
             let later = State {
                 duration: Some(held.duration),
                 position: Duration::from_secs(80),
@@ -548,13 +551,7 @@ mod conflicts {
             );
             assert!(held.rebase(different, held.duration).is_none());
             assert!(held.rebase(cleared, Duration::from_secs(90)).is_none());
-            let restored = cleared
-                .write(&client, original)
-                .unwrap()
-                .recv()
-                .await
-                .unwrap()
-                .unwrap();
+            let restored = super::tests::write_rule(cleared, &client, original).await;
             assert_eq!(restored.rule, base.rule);
             assert_ne!(restored.revision, base.revision);
             assert_eq!(

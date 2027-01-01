@@ -26,12 +26,9 @@ pub use iris_core::{
 };
 use std::time::{Duration, Instant};
 
-/// Borrow live host facts at each boundary. The source may be a different
-/// package in the same window providing heat or an indexed transcript.
 pub struct Host<'a> {
     pub index: &'a ManifestIndex,
     pub registration: &'a Registration,
-    /// Host-assigned installation handle used for delegated requests.
     pub instance: u64,
     pub session: &'a mut Session,
     pub scope: Scope,
@@ -82,8 +79,6 @@ impl Origin {
     }
 }
 
-/// A single host event. Only trusted input dispatch creates this value.
-/// A continuation retains the exact grant captured by the rendered control.
 pub struct Invocation {
     origin: Origin,
     call: Call,
@@ -119,7 +114,6 @@ impl Invocation {
         &self.call
     }
 
-    /// A queued local operation must check again inside the profile writer.
     pub fn active(&self) -> bool {
         self.call.is_live()
     }
@@ -148,7 +142,6 @@ impl Invocation {
 
 impl Drop for Invocation {
     fn drop(&mut self) {
-        // An abandoned review must not leave a live delivery behind.
         self.call.cancel_token().cancel();
     }
 }
@@ -164,9 +157,9 @@ pub struct Scene {
 impl Scene {
     fn valid(self, scope: Scope) -> bool {
         matches!(
-            scope, Scope::Normal { profile, media, .. }
-                if profile != 0 && profile == self.key.profile.0
-                    && media != 0 && media == self.generation.media.0
+            scope,
+            Scope::Normal { profile, media, .. }
+                if profile != 0 && profile == self.key.profile.0 && media != 0 && media == self.generation.media.0
         ) && self.key.content.0 != 0
             && self.key.revision.0 != 0
             && !self.live
@@ -232,7 +225,6 @@ pub struct Highlights {
 pub struct Clock {
     pub position_ms: u64,
     pub paused: bool,
-    /// The seek belongs to this sequence and the backend presented its frame.
     pub settled: bool,
     pub manual_seek: bool,
     pub failed: bool,
@@ -285,8 +277,6 @@ impl Highlights {
         });
     }
 
-    /// Called from the existing SetTimelineMeta branch after the host has
-    /// validated the chapter/skip fields. They never enter the peak detector.
     pub fn timeline(
         &mut self,
         host: &mut Host<'_>,
@@ -323,8 +313,7 @@ impl Highlights {
         {
             return Err(ErrorCode::Unsupported);
         }
-        let origin = event.origin.clone();
-        let scope = host.scope;
+        let (origin, scope) = (event.origin.clone(), host.scope);
         event.finish(host, &[Capability::MediaEnhance], || {
             if !scene.valid(scope) {
                 self.clear();
@@ -336,7 +325,6 @@ impl Highlights {
         })?
     }
 
-    /// Only a host-authorized RMS snapshot is accepted. Audience data wins.
     pub fn levels(
         &mut self,
         host: &mut Host<'_>,
@@ -344,21 +332,17 @@ impl Highlights {
         scene: Scene,
         levels: &[(u64, f32)],
     ) -> Result<(), ErrorCode> {
-        let source = event.origin.clone();
-        let scope = host.scope;
+        let (source, scope) = (event.origin.clone(), host.scope);
         let retain = self
             .current(host, scene)
-            .is_some_and(|analysis| !analysis.audio || self.clips.is_some());
+            .is_some_and(|a| !a.audio || self.clips.is_some());
         event.finish(host, &[Capability::ReadMediaAudio], || {
             if !scene.valid(scope) {
                 self.clear();
-                return Ok(());
+            } else if !retain {
+                let next = curve::Curve::audio(scene.duration_ms, levels)?;
+                self.replace_analysis(source, scene, next, true);
             }
-            if retain {
-                return Ok(());
-            }
-            let next = curve::Curve::audio(scene.duration_ms, levels)?;
-            self.replace_analysis(source, scene, next, true);
             Ok(())
         })?
     }
@@ -374,7 +358,6 @@ impl Highlights {
         })
     }
 
-    /// A missing or revoked source leaves the ordinary seek bar intact.
     pub fn samples(&self, host: &Host<'_>, scene: Scene) -> Option<&[f32; 256]> {
         if !has_commands(host.index, host.registration) {
             return None;
@@ -390,8 +373,6 @@ impl Highlights {
         Some(&analysis.curve.samples)
     }
 
-    /// A separately installed highlighter can be authorized for a particular
-    /// source snapshot. Only the command handler can attach this reader.
     pub fn bind_surface(
         &mut self,
         host: &mut Host<'_>,
@@ -406,9 +387,6 @@ impl Highlights {
         })
     }
 
-    /// Read through one window's PluginCenter. The original bindings were
-    /// issued to specific sessions and cannot move to another window or
-    /// survive an equal-looking regrant. Inspection starts no workers.
     pub fn samples_if_current(
         &self,
         index: &ManifestIndex,
@@ -504,8 +482,6 @@ impl Highlights {
         })?
     }
 
-    /// Only a confirmed player clock advances the sequence. User seeks,
-    /// replacement loads, withdrawal and failed seeks end it without effects.
     pub fn tick(
         &mut self,
         host: &Host<'_>,

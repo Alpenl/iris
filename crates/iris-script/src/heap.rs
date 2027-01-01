@@ -3,21 +3,22 @@ use crate::{
     error::{ScriptError, SourceSpan},
     limits::Limits,
     regex::CompiledRegex,
+    validate::is_forbidden_property,
     value::{
         ArrId, Binding, Closure, ClosureId, ElemId, Env, EnvBindings, EnvId, JsElement, JsObject,
-        ObjId, Value,
+        JsStr, ObjId, Value,
     },
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 const OBJECT_BASE_BYTES: usize = 96;
 const ENTRY_OVERHEAD_BYTES: usize = 48;
 const ARRAY_BASE_BYTES: usize = 48;
-const VALUE_SLOT_BYTES: usize = 32;
+pub(crate) const VALUE_SLOT_BYTES: usize = 32;
 const ENV_BASE_BYTES: usize = 64;
 const CLOSURE_BYTES: usize = 64;
 const ELEMENT_BASE_BYTES: usize = 64;
-const STRING_OVERHEAD_BYTES: usize = 24;
+pub(crate) const STRING_OVERHEAD_BYTES: usize = 24;
 
 #[derive(Debug)]
 struct Arena<T> {
@@ -25,16 +26,14 @@ struct Arena<T> {
     free: Vec<usize>,
 }
 
-impl<T> Default for Arena<T> {
-    fn default() -> Self {
+impl<T> Arena<T> {
+    const fn new() -> Self {
         Self {
             slots: Vec::new(),
             free: Vec::new(),
         }
     }
-}
 
-impl<T> Arena<T> {
     #[inline(always)]
     fn alloc(&mut self, val: T) -> usize {
         if let Some(slot) = self.free.pop() {
@@ -87,12 +86,12 @@ pub(crate) struct Heap {
 impl Heap {
     pub(crate) fn new(limits: Limits) -> Self {
         Self {
-            objects: Arena::default(),
-            arrays: Arena::default(),
-            envs: Arena::default(),
+            objects: Arena::new(),
+            arrays: Arena::new(),
+            envs: Arena::new(),
             free_env_bindings: Vec::new(),
-            closures: Arena::default(),
-            elements: Arena::default(),
+            closures: Arena::new(),
+            elements: Arena::new(),
             heap_bytes: 0,
             limits,
         }
@@ -102,6 +101,7 @@ impl Heap {
         *self = Self::new(self.limits);
     }
 
+    #[inline]
     pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), ScriptError> {
         let next = self.heap_bytes.saturating_add(bytes);
         if next > self.limits.max_heap_bytes {
@@ -113,15 +113,28 @@ impl Heap {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn refund_slots(&mut self, slots: usize) {
+        self.heap_bytes = self
+            .heap_bytes
+            .saturating_sub(slots.saturating_mul(VALUE_SLOT_BYTES));
+    }
+
+    #[inline]
     fn charge_str_bytes(&mut self, len: usize) -> Result<(), ScriptError> {
         if len > self.limits.max_string_bytes {
             return Err(ScriptError::StringLimitExceeded {
                 limit: self.limits.max_string_bytes,
             });
         }
-        self.charge_bytes(len.saturating_add(STRING_OVERHEAD_BYTES))
+        if len <= 1 {
+            Ok(())
+        } else {
+            self.charge_bytes(len.saturating_add(STRING_OVERHEAD_BYTES))
+        }
     }
 
+    #[inline]
     fn check_len(&self, len: usize) -> Result<(), ScriptError> {
         if len > self.limits.max_collection_len {
             return Err(ScriptError::CollectionLimitExceeded {
@@ -131,20 +144,47 @@ impl Heap {
         Ok(())
     }
 
-    pub(crate) fn alloc_str(&mut self, s: &str) -> Result<Arc<str>, ScriptError> {
+    pub(crate) fn alloc_str(&mut self, s: &str) -> Result<JsStr, ScriptError> {
         self.charge_str_bytes(s.len())?;
-        Ok(Arc::from(s))
+        Ok(JsStr::from_str(s))
     }
 
-    pub(crate) fn alloc_string(&mut self, s: impl Into<String>) -> Result<Arc<str>, ScriptError> {
+    pub(crate) fn alloc_string(&mut self, s: impl Into<String>) -> Result<JsStr, ScriptError> {
         let s = s.into();
         self.charge_str_bytes(s.len())?;
-        Ok(Arc::from(s))
+        Ok(JsStr::from_string(s))
     }
 
-    pub(crate) fn alloc_arc_str(&mut self, s: Arc<str>) -> Result<Arc<str>, ScriptError> {
-        self.charge_str_bytes(s.len())?;
-        Ok(s)
+    pub(crate) fn alloc_arc_str(&mut self, s: &Arc<str>) -> Result<JsStr, ScriptError> {
+        self.alloc_str(s.as_ref())
+    }
+
+    /// Append `rhs` onto `lhs` (mutating in-place when `lhs` is uniquely owned).
+    pub(crate) fn concat_js_str(
+        &mut self,
+        mut lhs: JsStr,
+        rhs: &str,
+    ) -> Result<JsStr, ScriptError> {
+        if rhs.is_empty() {
+            return Ok(lhs);
+        }
+        let new_len = lhs.len().saturating_add(rhs.len());
+        if new_len > self.limits.max_string_bytes {
+            return Err(ScriptError::StringLimitExceeded {
+                limit: self.limits.max_string_bytes,
+            });
+        }
+        if self.heap_bytes.saturating_add(rhs.len()) <= self.limits.max_heap_bytes
+            && lhs.try_append_in_place(rhs)
+        {
+            self.heap_bytes += rhs.len();
+            return Ok(lhs);
+        }
+        self.charge_bytes(new_len.saturating_add(STRING_OVERHEAD_BYTES))?;
+        let mut out = String::with_capacity(new_len);
+        out.push_str(&lhs);
+        out.push_str(rhs);
+        Ok(JsStr::from_string(out))
     }
 
     pub(crate) fn alloc_regex(
@@ -161,17 +201,19 @@ impl Heap {
 
     pub(crate) fn alloc_object(&mut self, obj: JsObject) -> Result<ObjId, ScriptError> {
         self.check_len(obj.len())?;
-        let cost = OBJECT_BASE_BYTES
-            .saturating_add(obj.len().saturating_mul(ENTRY_OVERHEAD_BYTES))
-            .saturating_add(obj.key_bytes());
-        self.charge_bytes(cost)?;
+        self.charge_bytes(
+            OBJECT_BASE_BYTES
+                .saturating_add(obj.len().saturating_mul(ENTRY_OVERHEAD_BYTES))
+                .saturating_add(obj.key_bytes()),
+        )?;
         Ok(ObjId(self.objects.alloc(obj)))
     }
 
     pub(crate) fn alloc_array(&mut self, items: Vec<Value>) -> Result<ArrId, ScriptError> {
         self.check_len(items.len())?;
-        let cost = ARRAY_BASE_BYTES.saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
-        self.charge_bytes(cost)?;
+        self.charge_bytes(
+            ARRAY_BASE_BYTES.saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES)),
+        )?;
         Ok(ArrId(self.arrays.alloc(items)))
     }
 
@@ -181,16 +223,16 @@ impl Heap {
         is_function_scope: bool,
     ) -> Result<EnvId, ScriptError> {
         self.charge_bytes(ENV_BASE_BYTES)?;
-        let env = Env {
+        let bindings = self
+            .free_env_bindings
+            .pop()
+            .unwrap_or_else(EnvBindings::new);
+        Ok(EnvId(self.envs.alloc(Env {
             parent,
             is_function_scope,
-            bindings: self
-                .free_env_bindings
-                .pop()
-                .unwrap_or_else(EnvBindings::new),
+            bindings,
             escaped: false,
-        };
-        Ok(EnvId(self.envs.alloc(env)))
+        })))
     }
 
     pub(crate) fn alloc_closure(&mut self, closure: Closure) -> Result<ClosureId, ScriptError> {
@@ -199,16 +241,13 @@ impl Heap {
         Ok(ClosureId(self.closures.alloc(closure)))
     }
 
-    /// Mark `env` and all of its lexical ancestors as captured/escaped so they cannot be
-    /// reclaimed eagerly when their enclosing statement or call returns.
     pub(crate) fn mark_env_escaped(&mut self, env: EnvId) {
         let mut cur = Some(env);
         while let Some(id) = cur {
             let env_ref = self.envs.get_mut(id.0);
-            if env_ref.escaped {
+            if std::mem::replace(&mut env_ref.escaped, true) {
                 break;
             }
-            env_ref.escaped = true;
             cur = env_ref.parent;
         }
     }
@@ -217,13 +256,8 @@ impl Heap {
         self.envs.get(env.0).escaped
     }
 
-    /// Reclaim a scope environment immediately on scope exit if no closure ever captured it
-    /// (or any descendant environment), refunding its accounted bytes and recycling its slot.
     pub(crate) fn release_env_if_unescaped(&mut self, env: EnvId) {
-        let Some(existing) = self.envs.slots[env.0].as_ref() else {
-            return;
-        };
-        if existing.escaped {
+        if self.envs.slots[env.0].as_ref().is_none_or(|e| e.escaped) {
             return;
         }
         if let Some(mut removed) = self.envs.slots[env.0].take() {
@@ -244,9 +278,9 @@ impl Heap {
 
     pub(crate) fn alloc_element(&mut self, elem: JsElement) -> Result<ElemId, ScriptError> {
         self.check_len(elem.children.len())?;
-        let cost =
-            ELEMENT_BASE_BYTES.saturating_add(elem.children.len().saturating_mul(VALUE_SLOT_BYTES));
-        self.charge_bytes(cost)?;
+        self.charge_bytes(
+            ELEMENT_BASE_BYTES.saturating_add(elem.children.len().saturating_mul(VALUE_SLOT_BYTES)),
+        )?;
         Ok(ElemId(self.elements.alloc(elem)))
     }
 
@@ -267,15 +301,14 @@ impl Heap {
         value: Value,
         span: Option<SourceSpan>,
     ) -> Result<(), ScriptError> {
-        if crate::validate::is_forbidden_property(&key) {
+        if is_forbidden_property(&key) {
             return Err(ScriptError::forbidden_prop(key.as_ref(), span));
         }
-        if !self.obj(id).contains_key(&key) {
+        if !self.obj(id).contains_key_arc(&key) {
             self.check_len(self.obj(id).len().saturating_add(1))?;
             self.charge_bytes(key.len().saturating_add(ENTRY_OVERHEAD_BYTES))?;
         }
-        self.obj_mut(id).set_arc(key, value, span)?;
-        Ok(())
+        self.obj_mut(id).set_arc(key, value, span).map(|_| ())
     }
 
     #[inline(always)]
@@ -328,7 +361,7 @@ impl Heap {
         value: Value,
         mutable: bool,
     ) -> Result<(), ScriptError> {
-        if let Some(existing) = self.envs.get_mut(env.0).bindings.get_mut(&name) {
+        if let Some(existing) = self.envs.get_mut(env.0).bindings.get_mut_arc(&name) {
             *existing = Binding { value, mutable };
             return Ok(());
         }
@@ -340,27 +373,24 @@ impl Heap {
         Ok(())
     }
 
-    pub(crate) fn env_contains_own(&self, env: EnvId, name: &str) -> bool {
-        self.envs.get(env.0).bindings.contains_key(name)
+    pub(crate) fn env_contains_own_arc(&self, env: EnvId, name: &Arc<str>) -> bool {
+        self.envs.get(env.0).bindings.contains_key_arc(name)
     }
 
     pub(crate) fn env_find_function_scope(&self, mut env: EnvId) -> EnvId {
-        loop {
-            let cur = self.envs.get(env.0);
-            if cur.is_function_scope {
-                return env;
-            }
-            match cur.parent {
-                Some(p) => env = p,
-                None => return env,
-            }
+        while !self.envs.get(env.0).is_function_scope
+            && let Some(p) = self.envs.get(env.0).parent
+        {
+            env = p;
         }
+        env
     }
 
-    pub(crate) fn env_get(&self, mut env: EnvId, name: &str) -> Option<Value> {
+    #[inline]
+    pub(crate) fn env_get_arc(&self, mut env: EnvId, name: &Arc<str>) -> Option<Value> {
         loop {
             let cur = self.envs.get(env.0);
-            if let Some(binding) = cur.bindings.get(name) {
+            if let Some(binding) = cur.bindings.get_arc(name) {
                 return Some(binding.value.clone());
             }
             env = cur.parent?;
@@ -368,10 +398,10 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn env_with_mutable<T>(
+    fn env_with_mutable_arc<T>(
         &mut self,
         mut env: EnvId,
-        name: &str,
+        name: &Arc<str>,
         ref_error: bool,
         missing_span: Option<SourceSpan>,
         const_span: Option<SourceSpan>,
@@ -379,7 +409,7 @@ impl Heap {
     ) -> Result<T, ScriptError> {
         loop {
             let cur = self.envs.get_mut(env.0);
-            if let Some(binding) = cur.bindings.get_mut(name) {
+            if let Some(binding) = cur.bindings.get_mut_arc(name) {
                 if !binding.mutable {
                     return Err(ScriptError::runtime(
                         format!("cannot assign to `const` variable `{name}`"),
@@ -388,40 +418,91 @@ impl Heap {
                 }
                 return Ok(f(binding));
             }
-            match cur.parent {
-                Some(p) => env = p,
-                None => {
-                    let msg = if ref_error {
-                        format!("ReferenceError: `{name}` is not defined")
-                    } else {
-                        format!("undeclared variable `{name}`")
-                    };
-                    return Err(ScriptError::runtime(msg, missing_span));
-                }
-            }
+            let Some(p) = cur.parent else {
+                let msg = if ref_error {
+                    format!("ReferenceError: `{name}` is not defined")
+                } else {
+                    format!("undeclared variable `{name}`")
+                };
+                return Err(ScriptError::runtime(msg, missing_span));
+            };
+            env = p;
         }
     }
 
-    pub(crate) fn env_assign(
+    pub(crate) fn env_assign_arc(
         &mut self,
         env: EnvId,
-        name: &str,
+        name: &Arc<str>,
         value: Value,
         span: Option<SourceSpan>,
     ) -> Result<(), ScriptError> {
-        self.env_with_mutable(env, name, false, span, span, |b| b.value = value)
+        self.env_with_mutable_arc(env, name, false, span, span, |b| b.value = value)
     }
 
-    pub(crate) fn env_update_number(
+    pub(crate) fn env_add_assign_str(
+        &mut self,
+        mut env: EnvId,
+        name: &Arc<str>,
+        old_s: JsStr,
+        rhs: &str,
+        span: Option<SourceSpan>,
+    ) -> Result<Value, ScriptError> {
+        let target = loop {
+            let cur = self.envs.get(env.0);
+            if let Some(b) = cur.bindings.get_arc(name) {
+                if !b.mutable {
+                    return Err(ScriptError::runtime(
+                        format!("cannot assign to `const` variable `{name}`"),
+                        span,
+                    ));
+                }
+                break env.0;
+            }
+            env = cur.parent.ok_or_else(|| {
+                ScriptError::runtime(format!("undeclared variable `{name}`"), span)
+            })?;
+        };
+        let same = !rhs.is_empty()
+            && old_s.strong_count() == 2
+            && self.envs.get(target).bindings.get_arc(name).is_some_and(
+                |b| matches!(&b.value, Value::String(s) if s.ptr_id() == old_s.ptr_id()),
+            );
+        if same {
+            let new_len = old_s.len().saturating_add(rhs.len());
+            if new_len > self.limits.max_string_bytes {
+                return Err(ScriptError::StringLimitExceeded {
+                    limit: self.limits.max_string_bytes,
+                });
+            }
+            self.charge_bytes(rhs.len())?;
+            drop(old_s);
+            if let Some(b) = self.envs.get_mut(target).bindings.get_mut_arc(name)
+                && let Value::String(cur_s) = &mut b.value
+            {
+                let ok = cur_s.try_append_in_place(rhs);
+                debug_assert!(ok);
+                return Ok(b.value.clone());
+            }
+            unreachable!()
+        }
+        let val = Value::String(self.concat_js_str(old_s, rhs)?);
+        if let Some(b) = self.envs.get_mut(target).bindings.get_mut_arc(name) {
+            b.value = val.clone();
+        }
+        Ok(val)
+    }
+
+    pub(crate) fn env_update_number_arc(
         &mut self,
         env: EnvId,
-        name: &str,
+        name: &Arc<str>,
         delta: f64,
         prefix: bool,
         ident_span: SourceSpan,
         op_span: SourceSpan,
     ) -> Result<f64, ScriptError> {
-        self.env_with_mutable(env, name, true, Some(ident_span), Some(op_span), |b| {
+        self.env_with_mutable_arc(env, name, true, Some(ident_span), Some(op_span), |b| {
             let old_n = b.value.to_number();
             let new_n = old_n + delta;
             b.value = Value::Number(new_n);
@@ -429,7 +510,8 @@ impl Heap {
         })
     }
 
-    /// Reclaim unreachable heap slots between top-level invocations and recompute exact live bytes.
+    /// Reclaim unreachable heap slots between top-level invocations and recompute exact
+    /// deduplicated live bytes across all roots (including `export default` and `captured_this`).
     pub(crate) fn collect_garbage(&mut self, root_envs: &[EnvId], root_values: &[Value]) {
         let mut mark_obj = vec![false; self.objects.slots.len()];
         let mut mark_arr = vec![false; self.arrays.slots.len()];
@@ -438,89 +520,86 @@ impl Heap {
         let mut mark_elm = vec![false; self.elements.slots.len()];
 
         enum Work {
-            Obj(ObjId),
-            Arr(ArrId),
-            Env(EnvId),
-            Clo(ClosureId),
-            Elm(ElemId),
+            Obj(usize),
+            Arr(usize),
+            Env(usize),
+            Clo(usize),
+            Elm(usize),
         }
 
-        let mut stack: Vec<Work> = root_envs.iter().copied().map(Work::Env).collect();
+        let mut stack: Vec<Work> = root_envs.iter().map(|e| Work::Env(e.0)).collect();
         let push_val = |v: &Value, stack: &mut Vec<Work>| match v {
-            Value::Object(id) => stack.push(Work::Obj(*id)),
-            Value::Array(id) => stack.push(Work::Arr(*id)),
-            Value::Closure(id) => stack.push(Work::Clo(*id)),
-            Value::Element(id) => stack.push(Work::Elm(*id)),
+            Value::Object(id) => stack.push(Work::Obj(id.0)),
+            Value::Array(id) => stack.push(Work::Arr(id.0)),
+            Value::Closure(id) => stack.push(Work::Clo(id.0)),
+            Value::Element(id) => stack.push(Work::Elm(id.0)),
             _ => {}
         };
-        for val in root_values {
-            push_val(val, &mut stack);
-        }
+        root_values.iter().for_each(|v| push_val(v, &mut stack));
 
         while let Some(item) = stack.pop() {
             match item {
-                Work::Obj(ObjId(i)) if !mark_obj[i] => {
-                    mark_obj[i] = true;
+                Work::Obj(i) if !std::mem::replace(&mut mark_obj[i], true) => {
                     if let Some(obj) = &self.objects.slots[i] {
-                        for (_, v) in obj.iter() {
-                            push_val(v, &mut stack);
-                        }
+                        obj.iter().for_each(|(_, v)| push_val(v, &mut stack));
                     }
                 }
-                Work::Arr(ArrId(i)) if !mark_arr[i] => {
-                    mark_arr[i] = true;
+                Work::Arr(i) if !std::mem::replace(&mut mark_arr[i], true) => {
                     if let Some(arr) = &self.arrays.slots[i] {
-                        for v in arr {
-                            push_val(v, &mut stack);
-                        }
+                        arr.iter().for_each(|v| push_val(v, &mut stack));
                     }
                 }
-                Work::Env(EnvId(i)) if !mark_env[i] => {
-                    mark_env[i] = true;
+                Work::Env(i) if !std::mem::replace(&mut mark_env[i], true) => {
                     if let Some(env) = &self.envs.slots[i] {
                         if let Some(parent) = env.parent {
-                            stack.push(Work::Env(parent));
+                            stack.push(Work::Env(parent.0));
                         }
                         env.bindings
                             .for_each_entry(|_, b| push_val(&b.value, &mut stack));
                     }
                 }
-                Work::Clo(ClosureId(i)) if !mark_clo[i] => {
-                    mark_clo[i] = true;
+                Work::Clo(i) if !std::mem::replace(&mut mark_clo[i], true) => {
                     if let Some(clo) = &self.closures.slots[i] {
-                        stack.push(Work::Env(clo.env));
+                        stack.push(Work::Env(clo.env.0));
                         if let Some(this_val) = &clo.captured_this {
                             push_val(this_val, &mut stack);
                         }
                     }
                 }
-                Work::Elm(ElemId(i)) if !mark_elm[i] => {
-                    mark_elm[i] = true;
+                Work::Elm(i) if !std::mem::replace(&mut mark_elm[i], true) => {
                     if let Some(elm) = &self.elements.slots[i] {
-                        stack.push(Work::Obj(elm.props));
-                        for child in &elm.children {
-                            push_val(child, &mut stack);
-                        }
+                        stack.push(Work::Obj(elm.props.0));
+                        elm.children.iter().for_each(|c| push_val(c, &mut stack));
                     }
                 }
                 _ => {}
             }
         }
 
-        let count_val_str = |v: &Value| match v {
-            Value::String(s) => s.len().saturating_add(STRING_OVERHEAD_BYTES),
-            Value::Regex(re) => re.estimated_bytes(),
-            _ => 0,
+        let mut seen_ptrs = HashSet::new();
+        let mut count_val_str = |v: &Value| -> usize {
+            match v {
+                Value::String(s) if s.len() > 1 && seen_ptrs.insert(s.ptr_id()) => {
+                    s.len().saturating_add(STRING_OVERHEAD_BYTES)
+                }
+                Value::Regex(re) if seen_ptrs.insert(Arc::as_ptr(re) as usize) => {
+                    re.estimated_bytes()
+                }
+                _ => 0,
+            }
         };
-        self.heap_bytes = self
-            .objects
-            .sweep(&mark_obj, |obj| {
+
+        let root_str_bytes = root_values
+            .iter()
+            .fold(0usize, |acc, v| acc.saturating_add(count_val_str(v)));
+        self.heap_bytes = root_str_bytes
+            .saturating_add(self.objects.sweep(&mark_obj, |obj| {
                 obj.iter().fold(OBJECT_BASE_BYTES, |acc, (k, v)| {
                     acc.saturating_add(ENTRY_OVERHEAD_BYTES)
                         .saturating_add(k.len())
                         .saturating_add(count_val_str(v))
                 })
-            })
+            }))
             .saturating_add(self.arrays.sweep(&mark_arr, |arr| {
                 arr.iter().fold(
                     ARRAY_BASE_BYTES.saturating_add(arr.len().saturating_mul(VALUE_SLOT_BYTES)),
@@ -537,7 +616,10 @@ impl Heap {
                 });
                 acc
             }))
-            .saturating_add(self.closures.sweep(&mark_clo, |_| CLOSURE_BYTES))
+            .saturating_add(self.closures.sweep(&mark_clo, |clo| {
+                CLOSURE_BYTES
+                    .saturating_add(clo.captured_this.as_ref().map_or(0, &mut count_val_str))
+            }))
             .saturating_add(self.elements.sweep(&mark_elm, |elm| {
                 elm.children.iter().fold(
                     ELEMENT_BASE_BYTES

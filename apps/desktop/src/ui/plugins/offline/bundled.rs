@@ -2,13 +2,13 @@
 //! contains display text only. There is no install, grant or run action.
 use super::{
     Action, Desktop, Finished, Page, Target,
-    package::{grouped, utc},
+    package::{grouped, permission_list, utc},
 };
 use crate::ui::{
     kit::{ThemeTokens, ellipsis_text, hstack, vstack},
     plugins::{
         PluginCenter, Readout,
-        presentation::{digest, fact, permission_name, reading},
+        presentation::{digest, fact, reading},
     },
 };
 use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px, rgba};
@@ -50,44 +50,31 @@ fn package_details(center: &PluginCenter, package: &Package) -> String {
         Err(InstallError::Untrusted) => "缺少匹配的官方签名审批，拒绝安装".to_owned(),
         Err(_) => "无法核验发行审批，拒绝安装".to_owned(),
     };
-    let permissions = manifest
-        .permissions
-        .iter()
-        .map(|&cap| permission_name(cap))
-        .collect::<Vec<_>>()
-        .join("、");
-    let permissions = if permissions.is_empty() {
-        "无"
-    } else {
-        &permissions
-    };
     format!(
         "{} · 版本 {} · API {}\n播放器随附 · 包和内容摘要均与索引一致\n\
          发行核验 · {approval}\n仅查本机记录，未联网查询最新撤销状态。\n本资料 · {state}\n\
-         声明权限 · {permissions}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
+         声明权限 · {}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
         manifest.id,
         manifest.version,
         manifest.api_version.as_deref().unwrap_or("未声明"),
+        permission_list(&manifest.permissions),
         grouped(&hex_encode(&package.sha256())),
         grouped(&hex_encode(&package.content_sha256())),
     )
 }
 
 fn describe(center: &PluginCenter, result: Result<Bundled, CatalogError>) -> Vec<String> {
-    let inventory = match result {
-        Ok(inventory) => inventory,
-        Err(error) => {
-            return vec![format!(
-                "{} 已停止核验本组随附包。请使用完整的播放器安装包。",
-                failure(error)
-            )];
-        }
-    };
-    inventory
-        .packages()
-        .iter()
-        .map(|package| package_details(center, package))
-        .collect()
+    match result {
+        Ok(inv) => inv
+            .packages()
+            .iter()
+            .map(|p| package_details(center, p))
+            .collect(),
+        Err(err) => vec![format!(
+            "{} 已停止核验本组随附包。请使用完整的播放器安装包。",
+            failure(err)
+        )],
+    }
 }
 
 impl Desktop {
@@ -126,8 +113,9 @@ impl Desktop {
         let details = describe(self.plugin_center.read(cx), result);
         let mut actions = vec![Action::Refresh, Action::Close];
         actions.extend((0..details.len()).map(Action::BundleDetails));
-        panel.page = Page::run_page(
+        panel.page = Page::with_handles(
             panel.page.snapshot.clone(),
+            None,
             None,
             Some(Readout::Bundled(details)),
             actions,
@@ -138,16 +126,14 @@ impl Desktop {
     }
 }
 
-/// One package: its name, the named facts, then what holds for all of them.
 fn package_text(text: &str, t: ThemeTokens) -> Div {
     let mut lines = text.lines();
     let mut head = lines.next().unwrap_or_default().split(" · ");
     let (Some(id), Some(version), Some(api)) = (
         head.next(),
-        head.next().and_then(|part| part.strip_prefix("版本 ")),
-        head.next().and_then(|part| part.strip_prefix("API ")),
+        head.next().and_then(|p| p.strip_prefix("版本 ")),
+        head.next().and_then(|p| p.strip_prefix("API ")),
     ) else {
-        // A failed check has no package to describe, only the reason.
         return div().w_full().text_color(t.danger).child(text.to_owned());
     };
     let mut rows = vstack(4.).w_full().child(
@@ -193,7 +179,7 @@ fn package_text(text: &str, t: ThemeTokens) -> Div {
             .pt(px(2.))
             .text_size(t.text_xs)
             .text_color(t.text_faint)
-            .children(notes.into_iter().map(|note| div().child(note))),
+            .children(notes.into_iter().map(|n| div().child(n))),
     )
 }
 
@@ -211,7 +197,6 @@ pub(in crate::ui::plugins) fn report(
     .accessibility_id("plugins-bundle-list")
     .gap(px(0.))
     .py(px(8.))
-    // One child for each package, so that focus can scroll to its number.
     .children(details.iter().enumerate().map(|(index, text)| {
         div()
             .w_full()

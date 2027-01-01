@@ -1,7 +1,7 @@
 //! Single-use, read-only libmpv input. Only the existing event worker
 //! registers a stream. Native callbacks never invoke the client or perform
 //! network I/O. A full queue applies backpressure to the authorized producer.
-use super::{Mpv, Result, check, cstr, sys};
+use super::{Mpv, Result, check, cstr, str_node, sys};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     ptr,
@@ -146,7 +146,7 @@ unsafe extern "C" fn read(cookie: *mut c_void, out: *mut c_char, capacity: u64) 
             reader.offset += length;
             return length as i64;
         }
-        reader.chunk = Vec::new();
+        reader.chunk.clear();
         reader.offset = 0;
         match reader.queue.recv_timeout(Duration::from_millis(20)) {
             Ok(bytes) => reader.chunk = bytes,
@@ -181,12 +181,7 @@ impl Mpv {
             code: sys::MPV_ERROR_INVALID_PARAMETER,
             context: "audio input path".into(),
         })?)?;
-        let mut value = sys::mpv_node {
-            format: sys::MPV_FORMAT_STRING,
-            u: sys::mpv_node_u {
-                string: path.as_ptr().cast_mut(),
-            },
-        };
+        let mut value = str_node(path.as_ptr());
         let mut list = sys::mpv_node_list {
             num: 1,
             values: &mut value,

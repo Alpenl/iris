@@ -70,15 +70,21 @@ fn annex_b(bytes: &[u8], first: bool) -> Result<()> {
     if !bytes.starts_with(&[0, 0, 1]) && !bytes.starts_with(&[0, 0, 0, 1]) {
         return Err(Invalid);
     }
-    let (mut sps, mut pps, mut picture) = (false, false, false);
-    for (offset, window) in bytes.windows(3).enumerate() {
-        if window != [0, 0, 1] {
+    let (mut sps, mut pps, mut picture, mut i) = (false, false, false, 2usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b > 1 {
+            i += 3;
             continue;
         }
-        let nal = bytes.get(offset + 3..).ok_or(Invalid)?;
-        if nal.len() < 2 || nal[0] & 0x80 != 0 {
-            return Err(Invalid);
+        if b != 1 || bytes[i - 1] != 0 || bytes[i - 2] != 0 {
+            i += 1;
+            continue;
         }
+        let nal = bytes
+            .get(i + 1..)
+            .filter(|n| n.len() >= 2 && n[0] & 0x80 == 0)
+            .ok_or(Invalid)?;
         match nal[0] & 0x1f {
             7 if nal.len() >= 5 => sps = true,
             8 => pps = true,
@@ -87,11 +93,9 @@ fn annex_b(bytes: &[u8], first: bool) -> Result<()> {
             6 | 9 | 12 => (),
             _ => return Err(Invalid),
         }
+        i += 3;
     }
-    if !picture {
-        return Err(Invalid);
-    }
-    Ok(())
+    picture.then_some(()).ok_or(Invalid)
 }
 
 fn adts(mut data: &[u8]) -> Result<()> {

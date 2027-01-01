@@ -120,21 +120,22 @@ fn a_command_alone_cannot_open_a_panel_or_displace_the_builtin_minutes_contract(
 fn one_result_must_request_exactly_the_reviewed_panel() {
     use runner::HostCommand::*;
     let open = |id: &str| OpenDockPanel {
-        panel_id: id.to_owned(),
+        panel_id: id.into(),
     };
     assert!(panel::requested("study", &[open("study")]));
-    assert!(!panel::requested("study", &[]));
-    assert!(!panel::requested("study", &[open("note_highlight")]));
-    assert!(!panel::requested("study", &[open("study"), open("study")]));
-    assert!(!panel::requested(
-        "study",
-        &[
+    for bad in [
+        vec![],
+        vec![open("note_highlight")],
+        vec![open("study"), open("study")],
+        vec![
             open("study"),
             ShowToast {
-                message: "extra".into()
-            }
-        ]
-    ));
+                message: "extra".into(),
+            },
+        ],
+    ] {
+        assert!(!panel::requested("study", &bad));
+    }
 }
 
 #[test]
@@ -189,24 +190,22 @@ fn panel_access_rejects_wrong_cut_missing_decisions_and_unrelated_grants() {
     )
     .unwrap();
     assert!(entry.approved_panel(&owner, scope, original, "next_highlight"));
-    assert!(!entry.approved_panel(&owner, scope, original, "play_highlights"));
-    assert!(!entry.approved_panel(&owner, scope, changed, "next_highlight"));
-    assert!(!entry.approved_panel(&owner, scope, target(), "next_highlight"));
-    assert!(!entry.approved_panel(
-        &owner,
-        scope,
-        Target {
-            session: 10,
-            ..original
-        },
-        "next_highlight"
-    ));
-    assert!(!entry.approved_panel(
-        &owner,
-        Scope::normal(7, 9, 12, 13),
-        original,
-        "next_highlight"
-    ));
+    for (sc, tgt, cmd) in [
+        (scope, original, "play_highlights"),
+        (scope, changed, "next_highlight"),
+        (scope, target(), "next_highlight"),
+        (
+            scope,
+            Target {
+                session: 10,
+                ..original
+            },
+            "next_highlight",
+        ),
+        (Scope::normal(7, 9, 12, 13), original, "next_highlight"),
+    ] {
+        assert!(!entry.approved_panel(&owner, sc, tgt, cmd));
+    }
 }
 
 #[test]

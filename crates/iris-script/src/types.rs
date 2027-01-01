@@ -3,6 +3,15 @@ use crate::error::{CallbackId, HostError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+/// Static AST summary of host capabilities referenced by literals and member calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticHostUsage {
+    pub annotations_cmd: bool,
+    pub playback_cmd: bool,
+    pub notifications: bool,
+    pub read_state: bool,
+}
+
 /// Recognized module entry exports supported by Iris script plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -266,6 +266,29 @@ impl Desktop {
         })
     }
 
+    fn disconnect_changed_source_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let a = self.appearance;
+        if let Some(panel) = &mut self.sources {
+            panel.disconnect();
+            panel.notice = Some(a.label(
+                "当前窗口或所选内容已更改，点播已取消。",
+                "Window or selection changed; playback cancelled.",
+            ));
+            panel.mount(window, cx);
+        }
+    }
+
+    fn reject_changed_source_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let a = self.appearance;
+        if let Some(panel) = &mut self.sources {
+            panel.notice = Some(a.label(
+                "点播授权或临时文件已更改，已停止。",
+                "Playback authorization or temporary file changed. Stopped.",
+            ));
+            panel.mount(window, cx);
+        }
+    }
+
     fn install_source_playback(
         &mut self,
         request: &OpenRequest,
@@ -381,14 +404,7 @@ impl Desktop {
         let Some(profile) = self.validate_source_panel_profile(profile, panel_profile, revision)
         else {
             cancel.cancel();
-            if let Some(panel) = &mut self.sources {
-                panel.disconnect();
-                panel.notice = Some(a.label(
-                    "当前窗口或所选内容已更改，点播已取消。",
-                    "Window or selection changed; playback cancelled.",
-                ));
-                panel.mount(window, cx);
-            }
+            self.disconnect_changed_source_panel(window, cx);
             return;
         };
         let Some(panel) = &mut self.sources else {
@@ -405,13 +421,13 @@ impl Desktop {
                 panel.mount(window, cx);
                 return;
             }
-            DirectOutcome::DirectErr(direct) => {
-                panel.notice = Some(direct.message(a.english()));
+            DirectOutcome::DirectErr(d) => {
+                panel.notice = Some(d.message(a.english()));
                 panel.mount(window, cx);
                 return;
             }
-            DirectOutcome::Fail(fail) => {
-                panel.notice = Some(fail.message(a.english()));
+            DirectOutcome::Fail(f) => {
+                panel.notice = Some(f.message(a.english()));
                 panel.mount(window, cx);
                 return;
             }
@@ -421,11 +437,7 @@ impl Desktop {
             .filter(|_| input.check().is_ok())
         else {
             cancel.cancel();
-            panel.notice = Some(a.label(
-                "点播授权或临时文件已更改，已停止。",
-                "Playback authorization or temporary file changed. Stopped.",
-            ));
-            panel.mount(window, cx);
+            self.reject_changed_source_stage(window, cx);
             return;
         };
         self.sources = None;
@@ -777,14 +789,7 @@ impl Desktop {
         };
         let Some(profile) = self.validate_source_panel_profile(profile, panel_profile, revision)
         else {
-            if let Some(panel) = &mut self.sources {
-                panel.disconnect();
-                panel.notice = Some(a.label(
-                    "当前窗口或所选内容已更改，点播已取消。",
-                    "Window or selection changed; playback cancelled.",
-                ));
-                panel.mount(window, cx);
-            }
+            self.disconnect_changed_source_panel(window, cx);
             return;
         };
         let Some(panel) = &mut self.sources else {
@@ -845,11 +850,7 @@ impl Desktop {
             _ => source.on_revoke(notify),
         };
         let Some(revoke) = registration.ok().filter(|_| input.check().is_ok()) else {
-            panel.notice = Some(a.label(
-                "点播授权或临时文件已更改，已停止。",
-                "Playback authorization or temporary file changed. Stopped.",
-            ));
-            panel.mount(window, cx);
+            self.reject_changed_source_stage(window, cx);
             return;
         };
         let Some(session) = panel.session.take() else {

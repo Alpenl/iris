@@ -178,51 +178,39 @@ impl Client {
     }
 
     fn offer(&mut self, service: &Mailbox, owner: u64, now: Instant) -> Pending {
-        let local = self.stamp(owner, 2);
-        let remote = self.stamp(owner, 3);
-        // Deliberately reuse the same change ID under different accounts.
+        let (local, remote) = (self.stamp(owner, 2), self.stamp(owner, 3));
+        let mk_row = |category, k, value, chg| LocalRow {
+            record: Record {
+                key: Key {
+                    category,
+                    id: id(k),
+                },
+                value: Some(value),
+            },
+            base: None,
+            change: Some(id(chg)),
+        };
         let rows = [
-            LocalRow {
-                record: Record {
-                    key: Key {
-                        category: Category::Favorite,
-                        id: id(1),
-                    },
-                    value: Some(Value::Favorite),
-                },
-                base: None,
-                change: Some(id(41)),
-            },
-            LocalRow {
-                record: Record {
-                    key: Key {
-                        category: Category::Bookmark,
-                        id: id(2),
-                    },
-                    value: Some(Value::Bookmark(id(2))),
-                },
-                base: None,
-                change: Some(id(42)),
-            },
+            mk_row(Category::Favorite, 1, Value::Favorite, 41),
+            mk_row(Category::Bookmark, 2, Value::Bookmark(id(2)), 42),
         ];
         let lease = self
             .account
             .lease(Authority::Iris(local.space), now)
             .unwrap();
+        fn snap<T>(stamp: Stamp, rows: &[T]) -> Snapshot<'_, T> {
+            Snapshot {
+                stamp,
+                rows,
+                coverage: Coverage::Full,
+            }
+        }
         let preview = sync::preview(
             &self.account,
             lease,
             &[Category::Favorite],
-            Snapshot {
-                stamp: local,
-                rows: &rows,
-                coverage: Coverage::Full,
-            },
-            Snapshot {
-                stamp: remote,
-                rows: &[],
-                coverage: Coverage::Full,
-            },
+            snap(local, &rows),
+            snap(remote, &[]),
             now,
         )
         .unwrap();
@@ -246,10 +234,12 @@ impl Client {
             .unwrap();
         let (delivery, answer) = batch
             .dispatch(&self.account, local, remote, now, |slot, ids| {
-                let device = slot.local.device;
-                let credential = slot.credential;
-                let target = remote.space;
-                let ids = ids.to_vec();
+                let (device, credential, target, ids) = (
+                    slot.local.device,
+                    slot.credential,
+                    remote.space,
+                    ids.to_vec(),
+                );
                 service.call(move |s| s.receive(device, target, credential, ids))
             })
             .unwrap();

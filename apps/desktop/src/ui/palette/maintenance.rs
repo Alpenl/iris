@@ -211,19 +211,8 @@ mod tests {
         ] {
             assert!(rows(other, Page::Commands, "").contains(&Item::Page(Page::Guide)));
             assert!(rows(other, Page::Guide, "").contains(&Item::Page(Page::Maintenance)));
-            for query in [
-                "backup 旧资料",
-                "导入旧资料",
-                "Import and recovery",
-                "资料位置",
-                "备份偏好",
-                "恢复设置",
-                "profile location",
-            ] {
-                assert_eq!(
-                    rows(other, Page::Commands, query),
-                    [Item::Page(Page::Maintenance)]
-                );
+            for query in "backup 旧资料|导入旧资料|Import and recovery|资料位置|备份偏好|恢复设置|profile location".split('|') {
+                assert_eq!(rows(other, Page::Commands, query), [Item::Page(Page::Maintenance)]);
             }
             assert_eq!(rows(other, Page::Maintenance, ""), entries[..2]);
             assert!(entries[2..].iter().all(|item| !other.permits(*item)));

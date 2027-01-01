@@ -1,85 +1,12 @@
 //! Declarative catalog for all 49 persisted [`Preferences`] fields, subpage
 //! navigation rows, and unified bilingual cross-page search.
 
-use super::types::{Category, SettingsState, Subpage};
+use super::types::{Category, SettingsState, ShortcutRow, Subpage};
 use crate::ui::kit::builtin_themes;
+use iris_base::text::CaseInsensitiveNeedle;
 use iris_data::config::{Change, Preferences};
-
-macro_rules! define_setting_ids {
-    ($( $variant:ident => $slug:literal ),+ $(,)?) => {
-        /// Every persisted setting surfaced in the Settings window (49/49).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub(crate) enum SettingId {
-            $( $variant, )+
-        }
-
-        impl SettingId {
-            pub(crate) const fn id(self) -> &'static str {
-                match self {
-                    $( Self::$variant => $slug, )+
-                }
-            }
-        }
-    };
-}
-
-define_setting_ids! {
-    // General (2)
-    Language => "language",
-    StartWindow => "start_window",
-    // Appearance hero (1)
-    Theme => "theme",
-    // Appearance main (4)
-    UiSize => "ui_size",
-    FramelessWindow => "frameless_window",
-    TimelineVisibility => "timeline_visibility",
-    TimelineStyle => "timeline_style",
-    // Appearance advanced (8)
-    AlwaysOnTopMode => "always_on_top_mode",
-    MusicModeFit => "music_mode_fit",
-    FineTools => "fine_tools",
-    FullscreenHideMs => "fullscreen_hide_ms",
-    OsdPosition => "osd_position",
-    FullscreenClock => "fullscreen_clock",
-    UiFont => "ui_font",
-    MonoFont => "mono_font",
-    // Playback main (10)
-    EndBehavior => "end_behavior",
-    ResumePlayback => "resume_playback",
-    SeekStep => "seek_step",
-    HoldSpeed => "hold_speed",
-    SingleWindow => "single_window",
-    FitWindowToVideo => "fit_window_to_video",
-    OpenWindowSize => "open_window_size",
-    RememberWindowSize => "remember_window_size",
-    ScreenshotDir => "screenshot_dir",
-    ScreenshotFormat => "screenshot_format",
-    // Playback advanced (8)
-    SpeedStep => "speed_step",
-    SimultaneousPlayback => "simultaneous_playback",
-    HardwareDecoding => "hardware_decoding",
-    ScreenshotSubtitles => "screenshot_subtitles",
-    ScreenshotClipboard => "screenshot_clipboard",
-    PhotoDefaultView => "photo_default_view",
-    PhotoDblclick => "photo_dblclick",
-    PhotoFilmstrip => "photo_filmstrip",
-    // Tracks main (7)
-    SubLang => "sub_lang",
-    SubFont => "sub_font",
-    SubBorder => "sub_border",
-    SubShadow => "sub_shadow",
-    SubBgOpacity => "sub_bg_opacity",
-    AudioPitch => "audio_pitch",
-    AudioPassthrough => "audio_passthrough",
-    // Tracks advanced (7)
-    AssOverride => "ass_override",
-    SecondarySubPos => "secondary_sub_pos",
-    AudioGain => "audio_gain",
-    DownmixNormalize => "downmix_normalize",
-    DownmixLfe => "downmix_lfe",
-    DownmixCenter => "downmix_center",
-    DownmixSurround => "downmix_surround",
-}
+#[cfg(test)]
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LocalizedText {
@@ -91,14 +18,9 @@ impl LocalizedText {
     pub(crate) const fn new(zh: &'static str, en: &'static str) -> Self {
         Self { zh, en }
     }
-
-    pub(crate) const fn same(label: &'static str) -> Self {
-        Self {
-            zh: label,
-            en: label,
-        }
+    pub(crate) const fn same(s: &'static str) -> Self {
+        Self { zh: s, en: s }
     }
-
     pub(crate) const fn get(self, english: bool) -> &'static str {
         if english { self.en } else { self.zh }
     }
@@ -191,117 +113,60 @@ impl SubpageLinkKind {
 const fn opt(zh: &'static str, en: &'static str) -> LocalizedText {
     LocalizedText::new(zh, en)
 }
-
 const fn same(label: &'static str) -> LocalizedText {
     LocalizedText::same(label)
 }
+const fn stepper_kind(
+    min: f64,
+    max: f64,
+    step: f64,
+    unit: &'static str,
+    decimals: usize,
+) -> ControlKind {
+    ControlKind::Stepper {
+        min,
+        max,
+        step,
+        unit,
+        decimals,
+    }
+}
 
-const OPT_LANG: &[LocalizedText] = &[opt("跟随系统", "System"), same("中文"), same("English")];
-const OPT_START_WINDOW: &[LocalizedText] = &[
-    opt("继承上次状态", "Restore previous"),
-    opt("默认尺寸居中", "Default centered"),
-];
-const OPT_UI_SIZE: &[LocalizedText] = &[
-    opt("小", "Small"),
-    opt("标准", "Standard"),
-    opt("大", "Large"),
-    opt("特大", "Extra large"),
-];
-const OPT_FRAME: &[LocalizedText] = &[opt("标准", "Standard"), opt("无边框", "Frameless")];
-const OPT_TIMELINE_VIS: &[LocalizedText] = &[
-    opt("悬停", "Hover"),
-    opt("始终", "Always"),
-    opt("隐藏", "Hidden"),
-];
-const OPT_TIMELINE_STYLE: &[LocalizedText] = &[opt("传统", "Standard"), opt("高能", "Energy")];
-const OPT_ON_TOP: &[LocalizedText] = &[
-    opt("从不", "Never"),
-    opt("始终", "Always"),
-    opt("仅播放时", "Playing"),
-];
-const OPT_HIDE_MS: &[LocalizedText] = &[same("1.5s"), same("2s"), same("3s"), same("5s")];
-const OPT_OSD_POS: &[LocalizedText] = &[
-    opt("顶部居中", "Top center"),
-    opt("左上", "Top left"),
-    opt("右上", "Top right"),
-    opt("底部居中", "Bottom center"),
-];
-const OPT_CLOCK: &[LocalizedText] = &[opt("关闭", "Off"), same("HH:mm"), same("HH:mm:ss")];
-const OPT_END_BEHAVIOR: &[LocalizedText] = &[
-    opt("暂停", "Pause"),
-    opt("顺序连播", "Play next"),
-    opt("列表循环", "Repeat all"),
-    opt("单曲循环", "Loop"),
-    opt("随机", "Shuffle"),
-];
-const OPT_SEEK_STEP: &[LocalizedText] = &[
-    same("3s"),
-    same("5s"),
-    same("10s"),
-    same("15s"),
-    same("30s"),
-];
-const OPT_HOLD_SPEED: &[LocalizedText] = &[opt("关", "Off"), same("2×"), same("2.5×"), same("3×")];
-const OPT_OPEN_SIZE: &[LocalizedText] = &[
-    opt("默认", "Default"),
-    same("50%"),
-    same("100%"),
-    same("150%"),
-    same("200%"),
-    opt("全屏", "Fullscreen"),
-];
-const OPT_SCREENSHOT_FMT: &[LocalizedText] = &[same("PNG"), same("JPEG"), same("WebP")];
-const OPT_SPEED_STEP: &[LocalizedText] = &[same("0.01"), same("0.05"), same("0.1"), same("0.25")];
-const OPT_HWDEC: &[LocalizedText] = &[opt("自动", "Auto"), opt("软解", "Software")];
-const OPT_PHOTO_VIEW: &[LocalizedText] =
-    &[opt("适应窗口", "Fit window"), opt("原始 1:1", "Actual 1:1")];
-const OPT_PHOTO_DBL: &[LocalizedText] = &[
-    opt("切换 1:1", "Toggle 1:1"),
-    opt("跟随视频", "Follow video"),
-];
-const OPT_SUB_LANG: &[LocalizedText] = &[
-    opt("简中", "zh-Hans"),
-    opt("繁中", "zh-Hant"),
-    opt("英文", "English"),
-    opt("自动", "Auto"),
-];
-const OPT_ASS_OVERRIDE: &[LocalizedText] = &[
-    opt("保持原样", "Preserve"),
-    opt("仅缩放", "Scale only"),
-    opt("覆盖样式", "Override"),
-    opt("去除特效", "Strip FX"),
-];
-const OPT_PASSTHROUGH: &[LocalizedText] =
-    &[opt("关闭", "Off"), same("AC-3 / DTS"), opt("全部", "All")];
+macro_rules! define_opts {
+    ($( $name:ident = [ $( $item:expr ),+ $(,)? ]; )+) => {
+        $( const $name: &[LocalizedText] = &[ $( $item ),+ ]; )+
+    };
+}
 
-const STEPPER_BORDER: ControlKind = ControlKind::Stepper {
-    min: 0.0,
-    max: 10.0,
-    step: 0.5,
-    unit: "",
-    decimals: 1,
-};
-const STEPPER_DB: ControlKind = ControlKind::Stepper {
-    min: -12.0,
-    max: 12.0,
-    step: 0.5,
-    unit: " dB",
-    decimals: 1,
-};
-const STEPPER_BG_OPACITY: ControlKind = ControlKind::Stepper {
-    min: 0.0,
-    max: 100.0,
-    step: 10.0,
-    unit: "%",
-    decimals: 0,
-};
-const STEPPER_SECONDARY_POS: ControlKind = ControlKind::Stepper {
-    min: 0.0,
-    max: 150.0,
-    step: 5.0,
-    unit: "%",
-    decimals: 0,
-};
+define_opts! {
+    OPT_LANG = [opt("跟随系统", "System"), same("中文"), same("English")];
+    OPT_START_WINDOW = [opt("继承上次状态", "Restore previous"), opt("默认尺寸居中", "Default centered")];
+    OPT_UI_SIZE = [opt("小", "Small"), opt("标准", "Standard"), opt("大", "Large"), opt("特大", "Extra large")];
+    OPT_FRAME = [opt("标准", "Standard"), opt("无边框", "Frameless")];
+    OPT_TIMELINE_VIS = [opt("悬停", "Hover"), opt("始终", "Always"), opt("隐藏", "Hidden")];
+    OPT_TIMELINE_STYLE = [opt("传统", "Standard"), opt("高能", "Energy")];
+    OPT_ON_TOP = [opt("从不", "Never"), opt("始终", "Always"), opt("仅播放时", "Playing")];
+    OPT_HIDE_MS = [same("1.5s"), same("2s"), same("3s"), same("5s")];
+    OPT_OSD_POS = [opt("顶部居中", "Top center"), opt("左上", "Top left"), opt("右上", "Top right"), opt("底部居中", "Bottom center")];
+    OPT_CLOCK = [opt("关闭", "Off"), same("HH:mm"), same("HH:mm:ss")];
+    OPT_END_BEHAVIOR = [opt("暂停", "Pause"), opt("顺序连播", "Play next"), opt("列表循环", "Repeat all"), opt("单曲循环", "Loop"), opt("随机", "Shuffle")];
+    OPT_SEEK_STEP = [same("3s"), same("5s"), same("10s"), same("15s"), same("30s")];
+    OPT_HOLD_SPEED = [opt("关", "Off"), same("2×"), same("2.5×"), same("3×")];
+    OPT_OPEN_SIZE = [opt("默认", "Default"), same("50%"), same("100%"), same("150%"), same("200%"), opt("全屏", "Fullscreen")];
+    OPT_SCREENSHOT_FMT = [same("PNG"), same("JPEG"), same("WebP")];
+    OPT_SPEED_STEP = [same("0.01"), same("0.05"), same("0.1"), same("0.25")];
+    OPT_HWDEC = [opt("自动", "Auto"), opt("软解", "Software")];
+    OPT_PHOTO_VIEW = [opt("适应窗口", "Fit window"), opt("原始 1:1", "Actual 1:1")];
+    OPT_PHOTO_DBL = [opt("切换 1:1", "Toggle 1:1"), opt("跟随视频", "Follow video")];
+    OPT_SUB_LANG = [opt("简中", "zh-Hans"), opt("繁中", "zh-Hant"), opt("英文", "English"), opt("自动", "Auto")];
+    OPT_ASS_OVERRIDE = [opt("保持原样", "Preserve"), opt("仅缩放", "Scale only"), opt("覆盖样式", "Override"), opt("去除特效", "Strip FX")];
+    OPT_PASSTHROUGH = [opt("关闭", "Off"), same("AC-3 / DTS"), opt("全部", "All")];
+}
+
+const STEPPER_BORDER: ControlKind = stepper_kind(0.0, 10.0, 0.5, "", 1);
+const STEPPER_DB: ControlKind = stepper_kind(-12.0, 12.0, 0.5, " dB", 1);
+const STEPPER_BG_OPACITY: ControlKind = stepper_kind(0.0, 100.0, 10.0, "%", 0);
+const STEPPER_SECONDARY_POS: ControlKind = stepper_kind(0.0, 150.0, 5.0, "%", 0);
 
 macro_rules! opt_sec {
     () => {
@@ -329,10 +194,26 @@ macro_rules! flag_adv {
 }
 macro_rules! define_settings {
     ($(
-        $id:ident in $cat:ident $(@$adv:ident)? $([$sec:ident])? : ($zh:literal, $en:literal)
+        $id:ident ($slug:literal) in $cat:ident $(@$adv:ident)? $([$sec:ident])? : ($zh:literal, $en:literal)
         $(desc ($dzh:literal, $den:literal))?
         | $kw:literal => $kind:expr
     );+ $(;)?) => {
+        /// Every persisted setting surfaced in the Settings window (49 rows + Theme hero).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(crate) enum SettingId {
+            Theme,
+            $( $id, )+
+        }
+
+        impl SettingId {
+            pub(crate) const fn id(self) -> &'static str {
+                match self {
+                    Self::Theme => "theme",
+                    $( Self::$id => $slug, )+
+                }
+            }
+        }
+
         pub(crate) const SETTINGS: &[SettingSpec] = {
             use ControlKind::*;
             &[
@@ -352,146 +233,92 @@ macro_rules! define_settings {
 }
 
 define_settings! {
-    // General (2)
-    Language in General : ("语言 / Language", "Language") | "locale 中文 英文 system" => Segmented(OPT_LANG);
-    StartWindow in General : ("启动窗口", "Startup window") | "launch startup restore centered" => Segmented(OPT_START_WINDOW);
-    // Appearance main (4)
-    UiSize in Appearance : ("界面大小", "Interface size") | "scale zoom density 缩放 字体大小" => Segmented(OPT_UI_SIZE);
-    FramelessWindow in Appearance : ("窗口", "Window") | "frame chrome borderless 无边框" => Segmented(OPT_FRAME);
-    TimelineVisibility in Appearance : ("进度条显示", "Timeline display") | "timeline scrub seekbar 进度条 悬停 隐藏" => Segmented(OPT_TIMELINE_VIS);
-    TimelineStyle in Appearance : ("进度条样式", "Timeline style")
+    Language ("language") in General : ("语言 / Language", "Language") | "locale 中文 英文 system" => Segmented(OPT_LANG);
+    StartWindow ("start_window") in General : ("启动窗口", "Startup window") | "launch startup restore centered" => Segmented(OPT_START_WINDOW);
+    UiSize ("ui_size") in Appearance : ("界面大小", "Interface size") | "scale zoom density 缩放 字体大小" => Segmented(OPT_UI_SIZE);
+    FramelessWindow ("frameless_window") in Appearance : ("窗口", "Window") | "frame chrome borderless 无边框" => Segmented(OPT_FRAME);
+    TimelineVisibility ("timeline_visibility") in Appearance : ("进度条显示", "Timeline display") | "timeline scrub seekbar 进度条 悬停 隐藏" => Segmented(OPT_TIMELINE_VIS);
+    TimelineStyle ("timeline_style") in Appearance : ("进度条样式", "Timeline style")
         desc ("高能用曲线显示热度或响度", "Energy shows a heat or loudness curve")
         | "curve heatmap loudness 高能 曲线 传统" => Segmented(OPT_TIMELINE_STYLE);
-    // Appearance advanced (8)
-    AlwaysOnTopMode in Appearance @adv [SECTION_WINDOW] : ("窗口置顶", "Always on top") | "pin topmost float 置顶" => Segmented(OPT_ON_TOP);
-    MusicModeFit in Appearance @adv [SECTION_WINDOW] : ("音乐模式贴合封面", "Fit window to album cover") | "music audio cover fit 音乐 封面" => Toggle;
-    FineTools in Appearance @adv [SECTION_CONTROLS] : ("控制栏精修工具", "Dock precision tools")
+    AlwaysOnTopMode ("always_on_top_mode") in Appearance @adv [SECTION_WINDOW] : ("窗口置顶", "Always on top") | "pin topmost float 置顶" => Segmented(OPT_ON_TOP);
+    MusicModeFit ("music_mode_fit") in Appearance @adv [SECTION_WINDOW] : ("音乐模式贴合封面", "Fit window to album cover") | "music audio cover fit 音乐 封面" => Toggle;
+    FineTools ("fine_tools") in Appearance @adv [SECTION_CONTROLS] : ("控制栏精修工具", "Dock precision tools")
         desc ("显示逐帧和 A-B 循环按钮", "Show frame-step and A-B loop buttons in dock")
         | "frame step ab loop precision 逐帧 循环" => Toggle;
-    FullscreenHideMs in Appearance @adv [SECTION_CONTROLS] : ("自动隐藏延迟", "Auto-hide delay") | "hide timeout idle fullscreen 全屏 隐藏" => Segmented(OPT_HIDE_MS);
-    OsdPosition in Appearance @adv [SECTION_CONTROLS] : ("OSD 提示位置", "OSD notice position") | "osd toast anchor 提示 位置" => Segmented(OPT_OSD_POS);
-    FullscreenClock in Appearance @adv [SECTION_CONTROLS] : ("全屏时钟", "Fullscreen clock") | "clock time fullscreen 时钟 时间" => Segmented(OPT_CLOCK);
-    UiFont in Appearance @adv [SECTION_FONTS] : ("界面字体", "Interface font")
+    FullscreenHideMs ("fullscreen_hide_ms") in Appearance @adv [SECTION_CONTROLS] : ("自动隐藏延迟", "Auto-hide delay") | "hide timeout idle fullscreen 全屏 隐藏" => Segmented(OPT_HIDE_MS);
+    OsdPosition ("osd_position") in Appearance @adv [SECTION_CONTROLS] : ("OSD 提示位置", "OSD notice position") | "osd toast anchor 提示 位置" => Segmented(OPT_OSD_POS);
+    FullscreenClock ("fullscreen_clock") in Appearance @adv [SECTION_CONTROLS] : ("全屏时钟", "Fullscreen clock") | "clock time fullscreen 时钟 时间" => Segmented(OPT_CLOCK);
+    UiFont ("ui_font") in Appearance @adv [SECTION_FONTS] : ("界面字体", "Interface font")
         | "font typeface ui 字体" => FontWithPreset { placeholder: opt("默认：Space Grotesk", "Default: Space Grotesk") };
-    MonoFont in Appearance @adv [SECTION_FONTS] : ("等宽字体", "Monospace font")
+    MonoFont ("mono_font") in Appearance @adv [SECTION_FONTS] : ("等宽字体", "Monospace font")
         | "mono monospace font 等宽 字体" => FontWithPreset { placeholder: opt("默认：IBM Plex Mono", "Default: IBM Plex Mono") };
-    // Playback main (10)
-    EndBehavior in Playback [SECTION_PLAYBACK] : ("播完后", "After playback ends") | "eof loop repeat shuffle next 播完 循环 随机" => Segmented(OPT_END_BEHAVIOR);
-    ResumePlayback in Playback [SECTION_PLAYBACK] : ("记住播放进度", "Resume playback position") | "resume progress history 进度 续播" => Toggle;
-    SeekStep in Playback [SECTION_PLAYBACK] : ("方向键跳转步长", "Arrow key seek step") | "seek skip arrow seconds 跳转 快进 快退 步长" => Segmented(OPT_SEEK_STEP);
-    HoldSpeed in Playback [SECTION_PLAYBACK] : ("长按倍速", "Hold-to-boost speed") | "hold boost speed 长按 倍速" => Segmented(OPT_HOLD_SPEED);
-    SingleWindow in Playback [SECTION_WINDOW] : ("单窗口模式", "Single window mode")
+    EndBehavior ("end_behavior") in Playback [SECTION_PLAYBACK] : ("播完后", "After playback ends") | "eof loop repeat shuffle next 播完 循环 随机" => Segmented(OPT_END_BEHAVIOR);
+    ResumePlayback ("resume_playback") in Playback [SECTION_PLAYBACK] : ("记住播放进度", "Resume playback position") | "resume progress history 进度 续播" => Toggle;
+    SeekStep ("seek_step") in Playback [SECTION_PLAYBACK] : ("方向键跳转步长", "Arrow key seek step") | "seek skip arrow seconds 跳转 快进 快退 步长" => Segmented(OPT_SEEK_STEP);
+    HoldSpeed ("hold_speed") in Playback [SECTION_PLAYBACK] : ("长按倍速", "Hold-to-boost speed") | "hold boost speed 长按 倍速" => Segmented(OPT_HOLD_SPEED);
+    SingleWindow ("single_window") in Playback [SECTION_WINDOW] : ("单窗口模式", "Single window mode")
         desc ("打开新文件时替换当前窗口", "Replace current window when opening new files")
         | "single replace window 单窗口" => Toggle;
-    FitWindowToVideo in Playback [SECTION_WINDOW] : ("窗口贴合视频", "Fit window to video") | "aspect fit resize window 贴合 视频" => Toggle;
-    OpenWindowSize in Playback [SECTION_WINDOW] : ("打开时的窗口尺寸", "Window size on open") | "open size scale 50% 100% 150% 200% fullscreen 窗口尺寸" => Segmented(OPT_OPEN_SIZE);
-    RememberWindowSize in Playback [SECTION_WINDOW] : ("记住窗口尺寸", "Remember window size") | "remember window size geometry 记住尺寸" => Toggle;
-    ScreenshotDir in Playback [SECTION_SCREENSHOTS] : ("截图保存目录", "Screenshot folder") | "screenshot folder directory save 截图 目录" => FolderPicker;
-    ScreenshotFormat in Playback [SECTION_SCREENSHOTS] : ("截图格式", "Screenshot format") | "png jpeg webp screenshot 截图 格式" => Segmented(OPT_SCREENSHOT_FMT);
-    // Playback advanced (8)
-    SpeedStep in Playback @adv [SECTION_PLAYBACK] : ("倍速快捷键步长", "Speed shortcut step") | "speed step rate 倍速 步长" => Segmented(OPT_SPEED_STEP);
-    SimultaneousPlayback in Playback @adv [SECTION_PLAYBACK] : ("允许多窗口同时播放", "Simultaneous playback across windows") | "multi window parallel simultaneous 多窗口 同时" => Toggle;
-    HardwareDecoding in Playback @adv [SECTION_PLAYBACK] : ("硬件解码", "Hardware decoding")
+    FitWindowToVideo ("fit_window_to_video") in Playback [SECTION_WINDOW] : ("窗口贴合视频", "Fit window to video") | "aspect fit resize window 贴合 视频" => Toggle;
+    OpenWindowSize ("open_window_size") in Playback [SECTION_WINDOW] : ("打开时的窗口尺寸", "Window size on open") | "open size scale 50% 100% 150% 200% fullscreen 窗口尺寸" => Segmented(OPT_OPEN_SIZE);
+    RememberWindowSize ("remember_window_size") in Playback [SECTION_WINDOW] : ("记住窗口尺寸", "Remember window size") | "remember window size geometry 记住尺寸" => Toggle;
+    ScreenshotDir ("screenshot_dir") in Playback [SECTION_SCREENSHOTS] : ("截图保存目录", "Screenshot folder") | "screenshot folder directory save 截图 目录" => FolderPicker;
+    ScreenshotFormat ("screenshot_format") in Playback [SECTION_SCREENSHOTS] : ("截图格式", "Screenshot format") | "png jpeg webp screenshot 截图 格式" => Segmented(OPT_SCREENSHOT_FMT);
+    SpeedStep ("speed_step") in Playback @adv [SECTION_PLAYBACK] : ("倍速快捷键步长", "Speed shortcut step") | "speed step rate 倍速 步长" => Segmented(OPT_SPEED_STEP);
+    SimultaneousPlayback ("simultaneous_playback") in Playback @adv [SECTION_PLAYBACK] : ("允许多窗口同时播放", "Simultaneous playback across windows") | "multi window parallel simultaneous 多窗口 同时" => Toggle;
+    HardwareDecoding ("hardware_decoding") in Playback @adv [SECTION_PLAYBACK] : ("硬件解码", "Hardware decoding")
         desc ("画面花屏时改用软解", "Use software decoding if video shows artifacts")
         | "hwdec 硬解 软解 decoder" => Segmented(OPT_HWDEC);
-    ScreenshotSubtitles in Playback @adv [SECTION_SCREENSHOTS] : ("截图包含字幕", "Include subtitles in screenshots") | "screenshot subtitle caption 截图 字幕" => Toggle;
-    ScreenshotClipboard in Playback @adv [SECTION_SCREENSHOTS] : ("截图同时复制到剪贴板", "Copy screenshots to clipboard") | "screenshot clipboard copy 剪贴板 复制" => Toggle;
-    PhotoDefaultView in Playback @adv [SECTION_PHOTO] : ("默认视图", "Default photo view") | "photo fit 1:1 照片 视图" => Segmented(OPT_PHOTO_VIEW);
-    PhotoDblclick in Playback @adv [SECTION_PHOTO] : ("双击照片", "Double-click photo") | "photo double click 双击 照片" => Segmented(OPT_PHOTO_DBL);
-    PhotoFilmstrip in Playback @adv [SECTION_PHOTO] : ("底部缩略图条", "Bottom thumbnail filmstrip") | "photo filmstrip thumbnails 缩略图 照片" => Toggle;
-    // Tracks main (7)
-    SubLang in Tracks [SECTION_SUBTITLES] : ("字幕优先语言", "Preferred subtitle language") | "subtitle slang language 字幕 语言" => Segmented(OPT_SUB_LANG);
-    SubFont in Tracks [SECTION_SUBTITLES] : ("字幕字体", "Subtitle font")
+    ScreenshotSubtitles ("screenshot_subtitles") in Playback @adv [SECTION_SCREENSHOTS] : ("截图包含字幕", "Include subtitles in screenshots") | "screenshot subtitle caption 截图 字幕" => Toggle;
+    ScreenshotClipboard ("screenshot_clipboard") in Playback @adv [SECTION_SCREENSHOTS] : ("截图同时复制到剪贴板", "Copy screenshots to clipboard") | "screenshot clipboard copy 剪贴板 复制" => Toggle;
+    PhotoDefaultView ("photo_default_view") in Playback @adv [SECTION_PHOTO] : ("默认视图", "Default photo view") | "photo fit 1:1 照片 视图" => Segmented(OPT_PHOTO_VIEW);
+    PhotoDblclick ("photo_dblclick") in Playback @adv [SECTION_PHOTO] : ("双击照片", "Double-click photo") | "photo double click 双击 照片" => Segmented(OPT_PHOTO_DBL);
+    PhotoFilmstrip ("photo_filmstrip") in Playback @adv [SECTION_PHOTO] : ("底部缩略图条", "Bottom thumbnail filmstrip") | "photo filmstrip thumbnails 缩略图 照片" => Toggle;
+    SubLang ("sub_lang") in Tracks [SECTION_SUBTITLES] : ("字幕优先语言", "Preferred subtitle language") | "subtitle slang language 字幕 语言" => Segmented(OPT_SUB_LANG);
+    SubFont ("sub_font") in Tracks [SECTION_SUBTITLES] : ("字幕字体", "Subtitle font")
         | "subtitle font 字幕 字体" => FontOnly { placeholder: opt("默认：sans-serif", "Default: sans-serif") };
-    SubBorder in Tracks [SECTION_SUBTITLES] : ("描边粗细", "Outline width") | "subtitle border outline 字幕 描边" => STEPPER_BORDER;
-    SubShadow in Tracks [SECTION_SUBTITLES] : ("阴影偏移", "Shadow offset") | "subtitle shadow 字幕 阴影" => STEPPER_BORDER;
-    SubBgOpacity in Tracks [SECTION_SUBTITLES] : ("背景不透明度", "Background opacity") | "subtitle background opacity 字幕 背景" => STEPPER_BG_OPACITY;
-    AudioPitch in Tracks [SECTION_AUDIO] : ("变速时保持音调", "Preserve pitch when changing speed") | "audio pitch speed 音调 变速" => Toggle;
-    AudioPassthrough in Tracks [SECTION_AUDIO] : ("杜比 / DTS 透传", "Dolby / DTS passthrough")
+    SubBorder ("sub_border") in Tracks [SECTION_SUBTITLES] : ("描边粗细", "Outline width") | "subtitle border outline 字幕 描边" => STEPPER_BORDER;
+    SubShadow ("sub_shadow") in Tracks [SECTION_SUBTITLES] : ("阴影偏移", "Shadow offset") | "subtitle shadow 字幕 阴影" => STEPPER_BORDER;
+    SubBgOpacity ("sub_bg_opacity") in Tracks [SECTION_SUBTITLES] : ("背景不透明度", "Background opacity") | "subtitle background opacity 字幕 背景" => STEPPER_BG_OPACITY;
+    AudioPitch ("audio_pitch") in Tracks [SECTION_AUDIO] : ("变速时保持音调", "Preserve pitch when changing speed") | "audio pitch speed 音调 变速" => Toggle;
+    AudioPassthrough ("audio_passthrough") in Tracks [SECTION_AUDIO] : ("杜比 / DTS 透传", "Dolby / DTS passthrough")
         desc ("接功放或回音壁时开启", "Enable when connected to an AV receiver or soundbar")
         | "audio passthrough spdif dolby dts ac3 透传 杜比" => Segmented(OPT_PASSTHROUGH);
-    // Tracks advanced (7)
-    AssOverride in Tracks @adv [SECTION_SUBTITLES] : ("ASS 样式覆盖", "ASS style override")
+    AssOverride ("ass_override") in Tracks @adv [SECTION_SUBTITLES] : ("ASS 样式覆盖", "ASS style override")
         desc ("上面的字体和描边是否盖过 ASS 自带样式", "Whether font and outline settings override embedded ASS styles")
         | "subtitle ass ssa override 字幕 覆盖" => Segmented(OPT_ASS_OVERRIDE);
-    SecondarySubPos in Tracks @adv [SECTION_SUBTITLES] : ("副字幕位置", "Secondary subtitle position")
+    SecondarySubPos ("secondary_sub_pos") in Tracks @adv [SECTION_SUBTITLES] : ("副字幕位置", "Secondary subtitle position")
         desc ("副字幕独立显示时的垂直位置（0 为默认顶部）", "Vertical position for secondary subtitle (0 uses default)")
         | "secondary subtitle pos 副字幕 位置 第二字幕" => STEPPER_SECONDARY_POS;
-    AudioGain in Tracks @adv [SECTION_AUDIO] : ("音频增益", "Audio gain") | "audio gain volume db 增益 音量" => STEPPER_DB;
-    DownmixNormalize in Tracks @adv [SECTION_DOWNMIX] : ("平衡混音音量", "Normalize downmix level") | "downmix normalize stereo 混音 平衡" => Toggle;
-    DownmixLfe in Tracks @adv [SECTION_DOWNMIX] : ("混入低音炮声道", "Include LFE channel") | "downmix lfe bass subwoofer 低音炮" => Toggle;
-    DownmixCenter in Tracks @adv [SECTION_DOWNMIX] : ("中央声道（对白）", "Center channel (dialogue)") | "downmix center dialogue 中央 对白" => STEPPER_DB;
-    DownmixSurround in Tracks @adv [SECTION_DOWNMIX] : ("环绕声道", "Surround channels") | "downmix surround 环绕" => STEPPER_DB;
+    AudioGain ("audio_gain") in Tracks @adv [SECTION_AUDIO] : ("音频增益", "Audio gain") | "audio gain volume db 增益 音量" => STEPPER_DB;
+    DownmixNormalize ("downmix_normalize") in Tracks @adv [SECTION_DOWNMIX] : ("平衡混音音量", "Normalize downmix level") | "downmix normalize stereo 混音 平衡" => Toggle;
+    DownmixLfe ("downmix_lfe") in Tracks @adv [SECTION_DOWNMIX] : ("混入低音炮声道", "Include LFE channel") | "downmix lfe bass subwoofer 低音炮" => Toggle;
+    DownmixCenter ("downmix_center") in Tracks @adv [SECTION_DOWNMIX] : ("中央声道（对白）", "Center channel (dialogue)") | "downmix center dialogue 中央 对白" => STEPPER_DB;
+    DownmixSurround ("downmix_surround") in Tracks @adv [SECTION_DOWNMIX] : ("环绕声道", "Surround channels") | "downmix surround 环绕" => STEPPER_DB;
 }
 
-const fn subpage_link(
-    subpage_kind: SubpageLinkKind,
-    category: Category,
-    section: Option<LocalizedText>,
-    title: LocalizedText,
-    desc: LocalizedText,
-) -> SubpageLink {
-    SubpageLink {
-        subpage_kind,
-        category,
-        section,
-        title,
-        desc: Some(desc),
-    }
+macro_rules! subpage_link_entry {
+    ($kind:ident in $cat:ident $([$sec:ident])? : ($zh:literal, $en:literal) / ($dzh:literal, $den:literal)) => {
+        SubpageLink {
+            subpage_kind: SubpageLinkKind::$kind,
+            category: Category::$cat,
+            section: opt_sec!($($sec)?),
+            title: opt($zh, $en),
+            desc: Some(opt($dzh, $den)),
+        }
+    };
 }
 
 pub(crate) const GENERAL_SUBPAGE_LINKS: &[SubpageLink] = &[
-    subpage_link(
-        SubpageLinkKind::Account,
-        Category::General,
-        Some(SECTION_DATA),
-        opt("账号与本机诊断", "Account & Local Diagnostics"),
-        opt(
-            "离线运行状态与本机错误记录",
-            "Offline status and local window diagnostics",
-        ),
-    ),
-    subpage_link(
-        SubpageLinkKind::Files,
-        Category::General,
-        Some(SECTION_DATA),
-        opt("文件关联与缩略图", "File Associations & Thumbnails"),
-        opt(
-            "设置系统默认打开方式与说明",
-            "System default player guidance",
-        ),
-    ),
-    subpage_link(
-        SubpageLinkKind::Backup,
-        Category::General,
-        Some(SECTION_DATA),
-        opt("备份与还原", "Backup & Restore"),
-        opt(
-            "导出或还原已校验的资料备份",
-            "Export or restore verified profile archives",
-        ),
-    ),
-    subpage_link(
-        SubpageLinkKind::History,
-        Category::General,
-        Some(SECTION_DATA),
-        opt("历史与数据", "History & Data"),
-        opt(
-            "清除最近打开、播放进度或打开数据文件夹",
-            "Clear recent files, playback positions, or reveal data folder",
-        ),
-    ),
+    subpage_link_entry!(Account in General [SECTION_DATA] : ("账号与本机诊断", "Account & Local Diagnostics") / ("离线运行状态与本机错误记录", "Offline status and local window diagnostics")),
+    subpage_link_entry!(Files in General [SECTION_DATA] : ("文件关联与缩略图", "File Associations & Thumbnails") / ("设置系统默认打开方式与说明", "System default player guidance")),
+    subpage_link_entry!(Backup in General [SECTION_DATA] : ("备份与还原", "Backup & Restore") / ("导出或还原已校验的资料备份", "Export or restore verified profile archives")),
+    subpage_link_entry!(History in General [SECTION_DATA] : ("历史与数据", "History & Data") / ("清除最近打开、播放进度或打开数据文件夹", "Clear recent files, playback positions, or reveal data folder")),
 ];
 
-pub(crate) const APPEARANCE_PRESETS_LINK: SubpageLink = subpage_link(
-    SubpageLinkKind::Presets,
-    Category::Appearance,
-    None,
-    opt("工作区预设", "Workspace Presets"),
-    opt(
-        "一次切换整套布局和播放设置",
-        "Switch complete layout and playback presets",
-    ),
+pub(crate) const APPEARANCE_PRESETS_LINK: SubpageLink = subpage_link_entry!(
+    Presets in Appearance : ("工作区预设", "Workspace Presets") / ("一次切换整套布局和播放设置", "Switch complete layout and playback presets")
 );
 
 pub(crate) fn rows_for(
@@ -594,18 +421,12 @@ macro_rules! define_toggles {
 
 define_toggles! {
     MusicModeFit => music_mode_fit,
-    FineTools => fine_tools,
-    ResumePlayback => resume_playback,
-    SingleWindow => single_window,
-    FitWindowToVideo => fit_window_to_video,
-    RememberWindowSize => remember_window_size,
-    SimultaneousPlayback => simultaneous_playback,
-    ScreenshotSubtitles => screenshot_subtitles,
-    ScreenshotClipboard => screenshot_clipboard,
-    PhotoFilmstrip => photo_filmstrip,
-    AudioPitch => audio_pitch,
-    DownmixNormalize => downmix_normalize,
-    DownmixLfe => downmix_lfe,
+    FineTools => fine_tools, ResumePlayback => resume_playback,
+    SingleWindow => single_window, FitWindowToVideo => fit_window_to_video,
+    RememberWindowSize => remember_window_size, SimultaneousPlayback => simultaneous_playback,
+    ScreenshotSubtitles => screenshot_subtitles, ScreenshotClipboard => screenshot_clipboard,
+    PhotoFilmstrip => photo_filmstrip, AudioPitch => audio_pitch,
+    DownmixNormalize => downmix_normalize, DownmixLfe => downmix_lfe,
 }
 
 pub(crate) fn stepper_value(id: SettingId, prefs: &Preferences) -> f64 {
@@ -671,46 +492,311 @@ pub(crate) struct SearchHit {
     pub(crate) target: SearchTarget,
 }
 
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
+#[inline]
+fn anchor_pair(b: u8) -> (u8, u8) {
+    if b.is_ascii_lowercase() {
+        (b, b - 32)
+    } else {
+        (b, b)
+    }
+}
+
+#[inline]
+fn has_anchor(hb: &[u8], (lo, hi): (u8, u8)) -> bool {
+    if lo == hi {
+        hb.contains(&lo)
+    } else {
+        hb.contains(&lo) || hb.contains(&hi)
+    }
+}
+
+#[inline]
+fn bytes_contain_exact(hb: &[u8], nb: &[u8]) -> bool {
+    match nb.len() {
+        0 => true,
+        1 => hb.contains(&nb[0]),
+        n if hb.len() < n => false,
+        n => {
+            let (first, last, mid, end) = (nb[0], nb[n - 1], &nb[1..n - 1], hb.len() - n);
+            let mut i = 0;
+            while i <= end {
+                if hb[i + n - 1] == last && hb[i] == first && &hb[i + 1..i + n - 1] == mid {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
+}
+
+#[inline]
+fn bytes_contain_ascii_ci(hb: &[u8], nb: &[u8]) -> bool {
+    let Some((&last, _)) = nb.split_last() else {
         return true;
+    };
+    hb.windows(nb.len())
+        .any(|w| w[nb.len() - 1].eq_ignore_ascii_case(&last) && w.eq_ignore_ascii_case(nb))
+}
+
+pub(in crate::ui) struct QueryTerm {
+    lower: String,
+    needle: CaseInsensitiveNeedle,
+    lower_ascii: bool,
+    caseless: bool,
+    has_k: bool,
+    ends_with_i: bool,
+    a1: Option<(u8, u8)>,
+    a2: Option<(u8, u8)>,
+}
+
+impl QueryTerm {
+    fn new(raw: &str) -> Self {
+        let lower = if raw.is_ascii() {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_lowercase()
+        };
+        let lower_ascii = lower.is_ascii();
+        let caseless = !lower.is_empty()
+            && (lower
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_punctuation())
+                || lower
+                    .chars()
+                    .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+        // Across all 1,112,064 Unicode scalars, only U+212A ('K' -> "k") and
+        // U+0130 ('İ' -> "i\u{307}") introduce ASCII bytes under to_lowercase().
+        let nb = lower.as_bytes();
+        let has_k = lower_ascii && nb.contains(&b'k');
+        let ends_with_i = lower_ascii && nb.last() == Some(&b'i');
+        let safe_ascii = |b: u8| b < 0x80 && b != b'k' && b != b'i';
+        let mut pick = [None; 2];
+        let mut n = 0usize;
+        if caseless && !lower_ascii {
+            for &b in [nb.last(), nb.get(nb.len() / 2), nb.first()]
+                .into_iter()
+                .flatten()
+            {
+                let p = (b, b);
+                if !pick[..n].contains(&Some(p)) {
+                    pick[n] = Some(p);
+                    n += 1;
+                    if n == 2 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for b in nb
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&b| safe_ascii(b) && !b.is_ascii_alphanumeric())
+                .chain(nb.iter().rev().copied().filter(|b| b.is_ascii_digit()))
+                .chain(nb.iter().rev().copied().filter(|&b| safe_ascii(b)))
+                .chain(nb.iter().copied().filter(|&b| safe_ascii(b)))
+            {
+                let p = anchor_pair(b);
+                if !pick[..n].contains(&Some(p)) {
+                    pick[n] = Some(p);
+                    n += 1;
+                    if n == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let needle = CaseInsensitiveNeedle::from_lowercased(lower.clone());
+        Self {
+            lower,
+            needle,
+            lower_ascii,
+            caseless,
+            has_k,
+            ends_with_i,
+            a1: pick[0],
+            a2: pick[1],
+        }
     }
-    let bytes = haystack.as_bytes();
-    if needle_lower.len() > bytes.len() {
-        return false;
+
+    #[inline]
+    pub(in crate::ui) fn lower(&self) -> &str {
+        &self.lower
     }
-    // Fast path for ASCII + CJK/symbols (no non-ASCII cased letters).
-    if bytes.len() <= 256 && haystack.chars().all(|c| c.is_ascii() || !c.is_uppercase()) {
-        let mut buf = [0_u8; 256];
-        let slice = &mut buf[..bytes.len()];
-        slice.copy_from_slice(bytes);
-        slice.make_ascii_lowercase();
-        return std::str::from_utf8(slice).is_ok_and(|s| s.contains(needle_lower));
+
+    #[inline]
+    pub(in crate::ui) fn lower_is_ascii(&self) -> bool {
+        self.lower_ascii
     }
-    haystack.to_lowercase().contains(needle_lower)
+
+    #[inline]
+    pub(in crate::ui) fn matches(&self, haystack: &str) -> bool {
+        let (hb, nb) = (haystack.as_bytes(), self.lower.as_bytes());
+        if (self.lower_ascii || self.caseless) && hb.len() < nb.len() {
+            return false;
+        }
+        if !self.lower_ascii && haystack.is_ascii() {
+            return false;
+        }
+        if let Some(a) = self.a1
+            && !has_anchor(hb, a)
+        {
+            return false;
+        }
+        if let Some(a) = self.a2
+            && !has_anchor(hb, a)
+        {
+            return false;
+        }
+        if self.caseless {
+            return bytes_contain_exact(hb, nb);
+        }
+        if self.lower_ascii {
+            if bytes_contain_ascii_ci(hb, nb) {
+                return true;
+            }
+            if haystack.is_ascii()
+                || !((self.has_k && haystack.contains('K'))
+                    || (self.ends_with_i && haystack.contains('İ')))
+            {
+                return false;
+            }
+            return self.needle.matches(haystack);
+        }
+        bytes_contain_exact(hb, nb) || self.needle.matches(haystack)
+    }
+
+    #[inline]
+    pub(in crate::ui) fn find_in(&self, haystack: &str) -> Option<usize> {
+        if self.caseless {
+            return haystack.find(&self.lower);
+        }
+        let (hb, nb) = (haystack.as_bytes(), self.lower.as_bytes());
+        if self.lower_ascii
+            && self.matches(haystack)
+            && let Some(pos) = hb
+                .windows(nb.len())
+                .position(|w| w.eq_ignore_ascii_case(nb))
+        {
+            return Some(pos);
+        }
+        self.matches(haystack)
+            .then(|| {
+                self.needle
+                    .match_ranges(haystack)
+                    .into_iter()
+                    .next()
+                    .map(|r| r.start)
+            })
+            .flatten()
+    }
 }
 
-fn any_ci(fields: &[&str], needle_lower: &str) -> bool {
-    fields.iter().any(|&s| contains_ci(s, needle_lower))
+pub(in crate::ui) struct QueryTerms {
+    terms: Vec<QueryTerm>,
 }
 
-fn loc_ci(loc: LocalizedText, needle_lower: &str) -> bool {
-    contains_ci(loc.zh, needle_lower) || contains_ci(loc.en, needle_lower)
+impl QueryTerms {
+    pub(in crate::ui) fn parse(query: &str) -> Self {
+        let mut terms: Vec<QueryTerm> = query.split_whitespace().map(QueryTerm::new).collect();
+        if terms.len() > 1 {
+            terms.sort_by_key(|t| {
+                let has_alpha = t.lower.bytes().any(|b| b.is_ascii_lowercase());
+                (!t.caseless, has_alpha, usize::MAX - t.lower.len())
+            });
+        }
+        Self { terms }
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::ui) fn all(&self, mut pred: impl FnMut(&QueryTerm) -> bool) -> bool {
+        self.terms.iter().all(&mut pred)
+    }
+
+    #[inline]
+    fn kw_mask(&self, kw: &str) -> u64 {
+        self.terms.iter().enumerate().fold(0u64, |acc, (i, t)| {
+            if i < 64 && t.matches(kw) {
+                acc | (1u64 << i)
+            } else {
+                acc
+            }
+        })
+    }
+
+    #[inline]
+    fn all_with_mask(&self, mask: u64, mut pred: impl FnMut(&QueryTerm) -> bool) -> bool {
+        self.terms
+            .iter()
+            .enumerate()
+            .all(|(i, t)| (i < 64 && (mask & (1u64 << i)) != 0) || pred(t))
+    }
 }
 
-fn setting_matches(spec: &SettingSpec, needle_lower: &str) -> bool {
-    loc_ci(spec.title, needle_lower)
-        || contains_ci(spec.keywords, needle_lower)
-        || spec.desc.is_some_and(|d| loc_ci(d, needle_lower))
-        || spec.section.is_some_and(|s| loc_ci(s, needle_lower))
-        || matches!(spec.kind, ControlKind::Segmented(opts) if opts.iter().any(|&o| loc_ci(o, needle_lower)))
+#[cfg(test)]
+#[inline]
+pub(in crate::ui) fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    needle_lower.is_empty() || QueryTerm::new(needle_lower).matches(haystack)
 }
 
-fn theme_matches(needle_lower: &str) -> bool {
-    any_ci(&["主题", "theme"], needle_lower)
+/// Guaranteed UTF-8 char-boundary match span in `haystack` for `needle_lower`.
+#[cfg(test)]
+pub(in crate::ui) fn highlight_range_utf8(
+    haystack: &str,
+    needle_lower: &str,
+) -> Option<Range<usize>> {
+    if needle_lower.is_empty() {
+        return Some(0..0);
+    }
+    CaseInsensitiveNeedle::new(needle_lower)
+        .match_ranges(haystack)
+        .into_iter()
+        .next()
+}
+
+#[inline]
+fn any_term(fields: &[&str], term: &QueryTerm) -> bool {
+    fields.iter().any(|&s| term.matches(s))
+}
+
+#[inline]
+fn loc_term(loc: LocalizedText, term: &QueryTerm) -> bool {
+    term.matches(loc.zh) || term.matches(loc.en)
+}
+
+fn setting_matches_term(spec: &SettingSpec, term: &QueryTerm) -> bool {
+    loc_term(spec.title, term)
+        || term.matches(spec.keywords)
+        || spec.desc.is_some_and(|d| loc_term(d, term))
+        || spec.section.is_some_and(|s| loc_term(s, term))
+        || matches!(spec.kind, ControlKind::Segmented(opts) if opts.iter().any(|&o| loc_term(o, term)))
+}
+
+fn theme_matches_term(term: &QueryTerm) -> bool {
+    any_term(&["主题", "theme"], term)
         || builtin_themes()
             .iter()
-            .any(|i| any_ci(&[i.id, i.zh, i.en, i.desc_zh, i.desc_en], needle_lower))
+            .any(|i| any_term(&[i.id, i.zh, i.en, i.desc_zh, i.desc_en], term))
+}
+
+#[inline]
+pub(crate) fn shortcut_row_matches_terms(row: &ShortcutRow, terms: &QueryTerms) -> bool {
+    terms.all(|term| {
+        term.matches(&row.label_zh)
+            || term.matches(&row.label_en)
+            || row.keys.iter().any(|k| term.matches(k))
+    })
+}
+
+pub(crate) fn shortcut_row_matches(row: &ShortcutRow, query: &str) -> bool {
+    let terms = QueryTerms::parse(query);
+    terms.is_empty() || shortcut_row_matches_terms(row, &terms)
 }
 
 fn breadcrumb(category: Category, advanced: bool, english: bool) -> String {
@@ -725,40 +811,47 @@ fn breadcrumb(category: Category, advanced: bool, english: bool) -> String {
 /// Cross-page bilingual search covering all 7 categories, subpages, built-in
 /// themes, live shortcuts, live plugins, gestures, and About links.
 pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<SearchHit> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    let terms = QueryTerms::parse(query);
+    if terms.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
+    let mut push = |title: String, breadcrumb: String, target| {
+        hits.push(SearchHit {
+            title,
+            breadcrumb,
+            target,
+        });
+    };
 
-    if theme_matches(&needle)
+    if terms.all(theme_matches_term)
         || state
             .plugin_themes
             .iter()
-            .any(|pt| any_ci(&[&pt.label, &pt.plugin_id], &needle))
+            .any(|pt| terms.all(|t| any_term(&[&pt.label, &pt.plugin_id, "主题", "theme"], t)))
     {
-        hits.push(SearchHit {
-            title: super::tr(english, "主题", "Theme").to_owned(),
-            breadcrumb: breadcrumb(Category::Appearance, false, english),
-            target: SearchTarget::Setting {
+        push(
+            super::tr(english, "主题", "Theme").to_owned(),
+            breadcrumb(Category::Appearance, false, english),
+            SearchTarget::Setting {
                 id: SettingId::Theme,
                 category: Category::Appearance,
                 advanced: false,
             },
-        });
+        );
     }
 
     for spec in SETTINGS {
-        if setting_matches(spec, &needle) {
-            hits.push(SearchHit {
-                title: spec.title.get(english).to_owned(),
-                breadcrumb: breadcrumb(spec.category, spec.advanced, english),
-                target: SearchTarget::Setting {
+        if terms.all(|t| setting_matches_term(spec, t)) {
+            push(
+                spec.title.get(english).to_owned(),
+                breadcrumb(spec.category, spec.advanced, english),
+                SearchTarget::Setting {
                     id: spec.id,
                     category: spec.category,
                     advanced: spec.advanced,
                 },
-            });
+            );
         }
     }
 
@@ -766,81 +859,81 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         .iter()
         .chain(std::iter::once(&APPEARANCE_PRESETS_LINK))
     {
-        if loc_ci(link.title, &needle) || link.desc.is_some_and(|d| loc_ci(d, &needle)) {
+        if terms.all(|t| loc_term(link.title, t) || link.desc.is_some_and(|d| loc_term(d, t))) {
             let sub = link.subpage_kind.to_subpage();
-            hits.push(SearchHit {
-                title: link.title.get(english).to_owned(),
-                breadcrumb: format!(
+            push(
+                link.title.get(english).to_owned(),
+                format!(
                     "{} › {}",
                     link.category.label(english),
                     sub.label(english, &state.plugins.plugins)
                 ),
-                target: SearchTarget::Subpage {
+                SearchTarget::Subpage {
                     category: link.category,
                     subpage: sub,
                 },
-            });
+            );
         }
     }
 
+    let gesture_mask = terms.kw_mask("鼠标 手势 mouse gesture wheel");
     for g in &state.gestures {
-        if any_ci(
-            &[&g.label_zh, &g.label_en, "鼠标 手势 mouse gesture wheel"],
-            &needle,
-        ) {
-            hits.push(SearchHit {
-                title: super::tr(english, &g.label_zh, &g.label_en).to_owned(),
-                breadcrumb: format!(
+        if terms.all_with_mask(gesture_mask, |t| {
+            t.matches(&g.label_zh) || t.matches(&g.label_en)
+        }) {
+            push(
+                super::tr(english, &g.label_zh, &g.label_en).to_owned(),
+                format!(
                     "{} › {}",
                     Category::Playback.label(english),
                     super::tr(english, "高级 › 鼠标与手势", "Advanced › Mouse & Gestures")
                 ),
-                target: SearchTarget::Gestures,
-            });
+                SearchTarget::Gestures,
+            );
         }
     }
 
+    let shortcuts_crumb = Category::Shortcuts.label(english);
     for row in &state.shortcuts.rows {
-        let keys = row.keys.join(" ");
-        if any_ci(&[&row.label_zh, &row.label_en, &keys], &needle) {
+        if shortcut_row_matches_terms(row, &terms) {
             let title = super::tr(english, &row.label_zh, &row.label_en).to_owned();
-            hits.push(SearchHit {
-                title: title.clone(),
-                breadcrumb: Category::Shortcuts.label(english).to_owned(),
-                target: SearchTarget::ShortcutQuery(title),
-            });
+            push(
+                title.clone(),
+                shortcuts_crumb.to_owned(),
+                SearchTarget::ShortcutQuery(title),
+            );
         }
     }
 
+    let plugins_crumb = Category::Plugins.label(english);
+    let plugin_mask = terms.kw_mask("插件 plugin");
     for p in &state.plugins.plugins {
-        if any_ci(&[&p.name, &p.summary, "插件 plugin"], &needle) {
-            hits.push(SearchHit {
-                title: p.name.clone(),
-                breadcrumb: Category::Plugins.label(english).to_owned(),
-                target: SearchTarget::Subpage {
+        if terms.all_with_mask(plugin_mask, |t| t.matches(&p.name) || t.matches(&p.summary)) {
+            push(
+                p.name.clone(),
+                plugins_crumb.to_owned(),
+                SearchTarget::Subpage {
                     category: Category::Plugins,
                     subpage: Subpage::PluginDetail(p.id.clone()),
                 },
-            });
+            );
         }
     }
 
+    let about_crumb = Category::About.label(english);
+    let about_mask = terms.kw_mask("关于 版本 about version");
     for link in &state.about.links {
-        if any_ci(
-            &[
-                &link.label_zh,
-                &link.label_en,
-                &link.desc_zh,
-                &link.desc_en,
-                "关于 版本 about version",
-            ],
-            &needle,
-        ) {
-            hits.push(SearchHit {
-                title: super::tr(english, &link.label_zh, &link.label_en).to_owned(),
-                breadcrumb: Category::About.label(english).to_owned(),
-                target: SearchTarget::Category(Category::About),
-            });
+        if terms.all_with_mask(about_mask, |t| {
+            any_term(
+                &[&link.label_zh, &link.label_en, &link.desc_zh, &link.desc_en],
+                t,
+            )
+        }) {
+            push(
+                super::tr(english, &link.label_zh, &link.label_en).to_owned(),
+                about_crumb.to_owned(),
+                SearchTarget::Category(Category::About),
+            );
         }
     }
 

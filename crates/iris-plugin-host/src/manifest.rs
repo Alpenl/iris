@@ -16,12 +16,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// Wasm module entry path for V2 packages.
 pub const WASM_ENTRY: &str = "plugin.wasm";
-/// Sandboxed ES JavaScript entry path for V2 script packages.
 pub const SCRIPT_ENTRY: &str = "plugin.js";
 
-/// Unified package entry kind declared by a validated V2 manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PackageEntry {
     Declarative,
@@ -62,29 +59,24 @@ impl PackageEntry {
     }
 }
 
-/// Static viewer eligibility across both Wasm and script packages.
-/// A match here never grants file read access or starts a runtime.
 pub fn supports_viewer(manifest: &Manifest) -> bool {
-    let Ok(entry) = PackageEntry::from_manifest(manifest) else {
-        return false;
-    };
-    match entry {
-        PackageEntry::Declarative => false,
-        PackageEntry::Wasm => manifest.supports_viewer(),
-        PackageEntry::Script => {
-            let Some(spec) = &manifest.viewer else {
-                return false;
-            };
+    match PackageEntry::from_manifest(manifest) {
+        Ok(PackageEntry::Wasm) => manifest.supports_viewer(),
+        Ok(PackageEntry::Script) => {
             manifest
-                .permissions
-                .contains(&Capability::ReadSelectedResource)
+                .viewer
+                .as_ref()
+                .is_some_and(|spec| spec.validate().is_ok())
+                && manifest
+                    .permissions
+                    .contains(&Capability::ReadSelectedResource)
                 && manifest
                     .api_version
                     .as_deref()
                     .and_then(ApiVersion::parse)
                     .is_some_and(|v| v.supports(VIEWER_API))
-                && spec.validate().is_ok()
         }
+        _ => false,
     }
 }
 
@@ -111,31 +103,30 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Canonical SHA-256 fingerprint of a validated manifest for declaration-stability checks.
 pub(crate) fn manifest_fingerprint(manifest: &Manifest) -> Result<[u8; 32], ErrorCode> {
     let bytes =
         bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
-    let hash = digest(&SHA256, &bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(hash.as_ref());
-    Ok(out)
+    Ok(digest(&SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256"))
 }
 
 fn validate_script_manifest(manifest: &mut Manifest) -> Result<(), ManifestError> {
-    // Reuse the canonical frozen iris-api V2 validator without altering crates/iris-api
-    // or cloning the full manifest. Always restore `"entry": "plugin.js"`.
     let prev = manifest.entry.replace(WASM_ENTRY.to_owned());
     let valid = manifest.validate_extended();
     manifest.entry = prev;
     valid.map_err(ManifestError::Invalid)?;
-    let Some(api) = manifest.api_version.as_deref().and_then(ApiVersion::parse) else {
-        return Err(ManifestError::IncompatibleApi);
-    };
-    if !api.supports(VIEWER_API) {
+    if !manifest
+        .api_version
+        .as_deref()
+        .and_then(ApiVersion::parse)
+        .is_some_and(|api| api.supports(VIEWER_API))
+    {
         return Err(ManifestError::IncompatibleApi);
     }
     if parse_semver(&manifest.version)
-        .is_none_or(|ver| ver.to_string() != manifest.version || ver.major != 0 || ver.minor != 0)
+        .is_none_or(|v| v.to_string() != manifest.version || v.major != 0 || v.minor != 0)
     {
         return Err(ManifestError::Invalid(
             "script plugin version must use 0.0.x",
@@ -144,32 +135,22 @@ fn validate_script_manifest(manifest: &mut Manifest) -> Result<(), ManifestError
     Ok(())
 }
 
-/// Strictly decode a published plugin.json. The installer verifies archive
-/// contents and provenance separately. A declaration never grants access.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     let mut manifest: Manifest =
         bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(ManifestError::Json)?;
     match PackageEntry::from_manifest(&manifest)? {
-        PackageEntry::Declarative | PackageEntry::Wasm => {
-            manifest
-                .validate_extended()
-                .map_err(ManifestError::Invalid)?;
-        }
-        PackageEntry::Script => {
-            validate_script_manifest(&mut manifest)?;
-        }
+        PackageEntry::Declarative | PackageEntry::Wasm => manifest
+            .validate_extended()
+            .map_err(ManifestError::Invalid)?,
+        PackageEntry::Script => validate_script_manifest(&mut manifest)?,
     }
-    if !manifest
+    manifest
         .check_api_compatibility(PLUGIN_API_VERSION)
         .is_compatible()
-    {
-        return Err(ManifestError::IncompatibleApi);
-    }
-    Ok(manifest)
+        .then_some(manifest)
+        .ok_or(ManifestError::IncompatibleApi)
 }
 
-/// A handle to exactly one registration. Reinstalling the same ID and version,
-/// or looking them up in a different index, cannot resurrect earlier grants.
 #[derive(Clone)]
 pub struct Registration {
     id: Arc<str>,
@@ -177,8 +158,6 @@ pub struct Registration {
     installation: Option<Arc<Installation>>,
 }
 
-/// The inert declaration path has no installation identity. An executable
-/// command must originate from this store and this reviewed revision.
 pub(crate) struct Installation {
     pub(crate) store: Arc<()>,
     pub(crate) record: FileStamp,
@@ -193,10 +172,8 @@ impl fmt::Debug for Registration {
 
 impl Registration {
     pub(crate) fn installed(&self, owner: &Arc<()>, record: FileStamp, digest: [u8; 32]) -> bool {
-        self.installation.as_ref().is_some_and(|identity| {
-            Arc::ptr_eq(&identity.store, owner)
-                && identity.record == record
-                && identity.digest == digest
+        self.installation.as_ref().is_some_and(|i| {
+            Arc::ptr_eq(&i.store, owner) && i.record == record && i.digest == digest
         })
     }
 
@@ -218,8 +195,6 @@ impl PartialEq for Registration {
 
 impl Eq for Registration {}
 
-/// Only the published content subscription and its presentation surfaces are
-/// known here. They imply neither file-format support nor a default opener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerSurface {
     Sidebar,
@@ -229,9 +204,6 @@ pub enum ViewerSurface {
 
 impl ViewerSurface {
     pub(crate) fn supports(self, manifest: &Manifest) -> bool {
-        // A manifest with both a sidebar and a dock can satisfy the content
-        // subscription via the sidebar alone. Dock content first shipped with
-        // the same protocol revision as the workbench extensions.
         manifest.supports_content() && (self != Self::Dock || manifest.supports_workbench_ext())
     }
 
@@ -264,8 +236,6 @@ pub struct ManifestIndex {
 }
 
 impl ManifestIndex {
-    /// Scan metadata without opening the entry point, loading assets, enabling
-    /// a package, or replacing an existing registration.
     pub fn register(&mut self, bytes: &[u8]) -> Result<Registration, ManifestError> {
         let manifest = parse_manifest(bytes)?;
         if iris_api::is_reserved_official_id(&manifest.id) {
@@ -279,10 +249,8 @@ impl ManifestIndex {
         manifest: Manifest,
         installation: Option<Installation>,
     ) -> Result<Registration, ManifestError> {
-        // Package names can collide on a case-insensitive installation volume.
-        // Preserve the exact declared ID in every outward-facing handle.
         let id: Arc<str> = Arc::from(manifest.id.as_str());
-        let lower_id: Arc<str> = if id.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower_id = if id.bytes().any(|b| b.is_ascii_uppercase()) {
             Arc::from(id.to_ascii_lowercase())
         } else {
             Arc::clone(&id)
@@ -304,44 +272,38 @@ impl ManifestIndex {
         Ok(registration)
     }
 
+    fn entry(&self, registration: &Registration) -> Option<&Entry> {
+        self.entries
+            .get(registration.lower_id())
+            .filter(|e| &e.registration == registration)
+    }
+
     pub fn get(&self, registration: &Registration) -> Option<&Manifest> {
-        let entry = self.entries.get(registration.lower_id())?;
-        (&entry.registration == registration).then_some(&entry.manifest)
+        self.entry(registration).map(|e| &e.manifest)
     }
 
     pub(crate) fn get_with_fingerprint(
         &self,
         registration: &Registration,
     ) -> Option<(&Manifest, Result<[u8; 32], ErrorCode>)> {
-        let entry = self.entries.get(registration.lower_id())?;
-        (&entry.registration == registration).then(|| (&entry.manifest, entry.fingerprint()))
+        self.entry(registration)
+            .map(|e| (&e.manifest, e.fingerprint()))
     }
 
     pub(crate) fn fingerprint(&self, registration: &Registration) -> Result<[u8; 32], ErrorCode> {
-        let entry = self
-            .entries
-            .get(registration.lower_id())
-            .filter(|e| &e.registration == registration)
-            .ok_or(ErrorCode::StaleHandle)?;
-        entry.fingerprint()
+        self.entry(registration)
+            .ok_or(ErrorCode::StaleHandle)?
+            .fingerprint()
     }
 
-    /// Removal is conditional on identity so a stale uninstall cannot remove a replacement.
     pub fn remove(&mut self, registration: &Registration) -> bool {
-        let key = registration.lower_id();
-        if self
-            .entries
-            .get(key)
-            .is_some_and(|entry| &entry.registration == registration)
-        {
-            self.entries.remove(key);
-            return true;
+        let matched = self.entry(registration).is_some();
+        if matched {
+            self.entries.remove(registration.lower_id());
         }
-        false
+        matched
     }
 
-    /// Management and discovery may inspect disabled packages. Before use,
-    /// resolve the contribution in its profile and session.
     pub fn declarations(&self) -> impl ExactSizeIterator<Item = (&Registration, &Manifest)> {
         self.entries
             .values()
@@ -349,10 +311,8 @@ impl ManifestIndex {
     }
 
     pub fn content_viewers(&self, surface: ViewerSurface) -> impl Iterator<Item = &Registration> {
-        self.declarations()
-            .filter_map(move |(registration, manifest)| {
-                (surface.supports(manifest) && manifest.permissions.contains(&surface.capability()))
-                    .then_some(registration)
-            })
+        self.declarations().filter_map(move |(reg, m)| {
+            (surface.supports(m) && m.permissions.contains(&surface.capability())).then_some(reg)
+        })
     }
 }

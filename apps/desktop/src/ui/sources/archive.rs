@@ -1,7 +1,7 @@
 //! Read-only ZIP / CBZ in the existing source dialog. The host chooses
 //! the file, the user approves the index and then one exact member at a
 //! time. A close never leaves a detached permission or an exported copy.
-mod display;
+pub(super) mod display;
 mod limits;
 mod page;
 #[cfg(test)]
@@ -163,7 +163,7 @@ impl Browser {
             return None;
         }
         let row = book.directory.rows.get(index)?;
-        let name = &row.name[book.page.prefix.len()..];
+        let name = row.name.strip_prefix(&book.page.prefix)?;
         if let Some((folder, _)) = name.split_once('/') {
             return Some(RowDisplay {
                 name: folder.to_owned(),
@@ -375,17 +375,6 @@ impl Browser {
 }
 
 impl Panel {
-    fn focus_archive(&mut self, target: Action, window: &mut Window, cx: &mut Context<Desktop>) {
-        let fallback = self.rebuild(cx);
-        let focus = self
-            .controls
-            .iter()
-            .find(|(key, _)| *key == super::Action::Archive(target))
-            .map_or(&fallback, |(_, handle)| handle);
-        window.focus(focus, cx);
-        cx.notify();
-    }
-
     pub(super) fn archive_action(
         &mut self,
         action: Action,
@@ -451,7 +440,7 @@ impl Panel {
             self.notice = Some(error(e));
         }
         if let Some(target) = restore {
-            self.focus_archive(target, window, cx);
+            self.focus_action(super::Action::Archive(target), window, cx);
         } else {
             self.mount(window, cx);
         }
@@ -541,7 +530,7 @@ impl Desktop {
             Ok(true) => {}
             Ok(false) => {
                 panel.archive = None;
-                panel.focus_archive(Action::Pick, window, cx);
+                panel.focus_action(super::Action::Archive(Action::Pick), window, cx);
                 return;
             }
             Err(e) => {

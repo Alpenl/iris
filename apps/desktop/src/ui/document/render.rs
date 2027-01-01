@@ -11,108 +11,81 @@ use crate::{
 };
 use accesskit::ActionData;
 use gpui::{
-    AccessibleAction, Context, Div, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
-    ObjectFit, Role, ScrollEvent, Stateful, TouchPhase, Window, div, img, prelude::*, px, relative,
-    rgba,
+    AccessibleAction, AnyElement, Context, Div, FocusHandle, FontWeight, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Rgba, Role, ScrollEvent, SharedString, Stateful, TouchPhase,
+    Window, div, img, prelude::*, px, relative, rgba,
 };
 use iris_app::document::PageTarget;
 
-struct ActionButtonSpec {
-    id: String,
-    label: String,
-    glyph: Option<Glyph>,
-    trailing_glyph: Option<Glyph>,
-    style: ButtonStyle,
-    mono: bool,
-}
-
-struct StatusStrip {
+fn status_strip(
     id: &'static str,
     a11y_id: Option<String>,
-    text: gpui::SharedString,
-    colors: [gpui::Rgba; 4],
-    top_border: bool,
-    mono: bool,
-    pad: [gpui::Pixels; 2],
-    text_size: gpui::Pixels,
-}
-
-fn status_strip(spec: StatusStrip, t: ThemeTokens) -> Stateful<Div> {
-    let [bg, border, dot, fg] = spec.colors;
-    let [px_pad, py_pad] = spec.pad;
-    let el = div()
-        .id(spec.id)
+    text: SharedString,
+    [bg, border, dot, fg]: [Rgba; 4],
+    (top_border, mono): (bool, bool),
+    [px_pad, py_pad, text_size]: [Pixels; 3],
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let text_el = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(text_size)
+        .when(mono, |d| d.font_family(t.font_mono))
+        .text_color(fg)
+        .child(text.clone());
+    let el = kit::hstack(8.)
+        .id(id)
         .role(Role::Status)
-        .when_some(spec.a11y_id, |d, aid| d.accessibility_id(aid))
-        .aria_label(spec.text.clone())
+        .when_some(a11y_id, |d, aid| d.accessibility_id(aid))
+        .aria_label(text)
         .w_full()
         .flex_none()
         .px(px_pad)
         .py(py_pad)
         .bg(bg)
         .border_color(border)
-        .flex()
-        .items_center()
-        .gap(t.sp_2)
         .child(div().flex_none().size(px(6.)).bg(dot))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(spec.text_size)
-                .when(spec.mono, |d| d.font_family(t.font_mono))
-                .text_color(fg)
-                .child(spec.text),
-        );
-    if spec.top_border {
+        .child(text_el);
+    if top_border {
         el.border_t_1()
     } else {
         el.border_b_1()
     }
 }
 
-fn action_button(
-    spec: ActionButtonSpec,
+fn doc_button(
+    (id, label): (impl Into<SharedString>, impl Into<SharedString>),
+    (glyph, trailing_glyph): (Option<Glyph>, Option<Glyph>),
+    (style, mono): (ButtonStyle, bool),
     t: ThemeTokens,
     focus: &FocusHandle,
     cx: &Context<Desktop>,
     invoke: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
 ) -> Stateful<Div> {
-    let icon_color = match spec.style.variant {
+    let label = label.into();
+    let icon_color = match style.variant {
         ButtonVariant::Primary => t.on_accent,
         ButtonVariant::Danger => t.danger,
-        _ if spec.style.selected => t.text,
+        _ if style.selected => t.text,
         _ => t.text_dim,
     };
-    let icon_size = match spec.style.size {
+    let icon_size = match style.size {
         ButtonSize::Xs | ButtonSize::Sm => IconSize::Sm,
         ButtonSize::Md => IconSize::Md,
     };
     kit::style_button(
-        command_button(spec.id, spec.label.clone(), focus, cx, invoke),
-        spec.style,
+        command_button(id, label.clone(), focus, cx, invoke),
+        style,
         t,
     )
-    .when(spec.mono, |d| d.font_family(t.font_mono))
-    .when_some(spec.glyph, |d, g| {
+    .when(mono, |d| d.font_family(t.font_mono))
+    .when_some(glyph, |d, g| {
         d.child(icons::render(g, icon_size, icon_color, t))
     })
-    .child(spec.label)
-    .when_some(spec.trailing_glyph, |d, g| {
+    .child(label)
+    .when_some(trailing_glyph, |d, g| {
         d.child(icons::render(g, icon_size, icon_color, t))
     })
-}
-
-struct ControlSpec<'a> {
-    id: &'a str,
-    label: String,
-    glyph: Option<Glyph>,
-    trailing_glyph: Option<Glyph>,
-    variant: ButtonVariant,
-    mono: bool,
-    focus: &'a FocusHandle,
-    command: Action,
-    enabled: bool,
 }
 
 impl Pane {
@@ -131,17 +104,26 @@ impl Pane {
         } else {
             0.
         };
+        let desc = if a.english() {
+            format!("Page {page} of {count}. Enter a page number and press Enter.")
+        } else {
+            format!("第 {page} 页，共 {count} 页。输入页码后按回车。")
+        };
+        let progress = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(2.))
+            .bg(t.timeline_track)
+            .child(div().h_full().w(relative(ratio)).bg(t.accent));
         let mut position = div()
             .id(&self.position)
             .track_focus(&self.position)
             .accessibility_id(format!("pdf-{side}-position"))
             .role(Role::Slider)
             .aria_label(a.label("页码", "Page"))
-            .aria_description(if a.english() {
-                format!("Page {page} of {count}. Enter a page number and press Enter.")
-            } else {
-                format!("第 {page} 页，共 {count} 页。输入页码后按回车。")
-            })
+            .aria_description(desc)
             .aria_numeric_value(f64::from(page))
             .aria_min_numeric_value(1.)
             .aria_max_numeric_value(f64::from(count))
@@ -169,37 +151,27 @@ impl Pane {
                 window.focus(&focus, cx)
             })
             .child(format!("{page} / {count}"))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(2.))
-                    .bg(t.timeline_track)
-                    .child(div().h_full().w(relative(ratio)).bg(t.accent)),
-            );
+            .child(progress);
         for kind in [
             AccessibleAction::Increment,
             AccessibleAction::Decrement,
             AccessibleAction::SetValue,
         ] {
-            let owner = cx.weak_entity();
-            let target = self.body.clone();
+            let (owner, target) = (cx.weak_entity(), self.body.clone());
             position = position.on_a11y_action(kind, move |data, window, cx| {
-                let page = match (kind, data) {
+                let to = match (kind, data) {
                     (AccessibleAction::Increment, _) => PageTarget::Next,
                     (AccessibleAction::Decrement, _) => PageTarget::Previous,
-                    (_, Some(ActionData::NumericValue(value))) => {
-                        let Some(number) = policy::page_value(*value, count) else {
+                    (_, Some(ActionData::NumericValue(v))) => {
+                        let Some(n) = policy::page_value(*v, count) else {
                             return;
                         };
-                        PageTarget::Number(number)
+                        PageTarget::Number(n)
                     }
                     _ => return,
                 };
                 let _ = owner.update(cx, |host, cx| {
-                    host.document_action(&target, Action::Go(page), window, cx)
+                    host.document_action(&target, Action::Go(to), window, cx)
                 });
             });
         }
@@ -220,21 +192,23 @@ impl Pane {
             ("right", "右侧")
         };
         let page = self.view.page();
-        let control = |spec: ControlSpec<'_>| {
+        let control = |id: &str,
+                       label: SharedString,
+                       icons: (Option<Glyph>, Option<Glyph>),
+                       (variant, mono, enabled): (ButtonVariant, bool, bool),
+                       focus: &FocusHandle,
+                       command: Action| {
             let body = self.body.clone();
-            let enabled = spec.enabled && self.work.is_none();
-            let command = spec.command;
-            action_button(
-                ActionButtonSpec {
-                    id: format!("pdf-{side}-{}", spec.id),
-                    label: spec.label,
-                    glyph: spec.glyph,
-                    trailing_glyph: spec.trailing_glyph,
-                    style: ButtonStyle::new(spec.variant, ButtonSize::Sm).disabled(!enabled),
-                    mono: spec.mono,
-                },
+            let enabled = enabled && self.work.is_none();
+            doc_button(
+                (format!("pdf-{side}-{id}"), label),
+                icons,
+                (
+                    ButtonStyle::new(variant, ButtonSize::Sm).disabled(!enabled),
+                    mono,
+                ),
                 t,
-                spec.focus,
+                focus,
                 cx,
                 move |host, window, cx| {
                     if enabled {
@@ -246,36 +220,56 @@ impl Pane {
                 b.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
         };
-        let label = page.map_or_else(
+        let base_label = page.map_or_else(
             || "PDF".to_owned(),
-            |page| format!("第 {} 页，共 {} 页", page.page, page.count),
+            |p| format!("第 {} 页，共 {} 页", p.page, p.count),
         );
         let label = if total == 2 {
-            format!("{name}，{label}")
+            format!("{name}，{base_label}")
         } else {
-            label
+            base_label
         };
-        enum StatusTone {
-            Loading,
-            Digits,
-            Error,
-            Info,
-        }
-        let status = if self.work.is_some() {
-            Some((StatusTone::Loading, "正在显示页面…".into()))
+        let status: Option<([Rgba; 4], bool, SharedString)> = if self.work.is_some() {
+            Some((
+                [t.surface, t.line, t.accent, t.text_muted],
+                false,
+                "正在显示页面…".into(),
+            ))
         } else if self.digits.pending()
-            && let Some(page) = page
+            && let Some(p) = page
         {
-            Some((StatusTone::Digits, self.digits.hint(page.count)))
-        } else if let Some((number, reason)) = self.failure {
-            Some((StatusTone::Error, format!("第 {number} 页 · {reason}")))
+            Some((
+                [t.accent_tint, t.accent, t.accent, t.text],
+                true,
+                self.digits.hint(p.count).into(),
+            ))
+        } else if let Some((num, reason)) = self.failure {
+            Some((
+                [t.danger_tint, t.danger, t.danger, t.danger],
+                false,
+                format!("第 {num} 页 · {reason}").into(),
+            ))
         } else {
-            (page.is_some() && self.text.is_none())
-                .then(|| (StatusTone::Info, "本页无可读文本，未启用 OCR。".to_owned()))
+            (page.is_some() && self.text.is_none()).then(|| {
+                (
+                    [t.bg, t.line, t.text_faint, t.text_dim],
+                    false,
+                    "本页无可读文本，未启用 OCR。".into(),
+                )
+            })
         };
-        let body = self.body.clone();
-        let wheel = body.clone();
+        let (body, wheel) = (self.body.clone(), self.body.clone());
         let pane_bar = (total == 2).then(|| {
+            let dot =
+                div()
+                    .size(px(6.))
+                    .flex_none()
+                    .bg(if index == 0 { t.accent } else { t.text_faint });
+            let side_lbl = div()
+                .text_size(t.text_xs)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_muted)
+                .child(name);
             kit::hbetween(8.)
                 .w_full()
                 .flex_none()
@@ -284,21 +278,7 @@ impl Pane {
                 .bg(t.bg)
                 .border_b_1()
                 .border_color(t.line)
-                .child(
-                    kit::hstack(6.)
-                        .child(div().size(px(6.)).flex_none().bg(if index == 0 {
-                            t.accent
-                        } else {
-                            t.text_faint
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_muted)
-                                .child(name),
-                        ),
-                )
+                .child(kit::hstack(6.).child(dot).child(side_lbl))
                 .when_some(page, |bar, p| {
                     bar.child(kit::badge(
                         format!("{} / {}", p.page, p.count),
@@ -331,11 +311,11 @@ impl Pane {
             .border_1()
             .border_color(rgba(0))
             .focus_visible(move |s| s.border_color(t.accent))
-            .when_some(page.and(self.image.clone()), |stage, image| {
-                stage.child(img(image).size_full().object_fit(ObjectFit::Contain))
+            .when_some(page.and(self.image.clone()), |s, image| {
+                s.child(img(image).size_full().object_fit(ObjectFit::Contain))
             })
-            .when(self.work.is_some() && self.image.is_none(), |stage| {
-                stage.child(
+            .when(self.work.is_some() && self.image.is_none(), |s| {
+                s.child(
                     div()
                         .text_size(t.text_sm)
                         .text_color(t.text_dim)
@@ -348,16 +328,15 @@ impl Pane {
                     if !host
                         .document
                         .as_ref()
-                        .is_some_and(|doc| doc.panes.iter().any(|p| p.body == body))
+                        .is_some_and(|d| d.panes.iter().any(|p| p.body == body))
                     {
                         return;
                     }
                     let focused = body.is_focused(window);
                     window.focus(&body, cx);
                     if focused && event.click_count == 1 {
-                        let width = f32::from(window.viewport_size().width) / total as f32;
-                        let previous = f32::from(event.position.x) < width * (index as f32 + 0.5);
-                        let turn = if previous {
+                        let w = f32::from(window.viewport_size().width) / total as f32;
+                        let turn = if f32::from(event.position.x) < w * (index as f32 + 0.5) {
                             PageTarget::Previous
                         } else {
                             PageTarget::Next
@@ -385,7 +364,8 @@ impl Pane {
                 host.document_action(&wheel, Action::Go(turn), window, cx);
                 cx.stop_propagation();
             }));
-        let toolbar = div()
+
+        let mut toolbar = div()
             .w_full()
             .min_h(t.dock_h)
             .flex()
@@ -398,112 +378,85 @@ impl Pane {
             .py(px(6.))
             .bg(t.surface)
             .border_t_1()
-            .border_color(t.line)
-            .when_some(page, |bar, page| {
-                let playing = self.view.playing();
-                let (play_label, play_glyph) = if playing {
-                    ("暂停", Glyph::Pause)
-                } else {
-                    ("演示", Glyph::Play)
-                };
-                let interval = format!("{} 秒", self.view.interval().as_secs());
-                bar.child(control(ControlSpec {
-                    id: "previous",
-                    label: "上页".into(),
-                    glyph: Some(Glyph::Prev),
-                    trailing_glyph: None,
-                    variant: ButtonVariant::Secondary,
-                    mono: false,
-                    focus: &self.previous,
-                    command: Action::Go(PageTarget::Previous),
-                    enabled: page.page > 1,
-                }))
-                .child(self.position(side, page.page, page.count, a, t, cx))
-                .child(control(ControlSpec {
-                    id: "next",
-                    label: "下页".into(),
-                    glyph: None,
-                    trailing_glyph: Some(Glyph::Next),
-                    variant: ButtonVariant::Secondary,
-                    mono: false,
-                    focus: &self.next,
-                    command: Action::Go(PageTarget::Next),
-                    enabled: page.page < page.count,
-                }))
+            .border_color(t.line);
+        if let Some(p) = page {
+            let (play_lbl, play_glyph) = if self.view.playing() {
+                ("暂停", Glyph::Pause)
+            } else {
+                ("演示", Glyph::Play)
+            };
+            let multi = p.count > 1;
+            let interval_btn = control(
+                "interval",
+                format!("{} 秒", self.view.interval().as_secs()).into(),
+                (None, None),
+                (ButtonVariant::Chip, true, multi),
+                &self.delay,
+                Action::Interval,
+            )
+            .aria_description("切换自动翻页间隔");
+            toolbar = toolbar
+                .child(control(
+                    "previous",
+                    "上页".into(),
+                    (Some(Glyph::Prev), None),
+                    (ButtonVariant::Secondary, false, p.page > 1),
+                    &self.previous,
+                    Action::Go(PageTarget::Previous),
+                ))
+                .child(self.position(side, p.page, p.count, a, t, cx))
+                .child(control(
+                    "next",
+                    "下页".into(),
+                    (None, Some(Glyph::Next)),
+                    (ButtonVariant::Secondary, false, p.page < p.count),
+                    &self.next,
+                    Action::Go(PageTarget::Next),
+                ))
                 .child(kit::dock_sep(t))
-                .child(control(ControlSpec {
-                    id: "play",
-                    label: play_label.into(),
-                    glyph: Some(play_glyph),
-                    trailing_glyph: None,
-                    variant: ButtonVariant::Primary,
-                    mono: false,
-                    focus: &self.play,
-                    command: Action::Play,
-                    enabled: page.count > 1,
-                }))
-                .child(
-                    control(ControlSpec {
-                        id: "interval",
-                        label: interval,
-                        glyph: None,
-                        trailing_glyph: None,
-                        variant: ButtonVariant::Chip,
-                        mono: true,
-                        focus: &self.delay,
-                        command: Action::Interval,
-                        enabled: page.count > 1,
-                    })
-                    .aria_description("切换自动翻页间隔"),
-                )
-            })
-            .when_some(self.failure, |bar, (number, _)| {
-                bar.when(page.is_some(), |b| b.child(kit::dock_sep(t)))
-                    .child(control(ControlSpec {
-                        id: "retry",
-                        label: "重试".into(),
-                        glyph: Some(Glyph::Refresh),
-                        trailing_glyph: None,
-                        variant: ButtonVariant::Primary,
-                        mono: false,
-                        focus: &self.retry,
-                        command: Action::Go(PageTarget::Number(number)),
-                        enabled: true,
-                    }))
-            });
-        div()
+                .child(control(
+                    "play",
+                    play_lbl.into(),
+                    (Some(play_glyph), None),
+                    (ButtonVariant::Primary, false, multi),
+                    &self.play,
+                    Action::Play,
+                ))
+                .child(interval_btn);
+        }
+        if let Some((num, _)) = self.failure {
+            toolbar = toolbar
+                .when(page.is_some(), |b| b.child(kit::dock_sep(t)))
+                .child(control(
+                    "retry",
+                    "重试".into(),
+                    (Some(Glyph::Refresh), None),
+                    (ButtonVariant::Primary, false, true),
+                    &self.retry,
+                    Action::Go(PageTarget::Number(num)),
+                ));
+        }
+        kit::vstack(0.)
             .id(if index == 0 { "pdf-left" } else { "pdf-right" })
             .role(Role::Group)
             .aria_label(if total == 2 { name } else { "PDF" })
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_col()
             .when(index > 0, |v| v.border_l_1().border_color(t.line_strong))
             .children(pane_bar)
             .child(stage)
-            .when_some(status, |v, (tone, text)| {
-                let colors = match tone {
-                    StatusTone::Error => [t.danger_tint, t.danger, t.danger, t.danger],
-                    StatusTone::Digits => [t.accent_tint, t.accent, t.accent, t.text],
-                    StatusTone::Loading => [t.surface, t.line, t.accent, t.text_muted],
-                    StatusTone::Info => [t.bg, t.line, t.text_faint, t.text_dim],
-                };
+            .when_some(status, |v, (colors, mono, text)| {
                 v.child(status_strip(
-                    StatusStrip {
-                        id: if index == 0 {
-                            "pdf-left-status"
-                        } else {
-                            "pdf-right-status"
-                        },
-                        a11y_id: Some(format!("pdf-{side}-status")),
-                        text: text.into(),
-                        colors,
-                        top_border: true,
-                        mono: matches!(tone, StatusTone::Digits),
-                        pad: [t.sp_3, px(6.)],
-                        text_size: t.text_xs,
+                    if index == 0 {
+                        "pdf-left-status"
+                    } else {
+                        "pdf-right-status"
                     },
+                    Some(format!("pdf-{side}-status")),
+                    text,
+                    colors,
+                    (true, mono),
+                    [t.sp_3, px(6.), t.text_xs],
                     t,
                 ))
             })
@@ -521,23 +474,21 @@ impl Desktop {
         let a = self.appearance;
         let t = a.tokens();
         let action =
-            |id: &str,
-             label: &str,
+            |id: &'static str,
+             label: &'static str,
              glyph: Glyph,
              selected: bool,
              focus: &FocusHandle,
              invoke: fn(&mut Desktop, &mut Window, &mut Context<Desktop>)| {
                 let owner = doc.owner.clone();
-                action_button(
-                    ActionButtonSpec {
-                        id: id.to_owned(),
-                        label: label.to_owned(),
-                        glyph: Some(glyph),
-                        trailing_glyph: None,
-                        style: ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm)
+                doc_button(
+                    (id, label),
+                    (Some(glyph), None),
+                    (
+                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm)
                             .selected(selected),
-                        mono: false,
-                    },
+                        false,
+                    ),
                     t,
                     focus,
                     cx,
@@ -545,54 +496,44 @@ impl Desktop {
                         if host
                             .document
                             .as_ref()
-                            .is_some_and(|doc| doc.owner.same_token(&owner))
+                            .is_some_and(|d| d.owner.same_token(&owner))
                         {
                             invoke(host, window, cx);
                         }
                     },
                 )
             };
-        let split_open = doc.panes.len() == 2;
-        let fullscreen = window.is_fullscreen();
-        let header = div()
-            .flex()
-            .items_center()
+        let (split_open, fullscreen) = (doc.panes.len() == 2, window.is_fullscreen());
+        let title_drag = drag_region(
+            kit::hstack(8.).id("pdf-title").flex_1().min_w_0().h_full(),
+            window,
+        )
+        .child(
+            kit::ellipsis_text(doc.title.clone())
+                .flex_1()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(t.text_md)
+                .text_color(t.text),
+        );
+        let mut header = kit::hstack(8.)
             .flex_none()
-            .gap(t.sp_2)
             .pl(px(TITLE_INSET))
             .when(!DRAWS_CAPTION, |v| v.pr(px(10.)))
             .h(t.titlebar_h)
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
-            .child(
-                div()
-                    .id("pdf-title")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(t.sp_2)
-                    .map(|v| drag_region(v, window))
-                    .child(
-                        kit::ellipsis_text(doc.title.clone())
-                            .flex_1()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(t.text_md)
-                            .text_color(t.text),
-                    ),
-            )
-            .when(doc.input.is_some(), |v| {
-                let split = if split_open { "单视图" } else { "双视图" };
-                let (screen, screen_glyph) = if fullscreen {
-                    ("退出全屏", Glyph::FullscreenExit)
-                } else {
-                    ("全屏", Glyph::Fullscreen)
-                };
-                v.child(action(
+            .child(title_drag);
+        if doc.input.is_some() {
+            let (scr_lbl, scr_glyph) = if fullscreen {
+                ("退出全屏", Glyph::FullscreenExit)
+            } else {
+                ("全屏", Glyph::Fullscreen)
+            };
+            header = header
+                .child(action(
                     "pdf-split",
-                    split,
+                    if split_open { "单视图" } else { "双视图" },
                     Glyph::Layers,
                     split_open,
                     &doc.split,
@@ -600,13 +541,14 @@ impl Desktop {
                 ))
                 .child(action(
                     "pdf-screen",
-                    screen,
-                    screen_glyph,
+                    scr_lbl,
+                    scr_glyph,
                     fullscreen,
                     &doc.screen,
                     |_, window, _| window.toggle_fullscreen(),
-                ))
-            })
+                ));
+        }
+        header = header
             .child(action(
                 "pdf-close",
                 "关闭",
@@ -618,15 +560,82 @@ impl Desktop {
             .when(DRAWS_CAPTION, |v| {
                 v.child(self.window_caption(t, window, cx))
             });
+
         let opening = doc.opening.is_some();
-        let notice = if opening {
+        let notice: Option<SharedString> = if opening {
             Some("正在打开文档…".into())
         } else {
             doc.message.clone()
         };
-        let empty_stage = doc.panes.is_empty();
-        Some(
+        let stage_body: AnyElement = if doc.panes.is_empty() {
+            let card = notice.map(|text| {
+                kit::vstack(8.)
+                    .id("document-message")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .w(px(520.))
+                    .max_w(relative(0.94))
+                    .p(t.sp_4)
+                    .rounded(t.r_lg)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .shadow(t.popover_shadow())
+                    .child(
+                        div()
+                            .text_size(t.text_md)
+                            .text_color(if opening { t.text_muted } else { t.text })
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child("按 Esc 关闭查看器。"),
+                    )
+            });
             div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(t.sp_4)
+                .children(card)
+                .into_any_element()
+        } else {
+            let colors = if opening {
+                [t.surface, t.line, t.accent, t.text_muted]
+            } else {
+                [t.danger_tint, t.danger, t.danger, t.danger]
+            };
+            kit::vstack(0.)
+                .flex_1()
+                .min_h_0()
+                .when_some(notice, |v, text| {
+                    v.child(status_strip(
+                        "document-message",
+                        None,
+                        text,
+                        colors,
+                        (false, false),
+                        [px(14.), t.sp_2, t.text_sm],
+                        t,
+                    ))
+                })
+                .child(
+                    div().flex().flex_1().min_h_0().children(
+                        doc.panes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| p.panel(i, doc.panes.len(), a, t, cx)),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            kit::vstack(0.)
                 .id(&doc.close)
                 .role(Role::Dialog)
                 .accessibility_id("document-viewer")
@@ -635,89 +644,12 @@ impl Desktop {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .flex()
-                .flex_col()
                 .font_family(t.font_ui)
                 .text_size(t.text_md)
                 .bg(t.bg)
                 .text_color(t.text)
                 .child(header)
-                .when(!empty_stage, |v| {
-                    v.when_some(notice.clone(), |v, text| {
-                        let colors = if opening {
-                            [t.surface, t.line, t.accent, t.text_muted]
-                        } else {
-                            [t.danger_tint, t.danger, t.danger, t.danger]
-                        };
-                        v.child(status_strip(
-                            StatusStrip {
-                                id: "document-message",
-                                a11y_id: None,
-                                text,
-                                colors,
-                                top_border: false,
-                                mono: false,
-                                pad: [px(14.), t.sp_2],
-                                text_size: t.text_sm,
-                            },
-                            t,
-                        ))
-                    })
-                    .child(
-                        div().flex().flex_1().min_h_0().children(
-                            doc.panes
-                                .iter()
-                                .enumerate()
-                                .map(|(i, pane)| pane.panel(i, doc.panes.len(), a, t, cx)),
-                        ),
-                    )
-                })
-                .when(empty_stage, |v| {
-                    v.child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p(t.sp_4)
-                            .when_some(notice, |stage, text| {
-                                stage.child(
-                                    div()
-                                        .id("document-message")
-                                        .role(Role::Status)
-                                        .aria_label(text.clone())
-                                        .w(px(520.))
-                                        .max_w(relative(0.94))
-                                        .p(t.sp_4)
-                                        .rounded(t.r_lg)
-                                        .bg(t.surface)
-                                        .border_1()
-                                        .border_color(t.line_strong)
-                                        .shadow(t.popover_shadow())
-                                        .flex()
-                                        .flex_col()
-                                        .gap(t.sp_2)
-                                        .child(
-                                            div()
-                                                .text_size(t.text_md)
-                                                .text_color(if opening {
-                                                    t.text_muted
-                                                } else {
-                                                    t.text
-                                                })
-                                                .child(text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(t.text_xs)
-                                                .text_color(t.text_dim)
-                                                .child("按 Esc 关闭查看器。"),
-                                        ),
-                                )
-                            }),
-                    )
-                }),
+                .child(stage_body),
         )
     }
 }

@@ -772,26 +772,24 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = Arc::clone(&attempts);
-        let server_body = body.clone();
+        let (server_attempts, server_body) = (Arc::clone(&attempts), body.clone());
         let server = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request);
+                let _ = stream.read(&mut [0u8; 1024]);
                 let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
-                let header = format!(
+                write!(
+                    stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     server_body.len()
-                );
-                stream.write_all(header.as_bytes()).unwrap();
-                if attempt == 0 {
-                    stream
-                        .write_all(&server_body[..server_body.len() / 2])
-                        .unwrap();
+                )
+                .unwrap();
+                let end = if attempt == 0 {
+                    server_body.len() / 2
                 } else {
-                    stream.write_all(&server_body).unwrap();
-                }
+                    server_body.len()
+                };
+                stream.write_all(&server_body[..end]).unwrap();
             }
         });
 
@@ -804,8 +802,7 @@ mod tests {
         )
         .expect("a transient truncated manifest must be retried");
         server.join().unwrap();
-        assert_eq!(bytes, body);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!((bytes, attempts.load(Ordering::SeqCst)), (body, 2));
     }
 
     #[test]
@@ -828,8 +825,7 @@ mod tests {
             Ok(b"manifest".to_vec())
         })
         .unwrap();
-        assert_eq!(bytes, b"manifest");
-        assert_eq!(deadlines.len(), 2);
+        assert_eq!((&bytes[..], deadlines.len()), (&b"manifest"[..], 2));
         assert_eq!(deadlines[0], deadlines[1]);
     }
 

@@ -158,50 +158,38 @@ pub(crate) unsafe fn decode_event(ev: &sys::mpv_event) -> Option<Event> {
                 }
             }
         }
-        sys::MPV_EVENT_LOG_MESSAGE => {
-            if ev.data.is_null() {
-                Event::Other(ev.event_id)
-            } else {
-                // SAFETY: `ev.data` is non-null and points to `mpv_event_log_message`
-                // whose string fields are nullable NUL-terminated C strings.
-                unsafe {
-                    let m = &*ev.data.cast::<sys::mpv_event_log_message>();
-                    Event::Log {
-                        prefix: lossy(m.prefix),
-                        level: lossy(m.level),
-                        text: lossy(m.text),
-                    }
+        sys::MPV_EVENT_LOG_MESSAGE if !ev.data.is_null() => {
+            // SAFETY: `ev.data` is non-null and points to `mpv_event_log_message`.
+            let m = unsafe { &*ev.data.cast::<sys::mpv_event_log_message>() };
+            // SAFETY: fields are nullable NUL-terminated C strings.
+            unsafe {
+                Event::Log {
+                    prefix: lossy(m.prefix),
+                    level: lossy(m.level),
+                    text: lossy(m.text),
                 }
             }
         }
-        sys::MPV_EVENT_START_FILE => {
-            if ev.data.is_null() {
-                Event::Other(ev.event_id)
-            } else {
-                // SAFETY: `ev.data` is non-null and points to `mpv_event_start_file`.
-                let data = unsafe { &*ev.data.cast::<sys::mpv_event_start_file>() };
-                Event::StartFile(data.playlist_entry_id)
-            }
+        sys::MPV_EVENT_START_FILE if !ev.data.is_null() => {
+            // SAFETY: `ev.data` is non-null and points to `mpv_event_start_file`.
+            Event::StartFile(unsafe {
+                (*ev.data.cast::<sys::mpv_event_start_file>()).playlist_entry_id
+            })
         }
-        sys::MPV_EVENT_END_FILE => {
-            if ev.data.is_null() {
-                Event::Other(ev.event_id)
-            } else {
-                // SAFETY: `ev.data` is non-null and points to `mpv_event_end_file`.
-                let e = unsafe { &*ev.data.cast::<sys::mpv_event_end_file>() };
-                let reason = match e.reason {
+        sys::MPV_EVENT_END_FILE if !ev.data.is_null() => {
+            // SAFETY: `ev.data` is non-null and points to `mpv_event_end_file`.
+            let e = unsafe { &*ev.data.cast::<sys::mpv_event_end_file>() };
+            Event::EndFile {
+                reason: match e.reason {
                     sys::MPV_END_FILE_REASON_EOF => EndReason::Eof,
                     sys::MPV_END_FILE_REASON_STOP => EndReason::Stop,
                     sys::MPV_END_FILE_REASON_QUIT => EndReason::Quit,
                     sys::MPV_END_FILE_REASON_ERROR => EndReason::Error,
                     sys::MPV_END_FILE_REASON_REDIRECT => EndReason::Redirect,
                     other => EndReason::Other(other),
-                };
-                Event::EndFile {
-                    reason,
-                    error: e.error,
-                    playlist_entry_id: e.playlist_entry_id,
-                }
+                },
+                error: e.error,
+                playlist_entry_id: e.playlist_entry_id,
             }
         }
         sys::MPV_EVENT_FILE_LOADED => Event::FileLoaded,
@@ -209,30 +197,21 @@ pub(crate) unsafe fn decode_event(ev: &sys::mpv_event) -> Option<Event> {
         sys::MPV_EVENT_AUDIO_RECONFIG => Event::AudioReconfig,
         sys::MPV_EVENT_SEEK => Event::Seek,
         sys::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
-        sys::MPV_EVENT_PROPERTY_CHANGE => {
-            if ev.data.is_null() {
-                Event::Other(ev.event_id)
-            } else {
-                // SAFETY: `ev.data` is non-null and points to `mpv_event_property`.
-                let (name, value) = unsafe { decode_property(&*ev.data.cast()) };
-                Event::PropertyChange {
-                    id: ev.reply_userdata,
-                    name,
-                    value,
-                }
+        sys::MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+            // SAFETY: `ev.data` is non-null and points to `mpv_event_property`.
+            let (name, value) = unsafe { decode_property(&*ev.data.cast()) };
+            Event::PropertyChange {
+                id: ev.reply_userdata,
+                name,
+                value,
             }
         }
         sys::MPV_EVENT_QUEUE_OVERFLOW => Event::QueueOverflow,
-        sys::MPV_EVENT_HOOK => {
-            if ev.data.is_null() {
-                Event::Other(ev.event_id)
-            } else {
-                // SAFETY: `ev.data` is non-null and points to `mpv_event_hook`.
-                let data = unsafe { &*ev.data.cast::<sys::mpv_event_hook>() };
-                Event::Hook {
-                    userdata: ev.reply_userdata,
-                    id: data.id,
-                }
+        sys::MPV_EVENT_HOOK if !ev.data.is_null() => {
+            // SAFETY: `ev.data` is non-null and points to `mpv_event_hook`.
+            Event::Hook {
+                userdata: ev.reply_userdata,
+                id: unsafe { (*ev.data.cast::<sys::mpv_event_hook>()).id },
             }
         }
         other => Event::Other(other),
@@ -286,12 +265,8 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
     // SAFETY: `result` is a valid live node owned by the caller.
     let (keys, values) = unsafe { map_entries(result) }.ok_or_else(|| err("invalid result map"))?;
 
-    let mut width_i64: Option<i64> = None;
-    let mut height_i64: Option<i64> = None;
-    let mut stride_i64: Option<i64> = None;
-    let mut format_ptr: Option<*const c_char> = None;
-    let mut byte_array: Option<*mut sys::mpv_byte_array> = None;
-
+    let (mut width_i64, mut height_i64, mut stride_i64) = (None, None, None);
+    let (mut format_ptr, mut byte_array) = (None, None);
     for (&key_ptr, value) in keys.iter().zip(values) {
         if key_ptr.is_null() {
             continue;
@@ -299,20 +274,12 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
         // SAFETY: `key_ptr` is non-null and points to a valid NUL-terminated C string.
         let key = unsafe { CStr::from_ptr(key_ptr) }.to_bytes();
         match (key, value.format) {
-            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
+            // SAFETY: format tag selects the active union field in every arm below.
             (b"w", sys::MPV_FORMAT_INT64) => width_i64 = Some(unsafe { value.u.int64 }),
-            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             (b"h", sys::MPV_FORMAT_INT64) => height_i64 = Some(unsafe { value.u.int64 }),
-            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
             (b"stride", sys::MPV_FORMAT_INT64) => stride_i64 = Some(unsafe { value.u.int64 }),
-            (b"format", sys::MPV_FORMAT_STRING) => {
-                // SAFETY: `value.format == MPV_FORMAT_STRING` selects the nullable C string field.
-                format_ptr = Some(unsafe { value.u.string });
-            }
-            (b"data", sys::MPV_FORMAT_BYTE_ARRAY) => {
-                // SAFETY: `value.format == MPV_FORMAT_BYTE_ARRAY` selects the `ba` union field.
-                byte_array = Some(unsafe { value.u.ba });
-            }
+            (b"format", sys::MPV_FORMAT_STRING) => format_ptr = Some(unsafe { value.u.string }),
+            (b"data", sys::MPV_FORMAT_BYTE_ARRAY) => byte_array = Some(unsafe { value.u.ba }),
             _ => {}
         }
     }
@@ -376,18 +343,33 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
 
     // SAFETY: `ba.data` is valid for `ba.size >= min_src_bytes` bytes while `result` is live.
     let src = unsafe { std::slice::from_raw_parts(ba.data.cast::<u8>(), ba.size) };
-    let mut bgra = Vec::with_capacity(out_bytes);
-    if src_stride == row_bytes {
-        bgra.extend_from_slice(&src[..out_bytes]);
+    let mut bgra: Vec<u8> = Vec::with_capacity(out_bytes);
+    let (rows, span) = if src_stride == row_bytes {
+        (1usize, out_bytes)
     } else {
-        for y in 0..(height as usize) {
-            let start = y * src_stride;
-            bgra.extend_from_slice(&src[start..start + row_bytes]);
-        }
-    }
+        (height as usize, row_bytes)
+    };
     if force_opaque {
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px[3] = 0xFF;
+        let mask = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+        for y in 0..rows {
+            // SAFETY: `y * span + span <= out_bytes`.
+            let dst = unsafe { bgra.as_mut_ptr().add(y * span) };
+            for (i, px) in src[y * src_stride..][..span]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let word = (u32::from_ne_bytes(*px) | mask).to_ne_bytes();
+                // SAFETY: `dst` has capacity for `span` disjoint writable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(i * 4), 4) };
+            }
+        }
+        // SAFETY: All `out_bytes` bytes were initialized above.
+        unsafe { bgra.set_len(out_bytes) };
+    } else {
+        for y in 0..rows {
+            bgra.extend_from_slice(&src[y * src_stride..][..span]);
         }
     }
 
@@ -507,15 +489,16 @@ unsafe fn decode_property(p: &sys::mpv_event_property) -> (String, Value) {
                 sys::MPV_FORMAT_INT64 => Value::Int(*p.data.cast::<i64>()),
                 sys::MPV_FORMAT_DOUBLE => Value::Double(*p.data.cast::<f64>()),
                 sys::MPV_FORMAT_STRING => Value::Str(lossy(*p.data.cast::<*const c_char>())),
-                sys::MPV_FORMAT_NODE if name == "track-list" => {
-                    tracks(&*p.data.cast()).map_or(Value::None, Value::Tracks)
-                }
-                sys::MPV_FORMAT_NODE if name == "chapter-list" => {
-                    timeline::chapters(&*p.data.cast()).map_or(Value::None, Value::Chapters)
-                }
-                sys::MPV_FORMAT_NODE if name == "demuxer-cache-state" => {
-                    timeline::ranges(&*p.data.cast()).map_or(Value::None, Value::SeekableRanges)
-                }
+                sys::MPV_FORMAT_NODE => match name.as_str() {
+                    "track-list" => tracks(&*p.data.cast()).map_or(Value::None, Value::Tracks),
+                    "chapter-list" => {
+                        timeline::chapters(&*p.data.cast()).map_or(Value::None, Value::Chapters)
+                    }
+                    "demuxer-cache-state" => {
+                        timeline::ranges(&*p.data.cast()).map_or(Value::None, Value::SeekableRanges)
+                    }
+                    _ => Value::None,
+                },
                 _ => Value::None,
             }
         }
@@ -562,15 +545,7 @@ mod tests {
     #[test]
     fn track_lists_ignore_video_and_reject_invalid_ids_and_lengths() {
         let mut keys = [c"type".as_ptr().cast_mut(), c"id".as_ptr().cast_mut()];
-        let mut fields = [
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: c"audio".as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
-            int_node(17),
-        ];
+        let mut fields = [crate::str_node(c"audio".as_ptr()), int_node(17)];
         let mut parse = |fields: &mut [sys::mpv_node; 2], count: i32, null_items: bool| {
             assert!(count <= 2 || null_items);
             let mut map = sys::mpv_node_list {
@@ -596,9 +571,7 @@ mod tests {
                 },
             };
             // SAFETY: both maps and all strings live through decoding.
-            // Invalid counts only appear alongside a null item pointer.
-            unsafe { super::tracks(&node) }
-                .map(|tracks| tracks.iter().map(|track| track.id).collect::<Vec<_>>())
+            unsafe { super::tracks(&node) }.map(|t| t.iter().map(|x| x.id).collect::<Vec<_>>())
         };
         assert_eq!(parse(&mut fields, 1, false), Some(vec![17]));
         assert_eq!(parse(&mut fields, 2, false), None);
@@ -618,59 +591,55 @@ mod tests {
         }
     }
 
+    fn mk_ev(
+        event_id: sys::mpv_event_id,
+        reply_userdata: u64,
+        data: *mut std::ffi::c_void,
+    ) -> sys::mpv_event {
+        sys::mpv_event {
+            event_id,
+            error: 0,
+            reply_userdata,
+            data,
+        }
+    }
+
     #[test]
     fn decode_event_guards_null_data_pointers() {
-        for event_id in [
+        for id in [
             sys::MPV_EVENT_LOG_MESSAGE,
             sys::MPV_EVENT_START_FILE,
             sys::MPV_EVENT_END_FILE,
             sys::MPV_EVENT_PROPERTY_CHANGE,
             sys::MPV_EVENT_HOOK,
         ] {
-            let ev = sys::mpv_event {
-                event_id,
-                error: 0,
-                reply_userdata: 42,
-                data: ptr::null_mut(),
-            };
-            // SAFETY: `ev` is a well-formed stack `mpv_event` with null payload pointer.
-            let decoded = unsafe { decode_event(&ev) };
-            assert!(
-                matches!(decoded, Some(Event::Other(id)) if id == event_id),
-                "expected Event::Other({event_id}), got {decoded:?}"
-            );
+            // SAFETY: null payload pointer exercises the null guard.
+            let decoded = unsafe { decode_event(&mk_ev(id, 42, ptr::null_mut())) };
+            assert!(matches!(decoded, Some(Event::Other(x)) if x == id));
         }
-
         for id in [0, 42] {
-            let reply = sys::mpv_event {
-                event_id: sys::MPV_EVENT_SET_PROPERTY_REPLY,
-                error: -10,
-                reply_userdata: id,
-                data: ptr::null_mut(),
-            };
+            let mut reply = mk_ev(sys::MPV_EVENT_SET_PROPERTY_REPLY, id, ptr::null_mut());
+            reply.error = -10;
             // SAFETY: Property set replies have no payload.
-            let event = unsafe { decode_event(&reply) };
+            let ev = unsafe { decode_event(&reply) };
             if id == 0 {
                 assert!(matches!(
-                    event,
+                    ev,
                     Some(Event::Other(sys::MPV_EVENT_SET_PROPERTY_REPLY))
                 ));
             } else {
                 assert!(matches!(
-                    event,
+                    ev,
                     Some(Event::CommandReply { id: 42, error: -10 })
                 ));
             }
         }
-        let prop_reply = sys::mpv_event {
-            event_id: sys::MPV_EVENT_GET_PROPERTY_REPLY,
-            error: -10,
-            reply_userdata: 42,
-            data: ptr::null_mut(),
-        };
+        let mut prop_reply = mk_ev(sys::MPV_EVENT_GET_PROPERTY_REPLY, 42, ptr::null_mut());
+        prop_reply.error = -10;
+        // SAFETY: null data pointer on failed property reply returns `Value::None`.
+        let ev = unsafe { decode_event(&prop_reply) };
         assert!(matches!(
-            // SAFETY: `prop_reply` is a well-formed stack `mpv_event` with null data pointer.
-            unsafe { decode_event(&prop_reply) },
+            ev,
             Some(Event::GetPropertyReply {
                 id: 42,
                 error: -10,
@@ -678,15 +647,8 @@ mod tests {
                 ..
             })
         ));
-
-        let none_ev = sys::mpv_event {
-            event_id: sys::MPV_EVENT_NONE,
-            error: 0,
-            reply_userdata: 0,
-            data: ptr::null_mut(),
-        };
-        // SAFETY: `none_ev` is a well-formed stack `mpv_event` with `MPV_EVENT_NONE`.
-        assert!(unsafe { decode_event(&none_ev) }.is_none());
+        // SAFETY: `MPV_EVENT_NONE` returns `None`.
+        assert!(unsafe { decode_event(&mk_ev(sys::MPV_EVENT_NONE, 0, ptr::null_mut())) }.is_none());
     }
 
     #[test]
@@ -694,17 +656,15 @@ mod tests {
         let mut start = sys::mpv_event_start_file {
             playlist_entry_id: 99,
         };
-        let ev = sys::mpv_event {
-            event_id: sys::MPV_EVENT_START_FILE,
-            error: 0,
-            reply_userdata: 0,
-            data: (&raw mut start).cast(),
+        // SAFETY: `data` points to live `mpv_event_start_file`.
+        let ev = unsafe {
+            decode_event(&mk_ev(
+                sys::MPV_EVENT_START_FILE,
+                0,
+                (&raw mut start).cast(),
+            ))
         };
-        assert!(matches!(
-            // SAFETY: `ev.data` points to the live stack `start` struct matching `MPV_EVENT_START_FILE`.
-            unsafe { decode_event(&ev) },
-            Some(Event::StartFile(99))
-        ));
+        assert!(matches!(ev, Some(Event::StartFile(99))));
 
         let mut end = sys::mpv_event_end_file {
             reason: sys::MPV_END_FILE_REASON_ERROR,
@@ -713,19 +673,14 @@ mod tests {
             playlist_insert_id: 0,
             playlist_insert_num_entries: 0,
         };
-        let ev = sys::mpv_event {
-            event_id: sys::MPV_EVENT_END_FILE,
-            error: 0,
-            reply_userdata: 0,
-            data: (&raw mut end).cast(),
-        };
+        // SAFETY: `data` points to live `mpv_event_end_file`.
+        let ev = unsafe { decode_event(&mk_ev(sys::MPV_EVENT_END_FILE, 0, (&raw mut end).cast())) };
         assert!(matches!(
-            // SAFETY: `ev.data` points to the live stack `end` struct matching `MPV_EVENT_END_FILE`.
-            unsafe { decode_event(&ev) },
+            ev,
             Some(Event::EndFile {
                 reason: EndReason::Error,
                 error: -13,
-                playlist_entry_id: 7,
+                playlist_entry_id: 7
             })
         ));
 
@@ -735,21 +690,17 @@ mod tests {
             format: sys::MPV_FORMAT_DOUBLE,
             data: ptr::null_mut(),
         };
-        let ev = sys::mpv_event {
-            event_id: sys::MPV_EVENT_PROPERTY_CHANGE,
-            error: 0,
-            reply_userdata: 1,
-            data: (&raw mut prop).cast(),
+        // SAFETY: `data` points to live `mpv_event_property`.
+        let ev = unsafe {
+            decode_event(&mk_ev(
+                sys::MPV_EVENT_PROPERTY_CHANGE,
+                1,
+                (&raw mut prop).cast(),
+            ))
         };
-        assert!(matches!(
-            // SAFETY: `ev.data` points to the live stack `prop` struct with valid `CString` name.
-            unsafe { decode_event(&ev) },
-            Some(Event::PropertyChange {
-                id: 1,
-                ref name,
-                value: Value::None,
-            }) if name == "time-pos"
-        ));
+        assert!(
+            matches!(ev, Some(Event::PropertyChange { id: 1, ref name, value: Value::None }) if name == "time-pos")
+        );
     }
 
     #[test]
@@ -853,12 +804,7 @@ mod tests {
                 int_node(2),
                 int_node(2),
                 int_node(12),
-                sys::mpv_node {
-                    u: sys::mpv_node_u {
-                        string: fmt.as_ptr().cast_mut(),
-                    },
-                    format: sys::MPV_FORMAT_STRING,
-                },
+                crate::str_node(fmt.as_ptr()),
                 sys::mpv_node {
                     u: sys::mpv_node_u { ba: &raw mut ba },
                     format: sys::MPV_FORMAT_BYTE_ARRAY,
@@ -883,5 +829,49 @@ mod tests {
         // Truncated byte array and unsupported pixel format must both be rejected.
         assert!(decode_case(10, c"bgr0").is_err());
         assert!(decode_case(full_len, c"rgb24").is_err());
+    }
+
+    #[test]
+    #[ignore = "manual timing benchmark"]
+    fn bench_hotspot_mpv_raw_frame_and_events() {
+        use std::{hint::black_box, time::Instant};
+        let (w, h, stride) = (3840_i64, 2160_i64, 3840 * 4);
+        let mut raw_pixels = vec![0x42_u8; stride * (h as usize)];
+        let mut keys = [
+            c"w".as_ptr().cast_mut(),
+            c"h".as_ptr().cast_mut(),
+            c"stride".as_ptr().cast_mut(),
+            c"format".as_ptr().cast_mut(),
+            c"data".as_ptr().cast_mut(),
+        ];
+        let mut ba = sys::mpv_byte_array {
+            data: raw_pixels.as_mut_ptr().cast(),
+            size: raw_pixels.len(),
+        };
+        let mut values = [
+            int_node(w),
+            int_node(h),
+            int_node(stride as i64),
+            crate::str_node(c"bgr0".as_ptr()),
+            sys::mpv_node {
+                u: sys::mpv_node_u { ba: &raw mut ba },
+                format: sys::MPV_FORMAT_BYTE_ARRAY,
+            },
+        ];
+        let mut list = sys::mpv_node_list {
+            num: 5,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let node = map_node(&raw mut list);
+        let mut frames = Vec::with_capacity(20);
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            // SAFETY: `node` references live stack `list`, `values`, `keys`, `ba`, and `raw_pixels`.
+            frames.push(unsafe { decode_raw_frame(black_box(&node)) }.unwrap());
+        }
+        let raw_4k_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        drop(black_box(frames));
+        eprintln!("[BENCH iris-mpv] decode_raw_frame_4k_bgr0_x20={raw_4k_ms:.3}ms");
     }
 }

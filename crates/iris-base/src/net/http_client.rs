@@ -76,40 +76,20 @@ pub fn sanitize_header_value(value: &str) -> String {
 }
 
 fn is_forbidden_request_header(name: &str) -> bool {
-    [
-        "te",
-        "host",
-        "expect",
-        "upgrade",
-        "trailer",
-        "connection",
-        "content-length",
-        "proxy-connection",
-        "transfer-encoding",
-        "proxy-authorization",
-    ]
-    .iter()
-    .any(|h| name.eq_ignore_ascii_case(h))
+    "te|host|expect|upgrade|trailer|connection|content-length|proxy-connection|transfer-encoding|proxy-authorization"
+        .split('|')
+        .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 fn is_managed_wire_header(name: &str) -> bool {
-    [
-        "host",
-        "connection",
-        "content-length",
-        "accept-encoding",
-        "proxy-connection",
-        "transfer-encoding",
-        "proxy-authorization",
-    ]
-    .iter()
-    .any(|h| name.eq_ignore_ascii_case(h))
+    "host|connection|content-length|accept-encoding|proxy-connection|transfer-encoding|proxy-authorization"
+        .split('|')
+        .any(|h| name.eq_ignore_ascii_case(h))
 }
 
 fn invalid_data(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
-
 fn unexpected_eof(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, msg)
 }
@@ -172,37 +152,34 @@ pub fn validate_request_headers(
 ) -> Result<BTreeMap<String, String>> {
     validate_header_pairs(headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))).map_err(
         |(name, kind)| {
-            use HeaderValidationError::*;
-            match kind {
-                QuotaExceeded => anyhow::anyhow!("HTTP request headers exceed quota"),
-                InvalidName => anyhow::anyhow!("invalid HTTP request header name"),
+            anyhow::anyhow!(match kind {
+                HeaderValidationError::QuotaExceeded => "HTTP request headers exceed quota".into(),
+                HeaderValidationError::InvalidName => "invalid HTTP request header name".into(),
                 // The value itself may be a credential; name the header only.
-                InvalidValue => anyhow::anyhow!("invalid HTTP request header value for {name}"),
-                ForbiddenHeader => {
-                    anyhow::anyhow!("forbidden hop-by-hop or framing HTTP header: {name}")
-                }
-            }
+                HeaderValidationError::InvalidValue =>
+                    format!("invalid HTTP request header value for {name}"),
+                HeaderValidationError::ForbiddenHeader =>
+                    format!("forbidden hop-by-hop or framing HTTP header: {name}"),
+            })
         },
     )?;
     Ok(headers
         .iter()
-        .map(|(name, value)| (name.clone(), value.trim_matches([' ', '\t']).to_owned()))
+        .map(|(k, v)| (k.clone(), v.trim_matches([' ', '\t']).to_owned()))
         .collect())
 }
 
 fn attach_origin_basic_auth(url: &Url, clean: &mut BTreeMap<String, String>) {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use percent_encoding::percent_decode_str;
     if (!url.username().is_empty() || url.password().is_some())
         && header_ci(clean, "authorization").is_none()
     {
-        let mut credentials: Vec<u8> = percent_decode_str(url.username()).collect();
-        credentials.push(b':');
-        credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
-        let mut encoded = STANDARD.encode(&credentials);
-        crate::text::zeroize_bytes(&mut credentials);
-        clean.insert("Authorization".into(), format!("Basic {encoded}"));
-        crate::text::zeroize_string(&mut encoded);
+        let mut user: Vec<u8> = percent_decode_str(url.username()).collect();
+        let mut pass: Vec<u8> = percent_decode_str(url.password().unwrap_or_default()).collect();
+        let header = super::http_auth::encode_basic_bytes(&user, &pass);
+        crate::text::zeroize_bytes(&mut user);
+        crate::text::zeroize_bytes(&mut pass);
+        clean.insert("Authorization".into(), header);
     }
 }
 
@@ -288,22 +265,18 @@ impl ChunkedReader<ResponseReader> {
     pub fn transport_mut(&mut self) -> &mut connection::Transport {
         self.inner.get_mut().get_mut().1
     }
-
     pub fn is_eof(&self) -> bool {
         self.eof
     }
-
+    fn is_drained(&self) -> bool {
+        let c = self.inner.get_ref().get_ref().0;
+        self.eof && self.inner.buffer().is_empty() && (c.position() as usize) == c.get_ref().len()
+    }
     /// Recovers the underlying transport only when chunk framing reached clean
     /// EOF with zero unconsumed buffered bytes in either `BufReader` or prefix.
     pub fn into_reusable_transport(self) -> Option<connection::Transport> {
-        if !self.eof || !self.inner.buffer().is_empty() {
-            return None;
-        }
-        let (cursor, transport) = self.inner.into_inner().into_inner();
-        if (cursor.position() as usize) != cursor.get_ref().len() {
-            return None;
-        }
-        Some(transport)
+        self.is_drained()
+            .then(|| self.inner.into_inner().into_inner().1)
     }
 }
 
@@ -376,22 +349,19 @@ impl HttpBody {
     /// has been completely drained with no trailing buffered bytes, replacing
     /// `self` with `HttpBody::Empty`.
     pub fn try_into_reusable_transport(&mut self) -> Option<connection::Transport> {
-        let drained = |c: &Cursor<Vec<u8>>| (c.position() as usize) == c.get_ref().len();
         let ok = match self {
-            Self::Fixed(r, 0) => drained(r.get_ref().0),
-            Self::Chunked(b) => {
-                b.is_eof() && b.inner.buffer().is_empty() && drained(b.inner.get_ref().get_ref().0)
+            Self::Fixed(r, 0) => {
+                (r.get_ref().0.position() as usize) == r.get_ref().0.get_ref().len()
             }
+            Self::Chunked(b) => b.is_drained(),
             _ => false,
         };
-        if !ok {
-            return None;
-        }
-        match std::mem::replace(self, Self::Empty) {
+        ok.then(|| match std::mem::replace(self, Self::Empty) {
             Self::Fixed(r, 0) => Some(r.into_inner().1),
             Self::Chunked(b) => b.into_reusable_transport(),
             _ => None,
-        }
+        })
+        .flatten()
     }
 
     pub fn set_body_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
@@ -452,28 +422,21 @@ pub struct Request<'a> {
 
 pub fn open_stream(
     req: Request<'_>,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Option<Instant>,
+    s: &NetworkScope,
+    c: &HttpCancel,
+    d: Option<Instant>,
 ) -> Result<HttpStream> {
-    open_stream_inner(
-        req,
-        scope.source(),
-        scope,
-        cancel,
-        deadline,
-        Some(MAX_REDIRECTS),
-        None,
-    )
+    open_stream_inner(req, s.source(), s, c, d, Some(MAX_REDIRECTS), None)
 }
+
 /// A user-approved transfer must not follow even a same-origin redirect.
 pub fn open_stream_once(
     req: Request<'_>,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Instant,
+    s: &NetworkScope,
+    c: &HttpCancel,
+    d: Instant,
 ) -> Result<HttpStream> {
-    open_stream_once_checked(req, scope, cancel, deadline, None)
+    open_stream_once_checked(req, s, c, d, None)
 }
 
 /// Like `open_stream_once`, but returns `3xx` redirect responses directly to
@@ -481,40 +444,22 @@ pub fn open_stream_once(
 /// `http_scope`, strip cross-origin credentials, and ask for user approval.
 pub fn open_stream_hop(
     req: Request<'_>,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Instant,
+    s: &NetworkScope,
+    c: &HttpCancel,
+    d: Instant,
 ) -> Result<HttpStream> {
-    open_stream_inner(
-        req,
-        scope.source(),
-        scope,
-        cancel,
-        Some(deadline),
-        None,
-        None,
-    )
+    open_stream_inner(req, s.source(), s, c, Some(d), None, None)
 }
 
 /// Like open_stream_once, with one earlier check on a shared response.
-/// Once that time is reached the remaining reader must still be active.
-/// The request token still handles immediate withdrawal of all readers.
 pub fn open_stream_once_checked(
     req: Request<'_>,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Instant,
+    s: &NetworkScope,
+    c: &HttpCancel,
+    d: Instant,
     recheck: Option<(Instant, &HttpCancel)>,
 ) -> Result<HttpStream> {
-    open_stream_inner(
-        req,
-        scope.source(),
-        scope,
-        cancel,
-        Some(deadline),
-        Some(0),
-        recheck,
-    )
+    open_stream_inner(req, s.source(), s, c, Some(d), Some(0), recheck)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -546,7 +491,7 @@ fn parse_response_head_from(
     }
     loop {
         let search_from = cursor.scan_offset.max(cursor.header_start);
-        let Some(i) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+        let Some(i) = memchr::memmem::find(&raw[search_from..], b"\r\n\r\n") else {
             cursor.scan_offset = raw.len().saturating_sub(3).max(cursor.header_start);
             return Ok(None);
         };
@@ -642,7 +587,6 @@ fn open_stream_inner(
     if cur_method.is_empty() || !cur_method.bytes().all(is_tchar) {
         bail!("invalid HTTP method");
     }
-    // Validate caller headers unconditionally even when cross-origin stripping drops them.
     let validated = validate_request_headers(headers)?;
     let mut cur_headers = ZeroizeHeaders(if url.origin() == credential_origin.origin() {
         let mut clean = validated;
@@ -666,14 +610,15 @@ fn open_stream_inner(
             transport.recheck_read_at(at, remaining)?;
         }
         let target = http_request_target(&cur_url, &proxy_mode);
-        let host = host_header(&cur_url);
         let mut wire = String::with_capacity(256 + target.len());
-        let _ = write!(wire, "{cur_method} {target} HTTP/1.1\r\nHost: {host}");
+        let _ = write!(
+            wire,
+            "{cur_method} {target} HTTP/1.1\r\nHost: {}",
+            host_header(&cur_url)
+        );
         match (cur_url.scheme(), cur_url.port()) {
             ("http", Some(80)) | ("https", Some(443)) | (_, None) => wire.push_str("\r\n"),
-            (_, Some(p)) => {
-                let _ = write!(wire, ":{p}\r\n");
-            }
+            (_, Some(p)) => _ = write!(wire, ":{p}\r\n"),
         }
         if let HttpProxyMode::ForwardProxy { proxy_auth } = &mut proxy_mode {
             wire.push_str("Proxy-Connection: close\r\n");
@@ -703,17 +648,15 @@ fn open_stream_inner(
         }
         wire.push_str("Connection: close\r\n\r\n");
         let mut wire_bytes = wire.into_bytes();
-        let write_result = match cur_body.filter(|b| !b.is_empty()) {
-            Some(p) if p.len() <= 16 * 1024 => {
-                wire_bytes.extend_from_slice(p);
-                transport.write_all(&wire_bytes)
-            }
-            Some(p) => transport
-                .write_all(&wire_bytes)
-                .and_then(|()| transport.write_all(p)),
-            None => transport.write_all(&wire_bytes),
-        };
+        let payload = cur_body.filter(|b| !b.is_empty());
+        if let Some(p) = payload.filter(|p| p.len() <= 16 * 1024) {
+            wire_bytes.extend_from_slice(p);
+        }
+        let mut write_result = transport.write_all(&wire_bytes);
         crate::text::zeroize_bytes(&mut wire_bytes);
+        if let Some(p) = payload.filter(|p| p.len() > 16 * 1024) {
+            write_result = write_result.and_then(|()| transport.write_all(p));
+        }
         write_result?;
         transport.flush()?;
 
@@ -850,30 +793,31 @@ pub fn read_bounded(
 pub fn fetch_subtitle_bytes(
     url: Url,
     headers: &BTreeMap<String, String>,
-    credential_origin: &Url,
+    origin: &Url,
     scope: &NetworkScope,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT;
-    let mut response = open_stream_inner(
-        Request {
-            method: "GET",
-            url,
-            headers,
-            body: None,
-            range: None,
-        },
-        credential_origin,
+    let req = Request {
+        method: "GET",
+        url,
+        headers,
+        body: None,
+        range: None,
+    };
+    let mut resp = open_stream_inner(
+        req,
+        origin,
         scope,
         cancel,
         Some(deadline),
         Some(MAX_REDIRECTS),
         None,
     )?;
-    if response.status != 200 {
-        bail!("subtitle HTTP fetch failed with status {}", response.status);
+    if resp.status != 200 {
+        bail!("subtitle HTTP fetch failed with status {}", resp.status);
     }
-    read_bounded(&mut response, 8 * 1024 * 1024, false, cancel, deadline)
+    read_bounded(&mut resp, 8 * 1024 * 1024, false, cancel, deadline)
 }
 
 pub fn fetch_range(
@@ -951,6 +895,20 @@ mod tests {
     use std::time::Instant;
     use url::Url;
 
+    fn get_req<'a>(
+        url: Url,
+        headers: &'a BTreeMap<String, String>,
+        range: Option<&'a str>,
+    ) -> Request<'a> {
+        Request {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+            range,
+        }
+    }
+
     #[test]
     fn host_header_brackets_ipv6_literals() {
         assert_eq!(
@@ -965,28 +923,24 @@ mod tests {
 
     #[test]
     fn stream_urls_reject_literal_and_percent_encoded_controls_and_bidi() {
-        for raw in [
-            "https://example.com/clip\u{202e}.mp4",
-            "https://example.com/clip%E2%80%AE.mp4",
-            "https://example.com/clip%0a.mp4",
-            "https://example.com/clip%ZZ.mp4",
-            "https://example.com/clip%0.mp4",
-        ] {
-            assert!(
-                validate_stream_url(raw).is_err(),
-                "accepted forbidden URL: {raw:?}"
-            );
+        for raw in "https://example.com/clip\u{202e}.mp4|https://example.com/clip%E2%80%AE.mp4|https://example.com/clip%0a.mp4|https://example.com/clip%ZZ.mp4|https://example.com/clip%0.mp4".split('|') {
+            assert!(validate_stream_url(raw).is_err(), "accepted forbidden URL: {raw:?}");
         }
-
-        let encoded = Url::parse("https://example.com/clip%E2%80%AE.mp4").unwrap();
-        assert!(validate_parsed_stream_url(encoded).is_err());
+        assert!(
+            validate_parsed_stream_url(
+                Url::parse("https://example.com/clip%E2%80%AE.mp4").unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn request_headers_are_rejected_instead_of_rewritten() {
         let one = |name: &str, value: &str| BTreeMap::from([(name.to_owned(), value.to_owned())]);
-        let clean = validate_request_headers(&one("Referer", "  https://a.example/\t")).unwrap();
-        assert_eq!(clean["Referer"], "https://a.example/");
+        assert_eq!(
+            validate_request_headers(&one("Referer", "  https://a.example/\t")).unwrap()["Referer"],
+            "https://a.example/"
+        );
         assert_eq!(
             validate_request_headers(&one("X-Tab", "a\tb")).unwrap()["X-Tab"],
             "a\tb"
@@ -1007,34 +961,30 @@ mod tests {
             let error = validate_request_headers(&one(name, value)).unwrap_err();
             assert!(!error.to_string().contains("secret"), "{error}");
         }
-        let too_many: BTreeMap<String, String> = (0..129)
-            .map(|i| (format!("X-Hdr-{i}"), "ok".to_owned()))
+        let too_many: BTreeMap<_, _> = (0..129)
+            .map(|i| (format!("X-Hdr-{i}"), "ok".into()))
             .collect();
         assert!(validate_request_headers(&too_many).is_err());
         let url = validate_stream_url("https://user:pass@a.example/v.mp4").unwrap();
-        let other_origin = validate_stream_url("https://b.example/sub.vtt").unwrap();
+        let other = validate_stream_url("https://b.example/sub.vtt").unwrap();
         assert!(origin_headers(&url, &one("Cookie", "a\nb")).is_err());
+        let bad_hdr = one("Cookie", "secret\r\nEvil: 1");
         assert!(
             super::open_stream_inner(
-                Request {
-                    method: "GET",
-                    url: other_origin.clone(),
-                    headers: &one("Cookie", "secret\r\nEvil: 1"),
-                    body: None,
-                    range: None,
-                },
+                get_req(other.clone(), &bad_hdr, None),
                 &url,
-                &NetworkScope::new(other_origin),
+                &NetworkScope::new(other),
                 &HttpCancel::default(),
                 None,
                 Some(super::MAX_REDIRECTS),
-                None,
+                None
             )
             .is_err(),
             "cross-origin credential calls must still validate caller headers before connecting"
         );
-        let with_basic = origin_headers(&url, &BTreeMap::new()).unwrap();
-        assert!(with_basic["Authorization"].starts_with("Basic "));
+        assert!(
+            origin_headers(&url, &BTreeMap::new()).unwrap()["Authorization"].starts_with("Basic ")
+        );
     }
 
     fn test_fetch_head(
@@ -1048,17 +998,13 @@ mod tests {
         }
         let range = format!("bytes=0-{}", max_bytes - 1);
         let url = validate_stream_url(url)?;
-        let scope = NetworkScope::new(url.clone());
-        let deadline = Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT;
-        let cancel = HttpCancel::default();
+        let (scope, deadline, cancel) = (
+            NetworkScope::new(url.clone()),
+            Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT,
+            HttpCancel::default(),
+        );
         let mut resp = open_stream(
-            Request {
-                method: "GET",
-                url,
-                headers,
-                body: None,
-                range: Some(&range),
-            },
+            get_req(url, headers, Some(&range)),
             &scope,
             &cancel,
             Some(deadline),
@@ -1071,8 +1017,7 @@ mod tests {
     }
 
     fn read_http_head(socket: &std::net::TcpStream) -> String {
-        let mut reader = BufReader::new(socket);
-        let mut request = String::new();
+        let (mut reader, mut request) = (BufReader::new(socket), String::new());
         while !request.ends_with("\r\n\r\n") && reader.read_line(&mut request).unwrap() > 0 {}
         request
     }
@@ -1080,8 +1025,7 @@ mod tests {
     fn bounded_response(method: &str, reply: &[u8], keep_open: bool) -> Result<Vec<u8>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = Url::parse(&format!("http://{}/latest.json", listener.local_addr()?))?;
-        let cancel = HttpCancel::default();
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let (cancel, deadline) = (HttpCancel::default(), Instant::now() + IO_TIMEOUT);
         thread::scope(|scope| {
             let server = scope.spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -1090,18 +1034,15 @@ mod tests {
                 socket.write_all(reply).unwrap();
                 keep_open.then_some(socket)
             });
-            let mut stream = open_stream(
-                Request {
-                    method,
-                    url: url.clone(),
-                    headers: &BTreeMap::new(),
-                    body: None,
-                    range: None,
-                },
-                &NetworkScope::new(url),
-                &cancel,
-                Some(deadline),
-            )?;
+            let empty = BTreeMap::new();
+            let req = Request {
+                method,
+                url: url.clone(),
+                headers: &empty,
+                body: None,
+                range: None,
+            };
+            let mut stream = open_stream(req, &NetworkScope::new(url), &cancel, Some(deadline))?;
             let _peer = server.join().unwrap();
             read_bounded(&mut stream, 8, false, &cancel, deadline)
         })

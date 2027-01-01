@@ -2,6 +2,7 @@
 //! that is what people choose by. A number only fills in for a missing name.
 use crate::ui::kit::Appearance;
 use iris_media::TrackName;
+use std::collections::HashMap;
 
 pub(in crate::ui) fn track_labels(
     names: &[TrackName],
@@ -9,12 +10,16 @@ pub(in crate::ui) fn track_labels(
     a: Appearance,
 ) -> Vec<String> {
     let plain: Vec<_> = names.iter().map(|name| label(name, a.english())).collect();
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(plain.len());
+    for text in plain.iter().flatten() {
+        *counts.entry(text.as_str()).or_insert(0) += 1;
+    }
     plain
         .iter()
         .enumerate()
         .map(|(i, label)| match label {
             None => format!("{fallback} {}", i + 1),
-            Some(text) if plain.iter().filter(|other| *other == label).count() > 1 => {
+            Some(text) if counts.get(text.as_str()).copied().unwrap_or(0) > 1 => {
                 format!("{text} {}", i + 1)
             }
             Some(text) => text.clone(),

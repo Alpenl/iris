@@ -122,6 +122,7 @@ pub(crate) struct Desktop {
     hardware_decoding: bool,
     hwdec_applied: Option<LoadId>,
     audio_prefs_applied: Option<LoadId>,
+    preset_menu_open: bool,
     stage_menu: Option<context_menu::ContextMenuState<ContextMenuTarget>>,
     local_favorites: std::collections::BTreeSet<String>,
     home: home::Home,
@@ -261,6 +262,13 @@ impl Desktop {
                 view.cancel_speed(cx);
                 view.photo.release(cx);
             } else {
+                view.speed.clear_suppressed();
+                if view.mode == startup::Mode::Normal
+                    && view.reference.is_none()
+                    && view.player.phase() != Phase::Closed
+                {
+                    windows::remember_active_normal(window.window_handle().window_id(), cx);
+                }
                 view.lead_notes(window, cx);
             }
         })
@@ -306,6 +314,7 @@ impl Desktop {
             hardware_decoding,
             hwdec_applied: None,
             audio_prefs_applied: None,
+            preset_menu_open: false,
             stage_menu: None,
             local_favorites: std::collections::BTreeSet::new(),
             home: home::Home::default(),
@@ -557,6 +566,27 @@ impl Desktop {
             || self.gallery_menu_open()
             || self.tools_menu_open()
             || self.stage_menu.is_some()
+            || self.preset_menu_open
+    }
+
+    pub(in crate::ui) fn prepare_dock_overlay(&mut self, cx: &mut Context<Self>) {
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
+        self.preset_menu_open = false;
+        self.message = None;
+    }
+
+    pub(in crate::ui) fn confirm_keymap(&mut self, preview: iris_app::shortcuts::Preview) -> bool {
+        let ok = self.keymap.confirm(preview).is_ok();
+        if ok {
+            self.shortcut_keys.clear();
+        }
+        ok
+    }
+
+    pub(in crate::ui) fn reset_keymap(&mut self) {
+        self.keymap.reset_all();
+        self.shortcut_keys.clear();
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
@@ -568,6 +598,7 @@ impl Desktop {
             self.recovery = None;
         }
         let source = self.source_playback.take().map(sources::Playing::retire);
+        self.preset_menu_open = false;
         self.release_contributions(cx);
         self.retire_study();
         self.details.clear();
@@ -1248,8 +1279,8 @@ impl Desktop {
     }
 
     fn key_hint(&self, command: ShortcutCommand) -> Option<SharedString> {
-        let keys = self.keymap.keys(command, self.shortcut_content());
-        keys.into_iter().next().map(SharedString::from)
+        self.shortcut_keys
+            .cached_key_hint(&self.keymap, self.shortcut_content(), command)
     }
 
     fn activate_open(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {

@@ -32,10 +32,10 @@ pub struct Merged {
     pub unpaired: bool,
 }
 
-fn adopt(row: RemoteRow) -> LocalRow {
+fn adopt(r: RemoteRow) -> LocalRow {
     LocalRow {
-        record: row.record,
-        base: Some(row.revision),
+        record: r.record,
+        base: Some(r.revision),
         change: None,
     }
 }
@@ -115,21 +115,18 @@ impl Cursor {
         categories: &[Category],
         now: Instant,
     ) -> Result<Stamp, PreviewError> {
-        if self.scope.strong_count() == 0
-            || !account.current(&self.lease, now)
-            || current != self.local
-            || self.selected != BTreeSet::from_iter(categories.iter().copied())
-        {
-            return Err(PreviewError::Stale);
-        }
-        Ok(self.remote)
+        (self.scope.strong_count() != 0
+            && account.current(&self.lease, now)
+            && current == self.local
+            && self.selected == BTreeSet::from_iter(categories.iter().copied()))
+        .then_some(self.remote)
+        .ok_or(PreviewError::Stale)
     }
 }
 
 impl Preview {
     /// Commit all selected business rows, alternatives, change IDs and the
-    /// observed remote revision together. The writer returns its new local
-    /// revision only after durable success. Failure leaves the outbox intact.
+    /// observed remote revision together.
     pub fn merge(
         self,
         account: &mut Account,
@@ -141,37 +138,36 @@ impl Preview {
     ) -> Result<Cursor, PreviewError> {
         self.verify(account, local, remote, now)?;
         let mut decisions = BTreeMap::new();
-        for &(key, choice) in choices {
-            if decisions.insert(key, choice).is_some() {
-                return Err(PreviewError::InconsistentRecord);
-            }
+        if choices
+            .iter()
+            .any(|&(k, c)| decisions.insert(k, c).is_some())
+        {
+            return Err(PreviewError::InconsistentRecord);
         }
         let mut used = self.changes;
-        if let Some(pending) = account.outbox.pending.get(&local.space) {
-            used.extend(pending.keys().copied());
+        if let Some(p) = account.outbox.pending.get(&local.space) {
+            used.extend(p.keys().copied());
         }
-        let mut rows = Vec::with_capacity(self.summary.rows.len());
-        for row in &self.summary.rows {
-            rows.push(row.merged(decisions.remove(&row.key()), &mut used)?);
-        }
+        let rows: Vec<_> = self
+            .summary
+            .rows
+            .iter()
+            .map(|r| r.merged(decisions.remove(&r.key()), &mut used))
+            .collect::<Result<_, _>>()?;
         if !decisions.is_empty() {
             return Err(PreviewError::InconsistentRecord);
         }
         let revision = commit(&rows).ok_or(PreviewError::CommitFailed)?;
-        // Mirror only the committed resolutions. A local or combined choice
-        // creates a pending edit even if this device has never sent a batch.
-        // Delivery still requires a fresh comparison and explicit approval.
         let pending = account.outbox.pending.entry(local.space).or_default();
         for (row, next) in self.summary.rows.iter().zip(&rows) {
-            let previous = row.local.and_then(|edit| edit.change);
-            if previous == next.local.change {
-                continue;
-            }
-            if let Some(id) = previous {
-                pending.remove(&id);
-            }
-            if let Some(change) = next.local.change {
-                pending.insert(change, next.local);
+            let prev = row.local.and_then(|edit| edit.change);
+            if prev != next.local.change {
+                if let Some(id) = prev {
+                    pending.remove(&id);
+                }
+                if let Some(change) = next.local.change {
+                    pending.insert(change, next.local);
+                }
             }
         }
         if pending.is_empty() {

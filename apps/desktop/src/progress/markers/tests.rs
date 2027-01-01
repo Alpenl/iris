@@ -1,9 +1,52 @@
 use super::*;
-use crate::{profile::ProfileWorker, progress::History};
+use crate::{
+    profile::{ProfileClient, ProfileWorker},
+    progress::History,
+};
 use futures::executor::block_on;
-use iris_app::State;
+use iris_app::{State, resume::MediaKey};
 use iris_data::{ProfileMode, library::AuthorizedFile};
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+
+async fn scan_media(client: &ProfileClient, location: PathBuf, publish: bool) -> MediaKey {
+    client
+        .submit(move |db| {
+            let dir = location.parent().unwrap();
+            let mut index = LibraryIndex::open(db).unwrap();
+            if publish {
+                let file = AuthorizedFile {
+                    path: location.clone(),
+                    captured: None,
+                };
+                let scan = index.revision().scan(dir, [Ok(file)]).unwrap();
+                index.publish(db, scan).unwrap();
+            }
+            index.local_files(dir).next().unwrap().0
+        })
+        .unwrap()
+        .recv()
+        .await
+        .unwrap()
+}
+
+async fn export_file(
+    access: &Access<'_>,
+    player: &Player,
+    target: Target,
+    row: &Row,
+    format: Format,
+    path: &Path,
+    body: &str,
+) {
+    let token = iris_base::rt::CancelToken::new();
+    let stage = format.stage(path, body, &token).unwrap();
+    access
+        .finish_markers(player, target, row, token, Some(stage))
+        .unwrap()
+        .await
+        .unwrap();
+}
 
 #[test]
 fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut() {
@@ -19,25 +62,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                 .await
                 .unwrap();
             let client = worker.client();
-            let location = path.clone();
-            let media = client
-                .submit(move |db| {
-                    let dir = location.parent().unwrap();
-                    let mut index = LibraryIndex::open(db).unwrap();
-                    if pass == 0 {
-                        let file = AuthorizedFile {
-                            path: location.clone(),
-                            captured: None,
-                        };
-                        let scan = index.revision().scan(dir, [Ok(file)]).unwrap();
-                        index.publish(db, scan).unwrap();
-                    }
-                    index.local_files(dir).next().unwrap().0
-                })
-                .unwrap()
-                .recv()
-                .await
-                .unwrap();
+            let media = scan_media(&client, path.clone(), pass == 0).await;
             let mut history = History::new(client.clone());
             let mut player = Player::default();
             let open = player.open(path.clone()).unwrap();
@@ -136,57 +161,25 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                         .is_none()
                 );
                 check_marker_exports(&tracker, &player, target, &row).await;
-                let changed = path.clone();
-                std::fs::write(&changed, b"different cut, same name").unwrap();
-                client
-                    .submit(move |db| {
-                        let mut index = LibraryIndex::open(db).unwrap();
-                        let file = AuthorizedFile {
-                            path: changed.clone(),
-                            captured: None,
-                        };
-                        let scan = index
-                            .revision()
-                            .scan(changed.parent().unwrap(), [Ok(file)])
-                            .unwrap();
-                        index.publish(db, scan).unwrap();
-                    })
-                    .unwrap()
-                    .recv()
-                    .await
-                    .unwrap();
+                std::fs::write(&path, b"different cut, same name").unwrap();
+                scan_media(&client, path.clone(), true).await;
                 assert!(matches!(
                     tracker.add_marker(&player, target, &row).unwrap().1.await,
                     Err(DbError::Stale)
                 ));
             }
+            let can_finish = |p: &Player, t: Target| {
+                tracker
+                    .finish_markers(p, t, &row, iris_base::rt::CancelToken::new(), None)
+                    .is_some()
+            };
             for mode in [ProfileMode::Safe, ProfileMode::Private] {
                 let denied = Target { mode, ..target };
                 assert!(tracker.load_markers(&player, denied).is_none());
-                assert!(
-                    tracker
-                        .finish_markers(
-                            &player,
-                            denied,
-                            &row,
-                            iris_base::rt::CancelToken::new(),
-                            None
-                        )
-                        .is_none()
-                );
+                assert!(!can_finish(&player, denied));
             }
             player.close();
-            assert!(
-                tracker
-                    .finish_markers(
-                        &player,
-                        target,
-                        &row,
-                        iris_base::rt::CancelToken::new(),
-                        None
-                    )
-                    .is_none()
-            );
+            assert!(!can_finish(&player, target));
             assert!(tracker.add_marker(&player, target, &row).is_none());
             drop(history);
             worker.shutdown().unwrap();
@@ -290,21 +283,18 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
         "another writer"
     );
     let destination = file.with_file_name("verified.ffmetadata");
-    let stage = Format::Ffmetadata
-        .stage(&destination, &ff, &cancel)
-        .unwrap();
-    access
-        .finish_markers(player, target, &row, cancel.clone(), Some(stage))
-        .unwrap()
-        .await
-        .unwrap();
+    export_file(
+        access,
+        player,
+        target,
+        &row,
+        Format::Ffmetadata,
+        &destination,
+        &ff,
+    )
+    .await;
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), ff);
-    let stage = Format::Markdown.stage(&file, &all, &cancel).unwrap();
-    access
-        .finish_markers(player, target, &row, cancel.clone(), Some(stage))
-        .unwrap()
-        .await
-        .unwrap();
+    export_file(access, player, target, &row, Format::Markdown, &file, &all).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
     assert!(Format::Markdown.stage(&file, "overwrite", &cancel).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
@@ -316,13 +306,12 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
 async fn check_saved_label(access: &Access<'_>, player: &Player, target: Target, row: &Row) {
     let mut all = row.decode(target, player).unwrap();
     let id = "spaces";
-    let label = "\t \n";
     assert!(target.add_marker(
         player,
         &row.digest,
         &mut all,
         id.into(),
-        label.into(),
+        "\t \n".into(),
         Some(iris_app::resume::ColorLabel::Blue),
     ));
     access
@@ -333,7 +322,6 @@ async fn check_saved_label(access: &Access<'_>, player: &Player, target: Target,
     let saved = access.load_markers(player, target).unwrap().await.unwrap();
     let dir = TempDir::new().unwrap();
     let folder = dir.path().canonicalize().unwrap();
-    let token = iris_base::rt::CancelToken::new();
     for format in [Format::Markdown, Format::Ffmetadata] {
         let copy = saved
             .render(format, player, Some(id), &[Duration::ZERO])
@@ -349,12 +337,7 @@ async fn check_saved_label(access: &Access<'_>, player: &Player, target: Target,
         };
         assert_eq!(copy, expected);
         let path = folder.join(format.file_name());
-        let output = format.stage(&path, &copy, &token).unwrap();
-        access
-            .finish_markers(player, target, &saved, token.clone(), Some(output))
-            .unwrap()
-            .await
-            .unwrap();
+        export_file(access, player, target, &saved, format, &path, &copy).await;
         assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
     }
     let current = access.load_markers(player, target).unwrap().await.unwrap();
@@ -406,13 +389,16 @@ async fn check_ambiguous_batch(access: &Access<'_>, player: &Player, target: Tar
         .canonicalize()
         .unwrap()
         .join("single.ffmetadata");
-    let token = iris_base::rt::CancelToken::new();
-    let stage = Format::Ffmetadata.stage(&output, &single, &token).unwrap();
-    access
-        .finish_markers(player, target, &snapshot, token, Some(stage))
-        .unwrap()
-        .await
-        .unwrap();
+    export_file(
+        access,
+        player,
+        target,
+        &snapshot,
+        Format::Ffmetadata,
+        &output,
+        &single,
+    )
+    .await;
     assert_eq!(std::fs::read(&output).unwrap(), single.as_bytes());
     let current = access.load_markers(player, target).unwrap().await.unwrap();
     assert_eq!(current.record, snapshot.record);

@@ -7,7 +7,7 @@ use super::{
     tabs::{Frame, Leave, finish_frame, leave, neighbor, open_latest, step},
 };
 use crate::{
-    profile::ProfileWorker,
+    profile::{ProfileClient, ProfileWorker},
     ui::notes::{Destination, store},
 };
 use futures::executor::block_on;
@@ -16,6 +16,17 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+
+fn test_worker() -> (tempfile::TempDir, ProfileWorker, ProfileClient) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let worker = block_on(ProfileWorker::start(
+        dir.path().to_owned(),
+        ProfileMode::Normal,
+    ))
+    .unwrap();
+    let client = worker.client();
+    (dir, worker, client)
+}
 
 #[test]
 fn closing_never_drops_text() {
@@ -66,15 +77,10 @@ fn omitted_reports_missing_and_damaged_attachments_separately() {
 
 #[test]
 fn read_only_failure_preserves_unsaved_text_without_busy_retries() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let worker = block_on(ProfileWorker::start(
-        dir.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let (_dir, _worker, client) = test_worker();
     let pauses = AtomicUsize::new(0);
     let res: store::Result<()> = block_on(attempt(
-        &worker.client(),
+        &client,
         |_| Err(DbError::ReadOnly),
         || {
             pauses.fetch_add(1, Ordering::SeqCst);
@@ -155,26 +161,18 @@ fn long_text_is_kept_whole_across_notes() {
 #[test]
 fn a_failed_save_never_retracts_a_frame_queued_meanwhile() {
     use std::collections::VecDeque;
-    let mut frames = VecDeque::from([
-        Frame {
-            jpeg: Arc::new(vec![1]),
-            sha: "a".repeat(64),
-        },
-        Frame {
-            jpeg: Arc::new(vec![2]),
-            sha: "b".repeat(64),
-        },
-    ]);
-    // Unrelated Save/Keep failure (`attaching == None`) leaves frames intact.
-    assert_eq!(finish_frame(&mut frames, None, false), None);
-    assert_eq!(frames.len(), 2);
-    // Attach failure pops only the exact SHA being attached and requests retract.
-    let sha_a = "a".repeat(64);
+    let (sha_a, sha_b) = ("a".repeat(64), "b".repeat(64));
+    let mk = |b: u8, s: &str| Frame {
+        jpeg: Arc::new(vec![b]),
+        sha: s.to_owned(),
+    };
+    let mut frames = VecDeque::from([mk(1, &sha_a), mk(2, &sha_b)]);
+    assert_eq!(
+        (finish_frame(&mut frames, None, false), frames.len()),
+        (None, 2)
+    );
     assert_eq!(finish_frame(&mut frames, Some(&sha_a), false), Some(sha_a));
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].sha, "b".repeat(64));
-    // Attach success pops the attached SHA without retracting.
-    let sha_b = "b".repeat(64);
+    assert_eq!((frames.len(), frames[0].sha.as_str()), (1, sha_b.as_str()));
     assert_eq!(finish_frame(&mut frames, Some(&sha_b), true), None);
     assert!(frames.is_empty());
 }
@@ -206,16 +204,12 @@ fn opening_a_stale_draft_key_resolves_latest_draft_or_saved_note() {
 /// The profile refuses the job twice; the text goes along each time.
 #[test]
 fn a_busy_profile_is_asked_again_with_the_same_text() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let worker = block_on(ProfileWorker::start(
-        dir.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
-    let client = worker.client();
-    let tries = Arc::new(AtomicUsize::new(0));
-    let pauses = AtomicUsize::new(0);
-    let text = "没提交的草稿".to_owned();
+    let (_dir, _worker, client) = test_worker();
+    let (tries, pauses, text) = (
+        Arc::new(AtomicUsize::new(0)),
+        AtomicUsize::new(0),
+        "没提交的草稿".to_owned(),
+    );
     let run = |refusals: usize| {
         tries.store(0, Ordering::SeqCst);
         pauses.store(0, Ordering::SeqCst);
@@ -237,11 +231,29 @@ fn a_busy_profile_is_asked_again_with_the_same_text() {
     assert!(matches!(run(usize::MAX), Err(DbError::Busy)));
 }
 
+pub(in crate::ui) fn bench_run<R>(prefix: &str, name: &str, iters: u32, mut f: impl FnMut() -> R) {
+    use std::time::Instant;
+    std::hint::black_box(f());
+    let best = (0..3)
+        .map(|_| {
+            let s = Instant::now();
+            (0..iters).for_each(|_| _ = std::hint::black_box(f()));
+            s.elapsed()
+        })
+        .min()
+        .unwrap();
+    let per = best / iters;
+    println!(
+        "{prefix} {name:<42} {:>9.3} ms ({:>9} ns)",
+        per.as_secs_f64() * 1000.0,
+        per.as_nanos()
+    );
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bench_reading_workloads() {
     use super::text::Reading;
-    use std::time::Instant;
     const SIZE: usize = 256 * 1024;
     let (a, b) = ("a".repeat(64), "b".repeat(64));
     let unit = format!(
@@ -253,22 +265,135 @@ fn bench_reading_workloads() {
         ("reading_of/realistic_256k", &realistic),
         ("reading_of/headingless_256k", &headingless),
     ] {
-        std::hint::black_box(Reading::of(src));
-        let best = (0..3)
-            .map(|_| {
-                let s = Instant::now();
-                for _ in 0..5 {
-                    std::hint::black_box(Reading::of(src));
-                }
-                s.elapsed()
-            })
-            .min()
-            .unwrap();
-        let per = best / 5;
-        println!(
-            "BENCH {name:<32} {:>8.3} ms ({:>8} us)",
-            per.as_secs_f64() * 1000.0,
-            per.as_micros()
-        );
+        bench_run("BENCH", name, 5, || Reading::of(src));
     }
+}
+
+#[test]
+fn grapheme_clusters_and_bidi_controls_stay_safe_in_splits_filenames_and_omitted() {
+    use super::text::file_name;
+    let family = "👨‍👩‍👧";
+    let text = format!("甲{family}乙{family}丙");
+    let split = pieces(&text, 20);
+    assert_eq!(split.concat(), text);
+    assert!(
+        split
+            .iter()
+            .all(|p| !p.starts_with('\u{200D}') && !p.ends_with('\u{200D}'))
+    );
+    assert_eq!(
+        file_name(&format!("{}{family}", "a".repeat(58)), "笔记"),
+        format!("{}.zip", "a".repeat(58))
+    );
+    let bidi_zip = file_name("report\u{202E}piz.exe", "笔记");
+    assert!(!bidi_zip.contains('\u{202E}') && bidi_zip.ends_with(".zip"));
+    assert!(
+        omitted(&[FrameIssue::Damaged("山谷图片损坏第99号帧".into())], false)
+            .unwrap()
+            .contains("（山谷图片损坏第9）")
+    );
+}
+
+#[test]
+fn tab_step_handles_empty_or_stale_indices_and_reading_sync_index_matches_linear() {
+    use super::text::Reading;
+    use std::time::Duration;
+    assert_eq!(
+        [
+            step(0, 0, false),
+            step(0, 0, true),
+            step(99, 3, false),
+            step(99, 3, true)
+        ],
+        [0, 0, 1, 2]
+    );
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let md = format!(
+        "# 一\n[0:01](#t=1000&media={a}) [0:05](#t=5000&media={a})\n## 二\n[0:03](#t=3000) [0:02](#t=2000&media={b})\n### 三\n正文"
+    );
+    let reading = Reading::of(&md);
+    assert_eq!(
+        reading.moments(Some(&a), true),
+        [1000, 3000, 5000].map(Duration::from_millis)
+    );
+    assert_eq!(
+        reading.moments(Some(&a), false),
+        [1000, 5000].map(Duration::from_millis)
+    );
+    for caret in [0, 3, md.find("## 二").unwrap(), md.len(), 2] {
+        let linear = reading.outline.iter().rposition(|h| h.offset <= caret);
+        assert_eq!(reading.section(caret), linear);
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_notes_deliverable_hotspots() {
+    use super::text::{Piece, Reading};
+    use crate::ui::notes::preview::{self, Page};
+    use iris_app::resume::{ContentId, ContentRevision, MediaKey, ProfileId};
+
+    fn hot<R>(name: &str, iters: u32, f: impl FnMut() -> R) {
+        bench_run("BENCH_HOTSPOT", name, iters, f);
+    }
+
+    let (da, db) = ("a".repeat(64), "b".repeat(64));
+    let mut note_20k = String::with_capacity(900_000);
+    for i in 0..4_000 {
+        note_20k.push_str(&format!(
+            "## 章节 {i}\n[00:12:41.000](#t={}&media={da}) 太阳落到**山脊**后面，见 [[光线笔记]] 和 `code`。\n- [x] 要点 *一* ~~旧~~\n> 引用段落 {i}\n\n",
+            i * 1000
+        ));
+    }
+    let plain_20k = "普通观察记录行，记录镜头与声音的细节。\n".repeat(20_000);
+    let mut anchors_src = String::with_capacity(960_000);
+    for i in 0..10_000u64 {
+        let d = if i % 5 == 0 { &db } else { &da };
+        anchors_src.push_str(&format!("[00:01:00](#t={}&media={d}) 锚点 {i}\n", i * 500));
+    }
+    anchors_src.push_str(&format!("[位置 1](#p=2500,5000&media={da})\n"));
+    let body = "课堂讨论细节与镜头时间轴分析记录。\n".repeat(40);
+    let same_name: Vec<_> = (0..5_000)
+        .map(|i| format!("# 电影摄影课笔记\n第 {i} 讲重点摘要与光线对比\n{body}"))
+        .collect();
+
+    hot("1a_20k_headingless_title_outline", 5, || {
+        (preview::title(&plain_20k), preview::outline(&plain_20k))
+    });
+    hot("1b_20k_note_reading_plus_page_parse", 3, || {
+        (Reading::of(&note_20k), Page::parse(&note_20k))
+    });
+    let cached = Reading::of(&note_20k);
+    hot("1c_20k_note_60_frames_uncached_vs_cached", 10, || {
+        (0..60usize)
+            .map(|f| cached.words + cached.section(f * 200).unwrap_or(0))
+            .sum::<usize>()
+    });
+
+    let r10k = Reading::of(&anchors_src);
+    let key = MediaKey {
+        profile: ProfileId(1),
+        content: ContentId(1),
+        revision: ContentRevision(1),
+    };
+    let pt = Piece::Point(0.4, 0.6);
+    hot("2a_10k_anchors_moments_and_point_insert", 20, || {
+        let (m, cnt) = (r10k.moments(Some(&da), true), Some(r10k.point_count(&da)));
+        (
+            m.len(),
+            pt.text_with_points(key, &da, cnt, &anchors_src, false)
+                .unwrap()
+                .len(),
+        )
+    });
+    hot("2b_4k_headings_2k_section_sync_lookups", 20, || {
+        let _ = Destination::parse("#t=1000");
+        (0..2_000usize).fold(0usize, |sum, tick| {
+            let caret = (tick * 450) % note_20k.len().max(1);
+            sum.wrapping_add(cached.section(caret).unwrap_or(0))
+        })
+    });
+    hot("3_5k_same_name_disambiguations", 10, || {
+        store::bench_twins(&same_name)
+    });
 }

@@ -1,6 +1,5 @@
-//! Main-style list rows (`Compact` / `Standard` 28px / `Comfortable`), keyboard focus rings,
-//! active accent bars, hover actions, filename middle-truncation, breadcrumb chips, and
-//! virtual scrollbar geometry.
+//! Main-style list rows, keyboard focus rings, hover actions, filename middle-truncation,
+//! breadcrumb chips, and virtual scrollbar geometry.
 #![allow(dead_code)]
 
 use gpui::{
@@ -10,12 +9,10 @@ use gpui::{
 
 use super::icons::{self, Glyph, IconSize};
 use super::tokens::ThemeTokens;
-use super::{ellipsis_text, ellipsis_text_lines, hstack};
+use super::{ellipsis_text, ellipsis_text_lines, hstack, vstack};
 
-/// Shared GPUI hover group name for rows with reveal-on-hover trailing actions.
 pub const LIST_ROW_GROUP: &str = "kit-list-row";
 
-/// List row density presets scaled from [`ThemeTokens::row_h`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowDensity {
     Compact,
@@ -25,7 +22,6 @@ pub enum RowDensity {
 }
 
 impl RowDensity {
-    /// Logical row height in pixels derived from `t.row_h` (`28/28/32/36`).
     pub fn height(self, t: ThemeTokens) -> Pixels {
         let base = f32::from(t.row_h);
         match self {
@@ -40,7 +36,6 @@ impl RowDensity {
     }
 }
 
-/// Visual state options for [`style_list_row`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListRowStyle {
     pub density: RowDensity,
@@ -65,24 +60,20 @@ impl ListRowStyle {
         self.selected = selected;
         self
     }
-
     pub const fn current(mut self, current: bool) -> Self {
         self.current = current;
         self
     }
-
     pub const fn kb_focused(mut self, kb_focused: bool) -> Self {
         self.kb_focused = kb_focused;
         self
     }
-
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 }
 
-/// Non-shifting 1px accent outline overlaid on keyboard-focused list/menu/palette rows.
 pub fn kb_focus_ring_overlay(t: ThemeTokens) -> Div {
     div()
         .absolute()
@@ -92,7 +83,6 @@ pub fn kb_focus_ring_overlay(t: ThemeTokens) -> Div {
         .border_color(t.accent)
 }
 
-/// Applies the unified Direction C keyboard focus ring to an interactive row.
 pub fn with_kb_focus_ring<B: Styled + ParentElement + FluentBuilder>(
     row: B,
     kb_focused: bool,
@@ -103,9 +93,6 @@ pub fn with_kb_focus_ring<B: Styled + ParentElement + FluentBuilder>(
     })
 }
 
-/// Decorates an existing `Stateful<Div>` (such as `command_button` or `Role::ListBoxOption`)
-/// with main's Direction C row height, subtle hover/selected background,
-/// keyboard focus ring, and `LIST_ROW_GROUP` hover tracking.
 pub fn style_list_row(el: Stateful<Div>, style: ListRowStyle, t: ThemeTokens) -> Stateful<Div> {
     let enabled = !style.disabled;
     let highlight = style.selected || style.current;
@@ -147,8 +134,6 @@ pub fn style_list_row(el: Stateful<Div>, style: ListRowStyle, t: ThemeTokens) ->
         .when(!enabled, |d| d.opacity(0.45).cursor_default())
 }
 
-/// Decorates an existing `Stateful<Div>` as a single-line selectable row with a trailing
-/// monospace metadata readout and an accent checkmark when `active`.
 #[allow(clippy::too_many_arguments)]
 pub fn style_select_row(
     el: Stateful<Div>,
@@ -160,36 +145,31 @@ pub fn style_select_row(
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let meta = trailing_meta.filter(|s| !s.is_empty());
-    style_list_row(
-        el,
-        ListRowStyle::new(RowDensity::Standard)
-            .selected(active)
-            .kb_focused(kb_focused),
-        t,
-    )
-    .justify_between()
-    .when(mono, |d| d.font_family(t.font_mono))
-    .child(ellipsis_text(label).flex_1())
-    .child(
-        hstack(6.)
-            .flex_none()
-            .when_some(meta, |d, m| {
-                d.child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(t.font_mono)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(m),
-                )
-            })
-            .when(active, |d| {
-                d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
-            }),
-    )
+    let row_st = ListRowStyle::new(RowDensity::Standard)
+        .selected(active)
+        .kb_focused(kb_focused);
+    let trail = hstack(6.)
+        .flex_none()
+        .when_some(meta, |d, m| {
+            d.child(
+                div()
+                    .whitespace_nowrap()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(m),
+            )
+        })
+        .when(active, |d| {
+            d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+        });
+    style_list_row(el, row_st, t)
+        .justify_between()
+        .when(mono, |d| d.font_family(t.font_mono))
+        .child(ellipsis_text(label).flex_1())
+        .child(trail)
 }
 
-/// Standard interior content layout for a media, command, or file list row.
 #[allow(clippy::too_many_arguments)]
 pub fn list_row_body(
     leading_icon: Option<Glyph>,
@@ -202,22 +182,22 @@ pub fn list_row_body(
     active: bool,
     t: ThemeTokens,
 ) -> Div {
-    let sub = subtitle.filter(|s| !s.is_empty());
-    let meta = trailing_meta.filter(|m| !m.is_empty());
-    let glyph_color = icon_color.unwrap_or(if active { t.accent } else { t.text_dim });
-    let title_str = title.into();
-
-    let title_block = if density == RowDensity::Comfortable {
-        let title_lines = if sub.is_some() { 1 } else { 2 };
-        div()
+    let (sub, meta) = (
+        subtitle.filter(|s| !s.is_empty()),
+        trailing_meta.filter(|m| !m.is_empty()),
+    );
+    let (glyph_color, title_str) = (
+        icon_color.unwrap_or(if active { t.accent } else { t.text_dim }),
+        title.into(),
+    );
+    let comfy = density == RowDensity::Comfortable;
+    let title_block = if comfy {
+        vstack(2.)
             .flex_1()
             .min_w(px(0.))
-            .flex()
-            .flex_col()
             .justify_center()
-            .gap(px(2.))
             .child(
-                ellipsis_text_lines(title_str, title_lines)
+                ellipsis_text_lines(title_str, if sub.is_some() { 1 } else { 2 })
                     .w_full()
                     .text_size(t.text_md)
                     .line_height(relative(1.25)),
@@ -231,27 +211,21 @@ pub fn list_row_body(
                 )
             })
     } else {
-        div()
+        hstack(0.)
             .flex_1()
             .min_w(px(0.))
-            .flex()
-            .items_center()
             .child(middle_ellipsis_title(title_str, t.text_md))
     };
-
-    div()
+    hstack(f32::from(t.sp_2))
         .flex_1()
         .min_w(px(0.))
-        .flex()
-        .items_center()
-        .gap(t.sp_2)
         .when_some(leading_icon, |d, g| {
-            let sz = if density == RowDensity::Comfortable {
-                IconSize::Md
-            } else {
-                IconSize::Sm
-            };
-            d.child(icons::render(g, sz, glyph_color, t))
+            d.child(icons::render(
+                g,
+                if comfy { IconSize::Md } else { IconSize::Sm },
+                glyph_color,
+                t,
+            ))
         })
         .child(title_block)
         .when_some(meta, |d, m| {
@@ -264,13 +238,9 @@ pub fn list_row_body(
                     .text_color(t.text_faint),
             )
         })
-        .when_some(trailing, |d, el| d.child(el))
+        .children(trailing)
 }
 
-/// Zero-layout-shift hover action overlay matching main's `with_hover_actions`.
-///
-/// Resting line paints `title + metadata`; hovering swaps cleanly to `title + actions`
-/// using GPUI's `invisible()`/`visible()` so hidden controls never intercept clicks.
 pub fn with_hover_actions(
     row: Stateful<Div>,
     gap: f32,
@@ -300,7 +270,6 @@ pub fn with_hover_actions(
     )
 }
 
-/// Compact trailing icon button inside a list row, optionally revealed only on row hover.
 pub fn row_action_icon(
     id: impl Into<ElementId>,
     glyph: Glyph,
@@ -308,12 +277,10 @@ pub fn row_action_icon(
     always_visible: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    div()
+    hstack(0.)
         .id(id)
         .size(t.icon_sm + px(6.))
         .flex_none()
-        .flex()
-        .items_center()
         .justify_center()
         .rounded(t.r_sm)
         .cursor_pointer()
@@ -330,8 +297,6 @@ pub fn row_action_icon(
         ))
 }
 
-/// Splits a long media filename into `(truncatable_prefix, fixed_tail)` so narrow sidebars
-/// middle-truncate `prefix` with `…` while keeping the distinguishing suffix and extension.
 pub fn split_filename_tail(title: &str) -> (&str, Option<&str>) {
     let Some(dot_idx) = title.rfind('.').filter(|&idx| idx > 0) else {
         return (title, None);
@@ -341,50 +306,41 @@ pub fn split_filename_tail(title: &str) -> (&str, Option<&str>) {
         return (title, None);
     }
     let stem = &title[..dot_idx];
-    if stem.chars().count() <= 10 {
+    if stem.len() <= 10 || stem.chars().nth(10).is_none() {
         return (title, None);
     }
-    let Some((split_at, _)) = stem.char_indices().rev().nth(2) else {
-        return (title, None);
-    };
-    if split_at == 0 {
-        return (title, None);
+    match stem.char_indices().rev().nth(2) {
+        Some((split_at, _)) if split_at > 0 => (&title[..split_at], Some(&title[split_at..])),
+        _ => (title, None),
     }
-    (&title[..split_at], Some(&title[split_at..]))
 }
 
-/// Single-line title that preserves trailing suffix + `.ext` when truncated.
 pub fn middle_ellipsis_title(title: SharedString, text_size: Pixels) -> Div {
-    let raw = title.as_ref();
-    if let (prefix, Some(tail)) = split_filename_tail(raw) {
-        let prefix_str = SharedString::from(prefix.to_owned());
-        let tail_str = SharedString::from(tail.to_owned());
-        div()
+    if let (prefix, Some(tail)) = split_filename_tail(title.as_ref()) {
+        hstack(0.)
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()
-            .flex()
-            .items_center()
             .text_size(text_size)
-            .child(ellipsis_text(prefix_str).flex_shrink_1())
-            .child(div().flex_none().whitespace_nowrap().child(tail_str))
+            .child(ellipsis_text(SharedString::from(prefix.to_owned())).flex_shrink_1())
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(tail.to_owned())),
+            )
     } else {
         ellipsis_text(title).flex_1().text_size(text_size)
     }
 }
 
-/// Horizontal breadcrumb bar container for directory/source path navigation.
 pub fn breadcrumb_bar(t: ThemeTokens) -> Div {
-    div()
+    hstack(f32::from(t.sp_1))
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(t.sp_1)
 }
 
-/// Subtle `/` separator between breadcrumb chips.
 pub fn breadcrumb_sep(t: ThemeTokens) -> Div {
     div()
         .flex_none()
@@ -393,22 +349,18 @@ pub fn breadcrumb_sep(t: ThemeTokens) -> Div {
         .child("/")
 }
 
-/// Compact breadcrumb chip (`current = true` emphasizes active location; ancestors show hover).
 pub fn breadcrumb_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     current: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    let label = label.into();
-    div()
+    hstack(0.)
         .id(id)
         .min_w(px(0.))
         .max_w(px(180.))
         .h(px((f32::from(t.control_h_sm) - 2.).max(20.)))
         .px(px(6.))
-        .flex()
-        .items_center()
         .rounded(t.r_sm)
         .border_1()
         .border_color(rgba(0))
@@ -423,10 +375,9 @@ pub fn breadcrumb_chip(
                 .active(move |s| s.bg(t.selected))
                 .focus_visible(move |s| s.border_color(t.accent))
         })
-        .child(ellipsis_text(label))
+        .child(ellipsis_text(label.into()))
 }
 
-/// Computes `(thumb_top, thumb_height)` for a vertical virtual scrollbar track.
 pub fn scrollbar_geometry(view_h: f32, max_y: f32, offset: f32) -> Option<(f32, f32)> {
     if !view_h.is_finite()
         || !max_y.is_finite()
@@ -472,33 +423,32 @@ mod tests {
     #[test]
     fn list_row_styling_handles_current_selected_kb_and_disabled() {
         let t = ThemeTokens::for_theme("graphite");
-        let mut current = style_list_row(
+        let mut cur = style_list_row(
             div().id("cur"),
             ListRowStyle::new(RowDensity::Standard).current(true),
             t,
         );
-        assert_eq!(current.style().background, Some(t.selected.into()));
-        assert_eq!(
-            current.style().mouse_cursor,
-            Some(CursorStyle::PointingHand)
-        );
+        assert_eq!(cur.style().background, Some(t.selected.into()));
+        assert_eq!(cur.style().mouse_cursor, Some(CursorStyle::PointingHand));
 
-        let mut disabled = style_list_row(
+        let mut dis = style_list_row(
             div().id("dis"),
             ListRowStyle::new(RowDensity::Standard).disabled(true),
             t,
         );
-        assert_eq!(disabled.style().opacity, Some(0.45));
-        assert_eq!(disabled.style().mouse_cursor, Some(CursorStyle::Arrow));
-
-        let mut hidden = row_action_icon("act", Glyph::Star, false, false, t);
         assert_eq!(
-            hidden.style().visibility.unwrap_or_default(),
+            (dis.style().opacity, dis.style().mouse_cursor),
+            (Some(0.45), Some(CursorStyle::Arrow))
+        );
+
+        let mut hid = row_action_icon("act", Glyph::Star, false, false, t);
+        let mut pin = row_action_icon("act2", Glyph::StarFill, true, false, t);
+        assert_eq!(
+            hid.style().visibility.unwrap_or_default(),
             Visibility::Hidden
         );
-        let mut pinned = row_action_icon("act2", Glyph::StarFill, true, false, t);
         assert_eq!(
-            pinned.style().visibility.unwrap_or_default(),
+            pin.style().visibility.unwrap_or_default(),
             Visibility::Visible
         );
 

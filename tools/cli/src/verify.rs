@@ -19,6 +19,20 @@ fn problem(file: &str, field: &str, reason: &'static str, hint: &'static str) ->
     Diagnostic::new(file, field, "IRIS-PLUGIN-003", reason, hint)
 }
 
+fn ensure_prob(
+    ok: bool,
+    file: &str,
+    field: &str,
+    reason: &'static str,
+    hint: &'static str,
+) -> Result<(), Diagnostic> {
+    if ok {
+        Ok(())
+    } else {
+        Err(problem(file, field, reason, hint))
+    }
+}
+
 impl From<Failure> for Diagnostic {
     fn from(error: Failure) -> Self {
         let reason = match error {
@@ -73,20 +87,21 @@ fn lint(output: Output, file: &str, panel: bool) -> Result<Value, Diagnostic> {
         }
         return Err(error);
     }
-    // The bundled rule emits exactly one record derived from Deno's parsed AST.
-    // Refuse a suppressed rule or an unrecognized result.
     let record: Value = serde_json::from_slice(&output.stderr).map_err(|_| invalid())?;
     let shape = record.get("panel").ok_or_else(invalid)?;
     if panel {
+        let missing_label = || {
+            Diagnostic::new(
+                file,
+                "button.label",
+                "IRIS-UI-002",
+                "missing accessible name",
+                "Give the button a visible non-empty label.",
+            )
+        };
         if !shape.is_null() {
             if !shape["button"]["label"].is_string() {
-                return Err(Diagnostic::new(
-                    file,
-                    "button.label",
-                    "IRIS-UI-002",
-                    "missing accessible name",
-                    "Give the button a visible non-empty label.",
-                ));
+                return Err(missing_label());
             }
             let data = serde_json::to_vec(shape).map_err(|_| invalid())?;
             samples::workspace(&data, shape).map_err(|mut issue| {
@@ -96,33 +111,30 @@ fn lint(output: Output, file: &str, panel: bool) -> Result<Value, Diagnostic> {
             return Ok(shape.clone());
         }
         let jsx_panel = record.get("jsx_panel").ok_or_else(invalid)?;
-        if jsx_panel["has_panel"].as_bool() != Some(true) {
-            return Err(problem(
-                file,
-                "panel",
-                "unsupported panel shape",
-                "Export a panel(ui, context) function returning valid Iris UI controls.",
-            ));
-        }
-        if let Some(issues) = jsx_panel["issues"].as_array()
-            && let Some(first) = issues.first()
-        {
-            if first["code"] == "IRIS-UI-002" {
-                return Err(Diagnostic::new(
-                    file,
+        ensure_prob(
+            jsx_panel["has_panel"].as_bool() == Some(true),
+            file,
+            "panel",
+            "unsupported panel shape",
+            "Export a panel(ui, context) function returning valid Iris UI controls.",
+        )?;
+        if let Some(first) = jsx_panel["issues"].as_array().and_then(|i| i.first()) {
+            let (field, code, reason, hint) = if first["code"] == "IRIS-UI-002" {
+                (
                     "button.label",
                     "IRIS-UI-002",
                     "missing accessible name",
                     "Give every interactive control a visible non-empty label.",
-                ));
-            }
-            return Err(Diagnostic::new(
-                file,
-                "button.command",
-                "IRIS-UI-003",
-                "unknown sample action",
-                "Use a supported host command or an interactive onClick callback.",
-            ));
+                )
+            } else {
+                (
+                    "button.command",
+                    "IRIS-UI-003",
+                    "unknown sample action",
+                    "Use a supported host command or an interactive onClick callback.",
+                )
+            };
+            return Err(Diagnostic::new(file, field, code, reason, hint));
         }
         return Ok(json!({ "jsx_panel": true }));
     } else if !shape.is_null() {
@@ -157,18 +169,7 @@ pub(crate) fn script(
     data: &[u8],
     full: bool,
 ) -> Result<VerifiedScript, Diagnostic> {
-    // Never let a directive switch the checker, load type files or suppress
-    // the AST gate. The small starter has no dependency graph.
-    let utf8 = std::str::from_utf8(data).map_err(|_| {
-        problem(
-            file,
-            "source",
-            "invalid encoding or unsupported tool directive",
-            "Keep UTF-8 and remove dependency, suppression and source map directives.",
-        )
-    })?;
-    let lower = utf8.to_ascii_lowercase();
-    if [
+    const DIRECTIVES: &[&str] = &[
         "deno-lint-ignore",
         "deno-fmt-ignore",
         "@ts-",
@@ -180,28 +181,31 @@ pub(crate) fn script(
         "@jsxruntime",
         "sourcemappingurl",
         "sourceurl",
-    ]
-    .iter()
-    .any(|&word| lower.contains(word))
-    {
-        return Err(problem(
-            file,
-            "source",
-            "invalid encoding or unsupported tool directive",
-            "Keep UTF-8 and remove dependency, suppression and source map directives.",
-        ));
-    }
+    ];
+    let utf8 = std::str::from_utf8(data).ok();
+    let lower = utf8.map(str::to_ascii_lowercase);
+    ensure_prob(
+        lower
+            .as_deref()
+            .is_some_and(|s| !DIRECTIVES.iter().any(|w| s.contains(w))),
+        file,
+        "source",
+        "invalid encoding or unsupported tool directive",
+        "Keep UTF-8 and remove dependency, suppression and source map directives.",
+    )?;
+    let utf8 = utf8.expect("checked utf8");
     tool.stage(data)?;
     let panel = matches!(kind, Template::Jsx | Template::Tsx);
     let controls = lint(tool.lint()?, file, panel)?;
-    if !full || matches!(kind, Template::Js | Template::Counter) {
-        if matches!(kind, Template::Js | Template::Counter) {
+    let is_js = matches!(kind, Template::Js | Template::Counter);
+    if !full || is_js {
+        if is_js {
             samples::compile_static(file, utf8)?;
         }
         return Ok(VerifiedScript {
             scope: "starter_syntax_and_lint",
             controls,
-            compiled_js: matches!(kind, Template::Js | Template::Counter).then(|| utf8.to_owned()),
+            compiled_js: is_js.then(|| utf8.to_owned()),
         });
     }
     if matches!(kind, Template::Ts | Template::Tsx) {
@@ -211,15 +215,14 @@ pub(crate) fn script(
         }
     }
     let output = tool.transpile()?;
-    if !output.success || output.stdout.is_empty() {
-        return Err(problem(
-            file,
-            "source",
-            "transpilation failed",
-            "Use a single source file compatible with the pinned tool.",
-        ));
-    }
-    let compiled_text = std::str::from_utf8(&output.stdout).map_err(|_| {
+    ensure_prob(
+        output.success && !output.stdout.is_empty(),
+        file,
+        "source",
+        "transpilation failed",
+        "Use a single source file compatible with the pinned tool.",
+    )?;
+    let compiled = std::str::from_utf8(&output.stdout).map_err(|_| {
         problem(
             file,
             "source",
@@ -227,47 +230,37 @@ pub(crate) fn script(
             "Ensure the source file uses valid UTF-8 characters.",
         )
     })?;
-    let module = samples::compile_static(file, compiled_text)?;
-    let header_changed = || {
-        problem(
-            file,
-            "@iris",
-            "transpilation changed the declaration",
-            "Use a single unchanged first-line header.",
-        )
-    };
-    if panel {
+    let module = samples::compile_static(file, compiled)?;
+    let same_hdr = if panel {
         let compiled_controls = lint(tool.lint_compiled()?, file, true)?;
-        if controls.get("layout").is_some() && compiled_controls != controls {
-            return Err(problem(
-                file,
-                "panel",
-                "compiled JSX controls changed",
-                "Use the starter createElement factory and ui.Button.",
-            ));
-        }
-        if !module.has_entry(EntryExport::Panel) {
-            return Err(problem(
-                file,
-                "panel",
-                "compiled script missing panel export",
-                "Export a panel(ui, context) function.",
-            ));
-        }
-        let had_header = samples::optional_header(file, utf8)?.is_some();
-        let compiled_has_header = samples::optional_header(file, compiled_text)?.is_some();
-        if had_header != compiled_has_header
-            || (had_header
-                && input::script(compiled_text).map(|s| s.0) != input::script(utf8).map(|s| s.0))
-        {
-            return Err(header_changed());
-        }
+        ensure_prob(
+            controls.get("layout").is_none() || compiled_controls == controls,
+            file,
+            "panel",
+            "compiled JSX controls changed",
+            "Use the starter createElement factory and ui.Button.",
+        )?;
+        ensure_prob(
+            module.has_entry(EntryExport::Panel),
+            file,
+            "panel",
+            "compiled script missing panel export",
+            "Export a panel(ui, context) function.",
+        )?;
+        let had = samples::optional_header(file, utf8)?.is_some();
+        had == samples::optional_header(file, compiled)?.is_some()
+            && (!had || input::script(compiled).map(|s| s.0) == input::script(utf8).map(|s| s.0))
     } else {
         samples::javascript_checked(file, &output.stdout)?;
-        if input::script(compiled_text).map(|s| s.0) != input::script(utf8).map(|s| s.0) {
-            return Err(header_changed());
-        }
-    }
+        input::script(compiled).map(|s| s.0) == input::script(utf8).map(|s| s.0)
+    };
+    ensure_prob(
+        same_hdr,
+        file,
+        "@iris",
+        "transpilation changed the declaration",
+        "Use a single unchanged first-line header.",
+    )?;
     Ok(VerifiedScript {
         scope: if kind == Template::Jsx {
             "jsx_controls_and_transpile"
@@ -275,6 +268,6 @@ pub(crate) fn script(
             "typescript_and_transpile"
         },
         controls,
-        compiled_js: Some(compiled_text.to_owned()),
+        compiled_js: Some(compiled.to_owned()),
     })
 }

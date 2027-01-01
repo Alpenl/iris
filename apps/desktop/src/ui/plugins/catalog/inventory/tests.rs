@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::plugins::catalog::{Change, Filters, PAGE_SIZE};
 use iris_plugin_host::Capability;
-use std::fs;
+use std::{fs, rc::Rc};
 
 #[test]
 fn retirement_drops_every_matching_session_but_not_a_peer_with_the_same_plugin_id() {
@@ -45,11 +45,11 @@ fn an_untrusted_listing_cannot_disable_or_revoke_a_registered_plugin_with_its_id
         .unwrap();
     let directory: Rc<[Item]> = vec![Item {
         configurable: false,
-        owner: Target::Listing(owner.id().to_owned()),
+        owner: Target::Listing(owner.id().to_owned().into()),
         detail: None,
-        tags: vec![Tag::Tool],
+        tags: vec![Tag::Tool].into(),
         status: Status::Compatible,
-        permissions: vec![(Capability::UiSidebar, Grant::Hint)],
+        permissions: vec![(Capability::UiSidebar, Grant::Hint)].into(),
     }]
     .into();
     let list = center.project(
@@ -65,11 +65,7 @@ fn an_untrusted_listing_cannot_disable_or_revoke_a_registered_plugin_with_its_id
         &list,
         Change::Revoke(Capability::UiSidebar)
     ));
-    assert!(
-        center
-            .inspect(|_, sessions| sessions[0].is_enabled(&owner))
-            .unwrap()
-    );
+    assert!(center.inspect(|_, s| s[0].is_enabled(&owner)).unwrap());
     let filter = Filters {
         tag: Tag::Tool,
         status: Status::Granted,
@@ -190,8 +186,7 @@ fn normal_store_is_read_only_and_untrusted_records_do_not_register() {
             .is_err()
     );
     fs::remove_file(&selected).unwrap();
-    assert!(center.reconcile(read(&center)));
-    assert!(!center.current(ProfileMode::Normal, &summary));
+    assert!(center.reconcile(read(&center)) && !center.current(ProfileMode::Normal, &summary));
     assert!(
         center
             .snapshot(ProfileMode::Normal, Filters::default(), None)

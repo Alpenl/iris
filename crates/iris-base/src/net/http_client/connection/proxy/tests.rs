@@ -687,34 +687,15 @@ fn plain_http_falls_back_to_absolute_uri_proxy_forwarding_when_connect_is_reject
 
 #[test]
 fn scutil_ipv6_literal_proxy_is_bracketed_and_parsed() {
-    let scutil = "\
-<dictionary> {
-  HTTPEnable : 1
-  HTTPProxy : ::1
-  HTTPPort : 7890
-  HTTPSEnable : 1
-  HTTPSProxy : fd00::1
-  HTTPSPort : 8443
-  SOCKSEnable : 1
-  SOCKSProxy : ::1
-  SOCKSPort : 7891
-  ExceptionsList : <array> {
-    0 : *.local
-    1 : 169.254/16
-  }
-}
-";
+    let scutil = "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : ::1\n  HTTPPort : 7890\n  HTTPSEnable : 1\n  HTTPSProxy : fd00::1\n  HTTPSPort : 8443\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 7891\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n}\n";
     let snap = super::os_probe::parse_macos_scutil_output(scutil);
-    let http = snap.http.expect("IPv6 HTTP proxy");
-    assert_eq!(http.host, "::1");
-    assert_eq!(http.port, 7890);
-    let https = snap.https.expect("IPv6 HTTPS proxy");
-    assert_eq!(https.host, "fd00::1");
-    assert_eq!(https.port, 8443);
-    let socks = snap.socks.expect("IPv6 SOCKS5 proxy");
-    assert_eq!(socks.proto, ProxyProto::Socks5);
-    assert_eq!(socks.host, "::1");
-    assert_eq!(socks.port, 7891);
+    let (http, https, socks) = (snap.http.unwrap(), snap.https.unwrap(), snap.socks.unwrap());
+    assert_eq!((http.host.as_str(), http.port), ("::1", 7890));
+    assert_eq!((https.host.as_str(), https.port), ("fd00::1", 8443));
+    assert_eq!(
+        (socks.proto, socks.host.as_str(), socks.port),
+        (ProxyProto::Socks5, "::1", 7891)
+    );
     assert_eq!(snap.no_proxy, "*.local,169.254/16");
 }
 
@@ -866,18 +847,13 @@ fn wininet_proxy_settings_support_nonzero_dword_whitespace_schemes_and_auth_equa
         "http=http://u:p=1@127.0.0.1:7890 https=127.0.0.1:7891\tsocks=127.0.0.1:1080",
     ] {
         let snap = parse_wininet_proxy_settings(1, list, "*.corp; <local> 198.51.100.*").unwrap();
-        assert_eq!(
-            snap.http.as_ref().unwrap().canonical_string(),
-            "http://u:p=1@127.0.0.1:7890"
-        );
-        assert_eq!(
-            snap.https.as_ref().unwrap().canonical_string(),
-            "http://127.0.0.1:7891"
-        );
-        assert_eq!(
-            snap.socks.as_ref().unwrap().canonical_string(),
-            "socks5://127.0.0.1:1080"
-        );
+        for (slot, want) in [
+            (&snap.http, "http://u:p=1@127.0.0.1:7890"),
+            (&snap.https, "http://127.0.0.1:7891"),
+            (&snap.socks, "socks5://127.0.0.1:1080"),
+        ] {
+            assert_eq!(slot.as_ref().unwrap().canonical_string(), want);
+        }
     }
     let bypass = "*.corp <local>; api-*.partner.example\t203.0.114.*";
     for (host, port, rules, want) in [

@@ -175,6 +175,15 @@ fn guest() -> Diagnostics {
     d
 }
 
+fn online_inbox(attachments: bool, disconnect: Option<Disconnect>) -> Inbox {
+    Inbox {
+        online: true,
+        attachments,
+        disconnect,
+        ..Inbox::default()
+    }
+}
+
 const PRIVATE: Option<Recipient> = Some(Recipient::Maintainers);
 
 #[test]
@@ -215,10 +224,7 @@ fn offline_or_unconfirmed_text_is_not_sent_when_reconnected_or_forwarded_elsewhe
 #[test]
 fn optional_error_summary_is_bound_to_the_reviewed_window_and_revocation() {
     let mut d = guest();
-    let mut inbox = Inbox {
-        online: true,
-        ..Inbox::default()
-    };
+    let mut inbox = online_inbox(false, None);
     d.record_open(&Err::<(), _>("synthetic://example.invalid/owner/clip.mov"));
     let mut report = FeedbackPreview::new("播放失败").unwrap();
     assert_eq!(report.text(), report.author());
@@ -248,10 +254,7 @@ fn optional_error_summary_is_bound_to_the_reviewed_window_and_revocation() {
 #[test]
 fn disabled_and_oversized_attachments_fail_without_sending_the_text_or_enabling_retries() {
     let d = guest();
-    let mut inbox = Inbox {
-        online: true,
-        ..Inbox::default()
-    };
+    let mut inbox = online_inbox(false, None);
     let report = FeedbackPreview::new("缩放异常").unwrap();
     let pixels = vec![37; SCREENSHOT_BYTES + 1];
     let selected = &pixels[..SCREENSHOT_BYTES];
@@ -303,12 +306,7 @@ fn disabled_and_oversized_attachments_fail_without_sending_the_text_or_enabling_
 #[test]
 fn timeout_before_commit_requires_a_receipt_check_and_a_new_choice_after_removal() {
     let d = guest();
-    let mut inbox = Inbox {
-        online: true,
-        attachments: true,
-        disconnect: Some(Disconnect::BeforeCommit),
-        ..Inbox::default()
-    };
+    let mut inbox = online_inbox(true, Some(Disconnect::BeforeCommit));
     let report = FeedbackPreview::new("准备重新提交").unwrap();
     let mut selected = Some(b"reviewed image".as_slice());
     assert_eq!(
@@ -337,12 +335,7 @@ fn uncertain_result_is_recovered_once_and_the_number_alone_never_grants_read_or_
     let d = guest();
     let report = FeedbackPreview::new("被确认的文字").unwrap();
     for selected in [None, Some(b"reviewed synthetic pixels".as_slice())] {
-        let mut inbox = Inbox {
-            online: true,
-            attachments: true,
-            disconnect: Some(Disconnect::AfterCommit),
-            ..Inbox::default()
-        };
+        let mut inbox = online_inbox(true, Some(Disconnect::AfterCommit));
         assert_eq!(
             inbox.confirm(&d, &report, PRIVATE, selected, FIRST),
             Err(Refused::UnknownResult)
@@ -378,11 +371,7 @@ fn uncertain_result_is_recovered_once_and_the_number_alone_never_grants_read_or_
 #[test]
 fn attachment_expiry_is_independent_and_closing_never_extends_the_original_ceiling() {
     let d = guest();
-    let mut inbox = Inbox {
-        online: true,
-        attachments: true,
-        ..Inbox::default()
-    };
+    let mut inbox = online_inbox(true, None);
     let report = FeedbackPreview::new("耐久性测试").unwrap();
     let closed = inbox
         .confirm(&d, &report, PRIVATE, Some(b"pixels"), FIRST)

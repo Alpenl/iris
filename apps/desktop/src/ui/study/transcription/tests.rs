@@ -62,14 +62,20 @@ struct Fixture {
     _home: tempfile::TempDir,
 }
 
+fn submit_sync<T: Send + 'static>(
+    client: &ProfileClient,
+    f: impl FnOnce(&mut iris_data::db::Database<'_>) -> T + Send + 'static,
+) -> T {
+    block_on(client.submit(f).unwrap().recv()).unwrap()
+}
+
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         let dir = root.join("media");
         fs::create_dir(&dir).unwrap();
-        let path = dir.join("markers.wav");
-        let bytes = wav();
+        let (path, bytes) = (dir.join("markers.wav"), wav());
         fs::write(&path, &bytes).unwrap();
         let worker = writer(Location::Create {
             parent: root.clone(),
@@ -80,30 +86,30 @@ impl Fixture {
             path: path.clone(),
             captured: None,
         };
-        let base = block_on(
-            client
-                .submit(|db| LibraryIndex::open(db).unwrap().revision())
-                .unwrap()
-                .recv(),
-        )
-        .unwrap();
+        let base = submit_sync(&client, |db| LibraryIndex::open(db).unwrap().revision());
         let scan = base.scan(&dir, [Ok(row)]).unwrap();
-        let media = block_on(
-            client
-                .submit(move |db| {
-                    let mut library = LibraryIndex::open(db).unwrap();
-                    library.publish(db, scan).unwrap();
-                    library.view().entries().next().unwrap().key
-                })
-                .unwrap()
-                .recv(),
-        )
-        .unwrap();
+        let media = submit_sync(&client, move |db| {
+            let mut library = LibraryIndex::open(db).unwrap();
+            library.publish(db, scan).unwrap();
+            library.view().entries().next().unwrap().key
+        });
+        let load = Player::default().open(path.clone()).unwrap().id();
         let target = Target {
             mode: ProfileMode::Normal,
             session: client.session_id(),
             media,
-            load: Player::default().open(path.clone()).unwrap().id(),
+            load,
+        };
+        let generation = Generation {
+            media: Id(7),
+            context: Id(2),
+            seek: Id(1),
+        };
+        let scene = Scene {
+            key: media,
+            generation,
+            duration_ms: 2000,
+            live: false,
         };
         let plan = LocalPlan {
             job: 101,
@@ -116,16 +122,7 @@ impl Fixture {
                 representation: 1,
             },
             track: Track {
-                scene: Scene {
-                    key: media,
-                    generation: Generation {
-                        media: Id(7),
-                        context: Id(2),
-                        seek: Id(1),
-                    },
-                    duration_ms: 2000,
-                    live: false,
-                },
+                scene,
                 name: "audio.original",
                 revision: Id(42),
             },
@@ -137,13 +134,14 @@ impl Fixture {
             audio_sha256: content_sha256(&bytes[44..]),
             recognizer_sha256: content_sha256(b"test only - synthetic pulse locations, v1"),
         };
+        let media_sha256 = content_sha256(&bytes);
         Self {
             root,
             path,
             worker,
             target,
             plan,
-            media_sha256: content_sha256(&bytes),
+            media_sha256,
             _home: home,
         }
     }
@@ -160,31 +158,30 @@ impl Fixture {
         assert_ne!(client.session_id(), self.target.session);
         self.target.session = client.session_id();
         self.target.load = Player::default().open(self.path.clone()).unwrap().id();
-        self.plan.track.scene.generation.media = Id(19);
-        self.plan.track.revision = Id(82);
+        (
+            self.plan.track.scene.generation.media,
+            self.plan.track.revision,
+        ) = (Id(19), Id(82));
         self
     }
 
-    fn session(&self, owner: &str, test: impl FnOnce(&mut Host<'_>)) {
+    fn session_with(
+        &self,
+        owner: &str,
+        edit_manifest: impl FnOnce(&mut serde_json::Value),
+        test: impl FnOnce(&mut Host<'_>),
+    ) {
         let mut manifest: serde_json::Value = serde_json::from_slice(STUDY).unwrap();
         manifest["id"] = owner.into();
-        manifest["permissions"]
-            .as_array_mut()
-            .unwrap()
-            .push("media_enhance".into());
+        edit_manifest(&mut manifest);
         let mut index = ManifestIndex::default();
         let registration = index
             .register(&serde_json::to_vec(&manifest).unwrap())
             .unwrap();
-        let generation = self.plan.track.scene.generation;
-        let scope = Scope::normal(
-            self.target.media.profile.0,
-            11,
-            generation.context.0,
-            generation.media.0,
-        );
+        let g = self.plan.track.scene.generation;
+        let scope = Scope::normal(self.target.media.profile.0, 11, g.context.0, g.media.0);
         let mut session = Session::enabled(registration.clone(), scope);
-        let mut host = Host {
+        test(&mut Host {
             index: &index,
             registration: &registration,
             instance: 1,
@@ -192,18 +189,30 @@ impl Fixture {
             scope,
             access: self.plan.access(),
             source: None,
-        };
-        test(&mut host);
+        });
     }
 
-    fn open(&self, host: &mut Host<'_>, start: Start) -> Result<Task, ErrorCode> {
+    fn session(&self, owner: &str, test: impl FnOnce(&mut Host<'_>)) {
+        self.session_with(
+            owner,
+            |m| {
+                m["permissions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("media_enhance".into())
+            },
+            test,
+        );
+    }
+
+    fn open(&self, host: &mut Host<'_>, resume: bool) -> Result<Task, ErrorCode> {
         Task::open(
             host,
             &self.worker.client(),
             self.target,
             self.media_sha256,
             self.plan,
-            start,
+            resume,
         )
     }
 
@@ -212,75 +221,136 @@ impl Fixture {
         assert_eq!(content_sha256(&bytes), self.media_sha256);
         assert_eq!(content_sha256(&bytes[44..]), self.plan.audio_sha256);
         let begin = 44 + second * 32_000;
-        let samples = bytes[begin..begin + 32_000]
+        let samples: Vec<i16> = bytes[begin..begin + 32_000]
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect::<Vec<_>>();
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
         let pts = 1500 + second as i64 * 1000;
+        let block = AudioBlock::Samples {
+            pts: pts..pts + 1000,
+            mono_16khz: &samples,
+        };
         task.job
-            .process(
-                host,
-                self.plan,
-                AudioBlock::Samples {
-                    pts: pts..pts + 1000,
-                    mono_16khz: &samples,
-                },
-                |pcm| {
-                    let at = pcm.iter().position(|n| *n > 0).unwrap();
-                    let mark = pcm[at];
-                    let start = at / 16;
-                    serde_json::from_value(serde_json::json!([{
-                        "segment_id":format!("pulse.{mark}"),
-                        "text":format!("脉冲 {mark}"),
-                        "start_ms":start.to_string(),
-                        "end_ms":(start+50).to_string(),
-                    }]))
-                    .map_err(|_| ErrorCode::InvalidArgument)
-                },
-            )
+            .process(host, self.plan, block, pulse_segments)
             .unwrap()
     }
 
     fn rows(&self) -> Vec<(String, iris_data::db::Record)> {
-        block_on(
-            self.worker
-                .client()
-                .submit(|db| db.list(Collection::Queue, "transcription/").unwrap())
-                .unwrap()
-                .recv(),
-        )
-        .unwrap()
+        submit_sync(&self.worker.client(), |db| {
+            db.list(Collection::Queue, "transcription/").unwrap()
+        })
+    }
+
+    fn confirm_pulses(&self, host: &mut Host<'_>, bump_seek: bool) -> (Task, LocalPlan<'static>) {
+        grant(host, self.plan.access());
+        let (mut task, mut plan) = (self.open(host, false).unwrap(), self.plan);
+        for second in 0..2 {
+            let block = self.process(&mut task, host, second);
+            if bump_seek {
+                plan.track.scene.generation.seek.0 += 1;
+            }
+            task.confirm(host, plan, block).unwrap();
+        }
+        (task, plan)
     }
 }
 
+fn pulse_segments<T: serde::de::DeserializeOwned>(pcm: &[i16]) -> Result<T, ErrorCode> {
+    let at = pcm.iter().position(|n| *n > 0).unwrap();
+    let (mark, start) = (pcm[at], at / 16);
+    serde_json::from_value(serde_json::json!([{
+        "segment_id": format!("pulse.{mark}"),
+        "text": format!("脉冲 {mark}"),
+        "start_ms": start.to_string(),
+        "end_ms": (start + 50).to_string(),
+    }]))
+    .map_err(|_| ErrorCode::InvalidArgument)
+}
+
 fn grant(host: &mut Host<'_>, access: Access) {
+    let deadline = Instant::now() + Duration::from_secs(60);
     host.session
-        .grant(
-            host.index,
-            Requester::User,
-            access,
-            Instant::now() + Duration::from_secs(60),
-        )
+        .grant(host.index, Requester::User, access, deadline)
         .unwrap();
 }
 
+fn choose_export(host: &mut Host<'_>, path: &std::path::Path, plan: LocalPlan<'_>) -> NewFile {
+    let selected = NewFile::selected(path).unwrap();
+    grant(host, output_access(&selected, plan));
+    selected
+}
+
 fn on_worker_thread(run: impl FnOnce(Fixture) + Send + 'static) {
-    spawn_thread(ThreadRole::PluginPoolWorker, move || {
-        let fixture = Fixture::new();
-        run(fixture);
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    spawn_thread(ThreadRole::PluginPoolWorker, move || run(Fixture::new()))
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 fn on_worker_fixture(run: impl FnOnce(&Fixture) + Send + 'static) {
-    on_worker_thread(move |fixture| {
-        run(&fixture);
-        fixture.worker.shutdown().unwrap();
+    on_worker_thread(move |f| {
+        run(&f);
+        f.worker.shutdown().unwrap();
     });
+}
+
+fn on_study_session(run: impl FnOnce(&Fixture, &mut Host<'_>) + Send + 'static) {
+    on_worker_fixture(move |f| f.session("example.study", |h| run(f, h)));
+}
+
+fn cycle_audio_to(
+    player: &mut Player,
+    load: iris_app::LoadId,
+    state: &mut iris_app::State,
+    ctl: &mut Controller,
+    next: AudioTrack,
+) -> TrackGeneration {
+    use crate::ui::study::playback::observe_study_transcription_tick;
+    let cmd = player.command(iris_app::Action::CycleAudio).unwrap();
+    state.audio = Some(next);
+    assert!(player.observe(load, *state));
+    assert!(observe_study_transcription_tick(
+        ctl,
+        player.state().audio,
+        &[iris_app::Receipt::Applied(cmd)],
+    ));
+    ctl.current_generation()
+}
+
+const fn audio_track(ordinal: usize, count: usize, revision: u64) -> AudioTrack {
+    AudioTrack {
+        ordinal,
+        count,
+        revision,
+    }
+}
+
+fn open_player(
+    name: &str,
+    secs: u64,
+    track: AudioTrack,
+) -> (Player, iris_app::LoadId, iris_app::State) {
+    let mut player = Player::default();
+    let load = player.open(name.into()).unwrap().id();
+    let state = iris_app::State {
+        duration: Some(Duration::from_secs(secs)),
+        audio: Some(track),
+        ..iris_app::State::default()
+    };
+    assert!(player.observe(load, state));
+    (player, load, state)
+}
+
+fn assert_running(ctl: &Controller, expected: TrackGeneration, pts: i64, segs: usize) {
+    let cur = (
+        ctl.phase,
+        ctl.confirmed_pts_ms,
+        ctl.segments,
+        ctl.current_generation(),
+    );
+    assert_eq!(cur, (Phase::Running, Some(pts), segs, expected));
 }
 
 fn start_controller(
@@ -298,163 +368,130 @@ fn start_controller(
 }
 
 fn assert_cancelled(ctl: &Controller) {
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_eq!(
+        (ctl.phase, ctl.confirmed_pts_ms, ctl.segments),
+        (Phase::Cancelled, None, 0)
+    );
+}
+
+fn assert_stale_cancelled(
+    ctl: &mut Controller,
+    stale: TrackGeneration,
+    track: Option<AudioTrack>,
+    expected: TrackGeneration,
+) {
+    assert_eq!(
+        ctl.confirm_progress(stale, track, 2000, 2, true),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_cancelled(ctl);
+    assert_eq!(ctl.current_generation(), expected);
 }
 
 #[test]
 fn a_revoked_racing_or_superseded_export_never_replaces_a_user_file() {
-    on_worker_fixture(|fixture| {
-        let plan = fixture.plan;
-        fixture.session("example.study", |host| {
-            grant(host, plan.access());
-            let mut task = fixture.open(host, Start::Create).unwrap();
-            for second in 0..2 {
-                let block = fixture.process(&mut task, host, second);
-                task.confirm(host, plan, block).unwrap();
-            }
-            let confirmed = fixture.rows();
-            let path = fixture.root.join("output.srt");
-            let choose = |host: &mut Host<'_>| {
-                let selected = NewFile::selected(&path).unwrap();
-                grant(host, output_access(&selected, plan));
-                selected
-            };
-            let selected = choose(host);
-            let mut revoked = task.export(host, plan, selected).unwrap();
-            assert!(!revoked.advance(host, plan, 2).unwrap());
-            host.session.revoke(Capability::MediaEnhance);
-            assert_eq!(revoked.advance(host, plan, 2), Err(ErrorCode::Denied));
-            assert_eq!(revoked.publish(host, plan), Err(ErrorCode::Denied));
-            assert!(!path.exists());
+    on_study_session(|fixture, host| {
+        let (task, plan) = fixture.confirm_pulses(host, false);
+        let (confirmed, path) = (fixture.rows(), fixture.root.join("output.srt"));
+        let sel = choose_export(host, &path, plan);
+        let mut revoked = task.export(host, plan, sel).unwrap();
+        assert!(!revoked.advance(host, plan, 2).unwrap());
+        host.session.revoke(Capability::MediaEnhance);
+        assert_eq!(revoked.advance(host, plan, 2), Err(ErrorCode::Denied));
+        assert_eq!(revoked.publish(host, plan), Err(ErrorCode::Denied));
+        assert!(!path.exists());
 
-            let selected = choose(host);
-            let mut stale = task.export(host, plan, selected).unwrap();
-            assert!(!stale.advance(host, plan, 3).unwrap());
-            assert_eq!(fixture.rows(), confirmed);
-            // Another instance obtains a fresh grant and claims the same
-            // confirmed prefix. The old instance still has a live grant.
-            fixture.session("example.study", |other| {
-                grant(other, plan.access());
-                let reclaimed = fixture.open(other, Start::Resume).unwrap();
-                assert_eq!(reclaimed.job.next_pts(), 3500);
-            });
-            assert_eq!(stale.advance(host, plan, 3), Err(ErrorCode::StaleHandle));
-            assert_eq!(stale.publish(host, plan), Err(ErrorCode::StaleHandle));
-            assert!(!path.exists());
-
-            let latest = fixture.open(host, Start::Resume).unwrap();
-            let selected = choose(host);
-            let mut racing = latest.export(host, plan, selected).unwrap();
-            assert!(racing.advance(host, plan, 1024).unwrap());
-            fs::write(&path, b"user work").unwrap();
-            assert_eq!(racing.publish(host, plan), Err(ErrorCode::IoError));
-            assert_eq!(fs::read(&path).unwrap(), b"user work");
-            assert!(!fixture.root.read_dir().unwrap().any(|row| {
-                row.unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".part")
-            }));
+        let sel = choose_export(host, &path, plan);
+        let mut stale = task.export(host, plan, sel).unwrap();
+        assert!(!stale.advance(host, plan, 3).unwrap());
+        assert_eq!(fixture.rows(), confirmed);
+        fixture.session("example.study", |other| {
+            grant(other, plan.access());
+            assert_eq!(fixture.open(other, true).unwrap().job.next_pts(), 3500);
         });
+        assert_eq!(stale.advance(host, plan, 3), Err(ErrorCode::StaleHandle));
+        assert_eq!(stale.publish(host, plan), Err(ErrorCode::StaleHandle));
+        assert!(!path.exists());
+
+        let latest = fixture.open(host, true).unwrap();
+        let sel = choose_export(host, &path, plan);
+        let mut racing = latest.export(host, plan, sel).unwrap();
+        assert!(racing.advance(host, plan, 1024).unwrap());
+        fs::write(&path, b"user work").unwrap();
+        assert_eq!(racing.publish(host, plan), Err(ErrorCode::IoError));
+        assert_eq!(fs::read(&path).unwrap(), b"user work");
+        let has_part = fixture
+            .root
+            .read_dir()
+            .unwrap()
+            .any(|r| r.unwrap().file_name().to_string_lossy().ends_with(".part"));
+        assert!(!has_part);
     });
 }
 
 #[test]
 fn a_full_profile_queue_is_backpressure_and_never_replays_a_rejected_create() {
-    on_worker_fixture(|fixture| {
-        fixture.session("example.study", |host| {
-            grant(host, fixture.plan.access());
-            let client = fixture.worker.client();
-            let (started, started_rx) = std::sync::mpsc::channel();
-            let (release, gate) = std::sync::mpsc::channel();
-            let inflight = client
-                .submit(move |_| {
-                    started.send(()).unwrap();
-                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
-                })
-                .unwrap();
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let mut admitted = Vec::new();
-            loop {
-                match client.submit(|_| ()) {
-                    Ok(pending) => admitted.push(pending),
-                    Err(SubmitError::Busy) => break,
-                    Err(other) => panic!("unexpected queue failure: {other:?}"),
-                }
-            }
-            let rejected = fixture.open(host, Start::Create);
-            release.send(()).unwrap();
-            assert!(matches!(rejected, Err(ErrorCode::Backpressure)));
-            block_on(inflight.recv()).unwrap();
-            for request in admitted {
-                block_on(request.recv()).unwrap();
-            }
-            assert!(fixture.rows().is_empty());
-            let created = fixture.open(host, Start::Create).unwrap();
-            assert_eq!(created.job.next_pts(), 1500);
-            assert_eq!(fixture.rows().len(), 1);
-        });
+    on_study_session(|fixture, host| {
+        grant(host, fixture.plan.access());
+        let client = fixture.worker.client();
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let inflight = client
+            .submit(move |_| {
+                started.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut admitted = Vec::new();
+        while let Ok(pending) = client.submit(|_| ()) {
+            admitted.push(pending);
+        }
+        let rejected = fixture.open(host, false);
+        release.send(()).unwrap();
+        assert!(matches!(rejected, Err(ErrorCode::Backpressure)));
+        block_on(inflight.recv()).unwrap();
+        for request in admitted {
+            block_on(request.recv()).unwrap();
+        }
+        assert!(fixture.rows().is_empty());
+        let created = fixture.open(host, false).unwrap();
+        assert_eq!((created.job.next_pts(), fixture.rows().len()), (1500, 1));
     });
 }
 
 #[test]
 fn stale_input_rejected_before_a_profile_write() {
-    on_worker_fixture(|fixture| {
-        fixture.session("example.study", |host| {
-            let client = fixture.worker.client();
-            grant(host, fixture.plan.access());
-            let mut private = fixture.target;
-            private.mode = ProfileMode::Private;
-            assert!(matches!(
-                Task::open(
-                    host,
-                    &client,
-                    private,
-                    fixture.media_sha256,
-                    fixture.plan,
-                    Start::Create
-                ),
-                Err(ErrorCode::Denied)
-            ));
-            let mut previous = fixture.target;
-            previous.session = previous.session.wrapping_add(1);
-            assert!(matches!(
-                Task::open(
-                    host,
-                    &client,
-                    previous,
-                    fixture.media_sha256,
-                    fixture.plan,
-                    Start::Create
-                ),
-                Err(ErrorCode::Denied)
-            ));
-            let current = content_sha256(b"a different media revision");
-            assert!(matches!(
-                Task::open(
-                    host,
-                    &client,
-                    fixture.target,
-                    current,
-                    fixture.plan,
-                    Start::Create
-                ),
-                Err(ErrorCode::StaleHandle)
-            ));
-            assert!(fixture.rows().is_empty());
-            let mut job = fixture.open(host, Start::Create).unwrap();
-            let receipt = fixture.rows();
-            let late = fixture.process(&mut job, host, 0);
-            host.session.revoke(Capability::TranscribeAudio);
-            grant(host, fixture.plan.access());
-            assert_eq!(
-                job.confirm(host, fixture.plan, late),
-                Err(ErrorCode::StaleHandle)
-            );
-            assert_eq!(fixture.rows(), receipt);
-        });
+    on_study_session(|fixture, host| {
+        let client = fixture.worker.client();
+        grant(host, fixture.plan.access());
+        let private = Target {
+            mode: ProfileMode::Private,
+            ..fixture.target
+        };
+        let previous = Target {
+            session: fixture.target.session.wrapping_add(1),
+            ..fixture.target
+        };
+        let bad_sha = content_sha256(b"a different media revision");
+        for (target, sha, expected) in [
+            (private, fixture.media_sha256, ErrorCode::Denied),
+            (previous, fixture.media_sha256, ErrorCode::Denied),
+            (fixture.target, bad_sha, ErrorCode::StaleHandle),
+        ] {
+            let err = Task::open(host, &client, target, sha, fixture.plan, false).err();
+            assert_eq!(err, Some(expected));
+        }
+        assert!(fixture.rows().is_empty());
+        let mut job = fixture.open(host, false).unwrap();
+        let (receipt, late) = (fixture.rows(), fixture.process(&mut job, host, 0));
+        host.session.revoke(Capability::TranscribeAudio);
+        grant(host, fixture.plan.access());
+        assert_eq!(
+            job.confirm(host, fixture.plan, late),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert_eq!(fixture.rows(), receipt);
     });
 }
 
@@ -462,10 +499,9 @@ fn stale_input_rejected_before_a_profile_write() {
 fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_tick() {
     on_worker_thread(|first| {
         first.session("example.study", |host| {
-            assert!(first.open(host, Start::Create).is_err());
-            assert!(first.rows().is_empty());
+            assert!(first.open(host, false).is_err() && first.rows().is_empty());
             grant(host, first.plan.access());
-            let mut task = first.open(host, Start::Create).unwrap();
+            let mut task = first.open(host, false).unwrap();
             let processed = first.process(&mut task, host, 0);
             let mut jumped = first.plan;
             jumped.track.scene.generation.seek = Id(29);
@@ -474,30 +510,33 @@ fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_ti
             let _unconfirmed = first.process(&mut task, host, 1);
         });
         let saved = first.rows();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].0, "transcription/0000000000000065");
+        assert_eq!(
+            (saved.len(), saved[0].0.as_str()),
+            (1, "transcription/0000000000000065")
+        );
         let second = first.restart();
         second.session("example.other", |host| {
             grant(host, second.plan.access());
             assert!(matches!(
-                second.open(host, Start::Resume),
+                second.open(host, true),
                 Err(ErrorCode::StaleHandle)
             ));
             assert_eq!(second.rows(), saved);
         });
         second.session("example.study", |host| {
-            assert!(second.open(host, Start::Resume).is_err());
+            assert!(second.open(host, true).is_err());
             grant(host, second.plan.access());
-            let mut task = second.open(host, Start::Resume).unwrap();
+            let mut task = second.open(host, true).unwrap();
             assert_eq!(task.job.next_pts(), 2500);
             let processed = second.process(&mut task, host, 1);
             task.confirm(host, second.plan, processed).unwrap();
             assert_eq!(task.job.next_pts(), 3500);
             let path = second.root.join("verified.srt");
-            let destination = || NewFile::selected(&path).unwrap();
-            assert!(task.export(host, second.plan, destination()).is_err());
-            let selected = destination();
-            grant(host, output_access(&selected, second.plan));
+            assert!(
+                task.export(host, second.plan, NewFile::selected(&path).unwrap())
+                    .is_err()
+            );
+            let selected = choose_export(host, &path, second.plan);
             let unselected = NewFile::selected(&second.root.join("other.srt")).unwrap();
             assert!(task.export(host, second.plan, unselected).is_err());
             let mut output = task.export(host, second.plan, selected).unwrap();
@@ -505,10 +544,7 @@ fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_ti
                 output.advance(host, second.plan, 0),
                 Err(ErrorCode::Backpressure)
             );
-            for _ in 0..100 {
-                if output.advance(host, second.plan, 3).unwrap() {
-                    break;
-                }
+            while !output.advance(host, second.plan, 3).unwrap() {
                 assert!(!path.exists());
             }
             let bytes = concat!(
@@ -528,89 +564,54 @@ fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_ti
 #[test]
 fn ordinary_controller_gates_on_explicit_local_provider_survives_seek_and_cancels_on_track_switch()
 {
-    let track_a = Some(iris_app::AudioTrack {
-        ordinal: 1,
-        count: 2,
-        revision: 1,
-    });
-    let track_b = Some(iris_app::AudioTrack {
-        ordinal: 2,
-        count: 2,
-        revision: 1,
-    });
+    use Control::*;
+    let (track_a, track_b) = (Some(audio_track(1, 2, 1)), Some(audio_track(2, 2, 1)));
     let mut ctl = Controller::new(track_a);
+    let check = |c: &Controller, phase, buttons: &[Control]| {
+        assert_eq!((c.phase(), c.controls(true).as_slice()), (phase, buttons));
+    };
 
-    // Without capability grant: zero transcription controls or status shown
-    assert!(ctl.controls(false).is_empty());
-    assert!(ctl.status_line(false).is_none());
-
-    // With capability grant, default provider is None -> Start is refused (no auto-run / no cloud)
-    assert_eq!(ctl.controls(true), vec![Control::Start]);
-    assert!(ctl.apply(Control::Start, track_a).contains("本地转写模型"));
+    assert!(ctl.controls(false).is_empty() && ctl.status_detail(false).is_none());
+    check(&ctl, Phase::Idle, &[Start]);
+    assert!(ctl.apply(Start, track_a).contains("本地转写模型"));
     assert_eq!(ctl.phase(), Phase::Idle);
 
-    // Invalid provider names (blank / BiDi / control) or all-zero digest are rejected
-    assert_eq!(
-        LocalProvider::validated(" \t ", "0.0.1", [1; 32], "MIT"),
-        Err(ErrorCode::InvalidArgument)
-    );
-    assert_eq!(
-        LocalProvider::validated("local.asr\u{202E}", "0.0.1", [1; 32], "MIT"),
-        Err(ErrorCode::InvalidArgument)
-    );
-    assert_eq!(
-        LocalProvider::validated("local.whisper-tiny", "0.0.1", [0; 32], "MIT"),
-        Err(ErrorCode::InvalidArgument)
-    );
+    for (id, seed) in [
+        (" \t ", 1),
+        ("local.asr\u{202E}", 1),
+        ("local.whisper-tiny", 0),
+    ] {
+        let res = LocalProvider::validated(id, "0.0.1", [seed; 32], "MIT");
+        assert_eq!(res, Err(ErrorCode::InvalidArgument));
+    }
 
-    // Explicitly selecting a verified local provider enables Start -> Pause -> Resume -> Complete
     let provider = LocalProvider::validated("local.whisper-tiny", "0.0.1", [9; 32], "MIT").unwrap();
     ctl.select_provider(provider);
     let initial_gen = ctl.current_generation();
-    ctl.apply(Control::Start, track_a);
+    ctl.apply(Start, track_a);
     let run_a = ctl.current_generation();
-    assert_eq!(run_a.track, track_a);
-    assert!(run_a.generation > initial_gen.generation);
-    assert_eq!(ctl.phase(), Phase::Running);
-    assert_eq!(ctl.controls(true), vec![Control::Pause, Control::Cancel]);
+    assert!(run_a.track == track_a && run_a.generation > initial_gen.generation);
+    check(&ctl, Phase::Running, &[Pause, Cancel]);
 
-    // Seek and speed changes on the same audio track keep transcription running
     assert!(ctl.observe_playback_seek_or_speed(track_a));
-    assert_eq!(ctl.current_generation(), run_a);
     ctl.confirm_progress(run_a, track_a, 1500, 1, false)
         .unwrap();
-    ctl.apply(Control::Pause, track_a);
-    assert_eq!(ctl.phase(), Phase::Paused);
-    assert_eq!(
-        ctl.controls(true),
-        vec![Control::Resume, Control::Cancel, Control::ExportSrt]
-    );
-    ctl.apply(Control::Resume, track_a);
+    ctl.apply(Pause, track_a);
+    check(&ctl, Phase::Paused, &[Resume, Cancel, ExportSrt]);
+    ctl.apply(Resume, track_a);
     assert_eq!(ctl.phase(), Phase::Running);
 
-    // Switching audio tracks cancels active transcription cleanly and bumps generation
     assert!(!ctl.observe_playback_seek_or_speed(track_b));
     assert_cancelled(&ctl);
     let after_switch = ctl.current_generation();
-    assert_eq!(after_switch.track, track_b);
-    assert!(after_switch.generation > run_a.generation);
+    assert!(after_switch.track == track_b && after_switch.generation > run_a.generation);
+    assert_stale_cancelled(&mut ctl, run_a, track_b, after_switch);
 
-    // Late progress callback from track_a is rejected with StaleHandle and zero mutation
-    assert_eq!(
-        ctl.confirm_progress(run_a, track_b, 1800, 2, true),
-        Err(ErrorCode::StaleHandle)
-    );
-    assert_cancelled(&ctl);
-    assert_eq!(ctl.current_generation(), after_switch);
-
-    // Restarting on track_b and completing exposes ExportSrt
-    ctl.apply(Control::Start, track_b);
+    ctl.apply(Start, track_b);
     let run_b = ctl.current_generation();
-    assert_eq!(run_b.track, track_b);
-    assert!(run_b.generation > after_switch.generation);
+    assert!(run_b.track == track_b && run_b.generation > after_switch.generation);
     ctl.confirm_progress(run_b, track_b, 2000, 2, true).unwrap();
-    assert_eq!(ctl.phase(), Phase::Completed);
-    assert_eq!(ctl.controls(true), vec![Control::ExportSrt, Control::Start]);
+    check(&ctl, Phase::Completed, &[ExportSrt, Start]);
     assert!(
         ctl.status_detail(true)
             .unwrap()
@@ -621,27 +622,10 @@ fn ordinary_controller_gates_on_explicit_local_provider_survives_seek_and_cancel
 #[test]
 fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_without_mutation() {
     use crate::ui::study::playback::observe_study_transcription_tick;
-    use iris_app::{Action, Receipt, State};
+    use iris_app::{Action, Receipt};
 
-    let track_1 = AudioTrack {
-        ordinal: 1,
-        count: 2,
-        revision: 1,
-    };
-    let track_2 = AudioTrack {
-        ordinal: 2,
-        count: 2,
-        revision: 1,
-    };
-    let mut player = Player::default();
-    let load = player.open("timeline.mkv".into()).unwrap().id();
-    let mut state = State {
-        duration: Some(Duration::from_secs(12)),
-        audio: Some(track_1),
-        ..State::default()
-    };
-    assert!(player.observe(load, state));
-
+    let (track_1, track_2) = (audio_track(1, 2, 1), audio_track(2, 2, 1));
+    let (mut player, load, mut state) = open_player("timeline.mkv", 12, track_1);
     let (mut ctl, gen_1) = start_controller(
         player.state().audio,
         "local.whisper-small",
@@ -653,103 +637,61 @@ fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_wit
     ctl.confirm_progress(gen_1, Some(track_1), 1000, 1, false)
         .unwrap();
 
-    // Real CycleAudio switches ordinal 1 -> 2 and study_tick cancels in-flight transcription.
-    let cycle = player.command(Action::CycleAudio).unwrap();
-    state.audio = Some(track_2);
-    assert!(player.observe(load, state));
-    assert!(observe_study_transcription_tick(
-        &mut ctl,
-        player.state().audio,
-        &[Receipt::Applied(cycle)]
-    ));
-    let cancelled_gen = ctl.current_generation();
+    let cancelled_gen = cycle_audio_to(&mut player, load, &mut state, &mut ctl, track_2);
     assert_cancelled(&ctl);
-    assert_eq!(cancelled_gen.track, Some(track_2));
-    assert!(cancelled_gen.generation > gen_1.generation);
+    assert!(cancelled_gen.track == Some(track_2) && cancelled_gen.generation > gen_1.generation);
 
-    // Late callbacks from old track_1 fail closed with StaleHandle and zero mutation.
     for observed_track in [Some(track_2), Some(track_1)] {
-        assert_eq!(
-            ctl.confirm_progress(gen_1, observed_track, 2000, 2, true),
-            Err(ErrorCode::StaleHandle)
-        );
-        assert_cancelled(&ctl);
-        assert_eq!(ctl.current_generation(), cancelled_gen);
+        assert_stale_cancelled(&mut ctl, gen_1, observed_track, cancelled_gen);
     }
 
-    // Start a fresh run on track_2; late track_1 completion cannot corrupt track_2 progress.
     ctl.apply(Control::Start, player.state().audio);
     let gen_2 = ctl.current_generation();
-    assert_eq!(gen_2.track, Some(track_2));
-    assert!(gen_2.generation > cancelled_gen.generation);
+    assert!(gen_2.track == Some(track_2) && gen_2.generation > cancelled_gen.generation);
     ctl.confirm_progress(gen_2, Some(track_2), 500, 1, false)
         .unwrap();
-    assert_eq!(
-        ctl.confirm_progress(gen_1, Some(track_2), 9999, 99, true),
-        Err(ErrorCode::StaleHandle)
-    );
-    assert_eq!(ctl.phase(), Phase::Running);
-    assert_eq!(ctl.confirmed_pts_ms(), Some(500));
-    assert_eq!(ctl.segments(), 1);
-    assert_eq!(ctl.current_generation(), gen_2);
+    let stale_err = ctl.confirm_progress(gen_1, Some(track_2), 9999, 99, true);
+    assert_eq!(stale_err, Err(ErrorCode::StaleHandle));
+    assert_running(&ctl, gen_2, 500, 1);
 
-    // Cycle back to track_1 (A -> B -> A) and restart: the original gen_1 on the
-    // EXACT same AudioTrack is STILL rejected because generation incremented.
-    let cycle_back = player.command(Action::CycleAudio).unwrap();
-    state.audio = Some(track_1);
-    assert!(player.observe(load, state));
-    assert!(observe_study_transcription_tick(
-        &mut ctl,
-        player.state().audio,
-        &[Receipt::Applied(cycle_back)]
-    ));
+    cycle_audio_to(&mut player, load, &mut state, &mut ctl, track_1);
     ctl.apply(Control::Start, player.state().audio);
     let gen_3 = ctl.current_generation();
-    assert_eq!(gen_3.track, Some(track_1));
-    assert!(gen_3.generation > gen_2.generation);
-    assert_eq!(
-        ctl.confirm_progress(gen_1, Some(track_1), 1500, 2, true),
-        Err(ErrorCode::StaleHandle)
-    );
-    assert_eq!(ctl.phase(), Phase::Running);
-    assert_eq!(ctl.confirmed_pts_ms(), Some(0));
-    assert_eq!(ctl.segments(), 0);
+    assert!(gen_3.track == Some(track_1) && gen_3.generation > gen_2.generation);
+    for (g, trk, pts, seg, done) in [
+        (gen_1, Some(track_1), 1500, 2, true),
+        (gen_3, Some(track_2), 600, 1, false),
+    ] {
+        assert_eq!(
+            ctl.confirm_progress(g, trk, pts, seg, done),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert_running(&ctl, gen_3, 0, 0);
+    }
 
-    // Pre-tick race: live player track already changed before study_tick ran.
-    assert_eq!(
-        ctl.confirm_progress(gen_3, Some(track_2), 600, 1, false),
-        Err(ErrorCode::StaleHandle)
+    ctl.confirm_progress(gen_3, Some(track_1), 400, 1, false)
+        .unwrap();
+    let (c1, c2) = (
+        player.command(Action::CycleAudio).unwrap(),
+        player.command(Action::CycleAudio).unwrap(),
     );
-    assert_eq!(ctl.phase(), Phase::Running);
-    assert_eq!(ctl.confirmed_pts_ms(), Some(0));
-    assert_eq!(ctl.segments(), 0);
-    assert_eq!(ctl.current_generation(), gen_3);
+    assert!(observe_study_transcription_tick(
+        &mut ctl,
+        Some(track_1),
+        &[Receipt::Applied(c1), Receipt::Applied(c2)]
+    ));
+    let round_trip_gen = ctl.current_generation();
+    assert!(round_trip_gen.generation > gen_3.generation);
+    assert_stale_cancelled(&mut ctl, gen_3, Some(track_1), round_trip_gen);
 }
 
 #[test]
 fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_callbacks() {
     use crate::ui::study::playback::observe_study_transcription_tick;
-    use iris_app::{Action, State};
+    use iris_app::Action;
 
-    // Tracks reorder while ordinal=1 and count=3 remain identical (revision 10 -> 11).
-    let order_1 = AudioTrack {
-        ordinal: 1,
-        count: 3,
-        revision: 10,
-    };
-    let order_2 = AudioTrack {
-        ordinal: 1,
-        count: 3,
-        revision: 11,
-    };
-    let mut player = Player::default();
-    let load = player.open("reordered.mkv".into()).unwrap().id();
-    let mut state = State {
-        duration: Some(Duration::from_secs(10)),
-        audio: Some(order_1),
-        ..State::default()
-    };
-    assert!(player.observe(load, state));
+    let (order_1, order_2) = (audio_track(1, 3, 10), audio_track(1, 3, 11));
+    let (mut player, load, mut state) = open_player("reordered.mkv", 10, order_1);
     assert!(player.command(Action::SelectAudio(order_1)).is_some());
 
     let (mut ctl, gen_order_1) = start_controller(
@@ -762,29 +704,19 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
     ctl.confirm_progress(gen_order_1, Some(order_1), 1200, 2, false)
         .unwrap();
 
-    // Backend reports reordered track list: same ordinal (1) and count (3), new revision (11).
     state.audio = Some(order_2);
-    assert!(player.observe(load, state));
-    assert!(player.command(Action::SelectAudio(order_1)).is_none());
+    assert!(player.observe(load, state) && player.command(Action::SelectAudio(order_1)).is_none());
     assert!(observe_study_transcription_tick(
         &mut ctl,
         player.state().audio,
         &[]
     ));
     let cancelled_gen = ctl.current_generation();
-    assert_cancelled(&ctl);
-    assert_eq!(cancelled_gen.track, Some(order_2));
-    assert!(cancelled_gen.generation > gen_order_1.generation);
-
-    // Late callback from old track order fails closed with zero mutation.
-    assert_eq!(
-        ctl.confirm_progress(gen_order_1, Some(order_2), 2400, 4, true),
-        Err(ErrorCode::StaleHandle)
+    assert!(
+        cancelled_gen.track == Some(order_2) && cancelled_gen.generation > gen_order_1.generation
     );
-    assert_cancelled(&ctl);
-    assert_eq!(ctl.current_generation(), cancelled_gen);
+    assert_stale_cancelled(&mut ctl, gen_order_1, Some(order_2), cancelled_gen);
 
-    // Restart under the new order; old-order callback still rejected with zero mutation.
     ctl.apply(Control::Start, Some(order_2));
     let gen_order_2 = ctl.current_generation();
     assert!(gen_order_2.generation > cancelled_gen.generation);
@@ -794,59 +726,31 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
         ctl.confirm_progress(gen_order_1, Some(order_2), 3000, 5, true),
         Err(ErrorCode::StaleHandle)
     );
-    assert_eq!(ctl.phase(), Phase::Running);
-    assert_eq!(ctl.confirmed_pts_ms(), Some(600));
-    assert_eq!(ctl.segments(), 1);
-    assert_eq!(ctl.current_generation(), gen_order_2);
+    assert_running(&ctl, gen_order_2, 600, 1);
 
-    // Protocol-level check: journaled LocalTranscription also rejects track revision reorder
-    // with the exact same logical track name and leaves SQLite rows unchanged.
-    on_worker_fixture(|fixture| {
-        fixture.session("example.study", |host| {
-            grant(host, fixture.plan.access());
-            let mut task = fixture.open(host, Start::Create).unwrap();
-            let before_rows = fixture.rows();
-            let late_block = fixture.process(&mut task, host, 0);
-            let mut reordered_plan = fixture.plan;
-            reordered_plan.track.revision = Id(fixture.plan.track.revision.0 + 1);
-            assert_eq!(
-                task.confirm(host, reordered_plan, late_block),
-                Err(ErrorCode::StaleHandle)
-            );
-            assert_eq!(fixture.rows(), before_rows);
-        });
+    on_study_session(|fixture, host| {
+        grant(host, fixture.plan.access());
+        let mut task = fixture.open(host, false).unwrap();
+        let (before_rows, late_block) = (fixture.rows(), fixture.process(&mut task, host, 0));
+        let mut reordered_plan = fixture.plan;
+        reordered_plan.track.revision = Id(fixture.plan.track.revision.0 + 1);
+        assert_eq!(
+            task.confirm(host, reordered_plan, late_block),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert_eq!(fixture.rows(), before_rows);
     });
 }
 
 #[test]
 fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regressed_results() {
     use crate::ui::study::playback::observe_study_transcription_tick;
-    use iris_app::{Action, Receipt, State};
+    use iris_app::{Action, Receipt};
     use iris_media::SubtitleTrack;
 
-    // Independent expected schedule for markers.wav (zero_pts = 1500, 1/1000s, 2000ms):
-    // Pulse 1 at sample 4_000 / 16 kHz = 250ms..300ms; Pulse 2 at 1500ms..1550ms.
-    let expected_intervals: [(u64, u64, &str); 2] = [(250, 300, "脉冲 1"), (1500, 1550, "脉冲 2")];
-
-    let track_a = AudioTrack {
-        ordinal: 1,
-        count: 2,
-        revision: 42,
-    };
-    let track_b = AudioTrack {
-        ordinal: 2,
-        count: 2,
-        revision: 42,
-    };
-    let mut player = Player::default();
-    let load = player.open("markers.wav".into()).unwrap().id();
-    let mut state = State {
-        duration: Some(Duration::from_secs(2)),
-        audio: Some(track_a),
-        ..State::default()
-    };
-    assert!(player.observe(load, state));
-
+    let expected_intervals = [(250_u64, 300_u64, "脉冲 1"), (1500, 1550, "脉冲 2")];
+    let (track_a, track_b) = (audio_track(1, 2, 42), audio_track(2, 2, 42));
+    let (mut player, load, mut state) = open_player("markers.wav", 2, track_a);
     let (mut ctl, active_gen) = start_controller(
         player.state().audio,
         "local.pulse-verifier",
@@ -857,7 +761,6 @@ fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regre
     ctl.confirm_progress(active_gen, Some(track_a), 1000, 1, false)
         .unwrap();
 
-    // Seek and playback speed changes on the SAME audio track never bump generation or cancel.
     for (action, pos_ms, speed) in [
         (Action::Seek(Duration::from_millis(1800)), 1800, 100),
         (Action::SpeedPercent(150), 1800, 150),
@@ -866,95 +769,76 @@ fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regre
         (Action::SpeedPercent(200), 250, 200),
     ] {
         let cmd = player.command(action).unwrap();
-        state.position = Duration::from_millis(pos_ms);
-        state.speed_percent = speed;
+        (state.position, state.speed_percent) = (Duration::from_millis(pos_ms), speed);
         assert!(player.observe(load, state));
         assert!(!observe_study_transcription_tick(
             &mut ctl,
             player.state().audio,
             &[Receipt::Applied(cmd)]
         ));
-        assert_eq!(ctl.phase(), Phase::Running);
-        assert_eq!(ctl.current_generation(), active_gen);
-        assert_eq!(ctl.confirmed_pts_ms(), Some(1000));
-        assert_eq!(ctl.segments(), 1);
+        assert_running(&ctl, active_gen, 1000, 1);
     }
 
-    // Negative PTS, regressed PTS, and regressed segment count all fail closed with zero mutation.
-    assert_eq!(
-        ctl.confirm_progress(active_gen, Some(track_a), -1, 1, false),
-        Err(ErrorCode::RangeInvalid)
-    );
-    assert_eq!(
-        ctl.confirm_progress(active_gen, Some(track_a), 999, 1, false),
-        Err(ErrorCode::StaleHandle)
-    );
-    assert_eq!(
-        ctl.confirm_progress(active_gen, Some(track_a), 1500, 0, false),
-        Err(ErrorCode::StaleHandle)
-    );
-    assert_eq!(ctl.confirmed_pts_ms(), Some(1000));
-    assert_eq!(ctl.segments(), 1);
-    assert_eq!(ctl.phase(), Phase::Running);
+    for (pts, segs, err) in [
+        (-1, 1, ErrorCode::RangeInvalid),
+        (999, 1, ErrorCode::StaleHandle),
+        (1500, 0, ErrorCode::StaleHandle),
+    ] {
+        assert_eq!(
+            ctl.confirm_progress(active_gen, Some(track_a), pts, segs, false),
+            Err(err)
+        );
+    }
+    assert_running(&ctl, active_gen, 1000, 1);
 
-    // Late callback while Paused fails closed with zero mutation; Resume lets valid progress finish.
     ctl.apply(Control::Pause, Some(track_a));
     assert_eq!(
         ctl.confirm_progress(active_gen, Some(track_a), 1500, 2, false),
         Err(ErrorCode::StaleHandle)
     );
-    assert_eq!(ctl.phase(), Phase::Paused);
-    assert_eq!(ctl.confirmed_pts_ms(), Some(1000));
-    assert_eq!(ctl.segments(), 1);
+    assert_eq!(
+        (ctl.phase, ctl.confirmed_pts_ms, ctl.segments),
+        (Phase::Paused, Some(1000), 1)
+    );
     ctl.apply(Control::Resume, Some(track_a));
     ctl.confirm_progress(active_gen, Some(track_a), 2000, 2, true)
         .unwrap();
     assert_eq!(ctl.phase(), Phase::Completed);
-    // Callback after Completed also fails closed with zero mutation.
     assert_eq!(
         ctl.confirm_progress(active_gen, Some(track_a), 2000, 3, true),
         Err(ErrorCode::StaleHandle)
     );
-    assert_eq!(ctl.segments(), 2);
+    assert_eq!(ctl.segments, 2);
 
-    // Track switch after Completed clears stale completion and bumps generation.
     assert!(!ctl.reset_on_track_change(Some(track_b)));
     assert_cancelled(&ctl);
     assert_eq!(ctl.controls(true), vec![Control::Start]);
     assert!(ctl.current_generation().generation > active_gen.generation);
 
-    // End-to-end SRT export & SubtitleTrack cue interval comparison against independent schedule.
-    on_worker_fixture(move |fixture| {
-        fixture.session("example.study", |host| {
-            grant(host, fixture.plan.access());
-            let mut task = fixture.open(host, Start::Create).unwrap();
-            let mut plan = fixture.plan;
-            for second in 0..2 {
-                let block = fixture.process(&mut task, host, second);
-                // Simulate seek generation advancing mid-transcription.
-                plan.track.scene.generation.seek.0 += 1;
-                task.confirm(host, plan, block).unwrap();
+    on_study_session(move |fixture, host| {
+        let (task, plan) = fixture.confirm_pulses(host, true);
+        let out_path = fixture.root.join("intervals.srt");
+        let sel = choose_export(host, &out_path, plan);
+        let mut export = task.export(host, plan, sel).unwrap();
+        while !export.advance(host, plan, 256).unwrap() {}
+        export.publish(host, plan).unwrap();
+        let parsed = SubtitleTrack::parse("srt", &fs::read_to_string(&out_path).unwrap()).unwrap();
+        let cues: Vec<_> = parsed.subrip_cues().unwrap().collect();
+        assert_eq!(cues.len(), expected_intervals.len());
+        for (i, (s, e, label)) in expected_intervals.into_iter().enumerate() {
+            assert_eq!(
+                (&cues[i].0, cues[i].1.as_ref()),
+                (&((s as i64)..(e as i64)), label)
+            );
+            for (t, want) in [
+                (s as i64 - 1, None),
+                (s as i64, Some(i)),
+                (e as i64 - 1, Some(i)),
+                (e as i64, None),
+            ] {
+                assert_eq!(parsed.visible_subrip_cue(t), want);
             }
-            let out_path = fixture.root.join("intervals.srt");
-            let selected = NewFile::selected(&out_path).unwrap();
-            grant(host, output_access(&selected, plan));
-            let mut export = task.export(host, plan, selected).unwrap();
-            while !export.advance(host, plan, 256).unwrap() {}
-            export.publish(host, plan).unwrap();
-            let srt_text = fs::read_to_string(&out_path).unwrap();
-            let parsed = SubtitleTrack::parse("srt", &srt_text).unwrap();
-            let cues: Vec<_> = parsed.subrip_cues().unwrap().collect();
-            assert_eq!(cues.len(), expected_intervals.len());
-            for (index, (start_ms, end_ms, label)) in expected_intervals.into_iter().enumerate() {
-                assert_eq!(cues[index].0, (start_ms as i64)..(end_ms as i64));
-                assert_eq!(cues[index].1.as_ref(), label);
-                // Exact half-open boundary checks independent of playback speed.
-                assert_eq!(parsed.visible_subrip_cue(start_ms as i64 - 1), None);
-                assert_eq!(parsed.visible_subrip_cue(start_ms as i64), Some(index));
-                assert_eq!(parsed.visible_subrip_cue(end_ms as i64 - 1), Some(index));
-                assert_eq!(parsed.visible_subrip_cue(end_ms as i64), None);
-            }
-        });
+        }
     });
 }
 
@@ -971,121 +855,95 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
     };
     use iris_base::rt::CancelToken;
 
-    // Exercise both: (false) music playing -> attachment auto-pauses & resumes on return;
-    // (true) user manually paused music BEFORE opening attachment -> return keeps music paused.
+    let open_grant = |id: ResourceId, bytes: &'static [u8], owner: Option<&CancelToken>| {
+        let src = ReadSource::from_bytes(id, bytes.into()).no_store();
+        if let Some(tok) = owner {
+            src.revoke_with(tok).unwrap();
+        }
+        src.grant(
+            ReadPurpose::Open,
+            0..bytes.len() as u64,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let toggle_music = |music: &mut Player, id, st: &mut State, paused| {
+        let cmd = music.command(Action::Toggle).unwrap();
+        st.paused = paused;
+        assert!(music.observe(id, *st));
+        cmd
+    };
+
     for manually_paused_before_attachment in [false, true] {
-        // 1. Background music queue playing in Window 1 (zero WebView dependency).
         let mut targets = TransportTargets::default();
         let batch =
-            LocalBatch::route(["bgm-1.wav", "bgm-2.wav"].map(|path| LocalInput::File(path.into())));
+            LocalBatch::route(["bgm-1.wav", "bgm-2.wav"].map(|p| LocalInput::File(p.into())));
         let mut music = Player::default();
         let music_id = music.open_batch(&batch, 0).unwrap().id();
+        let assert_music_playing = |t: &TransportTargets| {
+            assert_eq!(
+                (t.target(), t.playing_target()),
+                (Some(music_id), Some(music_id))
+            );
+        };
         targets.selected(music_id);
         let mut music_state = State {
             position: Duration::from_secs(42),
             duration: Some(Duration::from_secs(180)),
-            audio: Some(AudioTrack {
-                ordinal: 1,
-                count: 2,
-                revision: 1,
-            }),
+            audio: Some(audio_track(1, 2, 1)),
             ..State::default()
         };
         assert!(music.observe(music_id, music_state));
         targets.observe(music_id, music.phase(), &[]);
-        assert_eq!(targets.target(), Some(music_id));
-        assert_eq!(targets.playing_target(), Some(music_id));
+        assert_music_playing(&targets);
 
-        // 2. Window 2 reads a document (PDF) — media key stays strictly on background music.
         let doc_batch = LocalBatch::route([LocalInput::File("handbook.pdf".into())]);
-        assert_eq!(doc_batch.items()[0].intent(), OpenIntent::Document);
-        assert_eq!(doc_batch.start_row(), None);
-        let pdf_source = ReadSource::from_bytes(
-            ResourceId {
-                profile: 1,
-                account: 0,
-                source: 2,
-                object: 9,
-                revision: 1,
-                representation: 0,
-            },
-            b"%PDF-1.7\n%v10-joint\n".as_slice().into(),
-        )
-        .no_store();
-        let pdf_grant = pdf_source
-            .grant(
-                ReadPurpose::Open,
-                0..20,
-                Instant::now() + Duration::from_secs(60),
-            )
-            .unwrap();
-        let mut doc_view = DocumentView::open(pdf_grant).unwrap();
-        let _page_req = doc_view.request(PageTarget::First).unwrap();
-        assert_eq!(targets.target(), Some(music_id));
-        assert_eq!(targets.playing_target(), Some(music_id));
-
-        // 3. Multi-track switch & track reorder on active media cancels local transcription
-        //    and rejects late stale callbacks with zero state mutation.
-        let mut ctl = Controller::new(music.state().audio);
-        ctl.select_provider(
-            LocalProvider::validated("local.whisper-v10", "0.0.1", [8; 32], "MIT").unwrap(),
+        assert_eq!(
+            (doc_batch.items()[0].intent(), doc_batch.start_row()),
+            (OpenIntent::Document, None)
         );
-        ctl.apply(Control::Start, music.state().audio);
-        let gen_track1 = ctl.current_generation();
+        let pdf_res = ResourceId {
+            profile: 1,
+            account: 0,
+            source: 2,
+            object: 9,
+            revision: 1,
+            representation: 0,
+        };
+        let pdf_grant = open_grant(pdf_res, b"%PDF-1.7\n%v10-joint\n", None);
+        let _page_req = DocumentView::open(pdf_grant)
+            .unwrap()
+            .request(PageTarget::First)
+            .unwrap();
+        assert_music_playing(&targets);
+
+        let (mut ctl, gen_track1) =
+            start_controller(music.state().audio, "local.whisper-v10", "0.0.1", 8, "MIT");
         ctl.confirm_progress(gen_track1, music.state().audio, 1000, 1, false)
             .unwrap();
 
-        let cycle = music.command(Action::CycleAudio).unwrap();
-        music_state.audio = Some(AudioTrack {
-            ordinal: 2,
-            count: 2,
-            revision: 1,
-        });
-        assert!(music.observe(music_id, music_state));
-        assert!(observe_study_transcription_tick(
-            &mut ctl,
-            music.state().audio,
-            &[Receipt::Applied(cycle)]
-        ));
-        assert_eq!(ctl.phase(), Phase::Cancelled);
-        assert_eq!(
-            ctl.confirm_progress(gen_track1, music.state().audio, 2000, 2, true),
-            Err(ErrorCode::StaleHandle)
-        );
-        assert_eq!(ctl.phase(), Phase::Cancelled);
-        assert_eq!(ctl.confirmed_pts_ms(), None);
+        let next_t2 = audio_track(2, 2, 1);
+        let cancelled_1 = cycle_audio_to(&mut music, music_id, &mut music_state, &mut ctl, next_t2);
+        assert_stale_cancelled(&mut ctl, gen_track1, music.state().audio, cancelled_1);
 
-        // Restart on track 2, then reorder track list keeping ordinal=2 (revision 1 -> 2).
         ctl.apply(Control::Start, music.state().audio);
         let gen_track2 = ctl.current_generation();
         ctl.confirm_progress(gen_track2, music.state().audio, 750, 1, false)
             .unwrap();
-        music_state.audio = Some(AudioTrack {
-            ordinal: 2,
-            count: 2,
-            revision: 2,
-        });
+        music_state.audio = Some(audio_track(2, 2, 2));
         assert!(music.observe(music_id, music_state));
         assert!(observe_study_transcription_tick(
             &mut ctl,
             music.state().audio,
             &[]
         ));
-        assert_eq!(ctl.phase(), Phase::Cancelled);
-        assert_eq!(
-            ctl.confirm_progress(gen_track2, music.state().audio, 1500, 2, true),
-            Err(ErrorCode::StaleHandle)
-        );
-        assert_eq!(ctl.confirmed_pts_ms(), None);
-        assert_eq!(ctl.segments(), 0);
+        let cancelled_2 = ctl.current_generation();
+        assert_stale_cancelled(&mut ctl, gen_track2, music.state().audio, cancelled_2);
 
-        // 4. Native synthetic feed opens offline (zero WebView), selects a repost row and
-        //    attachment B, then prepends/reorders/swaps while preserving stable locator.
         let mut feed = Feed::new(1, 7);
         let mut views = [View::new(&feed), View::new(&feed)];
         let repost = feed.rows()[7];
-        assert_eq!(repost.occurrence, 8);
-        assert_eq!(repost.post, feed.rows()[0].post);
+        assert_eq!((repost.occurrence, repost.post), (8, feed.rows()[0].post));
         views[1].select(repost);
         views[1].next_attachment(&feed);
         views[1].remember_top(&feed, 7, 16.);
@@ -1095,50 +953,37 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
         for edit in [Edit::Prepend, Edit::Reverse, Edit::SwapAttachments] {
             feed.edit(feed.version(), edit, &mut views).unwrap();
         }
-        let expected_index = feed.index(repost.occurrence).unwrap();
+        let expected_idx = feed.index(repost.occurrence).unwrap();
         assert_eq!(
             views[1].locator(&feed).unwrap().attachment,
             selected.attachment
         );
-        assert_eq!(views[1].top(&feed), Some((expected_index, 16.)));
-        assert_eq!(views[1].restore(&feed), Ok(expected_index));
-        // Browsing and reordering never steal media-key ownership from background music.
+        assert_eq!(
+            (views[1].top(&feed), views[1].restore(&feed)),
+            (Some((expected_idx, 16.)), Ok(expected_idx))
+        );
         assert_eq!(targets.target(), Some(music_id));
 
-        // 5. Optional manual pause of background music BEFORE playing the feed attachment.
         let auto_pause = if manually_paused_before_attachment {
-            let manual = music.command(Action::Toggle).unwrap();
+            let manual = toggle_music(&mut music, music_id, &mut music_state, true);
             targets.submitted(manual);
-            music_state.paused = true;
-            assert!(music.observe(music_id, music_state));
             targets.observe(music_id, music.phase(), &[Receipt::Applied(manual)]);
             assert_eq!(targets.playing_target(), None);
             None
         } else {
-            let pause = music.command(Action::Toggle).unwrap();
+            let pause = toggle_music(&mut music, music_id, &mut music_state, true);
             assert!(targets.interrupt(pause));
-            music_state.paused = true;
-            assert!(music.observe(music_id, music_state));
             targets.observe(music_id, music.phase(), &[Receipt::Applied(pause)]);
             assert_eq!(targets.pause_state(pause), PauseState::Confirmed);
             Some(pause)
         };
 
-        // 6. Play bounded offline feed audio attachment; mutate feed mid-playback; return.
         let clip_owner = CancelToken::new();
-        let clip_source = ReadSource::from_bytes(
+        let clip_grant = open_grant(
             selected.attachment,
-            b"RIFF\x24\0\0\0WAVEfmt ".as_slice().into(),
-        )
-        .no_store();
-        clip_source.revoke_with(&clip_owner).unwrap();
-        let clip_grant = clip_source
-            .grant(
-                ReadPurpose::Open,
-                0..16,
-                Instant::now() + Duration::from_secs(30),
-            )
-            .unwrap();
+            b"RIFF\x24\0\0\0WAVEfmt ",
+            Some(&clip_owner),
+        );
         assert!(!clip_grant.cacheable());
         let mut clip = Player::default();
         let clip_id = clip.open("pulse-v10.wav".into()).unwrap().id();
@@ -1150,44 +995,37 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
         feed.edit(feed.version(), Edit::Prepend, &mut views)
             .unwrap();
         views[1].select(feed.rows()[0]);
-        assert_eq!(
-            views[1].back(&feed, selected, &origin),
-            Ok(feed.index(repost.occurrence).unwrap())
-        );
+        let back_idx = feed.index(repost.occurrence).unwrap();
+        assert_eq!(views[1].back(&feed, selected, &origin), Ok(back_idx));
         assert_eq!(
             views[1].locator(&feed).unwrap().attachment,
             selected.attachment
         );
-        assert_eq!(
-            views[1].top(&feed),
-            Some((feed.index(repost.occurrence).unwrap(), 16.))
-        );
+        assert_eq!(views[1].top(&feed), Some((back_idx, 16.)));
 
-        // Return closes attachment, revokes its temporary grant, and resumes ONLY auto-paused music.
         clip_owner.cancel();
-        assert!(clip_grant.check().is_err());
-        assert!(clip.close());
+        assert!(clip_grant.check().is_err() && clip.close());
         targets.retire(clip_id);
 
         if let Some(pause) = auto_pause {
             assert!(targets.resume(pause));
-            let restore = music.command(Action::Toggle).unwrap();
+            let restore = toggle_music(&mut music, music_id, &mut music_state, false);
             targets.resuming(restore);
-            music_state.paused = false;
-            assert!(music.observe(music_id, music_state));
             targets.observe(music_id, music.phase(), &[Receipt::Applied(restore)]);
             assert_eq!(music.phase(), PlayerPhase::Playing);
-            assert_eq!(targets.target(), Some(music_id));
-            assert_eq!(targets.playing_target(), Some(music_id));
+            assert_music_playing(&targets);
         } else {
-            assert_eq!(music.phase(), PlayerPhase::Paused);
-            assert_eq!(targets.playing_target(), None);
+            assert_eq!(
+                (music.phase(), targets.playing_target()),
+                (PlayerPhase::Paused, None)
+            );
         }
 
-        // Background music queue, position, and cancelled transcription remain intact.
         assert_eq!(music.state().position, Duration::from_secs(42));
-        assert_eq!(music.queue_row(), Some(0));
-        assert_eq!(ctl.phase(), Phase::Cancelled);
+        assert_eq!(
+            (music.queue_row(), ctl.phase()),
+            (Some(0), Phase::Cancelled)
+        );
         let Some(QueueAction::Open(next)) = music.step_queue(QueueStep::Next) else {
             panic!("background music queue was replaced");
         };
@@ -1195,84 +1033,14 @@ fn v10_joint_music_document_track_switch_feed_locator_attachment_and_zero_webvie
     }
 }
 
-#[test]
-fn unapproved_cloud_translation_is_refused_with_zero_egress_and_unknown_note_append_dedups() {
+fn verify_minutes_dedup(fixture: &Fixture, host: &mut Host<'_>, access: Access) {
     use iris_plugin_host::highlights::{AppendTarget, DeliveryOutcome, delivery::Deliveries};
-
-    // 1. Unapproved cloud translation sends ZERO outbound bytes
-    let subtitle = b"1\n00:00:00,250 --> 00:00:00,300\nhello\n\n";
-    let mut egress_bytes = 0_u64;
-    assert_eq!(
-        request_cloud_translation(
-            None,
-            "https://api.example.invalid/translate",
-            subtitle,
-            &mut egress_bytes
-        ),
-        Err(ErrorCode::Denied)
-    );
-    assert_eq!(egress_bytes, 0);
-
-    // Partial capability or unacknowledged paid-service cost also sends ZERO bytes
-    let incomplete = CloudTranslationApproval {
-        recipient: "https://api.example.invalid/translate".into(),
-        bytes: subtitle.len(),
-        paid_service_acknowledged: false,
-        capabilities: vec![Capability::SubtitleTranslate, Capability::NetHttp],
-    };
-    assert_eq!(
-        request_cloud_translation(
-            Some(&incomplete),
-            "https://api.example.invalid/translate",
-            subtitle,
-            &mut egress_bytes
-        ),
-        Err(ErrorCode::Denied)
-    );
-    assert_eq!(egress_bytes, 0);
-
-    // 2. Unknown note-append delivery outcome prevents duplicate retry via Deliveries
-    let fixture = Fixture::new();
-    let mut manifest: serde_json::Value = serde_json::from_slice(STUDY).unwrap();
-    manifest["id"] = "example.minutes".into();
-    manifest["dependencies"] = serde_json::json!([{
-        "id": "iris.notes",
-        "min_version": "0.1.8",
-        "feature": "Save minutes",
-        "contract": { "id": "notes.append", "version": 1 }
-    }]);
-    let mut index = ManifestIndex::default();
-    let registration = index
-        .register(&serde_json::to_vec(&manifest).unwrap())
-        .unwrap();
-    let generation = fixture.plan.track.scene.generation;
-    let scope = Scope::normal(
-        fixture.target.media.profile.0,
-        11,
-        generation.context.0,
-        generation.media.0,
-    );
-    let access = Access::local(
-        Capability::UiDockPanel,
-        Requester::User,
-        generation.media.0,
-        1,
-    );
-    let mut session = Session::enabled(registration.clone(), scope);
+    host.access = access;
     let expires = Instant::now() + Duration::from_secs(60);
-    session
-        .grant(&index, Requester::User, access, expires)
+    host.session
+        .grant(host.index, Requester::User, access, expires)
         .unwrap();
-    let binding = session.bind(&index, access).unwrap();
-    let mut host = Host {
-        index: &index,
-        registration: &registration,
-        instance: 1,
-        session: &mut session,
-        scope,
-        access,
-        source: None,
-    };
+    let binding = host.session.bind(host.index, access).unwrap();
     let target = AppendTarget {
         profile: fixture.target.media.profile,
         session: fixture.target.session,
@@ -1283,40 +1051,57 @@ fn unapproved_cloud_translation_is_refused_with_zero_egress_and_unknown_note_app
         media: None,
     };
     let mut deliveries = Deliveries::default();
-    let event = Invocation::begin(&mut host, &binding, expires).unwrap();
+    let ev = Invocation::begin(host, &binding, expires).unwrap();
     let review = deliveries
-        .review_minutes(&host, event, target, "转写纪要 1".into())
+        .review_minutes(host, ev, target, "转写纪要 1".into())
         .unwrap();
-    let mut writes = 0_usize;
+    let (mut writes, scene) = (0_usize, Some(fixture.plan.track.scene));
     let receipt = deliveries
-        .confirm_note(
-            review.id,
-            &mut host,
-            Some(target),
-            Some(fixture.plan.track.scene),
-            |_, _| {
-                writes += 1;
-                DeliveryOutcome::Unknown
-            },
-        )
+        .confirm_note(review.id, host, Some(target), scene, |_, _| {
+            writes += 1;
+            DeliveryOutcome::Unknown
+        })
         .unwrap();
-    assert_eq!(receipt.outcome, DeliveryOutcome::Unknown);
-    assert_eq!(writes, 1);
-    // Re-confirming the exact same review ID after Unknown outcome is refused (0 duplicate writes!)
-    assert!(
-        deliveries
-            .confirm_note(
-                review.id,
-                &mut host,
-                Some(target),
-                Some(fixture.plan.track.scene),
-                |_, _| {
-                    writes += 1;
-                    DeliveryOutcome::Completed
-                }
-            )
-            .is_err()
+    assert!(receipt.outcome == DeliveryOutcome::Unknown && writes == 1);
+    let dup = deliveries.confirm_note(review.id, host, Some(target), scene, |_, _| {
+        writes += 1;
+        DeliveryOutcome::Completed
+    });
+    assert!(dup.is_err() && writes == 1);
+}
+
+#[test]
+fn unapproved_cloud_translation_is_refused_with_zero_egress_and_unknown_note_append_dedups() {
+    let (url, subtitle) = (
+        "https://api.example.invalid/translate",
+        b"1\n00:00:00,250 --> 00:00:00,300\nhello\n\n".as_slice(),
     );
-    assert_eq!(writes, 1);
-    fixture.worker.shutdown().unwrap();
+    let mut egress_bytes = 0_u64;
+    let incomplete = CloudTranslationApproval {
+        recipient: url.into(),
+        bytes: subtitle.len(),
+        paid_service_acknowledged: false,
+        capabilities: vec![Capability::SubtitleTranslate, Capability::NetHttp],
+    };
+    for approval in [None, Some(&incomplete)] {
+        assert_eq!(
+            request_cloud_translation(approval, url, subtitle, &mut egress_bytes),
+            Err(ErrorCode::Denied)
+        );
+        assert_eq!(egress_bytes, 0);
+    }
+
+    on_worker_fixture(|fixture| {
+        let g = fixture.plan.track.scene.generation;
+        let access = Access::local(Capability::UiDockPanel, Requester::User, g.media.0, 1);
+        let add_dep = |m: &mut serde_json::Value| {
+            m["dependencies"] = serde_json::json!([{
+                "id": "iris.notes", "min_version": "0.1.8", "feature": "Save minutes",
+                "contract": { "id": "notes.append", "version": 1 }
+            }]);
+        };
+        fixture.session_with("example.minutes", add_dep, |h| {
+            verify_minutes_dedup(fixture, h, access);
+        });
+    });
 }

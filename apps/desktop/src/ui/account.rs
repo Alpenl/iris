@@ -99,70 +99,65 @@ pub(in crate::ui) fn local_status(mode: Mode, diagnostics: &Diagnostics) -> Opti
 }
 
 fn state(status: Status, english: bool) -> &'static str {
-    match (status, english) {
-        (Status::Unavailable, false) => "未启用",
-        (Status::Off, false) => "已关闭",
-        (Status::On, false) => "已开启",
-        (Status::Unavailable, true) => "unavailable",
-        (Status::Off, true) => "off",
-        (Status::On, true) => "on",
-    }
+    let (zh, en) = match status {
+        Status::Unavailable => ("未启用", "unavailable"),
+        Status::Off => ("已关闭", "off"),
+        Status::On => ("已开启", "on"),
+    };
+    if english { en } else { zh }
 }
 
 /// This read-only view never requests an export ticket or enables a service.
 pub(in crate::ui) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics) -> String {
-    let guest = match (mode, english) {
-        (Mode::Normal, false) => {
-            "访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。"
-        }
-        (Mode::Normal, true) => {
-            "Guests can open local files. Google and GitHub sign-in, private repository access and sync are unavailable. Check Plugin center for permissions. WebDAV is anonymous and read-only after confirmation."
-        }
-        (Mode::Safe, false) => "安全模式下账号和同步已停用。你仍可打开本地文件。",
-        (Mode::Safe, true) => {
-            "Accounts and sync are disabled in safe mode. You can still open local files."
-        }
-        (Mode::Private, false) => {
-            "隐私窗口不使用普通窗口的账号，也不会同步活动。你可以打开本地文件。"
-        }
-        (Mode::Private, true) => {
-            "This private window does not use your regular account or sync activity. You can open local files."
-        }
+    let pick = |(zh, en): (&'static str, &'static str)| if english { en } else { zh };
+    let guest = pick(match mode {
+        Mode::Normal => (
+            "访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。",
+            "Guests can open local files. Google and GitHub sign-in, private repository access and sync are unavailable. Check Plugin center for permissions. WebDAV is anonymous and read-only after confirmation.",
+        ),
+        Mode::Safe => (
+            "安全模式下账号和同步已停用。你仍可打开本地文件。",
+            "Accounts and sync are disabled in safe mode. You can still open local files.",
+        ),
+        Mode::Private => (
+            "隐私窗口不使用普通窗口的账号，也不会同步活动。你可以打开本地文件。",
+            "This private window does not use your regular account or sync activity. You can open local files.",
+        ),
         #[cfg(feature = "devtools")]
-        (Mode::Probe, false) => "诊断窗口已停用账号和同步。",
-        #[cfg(feature = "devtools")]
-        (Mode::Probe, true) => "Accounts and sync are disabled in the diagnostic window.",
-    };
+        Mode::Probe => (
+            "诊断窗口已停用账号和同步。",
+            "Accounts and sync are disabled in the diagnostic window.",
+        ),
+    });
     let local = local_status(mode, diagnostics);
     let channel = |kind| {
-        let status = if mode == Mode::Normal && local.is_some() {
+        let s = if mode == Mode::Normal && local.is_some() {
             diagnostics.status(kind)
         } else {
             Status::Unavailable
         };
-        state(status, english)
+        state(s, english)
     };
-    let usage = channel(Channel::Usage);
-    let errors = channel(Channel::Errors);
-    let summary = match (local, english) {
-        (Some(LocalStatus { recording, count }), false) => {
-            let state = if recording { "记录中" } else { "已暂停" };
-            format!("本机诊断{state}，本窗口错误计数 {count}。")
-        }
-        (Some(LocalStatus { recording, count }), true) => {
-            let state = if recording { "on" } else { "paused" };
-            let unit = if count == 1 { "error" } else { "errors" };
-            format!("Local diagnostics {state}. {count} {unit} in this window.")
-        }
-        (None, false) => "本机诊断不记录。".into(),
-        (None, true) => "Local diagnostics disabled.".into(),
+    let (usage, errors) = (channel(Channel::Usage), channel(Channel::Errors));
+    let summary = match local {
+        Some(LocalStatus { recording, count }) if english => format!(
+            "Local diagnostics {}. {count} {} in this window.",
+            if recording { "on" } else { "paused" },
+            if count == 1 { "error" } else { "errors" }
+        ),
+        Some(LocalStatus { recording, count }) => format!(
+            "本机诊断{}，本窗口错误计数 {count}。",
+            if recording { "记录中" } else { "已暂停" }
+        ),
+        None => pick(("本机诊断不记录。", "Local diagnostics disabled.")).into(),
     };
-    let clear = match (local, english) {
-        (Some(LocalStatus { count: 1.., .. }), false) => "离线反馈 → 本机诊断 → 清空错误计数。",
-        (Some(LocalStatus { count: 1.., .. }), true) => {
-            " Go to Offline feedback → Local diagnostics → Clear error counts."
-        }
-        _ => "",
+    let clear = if local.is_some_and(|s| s.count > 0) {
+        pick((
+            "离线反馈 → 本机诊断 → 清空错误计数。",
+            " Go to Offline feedback → Local diagnostics → Clear error counts.",
+        ))
+    } else {
+        ""
     };
     if english {
         format!(
@@ -170,6 +165,56 @@ pub(in crate::ui) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics
         )
     } else {
         format!("{guest}\n使用统计{usage}。自动错误摘要{errors}。\n{summary}{clear}")
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(in crate::ui::account) struct TestVault(
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+);
+
+#[cfg(all(test, feature = "devtools"))]
+impl TestVault {
+    pub(in crate::ui::account) fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+    pub(in crate::ui::account) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+impl CredentialVault for TestVault {
+    fn store(&self, slot: Slot, secret: &[u8]) -> Result<(), VaultError> {
+        use crate::platform::credentials::{encode_envelope, slot_key};
+        let encoded = encode_envelope(slot.credential, secret)?;
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slot_key(slot), encoded);
+        Ok(())
+    }
+    fn load(&self, slot: Slot) -> Result<Option<(iris_app::account::Id, Vec<u8>)>, VaultError> {
+        use crate::platform::credentials::{decode_envelope, slot_key};
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot_key(slot))
+            .map(|bytes| decode_envelope(bytes))
+            .transpose()
+    }
+    fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
+        use crate::platform::credentials::{decode_envelope, slot_key};
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = slot_key(slot);
+        let Some(raw) = map.get(&key) else {
+            return Ok(false);
+        };
+        if decode_envelope(raw)?.0 != slot.credential {
+            return Err(VaultError::ChangedOrUnreadable);
+        }
+        Ok(map.remove(&key).is_some())
     }
 }
 
@@ -319,10 +364,9 @@ mod tests {
 
     #[test]
     fn vault_adapter_persists_protects_stale_cleanup_and_falls_back_cleanly() {
-        use crate::platform::credentials::{decode_envelope, encode_envelope, slot_key};
         use iris_app::account::{Action, Granted, Id, Identity, Local, Methods, Provider, Space};
         use iris_data::ProfileMode;
-        use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+        use std::time::Duration;
 
         let id = |v: u64| Id::new(v).unwrap();
         let loc = Local {
@@ -341,69 +385,37 @@ mod tests {
             repository: id(11),
         };
 
-        #[derive(Default)]
-        struct MemVault(Mutex<BTreeMap<String, Vec<u8>>>);
-        impl CredentialVault for MemVault {
-            fn store(&self, slot: Slot, secret: &[u8]) -> Result<(), VaultError> {
-                let encoded = encode_envelope(slot.credential, secret)?;
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(slot_key(slot), encoded);
-                Ok(())
-            }
-            fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&slot_key(slot))
-                    .map(|bytes| decode_envelope(bytes))
-                    .transpose()
-            }
-            fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
-                let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                let key = slot_key(slot);
-                let Some(raw) = map.get(&key) else {
-                    return Ok(false);
-                };
-                let (stored, _) = decode_envelope(raw)?;
-                if stored != slot.credential {
-                    return Err(VaultError::ChangedOrUnreadable);
-                }
-                Ok(map.remove(&key).is_some())
-            }
-        }
-
         let now = Instant::now();
-        let adapter = VaultAdapter::new(MemVault::default());
+        let adapter = VaultAdapter::new(TestVault::default());
         let mut account = Account::for_profile(ProfileMode::Normal, loc, id(1), Some(id(5)));
+        let login_google = |acc: &mut Account, cred: u64, secret: &[u8]| {
+            let req = acc
+                .begin(
+                    Action::Login(Provider::Google),
+                    now,
+                    now + Duration::from_secs(60),
+                )
+                .unwrap();
+            acc.accept_callback(&req, Provider::Google, now).unwrap();
+            let resp = acc
+                .exchange(&req, now, |_| {
+                    Ok(Reply {
+                        device: loc.device,
+                        expires_at: now + Duration::from_secs(300),
+                        grant: Granted::Iris(Identity {
+                            space,
+                            methods: Methods::Only(Provider::Google),
+                        }),
+                        credential: id(cred),
+                    })
+                })
+                .unwrap();
+            adapter.finish_response(acc, &req, resp, secret, now)
+        };
 
         // 1. Login v1 stores into system vault -> Retention::System.
-        let req1 = account
-            .begin(
-                Action::Login(Provider::Google),
-                now,
-                now + Duration::from_secs(60),
-            )
-            .unwrap();
-        account
-            .accept_callback(&req1, Provider::Google, now)
-            .unwrap();
-        let resp1 = account
-            .exchange(&req1, now, |_| {
-                Ok(Reply {
-                    device: loc.device,
-                    expires_at: now + Duration::from_secs(300),
-                    grant: Granted::Iris(Identity {
-                        space,
-                        methods: Methods::Only(Provider::Google),
-                    }),
-                    credential: id(1),
-                })
-            })
-            .unwrap();
         assert_eq!(
-            adapter.finish_response(&mut account, &req1, resp1, b"token-v1", now),
+            login_google(&mut account, 1, b"token-v1"),
             Ok(Retention::System)
         );
         let lease1 = account.lease(Authority::Iris(space), now).unwrap();
@@ -414,31 +426,8 @@ mod tests {
 
         // Capture old slot before a newer login overwrites the same slot.
         let stale_slot = account.logout().unwrap();
-        let req2 = account
-            .begin(
-                Action::Login(Provider::Google),
-                now,
-                now + Duration::from_secs(60),
-            )
-            .unwrap();
-        account
-            .accept_callback(&req2, Provider::Google, now)
-            .unwrap();
-        let resp2 = account
-            .exchange(&req2, now, |_| {
-                Ok(Reply {
-                    device: loc.device,
-                    expires_at: now + Duration::from_secs(300),
-                    grant: Granted::Iris(Identity {
-                        space,
-                        methods: Methods::Only(Provider::Google),
-                    }),
-                    credential: id(2),
-                })
-            })
-            .unwrap();
         assert_eq!(
-            adapter.finish_response(&mut account, &req2, resp2, b"token-v2", now),
+            login_google(&mut account, 2, b"token-v2"),
             Ok(Retention::System)
         );
         // Delayed cleanup from stale login 1 must NOT delete login 2's secret.
@@ -517,8 +506,18 @@ mod tests {
             device: Id::new(3).unwrap(),
         };
 
-        // 1. M4-1b..1e: Normal, Safe, and Private startup with no configured Iris service
-        //    keep all Iris account/bind/unbind/sync flows disabled with zero vault probes.
+        let assert_offline = |d: &Diagnostics| {
+            for channel in [Channel::Usage, Channel::Errors] {
+                assert_eq!(d.status(channel), Status::Unavailable);
+                assert!(
+                    d.preview(channel, |_| panic!(
+                        "online telemetry must stay unavailable"
+                    ))
+                    .is_none()
+                );
+            }
+        };
+
         for (mode, profile_mode) in [
             (Mode::Normal, ProfileMode::Normal),
             (Mode::Safe, ProfileMode::Safe),
@@ -526,42 +525,19 @@ mod tests {
         ] {
             let mut account = Account::for_profile(profile_mode, loc, Id::new(1).unwrap(), None);
             assert!(account.identity(now).is_none());
-            assert_eq!(
-                account
-                    .begin(
-                        Action::Login(Provider::Google),
-                        now,
-                        now + Duration::from_secs(30)
-                    )
-                    .err(),
-                Some(AccountError::Disabled)
-            );
-            assert_eq!(
-                account
-                    .begin(
-                        Action::Login(Provider::GitHub),
-                        now,
-                        now + Duration::from_secs(30)
-                    )
-                    .err(),
-                Some(AccountError::Disabled)
-            );
-            assert_eq!(adapter.logout(&mut account), Ok(None));
-
-            // 2. M4-2a..2b + M4-2c..2f: Account page + Offline Feedback + local diagnostics
-            //    keep usage/error remote channels strictly Unavailable with zero outbound bytes.
-            let mut diag = feedback::diagnostics(mode);
-            let _ = notice(mode, false, &diag);
-            let _ = notice(mode, true, &diag);
-            for channel in [Channel::Usage, Channel::Errors] {
-                assert_eq!(diag.status(channel), Status::Unavailable);
-                assert!(
-                    diag.preview(channel, |_| panic!(
-                        "online telemetry must stay unavailable"
-                    ))
-                    .is_none()
+            for p in [Provider::Google, Provider::GitHub] {
+                assert_eq!(
+                    account
+                        .begin(Action::Login(p), now, now + Duration::from_secs(30))
+                        .err(),
+                    Some(AccountError::Disabled)
                 );
             }
+            assert_eq!(adapter.logout(&mut account), Ok(None));
+
+            let mut diag = feedback::diagnostics(mode);
+            let _ = (notice(mode, false, &diag), notice(mode, true, &diag));
+            assert_offline(&diag);
             diag.record_error(Fault::Open);
             if mode == Mode::Private {
                 let scope = StartupScope::acquire(mode).unwrap();
@@ -578,20 +554,12 @@ mod tests {
                 assert!(local_status(mode, &diag).is_some_and(|s| s.recording && s.count == 1));
                 feedback::check_ordinary_offline_closure(mode, &mut diag, Appearance::default());
                 assert!(local_status(mode, &diag).is_some_and(|s| s.recording && s.count == 0));
-                // After restart (new Diagnostics), remote channels stay Unavailable and no retry occurs.
                 diag.close();
                 let restarted = feedback::diagnostics(mode);
                 assert!(
                     local_status(mode, &restarted).is_some_and(|s| s.recording && s.count == 0)
                 );
-                for channel in [Channel::Usage, Channel::Errors] {
-                    assert_eq!(restarted.status(channel), Status::Unavailable);
-                    assert!(
-                        restarted
-                            .preview(channel, |_| panic!("no auto-retry on restart"))
-                            .is_none()
-                    );
-                }
+                assert_offline(&restarted);
             }
         }
 

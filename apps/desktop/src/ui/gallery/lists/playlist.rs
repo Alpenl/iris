@@ -79,34 +79,14 @@ fn active(stop: &CancelToken) -> Checked<()> {
 }
 
 fn safe_leaf(value: &str) -> bool {
-    if value.is_empty()
+    !(value.is_empty()
         || value.ends_with([' ', '.'])
         || value.contains([
             '\\', '/', ':', '?', '*', '<', '>', '|', '"', '%', '\u{2028}', '\u{2029}',
         ])
         || has_control_or_bidi(value)
         || Path::new(value).file_name().is_none_or(|s| s != value)
-    {
-        return false;
-    }
-    let stem = value
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
+        || crate::ui::sources::is_reserved_device_name(value))
 }
 
 // The format adapter deliberately accepts public URLs, absolute paths and
@@ -568,10 +548,6 @@ async fn run(
         {
             return Err(Issue::Changed);
         }
-    }
-    for (media, stamp) in files.values() {
-        active(&stop)?;
-        FileStamp::verify(media, stamp.as_ref()).map_err(|_| Issue::Changed)?;
     }
     drop(index);
     drop(source);

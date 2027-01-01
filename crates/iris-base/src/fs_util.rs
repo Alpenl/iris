@@ -61,16 +61,17 @@ fn directory_options() -> std::fs::OpenOptions {
 }
 
 fn open_directory_with(path: &Path, options: &std::fs::OpenOptions) -> io::Result<std::fs::File> {
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) if is_symlink_open_error(&err) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(err) => return Err(err),
-    };
+    let file = options.open(path).map_err(|e| {
+        if is_symlink_open_error(&e) {
+            io::ErrorKind::AlreadyExists.into()
+        } else {
+            e
+        }
+    })?;
     let meta = file.metadata()?;
-    if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    Ok(file)
+    (!meta.is_dir() || is_symlink_or_reparse(&meta))
+        .then(|| io::ErrorKind::AlreadyExists.into())
+        .map_or(Ok(file), Err)
 }
 
 #[cfg(windows)]
@@ -277,59 +278,38 @@ fn platform_default_data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Returns the standard (non-portable, non-overridden) platform user data directory:
-/// - macOS: `~/Library/Application Support/Iris`
-/// - Windows: `%APPDATA%\Iris`
-/// - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`
-///
-/// Always ignores `IRIS_SETTINGS`, `IRIS_DATA_DIR`, and `portable_data/`.
+fn io_err(kind: io::ErrorKind, msg: &str) -> io::Error {
+    io::Error::new(kind, msg)
+}
+
+/// Returns the standard (non-portable, non-overridden) platform user data directory.
 pub fn standard_data_dir() -> Option<PathBuf> {
     platform_default_data_dir()
 }
-
-/// Returns the active portable data directory when portable mode is enabled via a
-/// `portable_data` folder beside the executable (or beside `Iris.app` on macOS) and
-/// neither `IRIS_SETTINGS` nor `IRIS_DATA_DIR` overrides the profile location.
+/// Returns the active portable data directory when portable mode is enabled.
 pub fn portable_data_dir() -> Option<PathBuf> {
     PROFILE.portable_path()
 }
-
 /// Returns `true` when Iris is currently storing all profile data in portable mode.
 pub fn is_portable_mode() -> bool {
     portable_data_dir().is_some()
 }
-
-/// The settings file selected with the profile, including any nonempty
-/// `IRIS_SETTINGS` override. Relative paths use the same base as the instance lock.
+/// The settings file selected with the profile, including any `IRIS_SETTINGS` override.
 pub fn settings_path() -> Option<PathBuf> {
     PROFILE.settings_path()
 }
-
-/// Returns the application data directory selected on first use. Creating a
-/// portable directory takes effect on the next launch. Resolution order:
-/// 1. Parent directory of `IRIS_SETTINGS` when explicitly set;
-/// 2. `IRIS_DATA_DIR` when explicitly set;
-/// 3. Portable `portable_data` directory beside the executable (or beside `Iris.app` on macOS);
-/// 4. Platform default:
-///    - macOS: `~/Library/Application Support/Iris`;
-///    - Windows: `%APPDATA%\Iris`;
-///    - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`.
+/// Returns the application data directory selected on first use.
 pub fn data_dir() -> Option<PathBuf> {
     PROFILE.path()
 }
-
 /// Keep the lock on a stable sibling: the data files themselves are replaced by rename.
-/// Closing the returned file releases the OS lock, including on process exit.
 pub fn lock_file(path: &Path) -> io::Result<std::fs::File> {
     lock_file_with_timeout(path, Duration::from_millis(20))
 }
-
 pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> io::Result<std::fs::File> {
     lock_file_impl(path, timeout, false, open_lock_file)
 }
-
-/// Acquires a shared (reader) lock on `path`, allowing concurrent readers while
-/// blocking exclusive writers until all shared locks are released.
+/// Acquires a shared (reader) lock on `path`.
 pub fn lock_file_shared_with_timeout(path: &Path, timeout: Duration) -> io::Result<std::fs::File> {
     lock_file_impl(path, timeout, true, open_lock_file)
 }
@@ -343,25 +323,26 @@ fn lock_file_impl(
     create_parent(path)?;
     let lock = retry_sharing_violation(|| open(path)).map_err(|e| {
         if is_symlink_open_error(&e) {
-            io::Error::new(io::ErrorKind::InvalidInput, "lock path is a symlink")
+            io_err(io::ErrorKind::InvalidInput, "lock path is a symlink")
         } else {
             e
         }
     })?;
     let deadline = Deadline::after(timeout);
     loop {
-        let attempt = if shared {
+        let res = if shared {
             lock.try_lock_shared()
         } else {
             lock.try_lock()
         };
-        match attempt {
+        match res {
             Ok(()) => return Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
-                let left = deadline
-                    .remaining_capped(Duration::from_millis(5))
-                    .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-                std::thread::sleep(left);
+                std::thread::sleep(
+                    deadline
+                        .remaining_capped(Duration::from_millis(5))
+                        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?,
+                );
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -437,7 +418,7 @@ pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<V
 
 fn read_bounded(file: &std::fs::File, len: u64, max_bytes: usize) -> io::Result<Vec<u8>> {
     let too_big = || {
-        io::Error::new(
+        io_err(
             io::ErrorKind::InvalidData,
             "file exceeds maximum byte limit",
         )
@@ -451,19 +432,12 @@ fn read_bounded(file: &std::fs::File, len: u64, max_bytes: usize) -> io::Result<
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(too_big());
-    }
-    Ok(bytes)
+    (bytes.len() <= max_bytes)
+        .then_some(bytes)
+        .ok_or_else(too_big)
 }
 
 /// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
-///
-/// Matches `std::fs::read_to_string` / `Settings::save_to` error semantics so callers can
-/// distinguish non-regular I/O targets from corrupt/oversized file contents:
-/// - Directory target -> `io::ErrorKind::IsADirectory`
-/// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
-/// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     open_regular_with_metadata(path)?
         .map(|(file, meta)| read_bounded(&file, meta.len(), max_bytes))
@@ -476,22 +450,19 @@ pub fn read_stamped_file_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> io::Result<Option<(Vec<u8>, FileStamp)>> {
-    let Some((file, original)) = open_stamped_file(path)? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        read_bounded(&file, original.len(), max_bytes)?,
-        original,
-    )))
+    open_stamped_file(path)?
+        .map(|(file, stamp)| Ok((read_bounded(&file, stamp.len(), max_bytes)?, stamp)))
+        .transpose()
 }
 
 /// As [`open_regular_file`], retaining the file's revision for a later write.
 pub fn open_stamped_file(path: &Path) -> io::Result<Option<(std::fs::File, FileStamp)>> {
-    let Some((file, meta)) = open_regular_with_metadata(path)? else {
-        return Ok(None);
-    };
-    let stamp = FileStamp::from_file(&file, &meta)?;
-    Ok(Some((file, stamp)))
+    open_regular_with_metadata(path)?
+        .map(|(file, meta)| {
+            let stamp = FileStamp::from_file(&file, &meta)?;
+            Ok((file, stamp))
+        })
+        .transpose()
 }
 
 pub fn read_stamped_utf8_bounded(
@@ -499,13 +470,11 @@ pub fn read_stamped_utf8_bounded(
     max_bytes: usize,
 ) -> io::Result<Option<(String, FileStamp)>> {
     read_stamped_file_bounded(path, max_bytes)?
-        .map(|(bytes, original)| utf8(bytes).map(|text| (text, original)))
+        .map(|(bytes, stamp)| Ok((utf8(bytes)?, stamp)))
         .transpose()
 }
 
 /// Opens a regular file without following a symlink at the target path.
-/// Returns `Ok(None)` when the path is absent and rejects directories, symlinks,
-/// and other non-regular filesystem objects.
 pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(open_regular_with_metadata(path)?.map(|(file, _)| file))
 }
@@ -513,13 +482,10 @@ pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
 fn require_regular_file(meta: &std::fs::Metadata) -> io::Result<()> {
     let ft = meta.file_type();
     if ft.is_dir() && !is_symlink_or_reparse(meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            "path is a directory",
-        ));
+        return Err(io_err(io::ErrorKind::IsADirectory, "path is a directory"));
     }
     if !ft.is_file() || is_symlink_or_reparse(meta) {
-        return Err(io::Error::new(
+        return Err(io_err(
             io::ErrorKind::InvalidInput,
             "path is not a regular file",
         ));
@@ -557,10 +523,7 @@ fn open_regular_with_metadata(
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if is_symlink_open_error(&e) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is a symlink",
-            ));
+            return Err(io_err(io::ErrorKind::InvalidInput, "path is a symlink"));
         }
         Err(e) => return Err(e),
     };
@@ -586,7 +549,7 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
         (!is_symlink_or_reparse(meta) && meta.file_type().is_file())
             .then_some(())
             .ok_or_else(|| {
-                io::Error::new(
+                io_err(
                     io::ErrorKind::InvalidInput,
                     "lock path is not a regular file",
                 )
@@ -657,7 +620,7 @@ fn write_impl(
     mut check: impl FnMut() -> io::Result<()>,
 ) -> io::Result<std::fs::File> {
     let Some(base_name) = path.file_name().filter(|n| !n.is_empty()) else {
-        return Err(io::Error::new(
+        return Err(io_err(
             io::ErrorKind::InvalidInput,
             "atomic write target has no file name",
         ));
@@ -670,11 +633,9 @@ fn write_impl(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-
     let mut opened = None;
     for _ in 0..64 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        // The destination may already use the filesystem's full component limit.
         // Never stage under the destination itself, even on case-insensitive volumes.
         let tmp_name = format!(".iris.{}.{seq}.tmp", std::process::id());
         if base_name.eq_ignore_ascii_case(std::ffi::OsStr::new(&tmp_name)) {
@@ -691,7 +652,7 @@ fn write_impl(
         }
     }
     let (tmp, mut file) = opened.ok_or_else(|| {
-        io::Error::new(
+        io_err(
             io::ErrorKind::AlreadyExists,
             "exhausted atomic temp file retries",
         )
@@ -1026,67 +987,37 @@ mod tests {
         let dir = TestDir::new("portable-dir");
         let default_dir = dir.join("default_appdata");
 
-        // 1. Standard executable layout (`<usb>/iris.exe` + `<usb>/portable_data/`).
         let usb = dir.join("usb_app");
         std::fs::create_dir_all(&usb).unwrap();
         let exe = usb.join("iris.exe");
-        assert_eq!(
-            super::resolve_profile_dir_with(None, None, Some(&exe), Some(default_dir.clone()))
-                .path(),
-            Some(default_dir.clone())
-        );
+        let resolve = |s: Option<&OsStr>, d: Option<&OsStr>| {
+            super::resolve_profile_dir_with(s, d, Some(&exe), Some(default_dir.clone()))
+        };
+        assert_eq!(resolve(None, None).path(), Some(default_dir.clone()));
 
-        // Regular file named `portable_data` must NOT activate portable mode.
         let portable_path = usb.join(super::PORTABLE_DATA_DIR_NAME);
         std::fs::write(&portable_path, b"not a directory").unwrap();
-        assert_eq!(
-            super::resolve_portable_dir_from_exe(&exe),
-            None,
-            "file must not activate portable mode"
-        );
+        assert_eq!(super::resolve_portable_dir_from_exe(&exe), None);
         std::fs::remove_file(&portable_path).unwrap();
 
-        // Real directory activates portable mode.
         std::fs::create_dir_all(&portable_path).unwrap();
         assert_eq!(
             super::resolve_portable_dir_from_exe(&exe),
             Some(portable_path.clone())
         );
-        assert_eq!(
-            super::resolve_profile_dir_with(None, None, Some(&exe), Some(default_dir.clone()))
-                .path(),
-            Some(portable_path.clone())
-        );
+        assert_eq!(resolve(None, None).path(), Some(portable_path.clone()));
 
-        // Explicit env overrides take strict precedence over portable mode.
         let env_data = dir.join("env_data");
-        let data_override = super::resolve_profile_dir_with(
-            None,
-            Some(env_data.as_os_str()),
-            Some(&exe),
-            Some(default_dir.clone()),
-        );
+        let data_override = resolve(None, Some(env_data.as_os_str()));
         assert_eq!(data_override.path(), Some(env_data.clone()));
         assert_eq!(data_override.portable_path(), None);
 
         let env_settings = dir.join("env_settings/settings.conf");
-        let settings_override = super::resolve_profile_dir_with(
-            Some(env_settings.as_os_str()),
-            Some(env_data.as_os_str()),
-            Some(&exe),
-            Some(default_dir.clone()),
-        );
+        let settings_override = resolve(Some(env_settings.as_os_str()), Some(env_data.as_os_str()));
         assert_eq!(settings_override.path(), Some(dir.join("env_settings")));
         assert_eq!(settings_override.portable_path(), None);
-        // Empty env strings are ignored so portable mode still applies.
         assert_eq!(
-            super::resolve_profile_dir_with(
-                Some(OsStr::new("")),
-                Some(OsStr::new("")),
-                Some(&exe),
-                Some(default_dir.clone()),
-            )
-            .path(),
+            resolve(Some(OsStr::new("")), Some(OsStr::new(""))).path(),
             Some(portable_path.clone())
         );
 

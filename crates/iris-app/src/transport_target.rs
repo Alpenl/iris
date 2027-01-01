@@ -52,24 +52,27 @@ pub struct TransportTargets {
 }
 
 impl TransportTargets {
+    fn session(&self, id: LoadId) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn session_mut(&mut self, id: LoadId) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
     fn slot(&mut self, id: LoadId) -> &mut Session {
-        let index = self
-            .sessions
-            .iter()
-            .position(|s| s.id == id)
-            .unwrap_or_else(|| {
-                self.sessions.push(Session {
-                    id,
-                    phase: Phase::Opening,
-                    opening: None,
-                    rank: 0,
-                    user: Vec::new(),
-                    pause: None,
-                    transition: None,
-                });
-                self.sessions.len() - 1
+        if !self.sessions.iter().any(|s| s.id == id) {
+            self.sessions.push(Session {
+                id,
+                phase: Phase::Opening,
+                opening: None,
+                rank: 0,
+                user: Vec::new(),
+                pause: None,
+                transition: None,
             });
-        &mut self.sessions[index]
+        }
+        self.session_mut(id).expect("inserted session")
     }
 
     /// Call for explicit opens only, never for a browser focus or preview.
@@ -84,7 +87,7 @@ impl TransportTargets {
     /// deliveries from the former file or outranking a newer explicit play.
     pub fn advance(&mut self, old: Option<LoadId>, next: LoadId) {
         let rank = old.and_then(|old| {
-            let rank = self.sessions.iter().find(|s| s.id == old).map(|s| s.rank);
+            let rank = self.session(old).map(|s| s.rank);
             self.retire(old);
             rank
         });
@@ -124,11 +127,8 @@ impl TransportTargets {
     }
 
     pub fn playing_target(&self) -> Option<LoadId> {
-        self.target.filter(|id| {
-            self.sessions
-                .iter()
-                .any(|s| s.id == *id && s.phase == Phase::Playing)
-        })
+        self.target
+            .filter(|&id| self.session(id).is_some_and(|s| s.phase == Phase::Playing))
     }
 
     // A request can already be in flight when the local key is captured.
@@ -162,7 +162,7 @@ impl TransportTargets {
             self.retire(id);
             return None;
         }
-        let session = self.sessions.iter_mut().find(|s| s.id == id)?;
+        let session = self.session_mut(id)?;
         session.phase = phase;
         let mut rank = if matches!(phase, Phase::Playing | Phase::Paused) {
             session.opening.take().unwrap_or(0)
@@ -224,9 +224,7 @@ impl TransportTargets {
             // Compare against the live owner. A retired attachment's order
             // must not prevent a resumed queue or its next item regaining
             // control from a less recent fallback.
-            let current = self
-                .target
-                .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+            let current = self.target.and_then(|id| self.session(id));
             if current.is_none_or(|s| s.rank <= rank) {
                 self.bind(Some(id));
             }
@@ -237,12 +235,9 @@ impl TransportTargets {
     }
 
     pub fn interruptible(&self) -> Option<LoadId> {
-        let id = self.target?;
-        self.sessions
-            .iter()
-            .find(|s| {
-                s.id == id
-                    && s.phase == Phase::Playing
+        self.session(self.target?)
+            .filter(|s| {
+                s.phase == Phase::Playing
                     && s.user.is_empty()
                     && s.pause.is_none()
                     && s.transition.is_none()
@@ -251,21 +246,19 @@ impl TransportTargets {
     }
 
     pub fn transitioning(&self, id: LoadId) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.id == id && (s.transition.is_some() || s.pause.is_some()))
+        self.session(id)
+            .is_some_and(|s| s.transition.is_some() || s.pause.is_some())
     }
 
-    /// Exclusive playback supersedes a temporary return. Do not send a
-    /// second toggle while the previous one is still changing the clock.
+    /// Exclusive playback supersedes a temporary return.
     pub fn exclude(&mut self, id: LoadId) -> bool {
         let slot = self.slot(id);
-        if let Some(pause) = slot.pause.take() {
-            if !pause.confirmed {
+        if let Some(p) = slot.pause.take() {
+            if !p.confirmed {
                 slot.transition = Some(Transition {
-                    command: pause.command,
+                    command: p.command,
                     destination: Phase::Paused,
-                    applied: pause.applied,
+                    applied: p.applied,
                 });
             }
             return false;
@@ -295,16 +288,15 @@ impl TransportTargets {
 
     /// Record the exact automatic pause only after a successful enqueue.
     pub fn interrupt(&mut self, command: Command) -> bool {
-        if self.interruptible() != Some(command.id()) || command.action() != Action::Toggle {
-            return false;
+        (self.interruptible() == Some(command.id()) && command.action() == Action::Toggle) && {
+            self.slot(command.id()).pause = Some(Interruption {
+                command,
+                applied: false,
+                confirmed: false,
+                returned: false,
+            });
+            true
         }
-        self.slot(command.id()).pause = Some(Interruption {
-            command,
-            applied: false,
-            confirmed: false,
-            returned: false,
-        });
-        true
     }
 
     pub fn pause_state(&self, command: Command) -> PauseState {
@@ -328,18 +320,19 @@ impl TransportTargets {
     /// A return may precede the backend reply. Consume the permission once,
     /// and never generate a blind toggle against an unconfirmed media clock.
     pub fn resume(&mut self, command: Command) -> bool {
-        let Some(s) = self.sessions.iter_mut().find(|s| s.id == command.id()) else {
+        let Some(s) = self.session_mut(command.id()) else {
             return false;
         };
         let Some(p) = s.pause.as_mut().filter(|p| p.command == command) else {
             return false;
         };
-        if !p.confirmed {
+        if p.confirmed {
+            s.pause = None;
+            s.phase == Phase::Paused
+        } else {
             p.returned = true;
-            return false;
+            false
         }
-        s.pause = None;
-        s.phase == Phase::Paused
     }
 }
 

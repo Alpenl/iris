@@ -27,24 +27,17 @@ pub(super) enum SaveError {
 
 impl SaveError {
     pub(super) fn message(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Exists => a.label(
-                "目标已存在或已更换，请选择其他文件夹。",
-                "The destination exists or changed. Choose another folder.",
-            ),
-            Self::Unavailable => a.label(
-                "无法安全导出，请选择可写的本机文件夹。",
-                "Cannot export safely. Choose a writable local folder.",
-            ),
-            Self::Cancelled => a.label(
-                "授权或预览已失效，未导出。请重新预览。",
-                "Permission or preview expired. Nothing was exported. Preview again.",
-            ),
-            Self::Dismissed => a.label("已取消导出。", "Export cancelled."),
-            Self::Picker => a.label(
-                "无法选择导出文件夹，请重新选择。",
-                "Could not select a folder. Choose a folder again.",
-            ),
+        macro_rules! msg {
+            ($($v:ident => ($zh:literal, $en:literal);)+) => {
+                match self { $(Self::$v => a.label($zh, $en),)+ }
+            };
+        }
+        msg! {
+            Exists => ("目标已存在或已更换，请选择其他文件夹。", "The destination exists or changed. Choose another folder.");
+            Unavailable => ("无法安全导出，请选择可写的本机文件夹。", "Cannot export safely. Choose a writable local folder.");
+            Cancelled => ("授权或预览已失效，未导出。请重新预览。", "Permission or preview expired. Nothing was exported. Preview again.");
+            Dismissed => ("已取消导出。", "Export cancelled.");
+            Picker => ("无法选择导出文件夹，请重新选择。", "Could not select a folder. Choose a folder again.");
         }
     }
 }

@@ -21,24 +21,20 @@ pub(in crate::ui) fn access(scope: Scope, target: Target, cap: Cap) -> Option<Ac
     else {
         return None;
     };
-    if target.mode != ProfileMode::Normal
-        || profile == 0
-        || profile != target.media.profile.0
-        || target.session == 0
-        || window == 0
-        || view == 0
-        || media == 0
-        || target.media.content.0 == 0
-        || target.media.revision.0 == 0
-    {
-        return None;
-    }
-    Some(Access::local(
-        cap,
-        Requester::User,
+    let m = target.media;
+    let non_zero = [
+        profile,
+        target.session,
+        window,
+        view,
         media,
-        target.media.revision.0,
-    ))
+        m.content.0,
+        m.revision.0,
+    ]
+    .into_iter()
+    .all(|v| v != 0);
+    (target.mode == ProfileMode::Normal && profile == m.profile.0 && non_zero)
+        .then(|| Access::local(cap, Requester::User, media, m.revision.0))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +62,7 @@ impl Contribution {
         command: &str,
         target: Target,
     ) -> Result<Self, &'static str> {
+        use Cap::*;
         let manifest = index.get(owner).ok_or(super::DENIED)?;
         let panel = manifest.dock_panels.iter().any(|p| p.id == command);
         let named = manifest.commands.iter().any(|c| c.id == command);
@@ -76,67 +73,52 @@ impl Contribution {
         ]
         .into_iter()
         .find(|cmd| named && cmd.id() == command);
-        let sender = manifest.dependencies.iter().any(|item| {
-            item.id == "iris.notes"
-                && item.github_spec.is_none()
-                && item
-                    .contract
+        let sender = manifest.dependencies.iter().any(|d| {
+            d.id == "iris.notes"
+                && d.github_spec.is_none()
+                && d.contract
                     .as_ref()
                     .is_some_and(|c| c.id == "notes.append" && c.version == 1)
         });
         let issued = |cap| access(scope, target, cap).filter(|a| session.bind(index, *a).is_ok());
         let (mode, primary, caps) = if let Some(high) = high {
             let primary = if high == Command::NoteHighlight {
-                Cap::ReadState
+                ReadState
             } else {
-                Cap::ControlPlayback
+                ControlPlayback
             };
-            if !panel || issued(Cap::UiDockPanel).is_none() {
+            if !panel || issued(UiDockPanel).is_none() {
                 return Err(super::DENIED);
             }
-            let mut caps = vec![Cap::UiDockPanel, Cap::ReadState, Cap::ReadMediaAudio];
-            if primary == Cap::ControlPlayback {
+            let mut caps = vec![UiDockPanel, ReadState, ReadMediaAudio];
+            if primary == ControlPlayback {
                 caps.push(primary);
             }
             (Mode::Highlight(high), primary, caps)
-        } else if panel && issued(Cap::ReadState).is_some() && issued(Cap::UiDockPanel).is_some() {
-            (
-                Mode::Editor,
-                Cap::UiDockPanel,
-                vec![
-                    Cap::UiDockPanel,
-                    Cap::ReadState,
-                    Cap::ReadSubtitleCue,
-                    Cap::InsertVideoFrame,
-                    Cap::TranscribeAudio,
-                ],
-            )
+        } else if panel && issued(ReadState).is_some() && issued(UiDockPanel).is_some() {
+            let caps = vec![
+                UiDockPanel,
+                ReadState,
+                ReadSubtitleCue,
+                InsertVideoFrame,
+                TranscribeAudio,
+            ];
+            (Mode::Editor, UiDockPanel, caps)
         } else if sender && command.is_empty() {
-            let cap = [
-                Cap::UiDockPanel,
-                Cap::UiSidebar,
-                Cap::UiToolbar,
-                Cap::UiModal,
-            ]
-            .into_iter()
-            .find(|c| issued(*c).is_some())
-            .ok_or(super::DENIED)?;
+            let cap = [UiDockPanel, UiSidebar, UiToolbar, UiModal]
+                .into_iter()
+                .find(|c| issued(*c).is_some())
+                .ok_or(super::DENIED)?;
             (Mode::Minutes, cap, vec![cap])
         } else {
             return Err(super::DENIED);
         };
-        let auth = Authorization::capture(
-            index,
-            session,
-            owner,
-            scope,
-            instance,
-            caps.into_iter().filter_map(issued),
-        )
-        .map_err(|_| super::DENIED)?;
-        if !auth.contains(primary) {
-            return Err(super::DENIED);
-        }
+        let grants = caps.into_iter().filter_map(issued);
+        let auth = Authorization::capture(index, session, owner, scope, instance, grants)
+            .map_err(|_| super::DENIED)?;
+        (!auth.contains(primary))
+            .then_some(())
+            .map_or(Ok(()), |()| Err(super::DENIED))?;
         Ok(Self {
             auth,
             target,

@@ -51,10 +51,10 @@ pub fn parse_jump_timestamp(input: &str, current_pos: f64, duration: f64) -> Opt
 }
 
 fn digits(raw: &str) -> Option<u64> {
-    if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse().ok()
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse().ok())
+        .flatten()
 }
 
 /// Convert only the integral clock fields so 1:01.096 and 61.096 round identically.
@@ -62,20 +62,14 @@ fn whole_seconds(raw: &str) -> Option<u64> {
     let Some((prefix, seconds)) = raw.rsplit_once(':') else {
         return digits(raw);
     };
-    let seconds = digits(seconds)?;
-    if seconds >= 60 {
-        return None;
-    }
-    let minutes = if let Some((hours, minutes)) = prefix.split_once(':') {
-        let minutes = digits(minutes)?;
-        if minutes >= 60 {
-            return None;
-        }
-        digits(hours)?.checked_mul(60)?.checked_add(minutes)?
-    } else {
-        digits(prefix)?
+    let s = digits(seconds).filter(|&s| s < 60)?;
+    let m = match prefix.split_once(':') {
+        Some((h, m)) => digits(h)?
+            .checked_mul(60)?
+            .checked_add(digits(m).filter(|&m| m < 60)?)?,
+        None => digits(prefix)?,
     };
-    minutes.checked_mul(60)?.checked_add(seconds)
+    m.checked_mul(60)?.checked_add(s)
 }
 
 /// Keep the decimal numerator and scale until after multiplication by duration.

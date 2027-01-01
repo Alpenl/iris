@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct CaptureCtx(Rc<Contribution>, Capability, Guard, Insertion, AppendTarget);
+
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
@@ -69,32 +71,32 @@ impl Desktop {
             self.study_done("输入框里还有文字，请先记入草稿或清空输入。", window, cx);
             return;
         }
-        match action {
+        let status = match action {
             Discard => return,
             Close | Keep => {
-                if let Some(p) = &mut self.study.panel {
-                    if let Some(stop) = p.pending.take() {
-                        stop.cancel();
-                    }
-                    if let Some(review) = p.review.take() {
-                        p.receipt = self.study.deliveries.reject(review.request.id).ok();
-                    }
-                    p.discard = action == Close;
-                    p.status = if p.discard {
-                        "输入框里的文字还没有提交。关闭后会放弃这些文字。"
-                    } else {
-                        "可以继续编辑，已保存的草稿不受影响。"
-                    };
+                self.study.cancel_review();
+                let Some(p) = &mut self.study.panel else {
+                    return;
+                };
+                if let Some(stop) = p.pending.take() {
+                    stop.cancel();
+                }
+                p.discard = action == Close;
+                if p.discard {
+                    "输入框里的文字还没有提交。关闭后会放弃这些文字。"
+                } else {
+                    "可以继续编辑，已保存的草稿不受影响。"
                 }
             }
             Next | Previous => {
-                if let Some(p) = &mut self.study.panel {
-                    if let Some(c) = &mut p.catalog {
-                        c.step(action == Next)
-                    }
-                    p.receipt = None;
-                    p.status = "已选择目标。请核对笔记和修订。";
+                let Some(p) = &mut self.study.panel else {
+                    return;
+                };
+                if let Some(c) = &mut p.catalog {
+                    c.step(action == Next);
                 }
+                p.receipt = None;
+                "已选择目标。请核对笔记和修订。"
             }
             New | Reload | Save | Record => {
                 let task = match (action, row) {
@@ -102,62 +104,41 @@ impl Desktop {
                     (Reload, _) => Work::Read,
                     (Save, Some(to)) => Work::Save(to),
                     (Record, Some(to)) => {
-                        let field = panel.field.read(cx);
-                        if field.draft.text.trim().is_empty() || field.draft.error.is_some() {
-                            self.study_done("请先输入有效文字。", window, cx);
-                            return;
+                        let draft = &panel.field.read(cx).draft;
+                        if draft.text.trim().is_empty() || draft.error.is_some() {
+                            return self.study_done("请先输入有效文字。", window, cx);
                         }
-                        Work::Record(to, field.draft.text.clone())
+                        Work::Record(to, draft.text.clone())
                     }
                     _ => return,
                 };
-                if let Some(guard) = self.study_guard(&entry, entry.primary, cx) {
-                    self.study_work(guard, task, None, window, cx)
-                } else {
-                    self.revoke_study(window, cx)
-                }
-                return;
+                return match self.study_guard(&entry, entry.primary, cx) {
+                    Some(guard) => self.study_work(guard, task, None, window, cx),
+                    None => self.revoke_study(window, cx),
+                };
             }
-            Review => {
-                self.review_study(entry, window, cx);
-                return;
-            }
+            Review => return self.review_study(entry, window, cx),
             Reject => {
-                if let Some(panel) = &mut self.study.panel
-                    && let Some(review) = panel.review.take()
-                {
-                    panel.receipt = self.study.deliveries.reject(review.request.id).ok();
-                    panel.status = "已取消，没有写入。";
-                }
-            }
-            Confirm => {
-                self.confirm_study(entry, window, cx);
-                return;
-            }
-            Transcript(action) => {
-                self.transcript_action(entry, action, window, cx);
-                return;
-            }
-            Transcribe(action) => {
-                if !entry.auth.contains(Capability::TranscribeAudio) {
-                    self.study_done("未授权本地转写，未启动任务。", window, cx);
+                if self.study.panel.is_none() {
                     return;
                 }
-                let current_track = self.player.state().audio;
-                let status = self.study.panel.as_mut().map_or("当前面板已关闭。", |p| {
-                    p.transcription.apply(action, current_track)
-                });
-                self.study_done(status, window, cx);
-                return;
+                self.study.cancel_review();
+                "已取消，没有写入。"
             }
-            Subtitle | Frame => {
-                self.capture_study(entry, action, window, cx);
-                return;
+            Confirm => return self.confirm_study(entry, window, cx),
+            Transcript(a) => return self.transcript_action(entry, a, window, cx),
+            Transcribe(a) => {
+                if !entry.auth.contains(Capability::TranscribeAudio) {
+                    "未授权本地转写，未启动任务。"
+                } else {
+                    let track = self.player.state().audio;
+                    self.study.panel.as_mut().map_or("当前面板已关闭。", |p| {
+                        p.transcription.apply(a, track)
+                    })
+                }
             }
-            Analyze => {
-                self.scan_audio(entry, window, cx);
-                return;
-            }
+            Subtitle | Frame => return self.capture_study(entry, action, window, cx),
+            Analyze => return self.scan_audio(entry, window, cx),
             Play => {
                 if let Mode::Highlight(cmd) = entry.mode
                     && self.study_allowed(cmd, cx)
@@ -168,14 +149,14 @@ impl Desktop {
                 return;
             }
             Restore | Unbind => {
-                let Some(panel) = self.study.panel.as_mut() else {
+                let Some(p) = &mut self.study.panel else {
                     return;
                 };
                 if action == Unbind {
                     self.study.bindings.revoke(entry.auth.owner());
-                    panel.status = "已撤销本次快捷键恢复。";
-                } else if let Some(review) = panel.key.take() {
-                    panel.status = if self
+                    "已撤销本次快捷键恢复。"
+                } else if let Some(review) = p.key.take() {
+                    if self
                         .study
                         .bindings
                         .confirm(&self.keymap, review, entry.auth.owner())
@@ -184,11 +165,13 @@ impl Desktop {
                         "快捷键已恢复，关闭面板后即可使用。"
                     } else {
                         "绑定或权限已更改，请重新审核。"
-                    };
+                    }
+                } else {
+                    return self.mount_study(window, cx);
                 }
             }
-        }
-        self.mount_study(window, cx);
+        };
+        self.study_done(status, window, cx);
     }
 
     fn review_study(
@@ -197,42 +180,32 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = self.study.panel.as_ref() else {
+        let (Some(panel), Some(scene)) = (self.study.panel.as_ref(), self.study_scene(&entry))
+        else {
             return;
         };
         let Some(to) = panel.row() else { return };
-        let Some(scene) = self.study_scene(&entry) else {
-            return;
-        };
         let ms = self.player.state().position.as_millis() as u64;
         let text = panel.field.read(cx);
         if entry.mode == Mode::Minutes
             && (text.draft.error.is_some() || text.draft.text.trim().is_empty())
         {
-            self.study_done("请先输入本次要追加的纪要。", window, cx);
-            return;
+            return self.study_done("请先输入本次要追加的纪要。", window, cx);
         }
-        let text = text.draft.text.clone();
-        let deadline = until();
+        let (text, deadline) = (text.draft.text.clone(), until());
         let mut deliveries = std::mem::take(&mut self.study.deliveries);
         let result = entry.call(self, entry.primary, cx, |host, binding| {
             let event = Invocation::begin(host, binding, deadline)?;
             match entry.mode {
                 Mode::Minutes => deliveries.review_minutes(host, event, to, text),
                 Mode::Highlight(super::Command::NoteHighlight) => {
-                    let (_, _, highlights) = self
+                    let (_, _, h) = self
                         .timeline
                         .highlights
                         .as_ref()
                         .ok_or(ErrorCode::Unsupported)?;
                     let digest = &panel.catalog.as_ref().ok_or(ErrorCode::BadState)?.digest;
-                    deliveries.highlight(
-                        host,
-                        event,
-                        highlights,
-                        to,
-                        Position { scene, ms, digest },
-                    )
+                    deliveries.highlight(host, event, h, to, Position { scene, ms, digest })
                 }
                 _ => Err(ErrorCode::Denied),
             }
@@ -249,15 +222,16 @@ impl Desktop {
                 let alarm = cx.spawn_in(window, async move |weak, cx| {
                     timer.await;
                     let _ = weak.update_in(cx, |view, window, cx| {
-                        let Some(panel) = view.study.panel.as_mut() else {
-                            return;
-                        };
-                        if panel.review.as_ref().is_none_or(|a| a.request.id != id) {
-                            return;
+                        let matches_id = view
+                            .study
+                            .panel
+                            .as_ref()
+                            .and_then(|p| p.review.as_ref())
+                            .is_some_and(|a| a.request.id == id);
+                        if matches_id {
+                            view.study.cancel_review();
+                            view.study_done("追加请求已过期，请重新核对目标与内容。", window, cx);
                         }
-                        panel.review = None;
-                        panel.receipt = view.study.deliveries.reject(id).ok();
-                        view.study_done("追加请求已过期，请重新核对目标与内容。", window, cx);
                     });
                 });
                 panel.review = Some(super::Approval {
@@ -279,8 +253,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let Some(mut guard) = self.study_guard(&entry, entry.primary, cx) else {
-            self.revoke_study(window, cx);
-            return;
+            return self.revoke_study(window, cx);
         };
         let Some(panel) = self.study.panel.as_mut() else {
             return;
@@ -296,17 +269,14 @@ impl Desktop {
                 && (draft.error.is_some() || draft.mark.is_some() || draft.text != review.preview))
         {
             panel.receipt = self.study.deliveries.reject(review.id).ok();
-            self.study_done("追加请求已过期或输入已更改，请重新核对。", window, cx);
-            return;
+            return self.study_done("追加请求已过期或输入已更改，请重新核对。", window, cx);
         }
-        let row = panel.row();
-        let scene = self.study_scene(&entry);
+        let (row, scene) = (panel.row(), self.study_scene(&entry));
         let mut item = None;
         let mut deliveries = std::mem::take(&mut self.study.deliveries);
         let receipt = entry.call(self, entry.primary, cx, |host, _| {
             deliveries.confirm_note(review.id, host, row, scene, |to, value| {
                 item = Some(Work::Insert(to, value));
-                // The profile writer will supply the final result.
                 Outcome::Unknown
             })
         });
@@ -334,20 +304,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scene) = self.study_scene(&entry) else {
+        let (Some(scene), Some(panel)) = (self.study_scene(&entry), self.study.panel.as_ref())
+        else {
             return;
         };
-        let Some(panel) = self.study.panel.as_ref() else {
+        let (Some(target), Some(catalog)) = (panel.row(), panel.catalog.as_ref()) else {
             return;
         };
-        let Some(target) = panel.row() else { return };
-        let Some(catalog) = panel.catalog.as_ref() else {
-            return;
-        };
-        let ms = self.player.state().position.as_millis() as u64;
         let position = Position {
             scene,
-            ms,
+            ms: self.player.state().position.as_millis() as u64,
             digest: &catalog.digest,
         };
         let cap = if action == Button::Frame {
@@ -356,72 +322,58 @@ impl Desktop {
             Capability::ReadSubtitleCue
         };
         let Some(mut guard) = self.study_guard(&entry, cap, cx) else {
-            self.revoke_study(window, cx);
-            return;
+            return self.revoke_study(window, cx);
         };
         let deadline = until();
         guard.limit(deadline);
         let Ok(insertion) = entry.call(self, cap, cx, |host, binding| {
-            let event = Invocation::begin(host, binding, deadline)?;
-            Insertion::begin(host, event, target, position)
+            let ev = Invocation::begin(host, binding, deadline)?;
+            Insertion::begin(host, ev, target, position)
         }) else {
-            self.study_done("本次操作未获授权。", window, cx);
-            return;
+            return self.study_done("本次操作未获授权。", window, cx);
         };
-        let capture = Capture {
-            entry,
-            cap,
-            guard,
-            insertion,
-            target,
-        };
+        let ctx = CaptureCtx(entry, cap, guard, insertion, target);
         if action == Button::Subtitle {
             let Some(text) = self.subtitles.shown_text() else {
-                self.study_done(
+                return self.study_done(
                     "当前没有显示文字字幕。请先选择文字字幕并定位到要摘录的句子。",
                     window,
                     cx,
                 );
-                return;
             };
-            self.finish_study_capture(capture, Captured::Subtitle(text.to_owned()), window, cx);
-            return;
+            return self.finish_study_capture(ctx, Captured::Subtitle(text.to_owned()), window, cx);
         }
         let Some(frame) = self
             .video
             .bitmap()
             .filter(|_| self.player.state().can_step_frames && self.player.state().paused)
         else {
-            self.study_done(
+            return self.study_done(
                 "请在软件画面暂停后插帧。当前画面不可读取，未写入。",
                 window,
                 cx,
             );
-            return;
         };
-        self.study_pending(&capture.guard, "正在处理暂停帧…", window, cx);
-        let image = frame.clone();
-        let worker = capture.guard.clone();
+        self.study_pending(&ctx.2, "正在处理暂停帧…", window, cx);
+        let (image, worker) = (frame.clone(), ctx.2.clone());
         cx.spawn_in(window, async move |weak, cx| {
             let jpeg = cx
                 .background_executor()
                 .spawn(async move { jpeg(&image, &worker) })
                 .await;
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.study_current(&capture.guard, window, cx) {
+                if !view.study_current(&ctx.2, window, cx) {
                     return;
                 }
-                let Some(bytes) = jpeg.filter(|_| {
-                    view.player.state().paused
-                        && view
-                            .video
-                            .bitmap()
-                            .is_some_and(|current| Arc::ptr_eq(&frame, &current))
-                }) else {
-                    view.study_done("画面已改变或处理失败，请暂停后重试。", window, cx);
-                    return;
-                };
-                view.finish_study_capture(capture, Captured::Frame(bytes), window, cx);
+                let same = view.player.state().paused
+                    && view
+                        .video
+                        .bitmap()
+                        .is_some_and(|cur| Arc::ptr_eq(&frame, &cur));
+                match jpeg.filter(|_| same) {
+                    Some(b) => view.finish_study_capture(ctx, Captured::Frame(b), window, cx),
+                    None => view.study_done("画面已改变或处理失败，请暂停后重试。", window, cx),
+                }
             });
         })
         .detach();
@@ -429,57 +381,38 @@ impl Desktop {
 
     fn finish_study_capture(
         &mut self,
-        capture: Capture,
+        CaptureCtx(entry, cap, guard, insertion, target): CaptureCtx,
         content: Captured,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Capture {
-            entry,
-            cap,
-            guard,
-            insertion,
-            target,
-        } = capture;
-        let Some(panel) = self.study.panel.as_ref() else {
-            return;
-        };
-        let Some(scene) = self.study_scene(&entry) else {
+        let (Some(panel), Some(scene)) = (self.study.panel.as_ref(), self.study_scene(&entry))
+        else {
             return;
         };
         if !guard.active() || panel.row() != Some(target) {
-            self.study_done(super::CHANGED, window, cx);
-            return;
+            return self.study_done(super::CHANGED, window, cx);
         }
         let Some(catalog) = panel.catalog.as_ref() else {
             return;
         };
-        let position = Position {
+        let pos = Position {
             scene,
             ms: self.player.state().position.as_millis() as u64,
             digest: &catalog.digest,
         };
         let mut work = None;
         let answer = entry.call(self, cap, cx, |host, _| {
-            insertion.finish(host, panel.row(), position, content, |to, value| {
+            insertion.finish(host, panel.row(), pos, content, |to, value| {
                 work = Some(Work::Insert(to, value));
                 Outcome::Unknown
             })
         });
-        if let (Ok(_), Some(task)) = (answer, work) {
-            self.study_work(guard, task, None, window, cx)
-        } else {
-            self.study_done("播放位置或目标已经改变，未插入。", window, cx);
+        match (answer, work) {
+            (Ok(_), Some(task)) => self.study_work(guard, task, None, window, cx),
+            _ => self.study_done("播放位置或目标已经改变，未插入。", window, cx),
         }
     }
-}
-
-struct Capture {
-    entry: Rc<Contribution>,
-    cap: Capability,
-    guard: Guard,
-    insertion: Insertion,
-    target: AppendTarget,
 }
 
 fn jpeg(image: &RenderImage, guard: &Guard) -> Option<Vec<u8>> {

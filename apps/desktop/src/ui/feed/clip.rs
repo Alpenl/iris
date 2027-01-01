@@ -50,11 +50,7 @@ impl Trip {
             Phase::Ended => return appearance.label("重播附件", "Replay audio").into(),
             _ => return appearance.label("正在准备附件…", "Preparing audio…").into(),
         };
-        let name = if self.selected.attachment.object.is_multiple_of(2) {
-            "A"
-        } else {
-            "B"
-        };
+        let name = signal::pulse_name(self.selected.attachment.object);
         format!(
             "{label} #{} {name} · {time} {}",
             self.occurrence(),
@@ -470,33 +466,25 @@ mod tests {
         let zh = Appearance::default();
         assert_eq!(trip.label(zh), "正在准备附件…");
         let load = trip.player.open("pulse.wav".into()).unwrap().id();
-        assert!(trip.player.observe(
-            load,
-            State {
-                position: Duration::from_secs(3),
-                ..State::default()
+        for (paused, ended, secs, expected) in [
+            (false, false, 3, "暂停附件"),
+            (true, false, 3, "继续附件"),
+            (false, true, 12, "重播附件"),
+        ] {
+            assert!(trip.player.observe(
+                load,
+                State {
+                    paused,
+                    ended,
+                    position: Duration::from_secs(secs),
+                    ..State::default()
+                }
+            ));
+            assert!(trip.label(zh).contains(expected));
+            if !ended {
+                assert!(trip.label(zh).contains("#8 B · 3 秒"));
             }
-        ));
-        assert!(trip.label(zh).contains("暂停附件"));
-        assert!(trip.label(zh).contains("#8 B · 3 秒"));
-        assert!(trip.player.observe(
-            load,
-            State {
-                paused: true,
-                position: Duration::from_secs(3),
-                ..State::default()
-            }
-        ));
-        assert!(trip.label(zh).contains("继续附件"));
-        assert!(trip.player.observe(
-            load,
-            State {
-                ended: true,
-                position: Duration::from_secs(12),
-                ..State::default()
-            }
-        ));
-        assert_eq!(trip.label(zh), "重播附件");
+        }
     }
 
     #[test]

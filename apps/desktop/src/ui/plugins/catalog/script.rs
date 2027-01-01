@@ -1,8 +1,5 @@
 //! Host-owned submission, revalidation, and lifecycle control for verified
 //! `entry: "plugin.js"` commands, interactive panels, and callbacks.
-//!
-//! Compiled inside `catalog` so `self.runner`, `self.index`, and `self.sessions`
-//! remain encapsulated behind a single authorization boundary.
 use super::{Lease, PluginCenter};
 #[cfg(test)]
 use iris_plugin_host::grants::Scope;
@@ -40,31 +37,23 @@ fn is_script_panel_primary(cap: Capability) -> bool {
 }
 
 impl PluginCenter {
-    /// Allocate a monotonically increasing non-zero window ID for per-window
-    /// script state isolation (`MediaStateStore`) and `SemanticControlSet`.
     pub(in crate::ui) fn allocate_window_id(&mut self) -> u64 {
         self.next_window_id = self.next_window_id.saturating_add(1).max(1);
         self.next_window_id
     }
 
-    /// Close all active script lanes and clear per-window temporary media state
-    /// when a desktop window closes, leaving sibling windows unaffected.
     pub(in crate::ui) fn close_window(&mut self, window_id: u64) {
         if window_id != 0 {
             self.runner.close_window(window_id);
         }
     }
 
-    /// Clear older load-generation media state when `window_id` opens or
-    /// reopens media. Never called on seek of the same media load.
     pub(in crate::ui) fn advance_media_load(&mut self, window_id: u64, new_load_gen: u64) {
         if window_id != 0 && new_load_gen != 0 {
             self.runner.advance_media_load(window_id, new_load_gen);
         }
     }
 
-    /// Immediately terminate a live script panel session and invalidate its
-    /// callback token so late callbacks are rejected with zero side effects.
     pub(in crate::ui) fn close_script_session(&mut self, token: &ScriptSessionToken) {
         self.runner.close_script_session(token);
     }
@@ -74,8 +63,6 @@ impl PluginCenter {
         self.runner.media_state()
     }
 
-    /// Return the currently live, user-granted capabilities for `lease`.
-    /// Returns an empty vector if disabled, revoked, uninstalled, or untrusted.
     pub(in crate::ui::plugins) fn granted_capabilities(
         &self,
         profile: (u64, u64),
@@ -87,11 +74,7 @@ impl PluginCenter {
         {
             return Vec::new();
         }
-        let Some(session) = self
-            .sessions
-            .iter()
-            .find(|session| lease.matches(&self.index, session))
-        else {
+        let Some(session) = self.sessions.iter().find(|s| lease.matches(&self.index, s)) else {
             return Vec::new();
         };
         lease
@@ -102,14 +85,11 @@ impl PluginCenter {
             .collect()
     }
 
-    /// Check whether `lease` still has a verified, enabled installation and live
-    /// matching session in this center.
     pub(in crate::ui::plugins) fn lease_active(&self, profile: (u64, u64), lease: &Lease) -> bool {
         self.mode == ProfileMode::Normal
             && self.installation(profile, &lease.owner).is_some()
-            && self.inspect(|index, sessions| {
-                sessions.iter().any(|session| lease.matches(index, session))
-            }) == Some(true)
+            && self.inspect(|index, sessions| sessions.iter().any(|s| lease.matches(index, s)))
+                == Some(true)
     }
 
     pub(in crate::ui::plugins) fn submit_script_command(
@@ -248,8 +228,6 @@ impl PluginCenter {
         self.finish_script(profile, lease, ready)
     }
 
-    /// Re-render an already-mounted script panel on its existing authorized
-    /// session after a callback updates per-window media state.
     pub(in crate::ui::plugins) fn submit_script_panel_rerender(
         &mut self,
         profile: (u64, u64),
@@ -307,8 +285,6 @@ impl PluginCenter {
         self.finish_script(profile, lease, ready)
     }
 
-    /// Issue a fresh activation lease for an explicit script command/panel call
-    /// (used by both UI approval flows and integration tests).
     #[cfg(test)]
     pub(in crate::ui::plugins) fn issue_script_lease(
         &mut self,

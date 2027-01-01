@@ -74,10 +74,38 @@ impl Editor {
     pub fn new(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
         Self::with(true, style, labels, cx)
     }
-
     /// A field without line breaks. Enter emits [`EditorEvent::Submit`].
     pub fn single_line(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
         Self::with(false, style, labels, cx)
+    }
+    pub fn text(&self) -> &str {
+        &self.model.text
+    }
+    pub fn revision(&self) -> u64 {
+        self.model.revision
+    }
+    pub fn selections(&self) -> &[Selection] {
+        &self.model.selections
+    }
+    pub fn caret(&self) -> usize {
+        self.model.primary().head
+    }
+    pub fn line(&self) -> usize {
+        self.model.line_of(self.caret()) + 1
+    }
+    pub(super) fn clear_cache(&self) {
+        *self.cache.borrow_mut() = LineCache::default();
+    }
+    pub fn set_limit(&mut self, bytes: usize) {
+        self.model.limit = bytes;
+    }
+    /// Insert at every caret, for example a time from the player.
+    pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit(w, cx, |m| m.insert(text, Kind::Other));
+    }
+    /// Select a byte range and scroll to it.
+    pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(w, cx, |m| m.select_one(sel));
     }
 
     fn with(multiline: bool, style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
@@ -100,28 +128,6 @@ impl Editor {
             caret_on: true,
             blink: None,
         }
-    }
-
-    pub(super) fn clear_cache(&self) {
-        *self.cache.borrow_mut() = LineCache::default();
-    }
-    pub fn text(&self) -> &str {
-        &self.model.text
-    }
-    pub fn revision(&self) -> u64 {
-        self.model.revision
-    }
-    pub fn set_limit(&mut self, bytes: usize) {
-        self.model.limit = bytes;
-    }
-    pub fn selections(&self) -> &[Selection] {
-        &self.model.selections
-    }
-    pub fn caret(&self) -> usize {
-        self.model.primary().head
-    }
-    pub fn line(&self) -> usize {
-        self.model.line_of(self.caret()) + 1
     }
 
     fn refresh(&self, cx: &mut Context<Self>) {
@@ -196,16 +202,6 @@ impl Editor {
         }
     }
 
-    /// Insert at every caret, for example a time from the player.
-    pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
-        self.edit(w, cx, |m| m.insert(text, Kind::Other));
-    }
-
-    /// Select a byte range and scroll to it.
-    pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
-        self.step(w, cx, |m| m.select_one(sel));
-    }
-
     pub(super) fn step(
         &mut self,
         w: &mut Window,
@@ -265,10 +261,19 @@ impl Render for Editor {
         } else {
             Role::TextInput
         };
-        let body = div().id("text").role(role);
-        let body = body.aria_label(self.labels.editor.clone()).w_full();
-        let body = body.flex_1().min_h_0().track_focus(&self.focus);
-        let body = body.on_key_down(cx.listener(Self::key));
+        let elem = EditorElement {
+            editor: cx.entity(),
+        };
+        let body = div()
+            .id("text")
+            .role(role)
+            .aria_label(self.labels.editor.clone())
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(elem);
         let root = div().flex().flex_col().w_full();
         let root = if multi {
             root.h_full().bg(self.style.background)
@@ -276,8 +281,6 @@ impl Render for Editor {
             root.h(self.style.line_height)
         };
         root.children(self.find_bar.as_ref().map(|b| b.render(self, cx)))
-            .child(body.child(EditorElement {
-                editor: cx.entity(),
-            }))
+            .child(body)
     }
 }

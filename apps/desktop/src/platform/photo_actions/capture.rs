@@ -250,11 +250,7 @@ fn frame_geometry(raster: Raster, layout: VideoLayout, viewport: [f32; 2]) -> io
 }
 
 fn jpeg(w: u32, h: u32, bgra: &[u8], token: &CancelToken) -> io::Result<Vec<u8>> {
-    let mut rgb = pixels::rgba(w, h, bgra)?;
-    for i in 0..rgb.len() / 4 {
-        rgb.copy_within(i * 4..i * 4 + 3, i * 3);
-    }
-    rgb.truncate(rgb.len() / 4 * 3);
+    let rgb = pixels::rgb(w, h, bgra)?;
     active(token)?;
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 92)

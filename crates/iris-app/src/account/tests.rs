@@ -118,8 +118,11 @@ fn ext_reply(target: External, now: Instant) -> Reply {
     make_reply(31, later(now), Granted::External(target))
 }
 
+fn begin(a: &mut Account, action: Action, now: Instant) -> Result<Request, Error> {
+    a.begin(action, now, later(now))
+}
 fn login(a: &mut Account, who: u64, now: Instant) -> Lease {
-    let req = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    let req = begin(a, Action::Login(GOOGLE), now).unwrap();
     Service::default()
         .answer(a, &req, GOOGLE, who, now)
         .unwrap();
@@ -136,40 +139,23 @@ fn guest_has_no_background_requests_and_never_silently_binds() {
         Action::Bind(GOOGLE),
         Action::Authorize(repository()),
     ] {
-        assert!(account.begin(action, now, later(now)).is_err());
+        assert!(begin(&mut account, action, now).is_err());
     }
     let mut account = Account::for_profile(ProfileMode::Normal, local(), id(4), None);
-    assert!(
-        account
-            .begin(Action::Login(GITHUB), now, later(now))
-            .is_err()
-    );
+    assert!(begin(&mut account, Action::Login(GITHUB), now).is_err());
     assert!(account.identity(now).is_none());
     let mut account = profile();
-    assert!(
-        account
-            .begin(Action::Bind(GOOGLE), now, later(now))
-            .is_err()
-    );
-    assert!(
-        account
-            .lease(Authority::External(repository()), now)
-            .is_none()
-    );
+    assert!(begin(&mut account, Action::Bind(GOOGLE), now).is_err());
+    let repo_auth = Authority::External(repository());
+    assert!(account.lease(repo_auth, now).is_none());
     assert_eq!(server.exchanges, 0);
-    let req = account
-        .begin(Action::Login(GITHUB), now, later(now))
-        .unwrap();
+    let req = begin(&mut account, Action::Login(GITHUB), now).unwrap();
     assert_eq!(
         server.answer(&mut account, &req, GITHUB, 11, now),
         Ok(Retention::System)
     );
     assert_eq!((server.exchanges, server.saved.len()), (1, 1));
-    assert!(
-        account
-            .lease(Authority::External(repository()), now)
-            .is_none()
-    );
+    assert!(account.lease(repo_auth, now).is_none());
 }
 
 #[test]
@@ -178,8 +164,8 @@ fn browser_state_is_single_use_and_bound_to_profile_provider_and_expiry() {
     let mut a = profile();
     let mut other = Account::for_profile(ProfileMode::Normal, local(), id(7), Some(id(5)));
     let mut service = Service::default();
-    let first = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
-    let other_req = other.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    let first = begin(&mut a, Action::Login(GOOGLE), now).unwrap();
+    let other_req = begin(&mut other, Action::Login(GOOGLE), now).unwrap();
     assert!(service.answer(&mut other, &first, GOOGLE, 10, now).is_err());
     assert!(service.answer(&mut a, &first, GITHUB, 10, now).is_err());
     assert!(
@@ -189,7 +175,7 @@ fn browser_state_is_single_use_and_bound_to_profile_provider_and_expiry() {
     );
     assert_eq!(service.exchanges, 0);
     a.cancel(&first);
-    let req = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    let req = begin(&mut a, Action::Login(GOOGLE), now).unwrap();
     assert!(!a.cancel(&first));
     assert!(service.answer(&mut a, &first, GOOGLE, 10, now).is_err());
     assert_eq!(a.accept_callback(&req, GOOGLE, now), Ok(()));
@@ -206,29 +192,22 @@ fn identity_cannot_be_merged_by_email_or_lose_its_only_provider() {
     let (alice, bob) = (Service::subject(GOOGLE, 10), Service::subject(GITHUB, 11));
     assert_eq!(alice.email, bob.email);
     let original = login(&mut account, alice.account, now);
-    assert!(
-        account
-            .begin(Action::Login(GITHUB), now, later(now))
-            .is_err()
-    );
+    assert!(begin(&mut account, Action::Login(GITHUB), now).is_err());
     assert_eq!(
-        account.begin(Action::Unbind(GOOGLE), now, later(now)).err(),
+        begin(&mut account, Action::Unbind(GOOGLE), now).err(),
         Some(Error::LastProvider)
     );
-    let link = account
-        .begin(Action::Bind(GITHUB), now, later(now))
-        .unwrap();
+    let link = begin(&mut account, Action::Bind(GITHUB), now).unwrap();
     let mut server = Service::default();
     assert_eq!(
         server.answer(&mut account, &link, bob.provider, bob.account, now),
         Err(Error::OwnedElsewhere)
     );
-    assert!(account.current(&original, now) && server.saved.is_empty());
+    assert!(account.current(&original, now));
+    assert!(server.saved.is_empty());
 
     // A successful HTTP response naming the other principal must also fail.
-    let link = account
-        .begin(Action::Bind(GITHUB), now, later(now))
-        .unwrap();
+    let link = begin(&mut account, Action::Bind(GITHUB), now).unwrap();
     account.accept_callback(&link, GITHUB, now).unwrap();
     let other = make_reply(
         32,
@@ -248,7 +227,7 @@ fn identity_cannot_be_merged_by_email_or_lose_its_only_provider() {
         (Action::Bind(GITHUB), GITHUB, Methods::Both),
         (Action::Unbind(GOOGLE), GOOGLE, Methods::Only(GITHUB)),
     ] {
-        let req = account.begin(action, now, later(now)).unwrap();
+        let req = begin(&mut account, action, now).unwrap();
         if matches!(action, Action::Bind(_)) {
             account.accept_callback(&req, provider, now).unwrap();
         }
@@ -259,7 +238,7 @@ fn identity_cannot_be_merged_by_email_or_lose_its_only_provider() {
         );
     }
     assert_eq!(
-        account.begin(Action::Unbind(GITHUB), now, later(now)).err(),
+        begin(&mut account, Action::Unbind(GITHUB), now).err(),
         Some(Error::LastProvider)
     );
 }
@@ -511,21 +490,12 @@ fn recipients_and_profile_openings_stay_distinct_even_with_identical_handle_numb
             );
         }
     }
-    for different in [
-        Local {
-            channel: id(20),
-            ..local()
-        },
-        Local {
-            profile: id(21),
-            ..local()
-        },
-        Local {
-            device: id(22),
-            ..local()
-        },
-        local(),
-    ] {
+    let loc = |c, p, d| Local {
+        channel: id(c),
+        profile: id(p),
+        device: id(d),
+    };
+    for different in [loc(20, 2, 3), loc(1, 21, 3), loc(1, 2, 22), local()] {
         let mut reopened = Account::for_profile(ProfileMode::Normal, different, id(8), Some(id(5)));
         let target = Authority::External(repository());
         let fresh = authorize(&mut reopened, repository(), now);
@@ -542,16 +512,16 @@ fn recipients_and_profile_openings_stay_distinct_even_with_identical_handle_numb
 fn signing_out_mid_login_rejects_old_reply_without_disturbing_new_request() {
     let now = Instant::now();
     let mut a = profile();
-    let old = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    let old = begin(&mut a, Action::Login(GOOGLE), now).unwrap();
     assert_eq!(
-        a.begin(Action::Login(GITHUB), now, later(now)).err(),
+        begin(&mut a, Action::Login(GITHUB), now).err(),
         Some(Error::Busy)
     );
     assert_eq!((old.profile_session(), old.service()), (id(4), Some(id(5))));
     assert!(old.local() == local());
     a.accept_callback(&old, GOOGLE, now).unwrap();
     assert!(a.logout().is_none());
-    let current = a.begin(Action::Login(GITHUB), now, later(now)).unwrap();
+    let current = begin(&mut a, Action::Login(GITHUB), now).unwrap();
     assert_eq!(
         a.finish(
             &old,
@@ -564,7 +534,8 @@ fn signing_out_mid_login_rejects_old_reply_without_disturbing_new_request() {
     assert!(current.live(now));
     let mut service = Service::default();
     assert!(service.answer(&mut a, &current, GITHUB, 11, now).is_ok());
-    assert!(a.identity(now).unwrap().space == space(11) && service.saved.len() == 1);
+    assert!(a.identity(now).unwrap().space == space(11));
+    assert_eq!(service.saved.len(), 1);
 }
 
 #[test]
@@ -572,18 +543,17 @@ fn revoking_pending_authorization_and_expiring_a_repository_are_local_to_it() {
     let now = Instant::now();
     let mut a = profile();
     let iris = login(&mut a, 10, now);
-    let mut request = a
-        .begin(Action::Authorize(repository()), now, later(now))
-        .unwrap();
-    assert!(request.service().is_none() && request.origin().is_none());
-    assert!(a.revoke(repository()).is_none() && !request.live(now));
-    request = a
-        .begin(Action::Authorize(repository()), now, later(now))
-        .unwrap();
+    let mut request = begin(&mut a, Action::Authorize(repository()), now).unwrap();
+    assert!(request.service().is_none());
+    assert!(request.origin().is_none());
+    assert!(a.revoke(repository()).is_none());
+    assert!(!request.live(now));
+    request = begin(&mut a, Action::Authorize(repository()), now).unwrap();
     let end = now + Duration::from_secs(1);
     let short = make_reply(32, end, Granted::External(repository()));
     a.finish(&request, Ok(short), now, |_| Ok(())).unwrap();
-    assert!(a.lease(Authority::External(repository()), end).is_none() && a.current(&iris, end));
+    assert!(a.lease(Authority::External(repository()), end).is_none());
+    assert!(a.current(&iris, end));
 }
 
 #[test]

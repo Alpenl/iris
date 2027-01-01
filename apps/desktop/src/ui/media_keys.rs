@@ -30,7 +30,7 @@ impl Keys {
         if mode != Mode::Normal {
             return Self::default();
         }
-        let (sender, receiver) = async_channel::bounded(1);
+        let (sender, receiver) = async_channel::bounded(8);
         let resolve = move |cx: &App, id| {
             let (view, session) = owner(cx, id)?;
             let view = view.upgrade()?;

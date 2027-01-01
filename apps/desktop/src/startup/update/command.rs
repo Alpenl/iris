@@ -161,22 +161,22 @@ mod tests {
             }))
         );
         for rejected in [
-            vec!["--update-policy", "disabled"],
-            vec!["--profile-dir", root, "--update-policy"],
-            vec!["--profile-dir", root, "--update-policy", "auto"],
-            vec!["--profile-dir", root, "--update-policy", "--safe-mode"],
-            vec![
+            &["--update-policy", "disabled"][..],
+            &["--profile-dir", root, "--update-policy"],
+            &["--profile-dir", root, "--update-policy", "auto"],
+            &["--profile-dir", root, "--update-policy", "--safe-mode"],
+            &[
                 "--profile-dir",
                 root,
                 "--update-policy",
                 "disabled",
                 "--confirm",
             ],
-            vec!["--profile-dir", root, "--update-policy", "notify", "movie"],
-            vec!["--profile-dir", root, "--update-status", "--install"],
-            vec!["--profile-dir", root, "--update-status", "--private-window"],
+            &["--profile-dir", root, "--update-policy", "notify", "movie"],
+            &["--profile-dir", root, "--update-status", "--install"],
+            &["--profile-dir", root, "--update-status", "--private-window"],
         ] {
-            assert!(parse(&args(&rejected)).unwrap().is_err(), "{rejected:?}");
+            assert!(parse(&args(rejected)).unwrap().is_err(), "{rejected:?}");
         }
         for prefix in [
             "--",
@@ -186,16 +186,8 @@ mod tests {
             "--portable",
             "--dev-profile",
         ] {
-            assert!(
-                parse(&args(&[
-                    prefix,
-                    "--profile-dir",
-                    root,
-                    "--update-policy",
-                    "disabled"
-                ]))
-                .is_none()
-            );
+            let cmd = [prefix, "--profile-dir", root, "--update-policy", "disabled"];
+            assert!(parse(&args(&cmd)).is_none());
         }
         assert!(parse(&args(&["--profile-dir", root, "--", "--update-policy"])).is_none());
         assert!(parse(&args(&["--profile-dir", root, "--backup-profile", root])).is_none());

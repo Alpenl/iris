@@ -36,12 +36,12 @@ fn contents(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         .unwrap()
         .map(|entry| {
             let file = entry.unwrap().path();
-            let bytes = if file.metadata().unwrap().len() == 0 {
+            let b = if file.metadata().unwrap().len() == 0 {
                 Vec::new()
             } else {
                 fs::read(&file).unwrap()
             };
-            (file, bytes)
+            (file, b)
         })
         .collect()
 }
@@ -74,15 +74,7 @@ fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
     assert_eq!(text.len(), expected_len);
     assert_eq!(plan.write_bytes(), 0);
     assert_eq!(contents(root).len(), before.len() + 1);
-    for forbidden in [
-        "privacy",
-        "telemetry",
-        "plugin",
-        "unknown",
-        "account",
-        "synthetic",
-        "discarded",
-    ] {
+    for forbidden in "privacy|telemetry|plugin|unknown|account|synthetic|discarded".split('|') {
         assert!(!text.contains(forbidden));
     }
     assert_eq!(
@@ -130,15 +122,16 @@ fn cancellation_needs_neither_a_source_nor_a_new_write() {
 fn active_legacy_writers_and_unfinished_transactions_block_both_steps() {
     let temp = tempfile::tempdir().unwrap();
     let (source, profile) = setup(temp.path());
+    let err = || preview(&source, &profile).err();
     for lock in LOCKS {
         let mut plan = preview(&source, &profile).unwrap();
-        let active = fs::File::options()
+        let active = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(source.join(lock))
             .unwrap();
         active.try_lock().unwrap();
-        assert_eq!(preview(&source, &profile).err(), Some(ImportError::Busy));
+        assert_eq!(err(), Some(ImportError::Busy));
         assert_eq!(plan.confirm(&profile), Err(ImportError::Busy));
         drop(active);
         assert_eq!(plan.status(), Status::Expired);
@@ -148,20 +141,14 @@ fn active_legacy_writers_and_unfinished_transactions_block_both_steps() {
         let mut plan = preview(&source, &profile).unwrap();
         let journal = source.join(name);
         fs::create_dir(&journal).unwrap();
-        assert_eq!(
-            preview(&source, &profile).err(),
-            Some(ImportError::Unfinished)
-        );
+        assert_eq!(err(), Some(ImportError::Unfinished));
         assert_eq!(plan.confirm(&profile), Err(ImportError::Unfinished));
         fs::rename(journal, temp.path().join(name)).unwrap();
     }
     for name in LOCKS {
         let lock = source.join(name);
         fs::rename(&lock, temp.path().join(name)).unwrap();
-        assert_eq!(
-            preview(&source, &profile).err(),
-            Some(ImportError::Unavailable)
-        );
+        assert_eq!(err(), Some(ImportError::Unavailable));
         assert!(!lock.exists());
         fs::rename(temp.path().join(name), lock).unwrap();
     }
@@ -225,67 +212,27 @@ fn malformed_or_ambiguous_sources_never_fall_back_to_next_defaults() {
     let temp = tempfile::tempdir().unwrap();
     let (source, profile) = setup(temp.path());
     let path = source.join("settings.conf");
-    for bad in [
-        "no-equals\n",
-        "seek_step=NaN\n",
-        "seek_step=3\r\r\n",
-        "seek_step=3\u{000b}\n",
-        "seek_step=3\u{2028}\n",
-        "seek_step=3\n# x\rprivacy_mode=bad\n",
-        "seek_step=1.234\n",
-        "seek_step=61\n",
-        "seek_step=8\nseek_step=8\n",
-        "seek_step=3\nbad key=value\n",
-        "seek_step=3\nprivacy_mode=unknown\n",
-        "seek_step=3\nui_size=unsupported\n",
-        "seek_step=3\nscreenshot_dir=relative/path\n",
-        "seek_step=3\ntelemetry_errors=yes\n",
-        "seek_step=3\nunknown=one\nunknown=two\n",
-        "seek_step=3\nunknown=bad\0value\n",
-        "resume_playback=true\nfit_window_to_video=true\n",
-        "simultaneous_playback=1\n",
-        "always_on_top_mode=auto\n",
-        "open_window_size=500%\n",
-        "fullscreen_hide_ms=900\n",
-        "remember_window_size=true",
-    ] {
+    let err = || preview(&source, &profile).err();
+    let cases = "no-equals\n|seek_step=NaN\n|seek_step=3\r\r\n|seek_step=3\u{000b}\n|seek_step=3\u{2028}\n|seek_step=3\n# x\rprivacy_mode=bad\n|seek_step=1.234\n|seek_step=61\n|seek_step=8\nseek_step=8\n|seek_step=3\nbad key=value\n|seek_step=3\nprivacy_mode=unknown\n|seek_step=3\nui_size=unsupported\n|seek_step=3\nscreenshot_dir=relative/path\n|seek_step=3\ntelemetry_errors=yes\n|seek_step=3\nunknown=one\nunknown=two\n|seek_step=3\nunknown=bad\0value\n|resume_playback=true\nfit_window_to_video=true\n|simultaneous_playback=1\n|always_on_top_mode=auto\n|open_window_size=500%\n|fullscreen_hide_ms=900\n|remember_window_size=true";
+    for bad in cases.split('|') {
         fs::write(&path, bad).unwrap();
-        assert_eq!(
-            preview(&source, &profile).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(err(), Some(ImportError::InvalidSource));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     }
-    for skipped in [
-        format!("unknown={}\n", "x".repeat(4097)),
-        (0..257)
-            .map(|n| format!("future_{n}=x\n"))
-            .collect::<String>(),
-    ] {
+    let many: String = (0..257).map(|n| format!("future_{n}=x\n")).collect();
+    for skipped in [format!("unknown={}\n", "x".repeat(4097)), many] {
         fs::write(&path, format!("seek_step=3\n{skipped}")).unwrap();
-        assert_eq!(
-            preview(&source, &profile).err(),
-            Some(ImportError::InvalidSource)
-        );
+        assert_eq!(err(), Some(ImportError::InvalidSource));
     }
     fs::write(&path, b"seek_step=3\n#\xff\n").unwrap();
-    assert_eq!(
-        preview(&source, &profile).err(),
-        Some(ImportError::InvalidSource)
-    );
+    assert_eq!(err(), Some(ImportError::InvalidSource));
     fs::write(&path, "telemetry_enabled=false\n").unwrap();
-    assert_eq!(
-        preview(&source, &profile).err(),
-        Some(ImportError::NoPreferences)
-    );
+    assert_eq!(err(), Some(ImportError::NoPreferences));
     fs::File::create(&path)
         .unwrap()
         .set_len((2 << 20) + 1)
         .unwrap();
-    assert_eq!(
-        preview(&source, &profile).err(),
-        Some(ImportError::InvalidSource)
-    );
+    assert_eq!(err(), Some(ImportError::InvalidSource));
     assert!(!profile.root().unwrap().join("settings.toml").exists());
 }
 
@@ -293,27 +240,18 @@ fn malformed_or_ambiguous_sources_never_fall_back_to_next_defaults() {
 fn only_an_explicit_disjoint_source_with_single_link_files_is_accepted() {
     let temp = tempfile::tempdir().unwrap();
     let (source, profile) = setup(temp.path());
+    let err = |p: &Path| preview(p, &profile).err();
     for rejected in [Path::new("legacy"), temp.path(), profile.root().unwrap()] {
-        assert_eq!(
-            preview(rejected, &profile).err(),
-            Some(ImportError::Unavailable)
-        );
+        assert_eq!(err(rejected), Some(ImportError::Unavailable));
     }
     let settings = source.join("settings.conf");
     fs::hard_link(&settings, temp.path().join("other")).unwrap();
-    assert_eq!(
-        preview(&source, &profile).err(),
-        Some(ImportError::Unavailable)
-    );
+    assert_eq!(err(&source), Some(ImportError::Unavailable));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
         fs::rename(&settings, source.join("detached")).unwrap();
-        symlink(source.join("detached"), &settings).unwrap();
-        assert_eq!(
-            preview(&source, &profile).err(),
-            Some(ImportError::Unavailable)
-        );
+        std::os::unix::fs::symlink(source.join("detached"), &settings).unwrap();
+        assert_eq!(err(&source), Some(ImportError::Unavailable));
     }
     assert!(!profile.root().unwrap().join("settings.toml").exists());
 }

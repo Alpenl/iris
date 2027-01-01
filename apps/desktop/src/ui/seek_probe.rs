@@ -28,8 +28,12 @@ impl Desktop {
         if !state.paused || !matches!(pixel, Some([175..=255, ..=80, ..=80])) {
             return Err("expected a paused red frame before timing the seek");
         }
+        let vp = viewport(window);
+        if !vp.iter().all(|v| v.is_finite() && *v > 0.) {
+            return Err("invalid seek trial viewport");
+        }
         self.seek_trial = Some(Trial {
-            viewport: viewport(window),
+            viewport: vp,
             hardware_decode: state.hwdec_active,
             meter: Meter::start(request, state.position)?,
         });

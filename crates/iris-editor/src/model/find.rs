@@ -21,28 +21,64 @@ pub(super) fn occurrences(text: &str, query: &str, exact: bool) -> Vec<Range<usi
     if query.is_empty() || query.len() > text.len() {
         return Vec::new();
     }
-    if exact || !query.bytes().any(|b| b.is_ascii_alphabetic()) {
+    let pat = query.as_bytes();
+    let rpos = pat.iter().rposition(u8::is_ascii_alphabetic);
+    let Some(anchor) = (!exact).then_some(rpos).flatten() else {
         return text
             .match_indices(query)
-            .map(|(i, _)| i..i + query.len())
+            .map(|(i, _)| i..i + pat.len())
             .collect();
-    }
-    let (hay, pat) = (text.as_bytes(), query.as_bytes());
-    let (qlen, first) = (pat.len(), pat[0].to_ascii_lowercase());
-    let hit = |&b: &u8| {
-        if first.is_ascii_lowercase() {
-            (b | 0x20) == first
-        } else {
-            b == first
-        }
     };
-    let (mut found, mut at, limit) = (Vec::new(), 0, hay.len() - qlen);
+    const LO: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let hay = text.as_bytes();
+    let (qlen, limit, key) = (
+        pat.len(),
+        hay.len() - pat.len(),
+        pat[anchor].to_ascii_lowercase(),
+    );
+    let g_ix = if anchor == 0 { qlen - 1 } else { 0 };
+    let (g_key, g_or) = (
+        pat[g_ix].to_ascii_lowercase(),
+        if pat[g_ix].is_ascii_alphabetic() {
+            LO
+        } else {
+            0
+        },
+    );
+    let (mask_a, mask_g) = (u64::from_ne_bytes([key; 8]), u64::from_ne_bytes([g_key; 8]));
+    let (mut found, mut at) = (Vec::new(), 0usize);
+    while at + 8 <= limit + 1 {
+        let wa = u64::from_le_bytes(hay[at + anchor..at + anchor + 8].try_into().unwrap());
+        let wg = u64::from_le_bytes(hay[at + g_ix..at + g_ix + 8].try_into().unwrap());
+        let (xa, xg) = ((wa | LO) ^ mask_a, (wg | g_or) ^ mask_g);
+        let mut z = xa.wrapping_sub(ONE) & !xa & xg.wrapping_sub(ONE) & !xg & HI;
+        if z == 0 {
+            at += 8;
+            continue;
+        }
+        let mut skip_to = at + 8;
+        while z != 0 {
+            let cand = at + (z.trailing_zeros() >> 3) as usize;
+            if hay[cand..cand + qlen].eq_ignore_ascii_case(pat) {
+                found.push(cand..cand + qlen);
+                skip_to = (cand + qlen).max(at + 8);
+                if cand + qlen >= at + 8 {
+                    break;
+                }
+                z &= !0u64 << ((cand + qlen - at) * 8);
+                continue;
+            }
+            z &= z - 1;
+        }
+        at = skip_to;
+    }
     while at <= limit {
-        let Some(off) = hay[at..=limit].iter().position(hit) else {
-            break;
-        };
-        at += off;
-        if hay[at..at + qlen].eq_ignore_ascii_case(pat) {
+        if (hay[at + anchor] | 0x20) == key
+            && (hay[at + g_ix] | (g_or as u8)) == g_key
+            && hay[at..at + qlen].eq_ignore_ascii_case(pat)
+        {
             found.push(at..at + qlen);
             at += qlen;
         } else {
@@ -133,12 +169,8 @@ impl Model {
             return true;
         };
         let (range, text) = (self.find.matches[index].clone(), self.clean(with));
-        let end = range.start + text.len();
-        let ok = self.apply(
-            vec![(range, text)],
-            Some((vec![Selection::caret(end)], 0)),
-            Kind::Other,
-        );
+        let sel = vec![Selection::caret(range.start + text.len())];
+        let ok = self.apply(vec![(range, text)], Some((sel, 0)), Kind::Other);
         if ok {
             self.find_step(false, true);
         }

@@ -2,8 +2,8 @@ use super::Desktop;
 use super::input::{Purpose, SingleLine};
 use super::kit::{self, ButtonSize, ButtonStyle, ButtonVariant};
 use gpui::{
-    AccessibleAction, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role,
-    Window, div, prelude::*, px,
+    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Window, div, prelude::*,
+    px,
 };
 use std::time::Duration;
 
@@ -62,10 +62,13 @@ impl Desktop {
             }
             let action = self.player.state().jump(&field.draft.text);
             let Some(action) = action.filter(|_| field.draft.error.is_none()) else {
+                let err = self
+                    .workspace_appearance(cx)
+                    .label("请输入范围内的有效时间", "Enter a valid time in range");
                 let focus = field.focus.clone();
                 window.focus(&focus, cx);
                 jump.field.update(cx, |field, cx| {
-                    field.draft.error.get_or_insert("请输入范围内的有效时间");
+                    field.draft.error.get_or_insert(err);
                     cx.notify();
                 });
                 return;
@@ -131,38 +134,33 @@ impl Desktop {
             .duration
             .map_or_else(|| "--:--".to_owned(), format_clock);
         let field_id = jump.field.entity_id();
+        let title = a.label("跳转到指定时间", "Jump to time");
         let button = |yes: bool| {
-            let (id, name, focus) = if yes {
-                ("jump-accept", "跳转", &jump.accept)
+            let (id, name, focus, variant) = if yes {
+                (
+                    "jump-accept",
+                    a.label("跳转", "Jump"),
+                    &jump.accept,
+                    ButtonVariant::Primary,
+                )
             } else {
-                ("jump-cancel", "取消", &jump.cancel)
-            };
-            let weak = cx.weak_entity();
-            let finish = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                if view
-                    .jump
-                    .as_ref()
-                    .is_some_and(|jump| jump.field.entity_id() == field_id)
-                {
-                    view.finish_jump(yes, window, cx);
-                }
-            };
-            let variant = if yes {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Secondary
+                (
+                    "jump-cancel",
+                    a.label("取消", "Cancel"),
+                    &jump.cancel,
+                    ButtonVariant::Secondary,
+                )
             };
             kit::style_button(
-                div()
-                    .id(id)
-                    .accessibility_id(id)
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .track_focus(focus)
-                    .on_click(cx.listener(move |view, _, window, cx| finish(view, window, cx)))
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| finish(view, window, cx));
-                    }),
+                super::controls::command_button(id, name, focus, cx, move |view, window, cx| {
+                    if view
+                        .jump
+                        .as_ref()
+                        .is_some_and(|jump| jump.field.entity_id() == field_id)
+                    {
+                        view.finish_jump(yes, window, cx);
+                    }
+                }),
                 ButtonStyle::new(variant, ButtonSize::Md),
                 t,
             )
@@ -189,7 +187,7 @@ impl Desktop {
                 // from the previous dialog to a new field or button.
                 kit::modal_card(
                     ("jump", field_id),
-                    "跳转到指定时间",
+                    title,
                     (380. * scale).round(),
                     (420. * scale).round(),
                     false,
@@ -201,7 +199,7 @@ impl Desktop {
                 .p(px(20.))
                 .gap(px(14.))
                 .child(
-                    kit::ellipsis_text("跳转到指定时间")
+                    kit::ellipsis_text(title)
                         .w_full()
                         .flex_none()
                         .font_weight(FontWeight::MEDIUM)

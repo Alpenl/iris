@@ -22,14 +22,10 @@ enum LookupResult {
 impl LookupResult {
     fn new(result: io::Result<impl Iterator<Item = SocketAddr>>) -> Self {
         const MAX_ADDRESSES: usize = 64;
-        let addrs = match result {
-            Ok(addrs) => addrs,
-            Err(err) => return Self::Failed(err.kind()),
+        let Ok(addrs) = result else {
+            return Self::Failed(result.err().unwrap().kind());
         };
-        let ips: Vec<_> = addrs
-            .take(MAX_ADDRESSES + 1)
-            .map(|addr| addr.ip())
-            .collect();
+        let ips: Vec<_> = addrs.take(MAX_ADDRESSES + 1).map(|a| a.ip()).collect();
         if ips.len() > MAX_ADDRESSES {
             Self::AddressLimit
         } else {

@@ -12,6 +12,22 @@ pub(super) struct Mapping {
 fn boolean(value: &str) -> Result<bool, ImportError> {
     value.parse().map_err(|_| InvalidSource)
 }
+fn choice(v: &str, opts: &str) -> Result<String, ImportError> {
+    opts.split('|')
+        .any(|o| o == v)
+        .then(|| v.into())
+        .ok_or(InvalidSource)
+}
+
+fn flag(v: &str, t: &str, f: &str) -> Result<bool, ImportError> {
+    if v == t {
+        Ok(true)
+    } else if v == f {
+        Ok(false)
+    } else {
+        Err(InvalidSource)
+    }
+}
 
 fn preference(key: &str, value: &str) -> Result<Option<Change>, ImportError> {
     Ok(Some(match key {
@@ -26,50 +42,28 @@ fn preference(key: &str, value: &str) -> Result<Option<Change>, ImportError> {
         "resume_playback" => Change::ResumePlayback(boolean(value)?),
         "simultaneous_playback" => Change::SimultaneousPlayback(boolean(value)?),
         "fullscreen_hide_ms" => {
-            let ms = value.parse().map_err(|_| InvalidSource)?;
-            if !(1000..=10000).contains(&ms) {
+            let ms = value.parse().ok().filter(|ms| (1000..=10000).contains(ms));
+            Change::FullscreenHideMs(ms.ok_or(InvalidSource)?)
+        }
+        "fit_window_to_video" => Change::FitWindowToVideo(flag(value, "on", "off")?),
+        "window_frame" => Change::FramelessWindow(flag(value, "frameless", "standard")?),
+        "always_on_top_mode" => {
+            Change::AlwaysOnTopMode(choice(value, "never|always|while_playing")?)
+        }
+        "open_window_size" => {
+            Change::OpenWindowSize(choice(value, "default|50%|100%|150%|200%|fullscreen")?)
+        }
+        "screenshot_dir" => {
+            let bad =
+                value.len() > 1024 || value.trim_end() != value || !Path::new(value).is_absolute();
+            if !value.is_empty() && bad {
                 return Err(InvalidSource);
             }
-            Change::FullscreenHideMs(ms)
-        }
-        "fit_window_to_video" => Change::FitWindowToVideo(match value {
-            "on" => true,
-            "off" => false,
-            _ => return Err(InvalidSource),
-        }),
-        "window_frame" => Change::FramelessWindow(match value {
-            "frameless" => true,
-            "standard" => false,
-            _ => return Err(InvalidSource),
-        }),
-        "always_on_top_mode" => match value {
-            "never" | "always" | "while_playing" => Change::AlwaysOnTopMode(value.into()),
-            _ => return Err(InvalidSource),
-        },
-        "open_window_size" => match value {
-            "default" | "50%" | "100%" | "150%" | "200%" | "fullscreen" => {
-                Change::OpenWindowSize(value.into())
-            }
-            _ => return Err(InvalidSource),
-        },
-        // The frozen writer blocks invalid values of these omitted keys.
-        // This check is lexical. Never resolve or open an embedded path.
-        "screenshot_dir"
-            if !value.is_empty()
-                && (value.len() > 1024
-                    || value.trim_end() != value
-                    || !Path::new(value).is_absolute()) =>
-        {
-            return Err(InvalidSource);
-        }
-        "ui_size" if !matches!(value, "small" | "standard" | "large" | "xlarge") => {
-            return Err(InvalidSource);
-        }
-        "privacy_mode" | "telemetry_enabled" | "telemetry_errors" => {
-            // A damaged privacy setting also blocked the frozen writer.
-            // Even a valid setting never grants a permission here.
-            boolean(value)?;
             return Ok(None);
+        }
+        "ui_size" => return choice(value, "small|standard|large|xlarge").map(|_| None),
+        "privacy_mode" | "telemetry_enabled" | "telemetry_errors" => {
+            return boolean(value).map(|_| None);
         }
         _ => return Ok(None),
     }))
@@ -106,11 +100,12 @@ impl Mapping {
             } else {
                 value.trim()
             };
-            if key.is_empty()
-                || key.len() > 128
-                || !key
+            let key_ok = !key.is_empty()
+                && key.len() <= 128
+                && key
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            if !key_ok
                 || !keys.insert(key)
                 || value.len() > 4096
                 || value.chars().any(char::is_control)
@@ -123,16 +118,15 @@ impl Mapping {
                 None => return Err(InvalidSource),
             }
         }
-        if changes.is_empty() {
-            return Err(NoPreferences);
-        }
-        Ok(Self { changes, omitted })
+        (!changes.is_empty())
+            .then_some(Self { changes, omitted })
+            .ok_or(NoPreferences)
     }
 
-    pub fn differences(&self, current: &Preferences) -> usize {
+    pub fn differences(&self, cur: &Preferences) -> usize {
         self.changes
             .iter()
-            .filter(|change| **change != change.from_preferences(current))
+            .filter(|c| **c != c.from_preferences(cur))
             .count()
     }
 }

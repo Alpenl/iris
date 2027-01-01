@@ -26,6 +26,27 @@ pub(crate) fn is_fence_like(line: &str) -> bool {
     let b = line.trim_start().as_bytes();
     b.starts_with(b"```") || b.starts_with(b"~~~")
 }
+pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
+    let mut fence = None;
+    text.split('\n')
+        .map(|l| classify_line(l, &mut fence))
+        .collect()
+}
+/// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
+pub fn links(line: &str) -> Vec<Link> {
+    let mut found = Vec::new();
+    scan_links(line, |range, t, _| {
+        let target = t.to_owned();
+        found.push(Link { range, target });
+    });
+    found
+}
+fn tone(tone: Tone) -> Class {
+    Class {
+        tone,
+        ..Class::default()
+    }
+}
 
 pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> LineKind {
     let bytes = line.as_bytes();
@@ -55,13 +76,6 @@ pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> Line
             }
         }
     }
-}
-
-pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
-    let mut fence = None;
-    text.split('\n')
-        .map(|l| classify_line(l, &mut fence))
-        .collect()
 }
 
 /// What a line starts with, and what the line after it should start with.
@@ -168,16 +182,6 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
     }
 }
 
-/// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
-pub fn links(line: &str) -> Vec<Link> {
-    let mut found = Vec::new();
-    scan_links(line, |range, t, _| {
-        let target = t.to_owned();
-        found.push(Link { range, target });
-    });
-    found
-}
-
 /// A link that reads as its label and moves as one character.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Atom {
@@ -205,22 +209,15 @@ pub(crate) fn atoms(line: &str, conceal: &dyn Fn(&str) -> bool) -> Vec<Atom> {
     let mut found = Vec::new();
     scan_concealed(line, conceal, |r, hidden, t| {
         let is_picture = line[..r.start].ends_with('!');
-        let (range, target) = (r.start - usize::from(is_picture)..r.end, t.to_owned());
+        let range = r.start - usize::from(is_picture)..r.end;
         found.push(Atom {
             range,
             hidden,
-            target,
+            target: t.to_owned(),
             is_picture,
         });
     });
     found
-}
-
-fn tone(tone: Tone) -> Class {
-    Class {
-        tone,
-        ..Class::default()
-    }
 }
 
 /// Color runs that cover the whole line. `tags` are drawn without brackets.
@@ -233,21 +230,22 @@ pub(crate) fn runs(
     if line.is_empty() {
         return Vec::new();
     }
+    let has_marks = line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~'));
     match kind {
         LineKind::Fence => return vec![(line.len(), tone(Tone::Dim))],
         LineKind::Code => return vec![(line.len(), tone(Tone::Code))],
         LineKind::Text
-            if links.is_empty()
+            if !has_marks
+                && links.is_empty()
                 && tags.is_empty()
-                && Prefix::item_len(line).is_none()
-                && !line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~')) =>
+                && Prefix::item_len(line).is_none() =>
         {
             return vec![(line.len(), Class::default())];
         }
         _ => {}
     }
 
-    let (mut stack, mut heap) = ([Class::default(); 128], Vec::new());
+    let (mut stack, mut heap) = ([Class::default(); 512], Vec::new());
     let cls: &mut [Class] = if line.len() <= stack.len() {
         &mut stack[..line.len()]
     } else {
@@ -255,12 +253,17 @@ pub(crate) fn runs(
         &mut heap
     };
     if let LineKind::Heading(lvl) = kind {
-        cls.iter_mut().for_each(|c| c.bold = true);
+        cls.fill(Class {
+            bold: true,
+            ..Class::default()
+        });
         cls[..lvl as usize].fill(tone(Tone::Dim));
     } else if let Some(len) = Prefix::item_len(line) {
-        cls[..len].iter_mut().for_each(|c| c.tone = Tone::Dim);
+        cls[..len].fill(tone(Tone::Dim));
     }
-    inline(line, cls);
+    if has_marks {
+        inline(line, cls);
+    }
     for l in links {
         cls[l.range.clone()]
             .iter_mut()
@@ -270,12 +273,10 @@ pub(crate) fn runs(
         cls[t.start].tone = Tone::Clear;
         cls[t.end - 1].tone = Tone::Clear;
     }
-    let (mut out, mut i) = (Vec::new(), 0);
+    let (mut out, mut i) = (Vec::with_capacity(16), 0);
     while i < cls.len() {
         let (c, start) = (cls[i], i);
-        while i < cls.len() && cls[i] == c {
-            i += 1;
-        }
+        i += 1 + cls[i + 1..].iter().take_while(|&&x| x == c).count();
         out.push((i - start, c));
     }
     out
@@ -283,9 +284,16 @@ pub(crate) fn runs(
 
 fn inline(line: &str, cls: &mut [Class]) {
     let (bytes, mut at, mut missing) = (line.as_bytes(), 0, 0u8);
-    while at < bytes.len() {
+    while let Some(off) = bytes[at..]
+        .iter()
+        .position(|&b| matches!(b, b'\\' | b'`' | b'*' | b'~'))
+    {
+        at += off;
         if bytes[at] == b'\\' {
             at += 2;
+            if at >= bytes.len() {
+                break;
+            }
             continue;
         }
         let rest = &bytes[at..];

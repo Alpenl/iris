@@ -114,26 +114,20 @@ fn split_stages_are_single_track_and_are_retired_as_a_pair() {
     use std::time::{Duration, Instant};
     let (scope, root) = super::super::tests::scratch();
     let local = atom(b"url ", &[0, 0, 0, 1]);
+    let exp = Instant::now() + Duration::from_secs(20);
     let make = |object, bytes: Vec<u8>| {
         let digest = hex_encode(&content_sha256(&bytes));
         let id = ResourceId {
             profile: 7,
+            account: 0,
             source: 4,
             object,
             revision: 1,
-            account: 0,
             representation: 0,
         };
         (ReadSource::from_bytes(id, bytes.into()).no_store(), digest)
     };
-    let grant = |file: &ReadSource| {
-        file.grant(
-            ReadPurpose::Open,
-            0..file.size(),
-            Instant::now() + Duration::from_secs(20),
-        )
-        .unwrap()
-    };
+    let grant = |f: &ReadSource| f.grant(ReadPurpose::Open, 0..f.size(), exp).unwrap();
     let (video, vd) = make(10, movie(&local, b"vide", b"avc1", 1));
     let (audio, ad) = make(11, movie(&local, b"soun", b"mp4a", 1));
     let together = SplitTracks::approve(grant(&audio), grant(&video)).unwrap();

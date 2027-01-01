@@ -16,13 +16,12 @@ const CONTENT: &[u8] = b"first\nsecond";
 const RANGE: &str = "0-11";
 type Receipt = std::result::Result<Ready, ErrorCode>;
 
-/// The HTTP chunks split both the magic and the guest's record boundary.
-/// A cacheable response must still be read again for a new page decision.
 fn chunked(bytes: &[u8], total: usize, etag: &str) -> Vec<u8> {
     let mut wire = format!(
         "HTTP/1.1 206 Partial Content\r\nETag: \"{etag}\"\r\nContent-Range: bytes 0-{}/{total}\r\nTransfer-Encoding: chunked\r\nCache-Control: private, max-age=60\r\n\r\n",
-        bytes.len()-1
-    ).into_bytes();
+        bytes.len() - 1
+    )
+    .into_bytes();
     for chunk in [&bytes[..2], &bytes[2..5], &bytes[5..8], &bytes[8..]] {
         wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
         wire.extend_from_slice(chunk);
@@ -42,8 +41,10 @@ impl Exercise<'_> {
     fn collect(&mut self, directory: &mut Directory, window: u64) -> Result<Candidates> {
         let (source, title, expires) = directory.select();
         let view = self.center.reserve_viewer(self.key).unwrap();
-        let ext = input::extension(Path::new(&title));
-        assert_eq!(ext.as_deref(), Some("future"));
+        assert_eq!(
+            input::extension(Path::new(&title)).as_deref(),
+            Some("future")
+        );
         let selection = Origin::Authorized(source, title)
             .prepare(self.key.0, view)?
             .bind(
@@ -51,8 +52,7 @@ impl Exercise<'_> {
                 expires,
                 &CancelToken::new(),
             )?;
-        assert!(selection.local().is_none());
-        assert_eq!(selection.input.identity().account, 0);
+        assert!(selection.local().is_none() && selection.input.identity().account == 0);
         Candidates::collect(self.center, self.key, selection)
     }
 
@@ -60,7 +60,6 @@ impl Exercise<'_> {
         let mut list = self.collect(directory, window).unwrap();
         assert_eq!(list.offers.len(), 1);
         assert_eq!(list.offers[0].viewer().unwrap().prefix_len(), 6);
-        // Discovery and package review confer no authority to read bytes.
         assert!(list.start(self.center, self.key, None).is_err());
         check_package(
             list.current(self.center, self.key).unwrap(),
@@ -108,11 +107,7 @@ impl Exercise<'_> {
     }
 
     fn drain(&mut self) {
-        assert!(
-            self.center
-                .inspect(|_, sessions| sessions.is_empty())
-                .unwrap()
-        );
+        assert!(self.center.inspect(|_, s| s.is_empty()).unwrap());
         self.center.take_runner().shutdown().unwrap();
         self.server.quiet();
     }
@@ -120,50 +115,47 @@ impl Exercise<'_> {
     fn windows_and_page_turns(&mut self) {
         let mut left = self.server.browse(self.key.0, CONTENT.len() as u64);
         let mut right = self.server.browse(self.key.0, CONTENT.len() as u64);
-        let a = self.review(&mut left, 41);
-        let b = self.review(&mut right, 42);
+        let (a, b) = (self.review(&mut left, 41), self.review(&mut right, 42));
         assert_ne!(
             a.selection.input.identity().source,
             b.selection.input.identity().source
         );
-        assert!(a.selection.input.scope() != b.selection.input.scope());
         assert!(
-            !a.selection
-                .input
-                .token()
-                .same_token(b.selection.input.token())
+            a.selection.input.scope() != b.selection.input.scope()
+                && !a
+                    .selection
+                    .input
+                    .token()
+                    .same_token(b.selection.input.token())
         );
 
-        // Two completed invocations remain outstanding at the same time.
-        // A valid reply for one selection cannot be mounted in the other.
         let (one, first) = self.ready(&a, None);
         let (two, second) = self.ready(&b, None);
-        assert_eq!(self.center.inspect(|_, sessions| sessions.len()), Some(2));
+        assert_eq!(self.center.inspect(|_, s| s.len()), Some(2));
         assert!(self.finish(&b, &two, first).is_err());
         self.release(&one);
         assert!(b.current(self.center, self.key).is_some());
         drop(right);
-        assert!(b.current(self.center, self.key).is_none());
-        assert!(self.finish(&b, &two, second).is_err());
-        assert!(b.start(self.center, self.key, None).is_err());
+        assert!(
+            b.current(self.center, self.key).is_none()
+                && self.finish(&b, &two, second).is_err()
+                && b.start(self.center, self.key, None).is_err()
+        );
         self.release(&two);
         assert!(a.current(self.center, self.key).is_some());
         self.drain();
 
-        // The original window can still display and navigate. Each action
-        // requires one new exact GET, including when max-age permits reuse.
         let mut locator = Action::Open.locator(None).unwrap();
-        for (position, value, action, next) in [
+        for (pos, val, action, next) in [
             ("line-1", "first", Action::NextPage, "line-2"),
             ("line-2", "second", Action::PreviousPage, "line-1"),
         ] {
             let (lease, ready) = self.ready(&a, locator);
             let page = self.finish(&a, &lease, ready).unwrap();
-            let (_, selected, _) = a.current(self.center, self.key).unwrap();
-            let text = presentation::page_text(selected.id(), selected.version(), &page).unwrap();
+            let (_, sel, _) = a.current(self.center, self.key).unwrap();
             assert_eq!(
-                text,
-                format!("example.viewer 0.0.1 · 位置 {position}\nTwo lines\n\n{value}")
+                presentation::page_text(sel.id(), sel.version(), &page).unwrap(),
+                format!("example.viewer 0.0.1 · 位置 {pos}\nTwo lines\n\n{val}")
             );
             locator = action.locator(Some(&page)).unwrap();
             assert_eq!(locator.as_deref(), Some(next));
@@ -179,29 +171,27 @@ impl Exercise<'_> {
         short.assert_listed();
         self.server.quiet();
 
-        // The real SDK example needs the whole item and accepts at most
-        // 256 bytes. A larger item gets exactly one bounded initial range;
-        // neither the unseen tail nor the neighboring PDF can be requested.
         let mut block = vec![b'x'; CHUNK_LIMIT];
         block[..6].copy_from_slice(b"first\n");
         for (body, total) in [
             (&b"FIRST\nsecond"[..], CONTENT.len()),
-            (block.as_slice(), CHUNK_LIMIT + 1),
+            (&block, CHUNK_LIMIT + 1),
         ] {
             let mut source = self.server.browse(self.key.0, total as u64);
             let list = self.review(&mut source, 44);
-            let spec = list.offers[0].viewer().unwrap();
             assert_eq!(
-                spec.matches(list.selection.extension.as_deref(), body),
+                list.offers[0]
+                    .viewer()
+                    .unwrap()
+                    .matches(list.selection.extension.as_deref(), body),
                 total > CHUNK_LIMIT
             );
-            let range = format!("0-{}", body.len() - 1);
-            let wire = chunked(body, total, "v1");
+            let (range, wire) = (format!("0-{}", body.len() - 1), chunked(body, total, "v1"));
             let (lease, receipt) = self.request(&list, None, &range, &wire, || {});
-            // A format refusal is a completed operation, not a broken
-            // transport or a revoked source. No display page may issue.
-            assert!(self.finish(&list, &lease, receipt.unwrap()).is_err());
-            assert!(list.current(self.center, self.key).is_some());
+            assert!(
+                self.finish(&list, &lease, receipt.unwrap()).is_err()
+                    && list.current(self.center, self.key).is_some()
+            );
             self.release(&lease);
             source.assert_listed();
         }
@@ -232,9 +222,11 @@ impl Exercise<'_> {
                 receipt,
                 Err(ErrorCode::Cancelled | ErrorCode::StaleHandle | ErrorCode::IoError)
             ));
-            assert!(!list.selection.input.current());
-            assert!(list.current(self.center, self.key).is_none());
-            assert!(list.start(self.center, self.key, None).is_err());
+            assert!(
+                !list.selection.input.current()
+                    && list.current(self.center, self.key).is_none()
+                    && list.start(self.center, self.key, None).is_err()
+            );
             self.release(&lease);
             source.assert_listed();
             self.drain();
@@ -244,8 +236,6 @@ impl Exercise<'_> {
     fn cancellation(&mut self) {
         let mut source = self.server.browse(self.key.0, CONTENT.len() as u64);
         let list = self.review(&mut source, 46);
-        // A page cancellation interrupts its blocked read only. The server
-        // has received the GET but does not send a single response byte.
         let (send, token) = sync_channel::<CancelToken>(1);
         let (lease, receipt) = self.server.exchange(
             RANGE,
@@ -266,12 +256,12 @@ impl Exercise<'_> {
         assert!(self.finish(&list, &lease, ready).is_ok());
         self.release(&lease);
 
-        // Disconnecting the browser cancels the entire selection and
-        // precludes another invocation, even if the package remains valid.
         let (lease, receipt) = self.request(&list, None, RANGE, &[], move || drop(source));
-        assert!(matches!(receipt, Err(ErrorCode::Cancelled)));
-        assert!(list.current(self.center, self.key).is_none());
-        assert!(list.start(self.center, self.key, None).is_err());
+        assert!(
+            matches!(receipt, Err(ErrorCode::Cancelled))
+                && list.current(self.center, self.key).is_none()
+                && list.start(self.center, self.key, None).is_err()
+        );
         self.release(&lease);
         self.drain();
     }
@@ -312,23 +302,17 @@ fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecyc
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let pdf80 = pdf_fixture::sample(80);
-    let cards = b"CARDS1\nQuantum\nRelativity\n";
-    let opaque_cards = b"CARDS1\nExtensionless Card\n";
-
     let server = AuthWebDavServer::start(
         ServerAuthMode::DigestSha256,
         &[("alice", "alice-pw-80"), ("bob", "bob-pw-80")],
         &[
             ("manual80.pdf", &pdf80, "\"p80\""),
-            ("deck.cards", cards, "\"c80\""),
-            ("opaque-deck", opaque_cards, "\"o80\""),
+            ("deck.cards", b"CARDS1\nQuantum\nRelativity\n", "\"c80\""),
+            ("opaque-deck", b"CARDS1\nExtensionless Card\n", "\"o80\""),
         ],
     );
-
-    // 1. Anonymous rejected with 401 -> AuthRequired.
     assert_auth_required(&server.dav_url(), None, KEY.0);
 
-    // 2. Authenticated Digest session lists .pdf, .cards, and extensionless with zero suffix filtering.
     let vault = Arc::new(TestMemoryVault::default());
     let mut session = listed_session(
         &server.dav_url(),
@@ -338,50 +322,15 @@ fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecyc
     );
     assert_eq!(session.rows().len(), 3);
 
-    // 3. Install verified third-party Wasm PDF viewer ("vendor.pdf-reader") + `.cards` viewer.
     let trust = LocalTrust::default();
-    let pdf_store = install_pdf_viewer(
-        &root,
-        &trust,
-        "0.0.1",
-        PDF_VIEWER_V1,
-        PDF_VIEWER_V1_SHA,
-        &PDF_VIEWER_V1_SIG,
-    )
-    .unwrap();
+    let pdf_store = install_pdf_v1(&root, &trust).unwrap();
     let _cards_store = install_cards_viewer(&root, &trust);
-    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
+    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     scan(&mut center, &root);
 
-    // Optional live iris-pdf-worker verification (required when IRIS_REQUIRE_PDF_WORKER=1).
     let pdf_stage = crate::platform::pdf::test_pdf_engine_if_available();
-    let engine = pdf_stage.as_ref().map(|(_, engine, _)| engine.clone());
+    let engine = pdf_stage.as_ref().map(|(_, e, _)| e.clone());
 
-    // 4. Dual-window reading of the same authenticated WebDAV PDF (pages 3 & 80) through
-    //    the verified installed Wasm PDF viewer plugin (with both PDF & `.cards` viewers
-    //    co-installed), plus opening `.cards` and extensionless `opaque-deck`.
-    let open_auth_pdf = |center: &mut PluginCenter, origin: Origin, window: u64| {
-        let (mut list, lease, displayed) = run_viewer_display(
-            center,
-            KEY,
-            origin,
-            window,
-            Instant::now() + Duration::from_secs(60),
-            |offers| {
-                offers
-                    .iter()
-                    .position(|o| o.viewer().is_some_and(|s| s.matches(None, b"%PDF-")))
-            },
-        )?;
-        assert!(matches!(displayed, ViewerResult::Display { .. }));
-        let plugin_lease = center.take_pdf_lease(KEY, &lease, &list.offers[list.row])?;
-        let size = list.selection.input.size();
-        let deadline = list.selection.input.expires().min(plugin_lease.expires);
-        let source = list.selection.take_authorized_source().ok_or(CHANGED)?;
-        Ok::<_, &'static str>((plugin_lease, source, size, deadline))
-    };
-
-    // Open `.cards` and extensionless `opaque-deck` via the co-installed `.cards` viewer.
     for (row, expected) in [(1usize, "Quantum"), (2usize, "Extensionless Card")] {
         let file = session.open(row).unwrap();
         let (_list, lease, page) = run_viewer_display(
@@ -398,29 +347,18 @@ fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecyc
         )
         .unwrap();
         let text = presentation::page_text("vendor.cards-deck", "0.0.1", &page).unwrap();
-        assert!(text.contains(expected), "got: {text}");
-        assert!(!text.contains("alice-pw-80"));
+        assert!(text.contains(expected) && !text.contains("alice-pw-80"));
         assert!(center.release_activation(&lease.id));
     }
 
-    let pdf_a = session.open(0).unwrap();
-    let pdf_b = session.open(0).unwrap();
-    assert_eq!(pdf_a.source.identity().account, session.account());
-    assert_eq!(pdf_b.source.identity().account, session.account());
-    let (lease_a, src_a, size_a, exp_a) = open_auth_pdf(
-        &mut center,
-        Origin::Authorized(pdf_a.source, pdf_a.title),
-        301,
-    )
-    .unwrap();
-    let (lease_b, src_b, size_b, exp_b) = open_auth_pdf(
-        &mut center,
-        Origin::Authorized(pdf_b.source, pdf_b.title),
-        302,
-    )
-    .unwrap();
-    assert!(center.viewer_lease_current(&lease_a));
-    assert!(center.viewer_lease_current(&lease_b));
+    let open_row_pdf = |c: &mut PluginCenter, s: &mut crate::ui::sources::TestWebDavSession, w| {
+        let f = s.open(0).unwrap();
+        assert_eq!(f.source.identity().account, s.account());
+        open_pdf_via_viewer(c, Origin::Authorized(f.source, f.title), w)
+    };
+    let (lease_a, src_a, size_a, exp_a) = open_row_pdf(&mut center, &mut session, 301).unwrap();
+    let (lease_b, src_b, size_b, exp_b) = open_row_pdf(&mut center, &mut session, 302).unwrap();
+    assert!(center.viewer_lease_current(&lease_a) && center.viewer_lease_current(&lease_b));
     let mut win1 =
         DocumentView::open(src_a.grant(ReadPurpose::Open, 0..size_a, exp_a).unwrap()).unwrap();
     let mut win2 =
@@ -439,21 +377,16 @@ fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecyc
             }
         } else {
             render_page(&mut win2, 80).unwrap();
-            assert_eq!(win1.page().unwrap().page, 3);
-            assert_eq!(
-                win1.page().unwrap().text,
-                PageText::Extracted("Page 3".into())
-            );
-            assert_eq!(win2.page().unwrap().page, 80);
-            assert_eq!(
-                win2.page().unwrap().text,
-                PageText::Extracted("Page 80".into())
-            );
+            for (w, n) in [(&win1, 3), (&win2, 80)] {
+                let p = w.page().unwrap();
+                assert_eq!(
+                    (p.page, &p.text),
+                    (n, &PageText::Extracted(format!("Page {n}")))
+                );
+            }
         }
     }
 
-    // 5. Disconnect authenticated WebDAV session -> BOTH windows immediately close/revoke,
-    //    with zero further requests hitting the server.
     session.revoke();
     let reqs_after_disconnect = server.request_count();
     for win in [&mut win1, &mut win2] {
@@ -464,51 +397,35 @@ fn authenticated_webdav_pdf_viewer_plugin_dual_window_pages_3_and_80_and_lifecyc
         );
     }
     assert_eq!(server.request_count(), reqs_after_disconnect);
-    assert!(center.release_viewer_lease(&lease_a));
-    assert!(center.release_viewer_lease(&lease_b));
+    assert!(center.release_viewer_lease(&lease_a) && center.release_viewer_lease(&lease_b));
 
-    // 6. Account switch to `bob` + plugin disable / permission revoke / uninstall immediately
-    //    terminates authenticated WebDAV PDF leases.
     let mut bob = listed_session(
         &server.dav_url(),
         WebDavAuth::digest("bob", "bob-pw-80").unwrap(),
         KEY.0,
         vault,
     );
-    let bob_pdf = bob.open(0).unwrap();
-    let (bob_lease, bob_src, _, _) = open_auth_pdf(
-        &mut center,
-        Origin::Authorized(bob_pdf.source, bob_pdf.title),
-        303,
-    )
-    .unwrap();
+    let (bob_lease, bob_src, _, _) = open_row_pdf(&mut center, &mut bob, 303).unwrap();
     assert!(center.viewer_lease_current(&bob_lease));
     let snap = center.snapshot(
         ProfileMode::Normal,
         Filters::default(),
         Some(&bob_lease.owner),
     );
-    assert!(center.apply(
-        ProfileMode::Normal,
-        &snap,
-        Change::Revoke(Capability::ReadSelectedResource)
-    ));
-    assert!(!center.viewer_lease_current(&bob_lease));
+    assert!(
+        center.apply(
+            ProfileMode::Normal,
+            &snap,
+            Change::Revoke(Capability::ReadSelectedResource)
+        ) && !center.viewer_lease_current(&bob_lease)
+    );
     bob_src.revoke_all();
     center.release_viewer_lease(&bob_lease);
 
-    let selected = pdf_store.selected("vendor.pdf-reader").unwrap().unwrap();
-    pdf_store.uninstall(&selected).unwrap();
+    pdf_store
+        .uninstall(&pdf_store.selected("vendor.pdf-reader").unwrap().unwrap())
+        .unwrap();
     scan(&mut center, &root);
-    let blocked_pdf = bob.open(0).unwrap();
-    assert_eq!(
-        open_auth_pdf(
-            &mut center,
-            Origin::Authorized(blocked_pdf.source, blocked_pdf.title),
-            304,
-        )
-        .err(),
-        Some(EMPTY)
-    );
+    assert_eq!(open_row_pdf(&mut center, &mut bob, 304).err(), Some(EMPTY));
     center.take_runner().shutdown().unwrap();
 }

@@ -9,7 +9,6 @@ use super::{
 use iris_base::{
     fs_util::{FileStamp, is_symlink_or_reparse, new_file::content_sha256, open_regular_file},
     rt::{CancelToken, Deadline},
-    text::hex_encode,
 };
 use std::{
     fs,
@@ -45,42 +44,48 @@ pub(crate) struct InstalledPdfHost {
     revocation: CancelToken,
 }
 
-fn parse_digest_manifest(raw: &str) -> Option<String> {
+fn parse_digest_manifest(raw: &str) -> Option<[u8; 32]> {
     let trimmed = raw.trim();
     let token = trimmed.split_ascii_whitespace().next()?;
-    if token.len() != 64
-        || !token
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if token.len() != 64 {
         return None;
+    }
+    let mut digest = [0u8; 32];
+    for (slot, pair) in digest.iter_mut().zip(token.as_bytes().as_chunks::<2>().0) {
+        let hex_digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     let rest = trimmed[token.len()..].trim();
     if !rest.is_empty() && rest != WORKER_NAME && rest != format!("*{WORKER_NAME}") {
         return None;
     }
-    Some(token.to_owned())
+    Some(digest)
 }
 
-fn read_regular_bounded(path: &Path, max: u64) -> Option<(Vec<u8>, FileStamp)> {
+fn open_verified_regular_bounded(path: &Path, max: u64) -> Option<(fs::File, u64, FileStamp)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() == 0 || meta.len() > max {
         return None;
     }
-    let mut file = open_regular_file(path).ok()??;
+    let file = open_regular_file(path).ok()??;
     let file_meta = file.metadata().ok()?;
     if file_meta.len() == 0 || file_meta.len() > max {
         return None;
     }
     let stamp = FileStamp::from_file(&file, &file_meta).ok()?;
-    let mut bytes = Vec::with_capacity(file_meta.len() as usize);
+    Some((file, file_meta.len(), stamp))
+}
+
+fn read_regular_bounded(path: &Path, max: u64) -> Option<(Vec<u8>, FileStamp)> {
+    let (mut file, len, stamp) = open_verified_regular_bounded(path, max)?;
+    let mut bytes = Vec::with_capacity(len as usize);
     (&mut file).take(max + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 != file_meta.len() {
-        return None;
-    }
-    // Re-verify the path still names the same file after reading.
-    FileStamp::verify(path, Some(&stamp)).ok()?;
-    Some((bytes, stamp))
+    (bytes.len() as u64 == len && FileStamp::verify(path, Some(&stamp)).is_ok())
+        .then_some((bytes, stamp))
 }
 
 #[cfg(target_os = "macos")]
@@ -136,7 +141,7 @@ pub(crate) fn verify_sibling(exe_path: &Path) -> Option<InstalledPdfHost> {
     let (manifest_bytes, _) = read_regular_bounded(&digest_path, MAX_MANIFEST_BYTES)?;
     let expected = parse_digest_manifest(std::str::from_utf8(&manifest_bytes).ok()?)?;
     let (worker_bytes, stamp) = read_regular_bounded(&worker_path, MAX_WORKER_BYTES)?;
-    if hex_encode(&content_sha256(&worker_bytes)) != expected {
+    if content_sha256(&worker_bytes) != expected {
         return None;
     }
     Some(InstalledPdfHost {
@@ -644,95 +649,14 @@ mod win_sandbox {
         verify_no_loopback_exemption(sid)
     }
 
-    fn update_sid_ace(
-        path: &Path,
-        sid: *mut c_void,
-        permissions: u32,
-        mode: u32,
-    ) -> io::Result<()> {
-        const SE_FILE_OBJECT: u32 = 1;
-        const DACL_SECURITY_INFORMATION: u32 = 4;
-        const NO_INHERITANCE: u32 = 0;
-        const TRUSTEE_IS_SID: u32 = 0;
-        const TRUSTEE_IS_UNKNOWN: u32 = 0;
-
-        let mut path_w = wide_path(path);
-        let mut old_dacl: *mut ACL = null_mut();
-        let mut sd: *mut c_void = null_mut();
+    fn read_dacl(path_w: &[u16]) -> io::Result<(*mut ACL, *mut c_void)> {
+        let (mut dacl, mut sd) = (null_mut(), null_mut());
         // SAFETY: reads DACL of the target object.
         let rc = unsafe {
             GetNamedSecurityInfoW(
                 path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sd,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let ea = ExplicitAccessW {
-            permissions,
-            mode,
-            inheritance: NO_INHERITANCE,
-            trustee: TrusteeW {
-                multiple_trustee: null_mut(),
-                multiple_trustee_operation: 0,
-                trustee_form: TRUSTEE_IS_SID,
-                trustee_type: TRUSTEE_IS_UNKNOWN,
-                name: sid.cast(),
-            },
-        };
-        let mut new_dacl: *mut ACL = null_mut();
-        // SAFETY: applies GRANT_ACCESS or REVOKE_ACCESS for the disposable SID only.
-        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
-        if !sd.is_null() {
-            unsafe {
-                LocalFree(sd);
-            }
-        }
-        if rc2 != 0 || new_dacl.is_null() {
-            return Err(io::Error::from_raw_os_error(rc2 as i32));
-        }
-        // SAFETY: writes updated DACL back to ONLY the single target object.
-        let rc3 = unsafe {
-            SetNamedSecurityInfoW(
-                path_w.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            )
-        };
-        unsafe {
-            LocalFree(new_dacl.cast());
-        }
-        if rc3 != 0 {
-            return Err(io::Error::from_raw_os_error(rc3 as i32));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn dacl_ace_count(path: &Path) -> io::Result<u16> {
-        const SE_FILE_OBJECT: u32 = 1;
-        const DACL_SECURITY_INFORMATION: u32 = 4;
-
-        let path_w = wide_path(path);
-        let mut dacl: *mut ACL = null_mut();
-        let mut sd: *mut c_void = null_mut();
-        // SAFETY: reads DACL header of target file/directory.
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                1, // SE_FILE_OBJECT
+                4, // DACL_SECURITY_INFORMATION
                 null_mut(),
                 null_mut(),
                 &mut dacl,
@@ -743,16 +667,66 @@ mod win_sandbox {
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
+        Ok((dacl, sd))
+    }
+
+    fn update_sid_ace(
+        path: &Path,
+        sid: *mut c_void,
+        permissions: u32,
+        mode: u32,
+    ) -> io::Result<()> {
+        let mut path_w = wide_path(path);
+        let (old_dacl, sd) = read_dacl(&path_w)?;
+        let ea = ExplicitAccessW {
+            permissions,
+            mode,
+            inheritance: 0,
+            trustee: TrusteeW {
+                multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: 0,
+                trustee_type: 0,
+                name: sid.cast(),
+            },
+        };
+        let mut new_dacl: *mut ACL = null_mut();
+        // SAFETY: applies GRANT_ACCESS or REVOKE_ACCESS for the disposable SID only.
+        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        if rc2 != 0 || new_dacl.is_null() {
+            return Err(io::Error::from_raw_os_error(rc2 as i32));
+        }
+        // SAFETY: writes updated DACL back to ONLY the single target object.
+        let rc3 = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                1,
+                4,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe { LocalFree(new_dacl.cast()) };
+        (rc3 == 0)
+            .then_some(())
+            .ok_or_else(|| io::Error::from_raw_os_error(rc3 as i32))
+    }
+
+    #[cfg(test)]
+    pub(super) fn dacl_ace_count(path: &Path) -> io::Result<u16> {
+        let (dacl, sd) = read_dacl(&wide_path(path))?;
         let count = if dacl.is_null() {
             0
         } else {
-            // SAFETY: valid ACL pointer returned inside `sd` by GetNamedSecurityInfoW.
             unsafe { (*dacl).AceCount }
         };
         if !sd.is_null() {
-            unsafe {
-                LocalFree(sd);
-            }
+            unsafe { LocalFree(sd) };
         }
         Ok(count)
     }
@@ -989,27 +963,21 @@ mod win_sandbox {
 
         let process = OwnedHandle(info.hProcess);
         let thread = OwnedHandle(info.hThread);
-        if let Err(err) = verify_suspended(process.raw(), job.raw(), profile.sid) {
+        let abort = |process: OwnedHandle, thread: OwnedHandle, job: OwnedHandle, err| {
             // SAFETY: terminate suspended unverified process and wait before profile cleanup.
             unsafe {
                 TerminateProcess(process.raw(), 1067);
                 WaitForSingleObject(process.raw(), 3000);
             }
-            drop(thread);
-            drop(process);
-            drop(job);
-            return Err(err);
+            drop((thread, process, job));
+            Err(err)
+        };
+        if let Err(err) = verify_suspended(process.raw(), job.raw(), profile.sid) {
+            return abort(process, thread, job, err);
         }
         // SAFETY: resume the verified suspended main thread.
         if unsafe { ResumeThread(thread.raw()) } != 1 {
-            unsafe {
-                TerminateProcess(process.raw(), 1067);
-                WaitForSingleObject(process.raw(), 3000);
-            }
-            drop(thread);
-            drop(process);
-            drop(job);
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return abort(process, thread, job, io::ErrorKind::PermissionDenied.into());
         }
         drop(thread);
         Ok(WorkerProcess::from_handles(
@@ -1029,6 +997,7 @@ pub(crate) fn allow_missing_system_pdf_backend_in_tests() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_base::text::hex_encode;
 
     fn stage_dir(worker_bytes: &[u8], manifest: Option<&str>) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -1088,12 +1057,10 @@ mod tests {
     #[test]
     fn macos_app_bundle_requires_sealed_resources_digest_not_macos_dir_digest() {
         let payload = b"sample-bundle-worker";
-        let digest = hex_encode(&content_sha256(payload));
+        let digest_line = format!("{}\n", hex_encode(&content_sha256(payload)));
         let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().canonicalize().unwrap().join("Iris.app");
-        let contents = app.join("Contents");
-        let macos = contents.join("MacOS");
-        let resources = contents.join("Resources");
+        let contents = dir.path().canonicalize().unwrap().join("Iris.app/Contents");
+        let (macos, resources) = (contents.join("MacOS"), contents.join("Resources"));
         fs::create_dir_all(&macos).unwrap();
         fs::create_dir_all(&resources).unwrap();
         fs::write(contents.join("Info.plist"), b"<plist/>").unwrap();
@@ -1101,13 +1068,11 @@ mod tests {
         fs::write(&exe, b"fake-host").unwrap();
         fs::write(macos.join(WORKER_NAME), payload).unwrap();
 
-        // Digest inside Contents/MacOS/ must NOT be accepted for a .app bundle.
-        fs::write(macos.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
+        fs::write(macos.join(DIGEST_NAME), &digest_line).unwrap();
         assert!(verify_sibling(&exe).is_none());
         fs::remove_file(macos.join(DIGEST_NAME)).unwrap();
 
-        // Matching digest inside Contents/Resources/ is verified.
-        fs::write(resources.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
+        fs::write(resources.join(DIGEST_NAME), &digest_line).unwrap();
         assert!(verify_sibling(&exe).is_some());
     }
 

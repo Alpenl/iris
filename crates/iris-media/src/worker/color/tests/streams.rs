@@ -11,10 +11,7 @@ use std::{
 };
 
 fn movie() -> Vec<u8> {
-    fn element(id: &[u8], bytes: &[u8]) -> Vec<u8> {
-        let length = (0x1000_0000 | u32::try_from(bytes.len()).unwrap()).to_be_bytes();
-        [id, &length, bytes].concat()
-    }
+    use crate::timeline::ebml_element as element;
     let info = [
         element(&[0x2a, 0xd7, 0xb1], &1_000_000_u32.to_be_bytes()),
         element(&[0x44, 0x89], &2000_f64.to_be_bytes()),

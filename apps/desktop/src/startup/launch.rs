@@ -101,49 +101,49 @@ mod tests {
 
     #[test]
     fn private_peers_stay_private_and_recovery_cannot_escape_its_mode() {
-        assert!(Mode::Normal.allows_peer(Mode::Private));
-        assert!(Mode::Normal.allows_peer(Mode::Normal));
-        assert!(Mode::Private.allows_peer(Mode::Private));
-        assert!(!Mode::Private.allows_peer(Mode::Normal));
-        assert!(Mode::Safe.allows_peer(Mode::Safe));
-        assert!(!Mode::Safe.allows_peer(Mode::Normal));
-        assert!(!Mode::Safe.allows_peer(Mode::Private));
+        for (src, dst, allowed) in [
+            (Mode::Normal, Mode::Private, true),
+            (Mode::Normal, Mode::Normal, true),
+            (Mode::Private, Mode::Private, true),
+            (Mode::Private, Mode::Normal, false),
+            (Mode::Safe, Mode::Safe, true),
+            (Mode::Safe, Mode::Normal, false),
+            (Mode::Safe, Mode::Private, false),
+        ] {
+            assert_eq!(src.allows_peer(dst), allowed);
+        }
         #[cfg(feature = "devtools")]
-        {
-            assert!(!Mode::Probe.allows_peer(Mode::Private));
-            assert!(!Mode::Probe.allows_peer(Mode::Normal));
-            assert!(!Mode::Normal.allows_peer(Mode::Probe));
+        for (src, dst) in [
+            (Mode::Probe, Mode::Private),
+            (Mode::Probe, Mode::Normal),
+            (Mode::Normal, Mode::Probe),
+        ] {
+            assert!(!src.allows_peer(dst));
         }
     }
 
     #[test]
     fn normal_launch_still_accepts_associations_and_literal_option_names() {
         let normal = parse(&["--check-startup", "--", "--safe-mode"]).unwrap();
-        assert_eq!(normal.mode, Mode::Normal);
-        assert!(normal.mode.accepts_associations());
-        assert!(normal.mode.reports_selection());
-        assert_eq!(normal.mode.indicator(), None);
-        assert_eq!(normal.mode.check_prefix(), "");
+        assert_eq!((normal.mode, normal.literal), (Mode::Normal, 0));
+        assert!(normal.mode.accepts_associations() && normal.mode.reports_selection());
+        assert_eq!(
+            (normal.mode.indicator(), normal.mode.check_prefix()),
+            (None, "")
+        );
         assert_eq!(normal.paths, [PathBuf::from("--safe-mode")]);
-        assert_eq!(normal.literal, 0);
     }
 
     #[test]
     fn safe_startup_keeps_explicit_inputs_without_accepting_later_associations() {
         let safe = parse(&["--check-startup", "--safe-mode", "clip.mp4"]).unwrap();
-        assert!(safe.check);
-        assert_eq!(safe.mode, Mode::Safe);
-        assert!(!safe.mode.accepts_associations());
-        assert!(safe.mode.indicator().is_some());
+        assert!(safe.check && !safe.mode.accepts_associations() && safe.mode.indicator().is_some());
+        assert_eq!((safe.mode, safe.literal), (Mode::Safe, 1));
         assert_eq!(safe.paths, [PathBuf::from("clip.mp4")]);
-        assert_eq!(safe.literal, 1);
         let reversed = parse(&["--safe-mode", "--check-startup"]).unwrap();
-        assert!(reversed.check);
-        assert_eq!(reversed.mode, Mode::Safe);
+        assert!(reversed.check && reversed.mode == Mode::Safe);
         let empty = parse(&["--safe-mode"]).unwrap();
-        assert!(!empty.check);
-        assert!(empty.paths.is_empty());
-        assert_eq!(empty.mode, Mode::Safe);
+        assert!(!empty.check && empty.paths.is_empty() && empty.mode == Mode::Safe);
     }
 
     #[test]
@@ -201,16 +201,22 @@ mod tests {
     #[test]
     fn private_window_takes_only_explicit_inputs_and_never_reports_selection() {
         let private = parse(&["--check-startup", "--private-window", "clip.mp4"]).unwrap();
-        assert!(private.check);
-        assert_eq!(private.mode, Mode::Private);
-        assert!(!private.mode.accepts_associations());
-        assert!(!private.mode.reports_selection());
-        assert_eq!(private.mode.indicator(), Some("隐私窗口（实验）"));
-        assert_eq!(private.mode.check_prefix(), "private window, ");
+        assert!(
+            private.check
+                && !private.mode.accepts_associations()
+                && !private.mode.reports_selection()
+        );
+        assert_eq!(
+            (
+                private.mode,
+                private.mode.indicator(),
+                private.mode.check_prefix()
+            ),
+            (Mode::Private, Some("隐私窗口（实验）"), "private window, ")
+        );
         assert_eq!(private.paths, [PathBuf::from("clip.mp4")]);
         let blank = parse(&["--private-window"]).unwrap();
-        assert_eq!(blank.mode, Mode::Private);
-        assert!(blank.paths.is_empty() && !blank.check);
+        assert!(blank.mode == Mode::Private && blank.paths.is_empty() && !blank.check);
         for selected in [
             "--profile-dir",
             "--portable",

@@ -125,8 +125,18 @@ fn windows_drive(raw: &str) -> Option<(String, &str)> {
     ))
 }
 
-fn literal(byte: u8) -> bool {
+pub(super) fn literal(byte: u8) -> bool {
     byte.is_ascii_graphic() && !b"\"#%<>?^\\`{}".contains(&byte)
+}
+
+pub(super) fn ascii_uri_tail(path: &Path) -> Option<&[u8]> {
+    let b = path.to_str()?.as_bytes();
+    let sep = b
+        .iter()
+        .rposition(|&c| c == std::path::MAIN_SEPARATOR as u8)?;
+    let tail = &b[sep + 1..];
+    (!tail.is_empty() && tail != b"." && tail != b".." && tail.iter().all(|&c| literal(c)))
+        .then_some(tail)
 }
 
 // Diagnose only. Never use the decoded bytes for matching or file access.
@@ -196,27 +206,51 @@ pub(super) fn absent(uri: &str) -> UnmatchedReason {
 /// Encode only known library paths, never decode an old URI into a path.
 /// Non-local and noncanonical names deliberately stay unresolved.
 pub(super) fn local_uri(path: &Path) -> Option<String> {
-    let raw = path.to_str()?;
+    let mut uri = String::with_capacity(128);
+    local_uri_into(path, &mut uri).then_some(uri)
+}
+
+pub(super) fn local_uri_into(path: &Path, uri: &mut String) -> bool {
+    uri.clear();
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
     #[cfg(not(windows))]
-    let (mut uri, tail) = (String::from("file:///"), raw.strip_prefix('/')?);
+    let tail = {
+        let Some(t) = raw.strip_prefix('/') else {
+            return false;
+        };
+        uri.push_str("file:///");
+        t
+    };
     #[cfg(windows)]
-    let (mut uri, tail) = windows_drive(raw)?;
+    let tail = {
+        let Some((prefix, t)) = windows_drive(raw) else {
+            return false;
+        };
+        uri.push_str(&prefix);
+        t
+    };
     if tail.contains('\0')
         || tail
             .split(std::path::MAIN_SEPARATOR)
             .any(|s| matches!(s, "" | "." | ".."))
     {
-        return None;
+        return false;
     }
     for byte in tail.bytes() {
         match byte {
             b if b == std::path::MAIN_SEPARATOR as u8 => uri.push('/'),
-            b'\\' => return None,
+            b'\\' => return false,
             _ if literal(byte) => uri.push(char::from(byte)),
-            _ => write!(uri, "%{byte:02X}").ok()?,
+            _ => {
+                if write!(uri, "%{byte:02X}").is_err() {
+                    return false;
+                }
+            }
         }
     }
-    Some(uri)
+    true
 }
 
 #[cfg(test)]
@@ -246,11 +280,11 @@ mod tests {
     fn only_a_canonical_local_candidate_can_suggest_adding_a_folder() {
         use UnmatchedReason::{NonLocal, NotIndexed, Unsupported};
         #[cfg(windows)]
-        let prefix = "file:///C:/";
+        let p = "file:///C:/";
         #[cfg(not(windows))]
-        let prefix = "file:///";
+        let p = "file:///";
         for part in ["a", "dir/clip%20%231.mp4", "%E7%8C%AB/A%20+%20100%25.mp4"] {
-            assert_eq!(absent(&format!("{prefix}{part}")), NotIndexed);
+            assert_eq!(absent(&format!("{p}{part}")), NotIndexed);
         }
         for part in [
             "",
@@ -272,22 +306,22 @@ mod tests {
             "a\\b",
             "a%",
         ] {
-            assert_eq!(absent(&format!("{prefix}{part}")), Unsupported, "{part}");
+            assert_eq!(absent(&format!("{p}{part}")), Unsupported, "{part}");
         }
-        for remote in [
+        for r in [
             "https://example.invalid/one",
             "file://server/share",
             "smb://host/path",
         ] {
-            assert_eq!(absent(remote), NonLocal);
+            assert_eq!(absent(r), NonLocal);
         }
-        for opaque in [
+        for o in [
             "not-an-address",
             "file:relative",
             "file:////host/share",
             "http://",
         ] {
-            assert_eq!(absent(opaque), Unsupported);
+            assert_eq!(absent(o), Unsupported);
         }
     }
 

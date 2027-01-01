@@ -2,41 +2,195 @@
 //! paragraph is independent of wrapping, window geometry and font size.
 use iris_base::fs_util::{FileStamp, new_file::checkpoint_digest};
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
+use std::{
+    cell::{Cell, OnceCell},
+    ops::Range,
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_CHARS: usize = 512;
+
+#[inline]
+fn nonblank(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty() && ((bytes[0] > 0x20 && bytes[0] <= 0x7e) || !s.trim_start().is_empty())
+}
 
 #[derive(Default)]
 pub(super) struct Sections {
     spans: Vec<Range<usize>>,
     current: Option<usize>,
     scale: i8,
+    text_sig: (usize, usize),
+    page_cache: Cell<Option<([u8; 32], [u8; 32])>>,
+    quote_index: OnceCell<Vec<([u8; 32], u32)>>,
 }
 
 impl Sections {
     pub fn reset(&mut self, text: &str) {
         self.spans.clear();
         self.current = None;
-        let mut start = 0;
-        let mut chars = 0;
-        // Bound unusually long, unbroken paragraphs. Never split a byte
-        // sequence or drop user text from the original full-page view.
-        for (i, ch) in text.char_indices() {
-            let newline = matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}');
-            if newline || chars == MAX_CHARS {
-                if !text[start..i].trim().is_empty() {
-                    self.spans.push(start..i);
+        self.text_sig = (text.as_ptr() as usize, text.len());
+        self.page_cache.set(None);
+        self.quote_index = OnceCell::new();
+        if text.is_empty() {
+            return;
+        }
+        let est = text.len() / 96;
+        if self.spans.capacity() < est {
+            self.spans.reserve(est - self.spans.capacity());
+        }
+        let base = text.as_ptr() as usize;
+        let has_cr = text.as_bytes().contains(&b'\r');
+        let has_unicode_sep = text.contains('\u{2028}') || text.contains('\u{2029}');
+        if !has_cr && !has_unicode_sep {
+            for line in text.split('\n') {
+                let len = line.len();
+                if len == 0 {
+                    continue;
                 }
-                start = if newline { i + ch.len_utf8() } else { i };
-                chars = 0;
+                let start = line.as_ptr() as usize - base;
+                if len <= MAX_CHARS {
+                    let b = line.as_bytes()[0];
+                    if (b > 0x20 && b <= 0x7e) || !line.trim_start().is_empty() {
+                        self.spans.push(start..start + len);
+                    }
+                } else {
+                    self.push_long_line(text, start, start + len);
+                }
             }
-            if !newline {
-                chars += 1;
+            return;
+        }
+        for raw in text.split('\n') {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.is_empty() {
+                continue;
+            }
+            if !has_unicode_sep && !line.as_bytes().contains(&b'\r') {
+                let start = line.as_ptr() as usize - base;
+                self.push_line(text, start, start + line.len());
+            } else {
+                for sub in line.split(['\r', '\u{2028}', '\u{2029}']) {
+                    if !sub.is_empty() {
+                        let start = sub.as_ptr() as usize - base;
+                        self.push_line(text, start, start + sub.len());
+                    }
+                }
             }
         }
-        if !text[start..].trim().is_empty() {
-            self.spans.push(start..text.len());
+    }
+
+    fn push_line(&mut self, text: &str, start: usize, end: usize) {
+        if end - start <= MAX_CHARS {
+            if nonblank(&text[start..end]) {
+                self.spans.push(start..end);
+            }
+        } else {
+            self.push_long_line(text, start, end);
         }
+    }
+
+    fn push_long_line(&mut self, text: &str, start: usize, end: usize) {
+        let line = &text[start..end];
+        if line
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
+        {
+            let mut pos = start;
+            while pos < end {
+                let next = (pos + MAX_CHARS).min(end);
+                if nonblank(&text[pos..next]) {
+                    self.spans.push(pos..next);
+                }
+                pos = next;
+            }
+            return;
+        }
+        let mut chunk_start = start;
+        let mut graphemes = 0;
+        for (rel, _) in line.grapheme_indices(true) {
+            if graphemes == MAX_CHARS {
+                let split = start + rel;
+                if nonblank(&text[chunk_start..split]) {
+                    self.spans.push(chunk_start..split);
+                }
+                chunk_start = split;
+                graphemes = 0;
+            }
+            graphemes += 1;
+        }
+        if chunk_start < end && nonblank(&text[chunk_start..end]) {
+            self.spans.push(chunk_start..end);
+        }
+    }
+
+    fn matches_text(&self, text: &str) -> bool {
+        (text.as_ptr() as usize, text.len()) == self.text_sig
+    }
+
+    pub(super) fn page_digest(&self, revision: FileStamp, text: &str) -> [u8; 32] {
+        let rev_key = revision.revision_key();
+        if self.matches_text(text) {
+            let rev_digest = checkpoint_digest(&[&rev_key]);
+            if let Some((cached_rev, cached_page)) = self.page_cache.get()
+                && cached_rev == rev_digest
+            {
+                return cached_page;
+            }
+            let digest = checkpoint_digest(&[&rev_key, text.as_bytes()]);
+            self.page_cache.set(Some((rev_digest, digest)));
+            return digest;
+        }
+        checkpoint_digest(&[&rev_key, text.as_bytes()])
+    }
+
+    fn locate_unique_quote(&self, target_quote: [u8; 32], text: &str) -> Result<usize, Mismatch> {
+        let matches = |span: &Range<usize>| {
+            text.get(span.clone())
+                .is_some_and(|q| checkpoint_digest(&[q.as_bytes()]) == target_quote)
+        };
+        if self.matches_text(text) && u32::try_from(self.spans.len()).is_ok() {
+            let index = self.quote_index.get_or_init(|| {
+                let mut entries: Vec<_> = self
+                    .spans
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, span)| {
+                        Some((
+                            checkpoint_digest(&[text.get(span.clone())?.as_bytes()]),
+                            i as u32,
+                        ))
+                    })
+                    .collect();
+                entries.sort_unstable_by_key(|a| a.0);
+                entries
+            });
+            let pos = index.partition_point(|(d, _)| *d < target_quote);
+            let &(digest, idx) = index
+                .get(pos)
+                .filter(|(d, _)| *d == target_quote)
+                .ok_or(Mismatch::Missing)?;
+            let _ = digest;
+            if index
+                .get(pos + 1)
+                .is_some_and(|(next, _)| *next == target_quote)
+            {
+                return Err(Mismatch::Ambiguous);
+            }
+            if self.spans.get(idx as usize).is_some_and(matches) {
+                return Ok(idx as usize);
+            }
+        }
+        let mut hits = self
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| matches(span));
+        let (i, _) = hits.next().ok_or(Mismatch::Missing)?;
+        hits.next()
+            .is_none()
+            .then_some(i)
+            .ok_or(Mismatch::Ambiguous)
     }
 
     pub fn count(&self) -> usize {
@@ -63,7 +217,6 @@ impl Sections {
         self.spans.get(index).cloned()
     }
 
-    /// At paragraph separators, resume with the next nonblank passage.
     pub fn at_byte(&self, byte: usize) -> Option<usize> {
         let last = self.spans.len().checked_sub(1)?;
         Some(
@@ -86,7 +239,6 @@ impl Sections {
     }
 }
 
-/// No plaintext, paths, readers, source grants or private page keys.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Passage {
@@ -98,12 +250,13 @@ pub(super) struct Passage {
 
 impl Passage {
     pub(super) fn capture(revision: FileStamp, sections: &Sections, text: &str) -> Option<Self> {
-        Some(Self {
-            page: checkpoint_digest(&[&revision.revision_key(), text.as_bytes()]),
+        let passage = Self {
+            page: sections.page_digest(revision, text),
             quote: checkpoint_digest(&[sections.selected(text)?.as_bytes()]),
             at: sections.index()?.try_into().ok()?,
             scale: sections.scale,
-        })
+        };
+        passage.valid().then_some(passage)
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -116,32 +269,22 @@ impl Passage {
         sections: &Sections,
         text: &str,
     ) -> Result<(usize, bool), Mismatch> {
-        let matches = |span: &Range<usize>| {
-            text.get(span.clone())
-                .is_some_and(|quote| checkpoint_digest(&[quote.as_bytes()]) == self.quote)
-        };
-        // An unchanged file need not produce the same rendered chapter.
-        // A saved ordinal is meaningful only when both revisions match.
         let at = usize::from(self.at);
-        if self.page == checkpoint_digest(&[&revision.revision_key(), text.as_bytes()])
-            && sections.spans.get(at).is_some_and(matches)
+        if self.page == sections.page_digest(revision, text)
+            && sections
+                .spans
+                .get(at)
+                .and_then(|s| text.get(s.clone()))
+                .is_some_and(|q| checkpoint_digest(&[q.as_bytes()]) == self.quote)
         {
             return Ok((at, false));
         }
-        let mut hits = sections
-            .spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| matches(span));
-        let (i, _) = hits.next().ok_or(Mismatch::Missing)?;
-        if hits.next().is_some() {
-            return Err(Mismatch::Ambiguous);
-        }
-        Ok((i, true))
+        sections
+            .locate_unique_quote(self.quote, text)
+            .map(|i| (i, true))
     }
 }
 
-/// Temporary profiles retain only a window-scoped bookmark.
 pub(in crate::ui) struct Bookmark {
     chapter: Chapter,
     pub(super) passage: Passage,
@@ -166,10 +309,7 @@ pub(super) enum Mismatch {
 impl Bookmark {
     pub(super) fn new(chapter: Chapter, sections: &Sections, text: &str) -> Option<Self> {
         let (volume, object) = chapter.revision.object_id()?;
-        if volume == 0 || object == 0 {
-            return None;
-        }
-        Some(Self {
+        (volume != 0 && object != 0).then_some(Self {
             passage: Passage::capture(chapter.revision, sections, text)?,
             chapter,
         })
@@ -198,20 +338,12 @@ impl Bookmark {
         self.owned(profile) && self.chapter.revision == revision && self.chapter.package == package
     }
 
-    /// Return the stored page locator only when profile, exact file revision
-    /// stamp, and viewer package all match and the bookmark sits on another
-    /// page. Prevents leaking a saved locator after file modification or inode
-    /// recycling.
     pub(super) fn auto_locate_page(&self, current: &Chapter) -> Option<&str> {
-        (self.owned(current.profile)
-            && self.chapter.revision == current.revision
-            && self.chapter.package == current.package
+        (self.matches_file_and_viewer(current.profile, current.revision, current.package)
             && self.chapter.locator != current.locator)
             .then_some(self.chapter.locator.as_str())
     }
 
-    /// Never supply the saved private key to a plugin. Match only a page
-    /// already authorized and displayed, after a fresh local file check.
     pub(super) fn locate(
         &self,
         current: &Chapter,

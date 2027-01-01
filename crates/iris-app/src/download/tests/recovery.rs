@@ -55,11 +55,15 @@ fn grant(source: &ReadSource) -> ReadHandle {
 }
 
 fn start(source: &ReadSource, path: &Path) -> Download {
+    start_with(source, path, None)
+}
+
+fn start_with(source: &ReadSource, path: &Path, sha: Option<[u8; 32]>) -> Download {
     Download::start(
         ProfileMode::Normal,
         grant(source),
         NewFile::selected(path).unwrap(),
-        None,
+        sha,
     )
     .unwrap()
 }
@@ -217,13 +221,7 @@ fn outage_reapproval_and_another_pause_use_only_the_unconfirmed_ranges_and_origi
         let (server, dir) = (listener(), tempdir().unwrap());
         let path = dir.path().join("chosen");
         let source = selected(&server, ID, TOTAL);
-        let mut download = Download::start(
-            ProfileMode::Normal,
-            grant(&source),
-            NewFile::selected(&path).unwrap(),
-            Some(DIGEST),
-        )
-        .unwrap();
+        let mut download = start_with(&source, &path, Some(DIGEST));
         let first = partial("0-1048575", TOTAL, &vec![b'a'; 1_048_576]);
         assert_eq!(
             exchange(&server, "0-1048575", &first, || download.advance()),
@@ -363,25 +361,23 @@ fn reapproval_cannot_cross_owner_destination_representation_size_or_expiry() {
     let source = selected(&server, ID, 6);
     let receipt = retained(&source, &path);
     let target = || NewFile::selected(&path).unwrap();
+    let sel_id = |profile, account, representation, size| {
+        selected(
+            &server,
+            ResourceId {
+                profile,
+                account,
+                representation,
+                ..ID
+            },
+            size,
+        )
+    };
     for wrong in [
-        selected(
-            &server,
-            ResourceId {
-                profile: ID.profile + 1,
-                ..ID
-            },
-            6,
-        ),
-        selected(&server, ResourceId { account: 1, ..ID }, 6),
-        selected(
-            &server,
-            ResourceId {
-                representation: 1,
-                ..ID
-            },
-            6,
-        ),
-        selected(&server, ID, 7),
+        sel_id(ID.profile + 1, ID.account, ID.representation, 6),
+        sel_id(ID.profile, 1, ID.representation, 6),
+        sel_id(ID.profile, ID.account, 1, 6),
+        sel_id(ID.profile, ID.account, ID.representation, 7),
         selected(&other, ID, 6),
         selected(&server, ID, 6).no_store(),
     ] {

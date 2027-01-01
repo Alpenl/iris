@@ -40,7 +40,6 @@ pub(crate) struct Request {
     pub path: PathBuf,
     pub deno: Option<PathBuf>,
     pub output: Option<PathBuf>,
-    /// pack selects a module, check selects an earlier archive.
     pub companion: Option<PinnedFile>,
     pub sha256: Option<String>,
 }
@@ -62,12 +61,15 @@ pub(crate) fn local(name: &OsStr) -> bool {
         && !matches!(text.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
 }
 
+fn non_flag_local(name: &OsStr) -> bool {
+    local(name) && !name.to_string_lossy().starts_with('-')
+}
+
 pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     if let [cmd, flag, path] = args.as_slice()
         && cmd == "check"
         && flag == "--sdk-reference"
-        && local(path)
-        && !path.to_string_lossy().starts_with('-')
+        && non_flag_local(path)
     {
         return Some(Request {
             mode: Mode::Reference,
@@ -79,15 +81,10 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
         });
     }
     let mut args = args.into_iter();
-    let cmd = args.next()?;
-    let cmd = cmd.to_str()?;
-    let mut deno = None;
-    let mut template = None;
-    let mut write = None;
-    let mut output = None;
-    let mut companion = None;
-    let mut companion_sha256 = None;
-    let mut sha256 = None;
+    let cmd_os = args.next()?;
+    let cmd = cmd_os.to_str()?;
+    let (mut deno, mut template, mut write) = (None, None, None);
+    let (mut output, mut companion, mut companion_sha256, mut sha256) = (None, None, None, None);
     let path = loop {
         let arg = args.next()?;
         match arg.to_str() {
@@ -109,16 +106,16 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
                     ("pack" | "build", "--out") | ("pack", "--wasm") | ("check", "--against")
                 ) =>
             {
-                let value = args.next()?;
-                let target = if arg == "--out" {
+                let val = args.next()?;
+                let slot = if arg == "--out" {
                     &mut output
                 } else {
                     &mut companion
                 };
-                if target.is_some() || !local(&value) || value.to_string_lossy().starts_with('-') {
+                if slot.is_some() || !non_flag_local(&val) {
                     return None;
                 }
-                *target = Some(PathBuf::from(value));
+                *slot = Some(PathBuf::from(val));
             }
             Some(flag)
                 if companion_sha256.is_none()
@@ -130,7 +127,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
                 companion_sha256 = Some(digest_arg(&args.next()?)?);
             }
             Some("--sha256") if cmd == "check" && sha256.is_none() => {
-                sha256 = Some(digest_arg(&args.next()?)?);
+                sha256 = Some(digest_arg(&args.next()?)?)
             }
             Some("--deno")
                 if matches!(cmd, "check" | "lint" | "fmt" | "build" | "pack") && deno.is_none() =>
@@ -142,7 +139,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
                 deno = Some(PathBuf::from(executable));
             }
             Some("--check" | "--write") if cmd == "fmt" && write.is_none() => {
-                write = Some(arg == "--write");
+                write = Some(arg == "--write")
             }
             _ if arg.to_string_lossy().starts_with('-') => return None,
             _ => break arg,
@@ -188,8 +185,6 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     })
 }
 
-/// Shared by the polling loop and bounded child processes. A marker is
-/// checked by existence only. Never open, create or remove it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Deadline {
     pub until: Option<Instant>,
@@ -201,11 +196,10 @@ impl Deadline {
         if self.until.is_some_and(|end| Instant::now() >= end) {
             return Some("timeout");
         }
-        if let Some(path) = &self.stop_file {
-            match path.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return Some("cancelled"),
-            }
+        if let Some(path) = &self.stop_file
+            && !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Some("cancelled");
         }
         None
     }
@@ -223,7 +217,6 @@ pub(crate) fn metadata(path: &Path) -> Result<fs::Metadata, InputError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // Directory junctions also redirect a package path.
         if meta.file_attributes() & 0x400 != 0 {
             return Err(InputError::Unsafe);
         }
@@ -247,8 +240,7 @@ pub(crate) fn reference_meta(
     {
         return Err(InputError::Unsafe);
     }
-    let mut file = root.to_owned();
-    let mut last = None;
+    let (mut file, mut last) = (root.to_owned(), None);
     for segment in path.components() {
         file.push(segment);
         last = Some(metadata(&file)?);
@@ -319,7 +311,6 @@ pub(crate) fn script(text: &str) -> Result<(&str, &str), &'static str> {
     Ok((json, body))
 }
 
-/// Recognize the documented leading named export. This is not a JS parser.
 pub(crate) fn exports(body: &str, expected: &str) -> bool {
     let Some((head, rest)) = body.split_once('(') else {
         return false;

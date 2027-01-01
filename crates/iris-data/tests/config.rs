@@ -11,6 +11,10 @@ fn setup() -> (tempfile::TempDir, Profile, PathBuf) {
     (scratch, profile, settings)
 }
 
+fn apply(c: &mut Config<'_>, ch: &[Change]) -> iris_data::config::Revision {
+    c.commit(c.revision(), ch).unwrap()
+}
+
 #[test]
 fn independent_edits_merge_but_stale_aba_and_profile_switches_do_not() {
     let (scratch, profile, _) = setup();
@@ -44,14 +48,10 @@ fn editing_keeps_unknown_keys_comments_and_line_endings_byte_for_byte() {
     let raw = "# note\r\nseek_step = 2.5  # seconds\r\n[future]\r\n'quoted.key' = [0xFF, 0o7]\r\n";
     fs::write(&path, raw).unwrap();
     let mut config = Config::open(&profile).unwrap();
-    config
-        .commit(config.revision(), &[Change::SeekStep(1.25)])
-        .unwrap();
+    apply(&mut config, &[Change::SeekStep(1.25)]);
     let expected = raw.replace("2.5", "1.25");
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-    config
-        .commit(config.revision(), &[Change::RememberWindowSize(false)])
-        .unwrap();
+    apply(&mut config, &[Change::RememberWindowSize(false)]);
     assert!(fs::read_to_string(path).unwrap().ends_with(&expected));
 }
 
@@ -109,6 +109,7 @@ fn a_changed_file_blocks_commit_even_after_an_identical_replacement() {
 
 #[test]
 fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
+    use Change::*;
     let (_scratch, profile, path) = setup();
     let (mut first, mut second) = (
         Config::open(&profile).unwrap(),
@@ -116,30 +117,17 @@ fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
     );
     let revision = first.revision();
     for edits in [
-        [
-            Change::RememberWindowSize(false),
-            Change::SeekStep(f64::NAN),
-        ],
-        [Change::SeekStep(4.), Change::SeekStep(6.)],
-        [
-            Change::ResumePlayback(false),
-            Change::OpenWindowSize("500%".into()),
-        ],
+        [RememberWindowSize(false), SeekStep(f64::NAN)],
+        [SeekStep(4.), SeekStep(6.)],
+        [ResumePlayback(false), OpenWindowSize("500%".into())],
     ] {
         assert!(first.commit(revision, &edits).is_err());
         assert!(!path.exists() && first.revision() == revision);
     }
     first
-        .commit(
-            revision,
-            &[Change::SeekStep(10.), Change::ResumePlayback(false)],
-        )
+        .commit(revision, &[SeekStep(10.), ResumePlayback(false)])
         .unwrap();
-    assert!(
-        second
-            .commit(second.revision(), &[Change::SeekStep(20.)])
-            .is_err()
-    );
+    assert!(second.commit(second.revision(), &[SeekStep(20.)]).is_err());
     let final_read = Config::open(&profile).unwrap();
     assert_eq!(final_read.preferences().seek_step, 10.);
     assert!(!final_read.preferences().resume_playback);
@@ -158,9 +146,7 @@ fn restore_rechecks_both_files_and_only_replays_known_portable_preferences() {
     let backup_text = fs::read_to_string(&backup).unwrap();
     assert!(!backup_text.contains("device") && !backup_text.contains("opaque"));
     let stale = config.preview_restore().unwrap();
-    config
-        .commit(config.revision(), &[Change::SeekStep(6.)])
-        .unwrap();
+    apply(&mut config, &[Change::SeekStep(6.)]);
     assert!(config.restore(stale).is_err());
     let stale = config.preview_restore().unwrap();
     fs::rename(&backup, root.join("original.json")).unwrap();
@@ -193,9 +179,7 @@ fn backup_corruption_and_cross_profile_replay_are_rejected() {
     let (scratch, a, _) = setup();
     let b = Profile::open_portable(scratch.path(), ProfileMode::Normal).unwrap();
     let mut config = Config::open(&a).unwrap();
-    config
-        .commit(config.revision(), &[Change::SeekStep(7.)])
-        .unwrap();
+    apply(&mut config, &[Change::SeekStep(7.)]);
     config.backup().unwrap();
     let backup = a.root().unwrap().join("preferences.backup.json");
     let foreign = b.root().unwrap().join("preferences.backup.json");
@@ -271,98 +255,96 @@ fn readonly_targets_and_links_are_never_followed_or_replaced() {
 
 #[test]
 fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
+    use Change::*;
     let (scratch, profile, _) = setup();
     let mut config = Config::open(&profile).unwrap();
     let rev = config.revision();
     let abs_dir = scratch.path().join("shots").to_string_lossy().into_owned();
     let long_font = "A".repeat(81);
-    for bad in [
-        Change::Language("fr".into()),
-        Change::StartWindow("maximized".into()),
-        Change::OsdPosition("center".into()),
-        Change::FullscreenClock("full".into()),
-        Change::UiFont("".into()),
-        Change::UiFont("irf-internal".into()),
-        Change::UiFont("IRF-Bold".into()),
-        Change::UiFont(" Inter".into()),
-        Change::UiFont("Bad\nFont".into()),
-        Change::UiFont(long_font.clone()),
-        Change::MonoFont("irf-mono".into()),
-        Change::SubFont("irf-sub".into()),
-        Change::SubFont("Bad\u{2028}Font".into()),
-        Change::SubFont(long_font),
-        Change::ScreenshotFormat("bmp".into()),
-        Change::ScreenshotDir("relative/shots".into()),
-        Change::ScreenshotDir(format!("{abs_dir} ")),
-        Change::ScreenshotDir(format!("{abs_dir}\n")),
-        Change::PhotoDefaultView("width".into()),
-        Change::PhotoDblclick("zoom".into()),
-        Change::SubLang("jp".into()),
-        Change::SubBorder(-0.1),
-        Change::SubBorder(10.1),
-        Change::SubBorder(f64::NAN),
-        Change::SubShadow(10.5),
-        Change::SubBgOpacity(101),
-        Change::AssOverride("always".into()),
-        Change::AudioPassthrough("hdmi".into()),
-        Change::AudioGain(-12.5),
-        Change::AudioGain(12.5),
-        Change::DownmixCenter(13.0),
-        Change::DownmixSurround(-13.0),
+    let mut bad = vec![
+        Language("fr".into()),
+        StartWindow("maximized".into()),
+        OsdPosition("center".into()),
+        FullscreenClock("full".into()),
+        MonoFont("irf-mono".into()),
+        ScreenshotFormat("bmp".into()),
+        PhotoDefaultView("width".into()),
+        PhotoDblclick("zoom".into()),
+        SubLang("jp".into()),
+        SubBorder(-0.1),
+        SubBorder(10.1),
+        SubBorder(f64::NAN),
+        SubShadow(10.5),
+        SubBgOpacity(101),
+        AssOverride("always".into()),
+        AudioPassthrough("hdmi".into()),
+        AudioGain(-12.5),
+        AudioGain(12.5),
+        DownmixCenter(13.0),
+        DownmixSurround(-13.0),
+    ];
+    for s in ["", "irf-internal", "IRF-Bold", " Inter", "Bad\nFont"] {
+        bad.push(UiFont(s.into()));
+    }
+    bad.push(UiFont(long_font.clone()));
+    for s in ["irf-sub", "Bad\u{2028}Font", &long_font] {
+        bad.push(SubFont(s.into()));
+    }
+    for d in [
+        "relative/shots".into(),
+        format!("{abs_dir} "),
+        format!("{abs_dir}\n"),
     ] {
+        bad.push(ScreenshotDir(d));
+    }
+    for item in &bad {
         assert!(
-            config.commit(rev, std::slice::from_ref(&bad)).is_err(),
-            "{bad:?}"
+            config.commit(rev, std::slice::from_ref(item)).is_err(),
+            "{item:?}"
         );
         assert_eq!(config.revision(), rev);
     }
 
     let ok = [
-        Change::Language("system".into()),
-        Change::StartWindow("default".into()),
-        Change::MusicModeFit(true),
-        Change::FineTools(true),
-        Change::OsdPosition("bottom_center".into()),
-        Change::FullscreenClock("hms".into()),
-        Change::UiFont("Noto Sans CJK SC".into()),
-        Change::MonoFont("JetBrains Mono".into()),
-        Change::ScreenshotFormat("webp".into()),
-        Change::ScreenshotDir(abs_dir.clone()),
-        Change::ScreenshotClipboard(true),
-        Change::PhotoDefaultView("actual".into()),
-        Change::PhotoDblclick("follow".into()),
-        Change::PhotoFilmstrip(false),
-        Change::SubLang("zh-Hans".into()),
-        Change::SubFont("Source Han Sans".into()),
-        Change::SubBorder(2.5),
-        Change::SubShadow(1.5),
-        Change::SubBgOpacity(60),
-        Change::AssOverride("force".into()),
-        Change::AudioPitch(false),
-        Change::AudioPassthrough("ac3_dts".into()),
-        Change::AudioGain(-3.5),
-        Change::DownmixNormalize(true),
-        Change::DownmixLfe(true),
-        Change::DownmixCenter(1.5),
-        Change::DownmixSurround(-2.0),
+        Language("system".into()),
+        StartWindow("default".into()),
+        MusicModeFit(true),
+        FineTools(true),
+        OsdPosition("bottom_center".into()),
+        FullscreenClock("hms".into()),
+        UiFont("Noto Sans CJK SC".into()),
+        MonoFont("JetBrains Mono".into()),
+        ScreenshotFormat("webp".into()),
+        ScreenshotDir(abs_dir.clone()),
+        ScreenshotClipboard(true),
+        PhotoDefaultView("actual".into()),
+        PhotoDblclick("follow".into()),
+        PhotoFilmstrip(false),
+        SubLang("zh-Hans".into()),
+        SubFont("Source Han Sans".into()),
+        SubBorder(2.5),
+        SubShadow(1.5),
+        SubBgOpacity(60),
+        AssOverride("force".into()),
+        AudioPitch(false),
+        AudioPassthrough("ac3_dts".into()),
+        AudioGain(-3.5),
+        DownmixNormalize(true),
+        DownmixLfe(true),
+        DownmixCenter(1.5),
+        DownmixSurround(-2.0),
     ];
     let after = config.commit(rev, &ok).unwrap();
     config.backup().unwrap();
-    let expected = config.preferences().clone();
-    assert_eq!(
-        (
-            expected.screenshot_dir.as_str(),
-            expected.sub_bg_opacity,
-            expected.audio_gain
-        ),
-        (abs_dir.as_str(), 60, -3.5)
-    );
-    assert_eq!(config.preview_restore().unwrap().preferences(), &expected);
-    config.commit(after, &[Change::SubFont("".into())]).unwrap();
+    let exp = config.preferences().clone();
+    assert_eq!(exp.screenshot_dir, abs_dir);
+    assert_eq!((exp.sub_bg_opacity, exp.audio_gain), (60, -3.5));
+    assert_eq!(config.preview_restore().unwrap().preferences(), &exp);
+    config.commit(after, &[SubFont("".into())]).unwrap();
     assert_eq!(config.preferences().sub_font, "");
     let restored = config.preview_restore().unwrap();
     config.restore(restored).unwrap();
-    assert_eq!(Config::open(&profile).unwrap().preferences(), &expected);
+    assert_eq!(Config::open(&profile).unwrap().preferences(), &exp);
 }
 
 #[test]
@@ -377,24 +359,19 @@ fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
     assert_eq!(config.preferences().secondary_sub_pos, 120);
     config.commit(next, &[Change::SecondarySubPos(0)]).unwrap();
 
-    for (scheme, payload) in [("", "{}"), ("bad scheme", "{}"), ("iris", "")] {
-        assert!(
-            SavedKeymap {
-                scheme: scheme.into(),
-                payload: payload.into()
-            }
-            .validate()
-            .is_err()
-        );
+    let big = "x".repeat(KEYMAP_MAX_BYTES + 1);
+    for (s, p) in [
+        ("", "{}"),
+        ("bad scheme", "{}"),
+        ("iris", ""),
+        ("iris", big.as_str()),
+    ] {
+        let bad_km = SavedKeymap {
+            scheme: s.into(),
+            payload: p.into(),
+        };
+        assert!(bad_km.validate().is_err());
     }
-    assert!(
-        SavedKeymap {
-            scheme: "iris".into(),
-            payload: "x".repeat(KEYMAP_MAX_BYTES + 1)
-        }
-        .validate()
-        .is_err()
-    );
     let map = SavedKeymap {
         scheme: "mpv".into(),
         payload: r#"{"overrides":{}}"#.into(),
@@ -425,15 +402,28 @@ fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
             .unwrap(),
         Some(presets)
     );
-    fs::write(
-        profile.root().unwrap().join("keymap.json"),
-        r#"{"scheme":"mpv","payload":"{}","extra":1}"#,
-    )
-    .unwrap();
+    let km_path = profile.root().unwrap().join("keymap.json");
+    fs::write(km_path, r#"{"scheme":"mpv","payload":"{}","extra":1}"#).unwrap();
     assert!(
         DeviceFile::keymap(&profile)
             .unwrap()
             .read::<SavedKeymap>()
             .is_err()
     );
+}
+
+#[test]
+fn bom_prefixed_settings_preserve_utf8_bom_when_adding_new_keys() {
+    let (_scratch, profile, path) = setup();
+    fs::write(&path, "\u{FEFF}seek_step = 8.0\r\n").unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    assert_eq!(config.preferences().seek_step, 8.0);
+    let rev = config.revision();
+    config
+        .commit(rev, &[Change::ResumePlayback(false)])
+        .unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.starts_with("\u{FEFF}resume_playback = false\r\n"));
+    let reopened = Config::open(&profile).unwrap();
+    assert!(!reopened.preferences().resume_playback && reopened.preferences().seek_step == 8.0);
 }

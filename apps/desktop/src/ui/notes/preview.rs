@@ -33,124 +33,201 @@ pub(super) enum Picture {
     Ready(Arc<RenderImage>),
 }
 
-fn headings(markdown: &str) -> impl Iterator<Item = Heading> + '_ {
-    Blocks::of(blocks::iter_lines(markdown), Some(markdown), true).filter_map(|block| {
-        let blocks::Block::Heading(level, text, offset) = block else {
-            return None;
-        };
-        let text = inline::plain(&text);
-        (!text.is_empty()).then_some(Heading {
-            level,
-            text,
-            offset,
-        })
+fn headings(md: &str) -> impl Iterator<Item = Heading> + '_ {
+    let src = if blocks::may_have_heading(md) { md } else { "" };
+    Blocks::of(blocks::iter_lines(src), Some(md), true).filter_map(|b| match b {
+        blocks::Block::Heading(level, text, offset) => {
+            let text = inline::plain(&text);
+            (!text.is_empty()).then_some(Heading {
+                level,
+                text,
+                offset,
+            })
+        }
+        _ => None,
     })
 }
 
-fn bare_lines(markdown: &str) -> impl Iterator<Item = &str> {
-    blocks::iter_lines(markdown).filter_map(|l| blocks::bare(l.text).filter(|b| !b.is_empty()))
+fn for_each_bare<'a>(mut lines: blocks::LineIter<'a>, mut visit: impl FnMut(&'a str) -> bool) {
+    let mut in_fence: Option<(u8, usize)> = None;
+    for l in lines.by_ref() {
+        let unindented = blocks::indent(l.text) < 4;
+        if let Some((mark, width)) = in_fence {
+            if unindented {
+                let t = blocks::trim_fast(l.text);
+                if t.len() >= width && t.bytes().all(|b| b == mark) {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if unindented && let Some(f) = blocks::fence(blocks::trim_fast(l.text)) {
+            in_fence = Some(f);
+            continue;
+        }
+        if let Some(b) = blocks::bare(l.text).filter(|b| !b.is_empty())
+            && !visit(b)
+        {
+            break;
+        }
+    }
 }
 
 fn fallback_title(markdown: &str) -> String {
-    let mut fallback = None;
-    for bare in bare_lines(markdown) {
+    let (mut found, mut fallback) = (None, None);
+    for_each_bare(blocks::iter_lines(markdown), |bare| {
         let (words, plain) = inline::words_and_plain(bare);
         if !words.is_empty() {
-            return clip(&words);
+            found = Some(clip(&words));
+            return false;
         }
         if fallback.is_none() && !plain.is_empty() {
             fallback = Some(plain);
         }
-    }
-    clip(&fallback.unwrap_or_default())
+        true
+    });
+    found.unwrap_or_else(|| fallback.map_or_else(String::new, |s| clip(&s)))
 }
 
-pub(super) fn title(markdown: &str) -> String {
-    headings(markdown)
+pub(super) fn title(md: &str) -> String {
+    headings(md)
         .next()
-        .map_or_else(|| fallback_title(markdown), |h| clip(&h.text))
+        .map_or_else(|| fallback_title(md), |h| clip(&h.text))
 }
 
-pub(super) fn title_and_outline(markdown: &str) -> (String, Vec<Heading>) {
-    let outline = outline(markdown);
+pub(super) fn title_and_outline(md: &str) -> (String, Vec<Heading>) {
+    let outline = outline(md);
     let title = outline
         .first()
-        .map_or_else(|| fallback_title(markdown), |h| clip(&h.text));
+        .map_or_else(|| fallback_title(md), |h| clip(&h.text));
     (title, outline)
 }
 
-pub(super) fn excerpt(markdown: &str, title: &str) -> String {
-    let (mut text, mut chars, mut named) = (String::new(), 0usize, false);
-    for bare in bare_lines(markdown) {
-        let line = inline::plain(bare);
-        if line.is_empty()
-            || (!named && clip(&line) == title && {
-                named = true;
-                true
-            })
-        {
-            continue;
+pub(super) fn excerpt(md: &str, title: &str) -> String {
+    excerpt_from(blocks::iter_lines(md), title, false)
+}
+
+pub(super) fn title_and_excerpt(md: &str) -> (String, String) {
+    let mut lines = blocks::iter_lines(md);
+    if let Some(l) = lines.by_ref().find(|l| !blocks::is_blank(l.text))
+        && blocks::indent(l.text) < 4
+        && let Some((_, raw)) = blocks::heading(blocks::trim_fast(l.text))
+    {
+        let head = inline::plain_cow(raw);
+        if !head.is_empty() {
+            let t = clip(&head);
+            let ex = excerpt_from(lines, &t, false);
+            return (t, ex);
+        }
+    }
+    let t = title(md);
+    let ex = excerpt(md, &t);
+    (t, ex)
+}
+
+fn excerpt_from(lines: blocks::LineIter<'_>, title: &str, mut named: bool) -> String {
+    let (mut text, mut chars) = (String::new(), 0usize);
+    for_each_bare(lines, |bare| {
+        let line = inline::plain_cow(bare);
+        if line.is_empty() {
+            return true;
+        }
+        if !named && clip_str(&line) == title {
+            named = true;
+            return true;
         }
         if !text.is_empty() {
             text.push(' ');
             chars += 1;
         }
         text.push_str(&line);
-        chars += line.chars().count();
-        if chars > TITLE_CHARS {
-            break;
-        }
-    }
-    clip(&text)
+        chars += if line.is_ascii() {
+            line.len()
+        } else {
+            line.chars().count()
+        };
+        chars <= TITLE_CHARS
+    });
+    text.truncate(clip_str(&text).len());
+    text
 }
 
-fn clip(full: &str) -> String {
-    let (mut title, mut chars) = (String::new(), 0);
+fn clip_str(full: &str) -> &str {
+    if full.len() <= TITLE_CHARS {
+        return full.trim_end();
+    }
+    if full.is_ascii() {
+        return full[..TITLE_CHARS].trim_end();
+    }
+    let Some((idx, next)) = full.char_indices().nth(TITLE_CHARS) else {
+        return full.trim_end();
+    };
+    let prev = full[..idx].chars().next_back().unwrap_or(' ');
+    let plain = |c| {
+        matches!(
+            c,
+            ' '..='~' | '\u{3000}'..='\u{301F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF01}'..='\u{FF5E}'
+        )
+    };
+    if plain(prev) && plain(next) {
+        return full[..idx].trim_end();
+    }
+    let (mut end, mut chars) = (0, 0);
     for g in full.graphemes(true) {
         chars += g.chars().count();
         if chars > TITLE_CHARS {
             break;
         }
-        title.push_str(g);
+        end += g.len();
     }
-    title.truncate(title.trim_end().len());
-    title
+    full[..end].trim_end()
+}
+
+fn clip(full: &str) -> String {
+    clip_str(full).to_owned()
 }
 
 pub(super) fn outline(markdown: &str) -> Vec<Heading> {
     headings(markdown).collect()
 }
 
-/// Non-whitespace characters excluding concealed link targets (O(N), zero alloc).
-pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
-    let (bytes, mut shown, mut i) = (markdown.as_bytes(), 0usize, 0);
+#[inline]
+fn non_ws_chars(s: &str) -> usize {
+    let (bytes, mut shown, mut i) = (s.as_bytes(), 0usize, 0);
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x80 {
-            shown += usize::from(b != b' ' && !(0x09..=0x0D).contains(&b));
+            shown += usize::from(!matches!(b, b' ' | b'\t'..=b'\r'));
             i += 1;
         } else if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
-            let Some(c) = markdown[i..].chars().next() else {
-                break;
-            };
-            shown += usize::from(!c.is_whitespace());
-            i += c.len_utf8();
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            shown += usize::from(!ch.is_whitespace());
+            i += ch.len_utf8();
         } else {
-            shown += usize::from(b >= 0xC0);
+            shown += usize::from((b as i8) >= -64);
             i += 1;
         }
     }
-    if !bytes.contains(&b'[') {
+    shown
+}
+
+/// Non-whitespace characters excluding concealed link targets (O(N), zero alloc).
+pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
+    let shown = non_ws_chars(markdown);
+    if !markdown.contains("](") && !markdown.contains("]]") {
         return shown;
     }
     let mut hidden = 0usize;
     let mut hide = |t: &str| {
         if own(t) {
-            hidden += t.chars().count() + 2;
+            hidden += non_ws_chars(t) + 2
         }
     };
-    for line in markdown.lines().filter(|l| l.as_bytes().contains(&b'[')) {
-        let (mut double, mut mid, mut paren, mut at) = (
+    for line in blocks::iter_lines(markdown)
+        .map(|l| l.text)
+        .filter(|l| l.contains("](") || l.contains("]]"))
+    {
+        let (mut dbl, mut mid, mut par, mut at) = (
             Ahead::new(line, "]]"),
             Ahead::new(line, "]("),
             Ahead::new(line, ")"),
@@ -160,7 +237,7 @@ pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
             let open = at + rel;
             at = open + 1;
             if line[open..].starts_with("[[") {
-                let end = double.from(open + 2);
+                let end = dbl.from(open + 2);
                 if end < line.len() && end > open + 2 {
                     hide(&line[open + 2..end]);
                     at = end + 2;
@@ -170,18 +247,18 @@ pub(super) fn count(markdown: &str, own: fn(&str) -> bool) -> usize {
             } else {
                 let m = mid.from(at);
                 let end = if m < line.len() {
-                    paren.from(m + 2)
+                    par.from(m + 2)
                 } else {
                     line.len()
                 };
                 if end == line.len() {
-                    match (double.from(at) < line.len())
+                    let Some(w) = (dbl.from(at) < line.len())
                         .then(|| line[at..].find("[["))
                         .flatten()
-                    {
-                        Some(wiki) => at += wiki,
-                        None => break,
-                    }
+                    else {
+                        break;
+                    };
+                    at += w;
                 } else if !line.as_bytes()[at..m].contains(&b'[') && end > m + 2 {
                     hide(&line[m + 2..end]);
                     at = end + 1;
@@ -226,10 +303,8 @@ fn read<'a>(
     for block in blocks {
         match block {
             blocks::Block::Heading(level, text, _) => {
-                let text = inline::rich(&text);
-                if !text.text.is_empty() {
-                    found.push(Block::Heading(level, text));
-                }
+                let r = inline::rich(&text);
+                found.extend((!r.text.is_empty()).then_some(Block::Heading(level, r)));
             }
             blocks::Block::Text(s) => push_text(&mut found, &s),
             blocks::Block::Code(t) => found.push(Block::Code(t.into())),
@@ -238,13 +313,13 @@ fn read<'a>(
                 start,
                 items.into_iter().map(|(t, l)| (t, sub(&l))).collect(),
             )),
-            blocks::Block::Table(columns, rows) => found.push(Block::Table(
+            blocks::Block::Table(cols, rows) => found.push(Block::Table(
                 rows.into_iter()
                     .map(|row| {
-                        let mut cells = Vec::with_capacity(columns.min(8));
+                        let mut cells = Vec::with_capacity(cols.min(8));
                         blocks::visit_cells(row, |c| {
                             cells.push(inline::rich(&c));
-                            cells.len() < columns
+                            cells.len() < cols
                         });
                         cells
                     })
@@ -273,12 +348,9 @@ pub(super) struct Page {
 }
 
 impl Page {
-    pub fn parse(markdown: &str) -> Self {
+    pub fn parse(md: &str) -> Self {
         Self {
-            blocks: read(
-                Blocks::of(blocks::iter_lines(markdown), Some(markdown), false),
-                0,
-            ),
+            blocks: read(Blocks::of(blocks::iter_lines(md), Some(md), false), 0),
         }
     }
 

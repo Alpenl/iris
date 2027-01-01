@@ -170,6 +170,7 @@ impl VideoLayout {
         }
         if swap {
             const TILE: usize = 32;
+            const STRIDE: usize = TILE + 1;
             let mut rotated = Vec::new();
             if rotated.try_reserve_exact(bgra.len()).is_err() {
                 return false;
@@ -177,7 +178,7 @@ impl VideoLayout {
             rotated.resize(bgra.len(), 0);
             let pixels = bgra.as_chunks::<4>().0;
             let dst = rotated.as_chunks_mut::<4>().0;
-            let mut tile = [[0_u8; 4]; TILE * TILE];
+            let mut tile = [[0_u8; 4]; TILE * STRIDE];
             for sy0 in (0..h).step_by(TILE) {
                 let th = (h - sy0).min(TILE);
                 let dst_col0 = if x { h - sy0 - th } else { sy0 };
@@ -189,28 +190,37 @@ impl VideoLayout {
                         let col = if x { th - 1 - dy } else { dy };
                         if y {
                             for (r, &px) in src_row.iter().rev().enumerate() {
-                                tile[r * TILE + col] = px;
+                                tile[r * STRIDE + col] = px;
                             }
                         } else {
                             for (r, &px) in src_row.iter().enumerate() {
-                                tile[r * TILE + col] = px;
+                                tile[r * STRIDE + col] = px;
                             }
                         }
                     }
                     for r in 0..tw {
                         let start = (dst_row0 + r) * h + dst_col0;
-                        dst[start..start + th].copy_from_slice(&tile[r * TILE..r * TILE + th]);
+                        dst[start..start + th].copy_from_slice(&tile[r * STRIDE..r * STRIDE + th]);
                     }
                 }
             }
             *bgra = rotated;
             std::mem::swap(width, height);
+        } else if y && !x {
+            // Single-pass SIMD row swap instead of reversing all pixels twice.
+            let row_bytes = w * 4;
+            let mut rest = bgra.as_mut_slice();
+            while rest.len() >= 2 * row_bytes {
+                let (top, tail) = rest.split_at_mut(row_bytes);
+                let (mid, bottom) = tail.split_at_mut(tail.len() - row_bytes);
+                top.swap_with_slice(bottom);
+                rest = mid;
+            }
         } else {
             let pixels = bgra.as_chunks_mut::<4>().0;
-            if y {
+            if x && y {
                 pixels.reverse();
-            }
-            if x != y {
+            } else {
                 for row in pixels.chunks_exact_mut(w) {
                     row.reverse();
                 }
@@ -291,8 +301,10 @@ mod tests {
         let layout = t.layout(160, 90, 0).unwrap();
         assert_eq!(layout.fit(320., 180.), Some((640., 360.)));
         assert_eq!(layout.fit_aspect(320., 180.), Some((320., 180.)));
-        assert_eq!(layout.layer(320., 180.).unwrap().0, (640., 360.));
-        assert_eq!(layout.display_pixels(), (160., 90.));
+        assert_eq!(
+            (layout.layer(320., 180.).unwrap().0, layout.display_pixels()),
+            ((640., 360.), (160., 90.))
+        );
         for _ in 0..4 {
             t.apply(VideoAction::ZoomOut);
         }
@@ -302,12 +314,7 @@ mod tests {
     #[test]
     fn native_layer_rotates_the_surface_only_once() {
         let mut edit = Transform::default();
-        let layer = |edit: Transform, source| {
-            edit.layout(3, 2, source)
-                .unwrap()
-                .layer(120., 120.)
-                .unwrap()
-        };
+        let layer = |e: Transform, src| e.layout(3, 2, src).unwrap().layer(120., 120.).unwrap();
         assert_eq!(layer(edit, 90), ((80., 120.), [1., 0., 0., 1.]));
         edit.apply(RotateClockwise);
         assert_eq!(layer(edit, 0), ((120., 80.), [0., -1., 1., 0.]));
@@ -329,8 +336,8 @@ mod tests {
             (320. / 3., 160.),
         ] {
             edit.apply(CycleAspect);
-            let (actual_w, actual_h) = edit.layout(3, 2, 0).unwrap().fit(120., 160.).unwrap();
-            assert!((actual_w - w).abs() < 1e-6 && (actual_h - h).abs() < 1e-6);
+            let (aw, ah) = edit.layout(3, 2, 0).unwrap().fit(120., 160.).unwrap();
+            assert!((aw - w).abs() < 1e-6 && (ah - h).abs() < 1e-6);
         }
         assert_eq!(edit.aspect, VideoAspect::Original);
     }
@@ -369,21 +376,16 @@ mod tests {
     #[test]
     fn invalid_geometry_cannot_modify_the_original_buffer() {
         let edit = Transform::default();
-        assert!(edit.layout(0, 2, 0).is_none());
-        assert!(edit.layout(3, 2, 45).is_none());
+        assert!(edit.layout(0, 2, 0).is_none() && edit.layout(3, 2, 45).is_none());
         let layout = edit.layout(3, 2, 90).unwrap();
-        assert!(layout.fit(0., 1.).is_none());
-        assert!(layout.fit(20., f64::NAN).is_none());
-        let mut bytes = vec![1, 2, 3, 4];
-        let (mut w, mut h) = (u32::MAX, u32::MAX);
-        assert!(!layout.orient_bgra(&mut w, &mut h, &mut bytes));
-        assert_eq!(bytes, [1, 2, 3, 4]);
+        assert!(layout.fit(0., 1.).is_none() && layout.fit(20., f64::NAN).is_none());
+        let (mut bytes, mut w, mut h) = (vec![1, 2, 3, 4], u32::MAX, u32::MAX);
+        assert!(!layout.orient_bgra(&mut w, &mut h, &mut bytes) && bytes == [1, 2, 3, 4]);
     }
 
     #[test]
     fn apply_frame_transform_handles_noop_and_incremental_rotations() {
-        let mut w = 3;
-        let mut h = 2;
+        let (mut w, mut h) = (3, 2);
         let mut bytes: Vec<u8> = (1..=6).flat_map(|v| [v, 0, 0, 255]).collect();
         assert!(apply_frame_transform(
             Transform::default(),
@@ -394,8 +396,7 @@ mod tests {
         assert_eq!((w, h), (3, 2));
         let mut cw = Transform::default();
         cw.apply(RotateClockwise);
-        assert!(apply_frame_transform(cw, &mut w, &mut h, &mut bytes));
-        assert_eq!((w, h), (2, 3));
+        assert!(apply_frame_transform(cw, &mut w, &mut h, &mut bytes) && (w, h) == (2, 3));
         assert_eq!(
             bytes
                 .as_chunks::<4>()

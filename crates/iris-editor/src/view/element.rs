@@ -65,18 +65,10 @@ impl Element for EditorElement {
         w: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        let mut st = BoxStyle::default();
         let f = relative(1.).into();
-        (
-            w.request_layout(
-                BoxStyle {
-                    size: size(f, f),
-                    ..Default::default()
-                },
-                [],
-                cx,
-            ),
-            (),
-        )
+        st.size = size(f, f);
+        (w.request_layout(st, [], cx), ())
     }
 
     fn prepaint(
@@ -110,20 +102,15 @@ impl Element for EditorElement {
             let e = self.editor.read(cx);
             (e.focus.clone(), e.style.line_height, e.left, e.style.dim)
         };
-        w.handle_input(
-            &focus,
-            ElementInputHandler::new(p.text, self.editor.clone()),
-            cx,
-        );
+        let input = ElementInputHandler::new(p.text, self.editor.clone());
+        w.handle_input(&focus, input, cx);
         w.with_content_mask(Some(ContentMask { bounds }), |w| {
             p.under.drain(..).for_each(|q| w.paint_quad(q));
             for (label, at) in &p.labels {
                 let _ = label.paint(*at, lh, TextAlign::Left, None, w, cx);
             }
-            let tm = Bounds::from_corners(
-                point(p.text.left() - px(2.), bounds.top()),
-                bounds.bottom_right(),
-            );
+            let c0 = point(p.text.left() - px(2.), bounds.top());
+            let tm = Bounds::from_corners(c0, bounds.bottom_right());
             w.with_content_mask(Some(ContentMask { bounds: tm }), |w| {
                 for (line, y) in &p.lines {
                     let origin = point(p.text.left() - left_scroll, *y);
@@ -221,11 +208,8 @@ impl Editor {
             self.top = Top::default();
         }
 
-        let (mut lines, mut y, mut next) = (
-            Vec::new(),
-            bounds.top() - self.top.offset,
-            Some(self.top.line),
-        );
+        let mut lines = Vec::new();
+        let (mut y, mut next) = (bounds.top() - self.top.offset, Some(self.top.line));
         while let Some(index) = next.filter(|_| y < bounds.bottom()) {
             let line = self.shape(index, w);
             let tall = line.height(lh);
@@ -234,10 +218,8 @@ impl Editor {
             next = self.model.next_line(index);
         }
         if !multi && let Some((line, _)) = lines.first() {
-            let (x, room) = (
-                line.x(0, self.model.primary().head),
-                text.size.width - px(2.),
-            );
+            let x = line.x(0, self.model.primary().head);
+            let room = text.size.width - px(2.);
             let max_left = (line.shaped.width() - room).max(px(0.));
             self.left = self.left.clamp(x - room, x).min(max_left).max(px(0.));
         }
@@ -252,9 +234,8 @@ impl Editor {
             let lo = sels.partition_point(|s| s.range().end < span.start);
             let hi = lo + sels[lo..].partition_point(|s| s.range().start <= span.end);
             let line_sels = &sels[lo..hi];
-            let active = line_sels
-                .iter()
-                .any(|s| (span.start..=span.end).contains(&s.head));
+            let in_span = |h: usize| (span.start..=span.end).contains(&h);
+            let active = line_sels.iter().any(|s| in_span(s.head));
             if multi && active && typing && hl_line {
                 let b = rect(point(bounds.left(), *y), bounds.size.width, line.height(lh));
                 under.push(fill(b, style.current_line));

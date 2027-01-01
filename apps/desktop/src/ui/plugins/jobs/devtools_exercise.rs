@@ -45,12 +45,16 @@ const UPDATE: &[u8] = b"[100,-1,0]";
 const WAIT: Duration = Duration::from_secs(30);
 
 fn declaration(id: &str) -> Manifest {
-    let value = serde_json::json!({
-        "id":id, "name":"Local model exercise", "version":"0.0.1",
-        "api_version":"0.0.9", "protocol":2, "abi":2, "entry":"plugin.wasm",
-        "permissions":["read_state","read_media_audio"]
-    });
-    parse_manifest(value.to_string().as_bytes()).unwrap()
+    parse_manifest(
+        serde_json::json!({
+            "id": id, "name": "Local model exercise", "version": "0.0.1",
+            "api_version": "0.0.9", "protocol": 2, "abi": 2, "entry": "plugin.wasm",
+            "permissions": ["read_state", "read_media_audio"]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap()
 }
 
 pub(in crate::ui::plugins) fn eligible(approval: &LocalApproval, manifest: &Manifest) -> bool {
@@ -62,9 +66,8 @@ pub(in crate::ui::plugins) fn eligible(approval: &LocalApproval, manifest: &Mani
 
 fn expected_consumer(manifest: &Manifest) -> bool {
     PAIR.contains(&manifest.id.as_str())
-        && serde_json::to_value(manifest).is_ok_and(|actual| {
-            serde_json::to_value(declaration(&manifest.id)).is_ok_and(|expected| actual == expected)
-        })
+        && serde_json::to_value(manifest)
+            .is_ok_and(|a| serde_json::to_value(declaration(&manifest.id)).is_ok_and(|e| a == e))
 }
 
 fn fixture_input(id: &str) -> PathBuf {
@@ -74,8 +77,11 @@ fn fixture_input(id: &str) -> PathBuf {
     );
     let temp = std::env::temp_dir();
     let base = temp.canonicalize().unwrap();
-    assert!(selected.is_absolute());
-    assert!(selected.parent() == Some(temp.as_path()) || selected.parent() == Some(base.as_path()));
+    assert!(
+        selected.is_absolute()
+            && (selected.parent() == Some(temp.as_path())
+                || selected.parent() == Some(base.as_path()))
+    );
     let folder = base.join(selected.file_name().unwrap());
     checked_directory(&folder).unwrap();
     #[cfg(unix)]
@@ -93,9 +99,36 @@ fn fixture_input(id: &str) -> PathBuf {
     input
 }
 
+pub(super) async fn submit_db<T: Send + 'static>(
+    client: &ProfileClient,
+    f: impl FnOnce(&mut iris_data::db::Database) -> Result<T, InstallError> + Send + 'static,
+) -> T {
+    client.submit(f).unwrap().recv().await.unwrap().unwrap()
+}
+
+pub(super) async fn uninstall_checked(
+    client: &ProfileClient,
+    profile: (u64, u64),
+    store: &iris_plugin_host::install::InstallStore,
+    selected: iris_plugin_host::install::SelectedRelease,
+) {
+    let writer = store.clone();
+    submit_db(client, move |db| {
+        if (db.profile_id(), db.session_id()) != profile
+            || !writer.belongs_to(&db.profile().root()?.join("plugins"))
+        {
+            return Err(InstallError::Stale);
+        }
+        writer.uninstall(&selected)
+    })
+    .await;
+}
+
 async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
-    let profile = (client.profile_id(), client.session_id());
-    let trust = LocalTrust::default();
+    let (profile, trust) = (
+        (client.profile_id(), client.session_id()),
+        LocalTrust::default(),
+    );
     for dir in ["trust", "release"] {
         fs::create_dir(root.join(dir)).unwrap();
     }
@@ -108,39 +141,28 @@ async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
             ("release/SHA256SUMS.sig", 64),
             (archive.as_str(), 8192),
         ] {
-            let (bytes, _) = read(&input.join(name), limit).unwrap();
-            fs::write(root.join(name), bytes).unwrap();
+            fs::write(root.join(name), read(&input.join(name), limit).unwrap().0).unwrap();
         }
         let open = || {
-            let authority = trust.clone();
-            client
-                .submit(move |db| {
-                    Source::open(db.profile(), profile, None, authority, &CancelToken::new())
-                })
-                .unwrap()
-                .recv()
+            let auth = trust.clone();
+            submit_db(client, move |db| {
+                Source::open(db.profile(), profile, None, auth, &CancelToken::new())
+            })
         };
-        let ordinary = open().await.unwrap().unwrap();
         assert!(matches!(
-            ordinary.review(&CancelToken::new()),
+            open().await.review(&CancelToken::new()),
             Err(InstallError::ReadOnly)
         ));
         let review = open()
             .await
-            .unwrap()
-            .unwrap()
             .review_for(&CancelToken::new(), ReviewKind::ModelExercise)
             .unwrap();
         assert_eq!(review.proof.approval.plugin_id, id);
-        assert!(!supported(review.package.manifest()));
-        assert!(trust.verify(id, "0.0.1").is_err());
-        client
-            .submit(move |db| review.install(db.profile(), &CancelToken::new()))
-            .unwrap()
-            .recv()
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(!supported(review.package.manifest()) && trust.verify(id, "0.0.1").is_err());
+        submit_db(client, move |db| {
+            review.install(db.profile(), &CancelToken::new())
+        })
+        .await;
     }
     scan(client, trust).await
 }
@@ -148,15 +170,9 @@ async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
 async fn scan(client: &ProfileClient, trust: LocalTrust) -> PluginCenter {
     let profile = (client.profile_id(), client.session_id());
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
-    let request = center.scan_request(profile).unwrap();
-    let request = client
-        .submit(move |db| request.open(db.profile().root()?))
-        .unwrap()
-        .recv()
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(center.reconcile(request.read(&CancelToken::new()).unwrap()));
+    let req = center.scan_request(profile).unwrap();
+    let opened = submit_db(client, move |db| req.open(db.profile().root()?)).await;
+    assert!(center.reconcile(opened.read(&CancelToken::new()).unwrap()));
     center
 }
 
@@ -199,8 +215,7 @@ fn install(
     if hex_encode(&sha256) != digest {
         return Err(Error::Digest);
     }
-    let id = resource(profile, 41, revision);
-    let visibility = Visibility::PublicReadOnly;
+    let (id, visibility) = (resource(profile, 41, revision), Visibility::PublicReadOnly);
     queue.install(
         host,
         owner,
@@ -245,17 +260,13 @@ async fn run(
         let item = snapshot.items.iter().find(|i| i.owner.id() == id).unwrap();
         assert!(
             item.status == Status::Disabled
-                && item
-                    .permissions
-                    .iter()
-                    .all(|(_, grant)| *grant == Grant::None)
+                && item.permissions.iter().all(|(_, g)| *g == Grant::None)
         );
         item.owner.registration().unwrap().clone()
     });
     let (store, _, trust) = center.installation(profile, &owners[0]).unwrap();
     let mut queue = Jobs::new(profile.0, ProfileMode::Normal, 8192).unwrap();
-    let mut leases = Vec::new();
-    let expires = Instant::now() + WAIT;
+    let (mut leases, expires) = (Vec::new(), Instant::now() + WAIT);
     const PCM_BYTES: usize = 3 * 320 * 2;
     for (i, owner) in owners.iter().enumerate() {
         let view = i as u64 + 1;
@@ -295,8 +306,10 @@ async fn run(
                 assert_eq!(queue.bytes_in_use(), MODEL.len() + 12 + i * PCM_BYTES);
                 let (lease, mut session) =
                     Lease::issue(index, owner, request.scope, expires, [request.access()]).unwrap();
-                assert!(!session.has_grant(owner, Capability::ReadState));
-                assert!(!session.has_grant(owner, Capability::NetHttp));
+                assert!(
+                    !session.has_grant(owner, Capability::ReadState)
+                        && !session.has_grant(owner, Capability::NetHttp)
+                );
                 queue
                     .start(&host, &mut session, request, Persistence::Temporary)
                     .unwrap();
@@ -312,7 +325,7 @@ async fn run(
         .unwrap();
     loop {
         let progress = match turns.recv_timeout(WAIT).unwrap() {
-            Turn::Slice(pressure) => center
+            Turn::Slice(p) => center
                 .inspect(|index, _| {
                     queue.advance(
                         &Host {
@@ -320,7 +333,7 @@ async fn run(
                             store: &store,
                             trust: &trust,
                         },
-                        pressure,
+                        p,
                     )
                 })
                 .unwrap()
@@ -330,32 +343,17 @@ async fn run(
                     center.snapshot(ProfileMode::Normal, Filters::default(), Some(&owners[0]));
                 let selected = center.selected_release(profile, &row).unwrap();
                 assert!(center.retire_selection(profile, &row, &selected, false));
-                let writer = store.clone();
-                client
-                    .submit(move |db| {
-                        if (db.profile_id(), db.session_id()) != profile
-                            || !writer.belongs_to(&db.profile().root()?.join("plugins"))
-                        {
-                            return Err(InstallError::Stale);
-                        }
-                        writer.uninstall(&selected)
-                    })
-                    .unwrap()
-                    .recv()
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(store.selected(PAIR[0]).unwrap().is_none());
-                assert!(queue.control(1).is_none());
+                uninstall_checked(&client, profile, &store, selected).await;
+                assert!(store.selected(PAIR[0]).unwrap().is_none() && queue.control(1).is_none());
                 queue.uninstall(&owners[0]);
                 center
                     .inspect(|index, _| {
-                        let host = Host {
+                        let h = Host {
                             index,
                             store: &store,
                             trust: &trust,
                         };
-                        install(&mut queue, &host, &owners[1], profile.0, 2, LICENSE).unwrap();
+                        install(&mut queue, &h, &owners[1], profile.0, 2, LICENSE).unwrap();
                     })
                     .unwrap();
                 assert_eq!(
@@ -371,21 +369,16 @@ async fn run(
     let lease = &leases[1];
     let counts = center
         .edit(|index, sessions| {
-            let session = sessions
+            let s = sessions
                 .iter_mut()
                 .find(|s| lease.matches(index, s))
                 .unwrap();
-            queue.finish(
-                &Host {
-                    index,
-                    store: &store,
-                    trust: &trust,
-                },
-                2,
-                session,
-                lease.scope,
-                None,
-            )
+            let h = Host {
+                index,
+                store: &store,
+                trust: &trust,
+            };
+            queue.finish(&h, 2, s, lease.scope, None)
         })
         .unwrap()
         .unwrap();
@@ -400,44 +393,32 @@ async fn run(
 #[test]
 fn model_consumers_are_exclusive_to_the_isolated_exercise() {
     for id in PAIR {
-        let mut manifest = declaration(id);
-        assert!(expected_consumer(&manifest));
-        assert!(!supported(&manifest));
-        manifest.permissions.push(Capability::NetHttp);
-        assert!(!expected_consumer(&manifest));
-        assert!(!supported(&manifest));
+        let mut m = declaration(id);
+        assert!(expected_consumer(&m) && !supported(&m));
+        m.permissions.push(Capability::NetHttp);
+        assert!(!expected_consumer(&m) && !supported(&m));
         let mut changed = declaration(id);
         changed.version = "0.0.2".into();
-        assert!(!expected_consumer(&changed));
         let mut stale = declaration(id);
         stale.permissions.remove(0);
-        assert!(!expected_consumer(&stale));
+        assert!(!expected_consumer(&changed) && !expected_consumer(&stale));
     }
     assert!(!expected_consumer(&declaration("sample.other")));
 }
 
 #[test]
 fn playback_in_another_window_preempts_even_an_interactive_turn() {
-    let idle = Player::default();
-    let mut active = Player::default();
+    let (idle, mut active) = (Player::default(), Player::default());
+    let state = |paused| State {
+        paused,
+        ..State::default()
+    };
     assert!(pressure(&[&idle, &active], false) == Pressure::Idle);
     let media = active.open("synthetic.wav".into()).unwrap().id();
     assert!(pressure(&[&idle, &active], true) == Pressure::Playback);
-    assert!(active.observe(
-        media,
-        State {
-            paused: false,
-            ..State::default()
-        }
-    ));
+    assert!(active.observe(media, state(false)));
     assert!(pressure(&[&idle, &active], false) == Pressure::Playback);
-    assert!(active.observe(
-        media,
-        State {
-            paused: true,
-            ..State::default()
-        }
-    ));
+    assert!(active.observe(media, state(true)));
     assert!(pressure(&[&idle, &active], true) == Pressure::Interactive);
 }
 
@@ -459,31 +440,23 @@ fn signed_model_pair_yields_to_playback_and_reclaims_on_cancel() {
     .unwrap();
 
     let [background, foreground] = handles.recv_timeout(WAIT).unwrap();
-    let step = |pressure| {
-        turn.send(Turn::Slice(pressure)).unwrap();
+    let step = |p| {
+        turn.send(Turn::Slice(p)).unwrap();
         outputs
             .recv_timeout(WAIT)
             .unwrap()
             .map(|s| (s.id, s.frames, s.total))
     };
+    let state = |paused| State {
+        paused,
+        ..State::default()
+    };
     let mut player = Player::default();
     let media = player.open("synthetic.wav".into()).unwrap().id();
     assert_eq!(step(pressure(&[&player], false)), None);
-    assert!(player.observe(
-        media,
-        State {
-            paused: false,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(media, state(false)));
     assert_eq!(step(pressure(&[&player], true)), None);
-    assert!(player.observe(
-        media,
-        State {
-            paused: true,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(media, state(true)));
     assert_eq!(step(pressure(&[&player], true)), Some((2, 1, 3)));
     foreground.set_paused(true);
     assert_eq!(step(pressure(&[&player], true)), None);

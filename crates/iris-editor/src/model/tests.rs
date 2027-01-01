@@ -64,10 +64,14 @@ fn every_caret_types_and_deletes() {
         |m| typed(m, "山脊"),
         "前景山脊|，远处山脊|。",
     );
-    check("a|b|c", |m| m.delete(Motion::Left), "|c");
-    check("e\u{301}👩‍💻|", |m| m.delete(Motion::Left), "e\u{301}|");
-    check("一 two| 三", |m| m.delete(Motion::WordLeft), "一 | 三");
-    check("a|\nb", |m| m.delete(Motion::Right), "a|b");
+    for (b, mv, a) in [
+        ("a|b|c", Motion::Left, "|c"),
+        ("e\u{301}👩‍💻|", Motion::Left, "e\u{301}|"),
+        ("一 two| 三", Motion::WordLeft, "一 | 三"),
+        ("a|\nb", Motion::Right, "a|b"),
+    ] {
+        check(b, |m| m.delete(mv), a);
+    }
 }
 
 #[test]
@@ -223,12 +227,12 @@ fn random_edits_always_undo() {
         let len = m.text.len() + 1;
         match next(18) {
             0 => m.select_one(Selection::new(next(len), next(len))),
-            1 => {
-                let s = (0..3)
+            1 => m.select(
+                (0..3)
                     .map(|_| Selection::new(next(len), next(len)))
-                    .collect();
-                m.select(s, next(3));
-            }
+                    .collect(),
+                next(3),
+            ),
             2 => _ = m.newline(),
             3 => _ = m.delete(Motion::Left),
             4 => _ = m.delete(Motion::WordRight),
@@ -253,8 +257,10 @@ fn random_edits_always_undo() {
             assert!(m.text.is_char_boundary(s.head) && m.text.is_char_boundary(s.anchor));
             assert!(!m.is_hidden(m.line_of(s.head)) && !m.is_hidden(m.line_of(s.anchor)));
             let u = m.utf16_at(s.head);
-            let exp_u = m.text[..s.head].encode_utf16().count();
-            assert_eq!((u, m.byte_at_utf16(u)), (exp_u, s.head));
+            assert_eq!(
+                (u, m.byte_at_utf16(u)),
+                (m.text[..s.head].encode_utf16().count(), s.head)
+            );
         }
     }
     let end = m.text.clone();
@@ -298,10 +304,8 @@ fn compose_maps_utf16_selection_through_cleaning() {
     m.load("前后");
     m.select_one(Selection::caret("前".len()));
     assert!(m.compose("a\r\n\u{7}山👩", Some(4..7)));
-    assert_eq!(
-        (m.text.as_str(), &m.text[m.primary().range()]),
-        ("前a\n山👩后", "山👩")
-    );
+    assert_eq!(m.text, "前a\n山👩后");
+    assert_eq!(&m.text[m.primary().range()], "山👩");
 
     let mut m = model("x|");
     assert!(m.insert("y", Kind::Other));
@@ -388,10 +392,8 @@ fn incremental_fences_and_find_match_full_reparse() {
         for l in 0..m.line_count() {
             let s = m.line_range(l).start;
             let u = m.utf16_at(s);
-            assert_eq!(
-                (u, m.byte_at_utf16(u)),
-                (m.text[..s].encode_utf16().count(), s)
-            );
+            assert_eq!(u, m.text[..s].encode_utf16().count());
+            assert_eq!(m.byte_at_utf16(u), s);
         }
     };
     verify(&m);
@@ -510,6 +512,78 @@ fn replacing_never_touches_what_is_not_shown() {
 }
 
 #[test]
+fn concealed_atoms_match_links_around_wiki_links_holding_a_link_marker() {
+    let m = concealed("[[a](#t=1)]]\n[[a](b]] [00:12](#t=1)");
+    assert!(m.atoms(0).is_empty());
+    let a = m.atoms(1);
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].range.clone(), a[0].target.as_str()), (22..35, "#t=1"));
+}
+
+#[test]
+fn mid_utf8_and_oob_offsets_never_panic_in_motion_or_utf16() {
+    use Motion::*;
+    let m = concealed("山e\u{301}👩‍💻 [00:12](#t=1)\n·°©\r\n尾");
+    assert_eq!(m.line(1), "·°©");
+    for at in (0..=m.text.len() + 8).chain([usize::MAX]) {
+        let (w, u) = (m.word_at(at), m.utf16_at(at));
+        let pts = [
+            m.snap(at),
+            m.previous_grapheme(at),
+            m.next_grapheme(at),
+            m.clear(at, false),
+            m.clear(at, true),
+            w.start,
+            w.end,
+            m.byte_at_utf16(u),
+            m.target(at, Left),
+            m.target(at, Right),
+            m.target(at, WordLeft),
+            m.target(at, WordRight),
+        ];
+        assert!(pts.into_iter().all(|p| m.text.is_char_boundary(p)));
+    }
+}
+
+#[test]
+fn ime_composition_commit_same_text_limit_and_multicursor_retarget() {
+    let mut m = model("|");
+    assert!(m.compose("ni", Some(2..2)) && !m.marks.is_empty());
+    assert!(m.insert("ni", Kind::Type) && m.marks.is_empty());
+    assert!(m.insert("!", Kind::Type) && m.text == "ni!");
+
+    let (mut m, mk) = (model("ab|"), std::slice::from_ref(&(2..4)));
+    m.limit = 5;
+    assert!(m.compose("xy", Some(1..2)) && m.marks == mk);
+    assert!(!m.insert("超过限制", Kind::Type) && m.marks == mk);
+    assert!(!m.paste("超过限制") && m.marks == mk);
+    assert!(!m.compose("超过限制", None) && m.marks == mk);
+    assert!(m.compose("", None) && m.marks.is_empty() && m.text == "ab");
+
+    let mut m = model("|,山|");
+    m.select(vec![Selection::caret(0), Selection::caret(4)], 1);
+    assert!(m.compose("x", None) && m.primary_mark() == Some(5..6));
+    m.retarget(2..5);
+    assert!(m.marks.iter().all(|r| !r.is_empty()));
+}
+
+#[test]
+fn folds_survive_heading_edits_and_indent_keeps_line_selection_bounds() {
+    let mut m = model("# A\na1\na2\n# B\nb1\n# C\nc1");
+    m.toggle_fold(0);
+    m.toggle_fold(3);
+    let vis: Vec<_> = (0..m.line_count()).map(|l| m.visible_index(l)).collect();
+    assert!(vis.windows(2).all(|w| w[0] <= w[1]));
+    m.set_query("# ");
+    assert!(m.replace_all("## ") && m.is_folded(0) && m.is_folded(3));
+    assert!(m.is_hidden(1) && m.is_hidden(4) && !m.is_hidden(5));
+
+    let mut m = model("a|\n  b\nc|");
+    m.select_lines();
+    assert!(m.indent() && m.text == "  a\n  b\n  c");
+}
+
+#[test]
 #[ignore]
 fn bench_hot_paths() {
     use std::{hint::black_box as bb, time::Instant};
@@ -519,31 +593,49 @@ fn bench_hot_paths() {
         for _ in 1..n {
             r = f();
         }
-        println!("{name}: {:?}", t.elapsed());
+        println!("EDITOR_BENCH {name}: {:?}", t.elapsed());
         r
     }
-    let mut doc = String::with_capacity(500_000);
-    for i in 0..200 {
-        doc.push_str(&format!("# Section {i} 光线笔记\n\n"));
+    let mut doc = String::with_capacity(6_000_000);
+    doc.push_str("# Master Outline · 光线总纲\n\n");
+    for i in 0..1200 {
+        if i % 100 == 0 {
+            doc.push_str(&format!("## Part {} · 篇章\n\n", i / 100));
+        }
+        doc.push_str(&format!("### Section {i} · 光线笔记A\n"));
         for j in 0..45 {
             let (mm, s) = (j % 60, i * 60 + j);
-            doc.push_str(&format!("- [00:{mm:02}](#t={s}&media=abc) 第{j}段 **剪影** 与 *细节* section token_{j} [[光线总览]]\n"));
+            doc.push_str(&format!(
+                "- [00:{mm:02}](#t={s}&media=abc) 第{j}段 · **剪影** 与 *细节* section token_{} [[光线总览]]\n",
+                i * 100 + j
+            ));
         }
-        doc.push_str("```rust\nlet x = 42; // section in code\n```\n\n");
+        doc.push_str("```rust\nlet x = 42; // section in code\n```\n");
     }
     let (len, nl) = (doc.len(), doc.split('\n').count());
-    println!("bench_doc: {len} bytes, {nl} lines");
+    println!("EDITOR_BENCH doc: {len} bytes, {nl} lines");
+    assert!(nl > 50_000);
 
-    let mut m = run("load_700kb", 1, || concealed(&doc));
-    m.select_one(Selection::caret(m.text.len()));
-    run("type_1000_eof", 1000, || m.insert("a", Kind::Type));
-    m.select_one(Selection::caret(m.text.len() / 2));
-    run("type_500_mid", 500, || m.insert("b", Kind::Type));
+    let mut m = run("load_60k_lines", 1, || concealed(&doc));
+    run("fold_top_heading_x10k", 10_000, || bb(m.fold_range(0)));
+    for l in 0..m.line_count() {
+        if matches!(m.kinds[l], markdown::LineKind::Heading(3)) && l % 2 == 0 {
+            m.toggle_fold(l);
+        }
+    }
+    run("fold_heading_and_visible_queries_x50", 50, || {
+        let mut acc = 0usize;
+        for l in (0..m.line_count()).step_by(25) {
+            let vi = m.visible_index(l);
+            acc += m.fold_range(l).map_or(0, |r| r.len()) + vi + m.visible_line(vi);
+        }
+        bb(acc + m.fold_range(0).map_or(0, |r| r.len()))
+    });
 
     m = concealed(&doc);
     for (name, q) in [
         ("find_ascii_ci_x10", "SECTION"),
-        ("find_cjk_x10", "光线笔记"),
+        ("find_mixed_cjk_ci_x10", "光线笔记a"),
     ] {
         run(name, 10, || {
             m.set_query("");
@@ -551,70 +643,51 @@ fn bench_hot_paths() {
             bb(m.find.matches().len())
         });
     }
-    m.set_query("section");
-    m.select_one(Selection::caret(m.text.len()));
-    run("type_200_with_find_open", 200, || m.insert("z", Kind::Type));
-    run("find_step_and_current_x2000", 2000, || {
-        bb((m.find_step(false, false), m.current_match()))
-    });
-
-    m = concealed(&doc);
-    let pos = m.text.find("token_1").unwrap();
-    m.select_one(Selection::new(pos, pos + 7));
-    run("multicursor_edit5", 1, || {
-        m.select_every();
-        (0..5).for_each(|_| _ = m.insert("X", Kind::Type));
-    });
-    run("multicursor_undo_redo", 1, || assert!(m.undo() && m.redo()));
 
     m = concealed(&doc);
     m.set_query("section");
-    run("replace_all", 1, || assert!(m.replace_all("CHAPTER")));
-    run("replace_all_undo_redo", 1, || assert!(m.undo() && m.redo()));
+    let caret_at = |m: &Model, p| Selection::caret(m.boundary(p));
+    let sparse: Vec<_> = (1..=4)
+        .map(|k| caret_at(&m, m.text.len() * k / 5))
+        .collect();
+    m.select(sparse, 0);
+    let type_n = |m: &mut Model, n, s| (0..n).for_each(|_| assert!(m.insert(s, Kind::Type)));
+    run("sparse_4cursor_type10_with_find", 1, || {
+        type_n(&mut m, 10, "x")
+    });
+    run("sparse_4cursor_undo_redo", 1, || {
+        assert!(m.undo() && m.redo())
+    });
 
     m = concealed(&doc);
-    for l in (0..m.line_count()).step_by(100) {
-        if m.fold_range(l).is_some() {
-            m.toggle_fold(l);
-        }
-    }
-    run("fold_queries_10k_x20", 20, || {
-        let mut acc = 0;
-        for l in 0..m.line_count() {
-            let fr = m.fold_range(l).map_or(0, |r| r.len());
-            acc += fr + usize::from(m.is_hidden(l)) + m.visible_index(l);
-        }
-        bb(acc)
+    let dense: Vec<_> = (0..200)
+        .map(|k| caret_at(&m, (k + 1) * (m.text.len() / 205)))
+        .collect();
+    m.select(dense, 0);
+    run("dense_200cursor_type5", 1, || type_n(&mut m, 5, "X"));
+    run("dense_200cursor_undo_redo", 1, || {
+        assert!(m.undo() && m.redo())
     });
 
-    let m = concealed(&doc);
-    let (tb, tu) = (m.text.len() - 20, m.utf16_at(m.text.len() - 20));
-    let exp = m.text[..tb].encode_utf16().count();
-    assert_eq!((tu, m.byte_at_utf16(tu)), (exp, tb));
-    run("utf16_roundtrip_x200_eof", 200, || {
-        bb(m.utf16_at(tb) + m.byte_at_utf16(tu))
+    m = concealed(&doc);
+    m.select_one(caret_at(&m, m.text.len() / 2));
+    run("single_type200_mid", 1, || type_n(&mut m, 200, "b"));
+    run("single_type200_mid_undo_redo", 1, || {
+        assert!(m.undo() && m.redo())
     });
 
-    let patho = "[".repeat(10_000);
-    run("markdown_links_10k_brackets", 1, || {
-        bb(markdown::links(&patho))
+    m = concealed(&doc);
+    m.set_query("光线笔记a");
+    run("replace_all_1200_matches", 1, || {
+        assert!(m.replace_all("章节标题B"))
     });
-    run("markdown_runs_10k_lines", 1, || {
-        let mut n = 0;
-        for l in doc.split('\n') {
-            n += markdown::runs(l, markdown::LineKind::Text, &markdown::links(l), &[]).len();
-        }
-        bb(n)
+    run("replace_all_1200_undo_redo", 1, || {
+        assert!(m.undo() && m.redo())
     });
 
-    let long = "远处的剪影比近处的剪影更亮 hello world ".repeat(150);
-    let m = concealed(&long);
-    let mid = m.boundary(long.len() / 2);
-    run("motion_word_snap_x200_longline", 200, || {
-        let (r, l) = (
-            m.target(mid, Motion::WordRight),
-            m.target(mid, Motion::WordLeft),
-        );
-        bb(m.word_at(mid).end + r + l + m.snap(mid))
+    run("markdown_runs_60k_lines", 1, || {
+        doc.split('\n')
+            .map(|l| markdown::runs(l, markdown::LineKind::Text, &markdown::links(l), &[]).len())
+            .sum::<usize>()
     });
 }

@@ -8,7 +8,9 @@ use iris_app::resources::{
     ReadError, ReadHandle, ReadPurpose, ReadSource, ResourceId, related::RenewingReader,
 };
 use iris_base::{
-    fs_util::{FileStamp, open_regular_file, selected_file::SelectedFile},
+    fs_util::{
+        FileStamp, new_file::checkpoint_digest, open_regular_file, selected_file::SelectedFile,
+    },
     rt::{CancelCallbackRegistration, CancelToken},
 };
 use iris_plugin_host::{
@@ -34,9 +36,7 @@ pub(super) enum Origin {
 pub(super) fn extension(path: &Path) -> Option<String> {
     path.extension()?
         .to_str()
-        .filter(|s| {
-            (1..=16).contains(&s.len()) && s.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+        .filter(|s| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         .map(str::to_owned)
 }
 
@@ -47,44 +47,39 @@ pub(super) struct Local {
 }
 
 impl Local {
-    /// Keep a separate bookmark for each explicitly selected original. File
-    /// numbers can be recycled, and distinct hard links share a number.
-    pub(super) fn reading_id(&self, profile: u64, package: &[u8; 32]) -> Option<[u8; 32]> {
+    fn identity_digest(
+        &self,
+        tag: &[u8],
+        profile: u64,
+        package: Option<&[u8; 32]>,
+    ) -> Option<[u8; 32]> {
         let (volume, object) = self.stamp.object_id()?;
         if profile == 0 || volume == 0 || object == 0 {
             return None;
         }
-        Some(iris_base::fs_util::new_file::checkpoint_digest(&[
-            b"iris/reading/v1",
-            std::env::consts::OS.as_bytes(),
-            &profile.to_le_bytes(),
-            self.path.as_os_str().as_encoded_bytes(),
-            &volume.to_le_bytes(),
-            &object.to_le_bytes(),
-            package,
-        ]))
+        let (p_bytes, v_bytes, o_bytes) = (
+            profile.to_le_bytes(),
+            volume.to_le_bytes(),
+            object.to_le_bytes(),
+        );
+        let os = std::env::consts::OS.as_bytes();
+        let path = self.path.as_os_str().as_encoded_bytes();
+        Some(match package {
+            Some(pkg) => checkpoint_digest(&[tag, os, &p_bytes, path, &v_bytes, &o_bytes, pkg]),
+            None => checkpoint_digest(&[tag, os, &p_bytes, path, &v_bytes, &o_bytes]),
+        })
+    }
+
+    pub(super) fn reading_id(&self, profile: u64, package: &[u8; 32]) -> Option<[u8; 32]> {
+        self.identity_digest(b"iris/reading/v1", profile, Some(package))
     }
 
     pub(super) fn file_id(&self, profile: u64) -> Option<[u8; 32]> {
-        let (volume, object) = self.stamp.object_id()?;
-        if profile == 0 || volume == 0 || object == 0 {
-            return None;
-        }
-        Some(iris_base::fs_util::new_file::checkpoint_digest(&[
-            b"iris/reading-file/v1",
-            std::env::consts::OS.as_bytes(),
-            &profile.to_le_bytes(),
-            self.path.as_os_str().as_encoded_bytes(),
-            &volume.to_le_bytes(),
-            &object.to_le_bytes(),
-        ]))
+        self.identity_digest(b"iris/reading-file/v1", profile, None)
     }
 
     pub(super) fn revision_digest(&self) -> [u8; 32] {
-        iris_base::fs_util::new_file::checkpoint_digest(&[
-            b"iris/reading-rev/v1",
-            &self.stamp.revision_key(),
-        ])
+        checkpoint_digest(&[b"iris/reading-rev/v1", &self.stamp.revision_key()])
     }
 
     pub(super) fn revision(&self) -> FileStamp {
@@ -98,20 +93,25 @@ impl Local {
         FileStamp::verify(&self.path, Some(&self.stamp)).map_err(|_| CHANGED)
     }
 
+    fn open_verified_source(
+        &self,
+        id: ResourceId,
+    ) -> std::result::Result<Arc<ReadSource>, ReadError> {
+        let file = open_regular_file(&self.path)
+            .map_err(|_| ReadError::Changed)?
+            .ok_or(ReadError::Changed)?;
+        let file = SelectedFile::new(file).map_err(|_| ReadError::Changed)?;
+        if file.stamp() != self.stamp {
+            return Err(ReadError::Changed);
+        }
+        Ok(Arc::new(ReadSource::from_file(id, file)?.no_store()))
+    }
+
     pub(super) fn open_read_source(&self, id: ResourceId) -> Result<Arc<ReadSource>> {
         self.verify()?;
-        let file = open_regular_file(&self.path)
-            .map_err(|_| CHANGED)?
-            .ok_or(CHANGED)?;
-        let file = SelectedFile::new(file).map_err(|_| CHANGED)?;
-        if file.stamp() != self.stamp {
-            return Err(CHANGED);
-        }
-        let source = ReadSource::from_file(id, file)
-            .map_err(|_| CHANGED)?
-            .no_store();
+        let source = self.open_verified_source(id).map_err(|_| CHANGED)?;
         self.verify()?;
-        Ok(Arc::new(source))
+        Ok(source)
     }
 }
 
@@ -130,8 +130,6 @@ pub(super) struct Prepared {
 }
 
 impl Origin {
-    /// Worker only. The native local row already belongs to an explicit user
-    /// selection. The object ID cannot replace the full revision stamp.
     pub(super) fn prepare(self, profile: u64, view: u64) -> Result<Prepared> {
         if profile == 0 || view == 0 {
             return Err(CHANGED);
@@ -149,8 +147,6 @@ impl Origin {
                     .filter(|s| !s.is_empty())
                     .ok_or(INVALID)?;
                 let (source, object) = stamp.object_id().ok_or(INVALID)?;
-                let title = startup::file_title(&path);
-                let extension = extension(&path);
                 Ok(Prepared {
                     id: ResourceId {
                         profile,
@@ -161,8 +157,8 @@ impl Origin {
                         representation: 0,
                     },
                     size: stamp.len(),
-                    title,
-                    extension,
+                    title: startup::file_title(&path),
+                    extension: extension(&path),
                     evidence: Evidence::Local(Local { path, stamp }),
                 })
             }
@@ -170,13 +166,12 @@ impl Origin {
                 if source.profile_id() != profile || source.size() == 0 || source.is_revoked() {
                     return Err(CHANGED);
                 }
-                let extension = extension(Path::new(&title));
                 Ok(Prepared {
                     id: *source.identity(),
                     size: source.size(),
+                    extension: extension(Path::new(&title)),
                     title,
                     evidence: Evidence::Authorized(Arc::new(source.no_store())),
-                    extension,
                 })
             }
         }
@@ -200,11 +195,9 @@ impl Prepared {
         expires: Instant,
         cancel: &CancelToken,
     ) -> Result<Selection> {
-        if cancel.is_cancelled() || Instant::now() >= expires {
-            return Err(CHANGED);
-        }
-        if let Evidence::Authorized(source) = &self.evidence
-            && source.is_revoked()
+        if cancel.is_cancelled()
+            || Instant::now() >= expires
+            || matches!(&self.evidence, Evidence::Authorized(s) if s.is_revoked())
         {
             return Err(CHANGED);
         }
@@ -213,17 +206,18 @@ impl Prepared {
             .open(self.id, self.size, expires)
             .map_err(|_| CHANGED)?;
         cancel.link(input.token()).map_err(|_| CHANGED)?;
-        let withdrawal = if let Evidence::Authorized(source) = &self.evidence {
-            let token = input.token().clone();
-            Some(
-                source
-                    .on_revoke(move || {
-                        token.cancel();
-                    })
-                    .map_err(|_| CHANGED)?,
-            )
-        } else {
-            None
+        let withdrawal = match &self.evidence {
+            Evidence::Authorized(source) => {
+                let token = input.token().clone();
+                Some(
+                    source
+                        .on_revoke(move || {
+                            token.cancel();
+                        })
+                        .map_err(|_| CHANGED)?,
+                )
+            }
+            Evidence::Local(_) => None,
         };
         if !input.current() {
             return Err(CHANGED);
@@ -246,15 +240,13 @@ impl Selection {
     }
 
     pub(super) fn take_authorized_source(&mut self) -> Option<Arc<ReadSource>> {
-        if let Evidence::Authorized(source) = &self.evidence {
-            if source.is_revoked() {
-                return None;
-            }
+        let Evidence::Authorized(source) = &self.evidence else {
+            return None;
+        };
+        (!source.is_revoked()).then(|| {
             self.handed_off = true;
-            Some(Arc::clone(source))
-        } else {
-            None
-        }
+            Arc::clone(source)
+        })
     }
 
     pub(super) fn reader(&self) -> Result<Reader> {
@@ -267,11 +259,8 @@ impl Selection {
         renew_slice: Duration,
         max_renewals: usize,
     ) -> Result<Reader> {
-        if !self.input.current() {
-            return Err(CHANGED);
-        }
-        if let Evidence::Authorized(source) = &self.evidence
-            && source.is_revoked()
+        if !self.input.current()
+            || matches!(&self.evidence, Evidence::Authorized(s) if s.is_revoked())
         {
             return Err(CHANGED);
         }
@@ -312,10 +301,49 @@ enum ReaderState {
     Authorized(RenewingReader),
 }
 
-/// One decision, one reader. Cancelling an invocation revokes its own handle
-/// without cancelling the source session or another invocation.
-/// Authorized remote selections are backed by `RenewingReader` for bounded
-/// short-lease renewal while the source and invocation remain live.
+fn verified_open_grant(
+    source: &ReadSource,
+    expected_id: &ResourceId,
+    expected_size: u64,
+    expires: Instant,
+) -> std::result::Result<ReadHandle, ReadError> {
+    if source.identity() != expected_id || source.size() != expected_size {
+        return Err(ReadError::Changed);
+    }
+    let handle = source.grant(ReadPurpose::Open, 0..expected_size, expires)?;
+    if handle.identity() != expected_id
+        || handle.size() != expected_size
+        || handle.purpose() != ReadPurpose::Open
+        || handle.range() != (0..expected_size)
+    {
+        return Err(ReadError::Denied);
+    }
+    Ok(handle)
+}
+
+fn grant_authorized_slice(
+    source: &ReadSource,
+    cancel: &CancelToken,
+    expected_id: &ResourceId,
+    expected_size: u64,
+    hard_expires: Instant,
+    renew_slice: Duration,
+) -> std::result::Result<ReadHandle, ReadError> {
+    if cancel.is_cancelled() || source.is_revoked() {
+        return Err(ReadError::Revoked);
+    }
+    let now = Instant::now();
+    if now >= hard_expires {
+        return Err(ReadError::Expired);
+    }
+    verified_open_grant(
+        source,
+        expected_id,
+        expected_size,
+        (now + renew_slice).min(hard_expires),
+    )
+}
+
 pub(super) struct Reader {
     id: ResourceId,
     size: u64,
@@ -356,81 +384,43 @@ impl Reader {
             return Err(ReadError::Expired);
         }
         match &self.evidence {
-            Evidence::Local(local) => local.verify().map_err(|_| ReadError::Changed)?,
-            Evidence::Authorized(source) => {
-                if source.is_revoked() {
-                    return Err(ReadError::Revoked);
-                }
-            }
+            Evidence::Local(local) => local.verify().map_err(|_| ReadError::Changed),
+            Evidence::Authorized(s) if s.is_revoked() => Err(ReadError::Revoked),
+            Evidence::Authorized(_) => Ok(()),
         }
-        Ok(())
-    }
-
-    fn grant_authorized(&self, source: &ReadSource) -> std::result::Result<ReadHandle, ReadError> {
-        if self.cancel.is_cancelled() || source.is_revoked() {
-            return Err(ReadError::Revoked);
-        }
-        let now = Instant::now();
-        if now >= self.expires {
-            return Err(ReadError::Expired);
-        }
-        if source.identity() != &self.id || source.size() != self.size {
-            return Err(ReadError::Changed);
-        }
-        let slice_expires = (now + self.renew_slice).min(self.expires);
-        let handle = source.grant(ReadPurpose::Open, 0..self.size, slice_expires)?;
-        if handle.identity() != &self.id
-            || handle.size() != self.size
-            || handle.purpose() != ReadPurpose::Open
-            || handle.range() != (0..self.size)
-        {
-            return Err(ReadError::Denied);
-        }
-        Ok(handle)
     }
 
     fn open_state(&self) -> std::result::Result<ReaderState, ReadError> {
         match &self.evidence {
             Evidence::Authorized(source) => {
-                let handle = self.grant_authorized(source)?;
-                let now = Instant::now();
-                // Only use a proactive renewal margin when the current slice
-                // ends strictly before the hard authorization deadline; if the
-                // grant already covers all remaining time, avoid churn.
-                let effective_margin = if now + self.renew_slice < self.expires {
+                let handle = grant_authorized_slice(
+                    source,
+                    &self.cancel,
+                    &self.id,
+                    self.size,
+                    self.expires,
+                    self.renew_slice,
+                )?;
+                let margin = if Instant::now() + self.renew_slice < self.expires {
                     self.renew_margin
                 } else {
                     Duration::ZERO
                 };
-                let renewing = RenewingReader::new(
+                Ok(ReaderState::Authorized(RenewingReader::new(
                     handle,
                     self.cancel.clone(),
-                    effective_margin,
+                    margin,
                     self.max_renewals,
-                )?;
-                Ok(ReaderState::Authorized(renewing))
+                )?))
             }
             Evidence::Local(local) => {
-                let file = open_regular_file(&local.path)
-                    .map_err(|_| ReadError::Changed)?
-                    .ok_or(ReadError::Changed)?;
-                let file = SelectedFile::new(file).map_err(|_| ReadError::Changed)?;
-                if file.stamp() != local.stamp {
-                    return Err(ReadError::Changed);
-                }
-                let source = Arc::new(ReadSource::from_file(self.id, file)?.no_store());
-                if source.identity() != &self.id || source.size() != self.size {
-                    return Err(ReadError::Changed);
-                }
-                let handle =
-                    Arc::new(source.grant(ReadPurpose::Open, 0..self.size, self.expires)?);
-                if handle.identity() != &self.id
-                    || handle.size() != self.size
-                    || handle.purpose() != ReadPurpose::Open
-                    || handle.range() != (0..self.size)
-                {
-                    return Err(ReadError::Denied);
-                }
+                let source = local.open_verified_source(self.id)?;
+                let handle = Arc::new(verified_open_grant(
+                    &source,
+                    &self.id,
+                    self.size,
+                    self.expires,
+                )?);
                 let revoke = Arc::clone(&handle);
                 let registration = self
                     .cancel
@@ -459,37 +449,19 @@ impl Reader {
                 let Evidence::Authorized(source) = &self.evidence else {
                     return Err(ReadError::Denied);
                 };
-                let renew_source = Arc::clone(source);
-                let expected_id = self.id;
-                let expected_size = self.size;
-                let hard_expires = self.expires;
-                let renew_slice = self.renew_slice;
-                let view_cancel = self.cancel.clone();
+                let (src, id, size, exp, slice, cancel) = (
+                    Arc::clone(source),
+                    self.id,
+                    self.size,
+                    self.expires,
+                    self.renew_slice,
+                    self.cancel.clone(),
+                );
                 renewing.read_at(offset, len, move |resource_id| {
-                    if view_cancel.is_cancelled() || renew_source.is_revoked() {
-                        return Err(ReadError::Revoked);
-                    }
-                    let now = Instant::now();
-                    if now >= hard_expires {
-                        return Err(ReadError::Expired);
-                    }
-                    if resource_id != &expected_id
-                        || renew_source.identity() != &expected_id
-                        || renew_source.size() != expected_size
-                    {
+                    if resource_id != &id {
                         return Err(ReadError::Changed);
                     }
-                    let next_expires = (now + renew_slice).min(hard_expires);
-                    let next =
-                        renew_source.grant(ReadPurpose::Open, 0..expected_size, next_expires)?;
-                    if next.identity() != &expected_id
-                        || next.size() != expected_size
-                        || next.purpose() != ReadPurpose::Open
-                        || next.range() != (0..expected_size)
-                    {
-                        return Err(ReadError::Denied);
-                    }
-                    Ok(next)
+                    grant_authorized_slice(&src, &cancel, &id, size, exp, slice)
                 })?
             }
         };

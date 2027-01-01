@@ -38,15 +38,12 @@ impl OpenRequest {
     pub fn id(&self) -> LoadId {
         self.id
     }
-
     pub fn volume(&self) -> u8 {
         self.levels.volume
     }
-
     pub fn levels(&self) -> AudioLevels {
         self.levels
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -83,11 +80,11 @@ impl Player {
     }
 
     fn begin(&mut self, path: PathBuf) -> Option<OpenRequest> {
-        let levels = self.audio.begin(self.session.state());
-        let id = self.session.begin()?;
-        self.requested_speed = None;
-        self.eof_handled = false;
-        self.boost = None;
+        let (levels, id) = (
+            self.audio.begin(self.session.state()),
+            self.session.begin()?,
+        );
+        (self.requested_speed, self.eof_handled, self.boost) = (None, false, None);
         Some(OpenRequest { id, path, levels })
     }
 
@@ -158,12 +155,9 @@ impl Player {
     /// before the old backend's observation arrives. The UI still shows the
     /// observed level, never a speculative clock or successful action.
     pub fn submit(&mut self, action: Action, send: impl FnOnce(Command) -> bool) -> bool {
-        let Some(command) = self.command(action) else {
+        let Some(command) = self.command(action).filter(|&c| send(c)) else {
             return false;
         };
-        if !send(command) {
-            return false;
-        }
         self.audio.submit(command, self.state());
         if let Action::SpeedPercent(percent) = command.action() {
             self.requested_speed = Some((command, percent));
@@ -188,31 +182,36 @@ impl Player {
             .is_some_and(|(pending, _)| pending == command)
         {
             self.requested_speed = None;
-            if let Some(Boost::Releasing(base)) = self.boost {
-                if matches!(receipt, Receipt::Rejected(_)) {
-                    self.boost = Some(Boost::Retry(base));
-                    return true;
+            match self.boost {
+                Some(Boost::Held(_)) if matches!(receipt, Receipt::Rejected(_)) => {
+                    self.boost = None;
                 }
-                self.boost = None;
+                Some(Boost::Releasing(base)) => {
+                    if matches!(receipt, Receipt::Rejected(_)) {
+                        self.boost = Some(Boost::Retry(base));
+                        return true;
+                    }
+                    self.boost = None;
+                }
+                _ => {}
             }
         }
         false
     }
 
     pub fn failed(&mut self, id: LoadId) -> bool {
-        if !self.session.fail(id) {
-            return false;
+        self.session.fail(id) && {
+            self.audio.failed(id);
+            (self.requested_speed, self.boost) = (None, None);
+            true
         }
-        self.audio.failed(id);
-        self.requested_speed = None;
-        self.boost = None;
-        true
     }
 
     /// Revoke deliveries first. The desktop then detaches and releases the backend.
     pub fn close(&mut self) -> bool {
         self.queue = queue::Queue::default();
-        self.boost = None;
+        self.audio.clear_pending();
+        (self.requested_speed, self.boost) = (None, None);
         self.session.close()
     }
 }

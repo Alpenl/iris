@@ -56,9 +56,7 @@ fn database_stamp(folder: &Path) -> Result<FileStamp> {
 }
 
 fn check_new(folder: &Path) -> Result<()> {
-    if !directory(folder)? {
-        return Err(DbError::Stale);
-    }
+    directory(folder)?.then_some(()).ok_or(DbError::Stale)?;
     for child in folder.read_dir()? {
         if child?.file_name() != "works" {
             return Err(DbError::Conflict);
@@ -75,6 +73,24 @@ struct Index {
 }
 
 impl Index {
+    fn row_matches_live(
+        db: &Database<'_>,
+        collection: Collection,
+        key: &str,
+        record: &Record,
+    ) -> Result<bool> {
+        let mut stmt = db
+            .conn_for_read()
+            .prepare_cached("SELECT revision, value FROM records WHERE collection=?1 AND key=?2")?;
+        let mut rows = stmt.query(rusqlite::params![collection as i64, key])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        let rev = db::from_sql_int(row.get(0).map_err(|_| DbError::Corrupt)?)?;
+        let val = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
+        Ok(rev == record.revision && val == record.value.as_slice())
+    }
+
     fn collect(
         &mut self,
         originals: &Originals,
@@ -83,15 +99,14 @@ impl Index {
         record: &Record,
         target: (&Profile, Option<&Database<'_>>),
     ) -> Result<()> {
-        let Some(work) = annotations::work_files(target.0.id(), collection, key, record, |name| {
-            originals.text(name)
-        })?
+        let read_md = |name: &str| originals.text(name);
+        let Some(work) = annotations::work_files(target.0.id(), collection, key, record, read_md)?
         else {
             return Ok(());
         };
         let selected = match target.1 {
             None => false,
-            Some(db) if db.get(collection, key)?.as_ref() == Some(record) => true,
+            Some(db) if Self::row_matches_live(db, collection, key, record)? => true,
             Some(_) => {
                 self.report.skipped += 1;
                 false
@@ -107,12 +122,8 @@ impl Index {
                 if self.report.missing_frames.len() >= MAX_FILES {
                     return Err(DbError::Limit);
                 }
-                // The name is produced by Card::frame_name from a validated
-                // digest. Only the digest is needed by the note repair UI.
-                let digest = name
-                    .split_once('-')
-                    .and_then(|(_, leaf)| leaf.strip_suffix(".jpg"))
-                    .ok_or(DbError::Corrupt)?;
+                let (_, leaf) = name.split_once('-').ok_or(DbError::Corrupt)?;
+                let digest = leaf.strip_suffix(".jpg").ok_or(DbError::Corrupt)?;
                 self.report
                     .missing_frames
                     .push((work.note, digest.to_owned()));
@@ -220,7 +231,6 @@ fn preview(profile: &Profile, source: &Path, repair: Option<&Database<'_>>) -> R
 pub fn preview_restore(profile: &Profile, source: &Path) -> Result<Preview> {
     preview(profile, source, None)
 }
-
 /// Repair missing originals still referenced by byte-identical local rows.
 /// No detached original, changed record or SQLite page is merged.
 pub fn preview_repair(db: &Database<'_>, source: &Path) -> Result<Preview> {
@@ -231,72 +241,54 @@ impl Preview {
     pub fn report(&self) -> &Report {
         &self.report
     }
+    pub fn cancel(self) {}
 
-    pub fn cancel(self) {
-        drop(self);
-    }
-
-    fn verify(&self, profile: &Profile) -> Result<()> {
-        validate(
-            profile,
-            self.session,
-            self.current,
-            &self.folder,
-            self.database,
-        )?;
+    fn verify(&self, p: &Profile) -> Result<()> {
+        validate(p, self.session, self.current, &self.folder, self.database)?;
         self.originals.verify()?;
         self.transfer.verify()
     }
 
-    fn copy(&mut self, profile: &Profile) -> Result<()> {
-        self.verify(profile)?;
-        let (session, current, folder, database) =
-            (self.session, self.current, &self.folder, self.database);
-        self.transfer.copy(&self.originals, Some(profile), || {
-            validate(profile, session, current, folder, database)
-        })
+    fn copy(&mut self, p: &Profile) -> Result<()> {
+        self.verify(p)?;
+        let (s, cur, dir, db) = (self.session, self.current, &self.folder, self.database);
+        self.transfer
+            .copy(&self.originals, Some(p), || validate(p, s, cur, dir, db))
     }
 
     pub fn restore<'p>(mut self, profile: &'p Profile) -> Result<Database<'p>> {
-        if self.current.is_some() {
-            return Err(DbError::Invalid);
-        }
+        self.current
+            .is_none()
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
         {
             let _guard = profile.publish_guard()?;
             self.copy(profile)?;
         }
-        Database::restore_checked(profile, &self.folder.join(db::FILE), || {
-            self.verify(profile)
-        })
+        let db_file = self.folder.join(db::FILE);
+        Database::restore_checked(profile, &db_file, || self.verify(profile))
     }
 
     pub fn repair(mut self, db: &Database<'_>) -> Result<Report> {
-        if self.current.is_none() {
-            return Err(DbError::Invalid);
-        }
+        self.current
+            .is_some()
+            .then_some(())
+            .ok_or(DbError::Invalid)?;
         let _guard = db.profile().publish_guard()?;
         db.writable_stamp()?;
         self.copy(db.profile())?;
-        db.revision()?;
-        Ok(self.report)
+        db.revision().map(|_| self.report)
     }
 }
 
-fn validate(
-    profile: &Profile,
-    session: u64,
-    current: Option<FileStamp>,
-    folder: &Path,
-    database: FileStamp,
-) -> Result<()> {
-    if session != profile.session_id() || !directory(folder)? || database_stamp(folder)? != database
-    {
+fn validate(p: &Profile, s: u64, cur: Option<FileStamp>, dir: &Path, db: FileStamp) -> Result<()> {
+    if s != p.session_id() || !directory(dir)? || database_stamp(dir)? != db {
         return Err(DbError::Stale);
     }
-    db::check_snapshot(&folder.join(db::FILE), database)?;
-    match current {
-        None => db::require_absent(profile),
-        Some(stamp) if database_stamp(profile.root()?)? == stamp => Ok(()),
+    db::check_snapshot(&dir.join(db::FILE), db)?;
+    match cur {
+        None => db::require_absent(p),
+        Some(stamp) if database_stamp(p.root()?)? == stamp => Ok(()),
         Some(_) => Err(DbError::Stale),
     }
 }

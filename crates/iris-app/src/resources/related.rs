@@ -136,10 +136,9 @@ impl RelatedSelection {
         &self,
         check: impl Fn() -> Result<(), ReadError>,
     ) -> Result<Vec<Option<Vec<u8>>>, ReadError> {
-        let mut results = Vec::with_capacity(self.members.len());
-        let mut remaining = self.limit;
-        for member in &self.members {
-            let Some(handle) = &member.handle else {
+        let (mut results, mut remaining) = (Vec::with_capacity(self.members.len()), self.limit);
+        for m in &self.members {
+            let Some(handle) = &m.handle else {
                 results.push(None);
                 continue;
             };
@@ -147,7 +146,7 @@ impl RelatedSelection {
             append_verified(
                 &self.root,
                 handle,
-                &member.expected_digest,
+                &m.expected_digest,
                 &mut bytes,
                 remaining,
                 &check,
@@ -245,9 +244,9 @@ impl RenewingReader {
             Ok(bytes) => Ok(bytes),
             Err(ReadError::Expired) if !needs_renewal => {
                 self.attempt_renew(&mut renew)?;
-                self.current.read_at(offset, length).inspect_err(|_| {
-                    self.terminated = true;
-                })
+                self.current
+                    .read_at(offset, length)
+                    .inspect_err(|_| self.terminated = true)
             }
             Err(error) => {
                 self.terminated = true;
@@ -260,7 +259,7 @@ impl RenewingReader {
         &mut self,
         renew: &mut impl FnMut(&ResourceId) -> Result<ReadHandle, ReadError>,
     ) -> Result<(), ReadError> {
-        let result = (|| {
+        (|| {
             if self.view.is_cancelled() {
                 return Err(ReadError::Revoked);
             }
@@ -282,11 +281,8 @@ impl RenewingReader {
             self.current = next;
             self.renewals += 1;
             Ok(())
-        })();
-        if result.is_err() {
-            self.terminated = true;
-        }
-        result
+        })()
+        .inspect_err(|_| self.terminated = true)
     }
 }
 

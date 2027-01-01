@@ -29,28 +29,23 @@ impl Progress {
     }
 
     pub(in crate::ui::sources) fn description(self, english: bool) -> String {
-        if self.read == self.total {
-            if english {
-                format!(
-                    "Read {} bytes; verifying temporary file. Cancel cleans up this read.",
-                    self.total
-                )
-            } else {
-                format!(
-                    "已读取 {} 字节，正在核对临时文件。取消会清理本次读取。",
-                    self.total
-                )
-            }
-        } else if english {
-            format!(
+        match (self.read == self.total, english) {
+            (true, true) => format!(
+                "Read {} bytes; verifying temporary file. Cancel cleans up this read.",
+                self.total
+            ),
+            (true, false) => format!(
+                "已读取 {} 字节，正在核对临时文件。取消会清理本次读取。",
+                self.total
+            ),
+            (false, true) => format!(
                 "Read {} / {} bytes. Cancel cleans up this temporary file.",
                 self.read, self.total
-            )
-        } else {
-            format!(
+            ),
+            (false, false) => format!(
                 "已读取 {} / {} 字节。取消会清理本次临时文件。",
                 self.read, self.total
-            )
+            ),
         }
     }
 }
@@ -153,44 +148,49 @@ impl Failure {
     }
 
     pub(in crate::ui::sources) fn message(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Read(ReadError::Changed | ReadError::InvalidResponse), false) => {
-                "来源未确认同一版本和范围，已停止读取。请刷新后重试。"
+        if english {
+            match self {
+                Self::Read(ReadError::Changed | ReadError::InvalidResponse) => {
+                    "Source did not confirm the same revision and byte range. Refresh and try again."
+                }
+                Self::Read(ReadError::Transport) => {
+                    "Could not read from this source. Check your network and service status."
+                }
+                Self::Read(_) => {
+                    "Playback authorization expired or file exceeds limits. Select again."
+                }
+                Self::Storage(io::ErrorKind::StorageFull) => {
+                    "Not enough temporary disk space. Playback stopped."
+                }
+                Self::Storage(_) => {
+                    "Could not verify or write to this session's temporary directory. Playback stopped."
+                }
+                Self::Hls => {
+                    "Could not verify the HLS manifest or segments. Only bounded same-directory SHA-256 TS streams with strong revisions are supported."
+                }
+                Self::Split => {
+                    "Split verification failed. Use same-folder video-only MP4 and single-track M4A or PCM WAV with matching digests, up to 16 MiB total."
+                }
+                Self::Format => {
+                    "Only standard 16-bit PCM WAV and self-contained MP4 media are supported."
+                }
             }
-            (Self::Read(ReadError::Changed | ReadError::InvalidResponse), true) => {
-                "Source did not confirm the same revision and byte range. Refresh and try again."
-            }
-            (Self::Read(ReadError::Transport), false) => "无法读取此来源。请检查网络和服务状态。",
-            (Self::Read(ReadError::Transport), true) => {
-                "Could not read from this source. Check your network and service status."
-            }
-            (Self::Read(_), false) => "点播授权已失效或文件超出限制。请重新选择。",
-            (Self::Read(_), true) => {
-                "Playback authorization expired or file exceeds limits. Select again."
-            }
-            (Self::Storage(io::ErrorKind::StorageFull), false) => "临时空间不足，已停止点播。",
-            (Self::Storage(io::ErrorKind::StorageFull), true) => {
-                "Not enough temporary disk space. Playback stopped."
-            }
-            (Self::Storage(_), false) => "无法核对或写入本次会话的临时目录，已停止点播。",
-            (Self::Storage(_), true) => {
-                "Could not verify or write to this session's temporary directory. Playback stopped."
-            }
-            (Self::Hls, false) => {
-                "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有界 TS 流，已停止读取。"
-            }
-            (Self::Hls, true) => {
-                "Could not verify the HLS manifest or segments. Only bounded same-directory SHA-256 TS streams with strong revisions are supported."
-            }
-            (Self::Split, false) => {
-                "分轨校验未通过。需要同目录、摘要匹配的单视频 MP4 和单音轨 M4A 或 PCM WAV，合计不超过 16 MiB。"
-            }
-            (Self::Split, true) => {
-                "Split verification failed. Use same-folder video-only MP4 and single-track M4A or PCM WAV with matching digests, up to 16 MiB total."
-            }
-            (Self::Format, false) => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
-            (Self::Format, true) => {
-                "Only standard 16-bit PCM WAV and self-contained MP4 media are supported."
+        } else {
+            match self {
+                Self::Read(ReadError::Changed | ReadError::InvalidResponse) => {
+                    "来源未确认同一版本和范围，已停止读取。请刷新后重试。"
+                }
+                Self::Read(ReadError::Transport) => "无法读取此来源。请检查网络和服务状态。",
+                Self::Read(_) => "点播授权已失效或文件超出限制。请重新选择。",
+                Self::Storage(io::ErrorKind::StorageFull) => "临时空间不足，已停止点播。",
+                Self::Storage(_) => "无法核对或写入本次会话的临时目录，已停止点播。",
+                Self::Hls => {
+                    "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有界 TS 流，已停止读取。"
+                }
+                Self::Split => {
+                    "分轨校验未通过。需要同目录、摘要匹配的单视频 MP4 和单音轨 M4A 或 PCM WAV，合计不超过 16 MiB。"
+                }
+                Self::Format => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
             }
         }
     }

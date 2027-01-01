@@ -1,7 +1,10 @@
 //! Test credentials live in the *selected fixture*, outside the release
 //! directory. No discovery, archive metadata, or checksum filename supplies a
 //! key, source, host requirement, validity interval or expected archive hash.
-use super::store::{Result, Scope, current_root, open_store};
+use super::{
+    package::grouped,
+    store::{Result, Scope, current_root, open_store},
+};
 use iris_base::{
     bounded_json,
     fs_util::{self, FileStamp},
@@ -50,8 +53,6 @@ pub(super) fn problem(error: InstallError) -> &'static str {
 pub(in crate::ui::plugins) const APPROVAL_LIMIT: usize = 4096;
 pub(in crate::ui::plugins) const SUMS_LIMIT: usize = 64 * 1024;
 
-/// Private input to the devtools fixture only. The signed document remains
-/// the author's unmodified SHA256SUMS, verified by the regular host.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::ui::plugins) struct Approval {
@@ -75,9 +76,9 @@ impl Approval {
         {
             return Err(InstallError::Untrusted);
         }
-        let time = |seconds| {
+        let time = |s| {
             UNIX_EPOCH
-                .checked_add(Duration::from_secs(seconds))
+                .checked_add(Duration::from_secs(s))
                 .ok_or(InstallError::Expired)
         };
         Ok(LocalApproval {
@@ -113,8 +114,6 @@ pub(in crate::ui::plugins) struct Source {
     trust: LocalTrust,
 }
 
-/// Applied only after verifying the detached approval and the exact archive.
-/// Viewer grants cannot be combined with a command or another capability.
 pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
     if manifest.entry.is_none() || !manifest.dependencies.is_empty() {
         return false;
@@ -153,8 +152,6 @@ pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
 
 const LEARNING_SOURCE: &str = "offline/learning-fixture";
 
-/// This module is devtools-only. Limit the learning exercise to its two
-/// reviewed declarations. Installation still grants no session or access.
 fn desktop_supported(approval: &LocalApproval, manifest: &Manifest) -> bool {
     use Capability::*;
     use iris_plugin_host::{manifest::parse_manifest, runner::declares_panel};
@@ -195,12 +192,10 @@ fn desktop_supported(approval: &LocalApproval, manifest: &Manifest) -> bool {
     {
         return false;
     }
-    // Compare every optional field with a reference compiled into devtools.
     let Ok(expected) = parse_manifest(bytes) else {
         return false;
     };
-    matches!((serde_json::to_value(manifest), serde_json::to_value(expected)),
-        (Ok(actual), Ok(expected)) if actual == expected)
+    serde_json::to_value(manifest).ok() == serde_json::to_value(expected).ok()
 }
 
 pub(in crate::ui::plugins) enum ReviewKind {
@@ -211,8 +206,20 @@ pub(in crate::ui::plugins) enum ReviewKind {
     PlaybackExercise,
 }
 
+fn fixture_files(fixture: &Path, id: &str, version: &str) -> Result<[PathBuf; 4]> {
+    let trust = fixture.join("trust");
+    let release = fixture.join("release");
+    checked_directory(&trust)?;
+    checked_directory(&release)?;
+    Ok([
+        trust.join("approval.json"),
+        release.join("SHA256SUMS"),
+        release.join("SHA256SUMS.sig"),
+        release.join(format!("{id}-v{version}.irisplugin")),
+    ])
+}
+
 impl Source {
-    /// Run on the profile writer. A normal scan never creates this directory.
     pub(in crate::ui::plugins) fn open(
         profile: &Profile,
         scope: Scope,
@@ -224,17 +231,14 @@ impl Source {
         let fixture = root.parent().ok_or(InstallError::UnsafePath)?.to_owned();
         checked_directory(&fixture.join("trust"))?;
         checked_directory(&fixture.join("release"))?;
-        let store = open_store(profile, scope, existing, cancel)?;
         Ok(Self {
             fixture,
             scope,
-            store,
+            store: open_store(profile, scope, existing, cancel)?,
             trust,
         })
     }
 
-    /// Signature and ZIP inspection run away from both GPUI and the writer.
-    /// Cancelling a review must never populate a shared approval.
     pub(in crate::ui::plugins) fn review(self, cancel: &CancelToken) -> Result<Review> {
         self.review_for(cancel, ReviewKind::Desktop)
     }
@@ -247,14 +251,14 @@ impl Source {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
-        let trust = self.fixture.join("trust");
-        let release = self.fixture.join("release");
-        checked_directory(&trust)?;
-        checked_directory(&release)?;
-        let (bytes, key_stamp) = read(&trust.join("approval.json"), APPROVAL_LIMIT)?;
+        let trust_dir = self.fixture.join("trust");
+        let release_dir = self.fixture.join("release");
+        checked_directory(&trust_dir)?;
+        checked_directory(&release_dir)?;
+        let (bytes, key_stamp) = read(&trust_dir.join("approval.json"), APPROVAL_LIMIT)?;
         let approval = Approval::decode(&bytes)?;
-        let (sums, sums_stamp) = read(&release.join("SHA256SUMS"), SUMS_LIMIT)?;
-        let (signature, sig_stamp) = read(&release.join("SHA256SUMS.sig"), 64)?;
+        let (sums, sums_stamp) = read(&release_dir.join("SHA256SUMS"), SUMS_LIMIT)?;
+        let (signature, sig_stamp) = read(&release_dir.join("SHA256SUMS.sig"), 64)?;
         let preview = LocalTrust::default();
         preview.approve(approval.clone(), &sums, &signature)?;
         if matches!(
@@ -263,8 +267,7 @@ impl Source {
         ) {
             return Err(InstallError::Revoked);
         }
-        // LocalTrust has now validated the ID, strict version and exact hash.
-        let archive = release.join(format!(
+        let archive = release_dir.join(format!(
             "{}-v{}.irisplugin",
             approval.plugin_id, approval.version
         ));
@@ -305,29 +308,18 @@ impl Proof {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
-        let trust = self.source.fixture.join("trust");
-        let release = self.source.fixture.join("release");
-        checked_directory(&trust)?;
-        checked_directory(&release)?;
-        for (file, stamp) in [
-            trust.join("approval.json"),
-            release.join("SHA256SUMS"),
-            release.join("SHA256SUMS.sig"),
-            release.join(format!(
-                "{}-v{}.irisplugin",
-                self.approval.plugin_id, self.approval.version
-            )),
-        ]
-        .iter()
-        .zip(&self.stamps)
-        {
+        let files = fixture_files(
+            &self.source.fixture,
+            &self.approval.plugin_id,
+            &self.approval.version,
+        )?;
+        for (file, stamp) in files.iter().zip(&self.stamps) {
             FileStamp::verify(file, Some(stamp)).map_err(|_| InstallError::Stale)?;
         }
         Ok(())
     }
 }
 
-/// InstallStore calls this guard again just before publishing the selection.
 struct Guard<'a> {
     proof: &'a Proof,
     profile: &'a Profile,
@@ -369,18 +361,7 @@ impl Review {
         let package = &self.package;
         let source = package.source();
         let manifest = package.manifest();
-        let grouped = |text: &str| {
-            text.as_bytes()
-                .chunks(16)
-                .map(String::from_utf8_lossy)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let timestamp = |time: SystemTime| {
-            time.duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        };
+        let ts = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let operation = if package.prior_version().is_some() {
             "更新已安装的测试包"
         } else {
@@ -413,13 +394,12 @@ impl Review {
             grouped(&source.publisher),
             grouped(&hex_encode(&package.sha256())),
             approval.host_version,
-            timestamp(approval.approved_at),
-            timestamp(approval.valid_until),
+            ts(approval.approved_at),
+            ts(approval.valid_until),
             manifest.commands.len(),
         )
     }
 
-    /// Called once on the profile writer, only after explicit confirmation.
     pub(in crate::ui::plugins) fn install(
         self,
         profile: &Profile,
@@ -437,8 +417,6 @@ impl Review {
         let prior = trust.verify(&approval.plugin_id, &approval.version).is_ok();
         trust.approve(approval.clone(), &proof.sums, &proof.signature)?;
         if let Err(problem) = proof.source.store.install(package, &guard) {
-            // A failed transaction must not authorize a subsequently injected
-            // selection. Never invalidate another successful window's receipt.
             if !prior {
                 trust.revoke_version(&approval.plugin_id, &approval.version);
             }

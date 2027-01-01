@@ -294,6 +294,10 @@ pub(super) fn time_label(time: Duration) -> String {
     }
 }
 
+pub(in crate::ui) fn time_label_ms(time: Duration) -> String {
+    format!("{}.{:03}", time_label(time), time.subsec_millis())
+}
+
 pub(super) fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
     let width = f32::from(bounds.size.width);
     let offset = f32::from(position - bounds.origin.x);
@@ -355,6 +359,25 @@ fn volume_bars(volume: u8, muted: bool, limit: u8, t: kit::ThemeTokens) -> gpui:
 }
 
 impl Desktop {
+    pub(in crate::ui) fn dock_menu_step(
+        &mut self,
+        rows: &[&gpui::FocusHandle],
+        event: &KeyDownEvent,
+        dismiss: fn(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            dismiss(self, window, cx);
+        } else if kit::menu_step(rows, &event.keystroke, window, cx) {
+            cx.notify();
+        } else {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     pub(super) fn progress_drag(&self) -> bool {
         self.timeline.pressing()
     }

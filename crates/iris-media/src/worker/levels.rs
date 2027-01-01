@@ -40,6 +40,25 @@ pub(super) enum Write {
 }
 
 impl Write {
+    pub(super) fn send(self, client: &iris_mpv::Mpv, id: u64) -> bool {
+        let yn = |b| if b { "yes" } else { "no" };
+        match self {
+            Self::Volume(v) => client.set_property_f64_with_reply(id, "volume", mpv_volume(v)),
+            Self::Muted(m) => client.command_with_reply(id, &["set", "mute", yn(m)]),
+            Self::Boost(b) => {
+                client.command_with_reply(id, &["set", "volume-max", if b { "200" } else { "100" }])
+            }
+            Self::Delay(ms) => {
+                client.set_property_f64_with_reply(id, "audio-delay", f64::from(ms) / 1000.)
+            }
+            Self::Speed(s) => client.set_property_f64_with_reply(id, "speed", f64::from(s) / 100.),
+            Self::Pitch(b) => {
+                client.command_with_reply(id, &["set", "audio-pitch-correction", yn(b)])
+            }
+        }
+        .is_ok()
+    }
+
     fn confirmed(self, state: &State) -> bool {
         match self {
             Self::Volume(level) => state.volume == level,
@@ -124,44 +143,44 @@ mod tests {
 
     #[test]
     fn amplitude_below_unity_and_boost_above_roundtrip_without_drift() {
-        assert!((mpv_volume(20) - 58.480_354_764).abs() < 1e-6);
-        assert_eq!(mpv_volume(150), 150.);
+        assert!((mpv_volume(20) - 58.480_354_764).abs() < 1e-6 && mpv_volume(150) == 150.);
         for v in 0..=200 {
             assert_eq!(volume(mpv_volume(v)), Some(v));
         }
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(volume(invalid), None);
-            assert_eq!(delay_ms(invalid), None);
+            assert_eq!((volume(invalid), delay_ms(invalid)), (None, None));
         }
-        assert_eq!(volume(-1.), Some(0));
-        assert_eq!(volume(300.), Some(200));
-        assert_eq!(delay_ms(-0.015), Some(-15));
-        assert_eq!(delay_ms(0.0501), Some(50));
-        assert_eq!(delay_ms(f64::MAX), Some(10_000));
+        assert_eq!((volume(-1.), volume(300.)), (Some(0), Some(200)));
+        assert_eq!(
+            (delay_ms(-0.015), delay_ms(0.0501), delay_ms(f64::MAX)),
+            (Some(-15), Some(50), Some(10_000))
+        );
     }
 
     #[test]
     fn positive_volume_waits_for_both_gain_and_receipt_before_unmuting() {
-        let now = Instant::now();
-        let mut state = State {
-            muted: true,
-            ..State::default()
-        };
-        let mut change = Change::new(Action::Volume(33), &state, now).unwrap();
+        let (now, mut state) = (
+            Instant::now(),
+            State {
+                muted: true,
+                ..State::default()
+            },
+        );
+        let mut c = Change::new(Action::Volume(33), &state, now).unwrap();
         assert_eq!(
-            change.poll(&state, false, now),
+            c.poll(&state, false, now),
             Progress::Send(Write::Volume(33))
         );
-        assert_eq!(change.poll(&state, false, now), Progress::Wait);
+        assert_eq!(c.poll(&state, false, now), Progress::Wait);
         state.volume = 33;
-        assert_eq!(change.poll(&state, true, now), Progress::Wait);
+        assert_eq!(c.poll(&state, true, now), Progress::Wait);
         assert_eq!(
-            change.poll(&state, false, now),
+            c.poll(&state, false, now),
             Progress::Send(Write::Muted(false))
         );
-        assert_eq!(change.poll(&state, false, now), Progress::Wait);
+        assert_eq!(c.poll(&state, false, now), Progress::Wait);
         state.muted = false;
-        assert_eq!(change.poll(&state, false, now), Progress::Done);
+        assert_eq!(c.poll(&state, false, now), Progress::Done);
     }
 
     #[test]
@@ -173,18 +192,18 @@ mod tests {
             volume_boost: true,
             ..State::default()
         };
-        let mut change = Change::new(Action::VolumeBoost(false), &state, now).unwrap();
+        let mut c = Change::new(Action::VolumeBoost(false), &state, now).unwrap();
         assert_eq!(
-            change.poll(&state, false, now),
+            c.poll(&state, false, now),
             Progress::Send(Write::Volume(100))
         );
         state.volume = 100;
         assert_eq!(
-            change.poll(&state, false, now),
+            c.poll(&state, false, now),
             Progress::Send(Write::Boost(false))
         );
         state.volume_boost = false;
-        assert_eq!(change.poll(&state, false, now), Progress::Done);
+        assert_eq!(c.poll(&state, false, now), Progress::Done);
         assert!(Change::new(Action::Volume(170), &state, now).is_none());
         let mut zero = Change::new(Action::Volume(0), &state, now).unwrap();
         assert_eq!(
@@ -197,16 +216,15 @@ mod tests {
 
     #[test]
     fn a_missing_readback_cannot_block_the_queue_forever() {
-        let now = Instant::now();
-        let state = State::default();
-        let mut change = Change::new(Action::AudioDelayMs(-50), &state, now).unwrap();
+        let (now, state) = (Instant::now(), State::default());
+        let mut c = Change::new(Action::AudioDelayMs(-50), &state, now).unwrap();
         assert_eq!(
-            change.poll(&state, false, now),
+            c.poll(&state, false, now),
             Progress::Send(Write::Delay(-50))
         );
-        assert_eq!(change.poll(&state, false, now), Progress::Wait);
+        assert_eq!(c.poll(&state, false, now), Progress::Wait);
         assert_eq!(
-            change.poll(&state, false, now + Duration::from_secs(4)),
+            c.poll(&state, false, now + Duration::from_secs(4)),
             Progress::Reject
         );
     }

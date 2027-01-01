@@ -1,11 +1,10 @@
 use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
 use crate::ui::{
-    kit::{Glyph, IconSize, builtin_themes, ellipsis_text, icons, theme_swatch, toggle_indicator},
-    semantic_control::{
-        ControlSource, SemanticControlDescriptor, render_semantic_button, validate_semantic_control,
-    },
+    kit::{Glyph, IconSize, builtin_themes, icons, theme_swatch, toggle_indicator},
+    semantic_control::{ControlSource, SemanticControlDescriptor},
+    workspaces::presentation::disabled_workspace_row,
 };
-use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Stateful, prelude::*, px};
 use iris_app::shortcuts::Command;
 
 fn source_glyph(source: Source) -> Glyph {
@@ -54,27 +53,17 @@ impl Layout {
 
 impl Action {
     fn label(self, layout: &Layout, a: Appearance) -> (&'static str, String) {
-        let (id, label) = match self {
-            Self::Source => ("source", layout.source_label(a)),
-            Self::Reference => ("reference", layout.reference_label(a)),
-            Self::Edit => ("edit", a.label("调整预设", "Edit preset")),
-            Self::Next => ("next", a.label("切换预设", "Cycle presets")),
-            Self::Change(Edit::Side) => (
-                "side",
-                if layout.left {
-                    a.label("控件位置 · 左侧", "Controls · Left")
-                } else {
-                    a.label("控件位置 · 右侧", "Controls · Right")
-                },
-            ),
-            Self::Change(Edit::Clock) => (
-                "clock",
-                if layout.clock {
-                    a.label("时间 · 显示", "Time · Visible")
-                } else {
-                    a.label("时间 · 隐藏", "Time · Hidden")
-                },
-            ),
+        let (id, zh, en) = match self {
+            Self::Source => return ("source", layout.source_label(a).to_owned()),
+            Self::Reference => return ("reference", layout.reference_label(a).to_owned()),
+            Self::Edit => ("edit", "调整预设", "Edit preset"),
+            Self::Next => ("next", "切换预设", "Cycle presets"),
+            Self::Change(Edit::Side) if layout.left => {
+                ("side", "控件位置 · 左侧", "Controls · Left")
+            }
+            Self::Change(Edit::Side) => ("side", "控件位置 · 右侧", "Controls · Right"),
+            Self::Change(Edit::Clock) if layout.clock => ("clock", "时间 · 显示", "Time · Visible"),
+            Self::Change(Edit::Clock) => ("clock", "时间 · 隐藏", "Time · Hidden"),
             Self::Change(Edit::Theme) => {
                 let label = layout.theme().map_or_else(
                     || a.label("跟随本窗", "Use window theme"),
@@ -108,23 +97,18 @@ impl Action {
                     ),
                 );
             }
-            Self::Import => ("import", a.label("预览导入", "Preview import")),
-            Self::Export => ("export", a.label("导出草稿", "Export draft")),
-            Self::Apply => (
-                "apply",
-                a.label("保存并应用到本窗", "Save and apply in this window"),
-            ),
-            Self::Cancel => ("cancel", a.label("取消编辑", "Cancel edit")),
+            Self::Import => ("import", "预览导入", "Preview import"),
+            Self::Export => ("export", "导出草稿", "Export draft"),
+            Self::Apply => ("apply", "保存并应用到本窗", "Save and apply in this window"),
+            Self::Cancel => ("cancel", "取消编辑", "Cancel edit"),
             Self::Forget => (
                 "forget",
-                a.label(
-                    "从本窗移除个人预设并恢复",
-                    "Remove personal preset and restore",
-                ),
+                "从本窗移除个人预设并恢复",
+                "Remove personal preset and restore",
             ),
-            Self::CancelTransfer => ("cancel-transfer", a.label("取消操作", "Cancel operation")),
+            Self::CancelTransfer => ("cancel-transfer", "取消操作", "Cancel operation"),
         };
-        (id, label.to_owned())
+        (id, a.label(zh, en).to_owned())
     }
 }
 
@@ -169,7 +153,6 @@ impl Mounted {
         cx: &Context<Desktop>,
     ) -> Stateful<Div> {
         let a = view.workspace_appearance(cx);
-        let colors = a.colors();
         let t = a.tokens();
         let layout = self
             .editor
@@ -187,8 +170,6 @@ impl Mounted {
         let actions = self.actions();
         let first = active.handles.len() - actions.len();
         let owner = view.command_owner();
-        let control_window = active.control_set.window_id();
-        let control_gen = active.control_set.mount_generation();
         for (index, action) in actions.into_iter().enumerate() {
             let (id, label) = action.label(layout, a);
             let control_id = format!("workspace-{id}");
@@ -197,43 +178,23 @@ impl Mounted {
                     "请从主窗口新建参考窗",
                     "Open a reference from the main window",
                 );
-                body = body.child(
-                    div()
-                        .id("workspace-no-reference")
-                        .accessibility_id("workspace-reference")
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .min_h(t.control_h_sm)
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded(t.r_sm)
-                        .bg(t.bg)
-                        .border_1()
-                        .border_color(t.line)
-                        .opacity(0.6)
-                        .role(Role::Button)
-                        .aria_label(format!("{label} · {reason}"))
-                        .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                        .text_size(t.text_xs)
-                        .text_color(t.text_dim)
-                        .child(ellipsis_text(reason).flex_1())
-                        .child(icons::render(
-                            reference_glyph(layout.reference),
-                            IconSize::Sm,
-                            t.text_faint,
-                            t,
-                        )),
+                let icon = icons::render(
+                    reference_glyph(layout.reference),
+                    IconSize::Sm,
+                    t.text_faint,
+                    t,
                 );
+                body = body.child(disabled_workspace_row(
+                    "workspace-no-reference",
+                    "workspace-reference",
+                    format!("{label} · {reason}"),
+                    reason,
+                    t.text_xs,
+                    icon.into_any_element(),
+                    t,
+                ));
                 continue;
             }
-            let Some(mut descriptor) = active.control_set.get(&control_id).cloned() else {
-                continue;
-            };
-            descriptor.label = label.clone();
             let shortcut = match action {
                 Action::Next => view.workspace_shortcut(Command::CyclePreset),
                 Action::Source if layout.source == Source::File => {
@@ -244,48 +205,26 @@ impl Mounted {
                 }
                 _ => None,
             };
-            if let Some(keys) = shortcut {
-                descriptor = descriptor.with_description(keys);
-            }
-            if validate_semantic_control(&descriptor).is_err() {
-                continue;
-            }
             let mount = active.mount.clone();
-            let dispatch_id = control_id.clone();
-            let button = render_semantic_button(
-                &descriptor,
-                control_id,
-                label,
-                &active.handles[first + index],
-                colors,
+            let Some(button) = active.build_semantic_row(
+                (control_id, label, shortcut),
+                first + index,
+                a,
                 cx,
-                move |view, window, cx| {
-                    if view.workspace.active.as_ref().is_some_and(|a| {
-                        a.control_set
-                            .dispatch(control_window, control_gen, &dispatch_id, &[])
-                            .is_ok()
-                    }) {
-                        view.preset_action(&mount, owner, action, window, cx);
-                    }
-                },
-            )
-            .w_full()
-            .min_h(t.control_h_sm)
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(t.r_sm)
-            .text_size(t.text_sm);
-            let row = |button: Stateful<Div>,
+                move |view, window, cx| view.preset_action(&mount, owner, action, window, cx),
+            ) else {
+                continue;
+            };
+            let row = |b: Stateful<Div>,
                        bg: gpui::Rgba,
-                       border: gpui::Rgba,
+                       bd: gpui::Rgba,
                        fg: gpui::Rgba,
-                       hover_border: gpui::Rgba| {
-                button
-                    .justify_between()
+                       hbd: gpui::Rgba| {
+                b.justify_between()
                     .bg(bg)
-                    .border_color(border)
+                    .border_color(bd)
                     .text_color(fg)
-                    .hover(move |s| s.bg(t.hover).border_color(hover_border).text_color(t.text))
+                    .hover(move |s| s.bg(t.hover).border_color(hbd).text_color(t.text))
                     .active(move |s| s.bg(t.selected).text_color(t.text))
                     .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
             };
@@ -319,20 +258,15 @@ impl Mounted {
                         icons::render(Glyph::Restore, IconSize::Sm, t.danger, t)
                             .group_hover("workspace-forget", move |s| s.text_color(t.bg)),
                     ),
-                Action::Cancel | Action::CancelTransfer => {
-                    row(button, t.bg, t.line_strong, t.text_muted, t.line_strong)
-                        .child(icons::render(Glyph::Close, IconSize::Sm, t.text_dim, t))
-                }
                 Action::Change(Edit::Theme) => {
                     let (win_rgb, acc_rgb, is_override) = swatch_preview;
-                    row(
-                        button,
-                        t.surface,
-                        if is_override { t.accent } else { t.line },
-                        t.text,
-                        t.accent,
-                    )
-                    .child(theme_swatch(win_rgb, acc_rgb, is_override, t))
+                    let border = if is_override { t.accent } else { t.line };
+                    row(button, t.surface, border, t.text, t.accent).child(theme_swatch(
+                        win_rgb,
+                        acc_rgb,
+                        is_override,
+                        t,
+                    ))
                 }
                 Action::Change(Edit::Clock) => {
                     row(button, t.surface, t.line, t.text, t.line_strong).child(toggle_indicator(
@@ -341,81 +275,63 @@ impl Mounted {
                         t,
                     ))
                 }
-                Action::Change(Edit::Side) => row(button, t.surface, t.line, t.text, t.line_strong)
-                    .child(icons::render(
-                        if layout.left {
-                            Glyph::PanelLeft
-                        } else {
-                            Glyph::PanelRight
-                        },
-                        IconSize::Sm,
-                        t.accent,
-                        t,
-                    )),
-                Action::Change(Edit::Buttons) => {
-                    row(button, t.surface, t.line, t.text, t.line_strong).child(icons::render(
-                        Glyph::Sliders,
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    ))
+                _ => {
+                    let mt = action == Action::Import
+                        || (index == 0
+                            && matches!(action, Action::Source | Action::Reference | Action::Edit));
+                    let (bg, border, fg, hover_border) = match action {
+                        Action::Cancel | Action::CancelTransfer => {
+                            (t.bg, t.line_strong, t.text_muted, t.line_strong)
+                        }
+                        Action::Change(Edit::Side | Edit::Buttons) => {
+                            (t.surface, t.line, t.text, t.line_strong)
+                        }
+                        Action::Change(Edit::Source | Edit::Reference)
+                        | Action::Source
+                        | Action::Reference => (t.surface, t.line, t.text_muted, t.line_strong),
+                        Action::Import | Action::Export => {
+                            (t.bg, t.line_strong, t.text_muted, t.accent)
+                        }
+                        Action::Edit | Action::Next => {
+                            (t.surface_raised, t.line_strong, t.text_muted, t.accent)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let icon = match action {
+                        Action::Cancel | Action::CancelTransfer => Some((Glyph::Close, t.text_dim)),
+                        Action::Change(Edit::Side) => Some((
+                            if layout.left {
+                                Glyph::PanelLeft
+                            } else {
+                                Glyph::PanelRight
+                            },
+                            t.accent,
+                        )),
+                        Action::Change(Edit::Buttons) | Action::Edit => {
+                            Some((Glyph::Sliders, t.text_dim))
+                        }
+                        Action::Change(Edit::Source) | Action::Source => {
+                            Some((source_glyph(layout.source), t.text_dim))
+                        }
+                        Action::Change(Edit::Reference) | Action::Reference => {
+                            Some((reference_glyph(layout.reference), t.text_dim))
+                        }
+                        Action::Import => Some((Glyph::FolderOpen, t.text_dim)),
+                        Action::Next => Some((Glyph::Layers, t.accent)),
+                        Action::Export => None,
+                        _ => unreachable!(),
+                    };
+                    row(
+                        button.when(mt, |b| b.mt(px(4.))),
+                        bg,
+                        border,
+                        fg,
+                        hover_border,
+                    )
+                    .when_some(icon, |b, (g, col)| {
+                        b.child(icons::render(g, IconSize::Sm, col, t))
+                    })
                 }
-                Action::Change(Edit::Source) | Action::Source => row(
-                    button.when(action == Action::Source && index == 0, |b| b.mt(px(4.))),
-                    t.surface,
-                    t.line,
-                    t.text_muted,
-                    t.line_strong,
-                )
-                .child(icons::render(
-                    source_glyph(layout.source),
-                    IconSize::Sm,
-                    t.text_dim,
-                    t,
-                )),
-                Action::Change(Edit::Reference) | Action::Reference => row(
-                    button.when(action == Action::Reference && index == 0, |b| b.mt(px(4.))),
-                    t.surface,
-                    t.line,
-                    t.text_muted,
-                    t.line_strong,
-                )
-                .child(icons::render(
-                    reference_glyph(layout.reference),
-                    IconSize::Sm,
-                    t.text_dim,
-                    t,
-                )),
-                Action::Import => row(
-                    button.mt(px(4.)),
-                    t.bg,
-                    t.line_strong,
-                    t.text_muted,
-                    t.accent,
-                )
-                .child(icons::render(
-                    Glyph::FolderOpen,
-                    IconSize::Sm,
-                    t.text_dim,
-                    t,
-                )),
-                Action::Export => row(button, t.bg, t.line_strong, t.text_muted, t.accent),
-                Action::Edit => row(
-                    button.when(index == 0, |b| b.mt(px(4.))),
-                    t.surface_raised,
-                    t.line_strong,
-                    t.text_muted,
-                    t.accent,
-                )
-                .child(icons::render(Glyph::Sliders, IconSize::Sm, t.text_dim, t)),
-                Action::Next => row(
-                    button,
-                    t.surface_raised,
-                    t.line_strong,
-                    t.text_muted,
-                    t.accent,
-                )
-                .child(icons::render(Glyph::Layers, IconSize::Sm, t.accent, t)),
             };
             body = body.child(styled);
         }

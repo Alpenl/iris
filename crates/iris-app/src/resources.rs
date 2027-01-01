@@ -64,7 +64,6 @@ impl ReadSource {
     }
 
     /// Accept an already authorized open file, never a path or a directory.
-    /// The host keeps responsibility for the permission and its lifetime.
     pub fn from_file(id: ResourceId, file: SelectedFile) -> Result<Self, ReadError> {
         file.verify().map_err(file_error)?;
         Ok(Self::new(
@@ -81,10 +80,13 @@ impl ReadSource {
 
     /// Pin the host-selected transport and strong revision. Performs no I/O.
     pub fn from_http(id: ResourceId, selection: HttpSelection<'_>) -> Result<Self, ReadError> {
-        let cancel = CancelToken::new();
-        let size = selection.size;
-        let remote = http::Remote::new(selection, cancel.clone())?;
-        Ok(Self::new(id, size, Data::Http(Box::new(remote)), cancel))
+        let (cancel, size) = (CancelToken::new(), selection.size);
+        Ok(Self::new(
+            id,
+            size,
+            Data::Http(Box::new(http::Remote::new(selection, cancel.clone())?)),
+            cancel,
+        ))
     }
 
     fn new(id: ResourceId, size: u64, data: Data, cancel: CancelToken) -> Self {
@@ -220,10 +222,9 @@ impl ReadHandle {
     /// A durable checkpoint is only available for anonymous, immutable HTTP
     /// selections in a real ordinary profile. It conveys no read authority.
     pub(crate) fn resume_binding(&self) -> Option<[u8; 32]> {
-        if !self.may_retain() {
-            return None;
-        }
-        self.source.resume_binding()
+        self.may_retain()
+            .then(|| self.source.resume_binding())
+            .flatten()
     }
 
     /// A pause revokes the individual request. The parent permission, expiry
@@ -269,10 +270,8 @@ impl ReadHandle {
 
     pub(super) fn same_scope_as(&self, other: &Self) -> bool {
         let (a, b) = (self.identity(), other.identity());
-        a.profile == b.profile
-            && a.account == b.account
-            && a.source == b.source
-            && a.representation == b.representation
+        (a.profile, a.account, a.source, a.representation)
+            == (b.profile, b.account, b.source, b.representation)
             && a.object != b.object
             && std::mem::discriminant(&self.source.data)
                 == std::mem::discriminant(&other.source.data)
@@ -297,18 +296,16 @@ impl ReadHandle {
         {
             return Err(ReadError::Denied);
         }
-        let length = range
+        let len = range
             .end
             .checked_sub(range.start)
-            .ok_or(ReadError::InvalidRange)?;
-        let length = usize::try_from(length).map_err(|_| ReadError::LimitExceeded)?;
-        self.scope.select(range.start, length)?;
-        other.scope.select(range.start, length)?;
-        let mut transfer = ReadSource(Arc::clone(&self.source)).grant(
-            self.purpose(),
-            range,
-            self.scope.expires().max(other.scope.expires()),
-        )?;
+            .ok_or(ReadError::InvalidRange)
+            .and_then(|n| usize::try_from(n).map_err(|_| ReadError::LimitExceeded))?;
+        self.scope.select(range.start, len)?;
+        other.scope.select(range.start, len)?;
+        let expires = self.scope.expires().max(other.scope.expires());
+        let mut transfer =
+            ReadSource(Arc::clone(&self.source)).grant(self.purpose(), range, expires)?;
         transfer.members = Some([
             (self.cancellation(), self.scope.expires()),
             (other.cancellation(), other.scope.expires()),
@@ -319,10 +316,9 @@ impl ReadHandle {
 
     pub fn check(&self) -> Result<(), ReadError> {
         self.check_readers()?;
-        if self.members.is_some() && !self.cacheable() {
-            return Err(ReadError::Denied);
-        }
-        Ok(())
+        (self.members.is_none() || self.cacheable())
+            .then_some(())
+            .ok_or(ReadError::Denied)
     }
 
     /// A response may disable reuse while an approved transfer is in flight.
@@ -333,14 +329,11 @@ impl ReadHandle {
         }
         let now = Instant::now();
         self.scope.check(now)?;
-        if let Some(members) = &self.members
-            && !members
-                .iter()
-                .any(|(token, end)| !token.is_cancelled() && now < *end)
-        {
-            return Err(ReadError::Revoked);
-        }
-        Ok(())
+        self.members
+            .as_ref()
+            .is_none_or(|m| m.iter().any(|(t, end)| !t.is_cancelled() && now < *end))
+            .then_some(())
+            .ok_or(ReadError::Revoked)
     }
 
     /// Check the original descriptor. A different version invalidates all

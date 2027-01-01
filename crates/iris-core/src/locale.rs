@@ -108,18 +108,14 @@ pub fn resolve_english(pref: &str, env_langs: &[String]) -> bool {
 }
 
 fn primary_language_subtag(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Strip POSIX `.encoding` and `@modifier` suffixes before splitting BCP-47 / POSIX subtags.
-    let without_suffix = trimmed.split(['.', '@']).next().unwrap_or(trimmed).trim();
-    let primary = without_suffix
-        .split(['-', '_'])
+    let base = raw
+        .trim()
+        .split(['.', '@'])
         .next()
-        .unwrap_or(without_suffix)
+        .unwrap_or_default()
         .trim();
-    (!primary.is_empty()).then_some(primary)
+    let p = base.split(['-', '_']).next().unwrap_or(base).trim();
+    (!p.is_empty()).then_some(p)
 }
 
 /// Reads the first non-empty locale tag from standard environment variables:
@@ -129,19 +125,17 @@ pub fn detect_env_locale_tag() -> Option<String> {
 }
 
 fn detect_env_locale_tag_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    for key in ["IRIS_LOCALE", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
-        let Some(val) = get(key) else { continue };
-        let candidate = if key == "LANGUAGE" {
-            val.split(':').map(str::trim).find(|s| !s.is_empty())
-        } else {
-            let trimmed = val.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
-        if let Some(tag) = candidate {
-            return Some(tag.to_owned());
-        }
-    }
-    None
+    ["IRIS_LOCALE", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
+        .into_iter()
+        .find_map(|key| {
+            let val = get(key)?;
+            let tag = if key == "LANGUAGE" {
+                val.split(':').map(str::trim).find(|s| !s.is_empty())?
+            } else {
+                Some(val.trim()).filter(|s| !s.is_empty())?
+            };
+            Some(tag.to_owned())
+        })
 }
 
 #[cfg(test)]

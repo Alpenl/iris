@@ -177,29 +177,21 @@ pub(in crate::ui) fn appearance_reset_changes() -> Vec<Change> {
 }
 
 fn error_notice(english: bool, kind: Option<ErrorKind>) -> &'static str {
-    match kind {
-        Some(ErrorKind::AlreadyExists) => {
-            if english {
-                "Settings file changed externally. Reverted to last saved values."
-            } else {
-                "配置文件已在外部更改，已恢复上次保存的设置"
-            }
-        }
-        Some(ErrorKind::PermissionDenied) => {
-            if english {
-                "Profile is unavailable for writing. Reverted to last saved values."
-            } else {
-                "资料暂时不可写，已恢复上次保存的设置"
-            }
-        }
-        _ => {
-            if english {
-                "Could not save settings. Reverted to last saved values."
-            } else {
-                "设置未能保存，已恢复上次保存的设置"
-            }
-        }
-    }
+    let (zh, en) = match kind {
+        Some(ErrorKind::AlreadyExists) => (
+            "配置文件已在外部更改，已恢复上次保存的设置",
+            "Settings file changed externally. Reverted to last saved values.",
+        ),
+        Some(ErrorKind::PermissionDenied) => (
+            "资料暂时不可写，已恢复上次保存的设置",
+            "Profile is unavailable for writing. Reverted to last saved values.",
+        ),
+        _ => (
+            "设置未能保存，已恢复上次保存的设置",
+            "Could not save settings. Reverted to last saved values.",
+        ),
+    };
+    if english { en } else { zh }
 }
 
 pub(super) struct Writes {
@@ -245,10 +237,17 @@ impl Edit {
 
 impl Windows {
     fn edit_session(&self, mode: Mode, client: Option<&ProfileClient>) -> Option<u64> {
-        let active = self.normal(mode)?.profile.as_ref()?;
-        let source = client?;
+        let (active, source) = (self.normal(mode)?.profile.as_ref()?, client?);
         (source.session_id() == active.session_id() && source.profile_id() == active.profile_id())
             .then_some(active.session_id())
+    }
+
+    fn matches_session(&self, session: u64) -> bool {
+        !self.quitting
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.session_id() == session)
     }
 
     #[cfg(test)]
@@ -304,12 +303,7 @@ impl Windows {
         result: (Revision, Preferences),
         client: Option<&ProfileClient>,
     ) -> Result<Option<(u64, Pending<PreferenceEdit>)>, SubmitError> {
-        if self.quitting
-            || self
-                .profile
-                .as_ref()
-                .is_none_or(|p| p.session_id() != session)
-        {
+        if !self.matches_session(session) {
             return Ok(None);
         }
         let Some(writes) = self.edits.as_mut() else {
@@ -317,9 +311,7 @@ impl Windows {
         };
         writes.in_flight = false;
         if order > writes.applied && order <= writes.submitted {
-            writes.applied = order;
-            writes.revision = result.0;
-            writes.persisted = result.1;
+            (writes.applied, writes.revision, writes.persisted) = (order, result.0, result.1);
         }
         while let Some((q_session, q_order, q_changes)) = writes.queued.pop_front() {
             if q_session != session {
@@ -339,12 +331,7 @@ impl Windows {
     }
 
     fn rollback_queued(&mut self, session: u64) -> Option<Preferences> {
-        if self.quitting
-            || self
-                .profile
-                .as_ref()
-                .is_none_or(|p| p.session_id() != session)
-        {
+        if !self.matches_session(session) {
             return None;
         }
         let writes = self.edits.as_mut()?;
@@ -363,16 +350,9 @@ impl Windows {
         self.preferences = prefs;
     }
 
-    // Config is serialized on the writer, but foreground tasks may wake in
-    // reverse order. A later successful snapshot includes every prior commit.
     #[cfg(test)]
     fn publish_edit(&mut self, session: u64, order: u64, result: (Revision, Preferences)) -> bool {
-        if self.quitting
-            || self
-                .profile
-                .as_ref()
-                .is_none_or(|p| p.session_id() != session)
-        {
+        if !self.matches_session(session) {
             return false;
         }
         let Some(writes) = &mut self.edits else {
@@ -381,9 +361,7 @@ impl Windows {
         if order <= writes.applied || order > writes.submitted {
             return false;
         }
-        writes.applied = order;
-        writes.revision = result.0;
-        writes.persisted = result.1.clone();
+        (writes.applied, writes.revision, writes.persisted) = (order, result.0, result.1.clone());
         self.apply_global_snapshot(result.1);
         true
     }
@@ -402,32 +380,23 @@ impl Windows {
                 let target_id = origin.entity_id();
                 let handle = cx.windows().into_iter().find_map(|h| {
                     let h = h.downcast::<Desktop>()?;
-                    h.read(cx)
-                        .ok()
-                        .filter(|_| {
-                            cx.global::<Self>()
-                                .owners
-                                .get(&h.window_id())
-                                .is_some_and(|e| e.entity_id() == target_id)
-                        })
-                        .map(|_| h)
+                    cx.global::<Self>()
+                        .owners
+                        .get(&h.window_id())
+                        .is_some_and(|e| e.entity_id() == target_id)
+                        .then_some(h)
                 });
-                if let Some(handle) = handle {
-                    let _ = handle.update(cx, |view, window, cx| {
+                let apply_local =
+                    |view: &mut Desktop, win: Option<&mut Window>, cx: &mut Context<Desktop>| {
                         let mut prefs = view.local_preferences.clone();
                         apply_changes(&mut prefs, &changes);
-                        view.apply_preferences(&prefs, Some(window), cx);
+                        view.apply_preferences(&prefs, win, cx);
                         view.local_preferences = prefs;
                         cx.notify();
-                    });
-                } else {
-                    let _ = origin.update(cx, |view, cx| {
-                        let mut prefs = view.local_preferences.clone();
-                        apply_changes(&mut prefs, &changes);
-                        view.apply_preferences(&prefs, None, cx);
-                        view.local_preferences = prefs;
-                        cx.notify();
-                    });
+                    };
+                match handle {
+                    Some(h) => _ = h.update(cx, |v, w, cx| apply_local(v, Some(w), cx)),
+                    None => _ = origin.update(cx, |v, cx| apply_local(v, None, cx)),
                 }
             }
             Self::sync_settings_for(mode, origin, None, cx);
@@ -634,10 +603,9 @@ mod tests {
             },
         ))
         .unwrap();
-        let playback = Playback::from(&preferences);
         let windows = Windows {
             profile: Some(worker.client()),
-            playback,
+            playback: Playback::from(&preferences),
             edits: Some(Writes::new(revision, preferences.clone())),
             preferences,
             ..Windows::default()
@@ -648,22 +616,20 @@ mod tests {
     #[test]
     fn apply_change_and_appearance_cover_preference_values() {
         let mut prefs = Preferences::default();
-        assert_eq!(prefs.seek_step, 5.0);
-        assert!(prefs.simultaneous_playback);
-        apply_change(&mut prefs, &Change::Theme("oled".into()));
-        apply_change(&mut prefs, &Change::UiSize("large".into()));
-        apply_change(&mut prefs, &Change::Language("en".into()));
-        apply_change(&mut prefs, &Change::UiFont("system".into()));
-        apply_change(&mut prefs, &Change::MonoFont("system".into()));
-        apply_change(&mut prefs, &Change::TimelineStyle("standard".into()));
-        let base = Appearance::new(Some("Test Mono"));
-        let updated = apply_appearance(base, &prefs);
-        assert_eq!(updated.theme_id(), "oled");
-        assert_eq!(updated.ui_size(), UiSize::Large);
-        assert!(updated.english());
-        assert!(updated.system_ui());
-        assert!(updated.alternate_mono());
-        assert!(!updated.timeline_curve());
+        assert!(prefs.seek_step == 5.0 && prefs.simultaneous_playback);
+        for c in [
+            Change::Theme("oled".into()),
+            Change::UiSize("large".into()),
+            Change::Language("en".into()),
+            Change::UiFont("system".into()),
+            Change::MonoFont("system".into()),
+            Change::TimelineStyle("standard".into()),
+        ] {
+            apply_change(&mut prefs, &c);
+        }
+        let u = apply_appearance(Appearance::new(Some("Test Mono")), &prefs);
+        assert_eq!((u.theme_id(), u.ui_size()), ("oled", UiSize::Large));
+        assert!(u.english() && u.system_ui() && u.alternate_mono() && !u.timeline_curve());
     }
 
     #[test]
@@ -743,24 +709,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
         let (writer, mut windows) = open(&parent, None);
-        let first = writer.client();
-        let peer = writer.client();
+        let (first, peer) = (writer.client(), writer.client());
         let base = windows.edits.as_ref().unwrap().revision;
         let session = first.session_id();
         let seek = Edit::new(session, base, Change::SeekStep(10.0));
         let stale = Edit::new(session, base, Change::SimultaneousPlayback(false));
+        let commit = |win: &mut Windows, client: &ProfileClient, edit: Edit| {
+            let (order, reply) = win.submit_edit(Mode::Normal, Some(client), edit).unwrap();
+            assert!(win.publish_edit(session, order, block_on(reply.recv()).unwrap().unwrap()));
+        };
         for expected in [false, true] {
             let cur_base = windows.edits.as_ref().unwrap().revision;
-            let choice = Edit::new(session, cur_base, Change::SimultaneousPlayback(expected));
-            let (order, reply) = windows
-                .submit_edit(Mode::Normal, Some(&peer), choice)
-                .unwrap();
-            let snapshot = block_on(reply.recv()).unwrap().unwrap();
-            assert!(windows.publish_edit(session, order, snapshot));
+            commit(
+                &mut windows,
+                &peer,
+                Edit::new(session, cur_base, Change::SimultaneousPlayback(expected)),
+            );
             assert_eq!(windows.playback.simultaneous, expected);
         }
-        let current_base = windows.edits.as_ref().unwrap().revision;
-        assert_ne!(current_base, stale.base);
+        assert_ne!(windows.edits.as_ref().unwrap().revision, stale.base);
         let settings = parent.join("iris-next/settings.toml");
         let saved = fs::read(&settings).unwrap();
         let (_, rejected) = windows
@@ -772,11 +739,7 @@ mod tests {
         );
         assert_eq!(fs::read(&settings).unwrap(), saved);
         // The unchanged field from that same base can still be rebased.
-        let (order, reply) = windows
-            .submit_edit(Mode::Normal, Some(&first), seek)
-            .unwrap();
-        let snapshot = block_on(reply.recv()).unwrap().unwrap();
-        assert!(windows.publish_edit(session, order, snapshot));
+        commit(&mut windows, &first, seek);
         writer.shutdown().unwrap();
         let (reopened, current) = open(&parent, Some(first.profile_id()));
         assert!(current.playback.simultaneous);
@@ -810,25 +773,17 @@ mod tests {
         let (writer, mut windows) = open(&parent, None);
         let client = writer.client();
         let session = client.session_id();
-        let (s1, o1, p1) = windows
-            .enqueue_changes(
+        let enqueue = |win: &mut Windows, theme: &str| {
+            win.enqueue_changes(
                 Mode::Normal,
                 Some(&client),
-                vec![Change::Theme("oled".into())],
+                vec![Change::Theme(theme.into())],
             )
             .unwrap()
-            .unwrap();
+        };
+        let (s1, o1, p1) = enqueue(&mut windows, "oled").unwrap();
         assert_eq!(s1, session);
-        assert!(
-            windows
-                .enqueue_changes(
-                    Mode::Normal,
-                    Some(&client),
-                    vec![Change::Theme("studio".into())]
-                )
-                .unwrap()
-                .is_none()
-        );
+        assert!(enqueue(&mut windows, "studio").is_none());
         let snap1 = block_on(p1.recv()).unwrap().unwrap();
         let (o2, p2) = windows
             .complete_queued(session, o1, snap1, Some(&client))
@@ -845,14 +800,7 @@ mod tests {
 
         let path = parent.join("iris-next/settings.toml");
         fs::write(&path, b"theme = \"daylight\"\n").unwrap();
-        let (_, _o3, p3) = windows
-            .enqueue_changes(
-                Mode::Normal,
-                Some(&client),
-                vec![Change::Theme("glacier".into())],
-            )
-            .unwrap()
-            .unwrap();
+        let (_, _o3, p3) = enqueue(&mut windows, "glacier").unwrap();
         assert_eq!(
             block_on(p3.recv()).unwrap().unwrap_err().kind(),
             ErrorKind::AlreadyExists

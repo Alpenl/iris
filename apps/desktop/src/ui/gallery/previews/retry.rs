@@ -112,40 +112,38 @@ impl Desktop {
         let row = self.gallery.rows.selected()?;
         let failure = self.gallery.selected_failure()?;
         let ticket = failure.clone();
-        let hint = match failure.error {
-            Error::ImageProfile if self.gallery.source.is_some() => a.label(
+        let scanned = self.gallery.source.is_some();
+        let (zh, en) = match (failure.error, scanned) {
+            (Error::ImageUnsupported, _) => (
+                "此图片格式暂不支持缩略图预览。可继续浏览其他项目。",
+                "This image format is not supported for thumbnail preview. You can continue browsing other items.",
+            ),
+            (Error::ImageProfile, true) => (
                 "无法读取图片的 ICC 色彩配置。更换文件后请重新扫描目录。",
                 "Cannot read the ICC color profile. Rescan the folder after replacing the file.",
             ),
-            Error::ImageLimit if self.gallery.source.is_some() => a.label(
-                "图片超过预览上限。更换文件后请重新扫描目录。",
-                "Image exceeds the preview limit. Rescan the folder after replacing the file.",
-            ),
-            Error::ImageUnsupported if self.gallery.source.is_some() => a.label(
-                "此图片格式暂不支持缩略图预览。可继续浏览其他项目。",
-                "This image format is not supported for thumbnail preview. You can continue browsing other items.",
-            ),
-            _ if self.gallery.source.is_some() => a.label(
-                "按 R 重试原文件。如文件已更改，请重新扫描目录。",
-                "Press R to retry the original file. Rescan the folder if it changed.",
-            ),
-            Error::ImageProfile => a.label(
+            (Error::ImageProfile, false) => (
                 "无法读取图片的 ICC 色彩配置。更换文件后按 R 重试。",
                 "Cannot read the embedded ICC color profile. Replace the file and press R to retry.",
             ),
-            Error::ImageLimit => a.label(
+            (Error::ImageLimit, true) => (
+                "图片超过预览上限。更换文件后请重新扫描目录。",
+                "Image exceeds the preview limit. Rescan the folder after replacing the file.",
+            ),
+            (Error::ImageLimit, false) => (
                 "图片超过预览上限。更换文件后按 R 重试。",
                 "Image exceeds the preview limit. Replace the file and press R to retry.",
             ),
-            Error::ImageUnsupported => a.label(
-                "此图片格式暂不支持缩略图预览。可继续浏览其他项目。",
-                "This image format is not supported for thumbnail preview. You can continue browsing other items.",
+            (_, true) => (
+                "按 R 重试原文件。如文件已更改，请重新扫描目录。",
+                "Press R to retry the original file. Rescan the folder if it changed.",
             ),
-            _ => a.label(
+            (_, false) => (
                 "按 R 再次读取所选图片的缩略图。当前播放保持不变。",
                 "Press R to retry the selected thumbnail without changing playback.",
             ),
         };
+        let hint = a.label(zh, en);
         Some(
             command_button(
                 "gallery-preview-retry",

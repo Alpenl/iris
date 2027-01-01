@@ -8,29 +8,27 @@ use wasmtime::{Caller, Engine, Linker};
 
 pub(super) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
     let mut linker = Linker::new(engine);
-    linker
-        .func_wrap("iris_v2", "host_submit", submit)
-        .map_err(|_| ErrorCode::Internal)?;
+    macro_rules! wrap {
+        ($name:literal, $f:expr) => {
+            linker
+                .func_wrap("iris_v2", $name, $f)
+                .map_err(|_| ErrorCode::Internal)?;
+        };
+    }
     // An SDK binary may reference an unavailable import in another command.
     // Refuse any attempt, including from initialization and cleanup.
     macro_rules! deny {
         ($name:literal, ($($param:ty),*) -> $ret:ty) => {
-            linker.func_wrap("iris_v2", $name,
-                |mut caller: Caller<'_, State>, $(_: $param),*| -> wasmtime::Result<$ret> {
-                    Err(caller.data_mut().reject(ErrorCode::Denied))
-                }).map_err(|_| ErrorCode::Internal)?;
+            wrap!($name, |mut caller: Caller<'_, State>, $(_: $param),*| -> wasmtime::Result<$ret> {
+                Err(caller.data_mut().reject(ErrorCode::Denied))
+            });
         };
     }
+    wrap!("host_submit", submit);
     deny!("host_blob_new", (i32, i32) -> i64);
-    linker
-        .func_wrap("iris_v2", "host_blob_len", blob_len)
-        .map_err(|_| ErrorCode::Internal)?;
-    linker
-        .func_wrap("iris_v2", "host_blob_read", blob_read)
-        .map_err(|_| ErrorCode::Internal)?;
-    linker
-        .func_wrap("iris_v2", "host_close", close)
-        .map_err(|_| ErrorCode::Internal)?;
+    wrap!("host_blob_len", blob_len);
+    wrap!("host_blob_read", blob_read);
+    wrap!("host_close", close);
     deny!("host_stream_reply", (i64, i64, i32) -> i64);
     deny!("host_stream_fail", (i64, i32) -> i32);
     deny!("host_crypto", (i32, i32, i32, i32, i32, i32) -> i64);

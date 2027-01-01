@@ -31,36 +31,38 @@ impl Panel {
         let pinned = target.is_some_and(|item| self.favorites.contains(&item.post.object));
         let sound = target.is_some_and(|item| self.favorites.contains(&item.attachment.object));
         let expanded = view.expanded == Some(view.selected());
-        let (name, zh, en) = match button {
-            Button::Split if self.reading.split => ("split", "单视图", "One view"),
-            Button::Split => ("split", "双视图", "Split"),
-            Button::Insert => ("insert", "顶部新增", "Insert"),
-            Button::Sort => ("sort", "倒序", "Reverse"),
-            Button::More => ("more", "加载更多", "More"),
-            Button::Delete => ("remove", "移除此行", "Remove row"),
-            Button::Reorder => ("reorder", "附件换序", "Swap audio"),
-            Button::Expand if expanded => ("expand", "收起", "Collapse"),
-            Button::Expand => ("expand", "展开", "Expand"),
-            Button::Save => ("save", "记住位置", "Save position"),
-            Button::Restore => ("restore", "返回定位", "Go to position"),
-            Button::Draft => ("draft", "临时草稿", "Draft"),
-            Button::Post if pinned => ("post", "取消帖子收藏", "Unstar post"),
-            Button::Post => ("post", "收藏帖子", "Star post"),
-            Button::Audio if sound => ("audio", "取消附件收藏", "Unstar audio"),
-            Button::Audio => ("audio", "收藏附件", "Star audio"),
-            Button::Next => ("next", "切换附件", "Next audio"),
-            Button::Play => ("play", "播放附件", "Play audio"),
-            Button::Back => ("back", "返回条目", "Return to post"),
-            Button::Media => ("media", "播放或暂停当前媒体", "Play or pause media"),
-            Button::Close => ("close", "关闭", "Close"),
+        let (name, caption) = match button {
+            Button::Split if self.reading.split => {
+                ("split", appearance.label("单视图", "One view"))
+            }
+            Button::Split => ("split", appearance.label("双视图", "Split")),
+            Button::Insert => ("insert", appearance.label("顶部新增", "Insert")),
+            Button::Sort => ("sort", appearance.label("倒序", "Reverse")),
+            Button::More => ("more", appearance.label("加载更多", "More")),
+            Button::Delete => ("remove", appearance.label("移除此行", "Remove row")),
+            Button::Reorder => ("reorder", appearance.label("附件换序", "Swap audio")),
+            Button::Expand if expanded => ("expand", appearance.label("收起", "Collapse")),
+            Button::Expand => ("expand", appearance.label("展开", "Expand")),
+            Button::Save => ("save", appearance.label("记住位置", "Save position")),
+            Button::Restore => ("restore", appearance.label("返回定位", "Go to position")),
+            Button::Draft => ("draft", appearance.label("临时草稿", "Draft")),
+            Button::Post if pinned => ("post", appearance.label("取消帖子收藏", "Unstar post")),
+            Button::Post => ("post", appearance.label("收藏帖子", "Star post")),
+            Button::Audio if sound => ("audio", appearance.label("取消附件收藏", "Unstar audio")),
+            Button::Audio => ("audio", appearance.label("收藏附件", "Star audio")),
+            Button::Next => ("next", appearance.label("切换附件", "Next audio")),
+            Button::Play => ("play", appearance.label("播放附件", "Play audio")),
+            Button::Back => ("back", appearance.label("返回条目", "Return to post")),
+            Button::Media => (
+                "media",
+                appearance.label("播放或暂停当前媒体", "Play or pause media"),
+            ),
+            Button::Close => ("close", appearance.label("关闭", "Close")),
         };
-        let caption = appearance.label(zh, en);
-        let label = if button == Button::Play {
-            self.trip.as_ref().map(|trip| trip.label(appearance))
-        } else {
-            None
-        }
-        .unwrap_or_else(|| caption.to_owned());
+        let label = (button == Button::Play)
+            .then(|| self.trip.as_ref().map(|trip| trip.label(appearance)))
+            .flatten()
+            .unwrap_or_else(|| caption.to_owned());
         let playing_trip = button == Button::Play
             && self.trip.is_some()
             && (label.starts_with("暂停") || label.starts_with("Pause"));
@@ -213,14 +215,11 @@ impl Panel {
         if has_draft {
             label.push_str(appearance.label(" · 有草稿", " · Draft"));
         }
+        let slot_name = |obj: u64| if obj.is_multiple_of(2) { "A" } else { "B" };
         let items = row
             .attachments
             .map(|item_id| {
-                let name = if item_id.object.is_multiple_of(2) {
-                    "A"
-                } else {
-                    "B"
-                };
+                let name = slot_name(item_id.object);
                 let focus = if selected && Some(item_id) == chosen {
                     appearance.label("选中 ", "Selected ")
                 } else {
@@ -254,11 +253,7 @@ impl Panel {
             "Two locally generated 12-second tones alternate channels every second. A is lower and B is higher. Press Enter to listen.",
         );
         let attachment_chips = row.attachments.into_iter().map(|item_id| {
-            let name = if item_id.object.is_multiple_of(2) {
-                "A"
-            } else {
-                "B"
-            };
+            let name = slot_name(item_id.object);
             let is_chosen = selected && Some(item_id) == chosen;
             let is_starred = self.favorites.contains(&item_id.object);
             let (bg, border, fg) = if is_chosen {
@@ -344,60 +339,49 @@ impl Panel {
             })
             .when_some(preview, |r, (image, audio)| {
                 let id = format!("feed-{lane}-wave-{}", row.occurrence);
-                let wave_label = if appearance.english() {
-                    format!(
-                        "Audio {audio} waveform. One pulse per second, alternating left and right."
-                    )
-                } else {
-                    format!("附件 {audio} 波形，左右声道轮流每秒发出一次脉冲。")
-                };
-                let channels = if appearance.english() {
-                    format!("Audio {audio} · Stereo L/R pulse")
-                } else {
-                    format!("附件 {audio} · 左右声道脉冲波形")
-                };
+                let noun = appearance.label("附件", "Audio");
+                let wave_desc = appearance.label(
+                    " 波形，左右声道轮流每秒发出一次脉冲。",
+                    " waveform. One pulse per second, alternating left and right.",
+                );
+                let wave_label = format!("{noun} {audio}{wave_desc}");
+                let channels = format!(
+                    "{noun} {audio} · {}",
+                    appearance.label("左右声道脉冲波形", "Stereo L/R pulse")
+                );
+                let wave_facts = vec![
+                    (channels.into(), false),
+                    ("16 kHz".into(), false),
+                    ("12s".into(), false),
+                ];
+                let wave_box = div()
+                    .id(id.clone())
+                    .accessibility_id(id)
+                    .role(Role::Image)
+                    .aria_label(wave_label)
+                    .w_full()
+                    .h(px(super::signal::HEIGHT as f32))
+                    .flex_none()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        img(image)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Fill),
+                    );
                 r.child(
-                    div()
+                    kit::vstack(4.)
                         .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(kit::facts(
-                            vec![
-                                (channels.into(), false),
-                                ("16 kHz".into(), false),
-                                ("12s".into(), false),
-                            ],
-                            t,
-                        ))
-                        .child(
-                            div()
-                                .id(id.clone())
-                                .accessibility_id(id)
-                                .role(Role::Image)
-                                .aria_label(wave_label)
-                                .w_full()
-                                .h(px(super::signal::HEIGHT as f32))
-                                .flex_none()
-                                .relative()
-                                .overflow_hidden()
-                                .child(
-                                    img(image)
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full()
-                                        .object_fit(ObjectFit::Fill),
-                                ),
-                        ),
+                        .child(kit::facts(wave_facts, t))
+                        .child(wave_box),
                 )
             })
             .child(
-                div()
+                kit::hstack(6.)
                     .w_full()
-                    .flex()
                     .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
                     .children(attachment_chips),
             );
 
@@ -610,21 +594,13 @@ impl Desktop {
                     .items_center()
                     .justify_center()
                     .p(t.sp_4)
-                    .child(
-                        div()
-                            .w(px(440.))
-                            .max_w(relative(0.92))
-                            .p(t.sp_4)
-                            .rounded(t.r_lg)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.line_strong)
-                            .shadow(t.popover_shadow())
-                            .flex()
-                            .flex_col()
-                            .gap(t.sp_2)
-                            .child(hint),
-                    )
+                    .child(kit::empty_state_card(
+                        Some(Glyph::Info),
+                        hint,
+                        None,
+                        Vec::new(),
+                        t,
+                    ))
                     .into_any_element(),
             );
         }
@@ -663,12 +639,7 @@ impl Desktop {
                         vec![
                             (appearance.label("离线", "Offline").into(), false),
                             (
-                                if appearance.english() {
-                                    format!("{row_count} rows")
-                                } else {
-                                    format!("{row_count} 条")
-                                }
-                                .into(),
+                                format!("{row_count} {}", appearance.label("条", "rows")).into(),
                                 false,
                             ),
                         ],
@@ -681,14 +652,16 @@ impl Desktop {
                 v.child(self.window_caption(t, window, cx))
             });
 
-        let list_toolbar = div()
-            .flex()
-            .items_center()
+        let buttons_in = |range: std::ops::Range<usize>| {
+            kit::hstack(5.)
+                .flex_wrap()
+                .children(range.map(|i| panel.button(i, appearance, t, cx)))
+        };
+        let list_toolbar = kit::hstack(5.)
             .flex_wrap()
             .flex_none()
             .px(t.sp_3)
             .py(px(6.))
-            .gap(px(5.))
             .bg(t.bg)
             .border_b_1()
             .border_color(t.line)
@@ -696,44 +669,32 @@ impl Desktop {
             .child(kit::dock_sep(t))
             .children((6..9).map(|i| panel.button(i, appearance, t, cx)));
 
-        let player_strip = div()
-            .flex()
-            .items_center()
-            .justify_between()
+        let player_strip = kit::hbetween(8.)
             .flex_wrap()
             .flex_none()
             .px(t.sp_3)
             .py(px(7.))
-            .gap(t.sp_2)
             .bg(t.surface)
             .border_t_1()
             .border_color(t.line_strong)
+            .child(buttons_in(9..13))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(5.))
-                    .children((9..13).map(|i| panel.button(i, appearance, t, cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(
-                        (13..BUTTONS.len() - 1)
-                            .filter(|&i| BUTTONS[i] != Button::Back || panel.trip.is_some())
-                            .map(|i| panel.button(i, appearance, t, cx)),
-                    ),
+                kit::hstack(6.).flex_wrap().children(
+                    (13..BUTTONS.len() - 1)
+                        .filter(|&i| BUTTONS[i] != Button::Back || panel.trip.is_some())
+                        .map(|i| panel.button(i, appearance, t, cx)),
+                ),
             );
 
         let status_label = panel.status.unwrap_or(appearance.label(
             "上下键选择帖子，左右键切换附件，回车试听，Esc 返回。",
             "Up and Down select a post. Left and Right switch audio. Enter plays and Esc returns.",
         ));
-        let status_active = panel.status.is_some() || panel.trip.is_some();
+        let status_color = if panel.status.is_some() || panel.trip.is_some() {
+            t.text_muted
+        } else {
+            t.text_dim
+        };
 
         Some(
             div()
@@ -773,21 +734,9 @@ impl Desktop {
                         .bg(t.bg)
                         .border_t_1()
                         .border_color(t.line)
-                        .flex()
-                        .items_center()
-                        .gap(t.sp_2)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(t.text_xs)
-                                .text_color(if status_active {
-                                    t.text_muted
-                                } else {
-                                    t.text_dim
-                                })
-                                .child(status_label),
-                        ),
+                        .text_size(t.text_xs)
+                        .text_color(status_color)
+                        .child(status_label),
                 )
                 .child(player_strip)
                 .into_any_element(),

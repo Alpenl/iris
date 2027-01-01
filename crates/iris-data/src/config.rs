@@ -31,7 +31,6 @@ pub const PRESETS_MAX_BYTES: usize = 64 * 1024;
 fn invalid() -> io::Error {
     ErrorKind::InvalidData.into()
 }
-
 fn conflict() -> io::Error {
     ErrorKind::AlreadyExists.into()
 }
@@ -46,21 +45,18 @@ impl<'a> Slot<'a> {
     fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
         Self::open_bounded(profile, name, LIMIT)
     }
+    fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_ref().map(|(b, _)| b.as_slice())
+    }
 
     fn open_bounded(profile: &'a Profile, name: &'static str, limit: usize) -> io::Result<Self> {
-        let path = profile.checked_file(name)?;
-        let baseline = fs_util::read_stamped_file_bounded(&path, limit)?;
+        let baseline = fs_util::read_stamped_file_bounded(&profile.checked_file(name)?, limit)?;
         let slot = Self {
             profile,
             name,
             baseline,
         };
-        slot.verify()?;
-        Ok(slot)
-    }
-
-    fn bytes(&self) -> Option<&[u8]> {
-        self.baseline.as_ref().map(|(bytes, _)| bytes.as_slice())
+        slot.verify().map(|()| slot)
     }
 
     fn verify(&self) -> io::Result<()> {
@@ -68,9 +64,9 @@ impl<'a> Slot<'a> {
         match (&self.baseline, fs_util::open_stamped_file(&path)?) {
             (None, None) => Ok(()),
             (Some((bytes, stamp)), Some((file, actual))) if *stamp == actual => {
-                if !fs_util::file_matches_bytes(file, bytes)? {
-                    return Err(conflict());
-                }
+                fs_util::file_matches_bytes(file, bytes)?
+                    .then_some(())
+                    .ok_or_else(conflict)?;
                 FileStamp::verify(&path, Some(stamp))
             }
             _ => Err(conflict()),
@@ -87,14 +83,9 @@ impl<'a> Slot<'a> {
         }
         let _guard = self.profile.publish_guard()?;
         let path = self.profile.checked_file(self.name)?;
-        let mut preflight = || {
-            verify_source()?;
-            self.verify()
-        };
+        let mut preflight = || verify_source().and_then(|()| self.verify());
         preflight()?;
         let stamp = if self.baseline.is_none() {
-            // An import only enters this branch. The final move itself must
-            // refuse an intervening creation, even after the last preflight.
             let mut pending =
                 fs_util::new_file::NewFile::selected(&path)?.stage(bytes.len() as u64, None)?;
             pending.append(&bytes)?;
@@ -107,8 +98,10 @@ impl<'a> Slot<'a> {
                 .map_err(|err| blocked.unwrap_or(err))?;
             FileStamp::read(&path)?.ok_or_else(conflict)?
         } else {
-            let file = fs_util::atomic_write_private_checked(&path, &bytes, preflight)?;
-            FileStamp::published(&path, file)?
+            FileStamp::published(
+                &path,
+                fs_util::atomic_write_private_checked(&path, &bytes, preflight)?,
+            )?
         };
         let published = Self {
             profile: self.profile,
@@ -128,11 +121,9 @@ pub struct UpdatePolicyFile<'a>(Slot<'a>);
 
 impl<'a> UpdatePolicyFile<'a> {
     const LIMIT: usize = 32;
-
     pub fn open(profile: &'a Profile) -> io::Result<Self> {
         Slot::open_bounded(profile, "update-policy", Self::LIMIT).map(Self)
     }
-
     pub fn bytes(&self) -> Option<&[u8]> {
         self.0.bytes()
     }
@@ -140,9 +131,9 @@ impl<'a> UpdatePolicyFile<'a> {
     /// Consume the reviewed snapshot. Publication rechecks the identity,
     /// lock, file revision and original bytes, even on the first save.
     pub fn publish(mut self, value: &str) -> io::Result<()> {
-        if value.len() > Self::LIMIT {
-            return Err(invalid());
-        }
+        (value.len() <= Self::LIMIT)
+            .then_some(())
+            .ok_or_else(invalid)?;
         self.0.publish(value.as_bytes().to_vec(), || Ok(()))
     }
 }
@@ -157,16 +148,14 @@ pub struct StartupFile {
 impl StartupFile {
     const NAME: &str = "startup-attempts";
 
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_ref().map(|(b, _)| b.as_slice())
+    }
     pub fn open(profile: &Profile) -> io::Result<Self> {
-        let file = Slot::open_bounded(profile, Self::NAME, 32)?;
         Ok(Self {
             session: profile.session_id(),
-            baseline: file.baseline,
+            baseline: Slot::open_bounded(profile, Self::NAME, 32)?.baseline,
         })
-    }
-
-    pub fn bytes(&self) -> Option<&[u8]> {
-        self.baseline.as_ref().map(|(bytes, _)| bytes.as_slice())
     }
 
     pub fn publish(&mut self, profile: &Profile, bytes: &[u8]) -> io::Result<()> {
@@ -178,9 +167,9 @@ impl StartupFile {
             name: Self::NAME,
             baseline: self.baseline.take(),
         };
-        let result = file.publish(bytes.to_vec(), || Ok(()));
+        let res = file.publish(bytes.to_vec(), || Ok(()));
         self.baseline = file.baseline;
-        result
+        res
     }
 }
 
@@ -345,60 +334,46 @@ fn valid_screenshot_dir(dir: &str) -> bool {
 
 impl Preferences {
     pub(crate) fn validate(&self) -> io::Result<()> {
-        let choices: [(&str, &[&str]); 17] = [
-            (
-                &self.always_on_top_mode,
-                &["never", "always", "while_playing"],
-            ),
-            (
+        let ok = |v: &str, opts: &str| opts.split('|').any(|s| s == v);
+        let valid = ok(&self.always_on_top_mode, "never|always|while_playing")
+            && ok(
                 &self.open_window_size,
-                &["default", "50%", "100%", "150%", "200%", "fullscreen"],
-            ),
-            (
-                &self.theme,
-                &["graphite", "oled", "studio", "glacier", "daylight", "paper"],
-            ),
-            (&self.ui_size, &["small", "standard", "large", "xlarge"]),
-            (&self.language, &["system", "zh", "en"]),
-            (&self.timeline_style, &["standard", "energy"]),
-            (&self.timeline_visibility, &["hover", "always", "hidden"]),
-            (
-                &self.end_behavior,
-                &["pause", "next", "repeat_all", "loop", "shuffle"],
-            ),
-            (&self.screenshot_format, &["png", "jpeg", "webp"]),
-            (&self.start_window, &["inherit", "default"]),
-            (
+                "default|50%|100%|150%|200%|fullscreen",
+            )
+            && ok(&self.theme, "graphite|oled|studio|glacier|daylight|paper")
+            && ok(&self.ui_size, "small|standard|large|xlarge")
+            && ok(&self.language, "system|zh|en")
+            && ok(&self.timeline_style, "standard|energy")
+            && ok(&self.timeline_visibility, "hover|always|hidden")
+            && ok(&self.end_behavior, "pause|next|repeat_all|loop|shuffle")
+            && ok(&self.screenshot_format, "png|jpeg|webp")
+            && ok(&self.start_window, "inherit|default")
+            && ok(
                 &self.osd_position,
-                &["top_center", "top_left", "top_right", "bottom_center"],
-            ),
-            (&self.fullscreen_clock, &["off", "hm", "hms"]),
-            (&self.photo_default_view, &["fit", "actual"]),
-            (&self.photo_dblclick, &["actual", "follow"]),
-            (&self.sub_lang, &["auto", "zh-Hans", "zh-Hant", "en"]),
-            (&self.ass_override, &["no", "scale", "force", "strip"]),
-            (&self.audio_passthrough, &["off", "ac3_dts", "all"]),
-        ];
-        if choices.iter().any(|(value, all)| !all.contains(value))
-            || !valid_font_name(&self.ui_font, false)
-            || !valid_font_name(&self.mono_font, false)
-            || !valid_font_name(&self.sub_font, true)
-            || !valid_screenshot_dir(&self.screenshot_dir)
-            || !(1.0..=60.0).contains(&self.seek_step)
-            || !(1000..=10000).contains(&self.fullscreen_hide_ms)
-            || ![0, 200, 250, 300].contains(&self.hold_speed)
-            || ![1, 5, 10, 25].contains(&self.speed_step)
-            || !(0.0..=10.0).contains(&self.sub_border)
-            || !(0.0..=10.0).contains(&self.sub_shadow)
-            || self.sub_bg_opacity > 100
-            || !(-12.0..=12.0).contains(&self.audio_gain)
-            || !(-12.0..=12.0).contains(&self.downmix_center)
-            || !(-12.0..=12.0).contains(&self.downmix_surround)
-            || self.secondary_sub_pos > 150
-        {
-            return Err(invalid());
-        }
-        Ok(())
+                "top_center|top_left|top_right|bottom_center",
+            )
+            && ok(&self.fullscreen_clock, "off|hm|hms")
+            && ok(&self.photo_default_view, "fit|actual")
+            && ok(&self.photo_dblclick, "actual|follow")
+            && ok(&self.sub_lang, "auto|zh-Hans|zh-Hant|en")
+            && ok(&self.ass_override, "no|scale|force|strip")
+            && ok(&self.audio_passthrough, "off|ac3_dts|all")
+            && valid_font_name(&self.ui_font, false)
+            && valid_font_name(&self.mono_font, false)
+            && valid_font_name(&self.sub_font, true)
+            && valid_screenshot_dir(&self.screenshot_dir)
+            && (1.0..=60.0).contains(&self.seek_step)
+            && (1000..=10000).contains(&self.fullscreen_hide_ms)
+            && [0, 200, 250, 300].contains(&self.hold_speed)
+            && [1, 5, 10, 25].contains(&self.speed_step)
+            && (0.0..=10.0).contains(&self.sub_border)
+            && (0.0..=10.0).contains(&self.sub_shadow)
+            && self.sub_bg_opacity <= 100
+            && (-12.0..=12.0).contains(&self.audio_gain)
+            && (-12.0..=12.0).contains(&self.downmix_center)
+            && (-12.0..=12.0).contains(&self.downmix_surround)
+            && self.secondary_sub_pos <= 150;
+        valid.then_some(()).ok_or_else(invalid)
     }
 
     fn parse(text: &str) -> io::Result<Self> {
@@ -455,20 +430,16 @@ impl<'a> Config<'a> {
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
     }
-
     pub fn revision(&self) -> Revision {
         self.revision
     }
-
+    pub(crate) fn stamp(&self) -> Option<FileStamp> {
+        self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
+    }
     /// Rebase an older window's edits only if every targeted field is untouched.
     pub fn commit(&mut self, base: Revision, changes: &[Change]) -> io::Result<Revision> {
         self.apply(base, changes, || Ok(()))
     }
-
-    pub(crate) fn stamp(&self) -> Option<FileStamp> {
-        self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
-    }
-
     pub(crate) fn preview_bytes(&self, changes: &[Change]) -> io::Result<usize> {
         Ok(self.prepare(self.revision, changes)?.bytes.len())
     }
@@ -602,7 +573,8 @@ fn edit(raw: &str, fields: &BTreeMap<&str, Value>) -> io::Result<String> {
     for (span, value) in replacements {
         output.replace_range(span, &value);
     }
-    output.insert_str(0, &prefix);
+    let bom = usize::from(output.starts_with('\u{FEFF}')) * '\u{FEFF}'.len_utf8();
+    output.insert_str(bom, &prefix);
     if output.len() > LIMIT {
         return Err(invalid());
     }
@@ -675,23 +647,20 @@ pub struct SavedKeymap {
 }
 
 fn valid_payload(payload: &str, max: usize) -> io::Result<()> {
-    if payload.is_empty() || payload.len() > max || payload.contains('\0') {
-        return Err(invalid());
-    }
-    Ok(())
+    (!payload.is_empty() && payload.len() <= max && !payload.contains('\0'))
+        .then_some(())
+        .ok_or_else(invalid)
 }
 
 impl SavedKeymap {
     pub fn validate(&self) -> io::Result<()> {
-        if self.scheme.is_empty()
-            || self.scheme.len() > 32
-            || !self
+        let ok = !self.scheme.is_empty()
+            && self.scheme.len() <= 32
+            && self
                 .scheme
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(invalid());
-        }
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        ok.then_some(()).ok_or_else(invalid)?;
         valid_payload(&self.payload, KEYMAP_MAX_BYTES)
     }
 }
@@ -713,24 +682,17 @@ impl<'a> DeviceFile<'a> {
     pub fn layout(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, LAYOUT)
     }
-
     pub fn controls(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, "playback-controls.json")
     }
-
     pub fn keymap(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, KEYMAP)
     }
-
     pub fn presets(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, PRESETS)
     }
-
     fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
-        Ok(Self {
-            file: Slot::open(profile, name)?,
-            loaded: None,
-        })
+        Slot::open(profile, name).map(|file| Self { file, loaded: None })
     }
 
     pub fn read<T: DeserializeOwned + Serialize + 'static>(&mut self) -> io::Result<Option<T>> {
@@ -739,7 +701,7 @@ impl<'a> DeviceFile<'a> {
         let value = self
             .file
             .bytes()
-            .map(|bytes| bounded_json::decode_exact(bytes, LIMIT).map_err(|_| invalid()))
+            .map(|b| bounded_json::decode_exact(b, LIMIT).map_err(|_| invalid()))
             .transpose()?;
         self.loaded = Some(TypeId::of::<T>());
         Ok(value)
@@ -770,28 +732,27 @@ mod tests {
         let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
         let mut file = Slot::open(&profile, SETTINGS).unwrap();
         let root = profile.root().unwrap();
-        let before = root.read_dir().unwrap().count();
-        let mut checks = 0;
-        let result = file.publish(b"seek_step = 5\n".to_vec(), || {
+        let (before, mut checks) = (root.read_dir().unwrap().count(), 0);
+        let res = file.publish(b"seek_step = 5\n".to_vec(), || {
             checks += 1;
             if checks == 1 { Ok(()) } else { Err(conflict()) }
         });
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
-        assert_eq!(checks, 2);
-        assert!(file.bytes().is_none());
-        assert!(!root.join(SETTINGS).exists());
+        assert_eq!(
+            (res.unwrap_err().kind(), checks),
+            (ErrorKind::AlreadyExists, 2)
+        );
+        assert!(file.bytes().is_none() && !root.join(SETTINGS).exists());
         assert_eq!(before, root.read_dir().unwrap().count());
 
-        let path = root.join(SETTINGS);
-        let mut checks = 0;
-        let result = file.publish(b"seek_step = 5\n".to_vec(), || {
+        let (path, mut checks) = (root.join(SETTINGS), 0);
+        let res = file.publish(b"seek_step = 5\n".to_vec(), || {
             checks += 1;
             if checks == 2 {
                 fs::write(&path, b"seek_step = 8\n")?;
             }
             Ok(())
         });
-        assert!(result.is_err());
+        assert!(res.is_err());
         assert_eq!(fs::read(path).unwrap(), b"seek_step = 8\n");
         assert_eq!(before + 1, root.read_dir().unwrap().count());
     }

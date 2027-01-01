@@ -13,10 +13,13 @@ mod side;
 mod split;
 mod tabs;
 #[cfg(test)]
-mod tests;
+pub(in crate::ui::notes) mod tests;
 mod text;
 mod window;
 
+#[cfg(test)]
+pub(in crate::ui) use tests::bench_run;
+pub(in crate::ui) use text::cursor_index;
 pub(in crate::ui) use window::NotesWindow;
 
 use super::{
@@ -94,7 +97,7 @@ pub(in crate::ui) struct NotesView {
 
     insertions: VecDeque<Insertion>,
     digests: HashMap<MediaKey, String>,
-    digest_task: Option<Task<()>>,
+    digest_task: Option<(MediaKey, Task<()>)>,
     creating: bool,
     waiting: Waiting,
     pub(super) marks_rev: u64,
@@ -426,10 +429,10 @@ impl NotesView {
             self.tasks[1] = None;
             return;
         };
-        let (target, text) = (tab.target.clone(), tab.editor.read(cx).text().to_owned());
+        let (target, links) = (tab.target.clone(), tab.reading.media_links().clone());
         self.tasks[1] = Some(self.run_db(
             cx,
-            move |db| store::related(db, &text, target.clone()),
+            move |db| store::related_links(db, &links, target.clone()),
             |v, found, cx| {
                 if let Ok(places) = found {
                     v.related = places;

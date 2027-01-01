@@ -17,6 +17,7 @@ enum Decoder<'a> {
 pub(super) struct Frames<'a> {
     decoder: Decoder<'a>,
     canvas: Pixels,
+    backup: Vec<u8>,
     pub(super) count: u32,
     pub(super) plays: u32,
     shown: u32,
@@ -155,6 +156,7 @@ impl<'a> Frames<'a> {
             count,
             plays,
             shown: 0,
+            backup: Vec::new(),
             canvas: Pixels {
                 reduced_from: None,
                 size,
@@ -207,7 +209,7 @@ impl<'a> Frames<'a> {
                     },
                 };
                 (
-                    patch.render(&mut self.canvas, stop)?,
+                    patch.render(&mut self.canvas, &mut self.backup, stop)?,
                     Duration::from_millis(u64::from(image.delay) * 10),
                 )
             }
@@ -251,7 +253,7 @@ impl<'a> Frames<'a> {
                 };
                 let delay =
                     Duration::from_secs_f64(f64::from(ctl.delay_num) / f64::from(denominator));
-                let frame = patch.render(&mut self.canvas, stop)?;
+                let frame = patch.render(&mut self.canvas, &mut self.backup, stop)?;
                 if self.shown + 1 == self.count {
                     reader.finish().map_err(png_error)?;
                 }

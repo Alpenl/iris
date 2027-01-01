@@ -653,7 +653,9 @@ impl Desktop {
         if self.chrome_shown(window) != self.placement.chrome.drawn {
             cx.notify();
         }
-        if !self.chrome_over_picture(window) {
+        if !self.chrome_over_picture(window)
+            || (!self.chrome_shown(window) && !self.placement.chrome.is_pressed())
+        {
             self.placement.idle = None;
             return;
         }

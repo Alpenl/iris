@@ -137,64 +137,44 @@ mod tests {
     #[cfg(not(windows))]
     const PARENT: &str = "/explicit";
 
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn commands_never_consume_an_ordinary_or_restricted_launch() {
+        let p = PARENT;
         for args in [
-            vec!["--", "--profile-dir", PARENT, "--backup-profile", PARENT],
-            vec!["--profile-dir", PARENT, "--", "--restore-profile"],
-            vec!["--profile-dir", PARENT, "--init-profile"],
-            vec!["--profile-dir", PARENT, "--verify-profile"],
-            vec!["--portable", "--repair-profile", PARENT],
-            vec!["--dev-profile", PARENT, "--backup-profile", PARENT],
-            vec!["--probe-profile", PARENT, "--repair-profile", PARENT],
-            vec!["--portable", "--import-favorites", PARENT],
-            vec!["--portable", "--backup-preferences", PARENT],
-            vec![
+            &["--", "--profile-dir", p, "--backup-profile", p][..],
+            &["--profile-dir", p, "--", "--restore-profile"],
+            &["--profile-dir", p, "--init-profile"],
+            &["--profile-dir", p, "--verify-profile"],
+            &["--portable", "--repair-profile", p],
+            &["--dev-profile", p, "--backup-profile", p],
+            &["--probe-profile", p, "--repair-profile", p],
+            &["--portable", "--import-favorites", p],
+            &["--portable", "--backup-preferences", p],
+            &[
                 "--private-window",
                 "--profile-dir",
-                PARENT,
+                p,
                 "--restore-preferences",
-                PARENT,
+                p,
             ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--",
-                "--restore-preferences",
-                PARENT,
-            ],
-            vec!["--profile-dir", PARENT, "--", "--import-queue", PARENT],
-            vec![
-                "--probe-video",
-                "--profile-dir",
-                PARENT,
-                "--backup-profile",
-                PARENT,
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "movie",
-                "--restore-profile",
-                PARENT,
-            ],
-            vec![
-                "--safe-mode",
-                "--profile-dir",
-                PARENT,
-                "--repair-profile",
-                PARENT,
-            ],
-            vec![
+            &["--profile-dir", p, "--", "--restore-preferences", p],
+            &["--profile-dir", p, "--", "--import-queue", p],
+            &["--probe-video", "--profile-dir", p, "--backup-profile", p],
+            &["--profile-dir", p, "movie", "--restore-profile", p],
+            &["--safe-mode", "--profile-dir", p, "--repair-profile", p],
+            &[
                 "--private-window",
                 "--profile-dir",
-                PARENT,
+                p,
                 "--backup-profile",
-                PARENT,
+                p,
             ],
         ] {
-            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-            assert!(parse(&args).is_none());
+            assert!(parse(&os_args(args)).is_none());
         }
     }
 
@@ -210,12 +190,11 @@ mod tests {
             "--import-favorites",
             "--import-queue",
         ] {
-            let mut args = ["--profile-dir", PARENT, flag].map(OsString::from).to_vec();
+            let mut args = os_args(&["--profile-dir", PARENT, flag]);
             assert!(parse(&args).is_some_and(|result| result.is_err()), "{flag}");
             args.push(PARENT.into());
             let request = parse(&args).unwrap().unwrap();
-            assert!(!request.explain);
-            assert_eq!(request.selector, &args[..2]);
+            assert!(!request.explain && request.selector == &args[..2]);
             assert_eq!(request.directory, Path::new(PARENT));
             if flag.starts_with("--import-") || flag.ends_with("-preferences") {
                 assert_eq!(request.action.name(), &flag[2..]);
@@ -242,14 +221,10 @@ mod tests {
             args[3] = Path::new(PARENT).join("..").into_os_string();
             assert!(parse(&args).unwrap().is_err());
         }
-        for stem in [
-            "notes",
-            &"f1".repeat(32),
-            "../notes",
-            "notes.md",
-            &"A".repeat(64),
-        ] {
-            let args = ["--profile-dir", PARENT, "--import-note", PARENT, stem].map(OsString::from);
+        let hex64 = "f1".repeat(32);
+        let upper64 = "A".repeat(64);
+        for stem in ["notes", &hex64, "../notes", "notes.md", &upper64] {
+            let args = os_args(&["--profile-dir", PARENT, "--import-note", PARENT, stem]);
             assert_eq!(
                 parse(&args).unwrap().is_ok(),
                 stem == "notes" || stem.starts_with('f')
@@ -259,77 +234,39 @@ mod tests {
 
     #[test]
     fn only_the_two_explicit_media_imports_can_request_a_read_only_explanation() {
+        let p = PARENT;
         for flag in [
             "--import-favorites",
             "--import-queue",
             "--import-annotations",
             "--import-folder-skips",
         ] {
-            let args = ["--profile-dir", PARENT, flag, PARENT, "--explain"].map(OsString::from);
+            let args = os_args(&["--profile-dir", p, flag, p, "--explain"]);
             let parsed = parse(&args).unwrap().unwrap();
-            assert!(parsed.explain);
-            assert_eq!(parsed.action.name(), &flag[2..]);
-            assert_eq!(parsed.directory, Path::new(PARENT));
+            assert!(parsed.explain && parsed.action.name() == &flag[2..]);
+            assert_eq!(parsed.directory, Path::new(p));
             for extra in ["--explain", "--confirm", "clip", "--private-window"] {
-                let mut extended = args.to_vec();
+                let mut extended = args.clone();
                 extended.push(extra.into());
                 assert!(parse(&extended).unwrap().is_err());
             }
         }
         for args in [
-            vec![
+            &["--profile-dir", p, "--import-note", p, "notes", "--explain"][..],
+            &["--profile-dir", p, "--import-preferences", p, "--explain"],
+            &["--profile-dir", p, "--backup-profile", p, "--explain"],
+            &["--profile-dir", p, "--backup-preferences", p, "--explain"],
+            &["--profile-dir", p, "--restore-preferences", p, "--explain"],
+            &["--profile-dir", p, "--import-queue", "--explain", p],
+            &[
                 "--profile-dir",
-                PARENT,
-                "--import-note",
-                PARENT,
-                "notes",
-                "--explain",
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--import-preferences",
-                PARENT,
-                "--explain",
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--backup-profile",
-                PARENT,
-                "--explain",
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--backup-preferences",
-                PARENT,
-                "--explain",
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--restore-preferences",
-                PARENT,
-                "--explain",
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
-                "--import-queue",
-                "--explain",
-                PARENT,
-            ],
-            vec![
-                "--profile-dir",
-                PARENT,
+                p,
                 "--import-favorites",
                 "relative",
                 "--explain",
             ],
         ] {
-            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-            assert!(parse(&args).unwrap().is_err());
+            assert!(parse(&os_args(args)).unwrap().is_err());
         }
     }
 

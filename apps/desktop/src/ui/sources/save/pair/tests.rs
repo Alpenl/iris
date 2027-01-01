@@ -2,13 +2,16 @@
 //! real stages. Profiles use temporary roots. No UI, credentials or external service.
 mod restart;
 use super::*;
-use crate::ui::sources::session::tests::{
-    exchange_bytes, exchange_series, listener,
-    save::{local, reply, select_at},
+use crate::ui::sources::session::{
+    Session,
+    tests::{
+        exchange_bytes, exchange_series, listener,
+        save::{local, reply, select_at},
+    },
 };
 use futures::executor::block_on;
 use iris_app::resources::{MAX_READ_BYTES, ReadError};
-use std::{fs, path::PathBuf};
+use std::{fs, net::TcpListener, path::PathBuf};
 
 const M: u64 = MAX_READ_BYTES as u64;
 const TOTAL: u64 = 2 * M + 4;
@@ -99,20 +102,48 @@ fn drive_checked(
     })
 }
 
-#[test]
-fn a_paused_first_writer_yields_then_catches_up_and_shares_only_the_matching_tail() {
+fn three_part_wires(cache: &str) -> ([String; 3], [String; 3], Vec<u8>) {
+    let ranges = [
+        format!("0-{}", M - 1),
+        format!("{M}-{}", 2 * M - 1),
+        format!("{}-{}", 2 * M, TOTAL - 1),
+    ];
+    let wires = [
+        reply(&ranges[0], TOTAL, &"a".repeat(MAX_READ_BYTES), cache),
+        reply(&ranges[1], TOTAL, &"b".repeat(MAX_READ_BYTES), cache),
+        reply(&ranges[2], TOTAL, "tail", cache),
+    ];
+    let body = [
+        vec![b'a'; MAX_READ_BYTES],
+        vec![b'b'; MAX_READ_BYTES],
+        b"tail".to_vec(),
+    ]
+    .concat();
+    (ranges, wires, body)
+}
+
+fn pair_fixture(
+    size: u64,
+) -> (
+    tempfile::TempDir,
+    [PathBuf; 2],
+    TcpListener,
+    Session,
+    Selection,
+) {
     let root = tempfile::tempdir().unwrap();
     let paths = paths(root.path());
     let (server, review) = listener();
-    let (_session, file) = select_at(&server, review, 7, TOTAL, "v1");
+    let (session, file) = select_at(&server, review, 7, size, "v1");
+    (root, paths, server, session, file)
+}
+
+#[test]
+fn a_paused_first_writer_yields_then_catches_up_and_shares_only_the_matching_tail() {
+    let (_root, paths, server, _session, file) = pair_fixture(TOTAL);
     let mut pair = pair(TOTAL);
     pair.0.request(PairAction::Pause(0));
-    let start = format!("0-{}", M - 1);
-    let middle = format!("{M}-{}", 2 * M - 1);
-    let end = format!("{}-{}", 2 * M, TOTAL - 1);
-    let a = reply(&start, TOTAL, &"a".repeat(MAX_READ_BYTES), "no-cache");
-    let b = reply(&middle, TOTAL, &"b".repeat(MAX_READ_BYTES), "no-cache");
-    let c = reply(&end, TOTAL, "tail", "no-cache");
+    let ([start, middle, end], [a, b, c], body) = three_part_wires("no-cache");
     let history = exchange_series(
         &server,
         &[
@@ -150,27 +181,13 @@ fn a_paused_first_writer_yields_then_catches_up_and_shares_only_the_matching_tai
             [TOTAL, TOTAL]
         ]
     );
-    let body = [
-        vec![b'a'; MAX_READ_BYTES],
-        vec![b'b'; MAX_READ_BYTES],
-        b"tail".to_vec(),
-    ]
-    .concat();
     assert_outputs(&paths, [Some(&body), Some(&body)]);
 }
 
 #[test]
 fn no_store_uses_distinct_requests_and_alternates_the_two_writers() {
-    let root = tempfile::tempdir().unwrap();
-    let paths = paths(root.path());
-    let (server, review) = listener();
-    let (_session, file) = select_at(&server, review, 7, TOTAL, "v1");
-    let start = format!("0-{}", M - 1);
-    let middle = format!("{M}-{}", 2 * M - 1);
-    let end = format!("{}-{}", 2 * M, TOTAL - 1);
-    let a = reply(&start, TOTAL, &"a".repeat(MAX_READ_BYTES), "no-store");
-    let b = reply(&middle, TOTAL, &"b".repeat(MAX_READ_BYTES), "no-store");
-    let c = reply(&end, TOTAL, "tail", "no-store");
+    let (_root, paths, server, _session, file) = pair_fixture(TOTAL);
+    let ([start, middle, end], [a, b, c], body) = three_part_wires("no-store");
     let history = exchange_series(
         &server,
         &[
@@ -206,22 +223,13 @@ fn no_store_uses_distinct_requests_and_alternates_the_two_writers() {
             [TOTAL, TOTAL]
         ]
     );
-    let body = [
-        vec![b'a'; MAX_READ_BYTES],
-        vec![b'b'; MAX_READ_BYTES],
-        b"tail".to_vec(),
-    ]
-    .concat();
     assert_outputs(&paths, [Some(&body), Some(&body)]);
 }
 
 #[test]
 fn one_or_both_cancel_during_the_same_request_with_no_extra_approval_or_output() {
     for stop in [[true, false], [false, true], [true, true]] {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let (server, review) = listener();
-        let (_session, file) = select_at(&server, review, 7, 3, "v1");
+        let (_root, paths, server, _session, file) = pair_fixture(3);
         let pair = pair(3);
         let owners = pair.0.owners.clone();
         let wire = reply("0-2", 3, "abc", "no-cache");
@@ -261,11 +269,8 @@ fn one_or_both_cancel_during_the_same_request_with_no_extra_approval_or_output()
 #[test]
 fn two_paused_outputs_wait_for_independent_commands_no_retry_after_version_change() {
     for changed in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
         let size = M + 4;
-        let (server, review) = listener();
-        let (_session, file) = select_at(&server, review, 7, size, "v1");
+        let (_root, paths, server, _session, file) = pair_fixture(size);
         let mut pair = pair(size);
         pair.0.request(PairAction::Pause(0));
         pair.0.request(PairAction::Pause(1));

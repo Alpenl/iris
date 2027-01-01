@@ -75,26 +75,33 @@ impl AudioRequests {
     pub(super) fn failed(&mut self, id: LoadId) {
         self.keep(|cmd| cmd.id() != id);
     }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.keep(|_| false);
+    }
 }
 
 impl Player {
     pub fn adjust_volume(&self, points: i8) -> Action {
-        let levels = self.audio.levels(self.state());
+        let l = self.audio.levels(self.state());
         Action::Volume(
-            levels
-                .volume
+            l.volume
                 .saturating_add_signed(points)
-                .min(AudioLevels::limit(levels.volume_boost)),
+                .min(AudioLevels::limit(l.volume_boost)),
         )
     }
 
     pub fn toggle_mute(&self) -> Action {
-        let levels = self.audio.levels(self.state());
-        if levels.volume == 0 {
-            let restore = self.audio.last_nonzero.unwrap_or(50);
-            Action::Volume(restore.min(AudioLevels::limit(levels.volume_boost)))
+        let l = self.audio.levels(self.state());
+        if l.volume == 0 {
+            Action::Volume(
+                self.audio
+                    .last_nonzero
+                    .unwrap_or(50)
+                    .min(AudioLevels::limit(l.volume_boost)),
+            )
         } else {
-            Action::Mute(!levels.muted)
+            Action::Mute(!l.muted)
         }
     }
 
@@ -103,11 +110,12 @@ impl Player {
     }
 
     pub fn adjust_audio_delay(&self, milliseconds: i16) -> Action {
-        let base = self
-            .audio
-            .delay
-            .map_or(self.state().audio_delay_ms, |(_, ms)| ms);
-        Action::AudioDelayMs(base.saturating_add(milliseconds))
+        Action::AudioDelayMs(
+            self.audio
+                .delay
+                .map_or(self.state().audio_delay_ms, |(_, ms)| ms)
+                .saturating_add(milliseconds),
+        )
     }
 }
 

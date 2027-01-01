@@ -31,8 +31,6 @@ use std::{collections::BTreeSet, io::Cursor};
 use wasmtime::{Config, Engine, InstancePre, Linker, OptLevel};
 use zip::ZipArchive;
 
-/// Call tick from the existing timer, including while the guest is busy.
-/// Fuel is an independent upper bound if the timer stops.
 #[derive(Clone)]
 pub struct Ticker {
     engine: Engine,
@@ -58,8 +56,6 @@ enum Mode {
     Viewer,
 }
 
-/// At most one compiled image and control store. A preview never borrows
-/// mutable guest state from an earlier command or retains state afterwards.
 struct Active {
     worker: CancelToken,
     owner: Registration,
@@ -83,7 +79,6 @@ pub struct Executor {
 }
 
 impl Executor {
-    /// Cranelift emits Pulley bytecode. There is no native-code fallback.
     pub fn new() -> Result<Self, ErrorCode> {
         let mut config = Config::new();
         config
@@ -130,9 +125,6 @@ impl Executor {
         self.dispatch(package, trust, invocation, Mode::Control)
     }
 
-    /// Consume at most one bounded event on a previously activated control
-    /// store. Background worker only. No guest can be created or reactivated
-    /// by playback, and an event cannot authorize even a notification.
     pub fn deliver_playback(
         &mut self,
         package: &InstalledPackage,
@@ -174,8 +166,6 @@ impl Executor {
         result
     }
 
-    /// Explicit offline preview. Only notification commands can be shown.
-    /// No overlay, sidebar, status, persistence or service action is applied.
     pub fn preview_notifications(
         &mut self,
         package: &InstalledPackage,
@@ -185,8 +175,6 @@ impl Executor {
         self.dispatch(package, trust, invocation, Mode::PreviewNotifications)
     }
 
-    /// A fresh instance receives one Window/Command, with no media snapshot.
-    /// A successful response requests a host panel, never guest controls.
     pub(crate) fn open_panel(
         &mut self,
         package: &InstalledPackage,
@@ -264,8 +252,6 @@ impl Executor {
         } else {
             let wasm = entry(package)?;
             self.check(package, trust, job)?;
-            // Compilation is synchronous and cannot be interrupted by epochs.
-            // Recheck both tokens, absolute deadline and release before use.
             let code = guest::compile_with_linker(&self.linker, &self.timer.engine, &wasm)?;
             self.check(package, trust, job)?;
             self.active = Some(Active {
@@ -391,16 +377,14 @@ fn envelope(
     generation: Generation,
     event: HostEvent<()>,
 ) -> Result<Vec<u8>, ErrorCode> {
-    let message = HostEvent::Window {
+    let msg = HostEvent::Window {
         window: Id(window),
         generation,
         body: Box::new(event),
     };
-    bounded_json::encode(&message, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)
+    bounded_json::encode(&msg, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)
 }
 
-/// The installer has checked all archive paths, methods, CRCs and uniqueness.
-/// Reopen the same immutable bytes, never a path or plugin-supplied locator.
 fn entry(package: &InstalledPackage) -> Result<Vec<u8>, ErrorCode> {
     let mut archive = ZipArchive::new(Cursor::new(package.archive_bytes()))
         .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -414,9 +398,9 @@ fn entry(package: &InstalledPackage) -> Result<Vec<u8>, ErrorCode> {
 }
 
 pub(super) fn decode_reply_commands(bytes: &[u8]) -> Result<Option<Vec<HostCommand>>, ErrorCode> {
-    let reply: Reply<HostCommand> =
-        bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(|_| ErrorCode::InvalidArgument)?;
-    match reply {
+    match bounded_json::decode_exact::<Reply<HostCommand>>(bytes, MESSAGE_LIMIT)
+        .map_err(|_| ErrorCode::InvalidArgument)?
+    {
         Reply::Error { error } => {
             if error.message.len() > 1024 || ErrorCode::from_i32(error.code).is_none() {
                 return Err(ErrorCode::InvalidArgument);
@@ -435,7 +419,6 @@ fn response(
     command_id: Option<&str>,
 ) -> Result<(Vec<u8>, bool), ErrorCode> {
     let Some(commands) = decode_reply_commands(&bytes)? else {
-        // Preserve the wire error. Guest errors cannot claim transport failure.
         return Ok((bytes, false));
     };
     if commands.len() > COMMAND_LIMIT {
@@ -457,7 +440,7 @@ fn response(
             HostCommand::ShowToast { .. } | HostCommand::ShowOsd { .. }
                 if authority == Capability::Notifications =>
             {
-                notices.push(command)
+                notices.push(command);
             }
             HostCommand::SetOverlay { .. }
             | HostCommand::SetSidebar { .. }
@@ -474,7 +457,7 @@ fn response(
         return Err(ErrorCode::Unsupported);
     }
     bounded_json::encode(&Reply::Ok { ok: notices }, MESSAGE_LIMIT)
-        .map(|bytes| (bytes, false))
+        .map(|b| (b, false))
         .map_err(|_| ErrorCode::QuotaExceeded)
 }
 

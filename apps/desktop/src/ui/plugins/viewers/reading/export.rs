@@ -60,20 +60,27 @@ pub(in crate::ui::plugins::viewers) fn format_summary(
             "没有可导出的批注摘要。"
         });
     }
-    let mut out = String::new();
-    match format {
-        ExportFormat::Markdown => {
-            out.push_str(if english {
-                "# Reading Annotation Summary\n\n"
-            } else {
-                "# 阅读批注摘要\n\n"
-            });
-            for (idx, entry) in entries.iter().enumerate() {
-                let title = sanitize_single_line(&entry.title)?;
-                let locator = sanitize_single_line(&entry.locator)?;
-                let excerpt = sanitize_block(&entry.excerpt)?;
-                let note = sanitize_block(&entry.note)?;
-                out.push_str(&format!("## {}. {} ({})\n\n", idx + 1, title, locator));
+    let mut out = String::from(match (format, english) {
+        (ExportFormat::Markdown, true) => "# Reading Annotation Summary\n\n",
+        (ExportFormat::Markdown, false) => "# 阅读批注摘要\n\n",
+        (ExportFormat::PlainText, true) => {
+            "Reading Annotation Summary\n==========================\n\n"
+        }
+        (ExportFormat::PlainText, false) => "阅读批注摘要\n============\n\n",
+    });
+    let (ex_lbl, note_lbl) = if english {
+        ("Excerpt", "Note")
+    } else {
+        ("摘录", "批注")
+    };
+    for (idx, entry) in entries.iter().enumerate() {
+        let title = sanitize_single_line(&entry.title)?;
+        let locator = sanitize_single_line(&entry.locator)?;
+        let excerpt = sanitize_block(&entry.excerpt)?;
+        let note = sanitize_block(&entry.note)?;
+        match format {
+            ExportFormat::Markdown => {
+                out.push_str(&format!("## {}. {title} ({locator})\n\n", idx + 1));
                 for line in excerpt.lines() {
                     out.push_str("> ");
                     out.push_str(line);
@@ -83,34 +90,10 @@ pub(in crate::ui::plugins::viewers) fn format_summary(
                 out.push_str(&note);
                 out.push_str("\n\n");
             }
-        }
-        ExportFormat::PlainText => {
-            out.push_str(if english {
-                "Reading Annotation Summary\n==========================\n\n"
-            } else {
-                "阅读批注摘要\n============\n\n"
-            });
-            for (idx, entry) in entries.iter().enumerate() {
-                let title = sanitize_single_line(&entry.title)?;
-                let locator = sanitize_single_line(&entry.locator)?;
-                let excerpt = sanitize_block(&entry.excerpt)?;
-                let note = sanitize_block(&entry.note)?;
-                let (excerpt_lbl, note_lbl) = if english {
-                    ("Excerpt", "Note")
-                } else {
-                    ("摘录", "批注")
-                };
-                out.push_str(&format!(
-                    "[{}] {} ({})\n{}: {}\n{}: {}\n\n",
-                    idx + 1,
-                    title,
-                    locator,
-                    excerpt_lbl,
-                    excerpt,
-                    note_lbl,
-                    note
-                ));
-            }
+            ExportFormat::PlainText => out.push_str(&format!(
+                "[{}] {title} ({locator})\n{ex_lbl}: {excerpt}\n{note_lbl}: {note}\n\n",
+                idx + 1
+            )),
         }
     }
     if out.len() > MAX_SUMMARY_BYTES {

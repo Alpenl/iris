@@ -23,11 +23,13 @@ impl NotesView {
     }
 
     pub(super) fn read_digest(&mut self, media: MediaKey, cx: &mut Context<Self>) {
-        self.digest_task = Some(self.run_db(
+        let task = self.run_db(
             cx,
             move |db| store::digest(db, media),
             move |view, digest, cx| {
-                view.digest_task = None;
+                if view.digest_task.as_ref().is_some_and(|(k, _)| *k == media) {
+                    view.digest_task = None;
+                }
                 match digest {
                     Ok(digest) => {
                         view.digests.insert(media, digest);
@@ -47,7 +49,8 @@ impl NotesView {
                 view.pump(None, cx);
                 cx.notify();
             },
-        ));
+        );
+        self.digest_task = Some((media, task));
     }
 
     pub(super) fn pump(&mut self, made: Option<u64>, cx: &mut Context<Self>) {
@@ -96,8 +99,11 @@ impl NotesView {
             );
         };
         tab.closing = false;
+        let pts = Some(tab.reading.point_count(&digest));
         let editor = tab.editor.clone();
-        let Some(text) = piece.text(media, &digest, editor.read(cx).text(), english) else {
+        let Some(text) =
+            piece.text_with_points(media, &digest, pts, editor.read(cx).text(), english)
+        else {
             return self.warn_l("这段内容插不进来。", "This could not be inserted.", cx);
         };
         let fits = editor.update(cx, |e, cx| {

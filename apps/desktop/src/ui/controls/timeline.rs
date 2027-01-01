@@ -19,7 +19,7 @@ use gpui::{
 };
 use iris_plugin_host::highlights::{Highlights, Scene};
 use scrub::{Pointer, Range, Scale, Scrub};
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 const RAIL_CENTER_Y: f32 = TIMELINE_HIT_H * 0.5;
 const LIVE_MIN_W: f32 = 64.;
@@ -45,6 +45,8 @@ pub(in crate::ui) struct Timeline {
     tip: scrub::Placement,
     notes: notes::Notes,
     info: Option<Arc<iris_media::TimelineInfo>>,
+    curve_cache: RefCell<Option<rail::CachedCurve>>,
+    moments_cache: RefCell<Rc<[Duration]>>,
     _listeners: [Subscription; 3],
 }
 
@@ -71,6 +73,8 @@ impl Timeline {
             tip: Default::default(),
             notes: Default::default(),
             info: None,
+            curve_cache: RefCell::new(None),
+            moments_cache: RefCell::new(Rc::from([])),
             _listeners: [blur, activation, resize],
         }
     }
@@ -81,6 +85,8 @@ impl Timeline {
         self.frame = None;
         self.notes = Default::default();
         self.info = None;
+        *self.curve_cache.borrow_mut() = None;
+        *self.moments_cache.borrow_mut() = Rc::from([]);
     }
 
     pub(super) fn pressing(&self) -> bool {

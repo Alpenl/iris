@@ -75,11 +75,11 @@ pub fn zeroize_string(value: &mut String) {
 /// Parses a canonical base-10 `u64` (non-empty ASCII digits, no `+`, no leading zeros except `"0"`).
 #[inline]
 pub fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    s.parse().ok()
+    (!s.is_empty()
+        && (s.len() == 1 || !s.starts_with('0'))
+        && s.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| s.parse().ok())
+    .flatten()
 }
 
 /// Encodes `bytes` as lowercase hexadecimal in a single allocation.
@@ -158,14 +158,9 @@ impl MatchMode {
                     return false;
                 }
             }
-            Self::Unicode => {
-                if haystack.is_ascii() {
-                    return false;
-                }
-                if haystack.contains(lower) {
-                    return true;
-                }
-            }
+            Self::Unicode if haystack.is_ascii() => return false,
+            Self::Unicode if haystack.contains(lower) => return true,
+            Self::Unicode => {}
         }
         fold_unicode_into(haystack, scratch);
         scratch.contains(lower)
@@ -226,10 +221,9 @@ impl CaseInsensitiveNeedle {
             MatchMode::Ascii { check_unicode } if MatchMode::ascii_only(check_unicode, text) => {
                 let (mut ranges, bytes, needle, mut pos) =
                     (Vec::new(), text.as_bytes(), self.lower.as_bytes(), 0);
-                while let Some(delta) = find_ascii_ignore_case_raw(&bytes[pos..], needle) {
-                    let start = pos + delta;
-                    pos = start + needle.len();
-                    ranges.push(start..pos);
+                while let Some(d) = find_ascii_ignore_case_raw(&bytes[pos..], needle) {
+                    pos += d + needle.len();
+                    ranges.push(pos - needle.len()..pos);
                 }
                 return ranges;
             }
@@ -283,7 +277,7 @@ fn normalize_final_sigma(lower: &str) -> Option<String> {
 // A failed comparison selects the next byte to look for: this skips repeated
 // prefixes without allocating a lowercased copy, even with uncased UTF-8 bytes.
 #[inline]
-fn find_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+pub(crate) fn find_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let nlen = needle_lower.len();
     let last = haystack.len().checked_sub(nlen)?;
     let (mut start, Some(mut anchor)) = (0, nlen.checked_sub(1)) else {
@@ -405,60 +399,25 @@ mod tests {
 
     #[test]
     fn unicode_and_mixed_cjk_ascii_parity_matches_std_to_lowercase() {
-        let haystacks = [
-            "Hello World",
-            "电影_Episode_01.mkv",
-            "发布_İ_300K",
-            "xabbababABA",
-            "📷_A",
-            "İstanbul",
-            "300\u{212A} Kelvin",
-            "ΜΈΓΑΣ ΣΙΓΜΑ",
-            "ǅep",
-            "Straße",
-            "STRAẞE",
-        ];
-        let queries = [
-            "",
-            "hello",
-            "EPISODE",
-            "电影_epi",
-            "发布_i",
-            "300k",
-            "_300k",
-            "ababa",
-            "📷_a",
-            "电影",
-            "i",
-            "k",
-            "i\u{0307}",
-            "ς",
-            "σ",
-            "ǆ",
-            "ß",
-            "missing",
-        ];
+        const HAYS: &str = "Hello World|电影_Episode_01.mkv|发布_İ_300K|xabbababABA|📷_A|İstanbul|300\u{212A} Kelvin|ΜΈΓΑΣ ΣΙΓΜΑ|ǅep|Straße|STRAẞE";
+        const QS: &str = "|hello|EPISODE|电影_epi|发布_i|300k|_300k|ababa|📷_a|电影|i|k|i\u{0307}|ς|σ|ǆ|ß|missing";
         let mut scratch = String::new();
-        for hay in haystacks {
+        for hay in HAYS.split('|') {
             let lowered_hay = hay.to_lowercase();
-            for q in queries {
+            for q in QS.split('|') {
                 let lower_q = q.to_lowercase();
                 let expected = lowered_hay.contains(&lower_q);
                 let needle = CaseInsensitiveNeedle::new(q);
-                assert_eq!(
-                    needle.matches(hay),
-                    expected,
-                    "needle.matches mismatch for hay={hay:?} q={q:?}"
-                );
+                assert_eq!(needle.matches(hay), expected, "hay={hay:?} q={q:?}");
                 assert_eq!(
                     needle.matches_with_scratch(hay, &mut scratch),
                     expected,
-                    "needle mismatch for hay={hay:?} q={q:?}"
+                    "hay={hay:?} q={q:?}"
                 );
                 assert_eq!(
                     contains_lowercased_needle(hay, &lower_q),
                     expected,
-                    "direct mismatch for hay={hay:?} q={q:?}"
+                    "hay={hay:?} q={q:?}"
                 );
             }
         }

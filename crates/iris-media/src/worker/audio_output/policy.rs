@@ -1,6 +1,6 @@
 use super::devices::usable_driver;
 use iris_core::audio_output::{
-    Channels, Downmix, Encoding, MixLevel, OutputFormat, OutputPolicy, Passthrough,
+    Channels, Downmix, Encoding, OutputFormat, OutputPolicy, Passthrough,
 };
 use iris_mpv::{Format, Value};
 
@@ -69,17 +69,18 @@ impl Field {
 
 fn matrix(mix: Downmix) -> String {
     let mut parts = Vec::with_capacity(3);
-    let mut add = |key: &str, db: MixLevel| {
+    for (key, db) in [
+        ("center_mix_level", mix.center),
+        ("surround_mix_level", mix.surround),
+    ] {
         if db.tenths() != 0 {
             let level =
                 std::f64::consts::FRAC_1_SQRT_2 * 10_f64.powf(f64::from(db.tenths()) / 200.);
             parts.push(format!("{key}={level:.4}"));
         }
-    };
-    add("center_mix_level", mix.center);
-    add("surround_mix_level", mix.surround);
+    }
     if mix.lfe {
-        parts.push("lfe_mix_level=0.7071".to_owned());
+        parts.push("lfe_mix_level=0.7071".into());
     }
     parts.join(",")
 }
@@ -96,11 +97,11 @@ impl Route {
                 Channels::Surround71 => "7.1",
             }
             .into(),
-            Field::Normalize => if self.policy.downmix.normalize {
+            Field::Normalize => (if self.policy.downmix.normalize {
                 "yes"
             } else {
                 "no"
-            }
+            })
             .into(),
             Field::Mix => matrix(self.policy.downmix),
             Field::Spdif => match self.policy.passthrough {
@@ -125,11 +126,11 @@ impl Route {
         if actual.len() != expected.len() {
             return false;
         }
-        let mut actual = actual.split(',').collect::<Vec<_>>();
-        let mut expected = expected.split(',').collect::<Vec<_>>();
-        actual.sort_unstable();
-        expected.sort_unstable();
-        actual == expected
+        let (mut a, mut b): (Vec<_>, Vec<_>) =
+            (actual.split(',').collect(), expected.split(',').collect());
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
     }
 
     pub(super) fn accepts(&self, format: OutputFormat) -> bool {
@@ -144,18 +145,20 @@ impl Route {
     }
 }
 
-fn layout(text: &str) -> Option<u8> {
-    match text {
-        "mono" | "1.0" => Some(1),
-        "stereo" | "2.0" => Some(2),
-        "2.1" | "3.0" | "3.0(back)" => Some(3),
-        "quad" | "quad(side)" | "4.0" | "3.1" => Some(4),
-        "4.1" | "5.0" | "5.0(side)" => Some(5),
-        "5.1" | "5.1(side)" | "6.0" | "6.0(front)" => Some(6),
-        "6.1" | "6.1(back)" | "6.1(front)" | "7.0" => Some(7),
-        "7.1" | "7.1(wide)" | "7.1(wide-side)" | "octagonal" => Some(8),
-        _ => None,
-    }
+fn layout(text: &str) -> Option<(u8, Option<Channels>)> {
+    Some(match text {
+        "mono" | "1.0" => (1, Some(Channels::Mono)),
+        "stereo" | "2.0" => (2, Some(Channels::Stereo)),
+        "2.1" | "3.0" | "3.0(back)" => (3, None),
+        "quad" | "quad(side)" | "4.0" | "3.1" => (4, None),
+        "4.1" | "5.0" | "5.0(side)" => (5, None),
+        "5.1" | "5.1(side)" => (6, Some(Channels::Surround51)),
+        "6.0" | "6.0(front)" => (6, None),
+        "6.1" | "6.1(back)" | "6.1(front)" | "7.0" => (7, None),
+        "7.1" | "7.1(wide)" | "7.1(wide-side)" => (8, Some(Channels::Surround71)),
+        "octagonal" => (8, None),
+        _ => return None,
+    })
 }
 
 fn encoding(text: &str) -> Option<Encoding> {
@@ -184,28 +187,22 @@ pub(super) struct Signal {
 impl Signal {
     pub(super) fn update(&mut self, name: &str, value: &Value) {
         let text = match value {
-            Value::Str(value) if value.len() <= 4096 => value.as_str(),
+            Value::Str(v) if v.len() <= 4096 => v.as_str(),
             _ => "",
         };
         match name {
             "audio-device" => self.device = (!text.is_empty()).then(|| text.to_owned()),
             "current-ao" => self.driver = usable_driver(text).then(|| text.to_owned()),
-            "audio-out-params/channels" => {
-                self.channels = layout(text);
-                self.layout = match text {
-                    "mono" | "1.0" => Some(Channels::Mono),
-                    "stereo" | "2.0" => Some(Channels::Stereo),
-                    "5.1" | "5.1(side)" => Some(Channels::Surround51),
-                    "7.1" | "7.1(wide)" | "7.1(wide-side)" => Some(Channels::Surround71),
-                    _ => None,
-                };
-            }
+            "audio-out-params/channels" => match layout(text) {
+                Some((ch, lay)) => (self.channels, self.layout) = (Some(ch), lay),
+                None => (self.channels, self.layout) = (None, None),
+            },
             "audio-out-params/format" => self.encoding = encoding(text),
             "audio-out-params/samplerate" => {
                 self.sample_rate = match value {
                     Value::Int(n) if *n > 0 => u32::try_from(*n).ok(),
                     _ => None,
-                }
+                };
             }
             _ => {}
         }
@@ -219,10 +216,7 @@ impl Signal {
     }
 
     pub(super) fn actual(&self, route: &Route) -> Option<OutputFormat> {
-        if !self.driver_matches(route) {
-            return None;
-        }
-        Some(OutputFormat {
+        self.driver_matches(route).then_some(OutputFormat {
             channels: self.channels?,
             layout: self.layout,
             sample_rate: self.sample_rate?,

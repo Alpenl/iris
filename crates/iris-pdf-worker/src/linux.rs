@@ -2,8 +2,8 @@
 //! `PR_SET_NO_NEW_PRIVS`, seccomp-bpf, and `setrlimit` BEFORE emitting READY
 //! or reading any untrusted PDF bytes.
 use crate::protocol::{
-    FAILED, Frame, MAX_CHUNK, MAX_INPUT_BYTES, MAX_PAGES, PAGE_NUMBER, PASSWORD, SIZE,
-    scaled_dimensions, verify_sandbox_denials,
+    FAILED, Frame, MAX_CHUNK, MAX_INPUT_BYTES, PASSWORD, SIZE, bgra_stride_and_len,
+    check_page_bounds, scaled_dimensions, verify_sandbox_denials,
 };
 use std::{
     ffi::{CStr, c_char, c_double, c_int, c_void},
@@ -341,18 +341,12 @@ impl Backend {
     unsafe fn render_document(&self, doc: *mut c_void, number: u32) -> Result<Frame, u8> {
         // SAFETY: `doc` is a valid non-null PopplerDocument owned by the caller.
         unsafe {
-            let count = (self.syms.poppler_get_n_pages)(doc);
-            if !(1..=MAX_PAGES as c_int).contains(&count) {
-                return Err(SIZE);
-            }
-            if number as c_int > count {
-                return Err(PAGE_NUMBER);
-            }
+            let count = check_page_bounds(i64::from((self.syms.poppler_get_n_pages)(doc)), number)?;
             let page = (self.syms.poppler_get_page)(doc, (number - 1) as c_int);
             if page.is_null() {
                 return Err(FAILED);
             }
-            let rendered = self.render_page(page, count as u32);
+            let rendered = self.render_page(page, count);
             (self.syms.g_object_unref)(page);
             rendered
         }
@@ -365,8 +359,7 @@ impl Backend {
             let (mut w, mut h): (c_double, c_double) = (0.0, 0.0);
             (self.syms.poppler_page_get_size)(page, &mut w, &mut h);
             let (width, height) = scaled_dimensions(w, h).ok_or(FAILED)?;
-            let stride = (width as usize).checked_mul(4).ok_or(FAILED)?;
-            let len = stride.checked_mul(height as usize).ok_or(FAILED)?;
+            let (stride, len) = bgra_stride_and_len(width, height)?;
             // Zero-init avoids double-filling 16 MiB before Cairo paints opaque white.
             let mut bgra = vec![0u8; len];
             let surface = (self.syms.cairo_surface_for_data)(

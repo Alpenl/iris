@@ -329,41 +329,15 @@ fn execute(
             }
             imported(plan.confirm(&profile).map_err(import_error)?)
         }
-        Action::Favorites => {
-            return media::migrate(
-                &folder,
-                &profile,
-                Selection::Favorites,
-                request.explain,
-                approve,
-            );
-        }
-        Action::Annotations => {
-            return media::migrate(
-                &folder,
-                &profile,
-                Selection::Annotations,
-                request.explain,
-                approve,
-            );
-        }
-        Action::FolderSkips => {
-            return media::migrate(
-                &folder,
-                &profile,
-                Selection::FolderSkips,
-                request.explain,
-                approve,
-            );
-        }
-        Action::Queue => {
-            return media::migrate(
-                &folder,
-                &profile,
-                Selection::Queue,
-                request.explain,
-                approve,
-            );
+        Action::Favorites | Action::Annotations | Action::FolderSkips | Action::Queue => {
+            let selection = match request.action {
+                Action::Favorites => Selection::Favorites,
+                Action::Annotations => Selection::Annotations,
+                Action::FolderSkips => Selection::FolderSkips,
+                Action::Queue => Selection::Queue,
+                _ => unreachable!(),
+            };
+            return media::migrate(&folder, &profile, selection, request.explain, approve);
         }
         Action::Note(stem) => {
             let mut db = Database::open_current(&profile).map_err(database_error)?;

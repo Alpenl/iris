@@ -117,6 +117,37 @@ pub(super) struct Collection {
     mount: Mount,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CollectionAnchor {
+    key: MediaKey,
+    inset: f32,
+}
+
+fn capture_collection_anchor(
+    records: &[Record],
+    visible: &[usize],
+    top: f32,
+) -> Option<CollectionAnchor> {
+    let top = if top.is_finite() { top.max(0.) } else { 0. };
+    let index = ((top / ROW_HEIGHT) as usize).min(visible.len().checked_sub(1)?);
+    let key = records.get(*visible.get(index)?)?.target.key;
+    Some(CollectionAnchor {
+        key,
+        inset: (top - index as f32 * ROW_HEIGHT).clamp(0., ROW_HEIGHT - 1.),
+    })
+}
+
+fn resolve_collection_anchor(
+    records: &[Record],
+    visible: &[usize],
+    anchor: CollectionAnchor,
+) -> Option<f32> {
+    let index = visible
+        .iter()
+        .position(|&i| records[i].target.key == anchor.key)?;
+    Some(index as f32 * ROW_HEIGHT + anchor.inset)
+}
+
 impl Collection {
     fn new(owner: Owner, cx: &Context<Desktop>) -> Self {
         Self {
@@ -201,7 +232,17 @@ impl Collection {
             .collect();
     }
 
-    fn project(&mut self, selected: Option<MediaKey>, cx: &Context<Desktop>) {
+    fn scroll_anchor(&self) -> Option<CollectionAnchor> {
+        let top = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        capture_collection_anchor(&self.records, &self.visible, top)
+    }
+
+    fn project(
+        &mut self,
+        selected: Option<MediaKey>,
+        anchor: Option<CollectionAnchor>,
+        cx: &Context<Desktop>,
+    ) {
         self.visible = self
             .records
             .iter()
@@ -226,7 +267,17 @@ impl Collection {
         self.mount = Mount::default();
         self.scroll = UniformListScrollHandle::new();
         self.controls(cx);
-        self.reveal();
+        if let Some(top) =
+            anchor.and_then(|saved| resolve_collection_anchor(&self.records, &self.visible, saved))
+        {
+            self.scroll
+                .0
+                .borrow_mut()
+                .base_handle
+                .set_offset(point(px(0.), px(-top)));
+        } else {
+            self.reveal();
+        }
     }
 }
 
@@ -296,55 +347,52 @@ impl Desktop {
         let selected = view.selected().map(|r| r.target.key);
         match action {
             Back if view.decision.is_some() || view.pending.is_some() => {
+                let anchor = view.scroll_anchor();
                 view.pending = None;
                 view.decision = None;
                 view.status = Some((
                     "已取消，请刷新核对当前状态",
                     "Cancelled. Refresh to check the current status.",
                 ));
-                view.project(selected, cx);
+                view.project(selected, anchor, cx);
                 window.focus(view.active(), cx);
                 cx.notify();
             }
             Back => self.close_collection(window, cx),
             Refresh => self.collection_submit(Work::Refresh, Update::Refresh, selected, window, cx),
-            Filter => {
-                view.scope = view.scope.next();
+            Filter | BookmarksFilter => {
+                if action == Filter {
+                    view.scope = view.scope.next();
+                } else {
+                    view.bookmarks_only = !view.bookmarks_only;
+                }
                 view.status = None;
                 view.cursor = 0;
-                view.project(selected, cx);
+                view.project(selected, None, cx);
                 window.focus(view.active(), cx);
                 cx.notify();
             }
-            BookmarksFilter => {
-                view.bookmarks_only = !view.bookmarks_only;
-                view.status = None;
-                view.cursor = 0;
-                view.project(selected, cx);
-                window.focus(view.active(), cx);
-                cx.notify();
-            }
-            Favorite | Unfavorite => {
+            Favorite | Unfavorite | Bookmark | Unbookmark => {
                 let Some(row) = view.selected() else {
                     return;
                 };
-                let desired = action == Favorite;
-                if row.favorite == desired {
+                let is_fav = matches!(action, Favorite | Unfavorite);
+                let desired = matches!(action, Favorite | Bookmark);
+                if (if is_fav { row.favorite } else { row.bookmarked }) == desired {
                     return;
                 }
-                let work = Work::Favorite(row.target, desired);
-                self.collection_submit(work, Update::Favorite(desired), selected, window, cx);
-            }
-            Bookmark | Unbookmark => {
-                let Some(row) = view.selected() else {
-                    return;
+                let (work, upd) = if is_fav {
+                    (
+                        Work::Favorite(row.target, desired),
+                        Update::Favorite(desired),
+                    )
+                } else {
+                    (
+                        Work::Bookmark(row.target, desired),
+                        Update::Bookmark(desired),
+                    )
                 };
-                let desired = action == Bookmark;
-                if row.bookmarked == desired {
-                    return;
-                }
-                let work = Work::Bookmark(row.target, desired);
-                self.collection_submit(work, Update::Bookmark(desired), selected, window, cx);
+                self.collection_submit(work, upd, selected, window, cx);
             }
             Offline => {
                 let Some(row) = view.selected().filter(|r| r.available) else {
@@ -404,6 +452,7 @@ impl Desktop {
         };
         // A stored path is never used to play a favorite. Only the currently
         // authorized directory may supply its source occurrence and slot.
+        let items = self.inputs.gallery_batch().items();
         let selected = self
             .inputs
             .gallery_source()
@@ -411,9 +460,11 @@ impl Desktop {
             .and_then(|browser| {
                 (0..browser.len()).find_map(|index| {
                     let row = browser.row(index)?;
+                    if row.media() != record.target.key {
+                        return None;
+                    }
                     let slot = index + 1;
-                    let path = self.inputs.gallery_batch().items().get(slot)?.path()?;
-                    (row.media() == record.target.key && path == record.path).then_some((slot, row))
+                    (items.get(slot)?.path()? == record.path).then_some((slot, row))
                 })
             });
         if let Some((slot, row)) = selected {
@@ -589,6 +640,11 @@ impl Desktop {
             return;
         }
         let was_focused = focus && view.focused(window);
+        let preserve_scroll = matches!(
+            pending.update,
+            Update::Refresh | Update::Favorite(_) | Update::Bookmark(_)
+        );
+        let anchor = preserve_scroll.then(|| view.scroll_anchor()).flatten();
         view.status = match outcome {
             Err(relink::Error::Busy) => Some((
                 "无法读写资料库，请刷新重试",
@@ -652,7 +708,7 @@ impl Desktop {
                 }
             }
         };
-        view.project(pending.selected, cx);
+        view.project(pending.selected, anchor, cx);
         if was_focused {
             window.focus(view.active(), cx);
         }

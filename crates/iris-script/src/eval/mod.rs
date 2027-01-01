@@ -11,13 +11,14 @@ use crate::{
         VarDeclarator, VarKind, collect_pat_names,
     },
     error::{CallbackId, ScriptError, SourceSpan},
-    heap::Heap,
+    heap::{Heap, VALUE_SLOT_BYTES},
     limits::Limits,
     types::{HostBridge, PanelOutput, ViewerOutput},
     validate::{is_forbidden_global, is_forbidden_property},
     value::{
-        ArrayOp, BuiltinNamespace, Closure, ClosureId, EnvId, JsObject, MathOp, NativeFn, NumberOp,
-        ObjectOp, RegexOp, StringOp, UiKind, Value, format_js_number, to_int32, to_uint32,
+        ArrId, ArrayOp, BuiltinNamespace, Closure, ClosureId, EnvId, JsObject, MathOp, NativeFn,
+        NumberOp, ObjectOp, RegexOp, StringOp, UiKind, Value, format_js_number, to_int32,
+        to_uint32,
     },
 };
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
@@ -86,6 +87,18 @@ impl CallArgsBuf {
             Self::Heap(vec) => vec.as_slice(),
         }
     }
+}
+
+fn format_primitive_str(val: &Value) -> Option<String> {
+    Some(match val {
+        Value::Undefined => "undefined".into(),
+        Value::Null => "null".into(),
+        Value::Bool(true) => "true".into(),
+        Value::Bool(false) => "false".into(),
+        Value::Number(n) => format_js_number(*n),
+        Value::String(s) => s.to_string(),
+        _ => return None,
+    })
 }
 
 pub(crate) struct Vm {
@@ -193,9 +206,10 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
         self.ensure_open()?;
-        let Some(&closure_id) = self.callbacks.get(&id) else {
-            return Err(ScriptError::UnknownCallback { id });
-        };
+        let &closure_id = self
+            .callbacks
+            .get(&id)
+            .ok_or(ScriptError::UnknownCallback { id })?;
         self.reset_invocation_budget(host)?;
         let res = self.call_closure(closure_id, Value::Undefined, &[], None, host);
         self.gc();
@@ -269,6 +283,7 @@ impl Vm {
             .map_err(|e| ScriptError::from_host(e, self.limits.timeout))
     }
 
+    #[inline]
     pub(super) fn step_parts(
         steps: &mut u64,
         limits: &Limits,
@@ -293,6 +308,7 @@ impl Vm {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn step(&mut self, host: &dyn HostBridge) -> Result<(), ScriptError> {
         Self::step_parts(&mut self.steps, &self.limits, self.started, host)
     }
@@ -311,17 +327,16 @@ impl Vm {
         if self.closed {
             return;
         }
-        let root_envs = [self.global_env, self.module_env];
-        let mut root_values: Vec<Value> = self.exports.values().cloned().collect();
-        for &cid in self.callbacks.values() {
-            root_values.push(Value::Closure(cid));
-        }
-        self.heap.collect_garbage(&root_envs, &root_values);
+        let mut root_values = Vec::with_capacity(self.exports.len() + self.callbacks.len());
+        root_values.extend(self.exports.values().cloned());
+        root_values.extend(self.callbacks.values().copied().map(Value::Closure));
+        self.heap
+            .collect_garbage(&[self.global_env, self.module_env], &root_values);
     }
 
     fn install_globals(&mut self) -> Result<(), ScriptError> {
         use NativeFn::*;
-        let bindings: [(&str, Value); 23] = [
+        for (name, val) in [
             ("undefined", Value::Undefined),
             ("NaN", Value::Number(f64::NAN)),
             ("Infinity", Value::Number(f64::INFINITY)),
@@ -345,8 +360,7 @@ impl Vm {
             ("decodeURIComponent", Value::Native(DecodeUriComponent)),
             ("Math", Value::Namespace(BuiltinNamespace::Math)),
             ("JSON", Value::Namespace(BuiltinNamespace::Json)),
-        ];
-        for (name, val) in bindings {
+        ] {
             self.heap
                 .env_define(self.global_env, Arc::from(name), val, false)?;
         }
@@ -368,7 +382,7 @@ impl Vm {
 
     fn hoist_vars(&mut self, names: &[Arc<str>], env: EnvId) -> Result<(), ScriptError> {
         for name in names {
-            if !self.heap.env_contains_own(env, name) {
+            if !self.heap.env_contains_own_arc(env, name) {
                 self.heap
                     .env_define(env, name.clone(), Value::Undefined, true)?;
             }
@@ -381,15 +395,18 @@ impl Vm {
         program: &Program,
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
-        // Hoist var declarations first, then top-level functions (functions win over var).
         self.hoist_vars(&program.hoisted_vars, self.module_env)?;
         for item in &program.body {
-            if let ModuleItem::Stmt(stmt) = item
-                && let Stmt::Fn(func) = stmt.as_ref()
-            {
-                self.define_fn_closure(func, self.module_env)?;
-            } else if let ModuleItem::ExportDecl(ExportDecl::Fn(func)) = item {
-                self.define_fn_closure(func, self.module_env)?;
+            match item {
+                ModuleItem::Stmt(stmt) => {
+                    if let Stmt::Fn(func) = stmt.as_ref() {
+                        self.define_fn_closure(func, self.module_env)?;
+                    }
+                }
+                ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
+                    self.define_fn_closure(func, self.module_env)?
+                }
+                _ => {}
             }
         }
 
@@ -408,7 +425,7 @@ impl Vm {
                 }
                 ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
                     if let Some(name) = &func.name
-                        && let Some(val) = self.heap.env_get(self.module_env, name)
+                        && let Some(val) = self.heap.env_get_arc(self.module_env, name)
                     {
                         self.exports.insert(name.to_string(), val);
                     }
@@ -420,7 +437,7 @@ impl Vm {
                         collect_pat_names(&decl.pattern, &mut names);
                     }
                     for name in names {
-                        if let Some(val) = self.heap.env_get(self.module_env, &name) {
+                        if let Some(val) = self.heap.env_get_arc(self.module_env, &name) {
                             self.exports.insert(name.to_string(), val);
                         }
                     }
@@ -443,14 +460,14 @@ impl Vm {
                     self.exports.insert("default".into(), val);
                 }
                 ModuleItem::ExportNamed(specs) => {
-                    pending_named_exports.extend(specs.iter().cloned());
+                    pending_named_exports.extend(specs.iter().cloned())
                 }
             }
         }
         for spec in pending_named_exports {
             let val = self
                 .heap
-                .env_get(self.module_env, &spec.local)
+                .env_get_arc(self.module_env, &spec.local)
                 .ok_or_else(|| {
                     ScriptError::runtime(
                         format!("exported binding `{}` is not defined", spec.local),
@@ -458,15 +475,6 @@ impl Vm {
                     )
                 })?;
             self.exports.insert(spec.exported.to_string(), val);
-        }
-        Ok(())
-    }
-
-    fn hoist_block_stmts(&mut self, stmts: &[Stmt], env: EnvId) -> Result<(), ScriptError> {
-        for stmt in stmts {
-            if let Stmt::Fn(func) = stmt {
-                self.define_fn_closure(func, env)?;
-            }
         }
         Ok(())
     }
@@ -495,7 +503,11 @@ impl Vm {
         if stmts.is_empty() {
             return Ok(Flow::Normal(Value::Undefined));
         }
-        self.hoist_block_stmts(stmts, frame.env)?;
+        for stmt in stmts {
+            if let Stmt::Fn(func) = stmt {
+                self.define_fn_closure(func, frame.env)?;
+            }
+        }
         let mut last = Value::Undefined;
         for stmt in stmts {
             match self.eval_stmt(stmt, frame, host)? {
@@ -544,9 +556,9 @@ impl Vm {
             })),
             Stmt::Throw(expr) => {
                 let val = self.eval_expr(expr, frame, host)?;
-                let msg = self.value_to_string(&val, host)?;
+                let message = self.value_to_string(&val, host)?;
                 self.pending_throw = Some(val);
-                Err(ScriptError::Thrown { message: msg })
+                Err(ScriptError::Thrown { message })
             }
             Stmt::Try(tr) => {
                 let mut outcome = self.eval_lexical_stmts(&tr.block, frame, host);
@@ -601,7 +613,7 @@ impl Vm {
                 }
                 outcome
             }
-            Stmt::Labeled { label, body, .. } => match body.as_ref() {
+            Stmt::Labeled { label, body } => match body.as_ref() {
                 Stmt::While { .. }
                 | Stmt::DoWhile { .. }
                 | Stmt::For(_)
@@ -630,7 +642,7 @@ impl Vm {
                         break;
                     }
                     match classify_loop_flow(self.eval_stmt(body, frame, host)?, label) {
-                        LoopFlow::Continue => continue,
+                        LoopFlow::Continue => {}
                         LoopFlow::Break => break,
                         LoopFlow::Return(other) => return Ok(other),
                     }
@@ -654,8 +666,24 @@ impl Vm {
             Stmt::For(f) => self.eval_for(f, label, frame, host),
             Stmt::ForOf(fe) => {
                 let iterable = self.eval_expr(&fe.right, frame, host)?;
+                let need_env =
+                    matches!(fe.left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
+                        || stmt_needs_lexical_env(&fe.body);
+                if let Value::Array(aid) = iterable {
+                    let mut idx = 0usize;
+                    while idx < self.heap.arr(aid).len() {
+                        let item = self.heap.arr(aid)[idx].clone();
+                        idx += 1;
+                        if let Some(flow) = self.run_for_each_body(
+                            &fe.left, item, &fe.body, need_env, label, frame, host,
+                        )? {
+                            return Ok(flow);
+                        }
+                    }
+                    return Ok(Flow::Normal(Value::Undefined));
+                }
                 let items = self.value_to_iterable(&iterable, Some(fe.span), host)?;
-                self.eval_for_each_items(&fe.left, items, &fe.body, label, frame, host)
+                self.eval_for_each_items(&fe.left, items, &fe.body, need_env, label, frame, host)
             }
             Stmt::ForIn(fe) => {
                 let target = self.eval_expr(&fe.right, frame, host)?;
@@ -666,9 +694,12 @@ impl Vm {
                 let mut items = Vec::with_capacity(entries.len());
                 for (k, _) in entries {
                     self.step(host)?;
-                    items.push(Value::String(self.heap.alloc_arc_str(k)?));
+                    items.push(Value::String(self.heap.alloc_arc_str(&k)?));
                 }
-                self.eval_for_each_items(&fe.left, items, &fe.body, label, frame, host)
+                let need_env =
+                    matches!(fe.left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
+                        || stmt_needs_lexical_env(&fe.body);
+                self.eval_for_each_items(&fe.left, items, &fe.body, need_env, label, frame, host)
             }
             _ => unreachable!(),
         }
@@ -689,8 +720,7 @@ impl Vm {
         };
         let sframe = frame.with_env(switch_env);
         let res = (|| {
-            let mut matched = None;
-            let mut default_idx = None;
+            let (mut matched, mut default_idx) = (None, None);
             for (i, case) in sw.cases.iter().enumerate() {
                 if let Some(test) = &case.test {
                     if disc.strict_eq(&self.eval_expr(test, sframe, host)?) {
@@ -725,32 +755,32 @@ impl Vm {
         frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let body_has_lexical_decls = stmt_needs_lexical_env(&f.body);
         let need_loop_env = matches!(f.init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)))
-            || body_has_lexical_decls;
+            || matches!(
+                f.body.as_ref(),
+                Stmt::Var(VarKind::Let | VarKind::Const, _) | Stmt::Fn(_)
+            );
         let mut cur = if need_loop_env {
             frame.with_env(self.heap.alloc_env(Some(frame.env), false)?)
         } else {
             frame
         };
         let res = (|| {
-            let mut per_iter_names = Vec::new();
-            let mut per_iter_mutable = true;
-            if let Some(init) = &f.init {
-                match init {
-                    ForInit::Var(kind, decls) => {
-                        self.eval_var_decls(*kind, decls, cur, host)?;
-                        if matches!(kind, VarKind::Let | VarKind::Const) {
-                            per_iter_mutable = *kind == VarKind::Let;
-                            for d in decls {
-                                collect_pat_names(&d.pattern, &mut per_iter_names);
-                            }
+            let (mut per_iter_names, mut per_iter_mutable) = (Vec::new(), true);
+            match &f.init {
+                Some(ForInit::Var(kind, decls)) => {
+                    self.eval_var_decls(*kind, decls, cur, host)?;
+                    if matches!(kind, VarKind::Let | VarKind::Const) {
+                        per_iter_mutable = *kind == VarKind::Let;
+                        for d in decls {
+                            collect_pat_names(&d.pattern, &mut per_iter_names);
                         }
                     }
-                    ForInit::Expr(e) => {
-                        self.eval_expr(e, cur, host)?;
-                    }
                 }
+                Some(ForInit::Expr(e)) => {
+                    self.eval_expr(e, cur, host)?;
+                }
+                None => {}
             }
             loop {
                 self.step(host)?;
@@ -764,12 +794,13 @@ impl Vm {
                     LoopFlow::Break => break,
                     LoopFlow::Return(other) => return Ok(other),
                 }
-                if !per_iter_names.is_empty()
-                    && (body_has_lexical_decls || self.heap.env_is_escaped(cur.env))
-                {
+                if !per_iter_names.is_empty() && self.heap.env_is_escaped(cur.env) {
                     let next_env = self.heap.alloc_env(Some(frame.env), false)?;
                     for name in &per_iter_names {
-                        let val = self.heap.env_get(cur.env, name).unwrap_or(Value::Undefined);
+                        let val = self
+                            .heap
+                            .env_get_arc(cur.env, name)
+                            .unwrap_or(Value::Undefined);
                         if let Err(err) =
                             self.heap
                                 .env_define(next_env, name.clone(), val, per_iter_mutable)
@@ -793,51 +824,61 @@ impl Vm {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_for_each_items(
         &mut self,
         left: &ForEachLeft,
         items: Vec<Value>,
         body: &Stmt,
+        need_env: bool,
         label: Option<&str>,
         frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let need_iter_env = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
-            || stmt_needs_lexical_env(body);
         for item in items {
-            self.step(host)?;
-            let iter_frame = if need_iter_env {
-                frame.with_env(self.heap.alloc_env(Some(frame.env), false)?)
-            } else {
-                frame
-            };
-            let iter_res = (|| {
-                match left {
-                    ForEachLeft::Var(kind, pat) => {
-                        self.apply_pattern(
-                            pat,
-                            item,
-                            PatternMode::Define(*kind),
-                            iter_frame,
-                            host,
-                        )?;
-                    }
-                    ForEachLeft::Target(pat) => {
-                        self.apply_pattern(pat, item, PatternMode::Assign, frame, host)?;
-                    }
-                }
-                self.eval_stmt(body, iter_frame, host)
-            })();
-            if need_iter_env {
-                self.heap.release_env_if_unescaped(iter_frame.env);
-            }
-            match classify_loop_flow(iter_res?, label) {
-                LoopFlow::Continue => continue,
-                LoopFlow::Break => break,
-                LoopFlow::Return(other) => return Ok(other),
+            if let Some(flow) =
+                self.run_for_each_body(left, item, body, need_env, label, frame, host)?
+            {
+                return Ok(flow);
             }
         }
         Ok(Flow::Normal(Value::Undefined))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_for_each_body(
+        &mut self,
+        left: &ForEachLeft,
+        item: Value,
+        body: &Stmt,
+        need_env: bool,
+        label: Option<&str>,
+        frame: Frame<'_>,
+        host: &mut dyn HostBridge,
+    ) -> Result<Option<Flow>, ScriptError> {
+        self.step(host)?;
+        let iter_frame = if need_env {
+            frame.with_env(self.heap.alloc_env(Some(frame.env), false)?)
+        } else {
+            frame
+        };
+        let res = match left {
+            ForEachLeft::Var(k, pat) => {
+                self.apply_pattern(pat, item, PatternMode::Define(*k), iter_frame, host)
+            }
+            ForEachLeft::Target(pat) => {
+                self.apply_pattern(pat, item, PatternMode::Assign, frame, host)
+            }
+        }
+        .and_then(|()| self.eval_stmt(body, iter_frame, host));
+        if need_env {
+            self.heap.release_env_if_unescaped(iter_frame.env);
+        }
+        Ok(match classify_loop_flow(res?, label) {
+            LoopFlow::Continue => None,
+            LoopFlow::Break => Some(Flow::Normal(Value::Undefined)),
+            LoopFlow::Return(other) => Some(other),
+        })
     }
 
     fn eval_var_decls(
@@ -879,7 +920,7 @@ impl Vm {
                 self.heap
                     .env_define(target_env, name.clone(), value, kind != VarKind::Const)
             }
-            PatternMode::Assign => self.heap.env_assign(env, name, value, Some(span)),
+            PatternMode::Assign => self.heap.env_assign_arc(env, name, value, Some(span)),
         }
     }
 
@@ -923,7 +964,8 @@ impl Vm {
                         Some(*span),
                     ));
                 }
-                let mut used_keys: Vec<Arc<str>> = Vec::with_capacity(props.len());
+                let mut used_keys =
+                    Vec::with_capacity(if rest.is_some() { props.len() } else { 0 });
                 for prop in props {
                     let key = self.eval_prop_key(&prop.key, frame, host)?;
                     if rest.is_some() {
@@ -943,7 +985,10 @@ impl Vm {
                     if let Value::Object(oid) = value {
                         for (k, v) in self.heap.obj(oid).iter_arc() {
                             Self::step_parts(&mut self.steps, &self.limits, self.started, host)?;
-                            if !used_keys.iter().any(|u| u.as_ref() == k.as_ref()) {
+                            if !used_keys
+                                .iter()
+                                .any(|u| Arc::ptr_eq(u, k) || u.as_ref() == k.as_ref())
+                            {
                                 self.insert_obj_prop(
                                     &mut rest_obj,
                                     k.clone(),
@@ -970,8 +1015,7 @@ impl Vm {
         match value {
             Value::Array(aid) => Ok(self.heap.arr(*aid).to_vec()),
             Value::String(s) => {
-                let mut out = Vec::with_capacity(s.len().min(64));
-                let mut buf = [0u8; 4];
+                let (mut out, mut buf) = (Vec::with_capacity(s.len().min(64)), [0u8; 4]);
                 for ch in s.chars() {
                     self.step(host)?;
                     self.check_collection_len(out.len().saturating_add(1))?;
@@ -1010,7 +1054,7 @@ impl Vm {
         span: SourceSpan,
         host: &mut dyn HostBridge,
     ) -> Result<Cow<'a, str>, ScriptError> {
-        let key: Cow<'a, str> = match prop {
+        let key = match prop {
             MemberProp::Ident(name, _) => Cow::Borrowed(name.as_ref()),
             MemberProp::Computed(expr) => {
                 let v = self.eval_expr(expr, frame, host)?;
@@ -1028,15 +1072,13 @@ impl Vm {
         span: SourceSpan,
         host: &mut dyn HostBridge,
     ) -> Result<Arc<str>, ScriptError> {
-        let key: Arc<str> = match prop {
-            MemberProp::Ident(name, _) => name.clone(),
-            MemberProp::Computed(expr) => {
-                let v = self.eval_expr(expr, frame, host)?;
-                Arc::from(self.value_to_string(&v, host)?)
-            }
-        };
-        check_forbidden_prop(&key, Some(span))?;
-        Ok(key)
+        if let MemberProp::Ident(name, _) = prop {
+            check_forbidden_prop(name, Some(span))?;
+            return Ok(name.clone());
+        }
+        Ok(Arc::from(
+            self.eval_member_prop(prop, frame, span, host)?.as_ref(),
+        ))
     }
 
     pub(super) fn insert_obj_prop(
@@ -1046,7 +1088,7 @@ impl Vm {
         value: Value,
         span: Option<SourceSpan>,
     ) -> Result<(), ScriptError> {
-        if !obj.contains_key(&key) {
+        if !obj.contains_key_arc(&key) {
             self.check_collection_len(obj.len().saturating_add(1))?;
         }
         obj.set_arc(key, value, span)?;
@@ -1056,6 +1098,112 @@ impl Vm {
             });
         }
         Ok(())
+    }
+
+    fn delete_on_value(
+        &mut self,
+        obj_val: Value,
+        key: &str,
+        span: SourceSpan,
+    ) -> Result<bool, ScriptError> {
+        match obj_val {
+            Value::Undefined | Value::Null => Err(ScriptError::runtime(
+                format!("Cannot convert undefined or null to object when deleting `{key}`"),
+                Some(span),
+            )),
+            Value::Object(oid) => self.heap.obj_mut(oid).delete(key, Some(span)),
+            Value::Array(aid) => {
+                if key == "length" {
+                    return Ok(false);
+                }
+                if let Some(idx) = parse_array_index(key)
+                    && idx < self.heap.arr(aid).len()
+                {
+                    self.heap.arr_mut(aid)[idx] = Value::Undefined;
+                }
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn eval_optional_chain(
+        &mut self,
+        base: &Expr,
+        steps: &[ChainStep],
+        delete_tail: bool,
+        frame: Frame<'_>,
+        host: &mut dyn HostBridge,
+    ) -> Result<Value, ScriptError> {
+        let (mut recv, mut cur) = if matches!(steps.first(), Some(ChainStep::Call { .. })) {
+            self.eval_callee(base, frame, host)?
+        } else {
+            (Value::Undefined, self.eval_expr(base, frame, host)?)
+        };
+        let last_idx = steps.len().saturating_sub(1);
+        for (i, step) in steps.iter().enumerate() {
+            let (optional, sspan, null_msg) = match step {
+                ChainStep::Member { optional, span, .. } => (
+                    *optional,
+                    *span,
+                    "Cannot read properties of null or undefined",
+                ),
+                ChainStep::Call { optional, span, .. } => {
+                    (*optional, *span, "value is not a function")
+                }
+            };
+            if cur.is_nullish() {
+                return if optional {
+                    Ok(if delete_tail {
+                        Value::Bool(true)
+                    } else {
+                        Value::Undefined
+                    })
+                } else {
+                    Err(ScriptError::runtime(null_msg, Some(sspan)))
+                };
+            }
+            match step {
+                ChainStep::Member { property, .. } => {
+                    let key = self.eval_member_prop(property, frame, sspan, host)?;
+                    if delete_tail && i == last_idx {
+                        return Ok(Value::Bool(self.delete_on_value(cur, &key, sspan)?));
+                    }
+                    recv = cur.clone();
+                    cur = self.get_property_prop(&cur, &key, property, Some(sspan))?;
+                }
+                ChainStep::Call { args, .. } => {
+                    let evaluated = self.eval_call_args(args, frame, sspan, host)?;
+                    cur = self.call_value(cur, recv, evaluated.as_slice(), Some(sspan), host)?;
+                    recv = Value::Undefined;
+                }
+            }
+        }
+        Ok(if delete_tail { Value::Bool(true) } else { cur })
+    }
+
+    fn eval_delete_expr(
+        &mut self,
+        target: &Expr,
+        span: SourceSpan,
+        frame: Frame<'_>,
+        host: &mut dyn HostBridge,
+    ) -> Result<bool, ScriptError> {
+        match target {
+            Expr::Member {
+                object, property, ..
+            } => {
+                let obj_val = self.eval_expr(object, frame, host)?;
+                let key = self.eval_member_prop(property, frame, span, host)?;
+                self.delete_on_value(obj_val, &key, span)
+            }
+            Expr::OptionalChain { base, steps, .. } if !steps.is_empty() => Ok(matches!(
+                self.eval_optional_chain(base, steps, true, frame, host)?,
+                Value::Bool(true)
+            )),
+            Expr::Ident(_, _) => Ok(false),
+            other => self.eval_expr(other, frame, host).map(|_| true),
+        }
     }
 
     fn eval_expr(
@@ -1070,7 +1218,14 @@ impl Vm {
             Expr::Null(_) => Ok(Value::Null),
             Expr::Bool(b, _) => Ok(Value::Bool(*b)),
             Expr::Number(n, _) => Ok(Value::Number(*n)),
-            Expr::String(s, _) => Ok(Value::String(self.heap.alloc_arc_str(s.clone())?)),
+            Expr::String(s, _) => {
+                if s.len() > self.limits.max_string_bytes {
+                    return Err(ScriptError::StringLimitExceeded {
+                        limit: self.limits.max_string_bytes,
+                    });
+                }
+                Ok(Value::String(s.clone()))
+            }
             Expr::Regex { regex, .. } => {
                 self.heap.charge_regex(regex)?;
                 Ok(Value::Regex(regex.clone()))
@@ -1091,7 +1246,7 @@ impl Vm {
             }
             Expr::Ident(name, span) => {
                 debug_assert!(!is_forbidden_global(name) && !is_forbidden_property(name));
-                self.heap.env_get(frame.env, name).ok_or_else(|| {
+                self.heap.env_get_arc(frame.env, name).ok_or_else(|| {
                     ScriptError::runtime(
                         format!("ReferenceError: `{name}` is not defined"),
                         Some(*span),
@@ -1103,11 +1258,12 @@ impl Vm {
                 let mut items = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        ArrayElem::Hole | ArrayElem::Expr(_) => {
-                            let v = match elem {
-                                ArrayElem::Expr(e) => self.eval_expr(e, frame, host)?,
-                                _ => Value::Undefined,
-                            };
+                        ArrayElem::Hole => {
+                            self.check_collection_len(items.len().saturating_add(1))?;
+                            items.push(Value::Undefined);
+                        }
+                        ArrayElem::Expr(e) => {
+                            let v = self.eval_expr(e, frame, host)?;
                             self.check_collection_len(items.len().saturating_add(1))?;
                             items.push(v);
                         }
@@ -1170,35 +1326,14 @@ impl Vm {
                     }
                     let ty = self
                         .heap
-                        .env_get(frame.env, name)
+                        .env_get_arc(frame.env, name)
                         .map_or("undefined", |v| v.type_of());
-                    return Ok(Value::String(self.heap.alloc_string(ty)?));
+                    return Ok(Value::String(self.heap.alloc_str(ty)?));
                 }
                 if *op == UnaryOp::Delete {
-                    let ok = if let Expr::Member {
-                        object, property, ..
-                    } = expr.as_ref()
-                    {
-                        let obj_val = self.eval_expr(object, frame, host)?;
-                        let key = self.eval_member_prop(property, frame, *span, host)?;
-                        match obj_val {
-                            Value::Object(oid) => {
-                                self.heap.obj_mut(oid).delete(&key, Some(*span))?
-                            }
-                            Value::Array(aid) => {
-                                if let Some(idx) = parse_array_index(&key)
-                                    && idx < self.heap.arr(aid).len()
-                                {
-                                    self.heap.arr_mut(aid)[idx] = Value::Undefined;
-                                }
-                                true
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        true
-                    };
-                    return Ok(Value::Bool(ok));
+                    return Ok(Value::Bool(
+                        self.eval_delete_expr(expr, *span, frame, host)?,
+                    ));
                 }
                 let val = self.eval_expr(expr, frame, host)?;
                 Ok(match op {
@@ -1206,7 +1341,7 @@ impl Vm {
                     UnaryOp::Pos => Value::Number(val.to_number()),
                     UnaryOp::Not => Value::Bool(!val.is_truthy()),
                     UnaryOp::BitNot => Value::Number(f64::from(!to_int32(val.to_number()))),
-                    UnaryOp::Typeof => Value::String(self.heap.alloc_string(val.type_of())?),
+                    UnaryOp::Typeof => Value::String(self.heap.alloc_str(val.type_of())?),
                     UnaryOp::Void => Value::Undefined,
                     UnaryOp::Delete => unreachable!(),
                 })
@@ -1219,16 +1354,19 @@ impl Vm {
             } => {
                 let delta = if *op == UpdateOp::Inc { 1.0 } else { -1.0 };
                 match target.as_ref() {
-                    Expr::Ident(name, ispan) => Ok(Value::Number(
-                        self.heap
-                            .env_update_number(frame.env, name, delta, *prefix, *ispan, *span)?,
-                    )),
+                    Expr::Ident(name, ispan) => {
+                        Ok(Value::Number(self.heap.env_update_number_arc(
+                            frame.env, name, delta, *prefix, *ispan, *span,
+                        )?))
+                    }
                     Expr::Member {
                         object, property, ..
                     } => {
                         let obj = self.eval_expr(object, frame, host)?;
                         let key = self.eval_member_prop_arc(property, frame, *span, host)?;
-                        let old_n = self.get_property(&obj, &key, Some(*span))?.to_number();
+                        let old_n = self
+                            .get_property_fast(&obj, &key, Some(&key), Some(*span))?
+                            .to_number();
                         let new_n = old_n + delta;
                         self.set_property_arc(&obj, key, Value::Number(new_n), Some(*span))?;
                         Ok(Value::Number(if *prefix { new_n } else { old_n }))
@@ -1293,7 +1431,7 @@ impl Vm {
             } => {
                 let obj = self.eval_expr(object, frame, host)?;
                 let key = self.eval_member_prop(property, frame, *span, host)?;
-                self.get_property(&obj, &key, Some(*span))
+                self.get_property_prop(&obj, &key, property, Some(*span))
             }
             Expr::Call { callee, args, span } => {
                 let (recv, func) = self.eval_callee(callee, frame, host)?;
@@ -1328,11 +1466,14 @@ impl Vm {
                             Some(*span),
                             host,
                         )?;
-                        if matches!(ret, Value::Object(_) | Value::Array(_) | Value::Closure(_)) {
-                            Ok(ret)
-                        } else {
-                            Ok(instance)
-                        }
+                        Ok(
+                            if matches!(ret, Value::Object(_) | Value::Array(_) | Value::Closure(_))
+                            {
+                                ret
+                            } else {
+                                instance
+                            },
+                        )
                     }
                     _ => Err(ScriptError::runtime(
                         "target is not a constructor",
@@ -1341,44 +1482,7 @@ impl Vm {
                 }
             }
             Expr::OptionalChain { base, steps, .. } => {
-                let (mut recv, mut cur) = if matches!(steps.first(), Some(ChainStep::Call { .. })) {
-                    self.eval_callee(base, frame, host)?
-                } else {
-                    (Value::Undefined, self.eval_expr(base, frame, host)?)
-                };
-                for step in steps {
-                    let (optional, span, null_msg) = match step {
-                        ChainStep::Member { optional, span, .. } => (
-                            *optional,
-                            *span,
-                            "Cannot read properties of null or undefined",
-                        ),
-                        ChainStep::Call { optional, span, .. } => {
-                            (*optional, *span, "value is not a function")
-                        }
-                    };
-                    if cur.is_nullish() {
-                        return if optional {
-                            Ok(Value::Undefined)
-                        } else {
-                            Err(ScriptError::runtime(null_msg, Some(span)))
-                        };
-                    }
-                    match step {
-                        ChainStep::Member { property, .. } => {
-                            let key = self.eval_member_prop(property, frame, span, host)?;
-                            recv = cur.clone();
-                            cur = self.get_property(&cur, &key, Some(span))?;
-                        }
-                        ChainStep::Call { args, .. } => {
-                            let evaluated = self.eval_call_args(args, frame, span, host)?;
-                            cur =
-                                self.call_value(cur, recv, evaluated.as_slice(), Some(span), host)?;
-                            recv = Value::Undefined;
-                        }
-                    }
-                }
-                Ok(cur)
+                self.eval_optional_chain(base, steps, false, frame, host)
             }
         }
     }
@@ -1397,7 +1501,7 @@ impl Vm {
         {
             let obj = self.eval_expr(object, frame, host)?;
             let key = self.eval_member_prop(property, frame, *span, host)?;
-            let func = self.get_property(&obj, &key, Some(*span))?;
+            let func = self.get_property_prop(&obj, &key, property, Some(*span))?;
             Ok((obj, func))
         } else {
             Ok((Value::Undefined, self.eval_expr(callee, frame, host)?))
@@ -1420,7 +1524,7 @@ impl Vm {
             ];
             for (slot, arg) in stack.iter_mut().zip(args.iter()) {
                 let CallArg::Expr(e) = arg else {
-                    unreachable!();
+                    unreachable!()
                 };
                 *slot = self.eval_expr(e, frame, host)?;
             }
@@ -1491,12 +1595,25 @@ impl Vm {
                 let next = if op == AssignOp::Assign {
                     self.eval_expr(value_expr, frame, host)?
                 } else {
-                    let old = self.heap.env_get(frame.env, name).ok_or_else(|| {
+                    let old = self.heap.env_get_arc(frame.env, name).ok_or_else(|| {
                         ScriptError::runtime(
                             format!("ReferenceError: `{name}` is not defined"),
                             Some(*ispan),
                         )
                     })?;
+                    if op == AssignOp::AddAssign
+                        && let Value::String(old_s) = old
+                    {
+                        let rv = self.eval_expr(value_expr, frame, host)?;
+                        let rs = self.value_to_string(&rv, host)?;
+                        return self.heap.env_add_assign_str(
+                            frame.env,
+                            name,
+                            old_s,
+                            &rs,
+                            Some(*ispan),
+                        );
+                    }
                     let Some(v) =
                         self.eval_compound_rhs(op, old.clone(), value_expr, span, frame, host)?
                     else {
@@ -1505,7 +1622,7 @@ impl Vm {
                     v
                 };
                 self.heap
-                    .env_assign(frame.env, name, next.clone(), Some(*ispan))?;
+                    .env_assign_arc(frame.env, name, next.clone(), Some(*ispan))?;
                 Ok(next)
             }
             AssignTarget::Member {
@@ -1518,7 +1635,7 @@ impl Vm {
                 let next = if op == AssignOp::Assign {
                     self.eval_expr(value_expr, frame, host)?
                 } else {
-                    let old = self.get_property(&obj, &key, Some(span))?;
+                    let old = self.get_property_fast(&obj, &key, Some(&key), Some(span))?;
                     let Some(v) =
                         self.eval_compound_rhs(op, old.clone(), value_expr, span, frame, host)?
                     else {
@@ -1541,23 +1658,24 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
         match op {
-            BinOp::Add => {
-                if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                    let ls = self.value_to_string(&left, host)?;
-                    let rs = self.value_to_string(&right, host)?;
-                    if ls.len().saturating_add(rs.len()) > self.limits.max_string_bytes {
-                        return Err(ScriptError::StringLimitExceeded {
-                            limit: self.limits.max_string_bytes,
-                        });
-                    }
-                    let mut out = String::with_capacity(ls.len() + rs.len());
-                    out.push_str(&ls);
-                    out.push_str(&rs);
-                    Ok(Value::String(self.heap.alloc_string(out)?))
-                } else {
-                    Ok(Value::Number(left.to_number() + right.to_number()))
+            BinOp::Add => match (left, right) {
+                (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
+                (Value::String(ls), Value::String(rs)) => {
+                    Ok(Value::String(self.heap.concat_js_str(ls, &rs)?))
                 }
-            }
+                (Value::String(ls), rv) => {
+                    let rs = self.value_to_string(&rv, host)?;
+                    Ok(Value::String(self.heap.concat_js_str(ls, &rs)?))
+                }
+                (lv, Value::String(rs)) => {
+                    let ls = self.value_to_string(&lv, host)?;
+                    let mut out = String::new();
+                    self.push_bounded(&mut out, &ls)?;
+                    self.push_bounded(&mut out, &rs)?;
+                    Ok(Value::String(self.heap.alloc_string(out)?))
+                }
+                (lv, rv) => Ok(Value::Number(lv.to_number() + rv.to_number())),
+            },
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
                 let (l, r) = (left.to_number(), right.to_number());
                 Ok(Value::Number(match op {
@@ -1618,7 +1736,7 @@ impl Vm {
                         let obj = self.heap.obj(*oid);
                         obj.error_tag
                             && (*kind == "Error"
-                                || matches!(obj.get("name"), Some(Value::String(s)) if s.as_ref() == *kind))
+                                || matches!(obj.get("name"), Some(Value::String(s)) if s.as_str() == *kind))
                     }
                     _ => false,
                 };
@@ -1657,18 +1775,20 @@ impl Vm {
                 limit: self.limits.max_call_depth,
             });
         }
-        let closure = self.heap.closure(cid).clone();
-        let effective_this = if closure.decl.is_arrow {
-            closure.captured_this.unwrap_or(Value::Undefined)
-        } else {
-            this_val
+        let (decl, parent_env, effective_this) = {
+            let closure = self.heap.closure(cid);
+            let this = if closure.decl.is_arrow {
+                closure.captured_this.clone().unwrap_or(Value::Undefined)
+            } else {
+                this_val
+            };
+            (Arc::clone(&closure.decl), closure.env, this)
         };
         let result = self
             .heap
-            .alloc_env(Some(closure.env), true)
+            .alloc_env(Some(parent_env), true)
             .and_then(|fn_env| {
-                let res =
-                    self.eval_closure_body(cid, &closure.decl, fn_env, &effective_this, args, host);
+                let res = self.eval_closure_body(cid, &decl, fn_env, &effective_this, args, host);
                 self.heap.release_env_if_unescaped(fn_env);
                 res
             });
@@ -1695,8 +1815,10 @@ impl Vm {
         let frame = Frame::new(fn_env, effective_this);
         for (i, param) in decl.params.iter().enumerate() {
             if param.is_rest {
-                let rest_slice = args.get(i..).unwrap_or(&[]).to_vec();
-                let arr = Value::Array(self.heap.alloc_array(rest_slice)?);
+                let arr = Value::Array(
+                    self.heap
+                        .alloc_array(args.get(i..).unwrap_or(&[]).to_vec())?,
+                );
                 self.apply_pattern(
                     &param.pattern,
                     arr,
@@ -1743,13 +1865,44 @@ impl Vm {
         }
     }
 
+    #[inline]
+    fn get_property_prop(
+        &mut self,
+        target: &Value,
+        key: &str,
+        prop: &MemberProp,
+        span: Option<SourceSpan>,
+    ) -> Result<Value, ScriptError> {
+        let arc_key = match prop {
+            MemberProp::Ident(k, _) => Some(k),
+            MemberProp::Computed(_) => None,
+        };
+        self.get_property_fast(target, key, arc_key, span)
+    }
+
+    #[inline]
+    fn get_property_fast(
+        &mut self,
+        target: &Value,
+        key: &str,
+        arc_key: Option<&Arc<str>>,
+        span: Option<SourceSpan>,
+    ) -> Result<Value, ScriptError> {
+        if let (Value::Object(oid), Some(k)) = (target, arc_key) {
+            check_forbidden_prop(key, span)?;
+            if let Some(val) = self.heap.obj(*oid).get_arc(k) {
+                return Ok(val.clone());
+            }
+        }
+        self.get_property(target, key, span)
+    }
+
     fn get_property(
         &mut self,
         target: &Value,
         key: &str,
         span: Option<SourceSpan>,
     ) -> Result<Value, ScriptError> {
-        use MathOp::*;
         use NativeFn::*;
         check_forbidden_prop(key, span)?;
         match target {
@@ -1780,22 +1933,21 @@ impl Vm {
                         .cloned()
                         .unwrap_or(Value::Undefined));
                 }
-                Ok(array_method_for(key)
+                Ok(ArrayOp::from_name(key)
                     .map(ArrayMethod)
                     .or_else(|| (key == "toString").then_some(ObjectMethod(ObjectOp::ToString)))
                     .map_or(Value::Undefined, Value::Native))
             }
             Value::String(s) => {
                 if key == "length" {
-                    return Ok(Value::Number(builtins::str_utf16_len(s) as f64));
+                    return Ok(Value::Number(s.utf16_len() as f64));
                 }
                 if let Some(idx) = parse_array_index(key) {
-                    return Ok(match builtins::utf16_unit_str(s, idx) {
-                        Some(ch_str) => Value::String(self.heap.alloc_str(&ch_str)?),
-                        None => Value::Undefined,
-                    });
+                    return Ok(s
+                        .utf16_unit_js_str(idx)
+                        .map_or(Value::Undefined, Value::String));
                 }
-                Ok(string_method_for(key)
+                Ok(StringOp::from_name(key)
                     .map(StringMethod)
                     .or_else(|| (key == "toString").then_some(ObjectMethod(ObjectOp::ToString)))
                     .map_or(Value::Undefined, Value::Native))
@@ -1813,8 +1965,8 @@ impl Vm {
                 _ => Value::Undefined,
             }),
             Value::Regex(re) => Ok(match key {
-                "source" => Value::String(self.heap.alloc_string(re.pattern.clone())?),
-                "flags" => Value::String(self.heap.alloc_string(re.flags.clone())?),
+                "source" => Value::String(self.heap.alloc_str(&re.pattern)?),
+                "flags" => Value::String(self.heap.alloc_str(&re.flags)?),
                 "global" => Value::Bool(re.global),
                 "ignoreCase" => Value::Bool(re.ignore_case),
                 "multiline" => Value::Bool(re.multiline),
@@ -1869,32 +2021,7 @@ impl Vm {
                 "LOG10E" => Value::Number(std::f64::consts::LOG10_E),
                 "SQRT2" => Value::Number(std::f64::consts::SQRT_2),
                 "SQRT1_2" => Value::Number(std::f64::consts::FRAC_1_SQRT_2),
-                "abs" => Value::Native(Math(Abs)),
-                "ceil" => Value::Native(Math(Ceil)),
-                "floor" => Value::Native(Math(Floor)),
-                "round" => Value::Native(Math(Round)),
-                "trunc" => Value::Native(Math(Trunc)),
-                "min" => Value::Native(Math(Min)),
-                "max" => Value::Native(Math(Max)),
-                "pow" => Value::Native(Math(Pow)),
-                "sqrt" => Value::Native(Math(Sqrt)),
-                "cbrt" => Value::Native(Math(Cbrt)),
-                "sign" => Value::Native(Math(Sign)),
-                "clz32" => Value::Native(Math(Clz32)),
-                "imul" => Value::Native(Math(Imul)),
-                "log" => Value::Native(Math(Log)),
-                "log2" => Value::Native(Math(Log2)),
-                "log10" => Value::Native(Math(Log10)),
-                "exp" => Value::Native(Math(Exp)),
-                "sin" => Value::Native(Math(Sin)),
-                "cos" => Value::Native(Math(Cos)),
-                "tan" => Value::Native(Math(Tan)),
-                "asin" => Value::Native(Math(Asin)),
-                "acos" => Value::Native(Math(Acos)),
-                "atan" => Value::Native(Math(Atan)),
-                "atan2" => Value::Native(Math(Atan2)),
-                "hypot" => Value::Native(Math(Hypot)),
-                _ => Value::Undefined,
+                _ => MathOp::from_name(key).map_or(Value::Undefined, |m| Value::Native(Math(m))),
             }),
             Value::Namespace(BuiltinNamespace::Json) => Ok(match key {
                 "parse" => Value::Native(JsonParse),
@@ -1902,13 +2029,16 @@ impl Vm {
                 _ => Value::Undefined,
             }),
             Value::Element(eid) => {
-                let elem = self.heap.element(*eid).clone();
+                let (kind, props) = {
+                    let elem = self.heap.element(*eid);
+                    (elem.kind, elem.props)
+                };
                 match key {
-                    "role" | "type" => Ok(Value::String(self.heap.alloc_string(elem.kind.role())?)),
-                    "props" => Ok(Value::Object(elem.props)),
+                    "role" | "type" => Ok(Value::String(self.heap.alloc_str(kind.role())?)),
+                    "props" => Ok(Value::Object(props)),
                     _ => Ok(self
                         .heap
-                        .obj(elem.props)
+                        .obj(props)
                         .get(key)
                         .cloned()
                         .unwrap_or(Value::Undefined)),
@@ -1934,7 +2064,10 @@ impl Vm {
                     self.check_collection_len(new_len)?;
                     let cur = self.heap.arr(*aid).len();
                     if new_len > cur {
-                        self.heap.charge_bytes((new_len - cur).saturating_mul(32))?;
+                        self.heap
+                            .charge_bytes((new_len - cur).saturating_mul(VALUE_SLOT_BYTES))?;
+                    } else if new_len < cur {
+                        self.heap.refund_slots(cur - new_len);
                     }
                     self.heap.arr_mut(*aid).resize(new_len, Value::Undefined);
                     return Ok(());
@@ -1959,15 +2092,18 @@ impl Vm {
         val: &Value,
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
+        if let Some(s) = format_primitive_str(val) {
+            return Ok(s);
+        }
         let mut seen = std::collections::HashSet::new();
         self.value_to_string_inner(val, &mut seen, host)
     }
 
     pub(super) fn join_array(
         &mut self,
-        aid: crate::value::ArrId,
+        aid: ArrId,
         sep: &str,
-        seen: &mut std::collections::HashSet<crate::value::ArrId>,
+        seen: &mut std::collections::HashSet<ArrId>,
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
         if !seen.insert(aid) {
@@ -1977,16 +2113,22 @@ impl Vm {
             seen.remove(&aid);
             return Err(ScriptError::CallDepthExceeded { limit: 32 });
         }
-        let items = self.heap.arr(aid).to_vec();
+        let len = self.heap.arr(aid).len();
         let res = (|| {
             let mut out = String::new();
-            for (i, item) in items.iter().enumerate() {
+            for i in 0..len {
                 self.step(host)?;
                 if i > 0 {
                     self.push_bounded(&mut out, sep)?;
                 }
+                let item = self
+                    .heap
+                    .arr(aid)
+                    .get(i)
+                    .cloned()
+                    .unwrap_or(Value::Undefined);
                 if !item.is_nullish() {
-                    let piece = self.value_to_string_inner(item, seen, host)?;
+                    let piece = self.value_to_string_inner(&item, seen, host)?;
                     self.push_bounded(&mut out, &piece)?;
                 }
             }
@@ -1999,26 +2141,23 @@ impl Vm {
     fn value_to_string_inner(
         &mut self,
         val: &Value,
-        seen: &mut std::collections::HashSet<crate::value::ArrId>,
+        seen: &mut std::collections::HashSet<ArrId>,
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
+        if let Some(s) = format_primitive_str(val) {
+            return Ok(s);
+        }
         Ok(match val {
-            Value::Undefined => "undefined".into(),
-            Value::Null => "null".into(),
-            Value::Bool(true) => "true".into(),
-            Value::Bool(false) => "false".into(),
-            Value::Number(n) => format_js_number(*n),
-            Value::String(s) => s.to_string(),
             Value::Array(aid) => self.join_array(*aid, ",", seen, host)?,
             Value::Object(oid) => {
                 let obj = self.heap.obj(*oid);
                 if obj.error_tag {
                     let name = match obj.get("name") {
-                        Some(Value::String(s)) => s.as_ref(),
+                        Some(Value::String(s)) => s.as_str(),
                         _ => "Error",
                     };
                     let msg = match obj.get("message") {
-                        Some(Value::String(s)) => s.as_ref(),
+                        Some(Value::String(s)) => s.as_str(),
                         _ => "",
                     };
                     if msg.is_empty() {
@@ -2035,6 +2174,7 @@ impl Vm {
             Value::Namespace(BuiltinNamespace::Math) => "[object Math]".into(),
             Value::Namespace(BuiltinNamespace::Json) => "[object JSON]".into(),
             Value::Element(eid) => format!("[IrisElement {}]", self.heap.element(*eid).kind.role()),
+            _ => unreachable!(),
         })
     }
 
@@ -2093,70 +2233,6 @@ pub(super) fn parse_array_length(n: f64, span: Option<SourceSpan>) -> Result<usi
     Ok(n as usize)
 }
 
-fn array_method_for(key: &str) -> Option<ArrayOp> {
-    use ArrayOp::*;
-    Option::Some(match key {
-        "push" => Push,
-        "pop" => Pop,
-        "shift" => Shift,
-        "unshift" => Unshift,
-        "slice" => Slice,
-        "splice" => Splice,
-        "concat" => Concat,
-        "join" => Join,
-        "includes" => Includes,
-        "indexOf" => IndexOf,
-        "lastIndexOf" => LastIndexOf,
-        "at" => At,
-        "reverse" => Reverse,
-        "flat" => Flat,
-        "flatMap" => FlatMap,
-        "map" => Map,
-        "filter" => Filter,
-        "reduce" => Reduce,
-        "reduceRight" => ReduceRight,
-        "find" => Find,
-        "findIndex" => FindIndex,
-        "some" => Some,
-        "every" => Every,
-        "forEach" => ForEach,
-        "sort" => Sort,
-        "fill" => Fill,
-        _ => return None,
-    })
-}
-
-fn string_method_for(key: &str) -> Option<StringOp> {
-    use StringOp::*;
-    Some(match key {
-        "trim" => Trim,
-        "trimStart" | "trimLeft" => TrimStart,
-        "trimEnd" | "trimRight" => TrimEnd,
-        "toLowerCase" => ToLowerCase,
-        "toUpperCase" => ToUpperCase,
-        "slice" => Slice,
-        "substring" => Substring,
-        "split" => Split,
-        "includes" => Includes,
-        "startsWith" => StartsWith,
-        "endsWith" => EndsWith,
-        "indexOf" => IndexOf,
-        "lastIndexOf" => LastIndexOf,
-        "replace" => Replace,
-        "replaceAll" => ReplaceAll,
-        "match" => Match,
-        "search" => Search,
-        "repeat" => Repeat,
-        "padStart" => PadStart,
-        "padEnd" => PadEnd,
-        "concat" => Concat,
-        "charAt" => CharAt,
-        "charCodeAt" => CharCodeAt,
-        "at" => At,
-        _ => return None,
-    })
-}
-
 fn assign_to_binop(op: AssignOp) -> BinOp {
     use AssignOp::*;
     use BinOp::*;
@@ -2179,16 +2255,14 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
 
 fn compare_values(op: BinOp, left: &Value, right: &Value) -> bool {
     let ord = match (left, right) {
-        (Value::String(a), Value::String(b)) => Some(if a.is_ascii() && b.is_ascii() {
-            a.cmp(b)
+        (Value::String(a), Value::String(b)) => Some(if a.is_ascii_fast() && b.is_ascii_fast() {
+            a.as_str().cmp(b.as_str())
         } else {
             a.encode_utf16().cmp(b.encode_utf16())
         }),
         _ => left.to_number().partial_cmp(&right.to_number()),
     };
-    let Some(ord) = ord else {
-        return false;
-    };
+    let Some(ord) = ord else { return false };
     match op {
         BinOp::Lt => ord.is_lt(),
         BinOp::Lte => ord.is_le(),

@@ -19,6 +19,10 @@ fn initialize(parent: &Path) -> PathBuf {
     profile.root().unwrap().to_owned()
 }
 
+fn reopen(parent: &Path) -> Profile {
+    Profile::reopen(parent, ProfileMode::Normal, false).unwrap()
+}
+
 fn legacy(parent: &Path) -> PathBuf {
     let source = parent.join("legacy");
     fs::create_dir_all(source.join("notes")).unwrap();
@@ -118,7 +122,7 @@ fn an_active_desktop_lease_blocks_restore_repair_and_import_before_confirmation(
     operation(&parent, "--backup-profile", &backup, approve)
         .unwrap()
         .unwrap();
-    let active = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let active = reopen(&parent);
     let db = Database::open_current(&active).unwrap();
     let revision = db.revision().unwrap();
     let library = root.join("library.sqlite3");
@@ -240,7 +244,7 @@ fn legacy_media(parent: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn register_sample(parent: &Path, path: &Path) {
-    let profile = Profile::reopen(parent, ProfileMode::Normal, false).unwrap();
+    let profile = reopen(parent);
     let mut db = Database::open_current(&profile).unwrap();
     let mut index = LibraryIndex::open(&db).unwrap();
     let file = AuthorizedFile {
@@ -329,7 +333,7 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
         assert!(fs::read(&database).unwrap() == written);
         assert_eq!(FileStamp::read(&selected).unwrap(), stamp);
     }
-    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let profile = reopen(&parent);
     let db = Database::open_read_only(&profile).unwrap();
     let index = LibraryIndex::open(&db).unwrap();
     let mut entries = index.view().entries();
@@ -360,7 +364,7 @@ fn registering_a_missing_item_requires_new_review_in_the_reopened_profile() {
     initialize(&parent);
     let (old, path) = legacy_media(&parent);
     let mut blocked = {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let db = Database::open_current(&profile).unwrap();
         let preview = preview(&old, &db, Favorites).unwrap();
         assert_eq!(preview.status(), Status::Conflict);
@@ -369,7 +373,7 @@ fn registering_a_missing_item_requires_new_review_in_the_reopened_profile() {
     };
     register_sample(&parent, &path);
     {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let db = Database::open_read_only(&profile).unwrap();
         assert_eq!(inspect(&old, &db, Favorites).unwrap().status, Status::Ready);
         assert_eq!(
@@ -378,7 +382,7 @@ fn registering_a_missing_item_requires_new_review_in_the_reopened_profile() {
         );
     }
     {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let mut db = Database::open_current(&profile).unwrap();
         let before = db.revision().unwrap();
         assert_eq!(blocked.confirm(&mut db), Err(ImportError::TargetChanged));
@@ -443,7 +447,7 @@ fn inspection_and_retries_preserve_disconnected_media_without_opening_it() {
     let (old, path) = legacy_media(&parent);
     register_sample(&parent, &path);
     let key = {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let mut db = Database::open_current(&profile).unwrap();
         let mut index = LibraryIndex::open(&db).unwrap();
         let key = index.view().entries().next().unwrap().key;
@@ -477,7 +481,7 @@ fn inspection_and_retries_preserve_disconnected_media_without_opening_it() {
         operation(&parent, flag, &old, approve).unwrap().as_deref(),
         Some("outcome=already-matches")
     );
-    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let profile = reopen(&parent);
     let db = Database::open_read_only(&profile).unwrap();
     assert!(!LibraryIndex::entry(&db, key).unwrap().available);
     let catalog = PlaylistStore::catalog(&db).unwrap();
@@ -499,7 +503,7 @@ fn an_existing_playlist_name_is_not_permission_to_replace_it() {
     let (old, path) = legacy_media(&parent);
     register_sample(&parent, &path);
     let version = {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let mut db = Database::open_current(&profile).unwrap();
         PlaylistStore::create(&mut db, "Iris 0.0.67".into(), vec![])
             .unwrap()
@@ -518,7 +522,7 @@ fn an_existing_playlist_name_is_not_permission_to_replace_it() {
         Err(CONFLICT)
     );
     assert_eq!(FileStamp::read(&database).unwrap(), before);
-    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let profile = reopen(&parent);
     let db = Database::open_read_only(&profile).unwrap();
     let catalog = PlaylistStore::catalog(&db).unwrap();
     assert_eq!(catalog.len(), 1);
@@ -602,7 +606,7 @@ fn notes_survive_broken_legacy_settings_then_repair_and_absent_only_restore() {
     assert_eq!(FileStamp::read(&input).unwrap(), Some(original));
     assert_eq!(fs::read_to_string(&input).unwrap(), BODY);
     assert_eq!(fs::read_to_string(&text).unwrap(), BODY);
-    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let profile = reopen(&parent);
     let db = Database::open_read_only(&profile).unwrap();
     assert_eq!(db.search_notes("合成笔记").unwrap().matches.len(), 1);
 }

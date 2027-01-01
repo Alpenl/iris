@@ -3,31 +3,31 @@ use super::Vm;
 use crate::{
     error::{CallbackId, ScriptError, SourceSpan},
     types::{ControlAction, ControlDescriptor, HostBridge, PanelOutput, ViewerBlock, ViewerOutput},
-    value::{ElemId, JsElement, JsObject, NativeFn, ObjId, UiKind, Value},
+    value::{
+        ClosureId, ElemId, JsElement, JsObject, NativeFn, ObjId, UiKind, Value, format_js_number,
+    },
 };
-
 use std::sync::{Arc, OnceLock};
 
 const MAX_UI_DEPTH: usize = 32;
 
 struct UiKeys {
-    members: [(Arc<str>, NativeFn); 15],
+    ui_proto: JsObject,
+    commands_proto: JsObject,
+    media_proto: JsObject,
+    resource_proto: JsObject,
     commands: Arc<str>,
     state: Arc<str>,
-    run: Arc<str>,
-    get: Arc<str>,
-    set: Arc<str>,
-    update: Arc<str>,
     media: Arc<str>,
     ui: Arc<str>,
     resource: Arc<str>,
-    read_text: Arc<str>,
 }
 
 fn ui_keys() -> &'static UiKeys {
     static KEYS: OnceLock<UiKeys> = OnceLock::new();
-    KEYS.get_or_init(|| UiKeys {
-        members: [
+    KEYS.get_or_init(|| {
+        let mut ui_proto = JsObject::with_capacity(17);
+        for (name, func) in [
             ("Button", NativeFn::UiComponent(UiKind::Button)),
             ("Text", NativeFn::UiComponent(UiKind::Text)),
             ("Section", NativeFn::UiComponent(UiKind::Section)),
@@ -43,75 +43,87 @@ fn ui_keys() -> &'static UiKeys {
             ("row", NativeFn::UiComponent(UiKind::Row)),
             ("column", NativeFn::UiComponent(UiKind::Column)),
             ("toast", NativeFn::UiToast),
-        ]
-        .map(|(k, v)| (Arc::from(k), v)),
-        commands: Arc::from("commands"),
-        state: Arc::from("state"),
-        run: Arc::from("run"),
-        get: Arc::from("get"),
-        set: Arc::from("set"),
-        update: Arc::from("update"),
-        media: Arc::from("media"),
-        ui: Arc::from("ui"),
-        resource: Arc::from("resource"),
-        read_text: Arc::from("readText"),
+        ] {
+            ui_proto.insert_new(Arc::from(name), Value::Native(func));
+        }
+        let [run, get, set, update, read_text] =
+            ["run", "get", "set", "update", "readText"].map(Arc::from);
+        UiKeys {
+            ui_proto,
+            commands_proto: JsObject::from_unique_pairs(&[(
+                &run,
+                Value::Native(NativeFn::CommandsRun),
+            )]),
+            media_proto: JsObject::from_unique_pairs(&[
+                (&get, Value::Native(NativeFn::MediaGet)),
+                (&set, Value::Native(NativeFn::MediaSet)),
+                (&update, Value::Native(NativeFn::MediaUpdate)),
+            ]),
+            resource_proto: JsObject::from_unique_pairs(&[(
+                &read_text,
+                Value::Native(NativeFn::ResourceReadText),
+            )]),
+            commands: Arc::from("commands"),
+            state: Arc::from("state"),
+            media: Arc::from("media"),
+            ui: Arc::from("ui"),
+            resource: Arc::from("resource"),
+        }
     })
 }
 
-impl Vm {
-    fn alloc_obj_pairs(&mut self, pairs: &[(&Arc<str>, Value)]) -> Result<ObjId, ScriptError> {
-        let mut obj = JsObject::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            obj.set_arc((*k).clone(), v.clone(), None)?;
-        }
-        self.heap.alloc_object(obj)
-    }
+#[derive(Default)]
+struct UiWalk {
+    text_auto_idx: usize,
+    visited: usize,
+}
 
+fn str_prop<'a>(obj: &'a JsObject, key: &str) -> Option<&'a str> {
+    match obj.get(key) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+impl Vm {
     pub(super) fn build_ui_object(
         &mut self,
         include_host_handles: bool,
     ) -> Result<ObjId, ScriptError> {
         let k = ui_keys();
-        let mut ui = JsObject::with_capacity(if include_host_handles { 17 } else { 15 });
-        for (name, func) in &k.members {
-            ui.set_arc(name.clone(), Value::Native(*func), None)?;
-        }
+        let mut ui = k.ui_proto.clone();
         if include_host_handles {
-            let commands = self.build_commands_object()?;
+            let commands = self.heap.alloc_object(k.commands_proto.clone())?;
             let state = self.build_state_object()?;
-            ui.set_arc(k.commands.clone(), Value::Object(commands), None)?;
-            ui.set_arc(k.state.clone(), Value::Object(state), None)?;
+            ui.insert_new(k.commands.clone(), Value::Object(commands));
+            ui.insert_new(k.state.clone(), Value::Object(state));
         }
         self.heap.alloc_object(ui)
     }
 
-    fn build_commands_object(&mut self) -> Result<ObjId, ScriptError> {
-        self.alloc_obj_pairs(&[(&ui_keys().run, Value::Native(NativeFn::CommandsRun))])
-    }
-
     fn build_state_object(&mut self) -> Result<ObjId, ScriptError> {
         let k = ui_keys();
-        let media = self.alloc_obj_pairs(&[
-            (&k.get, Value::Native(NativeFn::MediaGet)),
-            (&k.set, Value::Native(NativeFn::MediaSet)),
-            (&k.update, Value::Native(NativeFn::MediaUpdate)),
-        ])?;
-        self.alloc_obj_pairs(&[(&k.media, Value::Object(media))])
+        let media = self.heap.alloc_object(k.media_proto.clone())?;
+        self.heap.alloc_object(JsObject::from_unique_pairs(&[(
+            &k.media,
+            Value::Object(media),
+        )]))
     }
 
     pub(super) fn build_host_context(&mut self, with_resource: bool) -> Result<Value, ScriptError> {
         let k = ui_keys();
-        let commands = Value::Object(self.build_commands_object()?);
+        let commands = Value::Object(self.heap.alloc_object(k.commands_proto.clone())?);
         let state = Value::Object(self.build_state_object()?);
         let ui = Value::Object(self.build_ui_object(false)?);
-        let mut pairs = Vec::with_capacity(4);
+        let mut obj = JsObject::with_capacity(3 + usize::from(with_resource));
         if with_resource {
-            let resource =
-                self.alloc_obj_pairs(&[(&k.read_text, Value::Native(NativeFn::ResourceReadText))])?;
-            pairs.push((&k.resource, Value::Object(resource)));
+            let resource = self.heap.alloc_object(k.resource_proto.clone())?;
+            obj.insert_new(k.resource.clone(), Value::Object(resource));
         }
-        pairs.extend([(&k.ui, ui), (&k.commands, commands), (&k.state, state)]);
-        Ok(Value::Object(self.alloc_obj_pairs(&pairs)?))
+        obj.insert_new(k.ui.clone(), ui);
+        obj.insert_new(k.commands.clone(), commands);
+        obj.insert_new(k.state.clone(), state);
+        Ok(Value::Object(self.heap.alloc_object(obj)?))
     }
 
     pub(super) fn native_create_element(
@@ -120,11 +132,9 @@ impl Vm {
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
-        let Some(tag) = args.first() else {
-            return Err(ScriptError::invalid_control(
-                "createElement requires a component type",
-            ));
-        };
+        let tag = args.first().ok_or_else(|| {
+            ScriptError::invalid_control("createElement requires a component type")
+        })?;
         let props_arg = args.get(1).cloned().unwrap_or(Value::Null);
         self.create_element_inner(tag, props_arg, args.get(2..).unwrap_or(&[]), span, host)
     }
@@ -137,19 +147,17 @@ impl Vm {
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
-        let mut flat_children = Vec::new();
+        let mut children = Vec::with_capacity(raw_children.len());
         let mut visited = 0usize;
-        self.flatten_children(raw_children, &mut flat_children, 0, &mut visited, host)?;
+        self.flatten_children(raw_children, &mut children, 0, &mut visited, host)?;
 
         if let Value::Closure(cid) = tag {
-            let mut props_obj = JsObject::new();
-            if let Value::Object(pid) = props_arg {
-                for (k, v) in self.heap.obj(pid).iter_arc() {
-                    props_obj.set_arc(k.clone(), v.clone(), span)?;
-                }
-            }
-            if !flat_children.is_empty() {
-                let arr = self.heap.alloc_array(flat_children)?;
+            let mut props_obj = match props_arg {
+                Value::Object(pid) => self.heap.obj(pid).clone(),
+                _ => JsObject::new(),
+            };
+            if !children.is_empty() {
+                let arr = self.heap.alloc_array(children)?;
                 props_obj.set("children".into(), Value::Array(arr), span)?;
             }
             let merged_id = self.heap.alloc_object(props_obj)?;
@@ -173,8 +181,7 @@ impl Vm {
                 ));
             }
         };
-
-        let props_id = match props_arg {
+        let props = match props_arg {
             Value::Null | Value::Undefined => self.heap.alloc_object(JsObject::new())?,
             Value::Object(oid) => oid,
             _ => {
@@ -183,17 +190,15 @@ impl Vm {
                 ));
             }
         };
-
-        if let Some(prop_children) = self.heap.obj(props_id).get("children").cloned()
-            && flat_children.is_empty()
+        if children.is_empty()
+            && let Some(prop_children) = self.heap.obj(props).get("children").cloned()
         {
-            self.flatten_children(&[prop_children], &mut flat_children, 0, &mut visited, host)?;
+            self.flatten_children(&[prop_children], &mut children, 0, &mut visited, host)?;
         }
-
         Ok(Value::Element(self.heap.alloc_element(JsElement {
             kind,
-            props: props_id,
-            children: flat_children,
+            props,
+            children,
         })?))
     }
 
@@ -204,12 +209,11 @@ impl Vm {
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
-        let props_arg = args.first().cloned().unwrap_or(Value::Null);
-        let raw_children = args.get(1..).unwrap_or(&[]);
+        let props = args.first().cloned().unwrap_or(Value::Null);
         self.create_element_inner(
             &Value::Native(NativeFn::UiComponent(kind)),
-            props_arg,
-            raw_children,
+            props,
+            args.get(1..).unwrap_or(&[]),
             span,
             host,
         )
@@ -224,11 +228,14 @@ impl Vm {
         let props = match args.first() {
             Some(Value::Object(oid)) => *oid,
             other => {
-                let text = match other {
-                    Some(v) => self.value_to_string(v, host)?,
-                    None => String::new(),
+                let s = match other {
+                    Some(Value::String(js)) => js.clone(),
+                    Some(v) => {
+                        let text = self.value_to_string(v, host)?;
+                        self.heap.alloc_string(text)?
+                    }
+                    None => self.heap.alloc_str("")?,
                 };
-                let s = self.heap.alloc_string(text)?;
                 let mut obj = JsObject::with_capacity(1);
                 obj.set("text".into(), Value::String(s), span)?;
                 self.heap.alloc_object(obj)?
@@ -247,53 +254,58 @@ impl Vm {
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
-        let items = match args.first() {
-            Some(Value::Array(aid)) => self.heap.arr(*aid).to_vec(),
-            Some(Value::Object(oid)) => {
-                let elem = JsElement {
+        let aid = match args.first() {
+            Some(Value::Array(aid)) => *aid,
+            Some(Value::Object(props)) => {
+                return Ok(Value::Element(self.heap.alloc_element(JsElement {
                     kind: UiKind::List,
-                    props: *oid,
+                    props: *props,
                     children: Vec::new(),
-                };
-                return Ok(Value::Element(self.heap.alloc_element(elem)?));
+                })?));
             }
             _ => {
-                return Err(ScriptError::InvalidOutput {
-                    reason: "ui.list expects an array of items".into(),
-                });
+                return Err(ScriptError::invalid_output(
+                    "ui.list expects an array of items",
+                ));
             }
         };
         let mapper = args.get(1).cloned();
-        let mut children = Vec::with_capacity(items.len());
-        for (idx, item) in items.into_iter().enumerate() {
+        if mapper.as_ref().is_some_and(|f| !f.is_callable()) {
+            return Err(ScriptError::invalid_output(
+                "ui.list mapper must be a function",
+            ));
+        }
+        let len = self.heap.arr(aid).len();
+        let mut children = Vec::with_capacity(len);
+        for idx in 0..len {
             self.step(host)?;
-            let rendered = if let Some(ref func) = mapper {
-                if !func.is_callable() {
-                    return Err(ScriptError::InvalidOutput {
-                        reason: "ui.list mapper must be a function".into(),
-                    });
-                }
-                self.call_value(
-                    func.clone(),
+            let item = self
+                .heap
+                .arr(aid)
+                .get(idx)
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            let rendered = match &mapper {
+                Some(f) => self.call_value(
+                    f.clone(),
                     Value::Undefined,
                     &[item, Value::Number(idx as f64)],
                     span,
                     host,
-                )?
-            } else {
-                item
+                )?,
+                None => item,
             };
             children.push(rendered);
         }
-        let props_id = self.heap.alloc_object(JsObject::new())?;
-        let elem = JsElement {
+        let props = self.heap.alloc_object(JsObject::new())?;
+        Ok(Value::Element(self.heap.alloc_element(JsElement {
             kind: UiKind::List,
-            props: props_id,
+            props,
             children,
-        };
-        Ok(Value::Element(self.heap.alloc_element(elem)?))
+        })?))
     }
 
+    #[inline]
     fn charge_ui_node(
         &mut self,
         visited: &mut usize,
@@ -348,23 +360,19 @@ impl Vm {
         let mut output = PanelOutput::default();
         let mut walk = UiWalk::default();
         match value {
-            Value::Element(eid) => {
-                self.collect_panel_element(*eid, &mut output, &mut walk, 0, host)?
-            }
-            Value::Array(aid) => {
-                for item in self.heap.arr(*aid).to_vec() {
-                    self.collect_panel_value(&item, &mut output, &mut walk, 0, host)?;
-                }
+            Value::Element(_) | Value::Array(_) => {
+                self.collect_panel_value(value, &mut output, &mut walk, 0, host)?;
             }
             Value::Object(oid) => {
-                if let Some(Value::String(t)) = self.heap.obj(*oid).get("title") {
-                    output.title = Some(t.to_string());
+                if let Some(t) = str_prop(self.heap.obj(*oid), "title") {
+                    output.title = Some(t.to_owned());
                 }
                 if let Some(Value::Array(layout_id)) = self.heap.obj(*oid).get("layout").cloned() {
-                    for item in self.heap.arr(layout_id).to_vec() {
+                    let len = self.heap.arr(layout_id).len();
+                    for i in 0..len {
                         self.charge_ui_node(&mut walk.visited, host)?;
                         self.check_collection_len(output.layout.len().saturating_add(1))?;
-                        let Value::String(slot) = item else {
+                        let Value::String(ref slot) = self.heap.arr(layout_id)[i] else {
                             return Err(ScriptError::invalid_control(
                                 "panel layout entries must be strings",
                             ));
@@ -372,14 +380,14 @@ impl Vm {
                         output.layout.push(slot.to_string());
                     }
                 }
-                let mut found_any = false;
+                let mut found = false;
                 for key in ["button", "controls", "children"] {
                     if let Some(val) = self.heap.obj(*oid).get(key).cloned() {
-                        found_any = true;
+                        found = true;
                         self.collect_panel_value(&val, &mut output, &mut walk, 0, host)?;
                     }
                 }
-                if !found_any && self.heap.obj(*oid).contains_key("id") {
+                if !found && self.heap.obj(*oid).contains_key("id") {
                     self.push_control(&mut output.controls, *oid, None, &mut walk.text_auto_idx)?;
                 }
             }
@@ -396,11 +404,11 @@ impl Vm {
         &mut self,
         controls: &mut Vec<ControlDescriptor>,
         oid: ObjId,
-        element_hint: Option<(UiKind, String)>,
+        hint: Option<(UiKind, String)>,
         text_auto_idx: &mut usize,
     ) -> Result<(), ScriptError> {
         self.check_collection_len(controls.len().saturating_add(1))?;
-        let desc = self.extract_descriptor_from_object(oid, element_hint, text_auto_idx)?;
+        let desc = self.extract_descriptor_from_object(oid, hint, text_auto_idx)?;
         controls.push(desc);
         Ok(())
     }
@@ -421,9 +429,9 @@ impl Vm {
         }
         match value {
             Value::Undefined | Value::Null | Value::Bool(_) => Ok(()),
-            Value::Element(eid) => self.collect_panel_element(*eid, output, walk, depth, host),
             Value::Array(aid) => {
-                for item in self.heap.arr(*aid).to_vec() {
+                for i in 0..self.heap.arr(*aid).len() {
+                    let item = self.heap.arr(*aid)[i].clone();
                     self.collect_panel_value(&item, output, walk, depth + 1, host)?;
                 }
                 Ok(())
@@ -431,66 +439,51 @@ impl Vm {
             Value::Object(oid) => {
                 self.push_control(&mut output.controls, *oid, None, &mut walk.text_auto_idx)
             }
+            Value::Element(eid) => {
+                self.charge_ui_node(&mut walk.visited, host)?;
+                let (kind, props, child_len) = {
+                    let e = self.heap.element(*eid);
+                    (e.kind, e.props, e.children.len())
+                };
+                if matches!(kind, UiKind::Button | UiKind::Toggle | UiKind::Text) {
+                    let text = self.collect_inline_text(*eid, child_len, host)?;
+                    return self.push_control(
+                        &mut output.controls,
+                        props,
+                        Some((kind, text)),
+                        &mut walk.text_auto_idx,
+                    );
+                }
+                if kind == UiKind::Section
+                    && output.title.is_none()
+                    && let Some(t) = str_prop(self.heap.obj(props), "title")
+                {
+                    output.title = Some(t.to_owned());
+                }
+                for i in 0..child_len {
+                    let child = self.heap.element(*eid).children[i].clone();
+                    self.collect_panel_value(&child, output, walk, depth + 1, host)?;
+                }
+                Ok(())
+            }
             _ => Err(ScriptError::invalid_control(
                 "unexpected non-control value in panel output",
             )),
         }
     }
 
-    fn collect_panel_element(
-        &mut self,
-        eid: ElemId,
-        output: &mut PanelOutput,
-        walk: &mut UiWalk,
-        depth: usize,
-        host: &mut dyn HostBridge,
-    ) -> Result<(), ScriptError> {
-        self.charge_ui_node(&mut walk.visited, host)?;
-        if depth > MAX_UI_DEPTH {
-            return Err(ScriptError::invalid_control(
-                "UI element tree exceeds maximum nesting depth",
-            ));
-        }
-        let elem = self.heap.element(eid).clone();
-        match elem.kind {
-            UiKind::Button | UiKind::Toggle | UiKind::Text => {
-                let child_text = self.collect_inline_text(&elem.children, host)?;
-                self.push_control(
-                    &mut output.controls,
-                    elem.props,
-                    Some((elem.kind, child_text)),
-                    &mut walk.text_auto_idx,
-                )
-            }
-            kind => {
-                if kind == UiKind::Section
-                    && output.title.is_none()
-                    && let Some(title) = str_prop(self.heap.obj(elem.props), "title")
-                {
-                    output.title = Some(title.to_owned());
-                }
-                for child in &elem.children {
-                    self.collect_panel_value(child, output, walk, depth + 1, host)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
     fn collect_inline_text(
         &mut self,
-        children: &[Value],
+        eid: ElemId,
+        child_len: usize,
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
         let mut buf = String::new();
-        for child in children {
+        for i in 0..child_len {
             self.step(host)?;
-            match child {
-                Value::String(s) => self.push_bounded(&mut buf, s)?,
-                Value::Number(_) => {
-                    let s = self.value_to_string(child, host)?;
-                    self.push_bounded(&mut buf, &s)?;
-                }
+            match &self.heap.element(eid).children[i] {
+                Value::String(s) => self.push_bounded(&mut buf, &s.clone())?,
+                Value::Number(n) => self.push_bounded(&mut buf, &format_js_number(*n))?,
                 _ => {}
             }
         }
@@ -500,16 +493,15 @@ impl Vm {
     fn extract_descriptor_from_object(
         &mut self,
         oid: ObjId,
-        element_hint: Option<(UiKind, String)>,
+        hint: Option<(UiKind, String)>,
         text_auto_idx: &mut usize,
     ) -> Result<ControlDescriptor, ScriptError> {
         let obj = self.heap.obj(oid);
         let role = str_prop(obj, "role")
             .map(str::to_owned)
-            .or_else(|| element_hint.as_ref().map(|(k, _)| k.role().to_owned()))
+            .or_else(|| hint.as_ref().map(|(k, _)| k.role().to_owned()))
             .unwrap_or_else(|| "button".to_owned());
         let is_text = role == "text";
-
         let id = match obj.get("id") {
             Some(Value::String(s)) if !s.trim().is_empty() => s.to_string(),
             None if is_text => {
@@ -523,8 +515,7 @@ impl Vm {
                 )));
             }
         };
-
-        let child_text = element_hint.as_ref().map_or("", |(_, t)| t.as_str());
+        let child_text = hint.as_ref().map_or("", |(_, t)| t.as_str());
         let fallback_text =
             str_prop(obj, "text").or((!child_text.is_empty()).then_some(child_text));
         let label = match obj.get("label") {
@@ -541,10 +532,9 @@ impl Vm {
                 "control `{id}` missing accessible label"
             )));
         }
-
         let value = match obj.get("value") {
             Some(Value::String(s)) => Some(s.to_string()),
-            Some(Value::Number(n)) => Some(crate::value::format_js_number(*n)),
+            Some(Value::Number(n)) => Some(format_js_number(*n)),
             Some(Value::Bool(b)) => Some(b.to_string()),
             Some(Value::Undefined | Value::Null) | None => is_text
                 .then_some(fallback_text)
@@ -556,7 +546,6 @@ impl Vm {
                 )));
             }
         };
-
         let description = match obj.get("description") {
             Some(Value::String(s)) => Some(s.to_string()),
             Some(Value::Undefined | Value::Null) | None => None,
@@ -575,7 +564,6 @@ impl Vm {
                 )));
             }
         };
-
         let cmd_prop = obj.get("command").filter(|v| !v.is_nullish());
         let cb_prop = ["onClick", "onPress", "onAction", "onChange"]
             .into_iter()
@@ -587,16 +575,16 @@ impl Vm {
                     "control `{id}` cannot specify both `command` and callback handler"
                 )));
             }
-            (Some(Value::Closure(cid)), None) => {
-                ControlAction::Callback(self.register_callback(*cid)?)
+            (Some(&Value::Closure(cid)), None) => {
+                ControlAction::Callback(self.register_callback(cid)?)
             }
             (Some(_), None) => {
                 return Err(ScriptError::invalid_control(format!(
                     "control `{id}` event handler must be a function"
                 )));
             }
-            (None, Some(Value::String(cmd_id))) if !cmd_id.trim().is_empty() => {
-                ControlAction::Command(cmd_id.to_string())
+            (None, Some(Value::String(cmd))) if !cmd.trim().is_empty() => {
+                ControlAction::Command(cmd.to_string())
             }
             (None, Some(Value::String(_))) => {
                 return Err(ScriptError::invalid_control(format!(
@@ -610,7 +598,6 @@ impl Vm {
             }
             (None, None) => ControlAction::None,
         };
-
         Ok(ControlDescriptor {
             id,
             label,
@@ -622,10 +609,7 @@ impl Vm {
         })
     }
 
-    fn register_callback(
-        &mut self,
-        closure: crate::value::ClosureId,
-    ) -> Result<CallbackId, ScriptError> {
+    fn register_callback(&mut self, closure: ClosureId) -> Result<CallbackId, ScriptError> {
         if self.callbacks.len() >= self.limits.max_callbacks {
             return Err(ScriptError::CallbackLimitExceeded {
                 limit: self.limits.max_callbacks,
@@ -676,99 +660,102 @@ impl Vm {
         match value {
             Value::Undefined | Value::Null => Ok(()),
             Value::String(s) => self.push_viewer_block(output, "text".into(), s.to_string()),
+            Value::Array(aid) => {
+                for i in 0..self.heap.arr(*aid).len() {
+                    let item = self.heap.arr(*aid)[i].clone();
+                    self.collect_viewer_value(&item, output, walk, depth + 1, host)?;
+                }
+                Ok(())
+            }
             Value::Element(eid) => {
-                let elem = self.heap.element(*eid).clone();
-                match elem.kind {
+                let (kind, props, child_len) = {
+                    let e = self.heap.element(*eid);
+                    (e.kind, e.props, e.children.len())
+                };
+                match kind {
                     UiKind::Text => {
-                        let text = str_prop(self.heap.obj(elem.props), "text")
-                            .or_else(|| str_prop(self.heap.obj(elem.props), "label"))
+                        let text = match str_prop(self.heap.obj(props), "text")
+                            .or_else(|| str_prop(self.heap.obj(props), "label"))
                             .map(str::to_owned)
-                            .map_or_else(|| self.collect_inline_text(&elem.children, host), Ok)?;
+                        {
+                            Some(t) => t,
+                            None => self.collect_inline_text(*eid, child_len, host)?,
+                        };
                         self.push_viewer_block(output, "text".into(), text)
                     }
                     UiKind::Button | UiKind::Toggle => {
-                        let child_text = self.collect_inline_text(&elem.children, host)?;
+                        let text = self.collect_inline_text(*eid, child_len, host)?;
                         self.push_control(
                             &mut output.controls,
-                            elem.props,
-                            Some((elem.kind, child_text)),
+                            props,
+                            Some((kind, text)),
                             &mut walk.text_auto_idx,
                         )
                     }
-                    kind => {
+                    _ => {
                         if kind == UiKind::Section
                             && output.title.is_none()
-                            && let Some(title) = str_prop(self.heap.obj(elem.props), "title")
+                            && let Some(t) = str_prop(self.heap.obj(props), "title")
                         {
-                            output.title = Some(title.to_owned());
+                            output.title = Some(t.to_owned());
                         }
-                        for child in &elem.children {
-                            self.collect_viewer_value(child, output, walk, depth + 1, host)?;
+                        for i in 0..child_len {
+                            let child = self.heap.element(*eid).children[i].clone();
+                            self.collect_viewer_value(&child, output, walk, depth + 1, host)?;
                         }
                         Ok(())
                     }
                 }
             }
-            Value::Array(aid) => {
-                for item in self.heap.arr(*aid).to_vec() {
-                    self.collect_viewer_value(&item, output, walk, depth + 1, host)?;
-                }
-                Ok(())
-            }
             Value::Object(oid) => {
-                let obj = self.heap.obj(*oid);
-                let title = str_prop(obj, "title").map(str::to_owned);
-                let body = str_prop(obj, "body").map(str::to_owned);
-                let blocks = obj.get("blocks").cloned();
-                let controls = obj.get("controls").cloned();
-                if let Some(title) = title {
-                    output.title = Some(title);
+                let (title, body, blocks, controls) = {
+                    let obj = self.heap.obj(*oid);
+                    (
+                        str_prop(obj, "title").map(str::to_owned),
+                        str_prop(obj, "body").map(str::to_owned),
+                        obj.get("blocks").cloned(),
+                        obj.get("controls").cloned(),
+                    )
+                };
+                if let Some(t) = title {
+                    output.title = Some(t);
                 }
-                if let Some(body) = body {
-                    self.push_viewer_block(output, "text".into(), body)?;
+                if let Some(b) = body {
+                    self.push_viewer_block(output, "text".into(), b)?;
                 }
-                if let Some(blocks) = blocks {
-                    match blocks {
-                        Value::Array(aid) => {
-                            for item in self.heap.arr(aid).to_vec() {
-                                self.charge_ui_node(&mut walk.visited, host)?;
-                                if let Value::Object(boid) = item {
-                                    let bobj = self.heap.obj(boid);
-                                    let kind = str_prop(bobj, "kind").unwrap_or("text").to_owned();
-                                    let text = str_prop(bobj, "text")
-                                        .ok_or_else(|| {
-                                            ScriptError::invalid_output(
-                                                "viewer block object requires string `text`",
-                                            )
-                                        })?
-                                        .to_owned();
-                                    self.push_viewer_block(output, kind, text)?;
-                                } else {
-                                    self.collect_viewer_value(
-                                        &item,
-                                        output,
-                                        walk,
-                                        depth + 1,
-                                        host,
-                                    )?;
-                                }
+                match blocks {
+                    Some(Value::Array(aid)) => {
+                        for i in 0..self.heap.arr(aid).len() {
+                            self.charge_ui_node(&mut walk.visited, host)?;
+                            let item = self.heap.arr(aid)[i].clone();
+                            if let Value::Object(boid) = item {
+                                let bobj = self.heap.obj(boid);
+                                let kind = str_prop(bobj, "kind").unwrap_or("text").to_owned();
+                                let text = str_prop(bobj, "text")
+                                    .ok_or_else(|| {
+                                        ScriptError::invalid_output(
+                                            "viewer block object requires string `text`",
+                                        )
+                                    })?
+                                    .to_owned();
+                                self.push_viewer_block(output, kind, text)?;
+                            } else {
+                                self.collect_viewer_value(&item, output, walk, depth + 1, host)?;
                             }
                         }
-                        other => {
-                            self.collect_viewer_value(&other, output, walk, depth + 1, host)?
-                        }
                     }
+                    Some(other) => {
+                        self.collect_viewer_value(&other, output, walk, depth + 1, host)?
+                    }
+                    None => {}
                 }
                 if let Some(controls) = controls {
-                    let mut panel_tmp = PanelOutput::default();
-                    self.collect_panel_value(&controls, &mut panel_tmp, walk, depth + 1, host)?;
+                    let mut tmp = PanelOutput::default();
+                    self.collect_panel_value(&controls, &mut tmp, walk, depth + 1, host)?;
                     self.check_collection_len(
-                        output
-                            .controls
-                            .len()
-                            .saturating_add(panel_tmp.controls.len()),
+                        output.controls.len().saturating_add(tmp.controls.len()),
                     )?;
-                    output.controls.extend(panel_tmp.controls);
+                    output.controls.extend(tmp.controls);
                 }
                 Ok(())
             }
@@ -776,18 +763,5 @@ impl Vm {
                 "open() must return a UI element, text, array, or viewer object",
             )),
         }
-    }
-}
-
-#[derive(Default)]
-struct UiWalk {
-    text_auto_idx: usize,
-    visited: usize,
-}
-
-fn str_prop<'a>(obj: &'a JsObject, key: &str) -> Option<&'a str> {
-    match obj.get(key) {
-        Some(Value::String(s)) => Some(s.as_ref()),
-        _ => None,
     }
 }

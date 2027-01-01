@@ -243,7 +243,6 @@ pub(crate) fn icon(
     }
 }
 
-/// Its parent owns hit testing, focus, accessible value and actions.
 pub(crate) fn track(a: Appearance, group: &'static str, progress: f32, timeline: bool) -> Div {
     let t = a.tokens();
     let color = if timeline {
@@ -268,8 +267,6 @@ pub(crate) fn track(a: Appearance, group: &'static str, progress: f32, timeline:
         )
 }
 
-/// The track of a value with zero in the middle, such as contrast. It fills
-/// from there, so an untouched value shows nothing but its mark.
 pub(crate) fn balance_track(a: Appearance, group: &'static str, progress: f32) -> Div {
     let t = a.tokens();
     let progress = model::fraction(progress);

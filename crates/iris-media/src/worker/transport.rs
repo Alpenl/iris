@@ -78,8 +78,6 @@ impl Motion {
             Event::Seek if !matches!(self.waiting, Waiting::NextFrame(_)) => {
                 self.waiting = Waiting::Restart;
             }
-            // A backstep's updated time-pos may arrive after PlaybackRestart.
-            // A fresh pause also confirms a step back to the old clock value.
             Event::PropertyChange {
                 name,
                 value: Value::Flag(true),
@@ -87,7 +85,19 @@ impl Motion {
             } if name == "pause" && matches!(self.waiting, Waiting::NextFrame(_)) => {
                 self.waiting = Waiting::Settled;
             }
-            Event::PlaybackRestart if matches!(self.waiting, Waiting::Restart) => {
+            // A forward seek landing directly on `keep-open=yes` EOF may not emit `PlaybackRestart`.
+            Event::PlaybackRestart
+            | Event::EndFile {
+                reason: iris_mpv::EndReason::Eof,
+                ..
+            } if matches!(self.waiting, Waiting::Restart) => {
+                self.waiting = Waiting::Settled;
+            }
+            Event::PropertyChange {
+                name,
+                value: Value::Flag(true),
+                ..
+            } if name == "eof-reached" && matches!(self.waiting, Waiting::Restart) => {
                 self.waiting = Waiting::Settled;
             }
             _ => {}
@@ -140,30 +150,17 @@ fn seek_at_dispatch(action: Action, observed: &Observed) -> Action {
     Action::Seek(target.min(observed.state.duration.unwrap_or(Duration::MAX)))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum FrameBackPlan {
-    StepBack,
-    SeekToEnd {
-        pause_first: bool,
-        duration: Duration,
-    },
-}
-
 // At natural EOF, libmpv's `frame-back-step` can leave the clock on a
 // post-video audio timestamp (e.g. 5.96s after a 5.95s final frame) so the
 // next backstep lands on the same final frame again. Pausing and seeking to
 // `duration` clamps cleanly onto the final video frame PTS.
-fn frame_back_plan(observed: &Observed) -> FrameBackPlan {
-    if observed.state.ended
-        && let Some(duration) = observed.state.duration
-    {
-        FrameBackPlan::SeekToEnd {
-            pause_first: !observed.state.paused,
-            duration,
-        }
-    } else {
-        FrameBackPlan::StepBack
-    }
+fn eof_frame_back_target(observed: &Observed) -> Option<(bool, Duration)> {
+    observed
+        .state
+        .ended
+        .then_some(observed.state.duration)
+        .flatten()
+        .map(|duration| (!observed.state.paused, duration))
 }
 
 impl Receipts {
@@ -175,7 +172,6 @@ impl Receipts {
             return;
         }
         let Some(command) = self.active.take() else {
-            // An internal pause after a timed-out step has no second owner.
             return;
         };
         if failed.is_some() {
@@ -195,22 +191,18 @@ impl Receipts {
 
     fn finish_resume(&mut self, failed: bool) {
         if let Some(command) = self.deferred.take() {
-            self.finished.push(if failed {
-                Receipt::Rejected(command)
+            let receipt = if failed {
+                Receipt::Rejected
             } else {
-                Receipt::Applied(command)
-            });
+                Receipt::Applied
+            };
+            self.finished.push(receipt(command));
         }
     }
 
     pub(super) fn idle_wait(&self) -> Duration {
-        Duration::from_millis(
-            if self.switching.is_some() || self.output.busy() || self.adjusting() {
-                10
-            } else {
-                250
-            },
-        )
+        let busy = self.switching.is_some() || self.output.busy() || self.adjustment.is_some();
+        Duration::from_millis(if busy { 10 } else { 250 })
     }
 
     fn restoring(&self) -> bool {
@@ -322,7 +314,8 @@ impl Receipts {
             return Ok(Some(failed));
         }
         if self.levels.is_some()
-            && let Some(failed) = self.advance_levels(client, current)
+            && let Some(failed) =
+                self.poll_levels(current, Instant::now(), |id, w| w.send(client, id))
         {
             return Ok(Some(failed));
         }
@@ -509,37 +502,6 @@ impl Receipts {
         Some(action)
     }
 
-    fn advance_levels(&mut self, client: &Mpv, current: &Observed) -> Option<Action> {
-        self.poll_levels(current, Instant::now(), |id, write| {
-            match write {
-                Write::Volume(v) => {
-                    client.set_property_f64_with_reply(id, "volume", levels::mpv_volume(v))
-                }
-                Write::Muted(muted) => client
-                    .command_with_reply(id, &["set", "mute", if muted { "yes" } else { "no" }]),
-                Write::Boost(enabled) => client.command_with_reply(
-                    id,
-                    &["set", "volume-max", if enabled { "200" } else { "100" }],
-                ),
-                Write::Delay(ms) => {
-                    client.set_property_f64_with_reply(id, "audio-delay", f64::from(ms) / 1000.)
-                }
-                Write::Speed(speed) => {
-                    client.set_property_f64_with_reply(id, "speed", f64::from(speed) / 100.)
-                }
-                Write::Pitch(enabled) => client.command_with_reply(
-                    id,
-                    &[
-                        "set",
-                        "audio-pitch-correction",
-                        if enabled { "yes" } else { "no" },
-                    ],
-                ),
-            }
-            .is_ok()
-        })
-    }
-
     fn poll_levels(
         &mut self,
         current: &Observed,
@@ -639,11 +601,8 @@ impl Receipts {
                 return Some(action);
             }
             Action::FrameForward => client.command_with_reply(id, &["frame-step"]),
-            Action::FrameBack => match frame_back_plan(observed) {
-                FrameBackPlan::SeekToEnd {
-                    pause_first,
-                    duration,
-                } => {
+            Action::FrameBack => {
+                if let Some((pause_first, duration)) = eof_frame_back_target(observed) {
                     if pause_first && client.command_async(&["set", "pause", "yes"]).is_err() {
                         return Some(action);
                     }
@@ -655,9 +614,10 @@ impl Receipts {
                             "absolute+exact",
                         ],
                     )
+                } else {
+                    client.command_with_reply(id, &["frame-back-step"])
                 }
-                FrameBackPlan::StepBack => client.command_with_reply(id, &["frame-back-step"]),
-            },
+            }
             // Keep the direction relative until the worker has settled the
             // previous motion. Native previous also restarts a long chapter.
             Action::PrevChapter if observed.state.chapter.is_some() => {
@@ -716,7 +676,7 @@ impl Receipts {
                     return Some(action);
                 };
                 self.levels = Some(change);
-                return self.advance_levels(client, observed);
+                return self.poll_levels(observed, Instant::now(), |id, w| w.send(client, id));
             }
             Action::Video(change) => {
                 // Local presentation work has no mpv command receipt.
@@ -771,13 +731,24 @@ mod tests {
         receipts.last
     }
 
+    fn set_tracks(c: &mut Observed, ids: &[u32], active: &str) {
+        c.property("track-list", crate::worker::tests::audio_tracks(ids));
+        if !active.is_empty() {
+            c.property("aid", Value::Str(active.into()));
+        }
+    }
+
+    fn session_for(state: iris_core::State) -> iris_core::Session {
+        let mut s = iris_core::Session::default();
+        let id = s.begin().unwrap();
+        assert!(s.observe(id, state));
+        s
+    }
+
     #[test]
     fn decoder_writes_and_readbacks_own_one_receipt_even_after_a_timeout() {
         use iris_core::DeinterlaceMode;
-        let now = Instant::now();
-        let action = Action::Deinterlace(DeinterlaceMode::Yes);
-        let mut session = iris_core::Session::default();
-        let id = session.begin().unwrap();
+        let (now, action) = (Instant::now(), Action::Deinterlace(DeinterlaceMode::Yes));
         let mut c = Observed {
             loaded: true,
             has_frame: true,
@@ -787,17 +758,16 @@ mod tests {
         c.property("vid", Value::Str("3".into()));
         c.property("deinterlace", Value::Str("no".into()));
         c.decoder.publish(&mut c.state, None);
-        assert!(session.observe(id, c.state));
-        let mut r = Receipts::default();
-        let mut old = 0;
+        let session = session_for(c.state);
+        let (mut r, mut old) = (Receipts::default(), 0);
         for (queued, complete) in [(false, false), (true, false), (true, true)] {
             let command = session.command(action).unwrap();
             assert!(r.ready());
             r.active = Some(command);
             r.decoding = decoder::Change::new(action, &c, now);
             assert_eq!(r.decoder_action(), Some(action));
-            let mut failed = r.poll_decoder(&mut c, now, |_, request| {
-                assert_eq!(request, decoder::Request::Set("deinterlace", "yes"));
+            let mut failed = r.poll_decoder(&mut c, now, |_, req| {
+                assert_eq!(req, decoder::Request::Set("deinterlace", "yes"));
                 queued
             });
             if queued {
@@ -812,44 +782,38 @@ mod tests {
                 );
                 c.property("deinterlace", Value::Str("yes".into()));
                 assert_eq!(
-                    r.poll_decoder(&mut c, now, |_, request| {
-                        assert_eq!(request, decoder::Request::Read("deinterlace"));
+                    r.poll_decoder(&mut c, now, |_, req| {
+                        assert_eq!(req, decoder::Request::Read("deinterlace"));
                         true
                     }),
                     None
                 );
                 let read = r.last;
                 assert!(read > write);
-                let reply = |id| Event::GetPropertyReply {
-                    id,
-                    error: 0,
-                    name: "deinterlace".into(),
-                    value: Value::Str("yes".into()),
-                };
+                let reply = |id| answer(id, "deinterlace", Value::Str("yes".into()));
                 r.decoding.as_mut().unwrap().observe(read, &reply(old));
                 assert_eq!(r.poll_decoder(&mut c, now, |_, _| panic!()), None);
                 r.settle(None);
                 assert!(r.finished.is_empty());
                 r.decoding.as_mut().unwrap().observe(read, &reply(read));
-                let when = if complete {
-                    now
-                } else {
-                    now + Duration::from_secs(3)
-                };
+                let when = now
+                    + if complete {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(3)
+                    };
                 failed = r.poll_decoder(&mut c, when, |_, _| panic!());
                 old = read;
             }
             assert_eq!(failed, (!complete).then_some(action));
             r.settle(failed);
             r.settle(None);
-            assert_eq!(
-                r.finished,
-                [if complete {
-                    Receipt::Applied(command)
-                } else {
-                    Receipt::Rejected(command)
-                }]
-            );
+            let expected = if complete {
+                Receipt::Applied(command)
+            } else {
+                Receipt::Rejected(command)
+            };
+            assert_eq!(r.finished, [expected]);
             r.finished.clear();
             assert!(r.ready());
         }
@@ -859,65 +823,51 @@ mod tests {
     fn a_device_transaction_holds_the_transport_until_its_own_receipt() {
         use iris_core::audio_output::{OutputRequest, OutputStatus};
         let mut r = Receipts::default();
-        let mut snapshot = r.output.snapshot();
-        snapshot.status = OutputStatus::Reselect;
-        let request = OutputRequest {
-            device: snapshot.devices[0].choice,
-            policy: snapshot.policy,
+        let mut snap = r.output.snapshot();
+        snap.status = OutputStatus::Reselect;
+        let req = OutputRequest {
+            device: snap.devices[0].choice,
+            policy: snap.policy,
         };
-        let mut session = iris_core::Session::default();
-        let id = session.begin().unwrap();
-        assert!(session.observe(
-            id,
-            iris_core::State {
-                output_menu: snapshot.menu(),
-                ..iris_core::State::default()
-            }
-        ));
-        let command = session.command(Action::AudioOutput(request)).unwrap();
-        assert!(
-            !AudioOutput::default().begin(request, Instant::now()),
-            "stale menu"
-        );
-        r.active = Some(command);
-        assert!(r.output.begin(request, Instant::now()));
-        assert!(!r.ready());
-        let serial = r.next_id();
-        assert_eq!(r.output_progress(OutputProgress::Sent, serial), Ok(None));
-        assert_eq!(r.reply(serial, 0), Reply::Stale);
-        assert!(r.next_id() > serial);
+        let session = session_for(iris_core::State {
+            output_menu: snap.menu(),
+            ..Default::default()
+        });
+        let cmd = session.command(Action::AudioOutput(req)).unwrap();
+        assert!(!AudioOutput::default().begin(req, Instant::now()));
+        r.active = Some(cmd);
+        assert!(r.output.begin(req, Instant::now()) && !r.ready());
+        let id = r.next_id();
+        assert_eq!(r.output_progress(OutputProgress::Sent, id), Ok(None));
+        assert!(r.reply(id, 0) == Reply::Stale && r.next_id() > id);
         r.settle(None);
         assert!(r.finished.is_empty());
         assert_eq!(
-            r.output_progress(OutputProgress::Retire, serial),
+            r.output_progress(OutputProgress::Retire, id),
             Err(Error::Audio)
         );
-        let failed = r.output_progress(OutputProgress::Rejected, serial).unwrap();
+        let failed = r.output_progress(OutputProgress::Rejected, id).unwrap();
         r.settle(failed);
-        assert_eq!(r.finished, [Receipt::Rejected(command)]);
+        assert_eq!(r.finished, [Receipt::Rejected(cmd)]);
     }
 
     #[test]
     fn resumed_track_and_new_control_complete_exactly_once() {
-        let mut session = iris_core::Session::default();
-        let id = session.begin().unwrap();
         let now = Instant::now();
         let (mut r, mut current) = paused_without_clock(now);
-        current.property("track-list", crate::worker::tests::audio_tracks(&[7, 17]));
-        assert!(session.observe(id, current.state));
+        set_tracks(&mut current, &[7, 17], "");
+        let session = session_for(current.state);
         let track = session.command(Action::CycleAudio).unwrap();
         let speed = session.command(Action::SpeedPercent(150)).unwrap();
         r.active = Some(track);
         r.settle(None);
-        assert!(r.finished.is_empty());
-        assert_eq!(r.deferred, Some(track));
+        assert!(r.finished.is_empty() && r.deferred == Some(track));
 
         current.property("pause", Value::Flag(false));
         let _clock = request(&mut r, &current, now, Request::Clock);
         r.active = Some(speed);
         let serial = started(&mut r, speed.action());
-        let later = now + Duration::from_secs(4);
-        let failed = r.poll_switch(&current, later, |_, _| panic!());
+        let failed = r.poll_switch(&current, now + Duration::from_secs(4), |_, _| panic!());
         assert_eq!(failed, Some(track.action()));
         r.finish_resume(failed.is_some());
         r.settle(None);
@@ -931,24 +881,20 @@ mod tests {
 
     #[test]
     fn rate_and_pitch_need_their_own_observation_and_reply() {
-        let mut session = iris_core::Session::default();
-        let id = session.begin().unwrap();
         let mut current = Observed::default();
-        assert!(session.observe(id, current.state));
+        let session = session_for(current.state);
         for (action, write) in [
             (Action::SpeedPercent(150), Write::Speed(150)),
             (Action::PitchCorrection(false), Write::Pitch(false)),
         ] {
-            let command = session.command(action).unwrap();
-            let now = Instant::now();
+            let (command, now) = (session.command(action).unwrap(), Instant::now());
             let mut r = Receipts {
                 active: Some(command),
                 levels: Change::new(action, &current.state, now),
                 ..Receipts::default()
             };
             assert_eq!(r.poll_levels(&current, now, |_, w| w == write), None);
-            let serial = r.last;
-            assert_eq!(r.reply(serial, 0), Reply::Done);
+            assert_eq!(r.reply(r.last, 0), Reply::Done);
             assert_eq!(r.poll_levels(&current, now, |_, _| panic!()), None);
             r.settle(None);
             assert!(r.finished.is_empty());
@@ -966,101 +912,76 @@ mod tests {
 
     #[test]
     fn late_restart_and_success_reply_cannot_revive_an_expired_seek() {
-        let now = Instant::now();
-        let current = Observed::default();
+        let (now, current) = (Instant::now(), Observed::default());
         for action in [Action::SeekBy(5), Action::NextChapter, Action::PrevChapter] {
             for late in [Duration::ZERO, Duration::from_millis(1)] {
-                let mut receipts = Receipts::default();
-                let serial = started(&mut receipts, action);
-                receipts.motion = Motion::begin(action, Duration::ZERO, now);
-                let motion = receipts.motion.as_mut().unwrap();
-                let expires = motion.deadline;
-                motion.observe(&Event::Seek);
-                motion.observe(&Event::PlaybackRestart);
-                assert_eq!(receipts.reply(serial, 0), Reply::Done);
-                assert_eq!(receipts.poll_motion(&current, expires + late), Some(action));
-                assert!(receipts.ready());
-                assert_eq!(receipts.reply(serial, 0), Reply::Stale);
-                assert_eq!(receipts.poll_motion(&current, expires + late), None);
+                let mut r = Receipts::default();
+                let serial = started(&mut r, action);
+                r.motion = Motion::begin(action, Duration::ZERO, now);
+                let m = r.motion.as_mut().unwrap();
+                let expires = m.deadline;
+                m.observe(&Event::Seek);
+                m.observe(&Event::PlaybackRestart);
+                assert_eq!(r.reply(serial, 0), Reply::Done);
+                assert_eq!(r.poll_motion(&current, expires + late), Some(action));
+                assert!(r.ready());
+                assert_eq!(r.reply(serial, 0), Reply::Stale);
+                assert_eq!(r.poll_motion(&current, expires + late), None);
             }
         }
     }
 
     #[test]
     fn chapter_navigation_fences_later_marks_until_seek_restart_and_reply() {
-        let now = Instant::now();
-        let current = Observed::default();
-        let mut receipts = Receipts::default();
+        let (now, current, mut r) = (Instant::now(), Observed::default(), Receipts::default());
         for action in [Action::NextChapter, Action::PrevChapter] {
-            let id = started(&mut receipts, action);
-            receipts.motion = Motion::begin(action, Duration::ZERO, now);
-            receipts
-                .motion
-                .as_mut()
-                .unwrap()
-                .observe(&Event::PlaybackRestart);
-            assert_eq!(receipts.reply(id, 0), Reply::Done);
-            assert_eq!(receipts.poll_motion(&current, now), None);
-            assert!(!receipts.ready());
-            receipts.motion.as_mut().unwrap().observe(&Event::Seek);
-            assert_eq!(receipts.poll_motion(&current, now), None);
-            assert!(!receipts.ready());
-            receipts
-                .motion
-                .as_mut()
-                .unwrap()
-                .observe(&Event::PlaybackRestart);
-            assert_eq!(receipts.poll_motion(&current, now), None);
-            assert!(receipts.ready());
+            let id = started(&mut r, action);
+            r.motion = Motion::begin(action, Duration::ZERO, now);
+            r.motion.as_mut().unwrap().observe(&Event::PlaybackRestart);
+            assert_eq!(r.reply(id, 0), Reply::Done);
+            assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+            r.motion.as_mut().unwrap().observe(&Event::Seek);
+            assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+            r.motion.as_mut().unwrap().observe(&Event::PlaybackRestart);
+            assert!(r.poll_motion(&current, now).is_none() && r.ready());
         }
     }
 
     #[test]
     fn paused_deltas_use_the_latest_displayed_frame_and_never_publish_a_target() {
-        let mut current = Observed::default();
-        current.state.duration = Some(Duration::from_secs(10));
-        current.state.position = Duration::from_millis(1500);
+        let mut c = Observed::default();
+        c.state.duration = Some(Duration::from_secs(10));
+        c.state.position = Duration::from_millis(1500);
         let forward = Action::SeekBy(5);
-        assert_eq!(seek_at_dispatch(forward, &current), forward);
-        current.state.paused = true;
+        assert_eq!(seek_at_dispatch(forward, &c), forward);
+        c.state.paused = true;
         let at = |ms| Action::Seek(Duration::from_millis(ms));
-        assert_eq!(seek_at_dispatch(forward, &current), at(6500));
-        assert_eq!(current.state.position, Duration::from_millis(1500));
-        assert_eq!(seek_at_dispatch(Action::SeekBy(i32::MIN), &current), at(0));
-        current.state.position = Duration::from_millis(6500);
-        assert_eq!(seek_at_dispatch(forward, &current), at(10000));
-        assert_eq!(seek_at_dispatch(Action::SeekBy(-5), &current), at(1500));
-        assert_eq!(
-            seek_at_dispatch(Action::FrameBack, &current),
-            Action::FrameBack
-        );
+        assert_eq!(seek_at_dispatch(forward, &c), at(6500));
+        assert_eq!(c.state.position, Duration::from_millis(1500));
+        assert_eq!(seek_at_dispatch(Action::SeekBy(i32::MIN), &c), at(0));
+        c.state.position = Duration::from_millis(6500);
+        assert_eq!(seek_at_dispatch(forward, &c), at(10000));
+        assert_eq!(seek_at_dispatch(Action::SeekBy(-5), &c), at(1500));
+        assert_eq!(seek_at_dispatch(Action::FrameBack, &c), Action::FrameBack);
     }
 
     #[test]
     fn frame_back_waits_for_both_seek_restart_and_its_own_reply() {
-        let now = Instant::now();
-        let mut r = Receipts::default();
-        let mut c = Observed::default();
+        let (now, mut r, mut c) = (Instant::now(), Receipts::default(), Observed::default());
         c.state.paused = true;
         let id = started(&mut r, Action::FrameBack);
         r.motion = Motion::begin(Action::FrameBack, c.state.position, now);
-        let motion = r.motion.as_mut().unwrap();
-        motion.observe(&Event::PlaybackRestart);
-        assert!(
-            !motion.settled(&c),
-            "an unrelated restart cannot finish a step"
-        );
-        motion.observe(&Event::Seek);
-        motion.observe(&Event::PlaybackRestart);
-        assert_eq!(r.poll_motion(&c, now), None);
-        assert!(!r.ready(), "the command reply is still outstanding");
+        let m = r.motion.as_mut().unwrap();
+        m.observe(&Event::PlaybackRestart);
+        assert!(!m.settled(&c));
+        m.observe(&Event::Seek);
+        m.observe(&Event::PlaybackRestart);
+        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
         assert_eq!(r.reply(id, 0), Reply::Done);
         c.seeking = true;
-        assert_eq!(r.poll_motion(&c, now), None);
-        assert!(!r.ready());
+        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
         c.seeking = false;
-        assert_eq!(r.poll_motion(&c, now), None);
-        assert!(r.ready());
+        assert!(r.poll_motion(&c, now).is_none() && r.ready());
 
         let id = started(&mut r, Action::FrameBack);
         r.motion = Motion::begin(Action::FrameBack, c.state.position, now);
@@ -1070,18 +991,14 @@ mod tests {
 
     #[test]
     fn forward_step_requires_a_pause_and_timeouts_revoke_late_replies() {
-        let now = Instant::now();
-        let mut r = Receipts::default();
-        let mut c = Observed::default();
+        let (now, mut r, mut c) = (Instant::now(), Receipts::default(), Observed::default());
         let id = started(&mut r, Action::FrameForward);
         r.motion = Motion::begin(Action::FrameForward, c.state.position, now);
         assert_eq!(r.reply(id, 0), Reply::Done);
         c.state.position = Duration::from_millis(50);
-        assert_eq!(r.poll_motion(&c, now), None);
-        assert!(!r.ready(), "the native frame counter has not paused yet");
+        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
         c.state.paused = true;
-        assert_eq!(r.poll_motion(&c, now), None);
-        assert!(r.ready());
+        assert!(r.poll_motion(&c, now).is_none() && r.ready());
 
         let action = Action::SeekBy(-30);
         let late = started(&mut r, action);
@@ -1091,15 +1008,16 @@ mod tests {
             Some(action)
         );
         let next = started(&mut r, Action::Volume(12));
-        assert_eq!(r.reply(late, 0), Reply::Stale);
-        assert_eq!(r.reply(next, 0), Reply::Done);
+        assert_eq!(
+            (r.reply(late, 0), r.reply(next, 0)),
+            (Reply::Stale, Reply::Done)
+        );
     }
 
     #[test]
     fn a_timed_out_native_step_restores_pause_before_another_input() {
         let client = super::super::open(0.into()).unwrap();
-        let mut current = Observed::default();
-        let mut r = Receipts::default();
+        let (mut current, mut r) = (Observed::default(), Receipts::default());
         let late = started(&mut r, Action::FrameForward);
         r.motion = Motion::begin(
             Action::FrameForward,
@@ -1111,48 +1029,47 @@ mod tests {
             r.dispatch(&client, &mut current, &rx),
             Ok(Some(Action::FrameForward))
         );
-        assert!(!r.ready(), "the automatic pause is still pending");
-        assert_eq!(r.reply(late, 0), Reply::Stale);
+        assert!(!r.ready() && r.reply(late, 0) == Reply::Stale);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !r.ready() || !current.state.paused {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "no native pause after a timeout");
-            let event = client.wait_event(remaining.as_secs_f64()).unwrap();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero());
+            let event = client.wait_event(rem.as_secs_f64()).unwrap();
             assert_eq!(r.observe(&client, &mut current, &event), Ok(None));
             current.event(event).unwrap();
         }
     }
 
     fn change_at(now: Instant) -> (Receipts, Observed) {
-        let mut receipts = Receipts {
+        let mut r = Receipts {
             switching: Some(Switch::new(17, Action::CycleAudio, now)),
             ..Receipts::default()
         };
-        let mut current = Observed::default();
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
-        current.property("aid", Value::Str("3".to_owned()));
-        assert_eq!(current.audio_target(Action::CycleAudio), Some(17));
-        current.property("current-ao", Value::Str("null".to_owned()));
-        current.property("audio-params/samplerate", Value::Int(16000));
-        request(&mut receipts, &current, now, Request::Select(17));
-        (receipts, current)
+        let mut c = Observed::default();
+        set_tracks(&mut c, &[3, 17], "3");
+        assert_eq!(c.audio_target(Action::CycleAudio), Some(17));
+        c.property("current-ao", Value::Str("null".into()));
+        c.property(RATE, Value::Int(16000));
+        request(&mut r, &c, now, Request::Select(17));
+        (r, c)
     }
 
     const RATE: &str = "audio-params/samplerate";
     const PTS: &str = "audio-pts";
 
     fn request(r: &mut Receipts, c: &Observed, now: Instant, expected: Request) -> u64 {
-        let mut requested = None;
+        let mut id = None;
         assert_eq!(
-            r.poll_switch(c, now, |serial, op| {
+            r.poll_switch(c, now, |s, op| {
                 assert_eq!(op, expected);
-                requested = Some(serial);
+                id = Some(s);
                 true
             }),
             None
         );
-        requested.expect("missing audio route query")
+        id.unwrap()
     }
+
     fn wait(r: &mut Receipts, c: &Observed, now: Instant) {
         assert_eq!(
             r.poll_switch(c, now, |_, _| panic!("query too early")),
@@ -1162,13 +1079,14 @@ mod tests {
     }
 
     fn answer(id: u64, name: &str, value: Value) -> Event {
+        let error = if value == Value::None {
+            iris_mpv::PROPERTY_UNAVAILABLE
+        } else {
+            0
+        };
         Event::GetPropertyReply {
             id,
-            error: if value == Value::None {
-                iris_mpv::PROPERTY_UNAVAILABLE
-            } else {
-                0
-            },
+            error,
             name: name.into(),
             value,
         }
@@ -1200,11 +1118,7 @@ mod tests {
         r.audio_event(&answer(stale, RATE, Value::Int(16000)), &mut c, later);
         assert!(!c.ready());
         r.audio_event(&answer(fresh, RATE, Value::Int(16000)), &mut c, later);
-        assert!(c.ready());
-        assert!(
-            !r.ready(),
-            "sample rate alone must not release the queued seek"
-        );
+        assert!(c.ready() && !r.ready());
         request(&mut r, &c, later, Request::Clock);
     }
 
@@ -1220,9 +1134,15 @@ mod tests {
         wait(&mut r, &c, now);
         c.property("aid", Value::Str("17".into()));
         assert_eq!(c.audio_target(Action::CycleAudio), Some(3));
-        c.property("seeking", Value::Flag(true));
-        wait(&mut r, &c, now);
-        c.property("seeking", Value::Flag(false));
+        for (k, v) in [
+            ("seeking", Value::Flag(true)),
+            ("seeking", Value::Flag(false)),
+        ] {
+            c.property(k, v);
+            if c.seeking {
+                wait(&mut r, &c, now);
+            }
+        }
         c.property("current-ao", Value::None);
         wait(&mut r, &c, now);
         c.property("current-ao", Value::Str("null".into()));
@@ -1243,13 +1163,11 @@ mod tests {
         r.audio_event(&clock(first), &mut c, later);
         assert!(!r.ready());
         r.audio_event(&clock(second), &mut c, later);
-        // An event later in the same batch can invalidate this answer.
         assert!(!r.ready());
         r.audio_event(&Event::AudioReconfig, &mut c, later);
         let third = check(&mut r, &mut c, later);
         r.audio_event(&clock(third), &mut c, later);
-        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
-        assert!(r.ready());
+        assert!(r.poll_switch(&c, later, |_, _| panic!()).is_none() && r.ready());
     }
 
     #[test]
@@ -1260,8 +1178,8 @@ mod tests {
         r.audio_event(&Event::AudioReconfig, &mut c, now);
         assert_eq!(r.reply(r.last, 0), Reply::Done);
         let missing = |r: &mut Receipts, c: &mut Observed, t| {
-            let format = request(r, c, t, Request::SampleRate);
-            r.audio_event(&answer(format, RATE, Value::Int(16000)), c, t);
+            let fmt = request(r, c, t, Request::SampleRate);
+            r.audio_event(&answer(fmt, RATE, Value::Int(16000)), c, t);
             let id = request(r, c, t, Request::Clock);
             r.audio_event(&answer(id, "", Value::None), c, t);
         };
@@ -1271,14 +1189,12 @@ mod tests {
         c.property("pause", Value::Flag(true));
         missing(&mut r, &mut c, later);
         c.property("pause", Value::Flag(false));
-        // Even a successful paused fallback expires if playback resumes before dispatch.
         c.property("seeking", Value::Flag(true));
         wait(&mut r, &c, later);
         c.property("seeking", Value::Flag(false));
         c.property("pause", Value::Flag(true));
         missing(&mut r, &mut c, later);
-        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
-        assert!(r.ready());
+        assert!(r.poll_switch(&c, later, |_, _| panic!()).is_none() && r.ready());
 
         let (mut r, _) = change_at(now);
         let stale = r.last;
@@ -1288,8 +1204,10 @@ mod tests {
         );
         assert!(r.ready());
         let active = started(&mut r, Action::Toggle);
-        assert_eq!(r.reply(stale, 0), Reply::Stale);
-        assert_eq!(r.reply(active, 0), Reply::Done);
+        assert_eq!(
+            (r.reply(stale, 0), r.reply(active, 0)),
+            (Reply::Stale, Reply::Done)
+        );
         assert!(r.ready());
     }
 
@@ -1305,8 +1223,7 @@ mod tests {
         r.audio_event(&answer(rate, RATE, Value::Int(16000)), &mut c, now);
         let clock = request(&mut r, &c, now, Request::Clock);
         r.audio_event(&answer(clock, "", Value::None), &mut c, now);
-        assert_eq!(r.poll_switch(&c, now, |_, _| panic!()), None);
-        assert!(r.ready(), "a paused track must still accept commands");
+        assert!(r.poll_switch(&c, now, |_, _| panic!()).is_none() && r.ready());
         (r, c)
     }
 
@@ -1320,8 +1237,10 @@ mod tests {
         let later = now + Duration::from_secs(4);
         r.audio_event(&answer(clock, PTS, Value::Double(1.4)), &mut c, later);
         let rejected = r.poll_switch(&c, later, |_, _| panic!());
-        assert_eq!(r.reply(speed, 0), Reply::Done);
-        assert_eq!(rejected, Some(Action::CycleAudio));
+        assert_eq!(
+            (r.reply(speed, 0), rejected),
+            (Reply::Done, Some(Action::CycleAudio))
+        );
     }
 
     #[test]
@@ -1335,8 +1254,7 @@ mod tests {
         r.audio_event(&answer(clock, "", Value::None), &mut c, later);
         assert_eq!(
             r.poll_switch(&c, later + Duration::from_secs(4), |_, _| panic!()),
-            Some(Action::CycleAudio),
-            "a moving video clock cannot confirm the selected audio"
+            Some(Action::CycleAudio)
         );
         assert!(r.ready());
     }
@@ -1386,11 +1304,11 @@ mod tests {
             c.property("pause", Value::Flag(false));
             let _ = request(&mut r, &c, now, Request::Clock);
             c.property(name, value);
-            assert_eq!(
-                r.poll_switch(&c, now + Duration::from_secs(8), |_, _| panic!()),
-                None
+            assert!(
+                r.poll_switch(&c, now + Duration::from_secs(8), |_, _| panic!())
+                    .is_none()
+                    && r.ready()
             );
-            assert!(r.ready());
         }
     }
 
@@ -1413,7 +1331,6 @@ mod tests {
         assert_eq!(r.reply(r.last, 0), Reply::Done);
         enable_paused_preroll(&mut r, &mut c, now);
         let seek = request(&mut r, &c, now, Request::Resync(Duration::ZERO));
-        // A restart may precede its receipt. Neither one alone releases commands.
         r.audio_event(&Event::Seek, &mut c, now);
         r.audio_event(&Event::PlaybackRestart, &mut c, now);
         wait(&mut r, &c, now);
@@ -1429,8 +1346,7 @@ mod tests {
             &mut c,
             now,
         );
-        assert_eq!(r.reply(restore, 0), Reply::Done);
-        assert!(!r.restoring());
+        assert!(r.reply(restore, 0) == Reply::Done && !r.restoring());
         let rate = request(&mut r, &c, now, Request::SampleRate);
         r.audio_event(&answer(rate, "", Value::None), &mut c, now);
         wait(&mut r, &c, now);
@@ -1460,8 +1376,6 @@ mod tests {
         assert_eq!(r.reply(select, 0), Reply::Done);
         c.property("aid", Value::Str("17".into()));
         r.audio_event(&Event::AudioReconfig, &mut c, now);
-        // A transient position during reconfiguration must not become the
-        // destination of the in-place recovery or a speculative UI clock.
         c.property("time-pos", Value::Double(2.0));
         enable_paused_preroll(&mut r, &mut c, now);
         c.property("seeking", Value::Flag(true));
@@ -1475,7 +1389,6 @@ mod tests {
         );
         assert_eq!(c.state.position, Duration::from_secs(2));
 
-        // A late restart from the track change precedes the resync's own Seek.
         r.audio_event(&Event::PlaybackRestart, &mut c, now);
         assert_eq!(r.reply(seek, 0), Reply::Done);
         wait(&mut r, &c, now);
@@ -1485,7 +1398,6 @@ mod tests {
         r.audio_event(&Event::PlaybackRestart, &mut c, now);
         wait(&mut r, &c, now);
         c.property("seeking", Value::Flag(false));
-        // A new Seek in the same batch invalidates the earlier restart.
         r.audio_event(&Event::Seek, &mut c, now);
         wait(&mut r, &c, now);
         r.audio_event(&Event::PlaybackRestart, &mut c, now);
@@ -1524,86 +1436,69 @@ mod tests {
 
     #[test]
     fn direct_selection_checks_the_actual_list_again_before_a_deferred_switch() {
-        let now = Instant::now();
-        let mut current = Observed::default();
-        current.property(
-            "track-list",
-            crate::worker::tests::audio_tracks(&[3, 17, 42]),
-        );
-        current.property("aid", Value::Str("3".into()));
-        let choice = iris_core::AudioTrack {
+        let (now, mut current) = (Instant::now(), Observed::default());
+        set_tracks(&mut current, &[3, 17, 42], "3");
+        let action = Action::SelectAudio(iris_core::AudioTrack {
             ordinal: 3,
             ..current.state.audio.unwrap()
-        };
-        let action = Action::SelectAudio(choice);
+        });
         assert_eq!(current.audio_target(action), Some(42));
         assert_eq!(current.audio_target(Action::CycleAudio), Some(17));
-        let mut receipts = Receipts {
+        let mut r = Receipts {
             switching: Some(Switch::new(42, action, now)),
             ..Receipts::default()
         };
         current.seeking = true;
-        wait(&mut receipts, &current, now);
-        current.property(
-            "track-list",
-            crate::worker::tests::audio_tracks(&[3, 42, 17]),
-        );
+        wait(&mut r, &current, now);
+        set_tracks(&mut current, &[3, 42, 17], "");
         current.seeking = false;
         assert_eq!(current.audio_target(action), None);
         assert_eq!(
-            receipts.poll_switch(&current, now, |_, _| panic!("stale track")),
+            r.poll_switch(&current, now, |_, _| panic!("stale track")),
             Some(action)
         );
-        assert!(receipts.ready());
-        // Returning to the original order does not revive the old menu.
-        current.property(
-            "track-list",
-            crate::worker::tests::audio_tracks(&[3, 17, 42]),
-        );
+        assert!(r.ready());
+        set_tracks(&mut current, &[3, 17, 42], "");
         assert_eq!(current.audio_target(action), None);
     }
 
     #[test]
     fn a_selected_track_keeps_its_own_failure_identity_through_pause_and_resume() {
-        let now = Instant::now();
-        let mut current = Observed::default();
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
-        current.property("aid", Value::Str("3".into()));
+        let (now, mut current) = (Instant::now(), Observed::default());
+        set_tracks(&mut current, &[3, 17], "3");
         current.property("current-ao", Value::Str("null".into()));
         let action = Action::SelectAudio(iris_core::AudioTrack {
             ordinal: 2,
             ..current.state.audio.unwrap()
         });
-        let mut receipts = Receipts {
+        let mut r = Receipts {
             switching: Some(Switch::new(17, action, now)),
             ..Receipts::default()
         };
-        let select = request(&mut receipts, &current, now, Request::Select(17));
+        let select = request(&mut r, &current, now, Request::Select(17));
         current.state.paused = true;
-        current.property("aid", Value::Str("17".into()));
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
-        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
-        assert_eq!(receipts.reply(select, 0), Reply::Done);
-        let rate = request(&mut receipts, &current, now, Request::SampleRate);
-        receipts.audio_event(&answer(rate, RATE, Value::Int(48000)), &mut current, now);
-        let pts = request(&mut receipts, &current, now, Request::Clock);
-        receipts.audio_event(&answer(pts, "", Value::None), &mut current, now);
-        assert_eq!(receipts.poll_switch(&current, now, |_, _| panic!()), None);
+        set_tracks(&mut current, &[3, 17], "17");
+        r.audio_event(&Event::AudioReconfig, &mut current, now);
+        assert_eq!(r.reply(select, 0), Reply::Done);
+        let rate = request(&mut r, &current, now, Request::SampleRate);
+        r.audio_event(&answer(rate, RATE, Value::Int(48000)), &mut current, now);
+        let pts = request(&mut r, &current, now, Request::Clock);
+        r.audio_event(&answer(pts, "", Value::None), &mut current, now);
+        assert_eq!(r.poll_switch(&current, now, |_, _| panic!()), None);
         current.state.paused = false;
-        let resumed = request(&mut receipts, &current, now, Request::Clock);
+        let resumed = request(&mut r, &current, now, Request::Clock);
         assert_ne!(resumed, pts);
-        receipts.audio_event(&answer(pts, PTS, Value::Double(1.)), &mut current, now);
+        r.audio_event(&answer(pts, PTS, Value::Double(1.)), &mut current, now);
         assert_eq!(
-            receipts.poll_switch(&current, now + Duration::from_secs(4), |_, _| panic!()),
+            r.poll_switch(&current, now + Duration::from_secs(4), |_, _| panic!()),
             Some(action)
         );
-        assert!(receipts.ready());
+        assert!(r.ready());
     }
 
     #[test]
     fn level_receipts_never_release_an_unconfirmed_or_newer_write() {
-        let now = Instant::now();
-        let mut current = Observed::default();
+        let (now, mut current) = (Instant::now(), Observed::default());
         current.state.muted = true;
         let action = Action::Volume(38);
         let mut r = Receipts {
@@ -1611,19 +1506,18 @@ mod tests {
             ..Receipts::default()
         };
         assert_eq!(
-            r.poll_levels(&current, now, |_, write| write == Write::Volume(38)),
+            r.poll_levels(&current, now, |_, w| w == Write::Volume(38)),
             None
         );
         let gain = r.last;
-        assert_eq!(r.reply(gain, 0), Reply::Done);
-        assert!(!r.ready());
+        assert!(r.reply(gain, 0) == Reply::Done && !r.ready());
         assert_eq!(
             r.poll_levels(&current, now, |_, _| panic!("too soon")),
             None
         );
         current.property("volume", Value::Double(levels::mpv_volume(38)));
         assert_eq!(
-            r.poll_levels(&current, now, |_, write| write == Write::Muted(false)),
+            r.poll_levels(&current, now, |_, w| w == Write::Muted(false)),
             None
         );
         let unmute = r.last;
@@ -1644,50 +1538,75 @@ mod tests {
             Some(action)
         );
         let fresh = started(&mut r, Action::Toggle);
-        assert_eq!(r.reply(stale, 0), Reply::Stale);
-        assert_eq!(r.reply(fresh, 0), Reply::Done);
+        assert_eq!(
+            (r.reply(stale, 0), r.reply(fresh, 0)),
+            (Reply::Stale, Reply::Done)
+        );
         assert!(r.ready());
     }
 
     #[test]
     fn eof_frame_back_plans_exact_seek_to_duration_with_pause_when_playing() {
-        let mut observed = Observed::default();
-        observed.state.duration = Some(Duration::from_secs(6));
-        assert_eq!(frame_back_plan(&observed), FrameBackPlan::StepBack);
-
-        observed.state.ended = true;
-        observed.state.paused = false;
-        assert_eq!(
-            frame_back_plan(&observed),
-            FrameBackPlan::SeekToEnd {
-                pause_first: true,
-                duration: Duration::from_secs(6),
-            }
-        );
-
-        observed.state.paused = true;
-        assert_eq!(
-            frame_back_plan(&observed),
-            FrameBackPlan::SeekToEnd {
-                pause_first: false,
-                duration: Duration::from_secs(6),
-            }
-        );
-
-        observed.state.duration = None;
-        assert_eq!(frame_back_plan(&observed), FrameBackPlan::StepBack);
+        let mut obs = Observed::default();
+        obs.state.duration = Some(Duration::from_secs(6));
+        assert_eq!(eof_frame_back_target(&obs), None);
+        obs.state.ended = true;
+        for paused in [false, true] {
+            obs.state.paused = paused;
+            assert_eq!(
+                eof_frame_back_target(&obs),
+                Some((!paused, Duration::from_secs(6)))
+            );
+        }
+        obs.state.duration = None;
+        assert_eq!(eof_frame_back_target(&obs), None);
     }
 
     #[test]
     fn delayed_or_failed_controls_cannot_end_the_player() {
-        let mut receipts = Receipts::default();
-        let first = started(&mut receipts, Action::Toggle);
-        assert_eq!(receipts.reply(first + 1, -1), Reply::Stale);
-        assert!(!receipts.ready());
-        assert_eq!(receipts.reply(first, -1), Reply::Rejected(Action::Toggle));
-        let replay = started(&mut receipts, Action::Replay);
-        assert_eq!(receipts.reply(first, -1), Reply::Stale);
-        assert_eq!(receipts.reply(replay, 0), Reply::Resume);
-        assert!(receipts.ready());
+        let mut r = Receipts::default();
+        let first = started(&mut r, Action::Toggle);
+        assert!(r.reply(first + 1, -1) == Reply::Stale && !r.ready());
+        assert_eq!(r.reply(first, -1), Reply::Rejected(Action::Toggle));
+        let replay = started(&mut r, Action::Replay);
+        assert_eq!(
+            (r.reply(first, -1), r.reply(replay, 0)),
+            (Reply::Stale, Reply::Resume)
+        );
+        assert!(r.ready());
+    }
+
+    #[test]
+    fn forward_seek_landing_on_eof_settles_without_playback_restart_timeout() {
+        let now = Instant::now();
+        for use_end in [false, true] {
+            let (mut r, mut cur, act) =
+                (Receipts::default(), Observed::default(), Action::SeekBy(10));
+            let serial = started(&mut r, act);
+            r.motion = Motion::begin(act, Duration::from_secs(5), now);
+            cur.seeking = true;
+            let eof_prop = Event::PropertyChange {
+                id: 11,
+                name: "eof-reached".into(),
+                value: Value::Flag(true),
+            };
+            r.motion.as_mut().unwrap().observe(&eof_prop);
+            assert!(!r.ready());
+            r.motion.as_mut().unwrap().observe(&Event::Seek);
+            let ev = if use_end {
+                Event::EndFile {
+                    reason: iris_mpv::EndReason::Eof,
+                    error: 0,
+                    playlist_entry_id: 1,
+                }
+            } else {
+                eof_prop
+            };
+            r.motion.as_mut().unwrap().observe(&ev);
+            assert_eq!(r.reply(serial, 0), Reply::Done);
+            assert!(r.poll_motion(&cur, now).is_none() && !r.ready());
+            cur.seeking = false;
+            assert!(r.poll_motion(&cur, now).is_none() && r.ready());
+        }
     }
 }

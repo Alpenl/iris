@@ -436,6 +436,9 @@ impl Desktop {
             Err(_) => Some(("未能读写列表，请重试", "Could not access playlists. Retry.")),
             Ok(page) => {
                 let mut status = None;
+                let row_pos = |store: &iris_data::playlist::PlaylistStore, id: RowId| {
+                    store.list().rows().iter().position(|r| r.id == id)
+                };
                 let cursor = match (&page, pending.effect) {
                     (Page::List(store), Effect::Play(selected, saved)) => {
                         if saved.is_some() && saved != store.checkpoint() {
@@ -476,7 +479,7 @@ impl Desktop {
                         let _ = self.player.update_playlist(previous, store.list());
                         status = Some(("列表已保存", "Playlist saved."));
                         Some(
-                            row.and_then(|id| store.list().rows().iter().position(|r| r.id == id))
+                            row.and_then(|id| row_pos(store, id))
                                 .unwrap_or_else(|| store.list().rows().len().saturating_sub(1)),
                         )
                     }
@@ -486,22 +489,12 @@ impl Desktop {
                     }
                     (Page::List(store), Effect::Saved(position)) => {
                         status = Some(("已保存播放位置", "Playback position saved."));
-                        store
-                            .list()
-                            .rows()
-                            .iter()
-                            .position(|r| r.id == position.selected.row)
+                        row_pos(store, position.selected.row)
                     }
                     (Page::List(store), Effect::Browse) => Some(
                         store
                             .checkpoint()
-                            .and_then(|p| {
-                                store
-                                    .list()
-                                    .rows()
-                                    .iter()
-                                    .position(|r| r.id == p.selected.row)
-                            })
+                            .and_then(|p| row_pos(store, p.selected.row))
                             .unwrap_or(0),
                     ),
                     (Page::Catalog(items), Effect::Browse) => {

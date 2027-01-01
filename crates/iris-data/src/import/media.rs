@@ -43,19 +43,12 @@ pub enum Selection {
 
 impl Selection {
     fn read(self, source: &Path, db: &Database<'_>) -> Result<Snapshot> {
+        use metadata::{ANNOTATION_BYTES, FOLDER_BYTES};
         let (name, lock, limit) = match self {
             Self::Favorites => ("records.tsv", "records.lock", 16 << 20),
             Self::Queue => ("queue.json", "queue.lock", QUEUE_BYTES),
-            Self::Annotations => (
-                "annotations.json",
-                "annotations.lock",
-                metadata::ANNOTATION_BYTES,
-            ),
-            Self::FolderSkips => (
-                "folder-skips.json",
-                "folder-skips.lock",
-                metadata::FOLDER_BYTES,
-            ),
+            Self::Annotations => ("annotations.json", "annotations.lock", ANNOTATION_BYTES),
+            Self::FolderSkips => ("folder-skips.json", "folder-skips.lock", FOLDER_BYTES),
         };
         Snapshot::read_file(source, db.profile().root()?, name, Some(lock), limit)
     }
@@ -87,8 +80,8 @@ struct SourceRow {
 // document only, without inventing a selection or changing playback policy.
 fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
     if selection == Selection::Favorites {
-        return Ok(frozen::favorites(bytes)
-            .ok_or(InvalidSource)?
+        let favs = frozen::favorites(bytes).ok_or(InvalidSource)?;
+        return Ok(favs
             .into_iter()
             .map(|(row, uri)| SourceRow {
                 row,
@@ -97,8 +90,6 @@ fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
             })
             .collect());
     }
-    // A struct deserializer alone also accepts positional arrays. Both the
-    // document and every item must use the frozen writer's named fields.
     let queue: Queue = bounded_json::decode_exact(bytes, QUEUE_BYTES).map_err(|_| InvalidSource)?;
     if queue.version != 1
         || !matches!(
@@ -114,20 +105,18 @@ fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
-            if !matches!(row.kind.as_str(), "video" | "photo" | "audio")
-                || row.uri.is_empty()
-                || row.uri.len() > 8192
-                || has_control_or_bidi(&row.uri)
-                || has_control_or_bidi(&row.title)
-                || (!row.title.is_empty() && !valid_label(&row.title))
-            {
-                return Err(InvalidSource);
-            }
-            Ok(SourceRow {
+            let ok = matches!(row.kind.as_str(), "video" | "photo" | "audio")
+                && !row.uri.is_empty()
+                && row.uri.len() <= 8192
+                && !has_control_or_bidi(&row.uri)
+                && !has_control_or_bidi(&row.title)
+                && (row.title.is_empty() || valid_label(&row.title));
+            ok.then_some(SourceRow {
                 row: index + 1,
                 uri: row.uri,
                 title: (!row.title.is_empty()).then_some(row.title),
             })
+            .ok_or(InvalidSource)
         })
         .collect()
 }
@@ -162,6 +151,49 @@ struct Plan {
     writes: Vec<Write>,
 }
 
+fn index_wanted_uris<'a>(
+    library: &'a LibraryIndex,
+    wanted: &HashSet<&str>,
+) -> HashMap<String, Option<(&'a iris_core::library::Entry, [u8; 32])>> {
+    let mut indexed = HashMap::new();
+    if wanted.is_empty() {
+        return indexed;
+    }
+    let tails: HashSet<&[u8]> = wanted
+        .iter()
+        .map(|u| u.rsplit('/').next().unwrap_or("").as_bytes())
+        .collect();
+    let mut uri = String::with_capacity(128);
+    for entry in library.view().entries() {
+        if let Location::Local(file) = &entry.location {
+            if let Some(tail) = frozen::ascii_uri_tail(&file.path)
+                && !tails.contains(tail)
+            {
+                continue;
+            }
+            if frozen::local_uri_into(&file.path, &mut uri) && wanted.contains(uri.as_str()) {
+                if let Some(slot) = indexed.get_mut(uri.as_str()) {
+                    *slot = None;
+                } else {
+                    indexed.insert(uri.clone(), Some((entry, file.digest)));
+                }
+            }
+        }
+    }
+    indexed
+}
+
+pub(super) fn unresolved_reason<V>(
+    indexed: &HashMap<String, Option<V>>,
+    uri: &str,
+) -> UnmatchedReason {
+    if indexed.contains_key(uri) {
+        UnmatchedReason::Ambiguous
+    } else {
+        frozen::absent(uri)
+    }
+}
+
 fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     let library = LibraryIndex::open(db).map_err(|error| match error {
         IndexError::Database(err) => ImportError::from(err),
@@ -175,19 +207,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     };
     let rows = rows(selection, bytes)?;
     let wanted: HashSet<_> = rows.iter().map(|row| row.uri.as_str()).collect();
-    let mut indexed = HashMap::new();
-    for entry in library.view().entries() {
-        if let Location::Local(file) = &entry.location
-            && let Some(uri) = frozen::local_uri(&file.path)
-            && wanted.contains(uri.as_str())
-        {
-            // Even a live path may have an older, disconnected occupant.
-            indexed
-                .entry(uri)
-                .and_modify(|item| *item = None)
-                .or_insert(Some(entry));
-        }
-    }
+    let indexed = index_wanted_uris(&library, &wanted);
     let mut summary = Report {
         status: Status::Conflict,
         source_bytes: bytes.len() as u64,
@@ -197,26 +217,20 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         offline: 0,
     };
     drop(wanted);
-    let (mut tracks, mut all_favorites, mut binding) =
-        (Vec::new(), true, digest::Context::new(&SHA256));
+    let (mut tracks, mut all_fav, mut bind) = (Vec::new(), true, digest::Context::new(&SHA256));
     for SourceRow { row, uri, title } in rows {
-        let entry = match indexed.get(&uri) {
-            Some(Some(entry)) => entry,
-            other => {
-                let reason = if other.is_some() {
-                    UnmatchedReason::Ambiguous
-                } else {
-                    frozen::absent(&uri)
-                };
-                summary.unmatched.push(Unmatched { row, reason });
-                continue;
-            }
+        let Some(Some((entry, _))) = indexed.get(&uri) else {
+            summary.unmatched.push(Unmatched {
+                row,
+                reason: unresolved_reason(&indexed, &uri),
+            });
+            continue;
         };
         summary.offline += usize::from(!entry.available);
-        all_favorites &= entry.favorite;
+        all_fav &= entry.favorite;
         let media = entry.key;
-        binding.update(&media.content.0.to_be_bytes());
-        binding.update(&media.revision.0.to_be_bytes());
+        bind.update(&media.content.0.to_be_bytes());
+        bind.update(&media.revision.0.to_be_bytes());
         tracks.push(Track { media, title });
     }
     let mut plan = Plan {
@@ -226,22 +240,15 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     if !plan.summary.unmatched.is_empty() {
         return Ok(plan);
     }
-    let binding = binding.finish();
+    let binding = bind.finish();
     if let Some(record) = db.get(collection, marker)? {
-        // Never resurrect a deleted list or reapply a favorite the user
-        // explicitly cleared. The original commit revision is the list ID.
         let unchanged = record.value == binding.as_ref()
             && if selection == Selection::Favorites {
-                all_favorites
+                all_fav
             } else {
-                PlaylistStore::open(db, PlaylistId(record.revision))?.is_some_and(|store| {
-                    store.list().name() == LIST_NAME
-                        && store
-                            .list()
-                            .rows()
-                            .iter()
-                            .map(|r| &r.track)
-                            .eq(tracks.iter())
+                PlaylistStore::open(db, PlaylistId(record.revision))?.is_some_and(|s| {
+                    s.list().name() == LIST_NAME
+                        && s.list().rows().iter().map(|r| &r.track).eq(tracks.iter())
                 })
             };
         if unchanged {
@@ -249,7 +256,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         }
         return Ok(plan);
     }
-    if tracks.is_empty() || (selection == Selection::Favorites && all_favorites) {
+    if tracks.is_empty() || (selection == Selection::Favorites && all_fav) {
         plan.summary.status = Status::AlreadyMatches;
         return Ok(plan);
     }
@@ -366,9 +373,8 @@ impl Preview {
     pub fn duplicates(&self) -> usize {
         self.summary.duplicates
     }
-    pub fn cancel(self) {
-        drop(self);
-    }
+
+    pub fn cancel(self) {}
 
     pub fn confirm(&mut self, db: &mut Database<'_>) -> Result<Outcome> {
         let result = self.checked_confirm(db);

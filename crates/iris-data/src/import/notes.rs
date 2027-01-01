@@ -34,6 +34,15 @@ enum Frame {
     Verified(FileStamp),
 }
 
+impl Frame {
+    fn stamp(&self) -> Option<&FileStamp> {
+        match self {
+            Self::Missing => None,
+            Self::Damaged(s) | Self::Verified(s) => Some(s),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Version {
     source: Identity,
@@ -52,19 +61,22 @@ fn checked_child(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
         _ => Err(Unavailable),
     }
 }
-
-// a0453e73 stores media frames under the hash of the document ID. For a
-// media note that ID is already the SHA-256 of the exact canonical URI.
 fn assets(notes: &Path, stem: &str) -> Result<Option<PathBuf>> {
-    let folder = if stem == "notes" {
+    let dir = if stem == "notes" {
         "notes.attachments"
     } else {
         "media.attachments"
     };
-    let Some(parent) = checked_child(notes, folder)? else {
+    let Some(parent) = checked_child(notes, dir)? else {
         return Ok(None);
     };
     checked_child(&parent, &sha(stem.as_bytes()))
+}
+fn verify(path: &Path, expected: Option<&FileStamp>) -> Result<()> {
+    if single_file(path).map_err(|_| SourceChanged)?.is_some() != expected.is_some() {
+        return Err(SourceChanged);
+    }
+    FileStamp::verify(path, expected).map_err(|_| SourceChanged)
 }
 
 fn read(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, FileStamp)>> {
@@ -150,13 +162,6 @@ impl Snapshot {
     }
 }
 
-fn verify(path: &Path, expected: Option<&FileStamp>) -> Result<()> {
-    if single_file(path).map_err(|_| SourceChanged)?.is_some() != expected.is_some() {
-        return Err(SourceChanged);
-    }
-    FileStamp::verify(path, expected).map_err(|_| SourceChanged)
-}
-
 impl Version {
     fn verify(&self) -> Result<()> {
         self.source.verify()?;
@@ -174,11 +179,7 @@ impl Version {
             Some(self.images.as_ref().ok_or(SourceChanged)?),
         )?;
         for (digest, frame) in &self.frames {
-            let expected = match frame {
-                Frame::Missing => None,
-                Frame::Damaged(s) | Frame::Verified(s) => Some(s),
-            };
-            verify(&dir.join(format!("{digest}.jpg")), expected)?;
+            verify(&dir.join(format!("{digest}.jpg")), frame.stamp())?;
         }
         Ok(())
     }
@@ -295,22 +296,6 @@ impl Preview {
     pub fn note_id(&self) -> NoteId {
         self.draft.id()
     }
-
-    /// Selected text and referenced images only. Damaged images contribute to
-    /// the source size but are not transferred.
-    pub fn source_bytes(&self) -> u64 {
-        self.version.text.len()
-            + self
-                .version
-                .frames
-                .values()
-                .map(|frame| match frame {
-                    Frame::Missing => 0,
-                    Frame::Damaged(stamp) | Frame::Verified(stamp) => stamp.len(),
-                })
-                .sum::<u64>()
-    }
-
     pub fn markdown(&self) -> &str {
         &self.draft.markdown
     }
@@ -327,9 +312,21 @@ impl Preview {
     pub fn write_bytes(&self) -> u64 {
         self.write_bytes
     }
-    pub fn cancel(self) {
-        drop(self);
+
+    /// Selected text and referenced images only. Damaged images contribute to
+    /// the source size but are not transferred.
+    pub fn source_bytes(&self) -> u64 {
+        let frames: u64 = self
+            .version
+            .frames
+            .values()
+            .filter_map(Frame::stamp)
+            .map(FileStamp::len)
+            .sum();
+        self.version.text.len() + frames
     }
+
+    pub fn cancel(self) {}
 
     /// The caller resolves the cut again for confirmation. The preview never
     /// keeps a path or URI as evidence of continuing access to that medium.
@@ -363,11 +360,11 @@ impl Preview {
             return Err(TargetChanged);
         }
         let stem = &self.version.stem;
-        let snapshot = Snapshot::read(self.source(), db.profile().root()?, stem)?;
-        if self.version != snapshot.version || snapshot.markdown != self.draft.markdown {
+        let snap = Snapshot::read(self.source(), db.profile().root()?, stem)?;
+        if self.version != snap.version || snap.markdown != self.draft.markdown {
             return Err(SourceChanged);
         }
-        let draft = Draft::legacy_document(db, stem, snapshot.markdown, verified)?;
+        let draft = Draft::legacy_document(db, stem, snap.markdown, verified)?;
         if draft.target() != self.target()
             || compare(db, &self.version, &draft)? != (self.status, self.write_bytes)
         {
@@ -384,13 +381,9 @@ impl Preview {
         if !draft.existing_import(db)? {
             let mut blocked = None;
             draft
-                .publish_import(db, self.version.ready().map(|(digest, _)| digest), || {
+                .publish_import(db, self.version.ready().map(|(d, _)| d), || {
                     blocked = self.version.verify().err();
-                    if blocked.is_some() {
-                        Err(DbError::Stale)
-                    } else {
-                        Ok(())
-                    }
+                    blocked.is_none().then_some(()).ok_or(DbError::Stale)
                 })
                 .map_err(|err| blocked.unwrap_or_else(|| err.into()))?;
         }
@@ -423,16 +416,14 @@ mod tests {
         let selected = Snapshot::read(&source, profile.root().unwrap(), "notes").unwrap();
         let draft = Draft::legacy_document(&db, "notes", selected.markdown.clone(), None).unwrap();
         let interrupted = draft.publish_import(&mut db, std::iter::empty(), || {
-            // A non-cooperating writer changes the source after INSERT.
             fs::write(&path, "updated").unwrap();
             assert_eq!(selected.version.verify(), Err(SourceChanged));
             Err(DbError::Stale)
         });
-        assert_eq!(interrupted, Err(DbError::Stale));
-        assert_eq!(db.revision(), Ok(0));
+        assert_eq!((interrupted, db.revision()), (Err(DbError::Stale), Ok(0)));
         assert!(db.search_notes("").unwrap().matches.is_empty());
-        assert_eq!(db.recoverable_originals().unwrap().len(), 1);
         assert!(db.drafts().unwrap().open.is_empty());
+        assert_eq!(db.recoverable_originals().unwrap().len(), 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
         drop(selected);
         drop(db);

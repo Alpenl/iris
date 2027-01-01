@@ -624,3 +624,29 @@ fn a_nonreturning_guest_is_stopped_without_cancelling_another_window() {
     runner.shutdown().unwrap();
     assert!(!other.is_active());
 }
+
+#[test]
+fn early_rejected_ready_finish_releases_pending_session_slot() {
+    let fx = Fixture::install(test_module(TOAST));
+    let other = Fixture::install(test_module(TOAST));
+    let mut runner = Runner::default();
+    let (mut session, grant) = fx.session(WINDOW);
+
+    // Reject 40 consecutive receipts against a mismatched SelectedRelease (> COMMAND_LIMIT = 32)
+    // to prove `Ready::finish` immediately cancels the pending `Call` on `session`.
+    for _ in 0..40 {
+        let ready = wait(fx.send(&mut runner, &mut session, &grant, WINDOW).unwrap()).unwrap();
+        let err = ready.finish(
+            &fx.index,
+            &mut session,
+            &other.installation.1,
+            WINDOW,
+            grant.access(),
+            |_| (),
+        );
+        assert_eq!(err, Err(ErrorCode::StaleHandle));
+    }
+    let valid = wait(fx.send(&mut runner, &mut session, &grant, WINDOW).unwrap()).unwrap();
+    assert_eq!(fx.finish(valid, &mut session, WINDOW), Ok("Ready".into()));
+    runner.shutdown().unwrap();
+}

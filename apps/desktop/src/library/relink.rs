@@ -42,6 +42,13 @@ pub(crate) struct Target {
     base: LibraryRevision,
 }
 
+#[cfg(test)]
+impl Target {
+    pub(crate) fn for_test(key: MediaKey, base: LibraryRevision) -> Self {
+        Self { key, base }
+    }
+}
+
 pub(crate) struct Record {
     pub target: Target,
     pub path: PathBuf,
@@ -101,7 +108,7 @@ fn local(index: &LibraryIndex, target: Target) -> Result<&Path> {
 
 fn rows(index: LibraryIndex, stop: &CancelToken) -> Result<Response> {
     let base = index.revision();
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(index.view().len());
     for entry in index.view().entries() {
         if stop.is_cancelled() {
             return Err(Error::Changed);
@@ -197,8 +204,8 @@ pub(crate) async fn run(
             Edit::Relink(verified)
         }
         Work::Disconnect(target) => Edit::Disconnect(target),
-        Work::Favorite(target, desired) => Edit::Favorite(target, desired),
-        Work::Bookmark(target, desired) => Edit::Bookmark(target, desired),
+        Work::Favorite(target, desired) => Edit::Mark(target, Mark::Favorite(desired)),
+        Work::Bookmark(target, desired) => Edit::Mark(target, Mark::Bookmarked(desired)),
         Work::Refresh => Edit::Refresh,
     };
     let check = stop.clone();
@@ -213,8 +220,7 @@ pub(crate) async fn run(
 
 enum Edit {
     Refresh,
-    Favorite(Target, bool),
-    Bookmark(Target, bool),
+    Mark(Target, Mark),
     Disconnect(Target),
     Relink(iris_data::library::VerifiedRelink),
 }
@@ -229,13 +235,9 @@ fn apply(
     let mut index = LibraryIndex::open(db)?;
     match edit {
         Edit::Refresh => return Ok(index),
-        Edit::Favorite(target, desired) => {
+        Edit::Mark(target, mark) => {
             local(&index, target)?;
-            index.mark_cancellable(db, target.base, target.key, Mark::Favorite(desired), stop)?;
-        }
-        Edit::Bookmark(target, desired) => {
-            local(&index, target)?;
-            index.mark_cancellable(db, target.base, target.key, Mark::Bookmarked(desired), stop)?;
+            index.mark_cancellable(db, target.base, target.key, mark, stop)?;
         }
         Edit::Disconnect(target) => {
             let dir = local(&index, target)?

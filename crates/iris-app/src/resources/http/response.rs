@@ -6,23 +6,18 @@ use iris_core::resource::ReadError;
 
 pub(super) fn strong_tag(tag: &str) -> bool {
     tag.strip_prefix('"')
-        .and_then(|tag| tag.strip_suffix('"'))
-        .is_some_and(|opaque| {
-            opaque
-                .bytes()
-                .all(|b| b == b'!' || (b'#'..=b'~').contains(&b))
-        })
+        .and_then(|t| t.strip_suffix('"'))
+        .is_some_and(|s| s.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
 }
 
 pub(super) fn may_store(headers: &BTreeMap<String, String>) -> bool {
     // This reader has no variant key. Never make a Vary response resumable.
     !headers.contains_key("vary")
-        && !headers.get("cache-control").is_some_and(|value| {
-            value.split(',').any(|directive| {
-                directive
-                    .split('=')
+        && !headers.get("cache-control").is_some_and(|v| {
+            v.split(',').any(|d| {
+                d.split('=')
                     .next()
-                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("no-store"))
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("no-store"))
             })
         })
 }
@@ -41,10 +36,9 @@ pub(super) fn fresh_for(headers: &BTreeMap<String, String>) -> Option<Duration> 
         .ok()?
         .unwrap_or(0);
     let mut lifetime = None;
-    for token in headers.get("cache-control")?.split(',') {
-        let token = token.trim();
-        if ["public", "private", "immutable", "must-revalidate"]
-            .iter()
+    for token in headers.get("cache-control")?.split(',').map(str::trim) {
+        if "public|private|immutable|must-revalidate"
+            .split('|')
             .any(|v| token.eq_ignore_ascii_case(v))
         {
             continue;
@@ -97,23 +91,16 @@ mod tests {
     fn range_reuse_requires_explicit_freshness_without_ambiguous_controls() {
         let mut headers = BTreeMap::new();
         assert_eq!(fresh_for(&headers), None);
-        for value in [
-            "private",
-            "max-age=0",
-            "no-store, max-age=9",
-            "max-age=15, No-Cache",
-            "max-age=9, max-age=10",
-            "max-age=+2",
-        ] {
+        for value in "private|max-age=0|no-store, max-age=9|max-age=15, No-Cache|max-age=9, max-age=10|max-age=+2".split('|') {
             headers.insert("cache-control".into(), value.into());
             assert_eq!(fresh_for(&headers), None);
         }
         headers.insert("cache-control".into(), "private, MAX-AGE=45".into());
         assert_eq!(fresh_for(&headers), Some(Duration::from_secs(15)));
-        headers.insert("age".into(), "42".into());
-        assert_eq!(fresh_for(&headers), Some(Duration::from_secs(3)));
-        headers.insert("age".into(), "45".into());
-        assert_eq!(fresh_for(&headers), None);
+        for (age, want) in [("42", Some(Duration::from_secs(3))), ("45", None)] {
+            headers.insert("age".into(), age.into());
+            assert_eq!(fresh_for(&headers), want);
+        }
         headers.remove("age");
         headers.insert("vary".into(), "Accept-Language".into());
         assert_eq!(fresh_for(&headers), None);
@@ -161,13 +148,7 @@ mod tests {
     #[test]
     fn only_one_strong_validator_and_reusable_responses_are_accepted() {
         assert!(strong_tag("\"v1\""));
-        for bad in [
-            "*",
-            "v1",
-            "W/\"v1\"",
-            "\"one\", \"two\"",
-            "\"line\r\nbreak\"",
-        ] {
+        for bad in "*|v1|W/\"v1\"|\"one\", \"two\"|\"line\r\nbreak\"".split('|') {
             assert!(!strong_tag(bad));
         }
         let mut headers = BTreeMap::new();

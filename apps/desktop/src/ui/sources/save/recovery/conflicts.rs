@@ -50,12 +50,8 @@ fn a_newly_retained_prefix_and_a_reopened_profile_reject_old_save_and_discard_de
 
 #[test]
 fn retaining_the_same_prefix_in_another_window_requires_a_fresh_discard_decision() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let path = output.path().join("selected.bin");
-    let writer = persistent(profile.path(), None);
+    let (_profile, output, path, writer, server) = retained_fixture();
     let client = writer.client();
-    let server = retain(client.clone(), &path);
     let old = load(client.clone(), &path);
     let mut active = load(client.clone(), &path);
     let (_session, file) = reselect(&server, client.profile_id(), "v1");
@@ -97,12 +93,8 @@ fn retaining_the_same_prefix_in_another_window_requires_a_fresh_discard_decision
 
 #[test]
 fn changed_version_expired_source_and_occupied_target_preserve_the_original_receipt() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let path = output.path().join("selected.bin");
-    let writer = persistent(profile.path(), None);
+    let (_profile, output, path, writer, server) = retained_fixture();
     let client = writer.client();
-    let server = retain(client.clone(), &path);
     let original = load(client.clone(), &path);
     let (_session, selected) = reselect(&server, client.profile_id(), "v2");
     assert_eq!(

@@ -46,12 +46,23 @@ impl Waiting {
     }
 }
 
+use unicode_segmentation::UnicodeSegmentation;
+
 pub(super) fn pieces(mut text: &str, limit: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
     while text.len() > limit {
-        let cut = text
-            .floor_char_boundary(limit)
-            .max(text.chars().next().map_or(text.len(), char::len_utf8));
+        let mut cut = 0;
+        for (i, g) in text.grapheme_indices(true) {
+            if i + g.len() > limit {
+                break;
+            }
+            cut = i + g.len();
+        }
+        if cut == 0 {
+            cut = text
+                .floor_char_boundary(limit)
+                .max(text.chars().next().map_or(text.len(), char::len_utf8));
+        }
         let (piece, rest) = text.split_at(cut);
         pieces.push(piece);
         text = rest;

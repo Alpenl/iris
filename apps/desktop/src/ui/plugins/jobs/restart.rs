@@ -5,7 +5,7 @@ use super::{
     LocalTrust, MODEL, PAIR, Persistence, PluginCenter, Pressure, Priority, ProfileClient,
     ProfileMode, ProfileWorker, Progress, ReadScope, Registration, Request, Status, ThreadRole,
     Visibility, WAIT, declaration, eligible, fixture_input, install, installed, read, resource,
-    scan, scope, spawn_thread,
+    scan, scope, spawn_thread, submit_db, uninstall_checked,
 };
 use crate::profile::{
     Location, SubmitError,
@@ -20,9 +20,6 @@ use iris_plugin_host::{
 };
 use std::path::Path;
 
-/// Synchronous Journal methods are invoked only by the dedicated plugin
-/// worker, outside any executor. The writer receives a bounded SQLite
-/// operation, never a model, decoder, archive inspection, or plugin.
 struct Storage<'a> {
     client: &'a ProfileClient,
     id: u64,
@@ -53,9 +50,11 @@ impl<'a> Storage<'a> {
         {
             return Err(Error::Denied);
         }
-        let scope = (profile, self.client.session_id());
-        let active = self.active.clone();
-        let control = self.control.clone();
+        let (scope, active, control) = (
+            (profile, self.client.session_id()),
+            self.active.clone(),
+            self.control.clone(),
+        );
         let pending = self
             .client
             .submit(move |db| {
@@ -127,14 +126,12 @@ fn open(root: &Path, profile: Option<u64>) -> ProfileWorker {
 }
 
 fn owner(center: &PluginCenter, id: &str) -> Registration {
-    let snapshot = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    let item = snapshot.items.iter().find(|r| r.owner.id() == id).unwrap();
+    let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    let item = snap.items.iter().find(|r| r.owner.id() == id).unwrap();
     assert!(item.status == Status::Disabled);
     item.owner.registration().unwrap().clone()
 }
 
-// Distinct from the private, temporary PCM exercise. This fixture consists
-// solely of known public constant frames. Its bytes never enter the journal.
 fn run_job(
     center: &mut PluginCenter,
     queue: &mut Jobs,
@@ -183,7 +180,7 @@ fn run_job(
                         request(),
                         Persistence::ResumeLocal {
                             journal: &mut storage,
-                            checkpoint,
+                            checkpoint
                         }
                     ),
                     Err(Error::Denied)
@@ -224,36 +221,22 @@ fn run_job(
                 trust: &trust,
             };
             assert_eq!(queue.advance(&host, Pressure::Playback), Ok(None));
-            let step = |queue: &mut Jobs| {
-                queue
-                    .advance(&host, Pressure::Interactive)
-                    .unwrap()
-                    .unwrap()
+            let step = |q: &mut Jobs| q.advance(&host, Pressure::Interactive).unwrap().unwrap();
+            let prog = |frames| Progress {
+                id,
+                frames,
+                total: 3,
             };
             if let Some(saved) = resume {
                 assert_eq!(queue.cancel_local(&mut storage, saved), Err(Error::Changed));
-                assert_eq!(
-                    step(queue),
-                    Progress {
-                        id,
-                        frames: 2,
-                        total: 3
-                    }
-                );
-                assert_eq!(
-                    step(queue),
-                    Progress {
-                        id,
-                        frames: 3,
-                        total: 3
-                    }
-                );
-                let current = sessions
+                assert_eq!(step(queue), prog(2));
+                assert_eq!(step(queue), prog(3));
+                let cur = sessions
                     .iter_mut()
                     .find(|s| lease.matches(index, s))
                     .unwrap();
                 assert_eq!(
-                    queue.finish(&host, id, current, lease.scope, Some(&mut storage)),
+                    queue.finish(&host, id, cur, lease.scope, Some(&mut storage)),
                     Ok(Counts {
                         frames: 3,
                         positive: 2
@@ -261,22 +244,19 @@ fn run_job(
                 );
             } else {
                 let first = step(queue);
+                assert_eq!(first, prog(1));
                 assert_eq!(
-                    first,
-                    Progress {
-                        id,
-                        frames: 1,
-                        total: 3
-                    }
+                    queue
+                        .pause_local(&host, &control, &mut storage)
+                        .unwrap()
+                        .progress(),
+                    first
                 );
-                let paused = queue.pause_local(&host, &control, &mut storage).unwrap();
-                assert_eq!(paused.progress(), first);
                 assert_eq!(queue.advance(&host, Pressure::Idle), Ok(None));
             }
         })
         .unwrap();
-    assert!(control.is_cancelled());
-    assert!(center.release_activation(&lease.id));
+    assert!(control.is_cancelled() && center.release_activation(&lease.id));
     assert_eq!(queue.bytes_in_use(), MODEL.len() + 12);
 }
 
@@ -290,19 +270,18 @@ fn pause_and_revoke(root: &Path, client: &ProfileClient) {
     let row = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&b));
     let (store, _, trust) = center.installation(profile, &b).unwrap();
     assert!(center.revoke_fixture(profile, &row));
-    let persisted = client
-        .submit(move |db| {
-            if (db.profile_id(), db.session_id()) != profile
-                || !store.belongs_to(&db.profile().root()?.join("plugins"))
-            {
-                return Err(InstallError::Stale);
-            }
-            trust.persist_revocations(&store)
-        })
-        .unwrap();
-    block_on(persisted.recv()).unwrap().unwrap();
-    assert_eq!(queue.uninstall(&b), 0);
-    assert_eq!(queue.uninstall(&a), MODEL.len() + 12);
+    block_on(submit_db(client, move |db| {
+        if (db.profile_id(), db.session_id()) != profile
+            || !store.belongs_to(&db.profile().root()?.join("plugins"))
+        {
+            return Err(InstallError::Stale);
+        }
+        trust.persist_revocations(&store)
+    }));
+    assert_eq!(
+        (queue.uninstall(&b), queue.uninstall(&a)),
+        (0, MODEL.len() + 12)
+    );
     assert_eq!(queue.bytes_in_use(), 0);
     center.take_runner().shutdown().unwrap();
 }
@@ -320,8 +299,6 @@ fn rechecked(client: &ProfileClient) -> PluginCenter {
         );
         unverified.take_runner().shutdown().unwrap();
     }
-    // Explicitly select the two original independent approvals again. The
-    // profile stored only denials. Do not import either package again.
     for id in PAIR {
         let input = fixture_input(id);
         let (raw, _) = read(&input.join("trust/approval.json"), APPROVAL_LIMIT).unwrap();
@@ -367,20 +344,8 @@ fn resume_and_discard(client: &ProfileClient) {
         let mut row = center.snapshot(ProfileMode::Normal, Filters::default(), None);
         row.selected = row.items.iter().position(|i| i.owner.id() == id).unwrap();
         let selected = center.selected_release(profile, &row).unwrap();
-        assert_eq!(selected.id(), id);
-        assert!(center.retire_selection(profile, &row, &selected, false));
-        let writer = store.clone();
-        let pending = client
-            .submit(move |db| {
-                if (db.profile_id(), db.session_id()) != profile
-                    || !writer.belongs_to(&db.profile().root()?.join("plugins"))
-                {
-                    return Err(InstallError::Stale);
-                }
-                writer.uninstall(&selected)
-            })
-            .unwrap();
-        block_on(pending.recv()).unwrap().unwrap();
+        assert!(selected.id() == id && center.retire_selection(profile, &row, &selected, false));
+        block_on(uninstall_checked(client, profile, &store, selected));
         assert!(store.selected(id).unwrap().is_none());
         if id == PAIR[0] {
             assert_eq!(queue.uninstall(&a), MODEL.len() + 12);
@@ -419,8 +384,7 @@ fn signed_model_jobs_restart_with_fresh_grants_and_terminal_cancellation() {
     let root = temp.path().canonicalize().unwrap();
     spawn_thread(ThreadRole::PluginPoolWorker, move || {
         let worker = open(&root, None);
-        let profile = worker.client().profile_id();
-        let previous = worker.client().session_id();
+        let (profile, previous) = (worker.client().profile_id(), worker.client().session_id());
         pause_and_revoke(&root, &worker.client());
         worker.shutdown().unwrap();
 

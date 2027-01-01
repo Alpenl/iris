@@ -261,19 +261,16 @@ impl Desktop {
             return;
         };
         if action == Button::Close {
-            self.close_markers(window, cx);
-            return;
+            return self.close_markers(window, cx);
         }
         let items = self.timeline_notes();
         if !window.is_window_active() || !panel.allows(action, items.as_deref()) {
             return;
         }
         if !self.can_open_markers() {
-            self.markers_changed(window, cx);
-            return;
+            return self.markers_changed(window, cx);
         }
-        let Some(items) = items else { return };
-        let Some(panel) = self.timeline.notes.panel.as_mut() else {
+        let (Some(items), Some(panel)) = (items, self.timeline.notes.panel.as_mut()) else {
             return;
         };
         match action {
@@ -286,10 +283,11 @@ impl Desktop {
             }
             Button::Scope => panel.all = !panel.all,
             Button::Format => {
-                panel.format = match panel.format {
-                    Format::Markdown => Format::Ffmetadata,
-                    Format::Ffmetadata => Format::Markdown,
-                }
+                panel.format = if panel.format == Format::Markdown {
+                    Format::Ffmetadata
+                } else {
+                    Format::Markdown
+                };
             }
             Button::Discard => {
                 self.timeline.notes.draft = None;
@@ -300,13 +298,9 @@ impl Desktop {
                 ));
                 return;
             }
-            Button::Retry => {
-                self.retry_marker(window, cx);
-                return;
-            }
+            Button::Retry => return self.retry_marker(window, cx),
             Button::Jump | Button::Copy | Button::Save => {
-                self.submit_marker_action(action, window, cx);
-                return;
+                return self.submit_marker_action(action, window, cx);
             }
             Button::Close => return,
         }

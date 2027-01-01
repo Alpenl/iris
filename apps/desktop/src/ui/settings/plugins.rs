@@ -2,12 +2,12 @@
 //! Honest offline plugin management only — no fake online store or dev mode.
 
 use super::{
-    ConfirmSpec, SettingsWindow, cmd_button, confirm_buttons, muted_note, on_activate, status_box,
-    styled_button, tr,
+    ConfirmSpec, SettingsWindow, a11y_button, cmd_button, confirm_buttons, muted_note, on_activate,
+    status_box, styled_button, tr,
     types::{Category, SettingsCommand, Subpage},
 };
 use crate::ui::kit::{ButtonVariant, ThemeTokens, form::toggle, icons};
-use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 
 fn plugin_toggle(
     id: impl Into<SharedString>,
@@ -151,7 +151,6 @@ pub(super) fn render_plugins_page(
             };
             let warn = enabled && plugin.is_error;
             let entity_open = cx.entity().downgrade();
-            let row_id = SharedString::from(format!("settings-plugin-{idx}"));
 
             items.push(
                 div()
@@ -164,13 +163,8 @@ pub(super) fn render_plugins_page(
                     .gap(px(12.))
                     .child(
                         on_activate(
-                            div()
-                                .id(row_id.clone())
-                                .accessibility_id(row_id)
-                                .role(Role::Button)
-                                .aria_label(name.clone())
+                            a11y_button(format!("settings-plugin-{idx}"), name.clone(), t)
                                 .aria_description(subtitle.clone())
-                                .cursor_pointer()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .flex()
@@ -234,46 +228,32 @@ pub(super) fn render_plugins_page(
     }
 
     items.push(view.render_section_heading(tr(english, "管理", "Management"), false, t));
-    items.push(
-        view.render_action_row(
-            "settings-plugins-dir",
-            tr(english, "插件目录", "Plugin directory"),
-            snap.dir_label.as_deref(),
-            cmd_button(
-                "settings-plugins-dir-btn",
-                tr(english, "显示位置", "Reveal"),
-                ButtonVariant::Secondary,
-                snap.dir_label.is_none(),
-                SettingsCommand::PluginRevealDir,
-                t,
-                cx,
-            )
-            .into_any_element(),
-            t,
-        ),
-    );
-    items.push(
-        view.render_action_row(
-            "settings-plugins-rescan",
-            tr(english, "重新扫描插件目录", "Rescan plugin directory"),
-            Some(tr(
-                english,
-                "手动放入已核验插件包后使用",
-                "Refresh after adding verified packages manually",
-            )),
-            cmd_button(
-                "settings-plugins-rescan-btn",
-                tr(english, "扫描", "Rescan"),
-                ButtonVariant::Secondary,
-                false,
-                SettingsCommand::PluginRescan,
-                t,
-                cx,
-            )
-            .into_any_element(),
-            t,
-        ),
-    );
+    items.push(view.render_cmd_row(
+        "settings-plugins-dir",
+        "settings-plugins-dir-btn",
+        tr(english, "插件目录", "Plugin directory"),
+        snap.dir_label.as_deref(),
+        tr(english, "显示位置", "Reveal"),
+        snap.dir_label.is_none(),
+        SettingsCommand::PluginRevealDir,
+        t,
+        cx,
+    ));
+    items.push(view.render_cmd_row(
+        "settings-plugins-rescan",
+        "settings-plugins-rescan-btn",
+        tr(english, "重新扫描插件目录", "Rescan plugin directory"),
+        Some(tr(
+            english,
+            "手动放入已核验插件包后使用",
+            "Refresh after adding verified packages manually",
+        )),
+        tr(english, "扫描", "Rescan"),
+        false,
+        SettingsCommand::PluginRescan,
+        t,
+        cx,
+    ));
 
     items
 }
@@ -472,48 +452,23 @@ pub(super) fn render_plugin_detail(
     }
 
     items.push(view.render_section_heading(tr(english, "管理", "Management"), false, t));
-    items.push(
-        view.render_action_row(
-            "settings-plugin-diag",
-            tr(english, "诊断信息", "Diagnostics"),
-            Some(tr(
-                english,
-                "复制版本、接口、授权与最近状态摘要",
-                "Copy version, interface, grants, and recent state summary",
-            )),
-            cmd_button(
-                "settings-plugin-diag-copy",
-                tr(english, "复制", "Copy"),
-                ButtonVariant::Secondary,
-                false,
-                SettingsCommand::PluginCopyDiagnostics(plugin.id.clone()),
-                t,
-                cx,
-            )
-            .into_any_element(),
-            t,
-        ),
-    );
+    items.push(view.render_cmd_row(
+        "settings-plugin-diag",
+        "settings-plugin-diag-copy",
+        tr(english, "诊断信息", "Diagnostics"),
+        Some(tr(
+            english,
+            "复制版本、接口、授权与最近状态摘要",
+            "Copy version, interface, grants, and recent state summary",
+        )),
+        tr(english, "复制", "Copy"),
+        false,
+        SettingsCommand::PluginCopyDiagnostics(plugin.id.clone()),
+        t,
+        cx,
+    ));
 
     if plugin.can_uninstall {
-        let trailing = confirm_buttons(
-            view,
-            ConfirmSpec {
-                key: format!("uninstall:{}", plugin.id),
-                ask_id: "settings-plugin-uninstall".into(),
-                cancel_id: "settings-plugin-uninstall-cancel".into(),
-                confirm_id: "settings-plugin-uninstall-confirm".into(),
-                ask_label: tr(english, "卸载", "Uninstall"),
-                confirm_label: tr(english, "确认卸载", "Confirm uninstall"),
-                ask_variant: ButtonVariant::Danger,
-                disabled: false,
-                gap: 8.,
-                command: SettingsCommand::PluginUninstall(plugin.id.clone()),
-            },
-            t,
-            english,
-            cx,
-        );
         items.push(view.render_action_row(
             "settings-plugin-uninstall-row",
             tr(english, "卸载插件", "Uninstall plugin"),
@@ -522,7 +477,22 @@ pub(super) fn render_plugin_detail(
                 "移除插件包并撤销已授予权限",
                 "Removes the package and revokes its grants",
             )),
-            trailing,
+            confirm_buttons(
+                view,
+                ConfirmSpec {
+                    key: format!("uninstall:{}", plugin.id),
+                    ask_id: "settings-plugin-uninstall".into(),
+                    ask_label: tr(english, "卸载", "Uninstall"),
+                    confirm_label: tr(english, "确认卸载", "Confirm uninstall"),
+                    ask_variant: ButtonVariant::Danger,
+                    disabled: false,
+                    gap: 8.,
+                    command: SettingsCommand::PluginUninstall(plugin.id.clone()),
+                },
+                t,
+                english,
+                cx,
+            ),
             t,
         ));
     }

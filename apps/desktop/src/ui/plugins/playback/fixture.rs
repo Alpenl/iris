@@ -45,22 +45,19 @@ pub(super) fn matches_declaration(manifest: &Manifest) -> bool {
 #[test]
 fn observer_requires_exact_declaration_and_is_never_an_interactive_install() {
     let expected = declaration();
-    assert!(matches_declaration(&expected));
-    assert!(!supported(&expected));
-    for extra in [Capability::Notifications, Capability::ControlPlayback] {
+    assert!(matches_declaration(&expected) && !supported(&expected));
+    let mutations: [fn(&mut Manifest); 5] = [
+        |m| m.permissions.push(Capability::Notifications),
+        |m| m.permissions.push(Capability::ControlPlayback),
+        |m| m.permissions.clear(),
+        |m| m.commands[0].id = "other".into(),
+        |m| m.subscribe_events.clear(),
+    ];
+    for mutate in mutations {
         let mut altered = declaration();
-        altered.permissions.push(extra);
+        mutate(&mut altered);
         assert!(!matches_declaration(&altered));
     }
-    let mut altered = declaration();
-    altered.permissions.clear();
-    assert!(!matches_declaration(&altered));
-    let mut altered = declaration();
-    altered.commands[0].id = "other".into();
-    assert!(!matches_declaration(&altered));
-    let mut altered = declaration();
-    altered.subscribe_events.clear();
-    assert!(!matches_declaration(&altered));
 }
 
 fn copy_fixture(root: &std::path::Path) {
@@ -105,10 +102,9 @@ pub(super) struct Desk {
 }
 
 fn scan(center: &mut PluginCenter, writer: &Profile) {
-    let request = center
+    let scan = center
         .scan_request((writer.id(), writer.session_id()))
-        .unwrap();
-    let scan = request
+        .unwrap()
         .open(writer.root().unwrap())
         .unwrap()
         .read(&CancelToken::new())
@@ -148,7 +144,7 @@ impl Desk {
         let installed = center.snapshot(ProfileMode::Normal, Filters::default(), None);
         let item = installed.current().unwrap();
         assert!(item.status == Status::Disabled);
-        assert!(item.permissions.as_slice() == [(Capability::ReadState, Grant::None)]);
+        assert_eq!(item.permissions, [(Capability::ReadState, Grant::None)]);
         assert!(installed.offers.is_empty());
         let owner = item.owner.registration().unwrap().clone();
         assert_eq!(owner.id(), ID);

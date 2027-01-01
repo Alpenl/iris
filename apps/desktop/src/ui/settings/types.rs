@@ -8,60 +8,35 @@ use iris_data::{
     config::{Change, Preferences},
 };
 
-/// All seven categories in the Settings sidebar matching `mock/index.html`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(in crate::ui) enum Category {
-    General,
-    #[default]
-    Appearance,
-    Playback,
-    Tracks,
-    Shortcuts,
-    Plugins,
-    About,
+macro_rules! define_categories {
+    ($( $(#[$meta:meta])* $v:ident => ($id:literal, $zh:literal, $en:literal) ),+ $(,)?) => {
+        /// All seven categories in the Settings sidebar matching `mock/index.html`.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub(in crate::ui) enum Category { $( $(#[$meta])* $v ),+ }
+
+        impl Category {
+            pub(crate) const ALL: [Self; 7] = [ $( Self::$v ),+ ];
+            pub(crate) const fn index(self) -> usize { self as usize }
+            pub(crate) const fn id(self) -> &'static str {
+                match self { $( Self::$v => $id ),+ }
+            }
+            pub(crate) const fn label(self, english: bool) -> &'static str {
+                let (zh, en) = match self { $( Self::$v => ($zh, $en) ),+ };
+                if english { en } else { zh }
+            }
+        }
+    };
 }
 
-impl Category {
-    pub(crate) const ALL: [Self; 7] = [
-        Self::General,
-        Self::Appearance,
-        Self::Playback,
-        Self::Tracks,
-        Self::Shortcuts,
-        Self::Plugins,
-        Self::About,
-    ];
-
-    pub(crate) const fn index(self) -> usize {
-        self as usize
-    }
-
-    pub(crate) const fn id(self) -> &'static str {
-        const IDS: [&str; 7] = [
-            "general",
-            "appearance",
-            "playback",
-            "tracks",
-            "shortcuts",
-            "plugins",
-            "about",
-        ];
-        IDS[self as usize]
-    }
-
-    pub(crate) const fn label(self, english: bool) -> &'static str {
-        const LABELS: [(&str, &str); 7] = [
-            ("常规", "General"),
-            ("外观", "Appearance"),
-            ("播放", "Playback"),
-            ("字幕与音频", "Tracks & Audio"),
-            ("快捷键", "Shortcuts"),
-            ("插件", "Plugins"),
-            ("关于", "About"),
-        ];
-        let (zh, en) = LABELS[self as usize];
-        if english { en } else { zh }
-    }
+define_categories! {
+    General => ("general", "常规", "General"),
+    #[default]
+    Appearance => ("appearance", "外观", "Appearance"),
+    Playback => ("playback", "播放", "Playback"),
+    Tracks => ("tracks", "字幕与音频", "Tracks & Audio"),
+    Shortcuts => ("shortcuts", "快捷键", "Shortcuts"),
+    Plugins => ("plugins", "插件", "Plugins"),
+    About => ("about", "关于", "About"),
 }
 
 /// Detail subpages navigated under a parent [`Category`].

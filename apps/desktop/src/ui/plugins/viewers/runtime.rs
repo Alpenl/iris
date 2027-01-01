@@ -14,8 +14,6 @@ const DENIED: &str = "本次文件授权或安装记录已失效。请返回来�
 const FAILED: &str = "查看器未能打开此项。请检查所选格式和读取权限，或返回原列表。";
 
 impl PluginCenter {
-    /// A mounted input keeps this view across page turns. Reserve from the
-    /// same sequence as other activations, without publishing any session.
     pub(in crate::ui::plugins) fn reserve_viewer(&mut self, profile: (u64, u64)) -> Option<u64> {
         self.scan_request(profile)?;
         self.next_view = self.next_view.checked_add(1)?;
@@ -44,8 +42,6 @@ impl PluginCenter {
         {
             return Err(DENIED);
         }
-        // A release can expire before the selected resource. Bound this
-        // decision and the rendered result by the shorter lifetime.
         let (_, selected, trust) = &installation;
         let now = Instant::now();
         let lifetime = trust
@@ -55,7 +51,6 @@ impl PluginCenter {
             .duration_since(SystemTime::now())
             .map_err(|_| DENIED)?;
         let expires = now + lifetime.min(input.expires().saturating_duration_since(now));
-        // Never reuse a previous page's grant, even for the same locator.
         let (lease, mut session) = Lease::issue(
             &self.index,
             offer.owner(),
@@ -112,9 +107,6 @@ impl PluginCenter {
             .map_err(|_| FAILED)
     }
 
-    /// Issue a capability-bound PDF lease for a verified, enabled, user-granted
-    /// viewer plugin whose declared `ViewerSpec` matches PDF (`%PDF-`) and whose
-    /// Wasm guest has just validated the selected resource. Never inspects plugin IDs.
     pub(in crate::ui::plugins) fn take_pdf_lease(
         &self,
         profile: (u64, u64),
@@ -148,27 +140,16 @@ impl PluginCenter {
             binding,
             expires: lease.expires,
         };
-        if !self.viewer_lease_current(&plugin_lease) {
-            return Err(DENIED);
-        }
-        Ok(plugin_lease)
+        self.viewer_lease_current(&plugin_lease)
+            .then_some(plugin_lease)
+            .ok_or(DENIED)
     }
 
-    /// Live authority check for an active PDF document bound to a viewer plugin.
-    /// Immediately returns `false` on disable, suspension, uninstall, permission
-    /// revocation, version-trust revocation, or expiry.
     pub(in crate::ui) fn viewer_lease_current(&self, lease: &crate::ui::PluginLease) -> bool {
         if self.mode != iris_plugin_host::ProfileMode::Normal
             || Instant::now() >= lease.expires
-            || !matches!(
-                lease.scope,
-                Scope::Normal {
-                    profile,
-                    window,
-                    view,
-                    ..
-                } if profile == lease.profile.0 && window != 0 && view != 0
-            )
+            || !matches!(lease.scope, Scope::Normal { profile, window, view, .. }
+                if profile == lease.profile.0 && window != 0 && view != 0)
         {
             return false;
         }
@@ -181,22 +162,17 @@ impl PluginCenter {
                 .is_ok_and(|rel| {
                     rel.sha256 == selected.sha256() && &rel.source == selected.source()
                 })
+            || !self.index.get(&lease.owner).is_some_and(|m| {
+                iris_plugin_host::manifest::supports_viewer(m)
+                    && m.viewer.as_ref().is_some_and(|s| s.matches(None, b"%PDF-"))
+            })
         {
             return false;
         }
-        if !self.index.get(&lease.owner).is_some_and(|manifest| {
-            iris_plugin_host::manifest::supports_viewer(manifest)
-                && manifest
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|spec| spec.matches(None, b"%PDF-"))
-        }) {
-            return false;
-        }
-        self.sessions.iter().any(|session| {
-            lease.session.belongs_to(session)
-                && session.is_enabled(&lease.owner)
-                && session.holds(&self.index, lease.access, &lease.binding)
+        self.sessions.iter().any(|s| {
+            lease.session.belongs_to(s)
+                && s.is_enabled(&lease.owner)
+                && s.holds(&self.index, lease.access, &lease.binding)
         })
     }
 

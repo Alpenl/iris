@@ -9,45 +9,47 @@ impl Model {
     pub fn insert(&mut self, text: &str, kind: Kind) -> bool {
         let text = self.clean(text);
         let (ranges, composed) = (self.targets(), !self.marks.is_empty());
+        let prev_sealed = self.sealed;
         if !composed && kind == Kind::Type && text.chars().any(char::is_whitespace) {
             self.sealed = true;
         }
-        self.marks.clear();
         let k = if composed { Kind::Compose } else { kind };
-        let done = self.replace_ranges(&ranges, self.primary, |_| text.clone(), k);
+        if !self.replace_ranges(&ranges, self.primary, |_| text.clone(), k) {
+            self.sealed = prev_sealed;
+            return false;
+        }
         if composed {
+            self.marks.clear();
             self.sealed = true;
         }
-        done
+        true
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
         let text = self.clean(text);
-        let lines: Vec<&str> = text.split('\n').collect();
-        let ranges = self.targets();
-        self.marks.clear();
+        let (lines, ranges) = (text.split('\n').collect::<Vec<_>>(), self.targets());
         let split = ranges.len() > 1 && lines.len() == ranges.len();
-        self.replace_ranges(
-            &ranges,
-            self.primary,
-            |i| {
-                if split {
-                    lines[i].to_owned()
-                } else {
-                    text.clone()
-                }
-            },
-            Kind::Other,
-        )
+        let f = |i: usize| {
+            if split {
+                lines[i].to_owned()
+            } else {
+                text.clone()
+            }
+        };
+        let ok = self.replace_ranges(&ranges, self.primary, f, Kind::Other);
+        if ok {
+            self.marks.clear();
+        }
+        ok
     }
 
     pub fn compose(&mut self, text: &str, selected: Option<Range<usize>>) -> bool {
         let (text, selected) = self.clean_with_utf16(text, selected);
+        let prev_sealed = self.sealed;
         if self.marks.is_empty() {
             self.sealed = true;
         }
-        let ranges = self.targets();
-        let inner = selected.unwrap_or(text.len()..text.len());
+        let (ranges, inner) = (self.targets(), selected.unwrap_or(text.len()..text.len()));
         let (edits, ends) = build_edits(&ranges, |_| text.clone());
         let starts: Vec<_> = ends.iter().map(|&e| e.saturating_sub(text.len())).collect();
         let (lo, hi) = (inner.start.min(text.len()), inner.end.min(text.len()));
@@ -55,8 +57,12 @@ impl Model {
             .iter()
             .map(|&s| Selection::new(s + lo, s + hi))
             .collect();
-        let p = self.primary.min(ranges.len() - 1);
-        if !self.apply(edits, Some((sels, p)), Kind::Compose) {
+        if !self.apply(
+            edits,
+            Some((sels, self.primary.min(ranges.len() - 1))),
+            Kind::Compose,
+        ) {
+            self.sealed = prev_sealed;
             return false;
         }
         self.marks = if text.is_empty() {
@@ -71,7 +77,6 @@ impl Model {
         self.sealed = true;
         !std::mem::take(&mut self.marks).is_empty()
     }
-
     fn targets(&self) -> Vec<Range<usize>> {
         if self.marks.is_empty() {
             self.selections.iter().map(Selection::range).collect()
@@ -79,9 +84,20 @@ impl Model {
             self.marks.clone()
         }
     }
+    pub fn delete_selected(&mut self) -> bool {
+        let r: Vec<_> = self.selections.iter().map(Selection::range).collect();
+        self.replace_ranges(&r, self.primary, |_| String::new(), Kind::Delete)
+    }
+    pub fn delete(&mut self, motion: Motion) -> bool {
+        self.delete_to(|m, at| m.target(at, motion))
+    }
+    pub fn select_all(&mut self) {
+        self.select_one(Selection::new(0, self.text.len()));
+    }
 
     pub fn retarget(&mut self, range: Range<usize>) {
-        let range = range.start.min(range.end)..range.start.max(range.end);
+        let (rs, re) = (self.boundary(range.start), self.boundary(range.end));
+        let range = rs.min(re)..rs.max(re);
         let base = self
             .primary_mark()
             .unwrap_or_else(|| self.primary().range());
@@ -89,32 +105,31 @@ impl Model {
             return;
         }
         let sh = |at: usize, f, t| self.boundary(at.saturating_add(t).saturating_sub(f));
-        let map = |r: Range<usize>| {
-            let (s, e) = (
-                sh(r.start, base.start, range.start),
-                sh(r.end, base.end, range.end),
-            );
-            s.min(e)..e
-        };
-        let mut ranges: Vec<_> = self.targets().into_iter().map(map).collect();
+        let mut ranges: Vec<_> = self
+            .targets()
+            .into_iter()
+            .map(|r| {
+                let (s, e) = (
+                    sh(r.start, base.start, range.start),
+                    sh(r.end, base.end, range.end),
+                );
+                s.min(e)..e
+            })
+            .collect();
+        let mixed =
+            !self.marks.is_empty() && ranges.iter().any(Range::is_empty) != range.is_empty();
         let clash = |w: &[Range<usize>]| {
             w[0].end > w[1].start
                 || (w[0].end == w[1].start && (w[0].is_empty() || w[1].is_empty()))
         };
-        if ranges.windows(2).any(clash) {
-            let (s, e) = (self.boundary(range.start), self.boundary(range.end));
-            ranges.clear();
-            ranges.push(s.min(e)..e);
+        if mixed || ranges.windows(2).any(clash) {
+            ranges = vec![range];
         }
-        if !self.marks.is_empty() {
-            self.marks = if ranges.iter().all(Range::is_empty) {
-                Vec::new()
-            } else {
-                ranges.clone()
-            };
-        }
+        let keep = !self.marks.is_empty() && !ranges.iter().all(Range::is_empty);
+        let next_marks = if keep { ranges.clone() } else { Vec::new() };
         let p = self.primary.min(ranges.len() - 1);
         self.place(ranges.into_iter().map(Selection::from_range).collect(), p);
+        self.marks = next_marks;
     }
 
     fn replace_ranges(
@@ -129,32 +144,28 @@ impl Model {
         self.apply(edits, Some((sels, primary.min(ranges.len() - 1))), kind)
     }
 
-    pub fn delete_selected(&mut self) -> bool {
-        let ranges: Vec<_> = self.selections.iter().map(Selection::range).collect();
-        self.replace_ranges(&ranges, self.primary, |_| String::new(), Kind::Delete)
-    }
-
-    pub fn delete(&mut self, motion: Motion) -> bool {
-        self.delete_to(|model, at| model.target(at, motion))
-    }
-
     pub fn delete_to(&mut self, target: impl Fn(&Self, usize) -> usize) -> bool {
-        let mut raw = Vec::with_capacity(self.selections.len());
-        for (i, s) in self.selections.iter().enumerate() {
-            let mut r = s.range();
-            if r.is_empty() {
-                let to = target(self, s.head);
-                r = r.start.min(to)..r.end.max(to);
-            }
-            raw.push((r, i == self.primary));
-        }
+        let mut raw: Vec<_> = self
+            .selections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let r = s.range();
+                let r = if r.is_empty() {
+                    let to = target(self, s.head);
+                    r.start.min(to)..r.end.max(to)
+                } else {
+                    r
+                };
+                (r, i == self.primary)
+            })
+            .collect();
         raw.sort_by_key(|(r, _)| (r.start, r.end));
         let mut merged: Vec<(Range<usize>, bool)> = Vec::with_capacity(raw.len());
         for (r, main) in raw {
             match merged.last_mut() {
                 Some((last, lm)) if r.start <= last.end => {
-                    last.end = last.end.max(r.end);
-                    *lm |= main;
+                    (last.end, *lm) = (last.end.max(r.end), *lm || main)
                 }
                 _ => merged.push((r, main)),
             }
@@ -329,18 +340,12 @@ impl Model {
         let blocks = self.blocks(false);
         let pl = self.line_of(self.primary().range().start);
         let primary = blocks.iter().position(|b| b.contains(&pl)).unwrap_or(0);
+        let end_of = |b: &Range<usize>| self.starts.get(b.end).copied().unwrap_or(self.text.len());
         let sels = blocks
             .iter()
-            .map(|b| {
-                let end = self.starts.get(b.end).copied().unwrap_or(self.text.len());
-                Selection::new(self.starts[b.start], end)
-            })
+            .map(|b| Selection::new(self.starts[b.start], end_of(b)))
             .collect();
         self.select(sels, primary);
-    }
-
-    pub fn select_all(&mut self) {
-        self.select_one(Selection::new(0, self.text.len()));
     }
 
     pub fn copy_text(&self) -> Option<String> {
@@ -353,15 +358,12 @@ impl Model {
         if !parts.is_empty() {
             return Some(parts.join("\n"));
         }
-        if !self.multiline {
-            return None;
-        }
-        let mut out = String::new();
-        for b in self.blocks(false) {
-            out.push_str(&self.text[self.line_span(b)]);
-            out.push('\n');
-        }
-        Some(out)
+        self.multiline.then(|| {
+            self.blocks(false)
+                .into_iter()
+                .map(|b| format!("{}\n", &self.text[self.line_span(b)]))
+                .collect()
+        })
     }
 
     pub fn select_next(&mut self) {
@@ -376,12 +378,12 @@ impl Model {
         let taken: Vec<_> = self.selections.iter().map(Selection::range).collect();
         let found = self.drop_unseen(occurrences(&self.text, &wanted, true));
         let free = |r: &&Range<usize>| taken.iter().all(|t| r.end <= t.start || t.end <= r.start);
-        let pick = found
+        if let Some(next) = found
             .iter()
             .filter(|r| r.start >= from)
             .find(free)
-            .or_else(|| found.iter().find(free));
-        if let Some(next) = pick {
+            .or_else(|| found.iter().find(free))
+        {
             let mut sels = self.selections.clone();
             sels.push(Selection::from_range(next.clone()));
             let p = sels.len() - 1;
@@ -467,7 +469,6 @@ fn shift_by(shifts: &[(Range<usize>, isize)], at: usize) -> isize {
         .find(|(r, _)| r.start <= at && at <= r.end)
         .map_or(0, |(_, by)| *by)
 }
-
 fn shift_in(shifts: &[(Range<usize>, isize)], at: usize) -> usize {
     at.saturating_add_signed(shift_by(shifts, at))
 }

@@ -298,27 +298,8 @@ mod tests {
 
     #[test]
     fn association_requires_unambiguous_local_file_urls() {
-        for url in [
-            "https://localhost/music.mp3",
-            "file://host/video.mp4",
-            "file:clip.mp4",
-            "file:////server/mount/clip.mp4",
-            "file://user@localhost/clip.mp4",
-            "file:///video.mp4#next",
-            "file:///clip.mp4?key=1",
-            "file:///bad%xx",
-            "file:///bad%+3",
-            "file:///other.mp4 ",
-            "file:///bad%00",
-            "file:///%2Fserver/next",
-            "file:///%5C%5Cserver/share",
-            "file:///folder/../clip.mp4",
-            "file:///folder/%2E./clip.mp4",
-            "file:///folder/%2e%2E/clip.mp4",
-            "file:///folder/.%2E/clip.mp4",
-            "file:///folder/%2E/clip.mp4",
-            "file:///C|/clip.mp4",
-        ] {
+        let bad = "https://localhost/music.mp3;file://host/video.mp4;file:clip.mp4;file:////server/mount/clip.mp4;file://user@localhost/clip.mp4;file:///video.mp4#next;file:///clip.mp4?key=1;file:///bad%xx;file:///bad%+3;file:///other.mp4 ;file:///bad%00;file:///%2Fserver/next;file:///%5C%5Cserver/share;file:///folder/../clip.mp4;file:///folder/%2E./clip.mp4;file:///folder/%2e%2E/clip.mp4;file:///folder/.%2E/clip.mp4;file:///folder/%2E/clip.mp4;file:///C|/clip.mp4";
+        for url in bad.split(';') {
             assert!(file_url(url).is_none(), "{url}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -501,16 +482,21 @@ mod tests {
         assert!(batch.playback().is_none());
     }
 
-    #[test]
-    fn a_partial_listing_does_not_swallow_a_later_explicit_input() {
+    fn seed_folder_and_audio(count: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("set");
         fs::create_dir(&folder).unwrap();
-        for index in 0..257 {
+        for index in 0..count {
             fs::write(folder.join(format!("take{index}.mkv")), b"sample").unwrap();
         }
         let audio = root.path().join("voice.mp3");
         fs::write(&audio, b"sample").unwrap();
+        (root, folder, audio)
+    }
+
+    #[test]
+    fn a_partial_listing_does_not_swallow_a_later_explicit_input() {
+        let (_root, folder, audio) = seed_folder_and_audio(257);
         let batch = Selection::Paths(vec![folder, audio.clone()]).prepare();
         assert_eq!(batch.items().len(), 258);
         assert_eq!(
@@ -525,14 +511,7 @@ mod tests {
 
     #[test]
     fn a_selection_shares_one_listing_budget_and_keeps_explicit_items() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("set");
-        fs::create_dir(&folder).unwrap();
-        for index in 0..256 {
-            fs::write(folder.join(format!("take{index}.mkv")), b"sample").unwrap();
-        }
-        let audio = root.path().join("voice.mp3");
-        fs::write(&audio, b"sample").unwrap();
+        let (_root, folder, audio) = seed_folder_and_audio(256);
         let batch = Selection::Paths(vec![folder.clone(), folder, audio.clone()]).prepare();
         assert_eq!(batch.items().len(), 259);
         assert_eq!(

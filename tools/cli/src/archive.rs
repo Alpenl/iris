@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -55,6 +55,13 @@ fn invalid() -> Diagnostic {
     )
 }
 
+fn output_denied() -> Diagnostic {
+    reject(
+        "output",
+        "cannot create a fresh output directory or write the candidate",
+    )
+}
+
 fn limit(name: &str) -> usize {
     match name {
         MANIFEST => MESSAGE_LIMIT,
@@ -66,23 +73,24 @@ fn limit(name: &str) -> usize {
 
 fn check_asset(name: &str, data: &[u8]) -> Result<(), Diagnostic> {
     let lower = name.to_ascii_lowercase();
+    let magic4 = data.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok());
     if [".exe", ".dll", ".so", ".dylib", ".wasm"]
         .iter()
         .any(|ext| lower.ends_with(ext))
         || data.starts_with(b"MZ")
         || matches!(
-            data.get(..4),
+            magic4.map(u32::from_be_bytes),
             Some(
-                b"\x7fELF"
-                    | b"\0asm"
-                    | b"\xcf\xfa\xed\xfe"
-                    | b"\xfe\xed\xfa\xcf"
-                    | b"\xce\xfa\xed\xfe"
-                    | b"\xfe\xed\xfa\xce"
-                    | b"\xca\xfe\xba\xbe"
-                    | b"\xbe\xba\xfe\xca"
-                    | b"\xca\xfe\xba\xbf"
-                    | b"\xbf\xba\xfe\xca"
+                0x7f45_4c46
+                    | 0x0061_736d
+                    | 0xcffa_edfe
+                    | 0xfeed_facf
+                    | 0xcefa_edfe
+                    | 0xfeed_face
+                    | 0xcafe_babe
+                    | 0xbeba_feca
+                    | 0xcafe_babf
+                    | 0xbfba_feca
             )
         )
     {
@@ -104,11 +112,8 @@ struct Inventory {
 }
 
 impl Inventory {
-    /// The author chooses the build artifact. Never discover it from Cargo
-    /// settings or overwrite a module already present in the source tree.
     fn add_wasm(&mut self, module: &PinnedFile) -> Result<(), Diagnostic> {
-        let entry = WASM_ENTRY;
-        if self.files.contains_key(entry) {
+        if self.files.contains_key(WASM_ENTRY) {
             return Err(reject("wasm", "the project already contains plugin.wasm"));
         }
         if self.files.contains_key(SCRIPT_ENTRY) {
@@ -117,8 +122,8 @@ impl Inventory {
                 "cannot combine plugin.wasm with a plugin.js package",
             ));
         }
-        self.path(entry, false)?;
-        let bytes = input::read(&module.path, self.remaining(entry)).map_err(|error| {
+        self.path(WASM_ENTRY, false)?;
+        let bytes = input::read(&module.path, self.remaining(WASM_ENTRY)).map_err(|error| {
             let mut issue = Diagnostic::input("archive", "wasm", error);
             issue.hint = "Select a local regular Wasm file within the package and module limits.";
             issue
@@ -129,7 +134,7 @@ impl Inventory {
                 "selected Wasm module digest mismatch",
             ));
         }
-        self.insert(entry.to_owned(), bytes)
+        self.insert(WASM_ENTRY.to_owned(), bytes)
     }
 
     fn path(&mut self, name: &str, dir: bool) -> Result<(), Diagnostic> {
@@ -149,8 +154,6 @@ impl Inventory {
                 "invalid, duplicate or excessive archive paths",
             ));
         }
-        // SDK validate-manifest counts assets/ as directory one. Stored
-        // archives need not have separate records for these directories.
         if name.matches('/').count() + usize::from(dir) > 16 {
             return Err(reject(
                 "assets",
@@ -182,8 +185,6 @@ impl Inventory {
                 "package cannot contain both plugin.wasm and plugin.js",
             ));
         }
-        // Account for implicit parents once, even if a ZIP records a
-        // directory after its children or many files share a directory.
         let mut implicit = BTreeSet::new();
         for path in self.paths.keys() {
             for (index, _) in path.match_indices('/') {
@@ -208,8 +209,7 @@ impl Inventory {
     fn collect(&mut self, root: &Path, folder: &str) -> Result<(), Diagnostic> {
         let error = || reject("path", "unreadable source or linked project entry");
         for item in fs::read_dir(root.join(folder)).map_err(|_| error())? {
-            let item = item.map_err(|_| error())?;
-            let leaf = item.file_name();
+            let leaf = item.map_err(|_| error())?.file_name();
             if folder.is_empty()
                 && ![MANIFEST, WASM_ENTRY, SCRIPT_ENTRY, "assets"]
                     .iter()
@@ -285,13 +285,11 @@ fn decode(data: &[u8]) -> Result<Files, Diagnostic> {
         if size > inventory.remaining(&name) as u64 || (directory && size != 0) {
             return Err(Diagnostic::input("archive", "size", InputError::TooLarge));
         }
-        // Reject forged Stored sizes before allocating to prevent OOM amplification.
         if size > data.len() as u64 {
             return Err(invalid());
         }
         let mut bytes = vec![0; size as usize];
         file.read_exact(&mut bytes).map_err(|_| invalid())?;
-        // Trigger ZIP's CRC check, including on empty files.
         if file.read(&mut [0]).map_err(|_| invalid())? != 0 {
             return Err(invalid());
         }
@@ -385,12 +383,11 @@ pub(super) fn open(
 fn canonical_manifest_bytes(
     mut manifest: Value,
 ) -> Result<(String, ApiVersion, Vec<u8>), Diagnostic> {
-    let version = manifest["version"].as_str().and_then(ApiVersion::parse);
     let Some(
         version @ ApiVersion {
             major: 0, minor: 0, ..
         },
-    ) = version
+    ) = manifest["version"].as_str().and_then(ApiVersion::parse)
     else {
         return Err(reject(
             "version",
@@ -424,14 +421,12 @@ fn prepare_files(
         files.insert(MANIFEST.to_owned(), canonical);
         return Ok((files, manifest, id, version));
     }
-
     if wasm.is_some() {
         return Err(reject(
             "wasm",
             "--wasm can only be supplied for a V2 plugin.json declaring plugin.wasm",
         ));
     }
-
     let data = input::read(&source.path, MESSAGE_LIMIT)
         .map_err(|err| Diagnostic::input(source.name(), "$", err))?;
     let tool = if source.kind.requires_pins() || deno.is_some() {
@@ -446,31 +441,28 @@ fn prepare_files(
     let prepared = source.prepare_script(&data, tool.as_ref())?;
     let (id, version, canonical) = canonical_manifest_bytes(prepared.manifest.clone())?;
     let mut inventory = Inventory::default();
-    inventory.path(MANIFEST, false)?;
-    inventory.insert(MANIFEST.to_owned(), canonical)?;
-    inventory.path(SCRIPT_ENTRY, false)?;
-    inventory.insert(SCRIPT_ENTRY.to_owned(), prepared.js_source.into_bytes())?;
+    for (entry, bytes) in [
+        (MANIFEST, canonical),
+        (SCRIPT_ENTRY, prepared.js_source.into_bytes()),
+    ] {
+        inventory.path(entry, false)?;
+        inventory.insert(entry.to_owned(), bytes)?;
+    }
     let files = inventory.finish()?;
     let manifest = package::inspect_archive(&files, None)?;
     Ok((files, manifest, id, version))
 }
 
-fn resolve_fresh_output(root: &Path, out: &Path) -> Result<std::path::PathBuf, Diagnostic> {
-    let denied = || {
-        reject(
-            "output",
-            "cannot create a fresh output directory or write the candidate",
-        )
-    };
+fn resolve_fresh_output(root: &Path, out: &Path) -> Result<PathBuf, Diagnostic> {
     let parent = starter::parent(out);
     if !input::metadata(parent).is_ok_and(|m| m.is_dir()) {
-        return Err(denied());
+        return Err(output_denied());
     }
     let dir = parent
         .canonicalize()
-        .map_err(|_| denied())?
-        .join(out.file_name().ok_or_else(denied)?);
-    if let Ok(rel) = dir.strip_prefix(root.canonicalize().map_err(|_| denied())?)
+        .map_err(|_| output_denied())?
+        .join(out.file_name().ok_or_else(output_denied)?);
+    if let Ok(rel) = dir.strip_prefix(root.canonicalize().map_err(|_| output_denied())?)
         && let Some(first) = rel.iter().next()
         && [MANIFEST, WASM_ENTRY, SCRIPT_ENTRY, "assets"]
             .iter()
@@ -488,21 +480,16 @@ fn write_candidate(
     data: &[u8],
     hash: &str,
 ) -> Result<(), Diagnostic> {
-    let denied = || {
-        reject(
-            "output",
-            "cannot create a fresh output directory or write the candidate",
-        )
-    };
     let dir = resolve_fresh_output(root, out)?;
     let (archive, sums) = (dir.join(filename), dir.join("SHA256SUMS"));
-    fs::create_dir(&dir).map_err(|_| denied())?;
+    fs::create_dir(&dir).map_err(|_| output_denied())?;
     let result = (|| {
-        starter::write_new(&archive, data).map_err(|_| denied())?;
+        starter::write_new(&archive, data).map_err(|_| output_denied())?;
         if input::read(&archive, data.len()).as_deref() != Ok(data) {
             return Err(reject("sha256", "written archive failed readback"));
         }
-        starter::write_new(&sums, format!("{hash}  {filename}\n").as_bytes()).map_err(|_| denied())
+        starter::write_new(&sums, format!("{hash}  {filename}\n").as_bytes())
+            .map_err(|_| output_denied())
     })();
     if result.is_err() {
         if input::read(&archive, data.len()).as_deref() == Ok(data) {
@@ -519,28 +506,21 @@ pub(super) fn build(path: &Path, out: &Path, deno: Option<&Path>) -> Result<Valu
     let source = Source::resolve(path)?;
     let (files, manifest, id, version) = prepare_files(&source, None, deno)?;
     let dir = resolve_fresh_output(&source.root, out)?;
-    let denied = || {
-        reject(
-            "output",
-            "cannot create a fresh output directory or write the build output",
-        )
-    };
-    fs::create_dir(&dir).map_err(|_| denied())?;
-    let mut written = Vec::new();
-    let mut sums = String::new();
+    fs::create_dir(&dir).map_err(|_| output_denied())?;
+    let (mut written, mut sums) = (Vec::new(), String::new());
     let write_result = (|| -> Result<(), Diagnostic> {
         for (name, data) in &files {
             let target = dir.join(name);
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|_| denied())?;
+                fs::create_dir_all(parent).map_err(|_| output_denied())?;
             }
-            starter::write_new(&target, data).map_err(|_| denied())?;
+            starter::write_new(&target, data).map_err(|_| output_denied())?;
             written.push(target);
             use std::fmt::Write;
             let _ = writeln!(sums, "{}  {name}", sha256(data));
         }
         let sums_path = dir.join("SHA256SUMS");
-        starter::write_new(&sums_path, sums.as_bytes()).map_err(|_| denied())?;
+        starter::write_new(&sums_path, sums.as_bytes()).map_err(|_| output_denied())?;
         written.push(sums_path);
         Ok(())
     })();
@@ -574,7 +554,6 @@ pub(super) fn pack(
     let filename = format!("{id}-v{version}.irisplugin");
     let data = encode(&files)?;
     drop(files);
-    // Validate the exact ZIP being offered, without consulting the project.
     let mut result = verify(&data, None, None)?.report;
     let hash = result["sha256"].as_str().ok_or_else(invalid)?;
     write_candidate(&source.root, out, &filename, &data, hash)?;
@@ -593,7 +572,6 @@ mod tests {
 
     #[test]
     fn an_exact_digest_cannot_authorize_a_malformed_viewer_manifest() {
-        // Build the container directly, bypassing pack's source checks.
         let valid = json!({
             "id":"demo.reader","name":"Reader","version":"0.0.1",
             "protocol":2,"abi":2,"api_version":"0.0.10","entry":"plugin.wasm",
@@ -639,10 +617,13 @@ mod tests {
             ),
         ]))
         .unwrap();
-        let err = verify(&bytes, None, None)
-            .err()
-            .expect("mixed entries must fail");
-        assert_eq!(err.field, "entry");
+        assert_eq!(
+            verify(&bytes, None, None)
+                .err()
+                .expect("mixed entries must fail")
+                .field,
+            "entry"
+        );
     }
 
     #[test]
@@ -654,13 +635,14 @@ mod tests {
             ("assets/smuggled.wasm", &b"plain"[..]),
             ("assets/disguised.dat", &b"\0asm\x01\0\0\0"[..]),
         ] {
-            let err = check_asset(name, payload).unwrap_err();
-            assert_eq!(err.field, "assets", "{name}");
+            assert_eq!(
+                check_asset(name, payload).unwrap_err().field,
+                "assets",
+                "{name}"
+            );
         }
-        // Forged Stored ZIP claiming 10 MiB inside a tiny <200 B buffer must reject before alloc.
         let mut forged = encode(&Files::from([("plugin.json".into(), b"{}".to_vec())])).unwrap();
         let fake_len = (10u32 << 20).to_le_bytes();
-        // Patch both local header (offsets 18..26) and central directory header sizes.
         forged[18..22].copy_from_slice(&fake_len);
         forged[22..26].copy_from_slice(&fake_len);
         let cd = forged.windows(4).position(|w| w == b"PK\x01\x02").unwrap();

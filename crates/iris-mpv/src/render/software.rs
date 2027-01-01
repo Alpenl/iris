@@ -67,9 +67,13 @@ impl SoftwareRenderer {
         let (mut stride, bytes) = layout(width, height)?;
         let mut size = [width as c_int, height as c_int];
         let mut block: c_int = 0;
-        // bgr0 requires a 4-byte-aligned address even for a byte slice.
-        let mut frame = vec![0u8; bytes + 3];
-        let offset = frame.as_ptr().align_offset(4);
+        // bgr0 requires a 4-byte-aligned address; pad by 3 bytes only if unaligned.
+        let mut frame = vec![0u8; bytes];
+        let mut offset = frame.as_ptr().align_offset(4);
+        if offset != 0 {
+            frame.resize(bytes + 3, 0);
+            offset = frame.as_ptr().align_offset(4);
+        }
         let mut params = [
             param_ptr(sys::MPV_RENDER_PARAM_SW_SIZE, size.as_mut_ptr().cast()),
             param_ptr(
@@ -84,21 +88,20 @@ impl SoftwareRenderer {
             param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
             END_PARAM,
         ];
-        // SAFETY: layout bounds the signed sizes, row stride and writable storage;
+        // SAFETY: layout bounds the signed sizes, row stride and initialized writable storage;
         // all parameters live through this synchronous call, with an INVALID terminator.
         check(
             unsafe { sys::mpv_render_context_render(self.0.ctx, params.as_mut_ptr()) },
             || "mpv_render_context_render(sw)".into(),
         )?;
-        // bgr0 leaves its fourth byte unspecified. Normalize it before copying
-        // or exposing the result to an alpha-compositing renderer.
-        for pixel in frame[offset..offset + bytes].as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+        // bgr0 leaves its fourth byte unspecified. Normalize initialized bytes without UB.
+        for px in frame[offset..offset + bytes].as_chunks_mut::<4>().0 {
+            px[3] = 0xff;
         }
         if offset != 0 {
             frame.copy_within(offset..offset + bytes, 0);
+            frame.truncate(bytes);
         }
-        frame.truncate(bytes);
         Ok(frame)
     }
 

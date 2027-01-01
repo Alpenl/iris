@@ -19,13 +19,14 @@ use gpui::{
     px, relative,
 };
 use iris_app::{
-    Command, LoadId, Phase, Receipt,
+    Command, LoadId, Receipt,
     audio_output::{OutputSnapshot, OutputStatus},
 };
 use menu::Row;
 use model::{Feedback, Item, Model, Page, Step};
 use std::rc::Rc;
 
+#[derive(Default)]
 pub(super) struct OutputPanel {
     model: Model,
     dialog: Option<Dialog>,
@@ -35,12 +36,7 @@ pub(super) struct OutputPanel {
 
 impl OutputPanel {
     pub(super) fn new() -> Self {
-        Self {
-            model: Model::default(),
-            dialog: None,
-            #[cfg(feature = "devtools")]
-            probe: None,
-        }
+        Self::default()
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -144,14 +140,7 @@ impl Dialog {
 
 impl Desktop {
     pub(super) fn output_owner(&self) -> Option<LoadId> {
-        let id = self.media.as_ref()?.id();
-        (self.player.is_current(id)
-            && !self.player.state().still_image
-            && matches!(
-                self.player.phase(),
-                Phase::Playing | Phase::Paused | Phase::Ended
-            ))
-        .then_some(id)
+        self.subtitle_owner()
     }
 
     pub(super) fn observe_output(
@@ -282,8 +271,7 @@ impl Desktop {
         if self.modal_open() || self.choosing {
             return;
         }
-        self.cancel_speed(cx);
-        self.cancel_preview(cx);
+        self.prepare_dock_overlay(cx);
         #[cfg(feature = "devtools")]
         if self.mode == crate::startup::Mode::Normal
             && self.title == "silence.wav"
@@ -307,7 +295,6 @@ impl Desktop {
         };
         dialog.refresh(&self.audio_output.model, self.appearance, None, window, cx);
         self.audio_output.dialog = Some(dialog);
-        self.message = None;
         cx.notify();
     }
 
@@ -323,25 +310,23 @@ impl Desktop {
                 panel.model.snapshot.status,
                 OutputStatus::Waiting | OutputStatus::Reselect
             );
-        let scale = t.ui_scale.max(1.);
-        let height = if compact { 212. } else { 448. };
-        let generation = Rc::clone(&dialog.generation);
-        let owner = dialog.owner;
-
-        let mut close_el = None;
-        let mut tab_els = Vec::new();
-        let mut status_el = None;
-        let mut body = div()
+        let (w_px, h_px) = {
+            let s = t.ui_scale.max(1.);
+            (
+                (396. * s).round(),
+                ((if compact { 212. } else { 448. }) * s).round(),
+            )
+        };
+        let (generation, owner) = (Rc::clone(&dialog.generation), dialog.owner);
+        let (mut close_el, mut tab_els, mut status_el) = (None, Vec::new(), None);
+        let mut body = kit::vstack(f32::from(t.sp_2))
             .id("audio-output-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&dialog.scroll)
             .px(t.sp_3)
-            .py(t.sp_2)
-            .flex()
-            .flex_col()
-            .gap(t.sp_2);
+            .py(t.sp_2);
         let mut controls = dialog.controls.iter().enumerate();
         for (row, content) in dialog.rows.iter().enumerate() {
             match content {
@@ -370,112 +355,98 @@ impl Desktop {
                     } else {
                         (t.bg, t.line, t.accent, t.text)
                     };
-                    status_el = Some(
-                        div().w_full().flex_none().px(t.sp_3).pt(t.sp_2).child(
+                    let banner = kit::hstack(f32::from(t.sp_2))
+                        .id("audio-output-status")
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(t.r_sm)
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .child(div().flex_none().size(px(6.)).bg(dot))
+                        .child(
                             div()
-                                .id("audio-output-status")
-                                .role(Role::Status)
-                                .aria_label(text.clone())
-                                .w_full()
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(t.r_sm)
-                                .bg(bg)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap(t.sp_2)
-                                .child(div().flex_none().size(px(6.)).bg(dot))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(t.font_mono)
-                                        .text_size(t.text_xs)
-                                        .text_color(fg)
-                                        .child(text.clone()),
-                                ),
-                        ),
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(t.font_mono)
+                                .text_size(t.text_xs)
+                                .text_color(fg)
+                                .child(text.clone()),
+                        );
+                    status_el = Some(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .px(t.sp_3)
+                            .pt(t.sp_2)
+                            .child(banner),
                     );
                 }
                 Row::Note(text) => {
-                    let is_readout = text.contains("dB");
+                    let readout = text.contains("dB");
                     body = body.child(
                         div()
                             .flex_none()
-                            .pt(px(if is_readout { 2. } else { 0. }))
-                            .when(is_readout, |d| d.font_family(t.font_mono))
+                            .pt(px(if readout { 2. } else { 0. }))
+                            .when(readout, |d| d.font_family(t.font_mono))
                             .text_size(t.text_xs)
-                            .text_color(if is_readout { t.text_muted } else { t.text_dim })
+                            .text_color(if readout { t.text_muted } else { t.text_dim })
                             .child(text.clone()),
                     );
                 }
-                Row::Buttons(items) => {
-                    if row == 0 {
-                        for (index, control) in controls.by_ref().take(items.len()) {
-                            let el = self.output_option(dialog, index, control, cx);
-                            if control.item == Item::Close {
-                                close_el = Some(el.into_any_element());
-                            } else {
-                                tab_els.push(el.into_any_element());
-                            }
+                Row::Buttons(items) if row == 0 => {
+                    for (index, control) in controls.by_ref().take(items.len()) {
+                        let el = self
+                            .output_option(dialog, index, control, cx)
+                            .into_any_element();
+                        if control.item == Item::Close {
+                            close_el = Some(el);
+                        } else {
+                            tab_els.push(el);
                         }
-                    } else {
-                        let is_stepper = items
-                            .first()
-                            .is_some_and(|item| matches!(item, Item::Adjust(_, _)));
-                        let group = div()
-                            .w_full()
-                            .flex()
-                            .flex_none()
-                            .gap(if is_stepper { t.sp_1 } else { px(6.) })
-                            .items_center()
-                            .children(controls.by_ref().take(items.len()).map(
-                                |(index, control)| self.output_option(dialog, index, control, cx),
-                            ));
-                        body = body.child(group);
                     }
+                }
+                Row::Buttons(items) => {
+                    let gap = if matches!(items.first(), Some(Item::Adjust(_, _))) {
+                        f32::from(t.sp_1)
+                    } else {
+                        6.
+                    };
+                    body = body.child(
+                        kit::hstack(gap).w_full().flex_none().children(
+                            controls
+                                .by_ref()
+                                .take(items.len())
+                                .map(|(i, c)| self.output_option(dialog, i, c, cx)),
+                        ),
+                    );
                 }
             }
         }
-        let frame = div()
-            .id("audio-output-dialog")
-            .role(Role::Dialog)
-            .aria_label(a.label("音频输出与音效", "Audio output and effects"))
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .flex()
-            .flex_col()
-            .w(px((396. * scale).round()))
+        let title = a.label("音频输出与音效", "Audio output and effects");
+        let frame = kit::modal_card("audio-output-dialog", title, w_px, h_px, false, t)
+            .h(px(h_px))
             .max_w(relative(0.96))
-            .h(px((height * scale).round()))
             .max_h(relative(0.94))
-            .rounded(t.r_lg)
             .bg(t.surface_raised)
-            .border_1()
             .border_color(if lost { t.danger } else { t.line_strong })
-            .shadow(t.elevation_shadow())
-            .overflow_hidden()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .font_family(t.font_ui)
             .text_size(t.text_md)
             .text_color(t.text)
-            .child(kit::panel_header(
-                a.label("音频输出与音效", "Audio output and effects"),
-                None,
-                close_el,
-                t,
-            ))
+            .child(kit::panel_header(title, None, close_el, t))
             .when(!tab_els.is_empty(), |d| {
+                let strip = kit::tab_strip(t).children(tab_els);
                 d.child(
                     div()
                         .w_full()
                         .flex_none()
                         .px(t.sp_3)
                         .pt(t.sp_2)
-                        .child(kit::tab_strip(t).children(tab_els)),
+                        .child(strip),
                 )
             })
             .children(status_el)
@@ -511,9 +482,7 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let item = control.item;
-        let owner = dialog.owner;
-        let generation = Rc::clone(&dialog.generation);
+        let (item, owner, generation) = (control.item, dialog.owner, Rc::clone(&dialog.generation));
         let model = &self.audio_output.model;
         let caption = model.caption(item, a);
         let selected = model.selected(dialog.page, item);
@@ -554,8 +523,9 @@ impl Desktop {
         };
 
         match item {
-            Item::Page(_) => kit::style_tab_item(button, active, t)
-                .child(div().min_w_0().truncate().child(caption)),
+            Item::Page(_) => {
+                kit::style_tab_item(button, active, t).child(kit::ellipsis_text(caption))
+            }
             Item::Close => kit::style_button(
                 button,
                 ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm),
@@ -568,28 +538,25 @@ impl Desktop {
                 t,
             ))
             .child(caption),
-            Item::Device(_) => selectable_row(button)
-                .min_h(t.row_h + px(6.))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(t.r_md)
-                .border_color(t.line)
-                .justify_between()
-                .child(
-                    kit::hstack(8.)
-                        .flex_1()
-                        .min_w_0()
-                        .child(icons::render(
-                            Glyph::Audio,
-                            IconSize::Sm,
-                            if active { t.text } else { t.text_dim },
-                            t,
-                        ))
-                        .child(kit::ellipsis_text(caption).flex_1()),
-                )
-                .when(active, |d| {
-                    d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
-                }),
+            Item::Device(_) => {
+                let ink = if active { t.text } else { t.text_dim };
+                let label = kit::hstack(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(icons::render(Glyph::Audio, IconSize::Sm, ink, t))
+                    .child(kit::ellipsis_text(caption).flex_1());
+                selectable_row(button)
+                    .min_h(t.row_h + px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(t.r_md)
+                    .border_color(t.line)
+                    .justify_between()
+                    .child(label)
+                    .when(active, |d| {
+                        d.child(icons::accent(Glyph::Check, IconSize::Sm, t))
+                    })
+            }
             Item::Normalize | Item::Lfe => selectable_row(button)
                 .h(t.control_h_md)
                 .px(px(8.))
@@ -603,14 +570,15 @@ impl Desktop {
                     .min_w_0()
                     .child(kit::ellipsis_text(caption))
                     .when(active, |d| {
-                        d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
+                        d.child(icons::accent(Glyph::Check, IconSize::Sm, t))
                     })
             }
-            Item::Adjust(_, step) => {
-                let glyph = match step {
-                    Step::Less => Some(Glyph::Minus),
-                    Step::More => Some(Glyph::Plus),
-                    Step::Zero => None,
+            Item::Adjust(_, _) | Item::ResetEffects | Item::ResetOutput => {
+                let glyph = match item {
+                    Item::Adjust(_, Step::Less) => Some(Glyph::Minus),
+                    Item::Adjust(_, Step::More) => Some(Glyph::Plus),
+                    Item::Adjust(_, Step::Zero) => None,
+                    _ => Some(Glyph::Restore),
                 };
                 kit::style_button(
                     button,
@@ -619,21 +587,13 @@ impl Desktop {
                 )
                 .flex_1()
                 .min_w_0()
-                .when(!matches!(step, Step::Zero), |d| d.font_family(t.font_mono))
-                .when_some(glyph, |d, g| {
-                    d.child(icons::render(g, IconSize::Sm, t.text_dim, t))
-                })
+                .when(
+                    matches!(item, Item::Adjust(_, Step::Less | Step::More)),
+                    |d| d.font_family(t.font_mono),
+                )
+                .when_some(glyph, |d, g| d.child(icons::muted(g, IconSize::Sm, t)))
                 .child(kit::ellipsis_text(caption))
             }
-            Item::ResetEffects | Item::ResetOutput => kit::style_button(
-                button,
-                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-                t,
-            )
-            .flex_1()
-            .min_w_0()
-            .child(icons::render(Glyph::Restore, IconSize::Sm, t.text_dim, t))
-            .child(kit::ellipsis_text(caption)),
         }
     }
 }

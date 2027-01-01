@@ -35,10 +35,9 @@ impl<'p> Lease<'p> {
 
     fn path(&self) -> Result<PathBuf, DbError> {
         let root = self.profile.root()?;
-        let lock = root.join(LOCK);
+        let (lock, file) = (root.join(LOCK), root.join(FILE));
         crate::profile::validate_file(&lock)?;
         FileStamp::verify(&lock, Some(&self.lock_stamp)).map_err(|_| DbError::Stale)?;
-        let file = root.join(FILE);
         crate::profile::validate_file(&file)?;
         Ok(file)
     }
@@ -46,20 +45,16 @@ impl<'p> Lease<'p> {
     pub(super) fn current_stamp(&self) -> Result<FileStamp, DbError> {
         FileStamp::read(&self.path()?)?.ok_or(DbError::Stale)
     }
+    pub(super) fn check_identity(&self, expected: &FileStamp) -> Result<(), DbError> {
+        (self.current_stamp()?.object_id() == expected.object_id())
+            .then_some(())
+            .ok_or(DbError::Stale)
+    }
 
     pub(super) fn check(&self, expected: &FileStamp) -> Result<(), DbError> {
         let path = self.path()?;
         reject_sidecars(&path)?;
         FileStamp::verify(&path, Some(expected)).map_err(|_| DbError::Stale)
-    }
-
-    // During a transaction SQLite may have spilled dirty pages and is
-    // expected to hold a rollback journal. Check the owner and file identity.
-    pub(super) fn check_identity(&self, expected: &FileStamp) -> Result<(), DbError> {
-        if self.current_stamp()?.object_id() != expected.object_id() {
-            return Err(DbError::Stale);
-        }
-        Ok(())
     }
 }
 
@@ -124,10 +119,12 @@ fn absolute(path: &Path) -> Result<PathBuf, DbError> {
     if !path.is_absolute() {
         return Err(DbError::Invalid);
     }
-    let parent = path.parent().ok_or(DbError::Invalid)?.canonicalize()?;
-    Ok(parent.join(path.file_name().ok_or(DbError::Invalid)?))
+    Ok(path
+        .parent()
+        .ok_or(DbError::Invalid)?
+        .canonicalize()?
+        .join(path.file_name().ok_or(DbError::Invalid)?))
 }
-
 fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
     Ok(Builder::new()
         .prefix(prefix)
@@ -138,25 +135,23 @@ fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
 fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<(), DbError> {
     temp.as_file().sync_all()?;
     let (reader, stamp) = read_only(temp.path())?;
-    if schema::inspect(&reader, profile)? != expected {
-        return Err(DbError::Corrupt);
-    }
+    (schema::inspect(&reader, profile)? == expected)
+        .then_some(())
+        .ok_or(DbError::Corrupt)?;
     let file = temp.as_file();
-    if FileStamp::from_file(file, &file.metadata()?)? != stamp {
-        return Err(DbError::Stale);
-    }
-    Ok(())
+    (FileStamp::from_file(file, &file.metadata()?)? == stamp)
+        .then_some(())
+        .ok_or(DbError::Stale)
 }
 
 fn copy(source: &Connection, profile: u64, target: &NamedTempFile) -> Result<(i64, u64), DbError> {
     let expected = schema::inspect(source, profile)?;
     let mut output = connect(target.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    if Backup::new(source, &mut output)?.step(-1)? != StepResult::Done {
-        return Err(DbError::Busy);
-    }
+    (Backup::new(source, &mut output)?.step(-1)? == StepResult::Done)
+        .then_some(())
+        .ok_or(DbError::Busy)?;
     drop(output);
-    verify(target, profile, expected)?;
-    Ok(expected)
+    verify(target, profile, expected).map(|()| expected)
 }
 
 pub(super) fn snapshot(
@@ -167,12 +162,13 @@ pub(super) fn snapshot(
 ) -> Result<u64, DbError> {
     let path = absolute(destination)?;
     let parent = path.parent().ok_or(DbError::Invalid)?;
-    if parent.starts_with(profile.root()?) {
-        return Err(DbError::Invalid);
-    }
-    if FileStamp::read(&path)?.is_some() {
-        return Err(DbError::Conflict);
-    }
+    (!parent.starts_with(profile.root()?))
+        .then_some(())
+        .ok_or(DbError::Invalid)?;
+    FileStamp::read(&path)?
+        .is_none()
+        .then_some(())
+        .ok_or(DbError::Conflict)?;
     reject_sidecars(&path)?;
     let temp = staged(parent, "iris-backup-")?;
     let (_, revision) = copy(source, profile.id(), &temp)?;
@@ -233,23 +229,23 @@ pub(super) fn existing(profile: &Profile, inspect: bool) -> Result<Database<'_>,
     let _guard = profile.publish_guard()?;
     let lock = FileStamp::read(&profile.checked_file(LOCK)?)?.ok_or(DbError::Stale)?;
     let lease = Lease::acquire(profile)?;
-    if lease.lock_stamp != lock {
-        return Err(DbError::Stale);
-    }
+    (lease.lock_stamp == lock)
+        .then_some(())
+        .ok_or(DbError::Stale)?;
     let path = lease.path()?;
     let (reader, stamp) = read_only(&path)?;
     let (version, _) = schema::inspect(&reader, profile.id())?;
-    if version != schema::VERSION {
-        return Err(DbError::Unsupported);
-    }
+    (version == schema::VERSION)
+        .then_some(())
+        .ok_or(DbError::Unsupported)?;
     lease.check(&stamp)?;
-    let (conn, stamp) = if inspect {
-        (reader, stamp)
+    let conn = if inspect {
+        reader
     } else {
         drop(reader);
         let writer = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         lease.check(&stamp)?;
-        (writer, stamp)
+        writer
     };
     Ok(Database {
         conn,
@@ -271,9 +267,7 @@ pub(super) fn open<'p>(
     let stamp = if FileStamp::read(&path)?.is_none() {
         install(&lease, restore, None, validate)?
     } else {
-        if restore.is_some() {
-            return Err(DbError::Conflict);
-        }
+        restore.is_none().then_some(()).ok_or(DbError::Conflict)?;
         let (reader, original) = read_only(&path)?;
         let (version, _) = schema::inspect(&reader, profile.id())?;
         lease.check(&original)?;

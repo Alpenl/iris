@@ -12,6 +12,17 @@ fn initialize(parent: &Path) -> PathBuf {
     profile.root().unwrap().to_owned()
 }
 
+fn setup_room() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let room = tempfile::tempdir().unwrap();
+    let parent = room.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    (room, parent, root)
+}
+
+fn reopen(parent: &Path) -> Profile {
+    Profile::reopen(parent, ProfileMode::Normal, false).unwrap()
+}
+
 fn request(
     parent: &Path,
     choice: Option<&str>,
@@ -32,8 +43,7 @@ fn request(
 fn approve(preview: &str, code: &str) -> Result<bool> {
     assert!(preview.contains("preference-only") && preview.contains("update-source=unavailable"));
     assert!(preview.contains("download=stopped") && preview.contains("install=blocked"));
-    assert!(!preview.contains("://") && !preview.contains("latest"));
-    assert_eq!(code.len(), 64);
+    assert!(!preview.contains("://") && !preview.contains("latest") && code.len() == 64);
     maintenance::confirmed(format!("confirm {code}\n").as_bytes(), code)
 }
 
@@ -43,15 +53,15 @@ fn unexpected(_: &str, _: &str) -> Result<bool> {
 
 #[test]
 fn all_three_choices_survive_reopen_and_never_grant_a_transfer() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let root = initialize(&parent);
-    let path = root.join("update-policy");
-    let startup = root.join("startup-attempts");
+    let (_room, parent, root) = setup_room();
+    let (path, startup) = (root.join("update-policy"), root.join("startup-attempts"));
     fs::write(&startup, b"2").unwrap();
     let before = FileStamp::read(&startup).unwrap();
-    let default = request(&parent, None, unexpected).unwrap();
-    assert!(default.contains("user-policy=notify policy-source=default"));
+    assert!(
+        request(&parent, None, unexpected)
+            .unwrap()
+            .contains("user-policy=notify policy-source=default")
+    );
     assert!(!path.exists());
     for value in ["disabled", "pre-download", "notify"] {
         let result = request(&parent, Some(value), |preview, code| {
@@ -90,9 +100,7 @@ fn all_three_choices_survive_reopen_and_never_grant_a_transfer() {
 
 #[test]
 fn cancel_eof_and_old_or_incomplete_confirmation_never_create_the_preference() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let root = initialize(&parent);
+    let (_room, parent, root) = setup_room();
     let mut old = String::new();
     let first = request(&parent, Some("pre-download"), |_, code| {
         old = code.to_owned();
@@ -115,9 +123,10 @@ fn cancel_eof_and_old_or_incomplete_confirmation_never_create_the_preference() {
         .is_err()
     );
     assert!(
-        request(&parent, Some("disabled"), |_, code| {
-            maintenance::confirmed(&b""[..], code)
-        })
+        request(&parent, Some("disabled"), |_, code| maintenance::confirmed(
+            &b""[..],
+            code
+        ))
         .unwrap()
         .contains("cancelled")
     );
@@ -126,9 +135,8 @@ fn cancel_eof_and_old_or_incomplete_confirmation_never_create_the_preference() {
 
 #[test]
 fn intervening_creation_and_identical_replacement_require_a_new_review() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let path = initialize(&parent).join("update-policy");
+    let (_room, parent, root) = setup_room();
+    let path = root.join("update-policy");
     for attempt in 0..2 {
         let result = request(&parent, Some("pre-download"), |preview, code| {
             if attempt == 1 {
@@ -137,8 +145,7 @@ fn intervening_creation_and_identical_replacement_require_a_new_review() {
             fs::write(&path, b"disabled").unwrap();
             approve(preview, code)
         });
-        assert!(result.is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"disabled");
+        assert!(result.is_err() && fs::read(&path).unwrap() == b"disabled");
         assert!(
             request(&parent, None, unexpected)
                 .unwrap()
@@ -174,9 +181,7 @@ fn no_fallback_after_a_missing_legacy_or_damaged_profile_or_unreadable_choice() 
 
 #[test]
 fn first_preference_import_remains_possible_without_adopting_old_update_settings() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let root = initialize(&parent);
+    let (_room, parent, root) = setup_room();
     request(&parent, Some("disabled"), approve).unwrap();
     let legacy = parent.join("old");
     fs::create_dir(&legacy).unwrap();
@@ -189,10 +194,12 @@ fn first_preference_import_remains_possible_without_adopting_old_update_settings
     )
     .unwrap();
     {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let mut import = iris_data::import::preview(&legacy, &profile).unwrap();
-        assert_eq!(import.status(), iris_data::import::Status::Ready);
-        assert_eq!(import.omitted(), 1);
+        assert_eq!(
+            (import.status(), import.omitted()),
+            (iris_data::import::Status::Ready, 1)
+        );
         import.confirm(&profile).unwrap();
         assert_eq!(Config::open(&profile).unwrap().preferences().seek_step, 7.);
     }
@@ -210,9 +217,7 @@ fn first_preference_import_remains_possible_without_adopting_old_update_settings
 
 #[test]
 fn abandoned_staging_file_and_a_changed_profile_never_supply_consent() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let root = initialize(&parent);
+    let (_room, parent, root) = setup_room();
     request(&parent, Some("disabled"), approve).unwrap();
     let abandoned = root.join(".iris.1.2.tmp");
     fs::write(&abandoned, b"pre-download").unwrap();
@@ -235,19 +240,17 @@ fn abandoned_staging_file_and_a_changed_profile_never_supply_consent() {
 
 #[test]
 fn restoring_portable_preferences_does_not_replace_device_policy() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let root = initialize(&parent);
+    let (_room, parent, root) = setup_room();
     request(&parent, Some("pre-download"), approve).unwrap();
     {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         Config::open(&profile).unwrap().backup().unwrap();
         let backup = fs::read_to_string(root.join("preferences.backup.json")).unwrap();
         assert!(!backup.contains("pre-download") && !backup.contains("update-policy"));
     }
     request(&parent, Some("disabled"), approve).unwrap();
     {
-        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let profile = reopen(&parent);
         let mut config = Config::open(&profile).unwrap();
         let preview = config.preview_restore().unwrap();
         config.restore(preview).unwrap();
@@ -262,10 +265,8 @@ fn restoring_portable_preferences_does_not_replace_device_policy() {
 #[cfg(unix)]
 #[test]
 fn linked_preference_cannot_modify_a_work() {
-    let room = tempfile::tempdir().unwrap();
-    let parent = room.path().canonicalize().unwrap();
-    let path = initialize(&parent).join("update-policy");
-    let work = parent.join("work");
+    let (_room, parent, root) = setup_room();
+    let (path, work) = (root.join("update-policy"), parent.join("work"));
     fs::write(&work, b"notify").unwrap();
     std::os::unix::fs::symlink(&work, &path).unwrap();
     assert!(request(&parent, Some("disabled"), unexpected).is_err());

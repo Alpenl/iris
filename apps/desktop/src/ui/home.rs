@@ -47,12 +47,25 @@ pub(super) struct Home {
     decode: Option<CancelToken>,
 }
 
-/// The extension tells nothing about the film.
+/// The extension tells nothing about the film. Sanitize bidi/control characters.
 pub(super) fn title(path: &Path) -> String {
     path.file_stem()
+        .filter(|s| !s.is_empty())
+        .or_else(|| path.file_name())
         .unwrap_or_default()
         .to_string_lossy()
-        .into_owned()
+        .replace(iris_base::text::is_control_or_bidi, "")
+}
+
+fn resume_progress_share(progress: Progress) -> (bool, f32) {
+    let resumes = progress.effective();
+    let total = progress.duration.as_secs_f32();
+    let done = if resumes && total.is_finite() && total > 0. {
+        (progress.position.as_secs_f32() / total).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (resumes, done)
 }
 
 impl Desktop {
@@ -215,7 +228,8 @@ impl Desktop {
         let Progress {
             position, duration, ..
         } = item.progress;
-        let (action, line) = if item.progress.effective() {
+        let (resumes, _done) = resume_progress_share(item.progress);
+        let (action, line) = if resumes {
             let left = time_left(duration.saturating_sub(position), a);
             let at = format_clock(position);
             (
@@ -557,5 +571,20 @@ mod tests {
         assert_eq!(left(5), "还剩 5 分钟");
         assert_eq!(left(60), "还剩 1 小时");
         assert_eq!(left(65), "还剩 1 小时 5 分");
+    }
+
+    #[test]
+    fn zero_duration_progress_never_produces_nan_and_titles_strip_bidi_overrides() {
+        let mk = |pos, dur| Progress {
+            position: Duration::from_secs(pos),
+            duration: Duration::from_secs(dur),
+            watched: Default::default(),
+        };
+        let (_, share_zero) = resume_progress_share(mk(15, 0));
+        assert!(share_zero.is_finite() && share_zero == 0.);
+        let (resumes, share_half) = resume_progress_share(mk(45, 90));
+        assert!(resumes && (share_half - 0.5).abs() < 1e-5);
+        assert_eq!(title(Path::new("/movies/spoof\u{202e}4pm.mkv")), "spoof4pm");
+        assert_eq!(title(Path::new("/movies/.hidden")), ".hidden");
     }
 }

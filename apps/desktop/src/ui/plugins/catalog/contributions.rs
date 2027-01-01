@@ -65,6 +65,16 @@ impl Offer {
     }
 }
 
+fn valid_script_ctrl(id: &str, title: &str, cap: Option<Capability>) -> bool {
+    validate_semantic_control(&SemanticControlDescriptor::new(
+        id,
+        title,
+        ControlSource::Scripted,
+        cap,
+    ))
+    .is_ok()
+}
+
 fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
     use Capability::*;
     let mut offers = Vec::new();
@@ -74,101 +84,65 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
     let has = |cap: &Capability| manifest.permissions.contains(cap);
 
     if PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Script) {
-        let script_extras: Vec<Capability> =
-            [ReadState, Notifications, Annotations, ControlPlayback]
-                .into_iter()
-                .filter(has)
-                .collect();
+        let extras: Vec<Capability> = [ReadState, Notifications, Annotations, ControlPlayback]
+            .into_iter()
+            .filter(has)
+            .collect();
         for item in &manifest.commands {
-            let descriptor = SemanticControlDescriptor::new(
-                item.id.as_str(),
-                item.title.as_str(),
-                ControlSource::Scripted,
-                None,
-            );
-            if validate_semantic_control(&descriptor).is_err()
-                || !runner::declares_script_command(manifest, &item.id)
-                || script_extras.is_empty()
+            if !extras.is_empty()
+                && valid_script_ctrl(&item.id, &item.title, None)
+                && runner::declares_script_command(manifest, &item.id)
             {
-                continue;
+                offers.push(Offer {
+                    command: item.id.clone(),
+                    purpose: Purpose::ScriptCommand,
+                    required: extras.clone(),
+                    optional: Vec::new(),
+                    panel_command: false,
+                });
+            }
+        }
+        let mut push_panel = |id: &str, title: &str, surface: Capability| -> bool {
+            if !valid_script_ctrl(id, title, Some(surface))
+                || !runner::declares_script_panel(manifest, id)
+            {
+                return false;
+            }
+            let mut required = vec![surface];
+            for &cap in &extras {
+                if !required.contains(&cap) {
+                    required.push(cap);
+                }
             }
             offers.push(Offer {
-                command: item.id.clone(),
-                purpose: Purpose::ScriptCommand,
-                required: script_extras.clone(),
+                command: id.to_owned(),
+                purpose: Purpose::ScriptPanel,
+                required,
                 optional: Vec::new(),
-                panel_command: false,
+                panel_command: true,
             });
-        }
+            true
+        };
         let mut added_panel = false;
         if has(&UiDockPanel) && manifest.subscribe_events.iter().any(|e| e == "dock_panel") {
-            for panel in &manifest.dock_panels {
-                let descriptor = SemanticControlDescriptor::new(
-                    panel.id.as_str(),
-                    panel.title.as_str(),
-                    ControlSource::Scripted,
-                    Some(UiDockPanel),
-                );
-                if validate_semantic_control(&descriptor).is_err()
-                    || !runner::declares_script_panel(manifest, &panel.id)
-                {
-                    continue;
-                }
-                let mut required = vec![UiDockPanel];
-                for &cap in &script_extras {
-                    if !required.contains(&cap) {
-                        required.push(cap);
-                    }
-                }
-                offers.push(Offer {
-                    command: panel.id.clone(),
-                    purpose: Purpose::ScriptPanel,
-                    required,
-                    optional: Vec::new(),
-                    panel_command: true,
-                });
-                added_panel = true;
+            for p in &manifest.dock_panels {
+                added_panel |= push_panel(&p.id, &p.title, UiDockPanel);
             }
         }
         if !added_panel && let Some(surface) = [UiSidebar, UiToolbar, UiModal].into_iter().find(has)
         {
-            let panel_id = manifest.id.as_str();
-            let descriptor = SemanticControlDescriptor::new(
-                panel_id,
-                manifest.name.as_str(),
-                ControlSource::Scripted,
-                Some(surface),
-            );
-            if validate_semantic_control(&descriptor).is_ok()
-                && runner::declares_script_panel(manifest, panel_id)
-            {
-                let mut required = vec![surface];
-                for &cap in &script_extras {
-                    if !required.contains(&cap) {
-                        required.push(cap);
-                    }
-                }
-                offers.push(Offer {
-                    command: panel_id.to_owned(),
-                    purpose: Purpose::ScriptPanel,
-                    required,
-                    optional: Vec::new(),
-                    panel_command: true,
-                });
-            }
+            push_panel(&manifest.id, &manifest.name, surface);
         }
         return offers;
     }
 
     let mut add = |command: &str, purpose, required: &[Capability], optional: &[Capability]| {
         if required.iter().all(has) {
-            // Keep old declarations visible for review. Neither a bare
-            // command nor a panel-only example can launch the native editor.
             let panel_command = matches!(purpose, Purpose::Study | Purpose::Highlights)
                 && runner::declares_panel(manifest, command);
-            let mut required = required.to_vec();
+            let mut req = required.to_vec();
             if purpose == Purpose::Highlights {
-                required.insert(0, UiDockPanel);
+                req.insert(0, UiDockPanel);
             }
             offers.push(Offer {
                 command: command.to_owned(),
@@ -177,22 +151,15 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
                 optional: optional
                     .iter()
                     .copied()
-                    .filter(has)
-                    .filter(|cap| !required.contains(cap))
+                    .filter(|c| has(c) && !req.contains(c))
                     .collect(),
-                required,
+                required: req,
             });
         }
     };
 
     for item in &manifest.commands {
-        let descriptor = SemanticControlDescriptor::new(
-            item.id.as_str(),
-            item.title.as_str(),
-            ControlSource::Scripted,
-            None,
-        );
-        if validate_semantic_control(&descriptor).is_err() {
+        if !valid_script_ctrl(&item.id, &item.title, None) {
             continue;
         }
         add(&item.id, Purpose::Notifications, &[Notifications], &[]);
@@ -202,10 +169,10 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             } else {
                 ControlPlayback
             };
-            let extra = if has(&ReadState) && has(&ReadMediaAudio) {
-                &[ReadState, ReadMediaAudio][..]
+            let extra: &[Capability] = if has(&ReadState) && has(&ReadMediaAudio) {
+                &[ReadState, ReadMediaAudio]
             } else {
-                &[][..]
+                &[]
             };
             add(&item.id, Purpose::Highlights, &[primary], extra);
         }
@@ -216,34 +183,20 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             add(&item.id, Purpose::Compare, &[UiModal], &[Annotations]);
         }
     }
-    for panel in &manifest.dock_panels {
-        // Neither a highlight nor an unrelated dock panel is a notes editor.
-        if panel.id != "study" {
-            continue;
+    for p in &manifest.dock_panels {
+        if p.id == "study" && valid_script_ctrl(&p.id, &p.title, Some(UiDockPanel)) {
+            add(
+                &p.id,
+                Purpose::Study,
+                &[UiDockPanel, ReadState],
+                &[ReadSubtitleCue, InsertVideoFrame, TranscribeAudio],
+            );
         }
-        let descriptor = SemanticControlDescriptor::new(
-            panel.id.as_str(),
-            panel.title.as_str(),
-            ControlSource::Scripted,
-            Some(UiDockPanel),
-        );
-        if validate_semantic_control(&descriptor).is_err() {
-            continue;
-        }
-        add(
-            &panel.id,
-            Purpose::Study,
-            &[UiDockPanel, ReadState],
-            &[ReadSubtitleCue, InsertVideoFrame, TranscribeAudio],
-        );
     }
-    // The destination is the public built-in notes contract. The sender is
-    // not restricted to a specific publisher or package.
-    if manifest.dependencies.iter().any(|dep| {
-        dep.id == "iris.notes"
-            && dep.github_spec.is_none()
-            && dep
-                .contract
+    if manifest.dependencies.iter().any(|d| {
+        d.id == "iris.notes"
+            && d.github_spec.is_none()
+            && d.contract
                 .as_ref()
                 .is_some_and(|c| c.id == "notes.append" && c.version == 1)
     }) && let Some(cap) = [UiSidebar, UiDockPanel, UiModal, UiToolbar]
@@ -278,7 +231,7 @@ impl Lease {
         decisions: impl IntoIterator<Item = Access>,
     ) -> Result<(Self, Session), &'static str> {
         const DENIED: &str = "无法为当前操作授权，请重新核对权限。";
-        if !matches!(scope, Scope::Normal { profile,window,view,.. } if profile!=0 && window!=0 && view!=0)
+        if !matches!(scope, Scope::Normal { profile, window, view, .. } if profile != 0 && window != 0 && view != 0)
             || index.get(owner).is_none_or(|m| m.entry.is_none())
         {
             return Err(DENIED);
@@ -289,10 +242,8 @@ impl Lease {
             session
                 .grant(index, Requester::User, access, expires)
                 .map_err(|_| DENIED)?;
-            let binding = session.bind(index, access).map_err(|_| DENIED)?;
-            grants.push((access, binding));
+            grants.push((access, session.bind(index, access).map_err(|_| DENIED)?));
         }
-
         let lease = Self {
             owner: owner.clone(),
             scope,
@@ -300,19 +251,15 @@ impl Lease {
             id: session.identity(),
             grants,
         };
-        if lease.grants.is_empty() || !lease.matches(index, &session) {
-            return Err(DENIED);
-        }
-        Ok((lease, session))
+        (!lease.grants.is_empty() && lease.matches(index, &session))
+            .then_some((lease, session))
+            .ok_or(DENIED)
     }
 
     pub fn matches(&self, index: &ManifestIndex, session: &Session) -> bool {
         self.id.belongs_to(session)
             && session.is_enabled(&self.owner)
-            && self
-                .grants
-                .iter()
-                .all(|(access, binding)| session.holds(index, *access, binding))
+            && self.grants.iter().all(|(a, b)| session.holds(index, *a, b))
     }
 
     pub fn grants(&self) -> &[(Access, Binding)] {
@@ -320,19 +267,20 @@ impl Lease {
     }
 
     pub fn script_grants(&self, allow_primary: fn(Capability) -> bool) -> Option<ScriptGrants<'_>> {
-        let primary_idx = self
+        let idx = self
             .grants
             .iter()
-            .position(|(access, _)| allow_primary(access.capability()))?;
-        let primary = (self.grants[primary_idx].0, &self.grants[primary_idx].1);
-        let extra = self
-            .grants
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| idx != primary_idx)
-            .map(|(_, pair)| pair.clone())
-            .collect();
-        Some(ScriptGrants { primary, extra })
+            .position(|(a, _)| allow_primary(a.capability()))?;
+        Some(ScriptGrants {
+            primary: (self.grants[idx].0, &self.grants[idx].1),
+            extra: self
+                .grants
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != idx)
+                .map(|(_, pair)| pair.clone())
+                .collect(),
+        })
     }
 
     pub fn notification(&self) -> Option<(Access, &Binding)> {
@@ -347,22 +295,17 @@ impl Lease {
     }
 
     fn comparison(&self, folder: Folder) -> Option<(Access, &Binding)> {
-        if self.scope != folder.scope {
-            return None;
-        }
-        let (display, remaining) = self.grants.split_first()?;
-        if display.0 != folder.access(Use::Compare)
-            || !(remaining.is_empty()
-                || matches!(remaining, [(access, _)] if *access == folder.access(Use::Marks)))
-        {
-            return None;
-        }
-        Some((display.0, &display.1))
+        let (display, rest) = (self.scope == folder.scope)
+            .then(|| self.grants.split_first())
+            .flatten()?;
+        (display.0 == folder.access(Use::Compare)
+            && (rest.is_empty() || matches!(rest, [(a, _)] if *a == folder.access(Use::Marks))))
+        .then_some((display.0, &display.1))
     }
 }
 
 impl PluginCenter {
-    pub(super) fn offers(&self, snapshot: &Snapshot) -> Vec<Offer> {
+    pub(in crate::ui::plugins) fn offers(&self, snapshot: &Snapshot) -> Vec<Offer> {
         if self.mode != ProfileMode::Normal
             || snapshot.mode != ProfileMode::Normal
             || snapshot.directory.is_some()
@@ -370,16 +313,11 @@ impl PluginCenter {
         {
             return Vec::new();
         }
-        let Some(owner) = snapshot
+        snapshot
             .current()
             .and_then(|item| item.owner.registration())
-        else {
-            return Vec::new();
-        };
-        if !self.installed.registered(owner) || !self.installed.authorized(owner) {
-            return Vec::new();
-        }
-        declared(&self.index, owner)
+            .filter(|o| self.installed.registered(o) && self.installed.authorized(o))
+            .map_or_else(Vec::new, |owner| declared(&self.index, owner))
     }
 
     pub(in crate::ui::plugins) fn next_activation(
@@ -388,15 +326,13 @@ impl PluginCenter {
         profile: (u64, u64),
         offer: &Offer,
     ) -> Option<u64> {
-        if profile.0 == 0
-            || profile.1 == 0
-            || self.installed.scope() != Some(profile)
-            || !self.current(ProfileMode::Normal, snapshot)
-            || !self.offers(snapshot).contains(offer)
-        {
-            return None;
-        }
-        self.next_view.checked_add(1)
+        (profile.0 != 0
+            && profile.1 != 0
+            && self.installed.scope() == Some(profile)
+            && self.current(ProfileMode::Normal, snapshot)
+            && self.offers(snapshot).contains(offer))
+        .then(|| self.next_view.checked_add(1))
+        .flatten()
     }
 
     pub(in crate::ui::plugins) fn publish_activation(
@@ -407,8 +343,8 @@ impl PluginCenter {
     ) -> Result<(), &'static str> {
         const CHANGED: &str = "窗口或授权已改变，请重新选择。";
         if self.next_view.checked_add(1) != Some(view)
-            || !matches!(lease.scope, Scope::Normal {profile,view:mounted,..}
-                if mounted==view && self.installed.scope().is_some_and(|scope|scope.0==profile))
+            || !matches!(lease.scope, Scope::Normal { profile, view: mounted, .. }
+                if mounted == view && self.installed.scope().is_some_and(|s| s.0 == profile))
             || !lease.matches(&self.index, &session)
             || !self.installed.registered(&lease.owner)
             || !self.installed.authorized(&lease.owner)
@@ -422,15 +358,12 @@ impl PluginCenter {
     }
 
     pub(in crate::ui::plugins) fn release_activation(&mut self, id: &SessionId) -> bool {
-        if !self.sessions.iter().any(|s| id.belongs_to(s)) {
-            return false;
-        }
-        self.edit(|_, sessions| sessions.retain(|s| !id.belongs_to(s)))
-            .is_some()
+        self.sessions.iter().any(|s| id.belongs_to(s))
+            && self
+                .edit(|_, sessions| sessions.retain(|s| !id.belongs_to(s)))
+                .is_some()
     }
-}
 
-impl PluginCenter {
     pub(in crate::ui::plugins) fn submit_comparison(
         &mut self,
         lease: &Lease,
@@ -493,15 +426,11 @@ impl PluginCenter {
                 &current,
                 lease.scope,
                 access,
-                |commands| {
-                    // Guest UI and titles are never rendered. Only a request for
-                    // the host-owned panel can finish this action.
-                    match commands {
-                        [runner::HostCommand::OpenModal { modal }] if modal.id == PHOTO_COMPARE => {
-                            Ok(())
-                        }
-                        _ => Err(REJECTED),
+                |cmds| match cmds {
+                    [runner::HostCommand::OpenModal { modal }] if modal.id == PHOTO_COMPARE => {
+                        Ok(())
                     }
+                    _ => Err(REJECTED),
                 },
             )
             .map_err(|_| REJECTED)?
@@ -511,24 +440,23 @@ impl PluginCenter {
         &mut self,
         lease: &Lease,
         session: &mut Session,
-        installation: iris_plugin_host::runner::Installation,
+        installation: runner::Installation,
         command: &str,
-    ) -> Result<iris_plugin_host::runner::Pending, &'static str> {
-        use iris_plugin_host::runner::{Command, Mode};
+    ) -> Result<runner::Pending, &'static str> {
         let (access, binding) = lease.notification().ok_or("缺少通知授权。")?;
         self.runner
             .submit(
                 &self.index,
                 session,
                 installation,
-                Command {
+                runner::Command {
                     owner: &lease.owner,
                     id: command,
                     binding,
                     scope: lease.scope,
                     access,
                     deadline: lease.expires,
-                    mode: Mode::PreviewNotifications,
+                    mode: runner::Mode::PreviewNotifications,
                 },
             )
             .map_err(|_| "暂时无法启动通知预览，请检查安装记录和权限。")
@@ -538,9 +466,9 @@ impl PluginCenter {
         &mut self,
         profile: (u64, u64),
         lease: &Lease,
-        ready: iris_plugin_host::runner::Ready,
+        ready: runner::Ready,
     ) -> Result<String, &'static str> {
-        use iris_plugin_host::runner::HostCommand;
+        use runner::HostCommand;
         const REJECTED: &str = "通知已取消或授权失效。";
         let (_, current, _) = self.installation(profile, &lease.owner).ok_or(REJECTED)?;
         let (access, _) = lease.notification().ok_or(REJECTED)?;
@@ -549,15 +477,21 @@ impl PluginCenter {
             .iter_mut()
             .find(|s| lease.matches(&self.index, s))
             .ok_or(REJECTED)?;
-
-        ready.finish(&self.index,session,&current,lease.scope,access,|commands|{
-            let mut output=String::new();
-            for command in commands {
-                let (HostCommand::ShowToast{message} | HostCommand::ShowOsd{message})=command else{return Err(REJECTED);};
-                if !output.is_empty(){output.push('\n');}
-                output.push_str(message);
-            }
-            if output.is_empty(){Err("插件没有可显示的通知。")}else{Ok(output)}
-        }).map_err(|_|"本次通知预览未完成，未应用其他操作。")?
+        ready
+            .finish(&self.index, session, &current, lease.scope, access, |commands| {
+                let mut out = String::new();
+                for cmd in commands {
+                    let (HostCommand::ShowToast { message } | HostCommand::ShowOsd { message }) = cmd
+                    else {
+                        return Err(REJECTED);
+                    };
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(message);
+                }
+                if out.is_empty() { Err("插件没有可显示的通知。") } else { Ok(out) }
+            })
+            .map_err(|_| "本次通知预览未完成，未应用其他操作。")?
     }
 }

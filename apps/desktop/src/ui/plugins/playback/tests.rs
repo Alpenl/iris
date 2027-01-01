@@ -16,23 +16,18 @@ fn open(player: &mut Player) -> LoadId {
         .open("private-synthetic-input.wav".into())
         .unwrap()
         .id();
-    assert!(current(player, load).is_err());
-    assert!(player.observe(load, observation(2000, false)));
+    assert!(current(player, load).is_err() && player.observe(load, observation(2000, false)));
     load
 }
 
 #[test]
 fn observed_media_has_to_belong_to_the_current_player_and_load() {
-    let mut player = Player::default();
-    let load = open(&mut player);
+    let (mut player, mut other) = (Player::default(), Player::default());
+    let (load, other_load) = (open(&mut player), open(&mut other));
     assert!(current(&player, load).is_ok());
-    let mut other = Player::default();
-    let next = open(&mut other);
-    assert!(current(&other, load).is_err());
-    assert!(current(&player, next).is_err());
+    assert!(current(&other, load).is_err() && current(&player, other_load).is_err());
     let next = open(&mut player);
-    assert!(current(&player, load).is_err());
-    assert!(!player.observe(load, observation(2500, true)));
+    assert!(current(&player, load).is_err() && !player.observe(load, observation(2500, true)));
     assert!(current(&player, next).is_ok());
     player.close();
     assert!(current(&player, next).is_err());
@@ -47,38 +42,34 @@ fn start(desk: &Desk, player: &Player, load: LoadId) -> Observer {
 
 fn stopped(observer: &Observer) {
     assert_eq!(observer.subscription.check(), Err(ErrorCode::Cancelled));
-    assert!(!observer.runtime.session().is_active());
+    let s = observer.runtime.session();
     assert!(
-        !observer
-            .runtime
-            .session()
-            .allows(&observer.request.owner, Capability::ReadState)
+        !s.is_active()
+            && !s.allows(&observer.request.owner, Capability::ReadState)
+            && observer.clock.is_none()
     );
-    assert!(observer.clock.is_none());
 }
 
 fn confirmed_events_and_close() {
-    let mut desk = Desk::installed();
-    let mut player = Player::default();
+    let (mut desk, mut player) = (Desk::installed(), Player::default());
     let load = open(&mut player);
-    let request = Review::request(&desk, WINDOW, &player, load).unwrap();
     assert!(matches!(
-        request.decide(&desk, WINDOW, &player, Decision::Decline),
+        Review::request(&desk, WINDOW, &player, load)
+            .unwrap()
+            .decide(&desk, WINDOW, &player, Decision::Decline),
         Err(ErrorCode::Denied)
     ));
-    assert_eq!(
-        desk.center.inspect(|_, sessions| sessions.is_empty()),
-        Some(true)
-    );
-    let request = Review::request(&desk, WINDOW, &player, load).unwrap();
+    assert_eq!(desk.center.inspect(|_, s| s.is_empty()), Some(true));
     assert!(matches!(
-        request.decide(&desk, WINDOW + 1, &player, Decision::ReadCurrentPlayback),
+        Review::request(&desk, WINDOW, &player, load)
+            .unwrap()
+            .decide(&desk, WINDOW + 1, &player, Decision::ReadCurrentPlayback),
         Err(ErrorCode::StaleHandle)
     ));
-    let request = Review::request(&desk, WINDOW, &player, load).unwrap();
+    let stale_req = Review::request(&desk, WINDOW, &player, load).unwrap();
     let load = open(&mut player);
     assert!(matches!(
-        request.decide(&desk, WINDOW, &player, Decision::ReadCurrentPlayback),
+        stale_req.decide(&desk, WINDOW, &player, Decision::ReadCurrentPlayback),
         Err(ErrorCode::StaleHandle)
     ));
     let mut active = start(&desk, &player, load);
@@ -101,27 +92,28 @@ fn confirmed_events_and_close() {
     active.observe(&desk, WINDOW, &player).unwrap();
     let paused = desk
         .center
-        .inspect(|index, _| {
+        .inspect(|i, _| {
             active
                 .runtime
-                .snapshot(index, active.request.scope(), &active.subscription)
+                .snapshot(i, active.request.scope(), &active.subscription)
         })
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(paused.paused && paused.position == 2.5);
-    assert!(paused.uri.is_none() && paused.title.is_none());
-    assert!(player.observe(load, observation(3000, false)));
-    assert_eq!(player.phase(), Phase::Playing);
+    assert!(
+        paused.paused && paused.position == 2.5 && paused.uri.is_none() && paused.title.is_none()
+    );
+    assert!(player.observe(load, observation(3000, false)) && player.phase() == Phase::Playing);
     active.observe(&desk, WINDOW, &player).unwrap();
-    assert!(player.observe(
-        load,
-        State {
-            ended: true,
-            ..observation(90000, false)
-        }
-    ));
-    assert_eq!(player.phase(), Phase::Ended);
+    assert!(
+        player.observe(
+            load,
+            State {
+                ended: true,
+                ..observation(90000, false)
+            }
+        ) && player.phase() == Phase::Ended
+    );
     active.observe(&desk, WINDOW, &player).unwrap();
     active.close(&desk, &mut player).unwrap();
     assert_eq!(player.phase(), Phase::Closed);
@@ -130,8 +122,7 @@ fn confirmed_events_and_close() {
 }
 
 fn cancellation_and_removal() {
-    let mut desk = Desk::installed();
-    let mut player = Player::default();
+    let (mut desk, mut player) = (Desk::installed(), Player::default());
     let load = open(&mut player);
     let mut first = start(&desk, &player, load);
     first.observe(&desk, WINDOW, &player).unwrap();
@@ -172,9 +163,8 @@ fn installation_trust_and_approval_do_not_cross_profiles() {
     use crate::ui::plugins::Filters;
     use iris_plugin_host::ProfileMode;
 
-    let mut desk = Desk::installed();
-    let mut other = Desk::installed();
-    let mut player = Player::default();
+    let (mut desk, mut other, mut player) =
+        (Desk::installed(), Desk::installed(), Player::default());
     let load = open(&mut player);
     let reviewed = Review::request(&desk, WINDOW, &player, load).unwrap();
     assert!(matches!(
@@ -199,13 +189,9 @@ fn installation_trust_and_approval_do_not_cross_profiles() {
 }
 
 fn wrong_position_must_trap_in_the_guest() {
-    let mut desk = Desk::installed();
-    let mut player = Player::default();
+    let (mut desk, mut player) = (Desk::installed(), Player::default());
     let load = open(&mut player);
     let mut observer = start(&desk, &player, load);
-    // The first observed position is still legal, but the independent Wasm
-    // oracle expects exactly 2s. A guest returning success unconditionally
-    // would make this negative control fail.
     assert!(player.observe(load, observation(8000, false)));
     assert_eq!(
         observer.observe(&desk, WINDOW, &player),

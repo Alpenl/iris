@@ -52,7 +52,7 @@ impl Desktop {
     fn plugin_scope(&self) -> Option<(u64, u64)> {
         self.profile
             .as_ref()
-            .map(|client| (client.profile_id(), client.session_id()))
+            .map(|c| (c.profile_id(), c.session_id()))
     }
 
     pub(super) fn preview_configuration(
@@ -112,18 +112,19 @@ impl Desktop {
             return Err("窗口、媒体或授权发生变化，未应用设置。");
         }
         let source = self.plugin_owner().clone();
+        let colors = self.appearance.colors();
         let (lease, until) = source.update(cx, |center, cx| {
-            let result = center.activate(
+            let res = center.activate(
                 &page.snapshot,
                 &review.plan,
-                self.appearance.colors(),
+                colors,
                 review.profile,
                 consent,
             );
-            if result.is_ok() {
+            if res.is_ok() {
                 cx.notify();
             }
-            result
+            res
         })?;
         self.plugin_action(page, Action::Close, window, cx);
         let changed = cx.observe_in(&source, window, |view, _, window, cx| {
@@ -174,50 +175,24 @@ mod tests {
     #[test]
     fn m0_6a_declarative_and_scripted_controls_share_validation_aria_permission_and_staleness_rules()
      {
-        // Both declarative and scripted controls reject blank, control-char, BiDi, and oversized labels
+        let too_long = "x".repeat(121);
         for source in [ControlSource::Declarative, ControlSource::Scripted] {
-            assert_eq!(
-                validate_semantic_control(&SemanticControlDescriptor::new(
-                    "", "Play", source, None
-                )),
-                Err(ControlError::MissingId)
-            );
-            assert_eq!(
-                validate_semantic_control(&SemanticControlDescriptor::new(
-                    "play", "   ", source, None
-                )),
-                Err(ControlError::MissingLabel)
-            );
-            assert_eq!(
-                validate_semantic_control(&SemanticControlDescriptor::new(
-                    "play",
-                    "Play\u{202E}Spoof",
-                    source,
-                    None
-                )),
-                Err(ControlError::InvalidLabel)
-            );
-            assert_eq!(
-                validate_semantic_control(&SemanticControlDescriptor::new(
-                    "play",
-                    "Play\x07Bell",
-                    source,
-                    None
-                )),
-                Err(ControlError::InvalidLabel)
-            );
-            assert_eq!(
-                validate_semantic_control(&SemanticControlDescriptor::new(
-                    "play",
-                    "x".repeat(121),
-                    source,
-                    None
-                )),
-                Err(ControlError::LabelTooLong)
-            );
+            for (id, label, expected) in [
+                ("", "Play", ControlError::MissingId),
+                ("play", "   ", ControlError::MissingLabel),
+                ("play", "Play\u{202E}Spoof", ControlError::InvalidLabel),
+                ("play", "Play\x07Bell", ControlError::InvalidLabel),
+                ("play", too_long.as_str(), ControlError::LabelTooLong),
+            ] {
+                assert_eq!(
+                    validate_semantic_control(&SemanticControlDescriptor::new(
+                        id, label, source, None
+                    )),
+                    Err(expected)
+                );
+            }
         }
 
-        // Identical ARIA role, permission refusal, and window-close stale callback invalidation
         let declarative = SemanticControlDescriptor::new(
             "toggle_pause",
             "Toggle playback",
@@ -232,51 +207,31 @@ mod tests {
             Some(Capability::UiDockPanel),
         )
         .mounted(10, 1);
-        assert_eq!(declarative.role(), Role::Button);
-        assert_eq!(scripted.role(), Role::Button);
+        assert_eq!(
+            (declarative.role(), scripted.role()),
+            (Role::Button, Role::Button)
+        );
 
         let mut set =
-            SemanticControlSet::mount(10, 1, vec![declarative.clone(), scripted.clone()]).unwrap();
+            SemanticControlSet::mount(10, 1, vec![declarative.clone(), scripted]).unwrap();
         assert_eq!(set.controls().len(), 2);
-
-        // Duplicate control IDs rejected
         assert_eq!(
             SemanticControlSet::mount(10, 1, vec![declarative.clone(), declarative]).err(),
             Some(ControlError::DuplicateId)
         );
-
-        // Permission refusal leaves host untouched
-        assert_eq!(
-            set.dispatch(10, 1, "study", &[]).err(),
-            Some(ControlError::PermissionDenied)
-        );
-        assert!(
-            set.dispatch(10, 1, "study", &[Capability::UiDockPanel])
-                .is_ok()
-        );
-        assert!(set.dispatch(10, 1, "toggle_pause", &[]).is_ok());
-
-        // Stale generation or wrong window rejected immediately
-        assert_eq!(
-            set.dispatch(10, 2, "toggle_pause", &[]).err(),
-            Some(ControlError::StaleWindow)
-        );
-        assert_eq!(
-            set.dispatch(11, 1, "study", &[Capability::UiDockPanel])
-                .err(),
-            Some(ControlError::StaleWindow)
-        );
-
-        // Window close invalidates ALL retained callbacks identically for both sources
+        use {Capability::UiDockPanel, ControlError::*};
+        for (w, g, id, caps, err) in [
+            (10, 1, "study", &[][..], Some(PermissionDenied)),
+            (10, 1, "study", &[UiDockPanel][..], None),
+            (10, 1, "toggle_pause", &[][..], None),
+            (10, 2, "toggle_pause", &[][..], Some(StaleWindow)),
+            (11, 1, "study", &[UiDockPanel][..], Some(StaleWindow)),
+        ] {
+            assert_eq!(set.dispatch(w, g, id, caps).err(), err);
+        }
         set.close_window();
-        assert_eq!(
-            set.dispatch(10, 1, "toggle_pause", &[]).err(),
-            Some(ControlError::StaleWindow)
-        );
-        assert_eq!(
-            set.dispatch(10, 1, "study", &[Capability::UiDockPanel])
-                .err(),
-            Some(ControlError::StaleWindow)
-        );
+        for (id, caps) in [("toggle_pause", &[][..]), ("study", &[UiDockPanel][..])] {
+            assert_eq!(set.dispatch(10, 1, id, caps).err(), Some(StaleWindow));
+        }
     }
 }

@@ -203,9 +203,9 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
     let row = source.row(0).unwrap();
     let old = p.play_source(&source, &row).unwrap();
     let pending = p.play_source(&source, &row).unwrap();
+    let live = library(None);
     assert_eq!(
-        p.resolve_playlist(old, &library(None), mat_grant(81, path(6)))
-            .err(),
+        p.resolve_playlist(old, &live, mat_grant(81, path(6))).err(),
         Some(PlaylistError::Stale)
     );
     assert_eq!(
@@ -213,31 +213,26 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
             .err(),
         Some(PlaylistError::Unavailable)
     );
-    let req = p.retry_playlist().unwrap();
+    let retry_grant = |p: &mut Player, grant: PlaylistGrant| {
+        let req = p.retry_playlist().unwrap();
+        p.resolve_playlist(req, &live, grant)
+    };
     assert_eq!(
-        p.resolve_playlist(req, &library(None), mat_grant(75, path(6)))
-            .err(),
+        retry_grant(&mut p, mat_grant(75, path(6))).err(),
         Some(PlaylistError::Stale)
     );
-    let req = p.retry_playlist().unwrap();
     assert_eq!(
-        p.resolve_playlist(req, &library(None), mat_grant(81, path(6)))
-            .unwrap()
-            .path(),
+        retry_grant(&mut p, mat_grant(81, path(6))).unwrap().path(),
         path(6)
     );
-    let staged_root = if cfg!(windows) { "C:/temp" } else { "/tmp" };
-    let staged = PathBuf::from(staged_root).join(".iris-0123456789abcdef.part");
-    let rejected = PathBuf::from(staged_root).join("notes.txt");
-    let req = p.retry_playlist().unwrap();
+    let staged_root = PathBuf::from(if cfg!(windows) { "C:/temp" } else { "/tmp" });
+    let staged = staged_root.join(".iris-0123456789abcdef.part");
     assert_eq!(
-        p.resolve_playlist(req, &library(None), mat_grant(81, rejected))
-            .err(),
+        retry_grant(&mut p, mat_grant(81, staged_root.join("notes.txt"))).err(),
         Some(PlaylistError::Unavailable)
     );
-    let req = p.retry_playlist().unwrap();
     assert_eq!(
-        p.resolve_playlist(req, &library(None), mat_grant(81, staged.clone()))
+        retry_grant(&mut p, mat_grant(81, staged.clone()))
             .unwrap()
             .path(),
         staged
@@ -246,7 +241,7 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
     p.close();
     assert!(!p.awaiting_playlist(&req));
     assert!(
-        p.resolve_playlist(req, &library(None), mat_grant(81, path(6)))
+        p.resolve_playlist(req, &live, mat_grant(81, path(6)))
             .is_err()
     );
 }
