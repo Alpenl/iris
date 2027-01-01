@@ -248,7 +248,6 @@ impl View {
                 Page::List(_) => a.label("列表项目", "Playlist items"),
             },
             self.count(),
-            t,
         )
         .aria_description(description);
         if self.count() == 0 {
@@ -443,7 +442,7 @@ impl View {
         };
 
         let footer =
-            subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
+            subview_footer_bar().children(self.buttons.iter().map(|&(action, ref focus)| {
                 let (id, text, label) = if self.review.is_some() && action == Button::Back {
                     (
                         "cancel-file",

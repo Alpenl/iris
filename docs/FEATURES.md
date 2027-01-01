@@ -56,8 +56,8 @@
 | --- | --- | --- | --- | --- | --- |
 | F30 | 重写 | M1 | <a id="f30"></a>[M1-2b](TASKS.md#m1-2b) **窗口、媒体键与退出**。单实例转发、多窗口、默认允许独立同时播放，可选互斥、参考会话、后台任务和退出收尾。焦点、媒体键目标和主队列独立。 复验 [M2-1b](TASKS.md#m2-1b)、[M3-2e](TASKS.md#m3-2e)。 | `new_window` `quit` | `single_window` `simultaneous_playback` |
 | F31 | 保留 | M2 | <a id="f31"></a>[M2-2d](TASKS.md#m2-2d) **启动恢复、窗口尺寸与置顶**。默认空窗，可选恢复位置与状态，离屏纠正、最大化、按播放置顶及多屏切换。 | `cycle_window_size` `toggle_always_on_top` | `remember_window_size` `window_width` `window_height` `window_x` `window_y` `window_maximized` `window_fullscreen` `always_on_top_mode` |
-| F32 | 重写 | M2 | <a id="f32"></a>[M2-2f](TASKS.md#m2-2f) **侧栏与焦点**。左右停靠、宽度和比例、密度、边缘悬停、全屏浮层、拖动取消。Tab 交给焦点，侧栏命令保留并提供改键说明。 | `toggle_directory` | `directory_side` `directory_width` `directory_width_auto` `directory_open` `sidebar_row_density` `windowed_edge_hover_sidebar` |
-| F33 | 保留 | M2 | <a id="f33"></a>[M2-2d](TASKS.md#m2-2d) **全屏、边框、底栏**。指定显示器按真实平台能力提供，全屏工具自动隐藏、浮动模式、无框与窗口控制。 | `toggle_fullscreen` `fullscreen_display_1` `fullscreen_display_2` `toggle_window_frame` | `fullscreen_hide_ms` `window_frame` `dock_style` |
+| F32 | 重写 | M2 | <a id="f32"></a>[M2-2f](TASKS.md#m2-2f) **右栏与焦点**。宽度、窄窗移到画面下方、全屏并排、拖动取消。Tab 交给焦点，打开文件列表的命令保留并提供改键说明。 | `toggle_directory` | `directory_side` `directory_width` `directory_width_auto` `directory_open` `sidebar_row_density` `windowed_edge_hover_sidebar` |
+| F33 | 保留 | M2 | <a id="f33"></a>[M2-2d](TASKS.md#m2-2d) **全屏、边框、底栏**。指定显示器按真实平台能力提供，全屏工具自动隐藏、无框与窗口控制。 | `toggle_fullscreen` `fullscreen_display_1` `fullscreen_display_2` `toggle_window_frame` | `fullscreen_hide_ms` `window_frame` `dock_style` |
 | F34 | 保留 | M2 | <a id="f34"></a>[M2-2g](TASKS.md#m2-2g) **主题、字号、字体与语言**。六套默认主题、四档界面大小、界面与等宽字体、简中与英文。主线明暗、悬浮和窄窗分别对照。 | `ui_size_up` `ui_size_down` `ui_size_reset` | `theme_id` `ui_size` `ui_font` `mono_font` `locale` |
 | F35 | 重写 | M2 | <a id="f35"></a>[M2-2h](TASKS.md#m2-2h) **命令面板、设置和快捷键**。中英文搜索、动态目标复验、录制冲突预览、局部重置、导入导出和 Iris、mpv、PotPlayer、IINA 四套方案。 | `open_palette` `open_settings` | — |
 | F36 | 保留 | M2 | <a id="f36"></a>[M2-2h](TASKS.md#m2-2h) **指针、触控板和鼠标**。滚轮及组合键、中键、侧键、单击暂停、双击动作、捏合和手势取消。文本输入或模态交互不误触。 | — | `video_wheel` `ctrl_wheel` `shift_wheel` `middle_click` `video_double_click` `side_buttons` `single_click_pause` |
@@ -81,6 +81,7 @@
 - 高能片段承接 `next_highlight`、`play_highlights`、`note_highlight`，挑片承接 `photo_compare`。迁移时按原动作、适用范围及用户绑定记录为待恢复，插件未启用时显示状态，拒绝安装时不反复提示。启用后先检查冲突，不把原快捷键分配给其他功能。直接启动扩展命令仍需检查当前目标和授权。
 - 照片评分、淘汰、原始标记、已保存笔记和普通进度在插件停用后仍可读取。高级流程只持有受控操作权。文档迁往查看器，老用户从打开文档或资料导入报告找到安装入口。旧式 PPT、演示动画、嵌入对象和 Office 编辑均未纳入原有静态预览承诺。
 - 删除旧宿主里的站点与包名特判、来源扩展名副本、第一项支配整批打开、无条件引擎初始化、示例强制跟随最新接口和随附包默认授权。删除自动统计默认开启、读其他工具登录文件以及隐式继承插件权限的路径。不得删除真实受支持插件来换取测试通过。
+- 窗口改为画面加右边一栏后，左右停靠、边缘悬停和悬浮控制栏不再提供，对应的 `directory_side`、`windowed_edge_hover_sidebar` 和 `dock_style` 不再有设置项。
 - 保留用户可达的安全模式、恢复、主题回退、无插件自救和资料导出。开发专用调试管道与模拟入口留在开发构建。已发更新协议由发行侧专门保护。旧存储只在一次性导入器只读处理，不产生常驻兼容路径。
 
 ## 除键位表外必须回放的证据

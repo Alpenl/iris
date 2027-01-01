@@ -228,14 +228,14 @@ fn every_control_can_return_to_the_default_value() {
             ControlKind::FolderPicker => assert!(defaults.screenshot_dir.is_empty()),
         }
     }
-    assert_eq!(SETTINGS.len() + 1, 50);
+    assert_eq!(SETTINGS.len() + 1, 47);
 }
 
 #[test]
 fn jump_expands_advanced_and_epoch_guards_stale_clear() {
     let mut nav = JumpState::default();
     assert_eq!(nav.category, Category::Appearance);
-    assert_eq!(advanced_count(Category::Appearance), 9);
+    assert_eq!(advanced_count(Category::Appearance), 8);
     assert_eq!(advanced_count(Category::Playback), 8);
     assert_eq!(advanced_count(Category::Tracks), 7);
 
@@ -511,7 +511,6 @@ fn apply_change(prefs: &mut Preferences, change: Change) {
         FullscreenHideMs => fullscreen_hide_ms, Theme => theme, UiSize => ui_size,
         Language => language, UiFont => ui_font, MonoFont => mono_font,
         TimelineStyle => timeline_style, TimelineVisibility => timeline_visibility,
-        DockStyle => dock_style, SidebarSide => sidebar_side, SidebarEdgeReveal => sidebar_edge_reveal,
         EndBehavior => end_behavior, HoldSpeed => hold_speed, SpeedStep => speed_step,
         SingleWindow => single_window, HardwareDecoding => hardware_decoding,
         ScreenshotFormat => screenshot_format, ScreenshotSubtitles => screenshot_subtitles,

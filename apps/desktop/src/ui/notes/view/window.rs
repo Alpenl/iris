@@ -1,19 +1,19 @@
-//! The separate window: a title bar around the shared view.
+//! The separate window. The notes reach its edges; there is no bar above them.
 use super::super::NotesEvent;
 use super::{
     NotesView,
-    strip::{hrow, root_box},
+    parts::{hrow, root_box},
 };
 use crate::{
     platform,
     ui::{
-        kit::{self, Glyph},
-        titlebar::plain_titlebar,
-        tools::{dock_words, follows},
+        kit::Glyph,
+        titlebar::{caption_buttons, drag_region, top_row_height},
+        tools::{DOCK_GLYPH, DOCK_WORDS},
         window_placement::remember_notes,
     },
 };
-use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
+use gpui::{Context, Div, Entity, Render, Window, div, point, prelude::*, px};
 
 pub(in crate::ui) struct NotesWindow {
     view: Entity<NotesView>,
@@ -31,87 +31,90 @@ impl NotesWindow {
 impl Render for NotesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let a = self.view.read(cx).appearance;
-        let t = a.tokens();
-        let buttons = self.view.update(cx, |v, cx| {
-            let (dock_glyph, dock_lbl) = dock_words(cx);
-            let mut btn =
-                |id,
-                 g,
-                 lbl,
-                 on,
-                 off,
-                 act: fn(&mut NotesView, &mut Window, &mut Context<NotesView>)| {
-                    v.icon_state(id, g, lbl, on, off, window, cx, act)
-                };
-            let split = btn(
-                "notes-split",
-                Glyph::Preview,
-                ("分屏", "Split"),
-                Some(v.split),
-                v.active.is_none(),
-                |v, _, cx| v.set_split(!v.split, cx),
-            );
-            let fix = v.media.is_some().then(|| {
-                let g = if v.fixed { Glyph::PinFill } else { Glyph::Pin };
-                let lbl = ("只跟随这个播放窗口", "Follow only this player");
-                btn("notes-fix", g, lbl, Some(v.fixed), false, |_, _, cx| {
-                    cx.emit(NotesEvent::Fix)
-                })
-            });
-            let dock = btn(
-                "notes-dock",
-                dock_glyph,
-                dock_lbl,
-                None,
-                false,
-                |_, _, cx| cx.emit(NotesEvent::Dock),
-            );
-            hrow()
-                .flex_none()
-                .gap(px(2.))
-                .pr(px(8.))
-                .child(split)
-                .children(fix)
-                .child(dock)
-                .into_any_element()
+        platform::window_placement::align_lights(window, top_row_height(a.tokens()));
+        root_box("notes-window", a).child(div().flex_1().min_h_0().child(self.view.clone()))
+    }
+}
+
+impl NotesView {
+    /// The top of the text: a stretch that moves the window, and its buttons.
+    pub(super) fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = self.appearance.tokens();
+        let all = (!self.wide).then(|| self.list_button(window, cx));
+        let more = self.icon(
+            "notes-more",
+            Glyph::More,
+            ("更多", "More"),
+            window,
+            cx,
+            move |v, w, cx| {
+                v.open_menu(
+                    point(w.viewport_size().width - px(12.), px(top_row_height(t))),
+                    cx,
+                );
+            },
+        );
+        let (glyph, words) = (DOCK_GLYPH, DOCK_WORDS);
+        let dock = self.icon("notes-dock", glyph, words, window, cx, |_, _, cx| {
+            cx.emit(NotesEvent::Dock)
         });
-        let follows = self
-            .view
-            .read(cx)
-            .media
-            .as_ref()
-            .map(|m| follows(&m.title, a));
-        let view = self.view.downgrade();
-        let close = move |_: &mut Window, cx: &mut gpui::App| {
-            _ = view.update(cx, |_, cx| cx.emit(NotesEvent::Close))
-        };
-        let bar = if platform::IS_MACOS || platform::DRAWS_CAPTION {
-            plain_titlebar(
-                a.label("笔记", "Notes"),
-                follows,
-                Some(buttons),
-                a,
+        let caption = platform::DRAWS_CAPTION.then(|| {
+            let weak = cx.weak_entity();
+            caption_buttons(self.appearance, t, window, move |_, cx| {
+                _ = weak.update(cx, |_, cx| cx.emit(NotesEvent::Close))
+            })
+        });
+        hrow()
+            .flex_none()
+            .w_full()
+            .h(px(top_row_height(t)))
+            .gap(px(4.))
+            .when(!self.wide, |v| v.pl(px(Self::lights(window))))
+            .when(!platform::DRAWS_CAPTION, |v| v.pr(px(12.)))
+            .child(drag_region(
+                div().id("notes-drag").flex_1().h_full(),
                 window,
-                close,
-            )
+            ))
+            .children(all)
+            .child(more)
+            .child(dock)
+            .children(caption)
+    }
+
+    /// The same buttons for the column, which has its own row for them.
+    pub(in crate::ui) fn column_actions(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let more = self.icon(
+            "notes-more",
+            Glyph::More,
+            ("更多", "More"),
+            window,
+            cx,
+            |v, _, cx| {
+                let area = v.area.get();
+                v.open_menu(point(area.right() - px(12.), area.top()), cx);
+            },
+        );
+        hrow()
+            .flex_none()
+            .gap(px(4.))
+            .child(self.list_button(window, cx))
+            .child(more)
+    }
+
+    fn list_button(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let words = if self.browsing && self.active().is_some() {
+            ("返回笔记", "Back to the note")
         } else {
-            Some(
-                hrow()
-                    .id("notes-buttons")
-                    .flex_none()
-                    .h(t.titlebar_h)
-                    .pl(t.sp_3)
-                    .bg(t.titlebar_bg)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(kit::ellipsis_text(follows.unwrap_or_default()).flex_1())
-                    .child(buttons),
-            )
+            ("全部笔记", "All notes")
         };
-        root_box("notes-window", a)
-            .children(bar)
-            .child(div().flex_1().min_h_0().child(self.view.clone()))
+        self.icon("notes-all", Glyph::Menu, words, window, cx, |v, _, cx| {
+            v.browsing = !v.browsing;
+            if v.browsing {
+                v.refresh_list(std::time::Duration::ZERO, cx);
+            } else {
+                v.focus_editor(cx);
+            }
+            cx.notify();
+        })
     }
 }

@@ -4,7 +4,7 @@ use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, PathPromptOptions, Pixels, Role, SharedString,
-    Stateful, Task, Window, div, prelude::*, px, rgb,
+    Stateful, Task, Window, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
@@ -46,7 +46,7 @@ mod seek_probe;
 mod semantic_control;
 mod settings;
 mod shortcuts;
-mod sides;
+mod side;
 mod skip;
 mod sources;
 mod speed;
@@ -69,6 +69,8 @@ fn timeline_height(t: ThemeTokens) -> f32 {
     let row = f32::from(t.timeline_hit);
     (row * t.ui_scale).round().max(row)
 }
+/// Height of the shade behind the row on top of the picture.
+const TOP_FADE: f32 = 96.;
 pub(super) const PPTX_DISABLED: &str =
     "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
 
@@ -90,15 +92,11 @@ pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBu
 
 type Shutdown = Shared<Task<Result<(), Error>>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum ContextMenuTarget {
-    Stage {
-        owner: Option<LoadId>,
-    },
+    Stage,
     GalleryFile {
-        revision: u64,
         index: usize,
-        slot: usize,
         path: Option<std::path::PathBuf>,
     },
     GalleryPlaylist {
@@ -107,29 +105,13 @@ enum ContextMenuTarget {
     },
 }
 
-fn stage_menu_action_allowed(
-    menu_owner: Option<LoadId>,
-    current_owner: Option<LoadId>,
-    action_id: &str,
-) -> bool {
-    matches!(action_id, "frameless" | "pin" | "notes" | "settings") || menu_owner == current_owner
-}
-
-fn gallery_file_target_valid(
-    revision: u64,
-    expected: Option<&std::path::Path>,
-    current_revision: u64,
-    current: Option<&std::path::Path>,
-) -> bool {
-    revision == current_revision && expected == current
-}
-
 pub(crate) struct Desktop {
     reference: Option<windows::Reference>,
     mode: startup::Mode,
     appearance: kit::Appearance,
     local_preferences: iris_data::config::Preferences,
-    dock_floating: bool,
+    /// The keyboard is in the column, which needs no controls.
+    column_keyboard: bool,
     dock_hover: bool,
     fine_tools: bool,
     music_mode_fit: bool,
@@ -137,12 +119,11 @@ pub(crate) struct Desktop {
     osd_position: String,
     fullscreen_clock: String,
     clock_task: Option<Task<()>>,
-    clock_shown: Option<(u32, u32, u32)>,
-    preset_menu_open: bool,
     timeline_visibility: windows::TimelineVisibility,
     hardware_decoding: bool,
     hwdec_applied: Option<LoadId>,
     audio_prefs_applied: Option<LoadId>,
+    preset_menu_open: bool,
     stage_menu: Option<context_menu::ContextMenuState<ContextMenuTarget>>,
     local_favorites: std::collections::BTreeSet<String>,
     home: home::Home,
@@ -200,7 +181,6 @@ pub(crate) struct Desktop {
     viewer_bookmark: Option<plugins::viewers::Bookmark>,
     palette: Option<palette::Palette>,
     menu_focus: FocusHandle,
-    settings_focus: FocusHandle,
     tools: tools::Tools,
     pin_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
@@ -208,8 +188,7 @@ pub(crate) struct Desktop {
     pub(crate) focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
-    empty_sources_focus: FocusHandle,
-    empty_palette_focus: FocusHandle,
+    home_search_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
     jump: Option<jump::Jump>,
     timeline: controls::Timeline,
@@ -242,10 +221,22 @@ impl Desktop {
         let base_appearance = kit::install_fonts(cx);
         let appearance = windows::apply_appearance(base_appearance, &preferences);
         let mut player = Player::default();
-        let speed = speed::Speed::default();
+        player.set_playback_mode(windows::playback_mode_from_str(&preferences.end_behavior));
+        let mut speed = speed::Speed::default();
+        speed.apply_preferences(&preferences);
         let gallery = gallery::Gallery::new(cx);
-        let details = details::Details::default();
-        let subtitles = subtitles::Subtitles::new(cx);
+        let mut details = details::Details::default();
+        details.apply_preferences(&preferences);
+        let mut subtitles = subtitles::Subtitles::new(cx);
+        subtitles.apply_style(windows::subtitle_style_from_preferences(&preferences));
+        subtitles.apply_secondary_sub_pos(preferences.secondary_sub_pos);
+        let fine_tools = preferences.fine_tools;
+        let music_mode_fit = preferences.music_mode_fit;
+        let osd_position = preferences.osd_position.clone();
+        let fullscreen_clock = preferences.fullscreen_clock.clone();
+        let timeline_visibility =
+            windows::timeline_visibility_from_str(&preferences.timeline_visibility);
+        let hardware_decoding = preferences.hardware_decoding;
         let device_controls = devices::Controls::for_window(mode, profile.as_ref(), cx);
         let (mut keymap, route) = device_controls
             .as_ref()
@@ -265,24 +256,37 @@ impl Desktop {
         });
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
-                view.release_inactive_inputs(window, cx);
+                view.shortcut_keys.clear();
+                view.stop_slideshow(window, cx);
+                view.gallery.cancel_drag(cx);
+                view.cancel_speed(cx);
+                view.photo.release(cx);
             } else {
                 view.speed.clear_suppressed();
-                view.record_normal_activation(window, cx);
+                if view.mode == startup::Mode::Normal
+                    && view.reference.is_none()
+                    && view.player.phase() != Phase::Closed
+                {
+                    windows::remember_active_normal(window.window_handle().window_id(), cx);
+                }
                 view.lead_notes(window, cx);
             }
         })
         .detach();
         cx.observe_window_visibility(window, |view, visibility, window, cx| {
-            let vis = visibility.is_visible();
-            view.gallery.preview_visibility(vis, window, cx);
-            if !vis {
-                view.release_inactive_inputs(window, cx);
+            view.gallery
+                .preview_visibility(visibility.is_visible(), window, cx);
+            if !visibility.is_visible() {
+                view.shortcut_keys.clear();
+                view.stop_slideshow(window, cx);
+                view.gallery.cancel_drag(cx);
+                view.cancel_speed(cx);
                 view.cancel_preview(cx);
+                view.photo.release(cx);
             }
             view.lead_notes(window, cx);
             if let Some(media) = &view.media {
-                media.set_visible(vis);
+                media.set_visible(visibility.is_visible());
             }
         })
         .detach();
@@ -293,26 +297,24 @@ impl Desktop {
         let placement = window_placement::Placement::new(mode, window, cx);
         let script_window_id = plugin_center.update(cx, |center, _| center.allocate_window_id());
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
-        player.set_playback_mode(windows::playback_mode_from_str(&preferences.end_behavior));
-        let mut view = Self {
+        let view = Self {
             reference: None,
             mode,
             appearance,
             local_preferences: preferences.clone(),
-            dock_floating: false,
+            column_keyboard: false,
             dock_hover: false,
-            fine_tools: false,
-            music_mode_fit: false,
+            fine_tools,
+            music_mode_fit,
             music_fitted: None,
-            osd_position: String::new(),
-            fullscreen_clock: preferences.fullscreen_clock.clone(),
+            osd_position,
+            fullscreen_clock,
             clock_task: None,
-            clock_shown: None,
-            preset_menu_open: false,
-            timeline_visibility: windows::TimelineVisibility::Always,
-            hardware_decoding: preferences.hardware_decoding,
+            timeline_visibility,
+            hardware_decoding,
             hwdec_applied: None,
             audio_prefs_applied: None,
+            preset_menu_open: false,
             stage_menu: None,
             local_favorites: std::collections::BTreeSet::new(),
             home: home::Home::default(),
@@ -370,7 +372,6 @@ impl Desktop {
             viewer_bookmark: None,
             palette: None,
             menu_focus: tab(12),
-            settings_focus: tab(23),
             tools: tools::Tools::new(24, cx),
             pin_focus: tab(25),
             keymap,
@@ -378,8 +379,7 @@ impl Desktop {
             focus,
             open_focus: tab(0),
             empty_folder_focus: tab(1),
-            empty_sources_focus: tab(2),
-            empty_palette_focus: tab(2),
+            home_search_focus: tab(2),
             toggle_focus: tab(1),
             jump: None,
             timeline,
@@ -397,51 +397,15 @@ impl Desktop {
             feed: None,
             diagnostics: feedback::diagnostics(mode),
         };
-        view.sync_base_preferences(&preferences);
-        view.subtitles
-            .apply_style(windows::subtitle_style_from_preferences(&preferences));
-        view.subtitles
-            .apply_secondary_sub_pos(preferences.secondary_sub_pos);
+        // Load photo preferences & welcome recent items after constructing Self.
+        let mut view = view;
+        view.set_photo_prefs(
+            preferences.photo_default_view == "actual",
+            preferences.photo_dblclick == "follow",
+        );
+        view.gallery.want_filmstrip(preferences.photo_filmstrip);
         view.refresh_recent_items(cx);
         view
-    }
-
-    fn release_inactive_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shortcut_keys.clear();
-        self.stop_slideshow(window, cx);
-        self.gallery.cancel_drag(cx);
-        self.cancel_speed(cx);
-        self.photo.release(cx);
-    }
-
-    fn sync_base_preferences(&mut self, prefs: &iris_data::config::Preferences) {
-        self.dock_floating = prefs.dock_style == "floating";
-        self.fine_tools = prefs.fine_tools;
-        self.music_mode_fit = prefs.music_mode_fit;
-        self.osd_position = prefs.osd_position.clone();
-        self.timeline_visibility =
-            windows::timeline_visibility_from_str(&prefs.timeline_visibility);
-        self.hardware_decoding = prefs.hardware_decoding;
-        self.player
-            .set_playback_mode(windows::playback_mode_from_str(&prefs.end_behavior));
-        self.speed.apply_preferences(prefs);
-        self.gallery.apply_preferences(prefs);
-        self.details.apply_preferences(prefs);
-        self.set_photo_prefs(
-            prefs.photo_default_view == "actual",
-            prefs.photo_dblclick == "follow",
-        );
-    }
-
-    fn sync_active_hwdec(&mut self, cx: &mut Context<Self>) {
-        let desired = if self.hardware_decoding {
-            iris_app::Hwdec::AutoSafe
-        } else {
-            iris_app::Hwdec::Off
-        };
-        if self.player.state().hwdec != Some(desired) {
-            self.perform(Action::Hwdec(desired), cx);
-        }
     }
 
     fn timeline_visible(&self, window: &Window) -> bool {
@@ -449,48 +413,6 @@ impl Desktop {
             windows::TimelineVisibility::Always => true,
             windows::TimelineVisibility::Hidden => false,
             windows::TimelineVisibility::Hover => self.dock_hover || self.timeline.active(window),
-        }
-    }
-
-    pub(super) fn effective_timeline_height(&self, t: ThemeTokens) -> f32 {
-        match self.timeline_visibility {
-            windows::TimelineVisibility::Always => timeline_height(t),
-            windows::TimelineVisibility::Hover | windows::TimelineVisibility::Hidden => 0.,
-        }
-    }
-
-    fn sync_audio_preferences(
-        &mut self,
-        prefs: &iris_data::config::Preferences,
-        output: &iris_app::audio_output::OutputSnapshot,
-        policy_changed: bool,
-        gain_changed: bool,
-        pitch_changed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.player.state().still_image {
-            return;
-        }
-        if pitch_changed && self.media.is_some() {
-            self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
-        }
-        let Some(device) = output.selected else {
-            return;
-        };
-        if policy_changed {
-            let policy = windows::output_policy_from_preferences(prefs, output.policy.channels);
-            if policy != output.policy {
-                self.perform(
-                    Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
-                    cx,
-                );
-            }
-        }
-        if gain_changed {
-            let effects = windows::audio_effects_from_preferences(prefs, output.effects.equalizer);
-            if effects != output.effects {
-                self.perform(Action::AudioEffects { device, effects }, cx);
-            }
         }
     }
 
@@ -510,17 +432,27 @@ impl Desktop {
             self.gallery
                 .update_search_language(self.appearance.english(), cx);
         }
+        self.fine_tools = prefs.fine_tools;
+        self.music_mode_fit = prefs.music_mode_fit;
+        self.osd_position = prefs.osd_position.clone();
         if prefs.fullscreen_clock != self.fullscreen_clock {
             self.fullscreen_clock = prefs.fullscreen_clock.clone();
             self.clock_task = None;
-            self.clock_shown = None;
         }
-        self.sync_base_preferences(prefs);
+        self.timeline_visibility =
+            windows::timeline_visibility_from_str(&prefs.timeline_visibility);
+        self.player
+            .set_playback_mode(windows::playback_mode_from_str(&prefs.end_behavior));
+        self.speed.apply_preferences(prefs);
+        self.details.apply_preferences(prefs);
+        self.set_photo_prefs(
+            prefs.photo_default_view == "actual",
+            prefs.photo_dblclick == "follow",
+        );
         if prefs.photo_filmstrip != self.local_preferences.photo_filmstrip
-            && self.player.state().still_image
             && let Some(window) = window.as_deref_mut()
         {
-            self.set_filmstrip_open(prefs.photo_filmstrip, window, cx);
+            self.set_filmstrip(prefs.photo_filmstrip, window, cx);
         }
         let next_sub_style = windows::subtitle_style_from_preferences(prefs);
         if next_sub_style != self.subtitles.style {
@@ -536,23 +468,51 @@ impl Desktop {
                 media.set_secondary_sub_pos(prefs.secondary_sub_pos);
             }
         }
-        let old = &self.local_preferences;
-        let policy_changed = prefs.audio_passthrough != old.audio_passthrough
-            || prefs.downmix_normalize != old.downmix_normalize
-            || prefs.downmix_lfe != old.downmix_lfe
-            || prefs.downmix_center != old.downmix_center
-            || prefs.downmix_surround != old.downmix_surround;
-        let snap = self.audio_output.snapshot().clone();
-        self.sync_audio_preferences(
-            prefs,
-            &snap,
-            policy_changed,
-            prefs.audio_gain != old.audio_gain,
-            prefs.audio_pitch != old.audio_pitch,
-            cx,
-        );
+        if prefs.audio_pitch != self.local_preferences.audio_pitch
+            && !self.player.state().still_image
+            && self.media.is_some()
+        {
+            self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
+        }
+        let audio_policy_changed = prefs.audio_passthrough
+            != self.local_preferences.audio_passthrough
+            || prefs.downmix_normalize != self.local_preferences.downmix_normalize
+            || prefs.downmix_lfe != self.local_preferences.downmix_lfe
+            || prefs.downmix_center != self.local_preferences.downmix_center
+            || prefs.downmix_surround != self.local_preferences.downmix_surround;
+        let audio_gain_changed = prefs.audio_gain != self.local_preferences.audio_gain;
+        if (audio_policy_changed || audio_gain_changed)
+            && !self.player.state().still_image
+            && let Some(device) = self.audio_output.snapshot().selected
+        {
+            if audio_policy_changed {
+                let policy = windows::output_policy_from_preferences(
+                    prefs,
+                    self.audio_output.snapshot().policy.channels,
+                );
+                self.perform(
+                    Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
+                    cx,
+                );
+            }
+            if audio_gain_changed {
+                let effects = windows::audio_effects_from_preferences(
+                    prefs,
+                    self.audio_output.snapshot().effects.equalizer,
+                );
+                self.perform(Action::AudioEffects { device, effects }, cx);
+            }
+        }
+        self.hardware_decoding = prefs.hardware_decoding;
         if self.hardware_decoding != prev_hwdec && video::video_ready(self.player.state()) {
-            self.sync_active_hwdec(cx);
+            let desired = if self.hardware_decoding {
+                iris_app::Hwdec::AutoSafe
+            } else {
+                iris_app::Hwdec::Off
+            };
+            if self.player.state().hwdec != Some(desired) {
+                self.perform(Action::Hwdec(desired), cx);
+            }
         }
         if prefs.resume_playback != prev_resume
             && self.mode == startup::Mode::Normal
@@ -615,6 +575,19 @@ impl Desktop {
         self.message = None;
     }
 
+    pub(in crate::ui) fn confirm_keymap(&mut self, preview: iris_app::shortcuts::Preview) -> bool {
+        let ok = self.keymap.confirm(preview).is_ok();
+        if ok {
+            self.shortcut_keys.clear();
+        }
+        ok
+    }
+
+    pub(in crate::ui) fn reset_keymap(&mut self) {
+        self.keymap.reset_all();
+        self.shortcut_keys.clear();
+    }
+
     fn retire(&mut self, cx: &mut Context<Self>) {
         if !self
             .recovery
@@ -624,7 +597,6 @@ impl Desktop {
             self.recovery = None;
         }
         let source = self.source_playback.take().map(sources::Playing::retire);
-        self.stage_menu = None;
         self.preset_menu_open = false;
         self.release_contributions(cx);
         self.retire_study();
@@ -802,7 +774,6 @@ impl Desktop {
         self.audio_prefs_applied = None;
         self.music_fitted = None;
         self.stage_menu = None;
-        self.preset_menu_open = false;
         self.colors = video::color::Colors::new(request.id());
         let saved_style = self.subtitles.style.clone();
         let saved_secondary_pos = self.subtitles.secondary_sub_pos;
@@ -833,17 +804,14 @@ impl Desktop {
             .map(startup::file_title)
             .filter(|name| !name.is_empty());
         // A modal or a gallery selection/search retains focus during automatic advancement.
-        if self.can_reset_stage_focus(window, cx) {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
-    fn can_reset_stage_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        !self.modal_open()
+        if !self.modal_open()
             && !self.tools_focused(window, cx)
             && !self.gallery.any_focused(window, cx)
             && !self.gallery.slideshow_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
     }
 
     fn start_request(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,7 +939,11 @@ impl Desktop {
                 "无法播放此文件，请检查文件是否完整或选择其他文件"
             });
             self.note_load_failed(id, cx);
-            if self.can_reset_stage_focus(window, cx) {
+            if !self.modal_open()
+                && !self.tools_focused(window, cx)
+                && !self.gallery.any_focused(window, cx)
+                && !self.gallery.slideshow_focused(window)
+            {
                 window.focus(self.entry_focus(), cx);
             }
             self.slideshow_frame(id, window, cx);
@@ -994,29 +966,36 @@ impl Desktop {
         let update = match delivery {
             Ok(update) => update,
             Err(Error::Surface) => return self.surface_lost(window, cx),
-            Err(err) => {
-                let custom = match err {
-                    Error::ImageProfile => Some(self.appearance.label(
-                        "无法读取图片的 ICC 色彩配置，请选择其他图片",
-                        "Cannot read the embedded ICC color profile. Choose another image.",
-                    )),
-                    Error::ImageLimit => Some(self.appearance.label(
-                        "图片过大，无法打开（上限约 2.6 亿像素、256 MB）",
-                        "Image too large to open (limit about 268 megapixels, 256 MB)",
-                    )),
-                    Error::ImageUnsupported => Some(self.appearance.label(
-                        "暂不支持预览此图片格式（支持 PNG/JPEG/WebP/GIF/APNG/TIFF 与含内嵌预览的 DNG），可继续浏览其他文件",
-                        "This image format is not supported for bounded preview (supported: PNG, JPEG, WebP, GIF, APNG, TIFF, and DNG with embedded preview). You can continue browsing other items.",
-                    )),
-                    Error::Audio => Some("无法输出音频，请检查音频设备后重新打开"),
-                    _ => None,
-                };
+            Err(Error::ImageProfile) => {
                 self.failed(id, window, cx);
-                if let Some(msg) = custom {
-                    self.message = Some(msg);
-                }
+                self.message = Some(self.appearance.label(
+                    "无法读取图片的 ICC 色彩配置，请选择其他图片",
+                    "Cannot read the embedded ICC color profile. Choose another image.",
+                ));
                 return;
             }
+            Err(Error::ImageLimit) => {
+                self.failed(id, window, cx);
+                self.message = Some(self.appearance.label(
+                    "图片过大，无法打开（上限约 2.6 亿像素、256 MB）",
+                    "Image too large to open (limit about 268 megapixels, 256 MB)",
+                ));
+                return;
+            }
+            Err(Error::ImageUnsupported) => {
+                self.failed(id, window, cx);
+                self.message = Some(self.appearance.label(
+                    "暂不支持预览此图片格式（支持 PNG/JPEG/WebP/GIF/APNG/TIFF 与含内嵌预览的 DNG），可继续浏览其他文件",
+                    "This image format is not supported for bounded preview (supported: PNG, JPEG, WebP, GIF, APNG, TIFF, and DNG with embedded preview). You can continue browsing other items.",
+                ));
+                return;
+            }
+            Err(Error::Audio) => {
+                self.failed(id, window, cx);
+                self.message = Some("无法输出音频，请检查音频设备后重新打开");
+                return;
+            }
+            Err(_) => return self.failed(id, window, cx),
         };
         let previous_duration = self.player.state().duration;
         let previous_phase = self.player.phase();
@@ -1035,18 +1014,26 @@ impl Desktop {
         }
         if self.audio_prefs_applied != Some(id)
             && !update.state.still_image
-            && update.output.selected.is_some()
+            && let Some(device) = update.output.selected
         {
             self.audio_prefs_applied = Some(id);
             let prefs = self.local_preferences.clone();
-            self.sync_audio_preferences(
-                &prefs,
-                &update.output,
-                true,
-                true,
-                update.state.pitch_correction != prefs.audio_pitch,
-                cx,
-            );
+            if update.state.pitch_correction != prefs.audio_pitch {
+                self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
+            }
+            let policy =
+                windows::output_policy_from_preferences(&prefs, update.output.policy.channels);
+            if policy != update.output.policy {
+                self.perform(
+                    Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
+                    cx,
+                );
+            }
+            let effects =
+                windows::audio_effects_from_preferences(&prefs, update.output.effects.equalizer);
+            if effects != update.output.effects {
+                self.perform(Action::AudioEffects { device, effects }, cx);
+            }
         }
         if self.music_mode_fit
             && self.music_fitted != Some(id)
@@ -1054,7 +1041,7 @@ impl Desktop {
             && window.is_visible()
         {
             self.music_fitted = Some(id);
-            let size = self.music_mode_target_size(None, self.appearance.tokens());
+            let size = self.music_mode_target_size(None, self.appearance.tokens(), window);
             self.place_music_fit(size, window, cx);
         }
         if self.hwdec_applied != Some(id)
@@ -1063,7 +1050,14 @@ impl Desktop {
             && update.state.hwdec.is_some()
         {
             self.hwdec_applied = Some(id);
-            self.sync_active_hwdec(cx);
+            let desired = if self.hardware_decoding {
+                iris_app::Hwdec::AutoSafe
+            } else {
+                iris_app::Hwdec::Off
+            };
+            if update.state.hwdec != Some(desired) {
+                self.perform(Action::Hwdec(desired), cx);
+            }
         }
         let promoted = self.confirm_reference(id, &update.receipts);
         self.arrive_from_notes(id, cx);
@@ -1288,19 +1282,6 @@ impl Desktop {
             .cached_key_hint(&self.keymap, self.shortcut_content(), command)
     }
 
-    pub(in crate::ui) fn confirm_keymap(&mut self, preview: iris_app::shortcuts::Preview) -> bool {
-        let ok = self.keymap.confirm(preview).is_ok();
-        if ok {
-            self.shortcut_keys.clear();
-        }
-        ok
-    }
-
-    pub(in crate::ui) fn reset_keymap(&mut self) {
-        self.keymap.reset_all();
-        self.shortcut_keys.clear();
-    }
-
     fn activate_open(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
@@ -1312,11 +1293,20 @@ impl Desktop {
     /// The first control that is mounted in the current view. Losing a control
     /// must always leave the keyboard on something visible.
     pub(crate) fn entry_focus(&self) -> &FocusHandle {
-        if matches!(self.player.phase(), Phase::Empty | Phase::Failed) {
+        if self.home_listed() {
             &self.open_focus
         } else {
-            &self.settings_focus
+            self.more_focus()
         }
+    }
+
+    /// Nothing is played, so the window offers what was played lately.
+    pub(in crate::ui) fn timeline_stays(&self) -> bool {
+        self.timeline_visibility == windows::TimelineVisibility::Always
+    }
+
+    pub(in crate::ui) fn at_home(&self) -> bool {
+        matches!(self.player.phase(), Phase::Empty | Phase::Failed)
     }
 
     pub(in crate::ui) fn current_favorite_uri(&self) -> Option<String> {
@@ -1380,95 +1370,98 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
-        self.cancel_speed(cx);
-        self.cancel_preview(cx);
-        self.preset_menu_open = false;
         let a = self.workspace_appearance(cx);
         let state = self.player.state();
-        let owner = self.command_owner();
         let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
         let fav_uri = self.current_favorite_uri();
         let is_fav = fav_uri
             .as_deref()
             .is_some_and(|uri| self.is_favorite_uri(uri, cx));
-        let can_transform = state.still_image || self.video.layout().is_some();
-        let can_shot = self.screenshot_available();
-        use context_menu::MenuEntry as E;
-        let act = |id, zh, en| E::action(id, a.label(zh, en));
-        let tog = |id, zh, en, on| E::toggle(id, a.label(zh, en), on);
-        let (play_zh, play_en) = if state.paused {
-            ("播放", "Play")
-        } else {
-            ("暂停", "Pause")
-        };
+        let has_multi_audio = state.audio.is_some_and(|t| t.count > 1);
+        let has_subs = self.subtitles.has_any();
+        let subs_shown = self.subtitles.is_shown();
+        let is_photo = state.still_image;
+        let can_transform = is_photo || self.video.layout().is_some();
+        use context_menu::MenuEntry;
         let mut entries = vec![
-            act("toggle", play_zh, play_en).shortcut("Space"),
-            tog("mute", "静音", "Mute", state.muted).shortcut("M"),
-            act("prev", "上一个", "Previous").enabled(can_step),
-            act("next", "下一个", "Next").enabled(can_step),
-            E::Separator,
+            MenuEntry::action(
+                "toggle",
+                if state.paused {
+                    a.label("播放", "Play")
+                } else {
+                    a.label("暂停", "Pause")
+                },
+            )
+            .shortcut("Space"),
+            MenuEntry::toggle("mute", a.label("静音", "Mute"), state.muted).shortcut("M"),
+            MenuEntry::action("prev", a.label("上一个", "Previous")).enabled(can_step),
+            MenuEntry::action("next", a.label("下一个", "Next")).enabled(can_step),
+            MenuEntry::Separator,
         ];
-        if !state.still_image {
-            let speed_lbl = format!(
-                "{} ({:.2}×)",
-                a.label("切换倍速", "Cycle speed"),
-                f64::from(state.speed_percent) / 100.
+        if !is_photo {
+            entries.push(MenuEntry::action(
+                "speed",
+                format!(
+                    "{} ({:.2}×)",
+                    a.label("切换倍速", "Cycle speed"),
+                    f64::from(state.speed_percent) / 100.
+                ),
+            ));
+            entries.push(
+                MenuEntry::toggle("subs", a.label("显示字幕", "Show subtitles"), subs_shown)
+                    .enabled(has_subs),
             );
-            entries.extend([
-                E::action("speed", speed_lbl),
-                tog(
-                    "subs",
-                    "显示字幕",
-                    "Show subtitles",
-                    self.subtitles.is_shown(),
-                )
-                .enabled(self.subtitles.has_any()),
-                act("audio", "切换音轨", "Next audio track")
-                    .enabled(state.audio.is_some_and(|t| t.count > 1)),
-            ]);
+            entries.push(
+                MenuEntry::action("audio", a.label("切换音轨", "Next audio track"))
+                    .enabled(has_multi_audio),
+            );
         }
-        entries.extend([
-            act("rotate", "顺时针旋转 90°", "Rotate 90° CW").enabled(can_transform),
-            act("flip-h", "水平翻转", "Flip horizontal").enabled(can_transform),
-            E::Separator,
-            tog("favorite", "收藏", "Favorite", is_fav).enabled(fav_uri.is_some()),
-            tog(
-                "frameless",
-                "无边框窗口",
-                "Frameless window",
-                self.frameless(),
-            ),
-            tog("pin", "窗口置顶", "Keep on top", self.pinned()),
-            E::Separator,
-            act("screenshot", "截图", "Screenshot").enabled(can_shot),
-            act("copy-frame", "复制画面", "Copy frame").enabled(can_shot),
-            act("notes", "笔记", "Notes")
-                .enabled(self.mode == crate::startup::Mode::Normal && self.profile.is_some()),
-            act("details", "媒体信息", "Media info").enabled(self.details_available()),
-            E::Separator,
-            act("settings", "设置…", "Settings…"),
-        ]);
-        self.mount_stage_menu(
-            position,
-            entries,
-            ContextMenuTarget::Stage { owner },
-            window,
-            cx,
+        entries.push(
+            MenuEntry::action("rotate", a.label("顺时针旋转 90°", "Rotate 90° CW"))
+                .enabled(can_transform),
         );
-    }
-
-    fn mount_stage_menu(
-        &mut self,
-        position: gpui::Point<Pixels>,
-        entries: Vec<context_menu::MenuEntry>,
-        target: ContextMenuTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        entries.push(
+            MenuEntry::action("flip-h", a.label("水平翻转", "Flip horizontal"))
+                .enabled(can_transform),
+        );
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(fav_uri.is_some()),
+        );
+        entries.push(MenuEntry::toggle(
+            "frameless",
+            a.label("无边框窗口", "Frameless window"),
+            self.frameless(),
+        ));
+        entries.push(MenuEntry::toggle(
+            "pin",
+            a.label("窗口置顶", "Keep on top"),
+            self.pinned(),
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(
+            MenuEntry::action("screenshot", a.label("截图", "Screenshot"))
+                .enabled(self.screenshot_available()),
+        );
+        entries.push(
+            MenuEntry::action("copy-frame", a.label("复制画面", "Copy frame"))
+                .enabled(self.screenshot_available()),
+        );
+        entries.push(
+            MenuEntry::action("notes", a.label("笔记", "Notes"))
+                .enabled(self.mode == crate::startup::Mode::Normal && self.profile.is_some()),
+        );
+        entries.push(
+            MenuEntry::action("details", a.label("媒体信息", "Media info"))
+                .enabled(self.details_available()),
+        );
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::action("settings", a.label("设置…", "Settings…")));
         self.stage_menu = Some(context_menu::ContextMenuState::new(
             [f32::from(position.x), f32::from(position.y)],
             entries,
-            target,
+            ContextMenuTarget::Stage,
         ));
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1483,13 +1476,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_speed(cx);
-        self.cancel_preview(cx);
-        self.preset_menu_open = false;
         let path = match &target {
             ContextMenuTarget::GalleryFile { path, .. }
             | ContextMenuTarget::GalleryPlaylist { path, .. } => path.as_deref(),
-            ContextMenuTarget::Stage { .. } => None,
+            ContextMenuTarget::Stage => None,
         };
         let uri = path
             .and_then(|p| p.to_str())
@@ -1497,25 +1487,32 @@ impl Desktop {
         let is_fav = uri.is_some_and(|u| self.is_favorite_uri(u, cx));
         let has_local = path.is_some_and(|p| p.is_absolute());
         let a = self.workspace_appearance(cx);
-        use context_menu::MenuEntry as E;
-        let act = |id, zh, en| E::action(id, a.label(zh, en));
+        use context_menu::MenuEntry;
         let mut entries = vec![
-            E::action("play", play_label),
-            E::toggle("favorite", a.label("收藏", "Favorite"), is_fav).enabled(uri.is_some()),
-            E::Separator,
+            MenuEntry::action("play", play_label),
+            MenuEntry::toggle("favorite", a.label("收藏", "Favorite"), is_fav)
+                .enabled(uri.is_some()),
+            MenuEntry::Separator,
         ];
         if let Some((can_up, can_down)) = reorder {
             entries.extend([
-                act("move-up", "上移", "Move up").enabled(can_up),
-                act("move-down", "下移", "Move down").enabled(can_down),
-                E::Separator,
+                MenuEntry::action("move-up", a.label("上移", "Move up")).enabled(can_up),
+                MenuEntry::action("move-down", a.label("下移", "Move down")).enabled(can_down),
+                MenuEntry::Separator,
             ]);
         }
         entries.extend([
-            act("reveal", "在访达中显示", "Reveal in file manager").enabled(has_local),
-            act("copy-path", "复制路径", "Copy path").enabled(has_local),
+            MenuEntry::action("reveal", a.label("在访达中显示", "Reveal in file manager"))
+                .enabled(has_local),
+            MenuEntry::action("copy-path", a.label("复制路径", "Copy path")).enabled(has_local),
         ]);
-        self.mount_stage_menu(position, entries, target, window, cx);
+        self.stage_menu = Some(context_menu::ContextMenuState::new(
+            [f32::from(position.x), f32::from(position.y)],
+            entries,
+            target,
+        ));
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     pub(in crate::ui) fn open_gallery_file_menu(
@@ -1543,12 +1540,7 @@ impl Desktop {
             play_label,
             None,
             position,
-            ContextMenuTarget::GalleryFile {
-                revision: self.inputs.slide_revision(),
-                index,
-                slot,
-                path,
-            },
+            ContextMenuTarget::GalleryFile { index, path },
             window,
             cx,
         );
@@ -1620,62 +1612,30 @@ impl Desktop {
         };
         window.focus(&self.focus, cx);
         match menu.target {
-            ContextMenuTarget::Stage { owner } => {
-                if !stage_menu_action_allowed(owner, self.command_owner(), action_id) {
-                    cx.notify();
-                    return;
-                }
-                match action_id {
-                    "toggle" => self.perform(Action::Toggle, cx),
-                    "mute" => self.perform(self.player.toggle_mute(), cx),
-                    "prev" => self.step_queue_action(iris_app::QueueStep::Previous, window, cx),
-                    "next" => self.step_queue_action(iris_app::QueueStep::Next, window, cx),
-                    "speed" => self.cycle_speed_quick(cx),
-                    "subs" => self.toggle_subtitles(cx),
-                    "audio" => self.cycle_audio_quick(cx),
-                    "rotate" => {
-                        self.perform(Action::Video(iris_app::VideoAction::RotateClockwise), cx)
-                    }
-                    "flip-h" => {
-                        self.perform(Action::Video(iris_app::VideoAction::FlipHorizontal), cx)
-                    }
-                    "favorite" => self.toggle_current_favorite(cx),
-                    "frameless" => self.toggle_frameless(window, cx),
-                    "pin" => self.press_pin(window, cx),
-                    "screenshot" => self.begin_screenshot(window, cx),
-                    "copy-frame" => self.begin_copy_frame(window, cx),
-                    "notes" => self.open_notes(window, cx),
-                    "details" => self.begin_details(window, cx),
-                    "settings" => self.open_settings(window, cx),
-                    _ => {}
-                }
-            }
-            ContextMenuTarget::GalleryFile {
-                revision,
-                index,
-                slot,
-                path,
-            } => {
-                let current_path = self
-                    .inputs
-                    .gallery_batch()
-                    .items()
-                    .get(slot)
-                    .and_then(|item| item.path());
-                if !gallery_file_target_valid(
-                    revision,
-                    path.as_deref(),
-                    self.inputs.slide_revision(),
-                    current_path,
-                ) {
-                    cx.notify();
-                    return;
-                }
-                match action_id {
-                    "play" => self.activate_gallery_row(index, window, cx),
-                    _ => self.activate_path_menu_action(action_id, path, cx),
-                }
-            }
+            ContextMenuTarget::Stage => match action_id {
+                "toggle" => self.perform(Action::Toggle, cx),
+                "mute" => self.perform(self.player.toggle_mute(), cx),
+                "prev" => self.step_queue_action(iris_app::QueueStep::Previous, window, cx),
+                "next" => self.step_queue_action(iris_app::QueueStep::Next, window, cx),
+                "speed" => self.cycle_speed_quick(cx),
+                "subs" => self.toggle_subtitles(cx),
+                "audio" => self.cycle_audio_quick(cx),
+                "rotate" => self.perform(Action::Video(iris_app::VideoAction::RotateClockwise), cx),
+                "flip-h" => self.perform(Action::Video(iris_app::VideoAction::FlipHorizontal), cx),
+                "favorite" => self.toggle_current_favorite(cx),
+                "frameless" => self.toggle_frameless(window, cx),
+                "pin" => self.press_pin(window, cx),
+                "screenshot" => self.begin_screenshot(window, cx),
+                "copy-frame" => self.begin_copy_frame(window, cx),
+                "notes" => self.open_notes(window, cx),
+                "details" => self.begin_details(window, cx),
+                "settings" => self.open_settings(window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::GalleryFile { index, path } => match action_id {
+                "play" => self.activate_gallery_row(index, window, cx),
+                _ => self.activate_path_menu_action(action_id, path, cx),
+            },
             ContextMenuTarget::GalleryPlaylist { index, path } => match action_id {
                 "play" => self.playlist_context_action(index, "play", window, cx),
                 "move-up" => self.playlist_context_action(index, "up", window, cx),
@@ -1699,13 +1659,15 @@ impl Desktop {
                 }
             }
             "reveal" => {
-                if let Some(p) = path.filter(|p| p.is_absolute()) {
-                    cx.reveal_path(&p);
+                if let Some(path) = path.filter(|p| p.is_absolute()) {
+                    cx.reveal_path(&path);
                 }
             }
             "copy-path" => {
-                if let Some(p) = path.filter(|p| p.is_absolute()) {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.display().to_string()));
+                if let Some(path) = path.filter(|p| p.is_absolute()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        path.display().to_string(),
+                    ));
                 }
             }
             _ => {}
@@ -1718,10 +1680,13 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let menu = self.stage_menu.as_ref()?;
+        let a = self.workspace_appearance(cx);
         let size = window.viewport_size();
-        let (weak_sel, weak_dis) = (cx.weak_entity(), cx.weak_entity());
+        let viewport = [f32::from(size.width), f32::from(size.height)];
+        let weak_select = cx.weak_entity();
+        let weak_dismiss = weak_select.clone();
         let menu_id = match menu.target {
-            ContextMenuTarget::Stage { .. } => "stage-context-menu",
+            ContextMenuTarget::Stage => "stage-context-menu",
             ContextMenuTarget::GalleryFile { .. } => "gallery-file-context-menu",
             ContextMenuTarget::GalleryPlaylist { .. } => "playlist-row-context-menu",
         };
@@ -1730,10 +1695,18 @@ impl Desktop {
             menu.origin,
             &menu.entries,
             menu.selected,
-            self.workspace_appearance(cx),
-            [f32::from(size.width), f32::from(size.height)],
-            move |id, w, cx| _ = weak_sel.update(cx, |v, cx| v.activate_context_menu(id, w, cx)),
-            move |w, cx| _ = weak_dis.update(cx, |v, cx| v.dismiss_stage_menu(w, cx)),
+            a,
+            viewport,
+            move |id, window, cx| {
+                let _ = weak_select.update(cx, |view, cx| {
+                    view.activate_context_menu(id, window, cx);
+                });
+            },
+            move |window, cx| {
+                let _ = weak_dismiss.update(cx, |view, cx| {
+                    view.dismiss_stage_menu(window, cx);
+                });
+            },
         ))
     }
 
@@ -1744,39 +1717,38 @@ impl Desktop {
         t: ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !window.is_fullscreen() || !window.is_visible() || self.fullscreen_clock == "off" {
+        if !window.is_fullscreen() || self.fullscreen_clock == "off" {
             self.clock_task = None;
-            self.clock_shown = None;
             return None;
         }
-        let hms = self.fullscreen_clock == "hms";
-        let (h, m, s) = platform::local_time();
-        self.clock_shown = Some((h, m, if hms { s } else { 0 }));
         if self.clock_task.is_none() {
-            let interval = std::time::Duration::from_secs(if hms { 1 } else { 15 });
+            let interval = if self.fullscreen_clock == "hms" {
+                std::time::Duration::from_secs(1)
+            } else {
+                std::time::Duration::from_secs(15)
+            };
             self.clock_task = Some(cx.spawn(async move |weak, cx| {
                 loop {
                     cx.background_executor().timer(interval).await;
-                    let ok = weak.update(cx, |view, cx| {
-                        let (h, m, s) = platform::local_time();
-                        let next = (h, m, if view.fullscreen_clock == "hms" { s } else { 0 });
-                        if view.clock_shown != Some(next) {
+                    if weak
+                        .update(cx, |_, cx| {
                             cx.notify();
-                        }
-                    });
-                    if ok.is_err() {
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             }));
         }
-        let text = if hms {
+        let (h, m, s) = platform::local_time();
+        let text = if self.fullscreen_clock == "hms" {
             format!("{h:02}:{m:02}:{s:02}")
         } else {
             format!("{h:02}:{m:02}")
         };
         Some(
-            kit::hstack(0.)
+            div()
                 .id("fullscreen-clock")
                 .accessibility_id("fullscreen-clock")
                 .role(Role::Status)
@@ -1790,6 +1762,8 @@ impl Desktop {
                 .bg(t.overlay)
                 .border_1()
                 .border_color(t.line_strong)
+                .flex()
+                .items_center()
                 .font_family(a.mono_font_name().to_owned())
                 .text_size(t.text_md)
                 .text_color(t.text)
@@ -1805,7 +1779,7 @@ impl Desktop {
         dock_inset: f32,
         t: ThemeTokens,
     ) -> Stateful<Div> {
-        let el = kit::hstack(f32::from(t.sp_2))
+        let mut el = div()
             .id("media-status")
             .accessibility_id("media-status")
             .absolute()
@@ -1817,6 +1791,9 @@ impl Desktop {
             .border_1()
             .border_color(t.line_strong)
             .shadow(t.popover_shadow())
+            .flex()
+            .items_center()
+            .gap(t.sp_2)
             .role(Role::Status)
             .aria_label(message)
             .text_size(t.text_sm)
@@ -1829,12 +1806,13 @@ impl Desktop {
                     .bg(t.accent),
             )
             .child(message);
-        match position {
+        el = match position {
             "top_left" => el.top(px(12. + header_inset)).left(px(14.)),
             "top_right" => el.top(px(12. + header_inset)).right(px(14.)),
             "bottom_center" => el.bottom(px(14. + dock_inset)),
             _ => el.top(px(12. + header_inset)),
-        }
+        };
+        el
     }
 }
 
@@ -1843,61 +1821,66 @@ impl Render for Desktop {
         let state = self.player.state();
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
-        self.sync_sides(window, cx);
-        let empty = matches!(phase, Phase::Empty | Phase::Failed);
+        self.sync_tools(window, cx);
+        let empty = self.at_home();
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
-        self.draw_notes_focus(window, cx);
-        let hidden = self.draw_bars(window);
+        let shown = self.draw_chrome(window, cx);
         let a = self.workspace_appearance(cx);
         input::sync_window_appearance(window, a, cx);
         self.dress_notes(a, cx);
         let t = a.tokens();
+        // What lies on the picture is dark in every theme.
+        let stage_a = self.stage_appearance(cx);
+        let s = stage_a.tokens();
+        let over = self.chrome_over_picture();
 
-        let over_picture = self.gallery.over_picture;
-        let header = if hidden.header {
-            self.sync_hidden_titlebar(window, cx);
-            None
-        } else {
-            let bar = kit::vstack(0.)
-                .flex_none()
-                .child(self.render_titlebar(a, t, window, cx))
-                .children(self.input_bar(cx));
-            Some(if over_picture {
-                bar.absolute()
-                    .top_0()
-                    .left_0()
-                    .right(px(self.gallery.header_side(window)))
-                    .occlude()
-            } else {
-                bar.w_full()
+        let top = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(over, |v| {
+                v.absolute().top_0().left_0().occlude().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(TOP_FADE))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0x0000008c), 0.),
+                            linear_color_stop(rgba(0), 1.),
+                        )),
+                )
             })
-        };
-        let (header, floating_header) = if over_picture {
-            (None, header)
-        } else {
-            (header, None)
-        };
+            .child(self.top_row(stage_a, shown, window, cx))
+            .children(self.render_input_bar(cx));
 
         let video_canvas = active && !still && !self.show_lyrics();
         self.lift_embedded_captions(window);
         if still {
             self.draw_photo_point(window);
         }
-        let stage = kit::vstack(f32::from(t.sp_3))
+        let ground = if self.show_lyrics() {
+            lyrics::GROUND
+        } else {
+            rgb(0x000000)
+        };
+        let stage = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
+            .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap(t.sp_3)
             .overflow_hidden()
-            .bg(if video_canvas { rgb(0x000000) } else { t.bg })
-            .text_color(if video_canvas {
-                kit::tokens::rgb_opaque(0xf5f7fa)
-            } else {
-                t.text
-            });
+            .bg(ground)
+            .text_color(kit::tokens::rgb_opaque(0xf5f7fa));
         let stage = if still {
             self.photo_stage(stage, window, cx)
         } else if self.show_lyrics() {
@@ -1906,24 +1889,18 @@ impl Render for Desktop {
             self.video
                 .compose_capture(stage, self.capture_cues(window, a.font()))
         };
-        let clock_pill = self.render_fullscreen_clock(window, a, t, cx);
+        let clock_pill = self.render_fullscreen_clock(window, stage_a, s, cx);
         let stage = self
             .stage_gestures(stage, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .children(clock_pill)
             .when(video_canvas, |v| v.child(self.subtitle_lines(window)))
-            .when(empty, |v| v.child(self.render_home(a, t, cx)))
+            .when(empty, |v| v.child(self.render_home(stage_a, window, cx)))
             .when(phase == Phase::Opening, |v| {
                 v.child(
                     div()
-                        .px(t.sp_3)
-                        .py(px(6.))
-                        .rounded(t.r_md)
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(t.line)
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
+                        .text_size(s.text_lg)
+                        .text_color(s.text_muted)
                         .child(a.label("正在打开…", "Opening…")),
                 )
             })
@@ -1934,39 +1911,62 @@ impl Render for Desktop {
                     &self.osd_position,
                     self.floating_header(window),
                     self.floating_dock(window),
-                    t,
+                    s,
                 ))
             });
 
-        let dock = if still {
-            (!hidden.dock).then(|| {
-                let dock = self.render_photo_dock(window, cx);
-                if over_picture {
-                    let [left, right] = self.gallery.dock_sides(window);
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .right(px(right))
-                        .bottom_0()
-                        .occlude()
-                        .child(dock)
-                        .into_any_element()
+        let dock = active.then(|| {
+            if still {
+                self.render_photo_dock(window, cx).into_any_element()
+            } else {
+                self.render_playback_dock(window, cx).into_any_element()
+            }
+        });
+        let strip = (active && still)
+            .then(|| self.filmstrip(window, cx))
+            .flatten();
+        let seat = self.tools.seat(window);
+        // The list keeps the keyboard while the column is on its way out.
+        let list = self.gallery.rest().filter(|_| seat.is_none());
+        let picture = div()
+            .id("playback-stage")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(ground)
+            .map(|v| {
+                if !shown {
+                    // Hidden controls lie behind the picture, out of reach of
+                    // the pointer. Screen readers still find and press them.
+                    v.child(top)
+                        .children(dock)
+                        .children(strip)
+                        .child(stage.occlude())
+                } else if over {
+                    v.child(stage).children(dock).children(strip).child(top)
                 } else {
-                    dock.into_any_element()
+                    v.child(top).child(stage).children(dock).children(strip)
                 }
             })
-        } else if active && !hidden.dock {
-            Some(self.render_playback_dock(window, cx).into_any_element())
-        } else {
-            None
-        };
+            .children(list)
+            .when_some(
+                self.workspace_bar(window, cx, controls::time_label),
+                |v, bar| v.child(bar),
+            );
+        let column = seat.map(|seat| (seat.form, self.tools_panel(seat, window, cx)));
+        let below = matches!(column, Some((side::Form::Below, _)));
 
-        kit::vstack(0.)
+        div()
             .id("player")
             .tab_group()
             .relative()
             .track_focus(&self.focus)
             .size_full()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .text_size(t.text_md)
             .text_color(t.text)
@@ -1975,91 +1975,67 @@ impl Render for Desktop {
             .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))
             .child(Self::watch_pointer(cx))
             .when(!self.modal_open() && !self.choosing, |v| {
-                v.on_drop(cx.listener(Self::drop_files))
+                v.on_drop(cx.listener(Self::handle_drop_files))
             })
             .capture_key_up(cx.listener(Self::shortcut_up))
             .child(
-                kit::vstack(0.)
+                div()
                     .id("playback-content")
                     .relative()
                     .text_color(t.text)
                     .size_full()
+                    .flex()
+                    .when(below, |body| body.flex_col())
                     .when(self.modal_open(), |body| {
                         // The scrim occludes pointer input. Exclude the same
                         // subtree from assistive navigation until focus returns.
                         body.role(Role::Group)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
-                    .children(header)
-                    .child(
-                        div().flex().flex_1().min_h_0().w_full().child(
-                            kit::vstack(0.)
-                                .id("playback-stage")
-                                .relative()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .map(|v| self.gallery_stage(v, stage, dock, window, cx))
-                                .children(floating_header)
-                                .children(self.workspace_bar(window, cx, controls::time_label)),
-                        ),
-                    )
-                    .children(self.tools_drag_layer(cx)),
+                    .child(picture)
+                    .children(column.map(|(_, column)| column))
+                    .children(self.tools_drag_layer(cx))
+                    .when(self.gallery.dragging(), |body| {
+                        body.children(self.gallery_drag_layer(cx))
+                    }),
             )
-            .children(self.speed_overlay(window, cx))
-            .children(self.more_overlay(window, cx))
-            .children(self.gallery_menu_overlay(window, cx))
-            .children(self.tools_menu_overlay(window, cx))
-            .children(self.stage_menu_overlay(window, cx))
-            .children(self.titlebar_preset_overlay(t, window, cx))
-            .children(self.audio_overlay(window, cx))
-            .children(self.output_overlay(cx))
-            .children(self.subtitle_overlay(window, cx))
-            .children(self.culling_overlay(cx))
-            .children(self.study_panel(cx))
-            .children(self.marker_panel_overlay(window, cx))
-            .children(self.details_overlay(cx))
-            .children(self.sources_overlay(cx))
-            .children(self.document_overlay(window, cx))
-            .children(self.viewer_picker_overlay(window, cx))
+            .when_some(self.speed_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.more_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.gallery_menu_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.tools_menu_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.stage_menu_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.audio_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.output_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.subtitle_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.culling_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.study_panel(cx), |v, panel| v.child(panel))
+            .when_some(self.marker_panel_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
+            .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
+            .when_some(self.sources_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.viewer_picker_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
             .when_some(self.jump.as_ref(), |v, jump| {
                 v.child(self.jump_overlay(jump, cx))
             })
             .when_some(self.feedback.as_ref(), |v, feedback| {
                 v.child(self.feedback_overlay(feedback, cx))
             })
-            .children(self.feed_overlay(window, cx))
+            .when_some(self.feed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.plugins.as_ref(), |v, panel| {
                 v.child(self.plugins_overlay(panel, cx))
             })
             .when_some(self.palette.as_ref(), |v, panel| {
                 v.child(self.palette_overlay(panel, window, cx))
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn context_menu_targets_reject_stale_loads_and_replaced_gallery_batches() {
-        let mut p = Player::default();
-        let (a, b) = (
-            p.open("a.mp4".into()).unwrap().id(),
-            p.open("b.mp4".into()).unwrap().id(),
-        );
-        assert!(stage_menu_action_allowed(Some(a), Some(a), "toggle"));
-        assert!(!stage_menu_action_allowed(Some(a), Some(b), "toggle"));
-        assert!(!stage_menu_action_allowed(Some(a), None, "screenshot"));
-        assert!(stage_menu_action_allowed(Some(a), Some(b), "settings"));
-        assert!(stage_menu_action_allowed(Some(a), None, "pin"));
-
-        let (p1, p2) = (Path::new("/media/a.mkv"), Path::new("/media/b.mkv"));
-        assert!(gallery_file_target_valid(4, Some(p1), 4, Some(p1)));
-        assert!(!gallery_file_target_valid(4, Some(p1), 5, Some(p1)));
-        assert!(!gallery_file_target_valid(4, Some(p1), 4, Some(p2)));
-        assert!(!gallery_file_target_valid(4, Some(p1), 4, None));
     }
 }

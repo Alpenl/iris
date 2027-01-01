@@ -1,11 +1,14 @@
-//! The playback menu holds every action that does not earn a place in the
-//! dock. It also takes in the dock buttons that a narrow window cannot fit.
+//! The menu of the window holds every action that does not earn a place among
+//! the controls. It also takes in the controls that a narrow picture cannot fit.
 use super::{Desktop, DockVisibility, audio, chapters, command_button};
 use crate::ui::{
     kit::{self, Appearance, ButtonSize, ButtonStyle, ButtonVariant, Glyph, MenuLine, MenuScroll},
+    titlebar::top_row_height,
     video,
 };
-use gpui::{Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px,
+};
 use iris_app::{AbLoop, Action, LoadId, VideoAction, shortcuts::Command};
 use iris_media::VideoAspect;
 use std::rc::Rc;
@@ -15,16 +18,22 @@ pub(in crate::ui) struct More {
     panel: Option<Rc<Panel>>,
 }
 
+/// Space between two groups of lines.
+const GROUP_GAP: f32 = 8.;
+const MENU_W: f32 = 260.;
+
 struct Panel {
-    owner: LoadId,
+    owner: Option<LoadId>,
     rows: Vec<(Item, FocusHandle)>,
+    /// The presets take the place of the lines once they were asked for.
+    presets: Option<Vec<(String, FocusHandle)>>,
     scroll: MenuScroll,
 }
 
 impl More {
     pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
         Self {
-            button: cx.focus_handle().tab_index(6).tab_stop(true),
+            button: cx.focus_handle().tab_index(23).tab_stop(true),
             panel: None,
         }
     }
@@ -57,15 +66,22 @@ enum Item {
     PrevChapter,
     NextChapter,
     ClearLoop,
-    Info,
-    Frameless,
     Color,
     Decode,
+    Favorite,
+    Info,
+    Preset,
+    Frameless,
+    OpenFile,
+    OpenFolder,
+    Sources,
+    Palette,
+    Settings,
 }
 
 impl Item {
     /// The keyboard visits these in the order in which they are drawn.
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 27] = [
         Self::Subtitles,
         Self::Audio,
         Self::Speed,
@@ -82,12 +98,20 @@ impl Item {
         Self::PrevChapter,
         Self::NextChapter,
         Self::ClearLoop,
-        Self::Info,
-        Self::Frameless,
         Self::Color,
         Self::Decode,
+        Self::Favorite,
+        Self::Info,
+        Self::Preset,
+        Self::Frameless,
+        Self::OpenFile,
+        Self::OpenFolder,
+        Self::Sources,
+        Self::Palette,
+        Self::Settings,
     ];
 
+    /// These take effect in place, so the menu stays open for another step.
     fn action(self) -> Option<Action> {
         Some(match self {
             Self::Aspect(aspect) => Action::Video(VideoAction::Aspect(aspect)),
@@ -101,82 +125,100 @@ impl Item {
         })
     }
 
+    fn id(self) -> &'static str {
+        match self {
+            Self::Subtitles => "more-subtitles",
+            Self::Audio => "more-audio",
+            Self::Speed => "more-speed",
+            Self::Aspect(VideoAspect::Original) => "aspect-original",
+            Self::Aspect(VideoAspect::Ratio16x9) => "aspect-16x9",
+            Self::Aspect(VideoAspect::Ratio4x3) => "aspect-4x3",
+            Self::Aspect(VideoAspect::Ratio21x9) => "aspect-21x9",
+            Self::Aspect(VideoAspect::FillCrop) => "aspect-crop",
+            Self::Rotate => "video-rotate",
+            Self::FlipHorizontal => "video-flip-horizontal",
+            Self::FlipVertical => "video-flip-vertical",
+            Self::Screenshot => "take-screenshot",
+            Self::Jump => "more-jump",
+            Self::PrevChapter => "prev-chapter",
+            Self::NextChapter => "next-chapter",
+            Self::ClearLoop => "ab-loop-action",
+            Self::Info => "media-info",
+            Self::Frameless => "more-frameless",
+            Self::Color => "video-color",
+            Self::Decode => "video-decode",
+            Self::Favorite => "more-favorite",
+            Self::Preset => "more-preset",
+            Self::OpenFile => "more-open-file",
+            Self::OpenFolder => "more-open-folder",
+            Self::Sources => "more-sources",
+            Self::Palette => "more-palette",
+            Self::Settings => "settings",
+        }
+    }
+
+    fn label(self, a: Appearance) -> &'static str {
+        match self {
+            Self::Subtitles => a.label("字幕", "Subtitles"),
+            Self::Audio => a.label("音轨", "Audio track"),
+            Self::Speed => a.label("倍速", "Speed"),
+            Self::Aspect(aspect) => aspect_label(aspect, a),
+            Self::Rotate => a.label("旋转 90°", "Rotate 90°"),
+            Self::FlipHorizontal => a.label("水平翻转", "Flip H"),
+            Self::FlipVertical => a.label("垂直翻转", "Flip V"),
+            Self::Screenshot => a.label("截图", "Screenshot"),
+            Self::Jump => a.label("跳转到时间", "Jump to time"),
+            Self::PrevChapter => a.label("上一章", "Previous chapter"),
+            Self::NextChapter => a.label("下一章", "Next chapter"),
+            Self::ClearLoop => a.label("清除 A-B 循环", "Clear A-B loop"),
+            Self::Info => a.label("媒体信息", "Media info"),
+            Self::Frameless => a.label("无边框窗口", "Frameless window"),
+            Self::Color => a.label("画面调节", "Picture adjustments"),
+            Self::Decode => a.label("解码与隔行修复", "Decoding and deinterlacing"),
+            Self::Favorite => a.label("收藏", "Favorite"),
+            Self::Preset => a.label("画面预设", "Picture preset"),
+            Self::OpenFile => a.label("打开文件", "Open file"),
+            Self::OpenFolder => a.label("打开文件夹", "Open folder"),
+            Self::Sources => a.label("管理来源", "Manage sources"),
+            Self::Palette => a.label("命令面板", "Command palette"),
+            Self::Settings => a.label("设置", "Settings"),
+        }
+    }
+
     fn command(self) -> Option<Command> {
         match self {
             Self::Screenshot => Some(Command::TakeScreenshot),
             Self::Jump => Some(Command::JumpToTime),
             Self::Info => Some(Command::ToggleInfo),
             Self::Frameless => Some(Command::ToggleWindowFrame),
+            Self::OpenFile => Some(Command::OpenFile),
+            Self::OpenFolder => Some(Command::OpenFolder),
+            Self::Palette => Some(Command::OpenPalette),
+            Self::Settings => Some(Command::OpenSettings),
             _ => None,
         }
     }
-
-    fn glyph(self) -> Glyph {
-        match self {
-            Self::Subtitles => Glyph::Subtitles,
-            Self::Audio => Glyph::Audio,
-            Self::Speed | Self::Color => Glyph::Sliders,
-            Self::Screenshot => Glyph::Camera,
-            Self::Jump => Glyph::Next,
-            Self::Info => Glyph::Info,
-            Self::Frameless => Glyph::Frameless,
-            _ => Glyph::Video,
-        }
-    }
-
-    fn meta(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Subtitles => ("more-subtitles", "字幕", "Subtitles"),
-            Self::Audio => ("more-audio", "音轨", "Audio track"),
-            Self::Speed => ("more-speed", "倍速", "Speed"),
-            Self::Aspect(aspect) => aspect_meta(aspect),
-            Self::Rotate => ("video-rotate", "旋转 90°", "Rotate 90°"),
-            Self::FlipHorizontal => ("video-flip-horizontal", "水平翻转", "Flip H"),
-            Self::FlipVertical => ("video-flip-vertical", "垂直翻转", "Flip V"),
-            Self::Screenshot => ("take-screenshot", "截图", "Screenshot"),
-            Self::Jump => ("more-jump", "跳转到时间", "Jump to time"),
-            Self::PrevChapter => ("prev-chapter", "上一章", "Previous chapter"),
-            Self::NextChapter => ("next-chapter", "下一章", "Next chapter"),
-            Self::ClearLoop => ("ab-loop-action", "清除 A-B 循环", "Clear A-B loop"),
-            Self::Info => ("media-info", "媒体信息", "Media info"),
-            Self::Frameless => ("more-frameless", "无边框窗口", "Frameless window"),
-            Self::Color => ("video-color", "画面调节", "Picture adjustments"),
-            Self::Decode => (
-                "video-decode",
-                "解码与隔行修复",
-                "Decoding and deinterlacing",
-            ),
-        }
-    }
-
-    fn id(self) -> &'static str {
-        self.meta().0
-    }
-
-    fn label(self, a: Appearance) -> &'static str {
-        let (_, zh, en) = self.meta();
-        a.label(zh, en)
-    }
 }
 
-fn aspect_meta(aspect: VideoAspect) -> (&'static str, &'static str, &'static str) {
+pub(in crate::ui) fn aspect_label(aspect: VideoAspect, a: Appearance) -> &'static str {
     match aspect {
-        VideoAspect::Original => ("aspect-original", "原始", "Original"),
-        VideoAspect::Ratio16x9 => ("aspect-16x9", "16:9", "16:9"),
-        VideoAspect::Ratio4x3 => ("aspect-4x3", "4:3", "4:3"),
-        VideoAspect::Ratio21x9 => ("aspect-21x9", "21:9", "21:9"),
-        VideoAspect::FillCrop => ("aspect-crop", "裁剪", "Crop"),
+        VideoAspect::Original => a.label("原始", "Original"),
+        VideoAspect::Ratio16x9 => "16:9",
+        VideoAspect::Ratio4x3 => "4:3",
+        VideoAspect::Ratio21x9 => "21:9",
+        VideoAspect::FillCrop => a.label("裁剪", "Crop"),
     }
 }
 
 impl Desktop {
     fn more_item_visible(&self, item: Item, dock: DockVisibility) -> bool {
         let state = self.player.state();
+        let playing = self.command_owner().is_some() && !state.still_image;
         let available = |command| self.command_available(command, self.command_owner());
         match item {
-            Item::Subtitles => !dock.subtitles,
-            Item::Audio => !dock.audio,
-            Item::Speed => !dock.speed,
+            Item::Subtitles => playing && !dock.subtitles,
+            Item::Audio => playing && !dock.audio,
+            Item::Speed => playing && !dock.speed,
             Item::Aspect(_) | Item::Rotate | Item::FlipHorizontal | Item::FlipVertical => {
                 self.video.layout().is_some() && available(Command::CycleAspect)
             }
@@ -187,6 +229,11 @@ impl Desktop {
             Item::PrevChapter | Item::NextChapter => state.chapter.is_some(),
             Item::ClearLoop => state.ab_loop != AbLoop::Off,
             Item::Color | Item::Decode => available(Command::CycleAspect),
+            Item::Favorite => self.current_favorite_uri().is_some(),
+            Item::Sources => self.mode == crate::startup::Mode::Normal,
+            Item::Preset | Item::OpenFile | Item::OpenFolder | Item::Palette | Item::Settings => {
+                true
+            }
         }
     }
 
@@ -199,19 +246,17 @@ impl Desktop {
         }
     }
 
-    pub(in crate::ui) fn show_more(
-        &mut self,
-        owner: Option<LoadId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(owner) = owner.filter(|id| self.player.is_current(*id)) else {
-            return;
-        };
-        if self.modal_open() || self.choosing || self.player.state().still_image {
+    /// The end of the top row, or of the column while nothing is played.
+    pub(in crate::ui) fn more_focus(&self) -> &FocusHandle {
+        &self.more.button
+    }
+
+    pub(in crate::ui) fn show_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.choosing {
             return;
         }
-        self.prepare_dock_overlay(cx);
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
         let rows: Vec<_> = Item::ALL
             .into_iter()
             .map(|item| (item, cx.focus_handle()))
@@ -223,9 +268,30 @@ impl Desktop {
         {
             window.focus(focus, cx);
         }
+        self.message = None;
         self.more.panel = Some(Rc::new(Panel {
-            owner,
+            owner: self.command_owner(),
             rows,
+            presets: None,
+            scroll: MenuScroll::default(),
+        }));
+        cx.notify();
+    }
+
+    fn show_presets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.presets_snapshot(self.appearance).items;
+        let rows: Vec<_> = items
+            .iter()
+            .map(|item| (item.id.clone(), cx.focus_handle()))
+            .collect();
+        let at = items.iter().position(|item| item.active).unwrap_or(0);
+        if let Some((_, focus)) = rows.get(at) {
+            window.focus(focus, cx);
+        }
+        self.more.panel = Some(Rc::new(Panel {
+            owner: self.command_owner(),
+            rows: Vec::new(),
+            presets: Some(rows),
             scroll: MenuScroll::default(),
         }));
         cx.notify();
@@ -240,7 +306,7 @@ impl Desktop {
     ) {
         let Some(panel) = self.more.panel.clone().filter(|panel| {
             panel.rows.iter().any(|(_, focus)| focus == origin)
-                && self.player.is_current(panel.owner)
+                && panel.owner == self.command_owner()
         }) else {
             return;
         };
@@ -254,17 +320,26 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if item == Item::Preset {
+            return self.show_presets(window, cx);
+        }
         // The next panel remembers the current focus as the place to return to.
         window.focus(&self.more.button, cx);
         self.more.panel = None;
         cx.notify();
-        let owner = Some(panel.owner);
+        let owner = panel.owner;
         match item {
             Item::Subtitles => self.show_subtitles(self.subtitle_owner(), window, cx),
             Item::Audio => self.show_audio(window, cx),
             Item::Speed => self.show_speed(owner, window, cx),
             Item::Color => self.begin_color(window, cx),
             Item::Decode => self.begin_decode(window, cx),
+            Item::Favorite => self.toggle_current_favorite(cx),
+            Item::Sources => self.begin_sources(window, cx),
+            Item::OpenFile => self.activate_open(false, window, cx),
+            Item::OpenFolder => self.activate_open(true, window, cx),
+            Item::Palette => self.begin_palette(window, cx),
+            Item::Settings => self.open_settings(window, cx),
             _ => {
                 if let Some(command) = item.command() {
                     self.execute_command(command, owner, window, cx);
@@ -282,59 +357,137 @@ impl Desktop {
         let Some(panel) = self.more.panel.clone() else {
             return;
         };
-        let dock = self.dock_visibility(window, cx);
-        let rows: Vec<_> = panel
-            .rows
-            .iter()
-            .filter(|(item, _)| {
-                self.more_item_visible(*item, dock) && self.more_item_disabled(*item).is_none()
-            })
-            .map(|(_, focus)| focus)
-            .collect();
-        self.dock_menu_step(
-            &rows,
-            event,
-            |view, window, cx| view.more.dismiss(window, cx),
-            window,
-            cx,
-        );
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "escape" => self.more.dismiss(window, cx),
+            _ => {
+                let dock = self.dock_visibility(window, cx);
+                let rows: Vec<_> = panel
+                    .rows
+                    .iter()
+                    .filter(|(item, _)| {
+                        self.more_item_visible(*item, dock)
+                            && self.more_item_disabled(*item).is_none()
+                    })
+                    .map(|(_, focus)| focus)
+                    .chain(panel.presets.iter().flatten().map(|(_, focus)| focus))
+                    .collect();
+                if !kit::menu_step(&rows, key, window, cx) {
+                    return;
+                }
+                cx.notify();
+            }
+        }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
-    pub(super) fn more_button(
+    pub(in crate::ui) fn more_button(
         &self,
+        a: Appearance,
         window: &Window,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+    ) -> gpui::Stateful<gpui::Div> {
         let t = a.tokens();
-        let owner = self.media.as_ref().map(|media| media.id());
         let open = self.more.is_open();
-        // A narrow dock has moved the audio button in here, warning and all.
+        // A narrow picture has moved the audio button in here, warning and all.
         let lost = self.output_lost() && !self.dock_visibility(window, cx).audio;
         let label = a.label("更多", "More");
         let tip = if lost { audio::lost_label(a) } else { label };
-        let button = command_button(
-            "more",
-            label,
-            &self.more.button,
-            cx,
-            move |view, window, cx| view.show_more(owner, window, cx),
-        )
+        let button = command_button("more", label, &self.more.button, cx, |view, window, cx| {
+            view.show_more(window, cx)
+        })
         .aria_expanded(open)
         .when(lost, |v| v.aria_description(tip));
-        kit::style_icon_button(button, Glyph::More, false, open, false, t)
+        kit::style_round_button(button, Glyph::More, t)
             .when(lost, |v| v.border_color(t.danger))
             .when(!open, |v| v.tooltip(kit::tooltip_view(t, tip, None)))
+    }
+
+    /// The menu hangs below its button, in the corner of the picture or of the
+    /// column.
+    fn more_panel(
+        &self,
+        lines: Vec<MenuLine>,
+        scroll: &MenuScroll,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let a = self.workspace_appearance(cx);
+        let t = a.tokens();
+        let view = window.viewport_size();
+        let room = if self.at_home() {
+            f32::from(view.width)
+        } else {
+            self.tools.room(window)[0]
+        };
+        let width = (MENU_W * t.ui_scale.max(1.)).round();
+        let right = (f32::from(view.width) - room + 12.)
+            .min(f32::from(view.width) - width - 8.)
+            .max(8.);
+        let top = top_row_height(t);
+        let height = (f32::from(view.height) - top - 12.).max(120.);
+        let weak = cx.weak_entity();
+        kit::menu_backdrop("more-backdrop", move |window, cx| {
+            let _ = weak.update(cx, |view, cx| view.more.dismiss(window, cx));
+        })
+        .child(
+            kit::menu_panel("more-panel", width, height, scroll, lines, t)
+                .top(px(top))
+                .right(px(right))
+                .role(Role::Dialog)
+                .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+                .aria_label(a.label("更多", "More"))
+                .font_family(t.font_ui)
+                .text_color(t.text),
+        )
+        .into_any_element()
+    }
+
+    fn preset_lines(
+        &self,
+        rows: &[(String, FocusHandle)],
+        a: Appearance,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<MenuLine> {
+        let t = a.tokens();
+        let items = self.presets_snapshot(a).items;
+        rows.iter()
+            .filter_map(|(id, focus)| {
+                let item = items.iter().find(|item| item.id == *id)?;
+                let chosen = id.clone();
+                let button = command_button(
+                    SharedString::from(format!("preset-{id}")),
+                    item.label.clone(),
+                    focus,
+                    cx,
+                    move |view, window, cx| {
+                        view.more.dismiss(window, cx);
+                        view.select_preset_id(&chosen, window, cx);
+                    },
+                )
+                .when(!item.desc.is_empty(), |v| {
+                    v.aria_description(item.desc.clone())
+                });
+                let line = kit::menu_choice(button, item.label.clone(), item.active, t);
+                Some((focus.is_focused(window), line.into_any_element()))
+            })
+            .collect()
     }
 
     pub(in crate::ui) fn more_overlay(
         &self,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Option<AnyElement> {
         let panel = self.more.panel.as_ref()?;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
+        if let Some(rows) = &panel.presets {
+            let lines = self.preset_lines(rows, a, window, cx);
+            return Some(self.more_panel(lines, &panel.scroll, window, cx));
+        }
         let dock = self.dock_visibility(window, cx);
         let state = self.player.state();
         let lost = self.output_lost();
@@ -367,27 +520,32 @@ impl Desktop {
                         .aria_description(audio::lost_label(a))
                 })
                 .when_some(hint.clone(), |v, keys| v.aria_keyshortcuts(keys))
-                .child(kit::menu_label(item.glyph(), label, t))
+                .child(kit::ellipsis_text(label).flex_1())
                 .when_some(value, |v, value| v.child(kit::menu_value(value, t)))
                 .when_some(hint, |v, keys| v.child(kit::menu_value(keys, t)));
             Some((focus.is_focused(window), line.into_any_element()))
         };
-        let rule = || (false, kit::menu_divider(t).into_any_element());
+        let gap = || {
+            let gap = div().flex_none().h(px(GROUP_GAP));
+            (false, gap.into_any_element())
+        };
         let strip = || div().flex_none().w_full().px(px(11.)).pb(px(6.));
         let mut lines: Vec<MenuLine> = Vec::new();
 
-        let audio_val = state
-            .audio
-            .filter(|tr| tr.count > 1)
-            .map(|tr| format!("{}/{}", tr.ordinal, tr.count).into());
         lines.extend(row(Item::Subtitles, None));
-        lines.extend(row(Item::Audio, audio_val));
+        lines.extend(row(
+            Item::Audio,
+            state
+                .audio
+                .filter(|track| track.count > 1)
+                .map(|track| format!("{}/{}", track.ordinal, track.count).into()),
+        ));
         lines.extend(row(
             Item::Speed,
             Some(super::rate_label(state.speed_percent).into()),
         ));
         if !lines.is_empty() {
-            lines.push(rule());
+            lines.push(gap());
         }
 
         if let Some(layout) = self
@@ -397,66 +555,64 @@ impl Desktop {
         {
             let title = kit::menu_group(t)
                 .child(kit::ellipsis_text(a.label("画面比例", "Aspect ratio")).flex_1())
-                .when_some(video::status(layout, a), |v, s| {
+                .when_some(video::status(layout, a), |v, status| {
                     v.child(
-                        kit::menu_value(s.clone(), t)
+                        kit::menu_value(status.clone(), t)
                             .id("video-geometry")
                             .accessibility_id("video-geometry")
                             .role(Role::Status)
-                            .aria_label(s),
+                            .aria_label(status),
                     )
                 });
             lines.push((false, title.into_any_element()));
 
-            use VideoAspect::{FillCrop, Original, Ratio4x3, Ratio16x9, Ratio21x9};
-            let aspects = [Original, Ratio16x9, Ratio4x3, Ratio21x9, FillCrop].map(Item::Aspect);
-            let segments = aspects.into_iter().filter_map(|item| {
-                let (focus, label) = (focus(item)?, item.label(a));
-                let active = item == Item::Aspect(layout.aspect());
+            let aspects: Vec<_> = Item::ALL
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Aspect(aspect) => Some((item, aspect == layout.aspect())),
+                    _ => None,
+                })
+                .collect();
+            let held = focused(&aspects.iter().map(|(item, _)| *item).collect::<Vec<_>>());
+            let segments = aspects.into_iter().filter_map(|(item, active)| {
+                let focus = focus(item)?;
+                let label = item.label(a);
+                let control = control(item, label, &focus).aria_selected(active);
+                // Five English labels must share one row.
                 Some(
-                    kit::style_segment(
-                        control(item, label, &focus).aria_selected(active),
-                        active,
-                        false,
-                        t,
-                    )
-                    .px(px(6.))
-                    .child(label),
+                    kit::style_segment(control, active, false, t)
+                        .px(px(6.))
+                        .child(label),
                 )
             });
-            lines.push((
-                focused(&aspects),
-                strip()
-                    .child(kit::segmented_bar(t).children(segments))
-                    .into_any_element(),
-            ));
+            let bar = strip().child(kit::segmented_bar(t).children(segments));
+            lines.push((held, bar.into_any_element()));
 
+            // These three combine, so they are not segments of one choice.
             let (horizontal, vertical) = layout.mirrors();
             let turns = [
                 (Item::Rotate, layout.rotation() != 0),
                 (Item::FlipHorizontal, horizontal),
                 (Item::FlipVertical, vertical),
             ];
+            let held = focused(&turns.map(|(item, _)| item));
             let buttons = turns.into_iter().filter_map(|(item, active)| {
-                let (focus, label) = (focus(item)?, item.label(a));
-                let st =
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm).selected(active);
+                let focus = focus(item)?;
+                let label = item.label(a);
                 Some(
-                    kit::style_button(control(item, label, &focus).aria_selected(active), st, t)
-                        .flex_auto()
-                        .px(px(6.))
-                        .child(label),
+                    kit::style_button(
+                        control(item, label, &focus).aria_selected(active),
+                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm).selected(active),
+                        t,
+                    )
+                    .flex_auto()
+                    .px(px(6.))
+                    .child(label),
                 )
             });
-            lines.push((
-                focused(&turns.map(|(i, _)| i)),
-                strip()
-                    .flex()
-                    .gap(px(6.))
-                    .children(buttons)
-                    .into_any_element(),
-            ));
-            lines.push(rule());
+            let bar = strip().flex().gap(px(6.)).children(buttons);
+            lines.push((held, bar.into_any_element()));
+            lines.push(gap());
         }
 
         lines.extend(row(Item::Screenshot, None));
@@ -464,34 +620,35 @@ impl Desktop {
         if let Some(chapter) = state.chapter {
             let (announced, shown) = chapters::position_label(chapter, a);
             let step = |item: Item, glyph: Glyph| {
-                let (focus, label, reason) =
-                    (focus(item)?, item.label(a), self.more_item_disabled(item));
-                let focus = focus.tab_stop(reason.is_none());
-                let btn = kit::style_icon_button(
-                    control(item, label, &focus),
-                    glyph,
-                    true,
-                    false,
-                    reason.is_some(),
-                    t,
-                );
-                Some(
-                    btn.tooltip(kit::tooltip_view(t, label, None))
-                        .when_some(reason, |v, r| {
-                            v.aria_description(r)
-                                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                        }),
-                )
+                focus(item).map(|focus| {
+                    let label = item.label(a);
+                    let reason = self.more_item_disabled(item);
+                    let focus = focus.tab_stop(reason.is_none());
+                    kit::style_icon_button(
+                        control(item, label, &focus),
+                        glyph,
+                        true,
+                        false,
+                        reason.is_some(),
+                        t,
+                    )
+                    .tooltip(kit::tooltip_view(t, label, None))
+                    .when_some(reason, |v, reason| {
+                        v.aria_description(reason)
+                            .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                    })
+                })
             };
-            let pos = kit::menu_value(shown, t)
-                .id("chapter-position")
-                .accessibility_id("chapter-position")
-                .role(Role::Status)
-                .aria_label(announced);
             let line = kit::menu_group(t)
                 .id("more-chapters")
-                .child(kit::menu_label(Glyph::Menu, a.label("章节", "Chapter"), t))
-                .child(pos)
+                .child(kit::ellipsis_text(a.label("章节", "Chapter")).flex_1())
+                .child(
+                    kit::menu_value(shown, t)
+                        .id("chapter-position")
+                        .accessibility_id("chapter-position")
+                        .role(Role::Status)
+                        .aria_label(announced),
+                )
                 .children(step(Item::PrevChapter, Glyph::Prev))
                 .children(step(Item::NextChapter, Glyph::Next));
             lines.push((
@@ -500,45 +657,52 @@ impl Desktop {
             ));
         }
         if let Some(focus) = focus(Item::ClearLoop) {
-            let (caption, ab) = (
-                chapters::caption(state.ab_loop),
-                a.label("A-B 循环", "A-B loop"),
-            );
-            let btn = kit::menu_line(
-                control(Item::ClearLoop, Item::ClearLoop.label(a), &focus),
-                t,
-            )
-            .child(kit::menu_label(Glyph::Repeat, ab, t))
-            .child(kit::menu_value(caption.clone(), t))
-            .child(kit::menu_value(a.label("清除", "Clear"), t).font_family(t.font_ui));
+            let caption = chapters::caption(state.ab_loop);
+            let label = Item::ClearLoop.label(a);
             let line = div()
                 .id("ab-loop")
                 .accessibility_id("ab-loop")
                 .role(Role::Status)
-                .aria_label(format!("{ab} {caption}"))
+                .aria_label(format!("{} {caption}", a.label("A-B 循环", "A-B loop")))
                 .flex_none()
-                .child(btn);
+                .child(
+                    kit::menu_line(control(Item::ClearLoop, label, &focus), t)
+                        .child(kit::ellipsis_text(a.label("A-B 循环", "A-B loop")).flex_1())
+                        .child(kit::menu_value(caption, t))
+                        .child(kit::menu_value(a.label("清除", "Clear"), t).font_family(t.font_ui)),
+                );
             lines.push((focus.is_focused(window), line.into_any_element()));
         }
+        lines.extend(row(Item::Color, None));
+        lines.extend(row(Item::Decode, None));
+        if !lines.is_empty() {
+            lines.push(gap());
+        }
+        let on = || a.label("已开启", "On").into();
+        let favorite = self
+            .current_favorite_uri()
+            .is_some_and(|uri| self.is_favorite_uri(&uri, cx));
+        lines.extend(row(
+            Item::Favorite,
+            favorite.then(|| a.label("已收藏", "Added").into()),
+        ));
         lines.extend(row(Item::Info, None));
         lines.extend(row(
-            Item::Frameless,
-            self.frameless().then(|| a.label("已开启", "On").into()),
+            Item::Preset,
+            Some(self.active_preset_label(a).0.into()),
         ));
-        if focus(Item::Color).is_some() {
-            lines.push(rule());
-            lines.extend(row(Item::Color, None));
-            lines.extend(row(Item::Decode, None));
+        lines.extend(row(Item::Frameless, self.frameless().then(on)));
+        lines.push(gap());
+        for item in [
+            Item::OpenFile,
+            Item::OpenFolder,
+            Item::Sources,
+            Item::Palette,
+            Item::Settings,
+        ] {
+            lines.extend(row(item, None));
         }
-
-        Some(self.dock_menu(
-            ["more-panel", a.label("更多", "More")],
-            &panel.scroll,
-            lines,
-            |view, window, cx| view.more.dismiss(window, cx),
-            window,
-            cx,
-        ))
+        Some(self.more_panel(lines, &panel.scroll, window, cx))
     }
 }
 

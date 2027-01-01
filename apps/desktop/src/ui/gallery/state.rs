@@ -1,4 +1,4 @@
-//! Selection, scrolling and the sidebar's live width belong to one window.
+//! Selection and scrolling belong to one window.
 //! The list holds no paths, playback handles, thumbnails or decoded frames.
 use std::{
     cell::{Cell, RefCell},
@@ -9,6 +9,10 @@ use std::{
 };
 
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Width of a card in the filmstrip and the space between two.
+pub const CARD: f32 = 72.;
+pub const CARD_GAP: f32 = 8.;
 
 struct Rendered {
     id: u64,
@@ -287,8 +291,17 @@ pub fn destination(
 }
 
 impl Rows {
+    pub fn source_rows(&self) -> &[Row] {
+        &self.source
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// No files were opened here, which a filter that hides all does not mean.
+    pub fn empty(&self) -> bool {
+        self.source.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -314,20 +327,19 @@ impl Rows {
     }
 
     pub fn height(&self) -> f32 {
-        if self.covers() { 48. } else { 28. }
+        if self.covers() { 80. } else { 40. }
     }
 
-    /// Frozen 56px cards, 4px gaps, 10px frame. Reserve another 30px for
-    /// the keyboard-accessible close button. Center on the selected occurrence.
+    /// The cards that fit beside each other, around the selected occurrence.
     pub fn strip_range(&self, width: f32) -> std::ops::Range<usize> {
         let Some(cursor) = self.cursor.filter(|_| width.is_finite()) else {
             return 0..0;
         };
-        let available = width - 30.;
-        let fit = ((available - 6.) / 60.).floor() as usize;
-        let count = (((available - 32.) / 60.).floor().clamp(3., 11.) as usize)
-            .min(fit)
-            .min(self.len());
+        // Half a gap is saved by the last card, and the edges keep 20px each.
+        let fit = ((width - 40. + CARD_GAP) / (CARD + CARD_GAP))
+            .floor()
+            .max(0.) as usize;
+        let count = fit.min(11).min(self.len());
         let start = cursor.saturating_sub(count / 2).min(self.len() - count);
         start..start + count
     }

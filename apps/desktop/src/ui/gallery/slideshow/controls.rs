@@ -101,9 +101,6 @@ impl Desktop {
                 {
                     return;
                 }
-                if let Some(panel) = view.gallery.panel.as_mut() {
-                    panel.preview = false;
-                }
             } else if !view
                 .gallery
                 .slides

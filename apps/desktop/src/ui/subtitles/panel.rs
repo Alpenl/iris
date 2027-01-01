@@ -126,7 +126,7 @@ impl Item {
 impl Desktop {
     pub(in crate::ui) fn subtitle_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let owner = self.subtitle_owner();
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let open = self.subtitles.is_open();
         let button = command_button(

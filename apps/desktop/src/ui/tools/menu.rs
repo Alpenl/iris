@@ -10,7 +10,6 @@ use std::rc::Rc;
 const WIDTH: f32 = 220.;
 
 pub(super) struct Menu {
-    pub half: usize,
     rows: Vec<(Tab, FocusHandle)>,
     scroll: MenuScroll,
 }
@@ -22,7 +21,6 @@ impl Desktop {
 
     pub(super) fn show_tools_menu(
         &mut self,
-        half: usize,
         tabs: Vec<Tab>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -39,7 +37,6 @@ impl Desktop {
         };
         window.focus(first, cx);
         self.tools.menu = Some(Rc::new(Menu {
-            half,
             rows,
             scroll: MenuScroll::default(),
         }));
@@ -47,8 +44,8 @@ impl Desktop {
     }
 
     fn dismiss_tools_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(menu) = self.tools.menu.take() {
-            window.focus(&self.tools.more[menu.half], cx);
+        if self.tools.menu.take().is_some() {
+            window.focus(&self.tools.more, cx);
             cx.notify();
         }
     }
@@ -100,7 +97,7 @@ impl Desktop {
             (focus.is_focused(window), line.into_any_element())
         });
         let view = window.viewport_size();
-        let anchor = self.tools.anchors[menu.half].get();
+        let anchor = self.tools.anchor.get();
         let (gap, width) = (px(6.), WIDTH * t.ui_scale.max(1.));
         let right = (view.width - anchor.right())
             .min(view.width - px(width) - gap)

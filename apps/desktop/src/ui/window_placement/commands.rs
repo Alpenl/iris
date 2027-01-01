@@ -1,12 +1,12 @@
 //! Commands are resolved against the window at dispatch. Delayed work never
 //! falls back to another window, file or audience display.
 use super::geometry::{Next, Pin};
-use super::idle::{Hidden, Zones};
 use super::{
     Desktop, Mode, Rect, Saved, Scale, bounds, displays, mode, native, output, rect, screen,
 };
 use crate::ui::{
-    sides::{Seats, TOOLS},
+    side::Seat,
+    titlebar::top_row_height,
     window_drag::{PULLED, grip_window, pull_window},
 };
 use gpui::{
@@ -15,9 +15,6 @@ use gpui::{
 };
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
-
-/// The controls answer a little above their upper edge.
-const DOCK_REACH: f32 = 24.;
 
 #[derive(Clone, Copy)]
 pub(super) enum Goal {
@@ -164,7 +161,7 @@ impl Desktop {
                 }
             };
             let _ = view.update(cx, |view, cx| {
-                let released = view.gallery.release();
+                let released = view.tools.release();
                 if let Err(reason) = outcome
                     && view.player.phase() != Phase::Closed
                 {
@@ -178,56 +175,42 @@ impl Desktop {
         }));
     }
 
-    /// Widen the window for a panel that was just opened, so that the picture
-    /// keeps its size, or take that width back after it closed.
-    pub(in crate::ui) fn fit_sides(
+    /// Widen the window for the column that was just opened, so that the
+    /// picture keeps its size, or take that width back after it closed.
+    pub(in crate::ui) fn fit_column(
         &mut self,
-        panel: usize,
-        was: Seats,
+        was: Option<Seat>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let current = rect(window.bounds());
-        let open = self.gallery.wanted()[panel].is_some();
+        let open = self.tools.open();
         let back = (!open)
-            .then(|| self.placement.growth.take(panel, current))
+            .then(|| self.placement.growth.take(current))
             .flatten();
-        if mode(window) != Mode::Windowed
-            || self.gallery.unframed(window)
-            || self.player.phase() == Phase::Closed
+        // At home the column is there all the time.
+        if mode(window) != Mode::Windowed || self.at_home() || self.player.phase() == Phase::Closed
         {
+            self.tools.release();
             return;
         }
         let planned = if open {
-            output(window, cx).and_then(|now| {
-                let width = self
-                    .gallery
-                    .window_for(panel, &was, current.w, now.work.w)?;
-                let right = self.gallery.on_right(panel);
-                let growth = &mut self.placement.growth;
-                Some(growth.add(panel, right, current, width, now.work))
+            output(window, cx).map(|now| {
+                let width = self.tools.window_for(current.w);
+                self.placement.growth.add(current, width, now.work)
             })
         } else {
-            // The screen may now have the room that the other panel missed.
-            let other = 1 - panel;
-            back.map(|back| {
-                let growth = &mut self.placement.growth;
-                match growth.short(other).zip(output(window, cx)) {
-                    Some((short, now)) => {
-                        let right = self.gallery.on_right(other);
-                        growth.add(other, right, back, back.w + short, now.work)
-                    }
-                    None => back,
-                }
-            })
+            back
         };
         if let Some(planned) = planned.filter(|planned| !planned.near(current, 1.)) {
-            self.gallery.hold(was, window);
+            self.tools.hold(was, window);
             self.place(Goal::Bounds(planned), window, cx);
+        } else {
+            self.tools.release();
         }
     }
 
-    /// A frame next to the picture, on the side where panels dock.
+    /// A frame next to the picture, where the column stands.
     pub(in crate::ui) fn beside_picture(
         &self,
         width: f32,
@@ -236,13 +219,8 @@ impl Desktop {
     ) -> Option<Saved> {
         let display = window.display(cx)?;
         let player = rect(window.inner_window_bounds().get_bounds());
-        // Room that a docked panel is about to give back.
-        let docked = self.gallery.docked(TOOLS, window);
-        let x = if self.gallery.on_right(TOOLS) {
-            player.x + player.w - docked
-        } else {
-            player.x + docked - width
-        };
+        // The column is about to give its room back.
+        let x = player.x + player.w - self.tools.beside(window);
         Some(Saved {
             normal: Rect::new(x, player.y, width, player.h),
             display: screen(display.as_ref()).uuid,
@@ -262,7 +240,7 @@ impl Desktop {
         let Some(now) = output(window, cx) else {
             return;
         };
-        let w = w + self.gallery.insets(window).into_iter().sum::<f32>();
+        let w = w + self.tools.beside(window);
         let current = rect(window.bounds());
         let planned = Rect::new(
             current.x + (current.w - w) * 0.5,
@@ -319,7 +297,7 @@ impl Desktop {
                 Goal::Scale(Scale::Current, id)
             } else {
                 let mut frame = rect(window.bounds());
-                frame.h += self.chrome_height();
+                frame.h += self.surroundings(window).1 - self.tools.below(window);
                 Goal::Bounds(frame)
             };
             self.place(goal, window, cx);
@@ -398,73 +376,51 @@ impl Desktop {
         self.placement.policy.frameless
     }
 
-    /// The title bar and controls lie on the content and wait at the window
-    /// edges for the pointer. A frameless window has no bars of its own, whatever it shows.
-    pub(in crate::ui) fn chrome_over_picture(&self, window: &Window) -> bool {
-        self.frameless() || (window.is_fullscreen() && self.video.layout().is_some())
+    /// The controls lie on a moving picture, so that showing them never moves
+    /// it. A frameless window has no bars of its own, whatever it shows.
+    pub(in crate::ui) fn chrome_over_picture(&self) -> bool {
+        self.frameless()
+            || self.at_home()
+            || (self.video.layout().is_some() && !self.player.state().still_image)
     }
 
+    /// Height that the top row on the picture takes from what lies below it.
     pub(in crate::ui) fn floating_header(&self, window: &Window) -> f32 {
-        if self.chrome_over_picture(window) && !self.hidden_bars(window).header {
-            f32::from(self.appearance.tokens().titlebar_h) + self.input_bar_height()
+        if self.chrome_over_picture() && self.chrome_shown(window) {
+            top_row_height(self.appearance.tokens()) + self.input_bar_height()
         } else {
             0.
         }
     }
 
-    fn live_timeline_h(&self, window: &Window, t: crate::ui::kit::ThemeTokens) -> f32 {
-        if self.timeline_visible(window) {
+    /// Height that the controls take from the lower edge of the picture.
+    pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
+        if self.chrome_over_picture() && self.dock_shown() && self.chrome_shown(window) {
+            self.dock_height(self.timeline_visible(window), window)
+        } else {
+            0.
+        }
+    }
+
+    /// The timeline, the controls and the space below them.
+    pub(in crate::ui) fn dock_height(&self, timeline: bool, window: &Window) -> f32 {
+        let t = self.appearance.tokens();
+        let timeline = if timeline {
             crate::ui::timeline_height(t)
         } else {
             0.
-        }
+        };
+        timeline
+            + crate::ui::controls::dock_row_height(t)
+            + crate::ui::controls::DOCK_END
+            + self.strip_height(window)
     }
 
-    pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
-        if (self.chrome_over_picture(window) || self.dock_floating)
-            && !self.hidden_bars(window).dock
-        {
-            let t = self.appearance.tokens();
-            self.live_timeline_h(window, t) + f32::from(t.dock_h) + self.dock_gap()
-        } else {
-            0.
-        }
-    }
-
-    fn dock_gap(&self) -> f32 {
-        if self.dock_floating && !self.player.state().still_image {
-            crate::ui::kit::FLOAT_GAP
-        } else {
-            0.
-        }
-    }
-
-    fn dock_shown(&self) -> bool {
+    pub(in crate::ui) fn dock_shown(&self) -> bool {
         matches!(
             self.player.phase(),
             Phase::Playing | Phase::Paused | Phase::Ended
         )
-    }
-
-    pub(in crate::ui) fn panel_clearance(&self, panel: usize, window: &Window) -> f32 {
-        if !self.dock_shown() || !self.gallery.over_dock(panel, window) {
-            0.
-        } else if self.dock_floats(window) {
-            self.floating_dock(window)
-        } else if self.gallery.insets(window) == [0.; 2] {
-            0.
-        } else {
-            let t = self.appearance.tokens();
-            self.effective_timeline_height(t) + f32::from(t.dock_h)
-        }
-    }
-
-    pub(in crate::ui) fn dock_clearance(&self, window: &Window) -> f32 {
-        if self.dock_shown() && self.gallery.above_dock(window) {
-            self.floating_dock(window)
-        } else {
-            0.
-        }
     }
 
     pub(in crate::ui) fn toggle_frameless(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -476,10 +432,11 @@ impl Desktop {
             a.label("已恢复窗口边框", "Window frame restored")
         } else {
             a.label(
-                "无边框窗口：移到上下边缘显示按钮，按住任意位置拖动窗口",
-                "Frameless: point at the top or bottom edge for controls, drag anywhere to move",
+                "无边框窗口：移动指针显示按钮，按住任意位置拖动窗口",
+                "Frameless: move the pointer for controls, drag anywhere to move",
             )
         });
+        // Keep the picture where it is and give the bars their own room back.
         self.resize_for_frameless(on, window, cx);
         self.window_activity(window, cx);
         cx.notify();
@@ -495,16 +452,19 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return false;
         }
-        let (m, name, hidden) = (
-            event.keystroke.modifiers,
-            event.keystroke.key.as_str(),
-            self.hidden_bars(window),
-        );
+        let stroke = &event.keystroke;
+        let m = stroke.modifiers;
+        let name = stroke.key.as_str();
+        let shown = self.chrome_shown(window);
         self.window_activity(window, cx);
-        if (hidden.header || hidden.dock) && name == "tab" && !m.alt && !m.control && !m.platform {
+        if !shown && name == "tab" && !m.alt && !m.control && !m.platform {
             let first = if m.shift {
                 self.titlebar_end(window)
-            } else if self.dock_shown() && !self.player.state().still_image {
+            } else if matches!(
+                self.player.phase(),
+                Phase::Playing | Phase::Paused | Phase::Ended
+            ) && !self.player.state().still_image
+            {
                 &self.toggle_focus
             } else {
                 self.entry_focus()
@@ -513,20 +473,21 @@ impl Desktop {
             return true;
         }
         if m.control || m.platform {
-            let hit = name == "b" && m.shift && !m.alt && (m.control != m.platform);
-            if hit && !event.is_held {
-                self.toggle_frameless(window, cx);
+            if name == "b" && m.shift && !m.alt && (m.control != m.platform) {
+                if !event.is_held {
+                    self.toggle_frameless(window, cx);
+                }
+                return true;
             }
-            return hit;
+            return false;
         }
         if m.alt && m.shift {
-            let Some((id, _)) = self
-                .placement
-                .source
-                .filter(|&(id, _)| owner == Some(id) && self.player.is_current(id))
-            else {
+            let Some((id, _)) = self.placement.source else {
                 return false;
             };
+            if owner != Some(id) || !self.player.is_current(id) {
+                return false;
+            }
             let scale = match name {
                 "0" => Scale::Fit,
                 "1" => Scale::Half,
@@ -559,9 +520,12 @@ impl Desktop {
         match name {
             "f" => self.toggle_display(window, cx),
             "enter" => self.cycle_size(window, cx),
-            "t" => self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|r| r)),
+            "t" => {
+                self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|reason| reason));
+            }
             "f11" | "f12" if native::CAN_PRESENT => {
-                self.fullscreen_on_display(usize::from(name == "f12"), window, cx);
+                let index = usize::from(name == "f12");
+                self.fullscreen_on_display(index, window, cx);
                 return true;
             }
             _ => self.message = Some(native::NO_DISPLAY),
@@ -578,7 +542,10 @@ impl Desktop {
     ) {
         if !native::CAN_PRESENT {
             self.message = Some(native::NO_DISPLAY);
-        } else if let Some(display) = displays(cx).get(index) {
+            cx.notify();
+            return;
+        }
+        if let Some(display) = displays(cx).get(index) {
             self.cancel_preview(cx);
             self.cancel_speed(cx);
             self.place(Goal::Audience(display.id()), window, cx);
@@ -588,56 +555,36 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Something other than the pointer needs the bars.
-    fn holds_bars(&self, window: &Window) -> bool {
-        !self.chrome_over_picture(window)
-            // Keep the bars while the keyboard moves through them. A button
-            // that was merely clicked also has the focus, but needs no bars.
+    /// Something other than the pointer needs the controls.
+    fn holds_chrome(&self, window: &Window) -> bool {
+        !self.chrome_over_picture()
+            || self.at_home()
+            // A paused picture in a window waits for the next command.
+            || (self.player.phase() == Phase::Paused
+                && !self.frameless()
+                && !window.is_fullscreen())
+            // Keep them while the keyboard moves through them. A button that
+            // was merely clicked also has the focus, but needs no controls.
             || (window.last_input_was_keyboard()
                 && !self.focus.is_focused(window)
-                && !self.notes.typing())
+                && !self.column_keyboard)
             || self.modal_open()
             || self.choosing
             || self.player.phase() == Phase::Closed
     }
 
-    pub(in crate::ui) fn hidden_bars(&self, window: &Window) -> Hidden {
-        if self.holds_bars(window) {
-            return Hidden::default();
-        }
-        let t = self.appearance.tokens();
-        let timeline = self.live_timeline_h(window, t);
-        let pointer = window.mouse_position();
-        let [left, right] = self.gallery.dock_sides(window);
-        let (width, x) = (
-            f32::from(window.viewport_size().width),
-            f32::from(pointer.x),
-        );
-        let header = if x > width - self.gallery.header_side(window) {
-            -1.
-        } else {
-            f32::from(t.titlebar_h) + self.input_bar_height()
-        };
-        let mut hidden = self.placement.chrome.hidden(
-            f32::from(pointer.y),
-            Zones {
-                window: f32::from(window.viewport_size().height),
-                header,
-                dock: timeline + f32::from(t.dock_h) + self.dock_gap() + DOCK_REACH,
-                covered: x < left || x > width - right,
-            },
-        );
-        hidden.header &= !self.gallery.under_header(window);
-        hidden.dock &= !self.gallery.above_dock(window);
-        hidden
+    /// The top row and the controls come and go together.
+    pub(in crate::ui) fn chrome_shown(&self, window: &Window) -> bool {
+        self.holds_chrome(window) || self.placement.chrome.shown()
     }
 
     /// Record what this frame draws, so that a pointer event repaints only
-    /// when it changes the bars.
-    pub(in crate::ui) fn draw_bars(&mut self, window: &Window) -> Hidden {
-        let hidden = self.hidden_bars(window);
-        self.placement.chrome.drawn = hidden;
-        hidden
+    /// when it changes that.
+    pub(in crate::ui) fn draw_chrome(&mut self, window: &Window, cx: &App) -> bool {
+        self.column_keyboard = self.tools_focused(window, cx);
+        let shown = self.chrome_shown(window);
+        self.placement.chrome.drawn = shown;
+        shown
     }
 
     /// The bars lie on the player and take its pointer events, so the whole
@@ -700,9 +647,9 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let size = window.viewport_size();
+        let [width, height] = self.tools.room(window);
         let inside = at.is_some_and(|at| {
-            at.x >= px(0.) && at.y >= px(0.) && at.x <= size.width && at.y <= size.height
+            at.x >= px(0.) && at.y >= px(0.) && at.x <= px(width) && at.y <= px(height)
         });
         self.placement.chrome.pointer(inside, pressed);
         self.window_activity(window, cx);
@@ -712,18 +659,11 @@ impl Desktop {
         self.placement
             .chrome
             .activity(Instant::now(), self.placement.policy.hide);
-        let hidden = self.hidden_bars(window);
-        if hidden != self.placement.chrome.drawn {
+        if self.chrome_shown(window) != self.placement.chrome.drawn {
             cx.notify();
         }
-        if !self.chrome_over_picture(window)
-            || (hidden
-                == Hidden {
-                    header: true,
-                    dock: true,
-                }
-                && !self.holds_bars(window)
-                && !self.placement.chrome.is_pressed())
+        if !self.chrome_over_picture()
+            || (!self.chrome_shown(window) && !self.placement.chrome.is_pressed())
         {
             self.placement.idle = None;
             return;
@@ -737,14 +677,12 @@ impl Desktop {
             loop {
                 cx.background_executor().timer(wait).await;
                 let next = view.update_in(cx, |view, window, cx| {
-                    let held = view.holds_bars(window);
+                    let held = view.holds_chrome(window);
                     let delay = view.placement.policy.hide;
                     let next = view.placement.chrome.tick(Instant::now(), delay, held);
                     if next.is_none() {
                         view.placement.idle = None;
-                        if view.hidden_bars(window) != view.placement.chrome.drawn {
-                            cx.notify();
-                        }
+                        cx.notify();
                     }
                     next
                 });

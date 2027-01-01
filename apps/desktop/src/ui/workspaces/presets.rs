@@ -194,54 +194,58 @@ impl Desktop {
             .personal
             .as_ref()
             .is_some_and(|saved| saved.current(self.preset_profile()));
-        let items: Vec<_> = [
-            (
-                "default",
-                "默认",
-                "Default",
-                "使用当前外观与播放设置",
-                "Use current appearance and playback settings",
-                None,
-                false,
-            ),
-            (
-                "browse",
-                "浏览",
-                "Browse",
-                "显示目录侧栏与常用工具",
-                "Show sidebar and browsing tools",
-                Some(Slot::Browse),
-                false,
-            ),
-            (
-                "compare",
-                "逐帧对照",
-                "Compare frames",
-                "启用参考窗与精确控制",
-                "Reference window and precision controls",
-                Some(Slot::Compare),
-                false,
-            ),
-            (
-                "personal",
-                "我的预设",
-                "My preset",
-                "当前窗口保存的个人预设",
-                "Personal preset saved for this window",
-                Some(Slot::Personal),
-                true,
-            ),
-        ]
-        .into_iter()
-        .filter(|&(.., deletable)| !deletable || has_personal)
-        .map(|(id, zh, en, dz, de, slot, deletable)| PresetEntry {
-            id: id.into(),
-            label: a.label(zh, en).into(),
-            desc: a.label(dz, de).into(),
-            active: active_slot == slot,
-            deletable,
-        })
-        .collect();
+        let mut items = vec![
+            PresetEntry {
+                id: "default".into(),
+                label: a.label("默认", "Default").into(),
+                desc: a
+                    .label(
+                        "使用当前外观与播放设置",
+                        "Use current appearance and playback settings",
+                    )
+                    .into(),
+                active: active_slot.is_none(),
+                deletable: false,
+            },
+            PresetEntry {
+                id: "browse".into(),
+                label: a.label("浏览", "Browse").into(),
+                desc: a
+                    .label(
+                        "显示文件列表与常用工具",
+                        "Show the file list and browsing tools",
+                    )
+                    .into(),
+                active: active_slot == Some(Slot::Browse),
+                deletable: false,
+            },
+            PresetEntry {
+                id: "compare".into(),
+                label: a.label("逐帧对照", "Compare frames").into(),
+                desc: a
+                    .label(
+                        "启用参考窗与精确控制",
+                        "Reference window and precision controls",
+                    )
+                    .into(),
+                active: active_slot == Some(Slot::Compare),
+                deletable: false,
+            },
+        ];
+        if has_personal {
+            items.push(PresetEntry {
+                id: "personal".into(),
+                label: a.label("我的预设", "My preset").into(),
+                desc: a
+                    .label(
+                        "当前窗口保存的个人预设",
+                        "Personal preset saved for this window",
+                    )
+                    .into(),
+                active: active_slot == Some(Slot::Personal),
+                deletable: true,
+            });
+        }
         let active_name = items
             .iter()
             .find(|item| item.active)

@@ -234,8 +234,7 @@ impl Desktop {
         {
             return cols;
         }
-        let [left, right] = self.gallery.insets(window);
-        let stage_w = (f32::from(window.viewport_size().width) - left - right).max(CELL_W);
+        let stage_w = self.tools.room(window)[0].max(CELL_W);
         grid_columns(stage_w)
     }
 

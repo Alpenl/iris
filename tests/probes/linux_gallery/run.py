@@ -28,10 +28,11 @@ finally:
 IMAGE, ITEM, TOGGLE, LIST = 27, 32, 62, 98
 HORIZONTAL, PRESSED, SELECTABLE, SELECTED, VERTICAL = (1 << bit for bit in (14, 20, 22, 23, 29))
 READY = ax.ENABLED | ax.SENSITIVE | ax.SHOWING | ax.VISIBLE
-GALLERY = ("gallery", "左侧面板")
-MENU = ("gallery-more", "更多")
+SHOW = ("tools", "展开右栏")
+HIDE = ("tools", "收起右栏")
+MENU = ("gallery-more", "列表选项")
 SWITCH = ("gallery-filmstrip", "胶片条")
-GRIP = ("gallery-width", "图库宽度", ax.SLIDER)
+GRIP = ("tools-width", "内容栏宽度", ax.SLIDER)
 ZOOM = ("photo-in", "放大")
 OUT = ("photo-out", "缩小")
 FIT = ("photo-fit", "适应窗口")
@@ -206,11 +207,11 @@ class Gallery(ax.Probe):
 
     def sidebar(self):
         paused = self.pause()
-        self.grab(*GALLERY)
-        self.click(self.focused(*GALLERY))
+        self.grab(*SHOW)
+        self.click(self.focused(*SHOW))
         self.selected(1, 1)
         self.key("F6")
-        self.focused(*GALLERY)
+        self.focused(*HIDE)
         self.key("F6")
         self.selected(1, 1)
         self.key("Down")
@@ -254,27 +255,27 @@ class Gallery(ax.Probe):
     def switch(self):
         self.grab(*GRIP)
         grip = self.focused(*GRIP)
-        if (self.property(grip, "Value", "MinimumValue") != 216.
-                or self.property(grip, "Value", "MaximumValue") < 248.):
+        if (self.property(grip, "Value", "MinimumValue") != 320.
+                or self.property(grip, "Value", "MaximumValue") < 352.):
             raise RuntimeError("wrong gallery resize limits")
         self.guard(grip)
-        self.set_value(grip, 232)
-        self.wait("gallery width after SetValue", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
-        # The sidebar is on the left by default, so Right makes it wider.
+        self.set_value(grip, 336)
+        self.wait("gallery width after SetValue", lambda: self.property(grip, "Value", "CurrentValue") == 336.)
+        # The column stands at the right, so Left makes it wider.
+        self.key("Right")
+        self.wait("gallery width after Right", lambda: self.property(grip, "Value", "CurrentValue") == 320.)
         self.key("Left")
-        self.wait("gallery width after Left", lambda: self.property(grip, "Value", "CurrentValue") == 216.)
-        self.key("Right")
-        self.wait("gallery width after Right", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
-        self.key("Right")
-        self.wait("gallery width after second Right", lambda: self.property(grip, "Value", "CurrentValue") == 248.)
+        self.wait("gallery width after Left", lambda: self.property(grip, "Value", "CurrentValue") == 336.)
+        self.key("Left")
+        self.wait("gallery width after second Left", lambda: self.property(grip, "Value", "CurrentValue") == 352.)
         self.grab(*MENU)
         self.click(self.focused(*MENU))
         # A menu closes on Escape and gives the focus back to its button.
-        self.focused("gallery-open-file", "打开文件", dialog="更多")
+        self.focused("gallery-open-file", "打开文件", dialog="列表选项")
         self.key("Escape")
         self.click(self.focused(*MENU))
-        self.focused("gallery-open-file", "打开文件", dialog="更多")
-        self.click(self.control(*SWITCH, dialog="更多"))
+        self.focused("gallery-open-file", "打开文件", dialog="列表选项")
+        self.click(self.control(*SWITCH, dialog="列表选项"))
         self.strip = True
         self.selected(2, 2)
         return grip
@@ -320,21 +321,21 @@ class Gallery(ax.Probe):
         self.retired(old_zoom)
         self.special(*KEEP, TOGGLE, pressed=False)
         self.key("F6")
-        self.focused(*GALLERY)
+        self.focused(*SHOW)
         self.key("F6")
         self.selected(2, 2)
         self.key("End")
         end = self.selected(398, 2)
         self.key("Escape")
-        self.click(self.focused(*GALLERY))
+        self.click(self.focused(*SHOW))
         self.strip = False
         self.selected(398, 2)
         self.retired(end)
         restored = self.control(*GRIP)
-        if self.property(restored, "Value", "CurrentValue") != 248.:
+        if self.property(restored, "Value", "CurrentValue") != 352.:
             raise RuntimeError("sidebar width lost across filmstrip")
         self.key("Escape")
-        self.focused(*GALLERY)
+        self.focused(*SHOW)
         self.retired(restored)
         self.picture(2, None)
         self.shutdown()

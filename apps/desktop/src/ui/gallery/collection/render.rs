@@ -206,7 +206,6 @@ impl Collection {
                 self.scope.label(a)
             ),
             self.visible.len(),
-            t,
         )
         .aria_description(keys);
         if self.visible.is_empty() {
@@ -424,7 +423,7 @@ impl Collection {
             )
         };
         let footer =
-            subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
+            subview_footer_bar().children(self.buttons.iter().map(|&(action, ref focus)| {
                 let (id, caption, label) = self.labels(action, a);
                 let spoken = if action == LibraryAction::Filter {
                     format!("{label} · {caption}")

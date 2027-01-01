@@ -2,16 +2,18 @@
 //! the logical rectangle changes while panning, zooming or changing DPI.
 use super::{
     Desktop,
+    controls::dock_row_height,
     kit::{
         self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button, dock_sep,
         hstack, icons,
     },
+    titlebar::top_row_height,
 };
 use geometry::{Change, Geometry, View};
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
-    ScrollEvent, TouchPhase, Window, div, point, prelude::*, px,
+    ScrollEvent, TouchPhase, Window, div, prelude::*, px,
 };
 use iris_app::{Action, LoadId, QueueStep, VideoAction, shortcuts::Command};
 use iris_media::Frame;
@@ -126,20 +128,22 @@ impl Desktop {
     // The input bar, chrome visibility and a docked gallery may change without a
     // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
-        let full = window.viewport_size();
-        let metrics = self.appearance.metrics();
+        let room = self.tools.room(window);
         // Bars that lie on the picture take no room from it.
-        let (title, inputs, dock) = if self.chrome_over_picture(window) {
+        let (title, inputs, dock) = if self.chrome_over_picture() {
             (0., 0., 0.)
         } else {
-            (metrics.title, self.input_bar_height(), metrics.dock)
+            (
+                top_row_height(self.appearance.tokens()),
+                self.input_bar_height(),
+                self.dock_height(false, window),
+            )
         };
         Geometry::new(
-            coordinates(point(full.width, full.height)),
+            room.map(f64::from),
             self.photo.frame.as_ref()?.source,
             f64::from(window.scale_factor()),
             [title, inputs, dock].map(f64::from),
-            self.gallery.insets(window).map(f64::from),
         )
     }
 
@@ -252,7 +256,7 @@ impl Desktop {
                 }
             };
         let [w, h] = frame.source;
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let label = photo_aria_label(a, [w, h], self.details.embedded_sensor);
         let help =
@@ -345,22 +349,27 @@ impl Desktop {
             }))
             .child(pixels)
             .children(self.note_points(g, a));
-        {
-            use AccessibleAction::*;
-            for (action, available, pan) in [
-                (ScrollUp, y < px(0.), [0., 64.]),
-                (ScrollDown, y + height > stage_height, [0., -64.]),
-                (ScrollLeft, x < px(0.), [64., 0.]),
-                (ScrollRight, x + width > stage_width, [-64., 0.]),
-            ] {
-                if available {
-                    let weak = cx.weak_entity();
-                    area = area.on_a11y_action(action, move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.change_photo(id, Change::Pan(pan), window, cx)
-                        });
+        for (action, available, pan) in [
+            (AccessibleAction::ScrollUp, y < px(0.), [0., 64.]),
+            (
+                AccessibleAction::ScrollDown,
+                y + height > stage_height,
+                [0., -64.],
+            ),
+            (AccessibleAction::ScrollLeft, x < px(0.), [64., 0.]),
+            (
+                AccessibleAction::ScrollRight,
+                x + width > stage_width,
+                [-64., 0.],
+            ),
+        ] {
+            if available {
+                let weak = cx.weak_entity();
+                area = area.on_a11y_action(action, move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.change_photo(id, Change::Pan(pan), window, cx)
                     });
-                }
+                });
             }
         }
         stage
@@ -384,23 +393,22 @@ impl Desktop {
             return None;
         }
         let view = self.photo.view;
-        let l = |zh, en| a.label(zh, en);
         let entries = [
             (
                 "photo-zoom-fit",
-                l("适应窗口", "Fit to window"),
+                a.label("适应窗口", "Fit to window"),
                 view.fits(),
                 Change::Fit,
             ),
             (
                 "photo-zoom-actual",
-                l("1:1 原始大小", "1:1 Actual size"),
+                a.label("1:1 原始大小", "1:1 Actual size"),
                 view.actual(g),
                 Change::Actual(None),
             ),
             (
                 "photo-zoom-width",
-                l("适应宽度", "Fit width"),
+                a.label("适应宽度", "Fit width"),
                 view.fits_width(),
                 Change::Width,
             ),
@@ -438,12 +446,6 @@ impl Desktop {
                     .gap(px(2.))
                     .children(entries.into_iter().map(|(item_id, label, active, change)| {
                         let weak_ax = cx.weak_entity();
-                        let pick =
-                            move |view: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
-                                view.photo.zoom_menu = false;
-                                view.change_photo(id, change, w, cx);
-                                cx.notify();
-                            };
                         div()
                             .id(item_id)
                             .role(Role::MenuItem)
@@ -455,9 +457,17 @@ impl Desktop {
                             .cursor_pointer()
                             .bg(if active { t.selected } else { gpui::rgba(0) })
                             .hover(move |s| s.bg(t.hover))
-                            .on_click(cx.listener(move |view, _, w, cx| pick(view, w, cx)))
-                            .on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
-                                let _ = weak_ax.update(cx, |view, cx| pick(view, w, cx));
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.photo.zoom_menu = false;
+                                view.change_photo(id, change, window, cx);
+                                cx.notify();
+                            }))
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                let _ = weak_ax.update(cx, |view, cx| {
+                                    view.photo.zoom_menu = false;
+                                    view.change_photo(id, change, window, cx);
+                                    cx.notify();
+                                });
                             })
                             .flex()
                             .items_center()
@@ -475,32 +485,33 @@ impl Desktop {
 
     pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         use Change::*;
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let [left, right] = self.gallery.insets(window);
-        let width = f32::from(window.viewport_size().width) - left - right;
+        let width = self.tools.room(window)[0];
         let logical_w = width / t.ui_scale.max(1.);
         let compact = kit::compact(width, a);
         let tight = compact || logical_w < 840.;
         let ultra_tight = logical_w < 580.;
-        let (pad_x, gap_x, badge_pad) = if ultra_tight {
-            (4., 1., 5.)
-        } else if tight {
-            (6., 2., 6.)
-        } else {
-            (10., 4., 8.)
-        };
         let mut toolbar = div()
-            .h(t.dock_h)
+            .h(px(dock_row_height(t)))
             .w_full()
             .flex_none()
             .flex()
             .items_center()
-            .px(px(pad_x))
-            .gap(px(gap_x))
-            .bg(t.bg)
-            .border_t_1()
-            .border_color(t.line_strong)
+            .px(px(if ultra_tight {
+                4.
+            } else if tight {
+                6.
+            } else {
+                10.
+            }))
+            .gap(px(if ultra_tight {
+                1.
+            } else if tight {
+                2.
+            } else {
+                4.
+            }))
             .text_size(t.text_sm)
             .text_color(t.text);
         let Some(frame) = &self.photo.frame else {
@@ -517,7 +528,11 @@ impl Desktop {
         // matching main's photo dock layout (`photos-zh.webp`).
         let queue_total = self.player.queue_order().len();
         let mut has_left_counter = false;
-        if queue_total > 1
+        // The strip shows the place among the files and goes to any of them.
+        let strip = self.filmstrip_open();
+        let inline = strip && self.strip_inline(window);
+        if !strip
+            && queue_total > 1
             && let Some(row) = self.player.queue_row()
             && let Some(pos) = self.player.queue_order().position(|entry| entry == row)
         {
@@ -551,14 +566,18 @@ impl Desktop {
                     .aria_label(aria)
                     .flex_none()
                     .h(t.control_h_sm)
-                    .px(px(badge_pad))
+                    .px(px(if ultra_tight {
+                        5.
+                    } else if tight {
+                        6.
+                    } else {
+                        8.
+                    }))
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .rounded(t.r_sm)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.line_strong)
+                    .bg(t.hover)
                     .font_family(t.font_mono)
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
@@ -570,113 +589,134 @@ impl Desktop {
                     }),
             );
         }
-        toolbar = toolbar.child(div().flex_1().min_w_0());
+        if !inline {
+            toolbar = toolbar.child(div().flex_1().min_w_0());
+        }
 
         // Right cluster (exact Tab order `buttons[0..6]` preserved):
         // [ − | scale% | + ] | [ Fit | 1:1 | Width | Keep view ] | (animation + fullscreen in controls.rs)
-        let keep_glyph = if view.keeping() {
-            Glyph::PinFill
-        } else {
-            Glyph::Pin
-        };
         let buttons = [
-            ("photo-out", None, Some(Glyph::Minus), Zoom(-0.25, None)),
-            ("photo-in", None, Some(Glyph::Plus), Zoom(0.25, None)),
+            (
+                "photo-out",
+                None,
+                Some(Glyph::Minus),
+                a.label("缩小", "Zoom out"),
+                Some(Command::ZoomOut),
+                Zoom(-0.25, None),
+            ),
+            (
+                "photo-in",
+                None,
+                Some(Glyph::Plus),
+                a.label("放大", "Zoom in"),
+                Some(Command::ZoomIn),
+                Zoom(0.25, None),
+            ),
             (
                 "photo-fit",
                 Some(a.label("适窗", "Fit")),
                 Some(Glyph::Fit),
+                a.label("适应窗口", "Fit to window"),
+                Some(Command::FitImage),
                 Fit,
             ),
-            ("photo-actual", Some("1:1"), None, Actual(None)),
+            (
+                "photo-actual",
+                Some("1:1"),
+                None,
+                a.label("切换实际大小", "Toggle actual size"),
+                Some(Command::ToggleImageSize),
+                Actual(None),
+            ),
             (
                 "photo-width",
                 Some(a.label("适宽", "Width")),
                 Some(Glyph::Expand),
+                a.label("适应宽度，从顶部阅读", "Fit width from top"),
+                None,
                 Width,
             ),
             (
                 "photo-keep",
                 Some(a.label("保持视图", "Keep view")),
-                Some(keep_glyph),
+                Some(if view.keeping() {
+                    Glyph::PinFill
+                } else {
+                    Glyph::Pin
+                }),
+                a.label("翻页保持缩放和位置", "Keep zoom and pan across photos"),
+                Some(Command::PhotoKeepView),
                 Keep,
             ),
         ];
         let scale_min_w = (f32::from(t.text_sm) * 4.0 + 4.).ceil().max(46.);
-        for ((name, caption, glyph, change), focus) in buttons.into_iter().zip(&frame.buttons[..6])
+        for ((name, caption, glyph, label, command, change), focus) in
+            buttons.into_iter().zip(&frame.buttons[..6])
         {
-            let (label, command, selected) = match change {
-                Zoom(s, _) if s < 0. => (a.label("缩小", "Zoom out"), Some(Command::ZoomOut), None),
-                Zoom(..) => (a.label("放大", "Zoom in"), Some(Command::ZoomIn), None),
-                Fit => (
-                    a.label("适应窗口", "Fit to window"),
-                    Some(Command::FitImage),
-                    Some(view.fits()),
-                ),
-                Actual(_) => (
-                    a.label("切换实际大小", "Toggle actual size"),
-                    Some(Command::ToggleImageSize),
-                    Some(is_actual),
-                ),
-                Width => (
-                    a.label("适应宽度，从顶部阅读", "Fit width from top"),
-                    None,
-                    Some(view.fits_width()),
-                ),
-                Keep => (
-                    a.label("翻页保持缩放和位置", "Keep zoom and pan across photos"),
-                    Some(Command::PhotoKeepView),
-                    Some(view.keeping()),
-                ),
-                _ => unreachable!(),
-            };
             if matches!(change, Fit) {
                 toolbar = toolbar.child(dock_sep(t));
             }
+            if inline && matches!(change, Keep) {
+                toolbar = toolbar.child(div().flex_1().min_w_0());
+            }
+            let selected = match change {
+                Fit => Some(view.fits()),
+                Actual(_) => Some(is_actual),
+                Width => Some(view.fits_width()),
+                Keep => Some(view.keeping()),
+                _ => None,
+            };
             let is_selected = selected.unwrap_or(false);
             let enabled = !matches!(change, Zoom(step, _) if !view.can_zoom(g, step > 0.));
-            let limit_msg = a.label("已达到缩放边界", "Zoom limit reached");
-            let tip_text = if enabled { label } else { limit_msg };
+            let tip_text = if enabled {
+                label
+            } else {
+                a.label("已达到缩放边界", "Zoom limit reached")
+            };
             let base = command_button(name, label, focus, cx, move |view, window, cx| {
                 view.change_photo(id, change, window, cx);
             })
-            .when_some(command.filter(|_| enabled), |v, cmd| {
-                self.with_shortcut_hint(v, cmd)
+            .when_some(command.filter(|_| enabled), |v, command| {
+                self.with_shortcut_hint(v, command)
             })
             .when_some(selected, |v, on| v.aria_toggled(on.into()))
             .when(!enabled, |v| {
-                v.aria_description(limit_msg)
+                v.aria_description(a.label("已达到缩放边界", "Zoom limit reached"))
                     .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
             .tooltip(kit::tooltip_view(t, tip_text, None));
 
             let button = match (glyph, caption) {
-                (Some(g), None) => kit::style_icon_button(base, g, false, is_selected, !enabled, t)
-                    .h(t.icon_hit)
-                    .min_w(t.icon_hit),
-                (None, Some(cap)) => kit::style_mono_button(base, is_selected, !enabled, t)
+                (Some(glyph), None) => {
+                    kit::style_icon_button(base, glyph, false, is_selected, !enabled, t)
+                        .h(t.icon_hit)
+                        .min_w(t.icon_hit)
+                }
+                (None, Some(caption)) => kit::style_mono_button(base, false, !enabled, t)
+                    .when(is_selected, |el| el.text_color(t.text))
                     .h(t.icon_hit)
                     .px(px(6.))
-                    .child(cap),
-                (Some(g), Some(cap)) => {
+                    .child(caption),
+                (Some(glyph), Some(caption)) => {
                     let fg = if is_selected { t.text } else { t.text_dim };
                     let glyph_el = if is_selected || !enabled {
-                        icons::render(g, IconSize::Sm, fg, t)
+                        icons::render(glyph, IconSize::Sm, fg, t)
                     } else {
-                        kit::icon_on_ghost(g, IconSize::Sm, fg, t)
+                        kit::icon_on_ghost(glyph, IconSize::Sm, fg, t)
                     };
-                    let style = ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm)
-                        .selected(is_selected)
-                        .disabled(!enabled);
-                    let styled = kit::style_button(base, style, t)
-                        .h(t.icon_hit)
-                        .px(px(if tight { 5. } else { 7. }))
-                        .gap(px(4.))
-                        .child(glyph_el);
-                    if tight {
+                    let styled = kit::style_button(
+                        base,
+                        ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Sm).disabled(!enabled),
+                        t,
+                    )
+                    .h(t.icon_hit)
+                    .px(px(if tight { 5. } else { 7. }))
+                    .gap(px(4.))
+                    .child(glyph_el);
+                    if tight || strip {
                         styled.min_w(t.icon_hit)
                     } else {
-                        styled.child(cap)
+                        styled.child(caption)
                     }
                 }
                 (None, None) => base,
@@ -684,8 +724,8 @@ impl Desktop {
             toolbar = toolbar.child(button);
             if matches!(change, Zoom(step, _) if step < 0.) {
                 let zoom = view.layout(g).zoom_label();
+                let scale_label = zoom_status_label(a, &zoom);
                 let weak = cx.weak_entity();
-                let menu_open = self.photo.zoom_menu;
                 // Keep Role::Status so Linux AT-SPI and Windows UIA status probes
                 // continue matching `photo-scale` while allowing click to open
                 // the zoom presets popover.
@@ -694,8 +734,8 @@ impl Desktop {
                     .track_focus(&frame.buttons[6])
                     .accessibility_id("photo-scale")
                     .role(Role::Status)
-                    .aria_label(zoom_status_label(a, &zoom))
-                    .aria_expanded(menu_open)
+                    .aria_label(scale_label)
+                    .aria_expanded(self.photo.zoom_menu)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.photo.zoom_menu = !view.photo.zoom_menu;
                         cx.notify();
@@ -715,11 +755,19 @@ impl Desktop {
                     .justify_center()
                     .rounded(t.r_sm)
                     .cursor_pointer()
-                    .bg(if menu_open { t.selected } else { gpui::rgba(0) })
+                    .bg(if self.photo.zoom_menu {
+                        t.selected
+                    } else {
+                        gpui::rgba(0)
+                    })
                     .hover(move |s| s.bg(t.hover))
                     .font_family(t.font_mono)
                     .text_size(t.text_sm)
-                    .text_color(if menu_open { t.accent } else { t.text_muted })
+                    .text_color(if self.photo.zoom_menu {
+                        t.accent
+                    } else {
+                        t.text_muted
+                    })
                     .whitespace_nowrap()
                     .on_mouse_down(
                         MouseButton::Right,
@@ -741,37 +789,36 @@ impl Desktop {
                 toolbar = toolbar.child(scale_btn);
             }
         }
-        let icon_dock = |btn: gpui::Stateful<Div>, glyph: Glyph, active: bool| {
-            kit::style_icon_button(btn, glyph, false, active, false, t)
-                .h(t.icon_hit)
-                .min_w(t.icon_hit)
-        };
-        let add_transform = |btn_id, glyph, label, cmd, action, focus| {
-            let btn = command_button(btn_id, label, focus, cx, move |view, _, cx| {
-                if view.photo_current(id) {
-                    view.perform(Action::Video(action), cx);
-                }
-            })
-            .tooltip(kit::tooltip_view(t, label, self.key_hint(cmd)));
-            icon_dock(btn, glyph, false)
-        };
-        toolbar = toolbar
-            .child(add_transform(
+        for (btn_id, glyph, label, cmd, action, focus) in [
+            (
                 "photo-rotate-cw",
                 Glyph::Rotate,
                 a.label("顺时针旋转 90°", "Rotate 90° CW"),
                 Command::RotateCw,
                 VideoAction::RotateClockwise,
                 &frame.buttons[7],
-            ))
-            .child(add_transform(
+            ),
+            (
                 "photo-flip-h",
                 Glyph::FlipH,
                 a.label("水平镜像翻转", "Flip horizontally"),
                 Command::ToggleHflip,
                 VideoAction::FlipHorizontal,
                 &frame.buttons[8],
-            ));
+            ),
+        ] {
+            let btn = command_button(btn_id, label, focus, cx, move |view, _, cx| {
+                if view.photo_current(id) {
+                    view.perform(Action::Video(action), cx);
+                }
+            })
+            .tooltip(kit::tooltip_view(t, label, self.key_hint(cmd)));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, glyph, false, false, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
+        }
         if self.slideshow_available() {
             let active = self.gallery.slideshow_active();
             let (label, glyph) = if active {
@@ -784,17 +831,21 @@ impl Desktop {
                 label,
                 &frame.buttons[9],
                 cx,
-                |v, w, cx| {
-                    if v.gallery.slideshow_active() {
-                        v.stop_slideshow(w, cx);
+                move |view, window, cx| {
+                    if view.gallery.slideshow_active() {
+                        view.stop_slideshow(window, cx);
                     } else {
-                        v.slideshow_command(false, w, cx);
+                        view.slideshow_command(false, window, cx);
                     }
                 },
             )
             .aria_toggled(active.into())
             .tooltip(kit::tooltip_view(t, label, None));
-            toolbar = toolbar.child(icon_dock(btn, glyph, active));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, glyph, false, active, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
         }
         if self.filmstrip_available() {
             let grid_on = self.photo_grid_open();
@@ -804,38 +855,24 @@ impl Desktop {
                 a.label("照片网格", "Photo grid")
             };
             let grid_ink = if grid_on { t.accent } else { t.text_dim };
-            let dot = || div().size(px(5.)).bg(grid_ink);
             let grid_icon = div()
                 .size(px(12.))
                 .flex()
                 .flex_col()
                 .justify_between()
-                .children([0, 1].map(|_| div().flex().justify_between().child(dot()).child(dot())));
-            let strip_on = self.filmstrip_open();
-            let strip_label = if strip_on {
-                a.label("隐藏缩略图条", "Hide filmstrip")
-            } else {
-                a.label("显示缩略图条", "Show filmstrip")
-            };
-            let strip_btn = command_button(
-                "photo-filmstrip-toggle",
-                strip_label,
-                &frame.buttons[11],
-                cx,
-                Self::toggle_filmstrip,
-            )
-            .aria_toggled(strip_on.into())
-            .tooltip(kit::tooltip_view(
-                t,
-                strip_label,
-                self.key_hint(Command::ToggleFilmstrip),
-            ));
+                .children([0, 1].map(|_| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().size(px(5.)).bg(grid_ink))
+                        .child(div().size(px(5.)).bg(grid_ink))
+                }));
             let grid_btn = command_button(
                 "photo-grid-toggle",
                 grid_label,
                 &frame.buttons[10],
                 cx,
-                Self::toggle_photo_grid,
+                |view, window, cx| view.toggle_photo_grid(window, cx),
             )
             .aria_toggled(grid_on.into())
             .flex_none()
@@ -850,10 +887,32 @@ impl Desktop {
             .hover(move |s| s.bg(t.hover))
             .tooltip(kit::tooltip_view(t, grid_label, None))
             .child(grid_icon);
-            toolbar =
-                toolbar
-                    .child(grid_btn)
-                    .child(icon_dock(strip_btn, Glyph::Filmstrip, strip_on));
+            toolbar = toolbar.child(grid_btn);
+
+            let strip_on = self.filmstrip_open();
+            let label = if strip_on {
+                a.label("隐藏缩略图条", "Hide filmstrip")
+            } else {
+                a.label("显示缩略图条", "Show filmstrip")
+            };
+            let btn = command_button(
+                "photo-filmstrip-toggle",
+                label,
+                &frame.buttons[11],
+                cx,
+                |view, window, cx| view.toggle_filmstrip(window, cx),
+            )
+            .aria_toggled(strip_on.into())
+            .tooltip(kit::tooltip_view(
+                t,
+                label,
+                self.key_hint(Command::ToggleFilmstrip),
+            ));
+            toolbar = toolbar.child(
+                kit::style_icon_button(btn, Glyph::Filmstrip, false, false, false, t)
+                    .h(t.icon_hit)
+                    .min_w(t.icon_hit),
+            );
         }
         toolbar.child(dock_sep(t))
     }
@@ -864,20 +923,25 @@ fn photo_aria_label(
     [w, h]: [u32; 2],
     sensor: Option<(u32, u32)>,
 ) -> String {
-    let unit = a.label("像素", "px");
-    let sep = a.label("，", ", ");
-    match sensor {
-        Some((sw, sh)) => format!(
-            "{}{sep}{w} × {h} {unit}{sep}{} {sw} × {sh} {unit}",
-            a.label("DNG 内嵌预览", "DNG embedded preview"),
-            a.label("传感器", "sensor"),
-        ),
-        None => format!("{}{sep}{w} × {h} {unit}", a.label("图片", "Image")),
+    if let Some((sensor_w, sensor_h)) = sensor {
+        if a.english() {
+            format!("DNG embedded preview, {w} × {h} px, sensor {sensor_w} × {sensor_h} px")
+        } else {
+            format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
+        }
+    } else if a.english() {
+        format!("Image, {w} × {h} px")
+    } else {
+        format!("图片，{w} × {h} 像素")
     }
 }
 
 fn zoom_status_label(a: super::kit::Appearance, zoom: &str) -> String {
-    format!("{} {zoom}", a.label("缩放比例", "Zoom"))
+    if a.english() {
+        format!("Zoom {zoom}")
+    } else {
+        format!("缩放比例 {zoom}")
+    }
 }
 
 fn pinch_zoom_stops(delta: f32) -> f64 {
@@ -888,14 +952,17 @@ fn pinch_zoom_stops(delta: f32) -> f64 {
 }
 
 fn embedded_preview_labels(a: super::kit::Appearance, [w, h]: [u32; 2]) -> (String, String) {
-    let unit = a.label("像素", "px");
-    (
-        format!(
-            "{} {w} × {h} {unit}",
-            a.label("DNG 内嵌预览", "DNG embedded preview")
-        ),
-        format!("{} {w} × {h}", a.label("内嵌预览", "Embedded preview")),
-    )
+    if a.english() {
+        (
+            format!("DNG embedded preview {w} × {h} px"),
+            format!("Embedded preview {w} × {h}"),
+        )
+    } else {
+        (
+            format!("DNG 内嵌预览 {w} × {h} 像素"),
+            format!("内嵌预览 {w} × {h}"),
+        )
+    }
 }
 
 #[cfg(test)]

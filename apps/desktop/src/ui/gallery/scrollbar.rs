@@ -61,15 +61,13 @@ impl UniformListDecoration for Scrollbar {
                     if !view.gallery_live(&mount) {
                         return;
                     }
-                    let Some(panel) = &mut view.gallery.panel else {
+                    let Some(panel) = &view.gallery.panel else {
                         return;
                     };
                     crate::ui::window_drag::keep_press();
-                    panel.preview = false;
                     window.focus(&panel.list, cx);
                     let pointer = f32::from(event.position.y);
                     let drag = thumb.grab(origin, pointer);
-                    view.gallery.width.cancel();
                     view.gallery.scroll_drag = Some(drag);
                     view.gallery.seek(drag.top(pointer));
                     cx.stop_propagation();
@@ -119,5 +117,55 @@ impl UniformListDecoration for Scrollbar {
             .h(bounds.size.height)
             .child(track)
             .into_any_element()
+    }
+}
+
+impl Desktop {
+    /// Keep tracking after a fast pointer leaves the thumb.
+    pub(in crate::ui) fn gallery_drag_layer(&self, cx: &Context<Self>) -> Option<Div> {
+        self.gallery.scroll_drag?;
+        let mount = self.gallery.mount.clone();
+        let released = mount.clone();
+        let outside = mount.clone();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor(CursorStyle::ClosedHand)
+                .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                    if !view.gallery.mount.same(&mount) {
+                        return;
+                    }
+                    if !event.dragging() || !view.gallery_enabled() {
+                        view.gallery.cancel_drag(cx);
+                    } else if let Some(drag) = view.gallery.scroll_drag {
+                        view.gallery.seek(drag.top(event.position.y.into()));
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseUpEvent, _, cx| {
+                        if !view.gallery.mount.same(&released) {
+                            return;
+                        }
+                        if !view.gallery_enabled() {
+                            view.gallery.cancel_drag(cx);
+                        } else if let Some(drag) = view.gallery.scroll_drag.take() {
+                            view.gallery.seek(drag.top(event.position.y.into()));
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |view, _: &MouseUpEvent, _, cx| {
+                        if view.gallery.mount.same(&outside) {
+                            view.gallery.cancel_drag(cx);
+                        }
+                    }),
+                ),
+        )
     }
 }

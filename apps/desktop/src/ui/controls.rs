@@ -15,14 +15,19 @@ use super::{Desktop, kit};
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Orientation, Pixels, Role, ScrollDelta, ScrollEvent, TouchPhase, Window, div, prelude::*, px,
-    rgba,
+    Orientation, Pixels, Role, ScrollDelta, ScrollEvent, TouchPhase, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, rgba,
 };
 use iris_app::{Action, LoadId, Phase, PlaybackMode, QueueStep, shortcuts::Focus};
-use kit::{Glyph, IconSize};
+use kit::{Glyph, IconSize, tokens::with_alpha};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-const FLOATING_DOCK_MAX_W: f32 = 760.;
+/// Space between the last row of controls and the end of the picture.
+pub(in crate::ui) const DOCK_END: f32 = 12.;
+/// The fade that keeps the controls readable on a bright picture.
+const DOCK_FADE: f32 = 56.;
+/// Margin of the timeline.
+const TIMELINE_PAD: f32 = 20.;
 const DOCK_MENU_W: f32 = 260.;
 const VOLUME_BARS: usize = 10;
 const VOLUME_BAR_SLOT: f32 = 6.;
@@ -67,19 +72,14 @@ impl Slider {
     }
 }
 
-/// Outer padding of the button row.
+/// Outer padding of the button row. The icons then line up with the timeline.
 const fn dock_row_pad_x(compact: bool) -> f32 {
-    if compact { 4. } else { 8. }
+    if compact { 6. } else { 11. }
 }
 
-/// The empty margin between a dock button's edge and its icon. The times above
-/// line up with the icons, not with the invisible button frames.
-fn dock_ink(t: kit::ThemeTokens) -> f32 {
-    f32::from((t.control_h_md - t.icon_md) / 2. + t.icon_md / 8.)
+pub(in crate::ui) fn dock_row_height(t: kit::ThemeTokens) -> f32 {
+    (40. * t.ui_scale).round().max(40.)
 }
-
-/// Text inset of the clickable elapsed time: 2px padding and a 1px focus border.
-const CLOCK_INSET: f32 = 3.;
 
 const TOOLBAR_BASELINE_BUTTONS: usize = 4;
 const MAX_VISIBLE_STATUS_BADGES: usize = 2;
@@ -125,8 +125,6 @@ struct DockVisibility {
     audio: bool,
     audio_lang: bool,
     subtitles: bool,
-    favorite: bool,
-    info: bool,
     toolbar_inline: usize,
     status_inline: usize,
 }
@@ -174,8 +172,6 @@ impl DockVisibility {
             audio: base >= 540. || effective >= 620.,
             audio_lang: base >= 660.,
             subtitles: base >= 460. || effective >= 540.,
-            favorite: base >= 520.,
-            info: base >= 560.,
             toolbar_inline,
             status_inline,
         }
@@ -250,10 +246,12 @@ fn volume_wheel_step(event: &ScrollEvent) -> Option<bool> {
 fn live_clock(a: super::kit::Appearance, elapsed: &str) -> gpui::Stateful<gpui::Div> {
     let t = a.tokens();
     let caption = format!("{}  {elapsed}", a.label("直播", "Live"));
-    kit::hstack(5.)
+    div()
         .id("live-elapsed")
         .accessibility_id("live-elapsed")
         .role(Role::Label)
+        // AccessKit maps Role::Label's platform name (UIA Name, AT-SPI name,
+        // macOS AXValue) from `value`, ignoring `label`.
         .aria_value(caption.clone())
         .flex_none()
         .h(px(18.))
@@ -262,6 +260,9 @@ fn live_clock(a: super::kit::Appearance, elapsed: &str) -> gpui::Stateful<gpui::
         .bg(t.accent_tint)
         .border_1()
         .border_color(t.accent)
+        .flex()
+        .items_center()
+        .gap(px(5.))
         .font_family(a.mono())
         .text_size(t.text_xs)
         .text_color(t.accent)
@@ -277,11 +278,16 @@ fn live_clock(a: super::kit::Appearance, elapsed: &str) -> gpui::Stateful<gpui::
 }
 
 pub(super) fn time_label(time: Duration) -> String {
-    let s = time.as_secs();
-    if s < 3600 {
-        format!("{:02}:{:02}", s / 60, s % 60)
+    let seconds = time.as_secs();
+    if seconds < 3600 {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
     } else {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
     }
 }
 
@@ -290,31 +296,31 @@ pub(in crate::ui) fn time_label_ms(time: Duration) -> String {
 }
 
 pub(super) fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
-    let (w, off) = (
-        f32::from(bounds.size.width),
-        f32::from(position - bounds.origin.x),
-    );
-    (w.is_finite() && w > 0. && off.is_finite()).then(|| (off / w).clamp(0., 1.))
+    let width = f32::from(bounds.size.width);
+    let offset = f32::from(position - bounds.origin.x);
+    (width.is_finite() && width > 0. && offset.is_finite()).then(|| (offset / width).clamp(0., 1.))
 }
 
+/// One decimal is enough unless the rate was tuned more finely.
 pub(super) fn rate_label(percent: u16) -> String {
-    let r = f64::from(percent) / 100.;
     if percent.is_multiple_of(10) {
-        format!("{r:.1}×")
+        format!("{:.1}×", f64::from(percent) / 100.)
     } else {
-        format!("{r:.2}×")
+        format!("{:.2}×", f64::from(percent) / 100.)
     }
 }
 
+/// Hundredths are enough unless the offset was tuned more finely.
 pub(super) fn delay_label(ms: i32) -> String {
-    let s = f64::from(ms) / 1000.;
+    let seconds = f64::from(ms) / 1000.;
     match ms {
         0 => "0.00s".into(),
-        _ if ms % 10 == 0 => format!("{s:+.2}s"),
-        _ => format!("{s:+.3}s"),
+        _ if ms % 10 == 0 => format!("{seconds:+.2}s"),
+        _ => format!("{seconds:+.3}s"),
     }
 }
 
+/// Bars that are lit. Any audible level lights at least one.
 fn lit_volume_bars(volume: u8, muted: bool, limit: u8) -> usize {
     if muted {
         return 0;
@@ -323,48 +329,33 @@ fn lit_volume_bars(volume: u8, muted: bool, limit: u8) -> usize {
     ((lit - 1e-4).ceil().max(0.) as usize).min(VOLUME_BARS)
 }
 
+/// Even bars, brighter under the pointer. The last three mark the boost range.
 fn volume_bars(volume: u8, muted: bool, limit: u8, t: kit::ThemeTokens) -> gpui::Div {
-    let (lit, boost_from) = (
-        lit_volume_bars(volume, muted, limit),
-        if limit > 100 { 7 } else { VOLUME_BARS },
-    );
-    kit::hstack(0.).children((0..VOLUME_BARS).map(move |i| {
-        let bar = match (i < lit, i >= boost_from) {
-            (true, true) => div().bg(t.accent),
-            (true, false) => div()
-                .bg(t.text_dim)
-                .group_hover("dock-volume", move |s| s.bg(t.text)),
-            (false, true) => div().bg(kit::tokens::with_alpha(t.accent, 0.30)),
-            (false, false) => div().bg(t.line_strong),
-        };
-        div()
-            .w(px(VOLUME_BAR_SLOT))
-            .flex_none()
-            .child(bar.w(px(4.)).h(px(10.)).rounded(px(1.)))
-    }))
+    let lit = lit_volume_bars(volume, muted, limit);
+    let boost_from = if limit > 100 { 7 } else { VOLUME_BARS };
+    div()
+        .flex()
+        .items_center()
+        .children((0..VOLUME_BARS).map(move |i| {
+            let boost = i >= boost_from;
+            div().w(px(VOLUME_BAR_SLOT)).flex_none().child(
+                div()
+                    .w(px(4.))
+                    .h(px(10.))
+                    .rounded(px(1.))
+                    .map(|bar| match (i < lit, boost) {
+                        (true, true) => bar.bg(t.accent),
+                        (true, false) => bar
+                            .bg(t.text_dim)
+                            .group_hover("dock-volume", move |s| s.bg(t.text)),
+                        (false, true) => bar.bg(kit::tokens::with_alpha(t.accent, 0.30)),
+                        (false, false) => bar.bg(t.line_strong),
+                    }),
+            )
+        }))
 }
 
 impl Desktop {
-    fn bind_right_reset_volume(
-        &self,
-        el: gpui::Stateful<gpui::Div>,
-        owner: Option<LoadId>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        el.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |view, _, _, cx| {
-                if !view.modal_open()
-                    && !view.choosing
-                    && owner.is_some_and(|id| view.player.is_current(id))
-                {
-                    view.perform(Action::Volume(100), cx);
-                }
-                cx.stop_propagation();
-            }),
-        )
-    }
-
     pub(in crate::ui) fn dock_menu_step(
         &mut self,
         rows: &[&gpui::FocusHandle],
@@ -389,11 +380,7 @@ impl Desktop {
     }
 
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hidden_bars(window).dock
-            || self.modal_open()
-            || self.choosing
-            || self.player.phase() == Phase::Closed
-        {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         self.gallery.cancel_drag(cx);
@@ -411,7 +398,7 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let state = self.player.state();
         let silent = state.silent();
@@ -424,46 +411,54 @@ impl Desktop {
                 };
                 ("photo-animation", label, glyph, &self.toggle_focus)
             }
-            Button::Toggle => {
-                let (label, glyph) = match self.player.phase() {
-                    Phase::Playing => (a.label("暂停", "Pause"), Glyph::Pause),
-                    Phase::Ended => (a.label("重新播放", "Replay"), Glyph::Play),
-                    _ => (a.label("播放", "Play"), Glyph::Play),
-                };
-                ("transport", label, glyph, &self.toggle_focus)
-            }
+            Button::Toggle => match self.player.phase() {
+                Phase::Playing => (
+                    "transport",
+                    a.label("暂停", "Pause"),
+                    Glyph::Pause,
+                    &self.toggle_focus,
+                ),
+                Phase::Ended => (
+                    "transport",
+                    a.label("重新播放", "Replay"),
+                    Glyph::Play,
+                    &self.toggle_focus,
+                ),
+                _ => (
+                    "transport",
+                    a.label("播放", "Play"),
+                    Glyph::Play,
+                    &self.toggle_focus,
+                ),
+            },
             Button::Audio => (
                 "audio-settings",
                 a.label("音轨与音画同步", "Audio tracks and sync"),
                 Glyph::Audio,
                 &self.audio_controls.settings,
             ),
+            Button::Mute if silent => (
+                "mute",
+                a.label("取消静音", "Unmute"),
+                Glyph::VolumeMute,
+                &self.audio_controls.mute,
+            ),
             Button::Mute => (
                 "mute",
-                if silent {
-                    a.label("取消静音", "Unmute")
-                } else {
-                    a.label("静音", "Mute")
-                },
-                if silent {
-                    Glyph::VolumeMute
-                } else {
-                    Glyph::Volume
-                },
+                a.label("静音", "Mute"),
+                Glyph::Volume,
                 &self.audio_controls.mute,
+            ),
+            Button::Screen if window.is_fullscreen() => (
+                "screen",
+                a.label("退出全屏", "Exit fullscreen"),
+                Glyph::FullscreenExit,
+                &self.screen_focus,
             ),
             Button::Screen => (
                 "screen",
-                if window.is_fullscreen() {
-                    a.label("退出全屏", "Exit fullscreen")
-                } else {
-                    a.label("全屏", "Fullscreen")
-                },
-                if window.is_fullscreen() {
-                    Glyph::FullscreenExit
-                } else {
-                    Glyph::Fullscreen
-                },
+                a.label("全屏", "Fullscreen"),
+                Glyph::Fullscreen,
                 &self.screen_focus,
             ),
         };
@@ -521,12 +516,20 @@ impl Desktop {
                 } else {
                     a.label("静音 · 右键恢复 100%", "Mute · right-click for 100%")
                 };
-                self.bind_right_reset_volume(
-                    kit::style_icon_button(button_el, glyph, false, false, false, t)
-                        .tooltip(kit::tooltip_view(t, tip_text, None)),
-                    owner,
-                    cx,
-                )
+                kit::style_icon_button(button_el, glyph, false, false, false, t)
+                    .tooltip(kit::tooltip_view(t, tip_text, None))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, _, _, cx| {
+                            if !view.modal_open()
+                                && !view.choosing
+                                && owner.is_some_and(|id| view.player.is_current(id))
+                            {
+                                view.perform(Action::Volume(100), cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
             }
             Button::Screen => kit::style_icon_button(button_el, glyph, false, false, false, t)
                 .tooltip(kit::tooltip_view(t, label, None))
@@ -559,19 +562,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hidden_bars(window).dock
-            || self.modal_open()
-            || self.choosing
-            || !self.player.is_current(owner)
-        {
+        if self.modal_open() || self.choosing || !self.player.is_current(owner) {
             return;
         }
         self.step_queue_action(step, window, cx);
-    }
-
-    /// The dock lies on the picture. Only the floating style is a narrow card.
-    pub(super) fn dock_floats(&self, window: &Window) -> bool {
-        window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
     fn dock_visibility_for(
@@ -580,17 +574,9 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> DockVisibility {
-        let [left, right] = self.gallery.insets(window);
-        let [over_left, over_right] = self.gallery.dock_sides(window);
-        let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
-        let width = if self.dock_floating {
-            width.min(FLOATING_DOCK_MAX_W)
-        } else {
-            width
-        };
         DockVisibility::for_width_with_occupancy(
-            width,
-            self.workspace_appearance(cx).tokens().ui_scale,
+            self.tools.room(window)[0],
+            self.stage_appearance(cx).tokens().ui_scale,
             self.player.state().still_image,
             occupancy,
         )
@@ -607,58 +593,39 @@ impl Desktop {
         self.dock_visibility_for(occupancy, window, cx)
     }
 
-    fn dock_icon_action(
-        &self,
-        (id, label, glyph): (&'static str, &'static str, Glyph),
-        (active, enabled, disabled_reason): (bool, bool, Option<&'static str>),
-        focus: &gpui::FocusHandle,
-        t: kit::ThemeTokens,
-        cx: &Context<Self>,
-        invoke: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        let base = if enabled {
-            command_button(id, label, focus, cx, invoke).tooltip(kit::tooltip_view(t, label, None))
-        } else {
-            let tip = disabled_reason.unwrap_or(label);
-            div()
-                .id(focus)
-                .accessibility_id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .when_some(disabled_reason, |el, r| el.aria_description(r))
-                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                .tooltip(kit::tooltip_view(t, tip, None))
-        };
-        kit::style_icon_button(base, glyph, active, false, !enabled, t)
-    }
-
     pub(super) fn step_dock_button(
         &self,
         step: QueueStep,
         focus: &gpui::FocusHandle,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let owner = self.media.as_ref().map(|media| media.id());
         let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
-        let spec = match step {
+        let (id, label, glyph) = match step {
             QueueStep::Previous => ("dock-prev", a.label("上一个", "Previous"), Glyph::Prev),
             QueueStep::Next => ("dock-next", a.label("下一个", "Next"), Glyph::Next),
         };
-        let reason = (!can_step).then(|| a.label("当前列表仅有一项", "Only one item in list"));
-        self.dock_icon_action(
-            spec,
-            (false, can_step, reason),
-            focus,
-            t,
-            cx,
-            move |view, window, cx| {
+        let reason = a.label("当前列表仅有一项", "Only one item in list");
+        let base = if can_step {
+            command_button(id, label, focus, cx, move |view, window, cx| {
                 if let Some(owner) = owner {
                     view.step_dock_queue(owner, step, window, cx);
                 }
-            },
-        )
+            })
+            .tooltip(kit::tooltip_view(t, label, None))
+        } else {
+            div()
+                .id(focus)
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_description(reason)
+                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                .tooltip(kit::tooltip_view(t, reason, None))
+        };
+        kit::style_icon_button(base, glyph, false, false, !can_step, t)
     }
 
     fn adjust(&mut self, slider: Slider, increase: bool, cx: &mut Context<Self>) {
@@ -670,7 +637,7 @@ impl Desktop {
     }
 
     fn slider(&self, slider: Slider, shown: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let state = self.player.state();
         let duration = state.duration.unwrap_or_default();
@@ -806,52 +773,56 @@ impl Desktop {
                 };
                 let down_bounds = bounds.clone();
                 let drag_bounds = bounds.clone();
-                self.bind_right_reset_volume(
-                    element
-                        .tooltip(kit::tooltip_view(t, vol_tip, None))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                                crate::ui::window_drag::keep_press();
-                                if available(view)
-                                    && let Some(progress) =
-                                        fraction(event.position.x, down_bounds.get())
-                                {
-                                    window.focus(&focus, cx);
-                                    view.perform(
-                                        Action::Volume(audio::volume_at(progress, volume_limit)),
-                                        cx,
-                                    );
-                                }
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
-                            if event.pressed_button == Some(MouseButton::Left)
-                                && available(view)
+                element
+                    .tooltip(kit::tooltip_view(t, vol_tip, None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            crate::ui::window_drag::keep_press();
+                            if available(view)
                                 && let Some(progress) =
-                                    fraction(event.position.x, drag_bounds.get())
+                                    fraction(event.position.x, down_bounds.get())
                             {
-                                let next = audio::volume_at(progress, volume_limit);
-                                if view.player.state().volume != next || view.player.state().muted {
-                                    view.perform(Action::Volume(next), cx);
-                                }
+                                window.focus(&focus, cx);
+                                view.perform(
+                                    Action::Volume(audio::volume_at(progress, volume_limit)),
+                                    cx,
+                                );
                             }
-                        })),
-                    owner,
-                    cx,
-                )
-                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
-                    if available(view)
-                        && let Some(increase) = volume_wheel_step(event)
-                    {
-                        view.adjust(Slider::Volume, increase, cx);
-                    }
-                    cx.stop_propagation();
-                }))
-                .when(shown, |v| {
-                    v.child(volume_bars(state.volume, state.muted, volume_limit, t))
-                })
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && available(view)
+                            && let Some(progress) = fraction(event.position.x, drag_bounds.get())
+                        {
+                            let next = audio::volume_at(progress, volume_limit);
+                            if view.player.state().volume != next || view.player.state().muted {
+                                view.perform(Action::Volume(next), cx);
+                            }
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, _, _, cx| {
+                            if available(view) {
+                                view.perform(Action::Volume(100), cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
+                        if available(view)
+                            && let Some(increase) = volume_wheel_step(event)
+                        {
+                            view.adjust(Slider::Volume, increase, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .when(shown, |v| {
+                        v.child(volume_bars(state.volume, state.muted, volume_limit, t))
+                    })
             }
         };
         for (action, up) in [
@@ -987,13 +958,6 @@ impl Desktop {
             self.more_key(key, window, cx);
         } else if self.stage_menu.is_some() {
             self.context_menu_key(key, window, cx);
-        } else if self.preset_menu_open {
-            if key.keystroke.key == "escape" {
-                self.preset_menu_open = false;
-                cx.notify();
-            }
-            window.prevent_default();
-            cx.stop_propagation();
         } else if self.gallery_menu_open() {
             self.gallery_menu_key(key, window, cx);
         } else if self.tools_menu_open() {
@@ -1024,8 +988,7 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
-        let m = key.keystroke.modifiers;
-        if !(m.control || m.alt || m.platform || m.shift) && self.transport_key(key, window, cx) {
+        if self.transport_key(key, window, cx) {
             return;
         }
         if self.palette.is_some() {
@@ -1071,6 +1034,11 @@ impl Desktop {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
+                return;
+            }
+            if key.keystroke.key == "escape" && self.tools.cancel_resize() {
+                cx.stop_propagation();
+                cx.notify();
                 return;
             }
             if self.gallery_key(key, window, cx) {
@@ -1188,6 +1156,20 @@ impl Desktop {
         window.prevent_default();
         cx.stop_propagation();
     }
+    pub(super) fn handle_drop_files(
+        &mut self,
+        files: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_files(files, window, cx);
+    }
+
+    pub(super) fn render_input_bar(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        self.input_bar(cx)
+    }
+
+    /// The playback menus open in one place, flush with the last dock button.
     pub(super) fn dock_menu(
         &self,
         [id, label]: [&'static str; 2],
@@ -1207,21 +1189,22 @@ impl Desktop {
         let bottom = (view.height - dock.top() + gap).max(gap);
         let height = f32::from(view.height - bottom - gap).max(120.);
         let weak = cx.weak_entity();
-        let panel = kit::menu_panel(id, width.into(), height, scroll, lines, t)
-            .right(right)
-            .bottom(bottom)
-            .role(Role::Dialog)
-            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .aria_label(label)
-            .font_family(t.font_ui)
-            .text_color(t.text);
         kit::menu_backdrop(
             gpui::SharedString::from(format!("{id}-backdrop")),
-            move |w, cx| {
-                let _ = weak.update(cx, |v, cx| dismiss(v, w, cx));
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| dismiss(view, window, cx));
             },
         )
-        .child(panel)
+        .child(
+            kit::menu_panel(id, width.into(), height, scroll, lines, t)
+                .right(right)
+                .bottom(bottom)
+                .role(Role::Dialog)
+                .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+                .aria_label(label)
+                .font_family(t.font_ui)
+                .text_color(t.text),
+        )
     }
 
     pub(super) fn render_playback_dock(
@@ -1230,9 +1213,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let state = self.player.state();
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let floating = self.dock_floats(window);
         let plugin_mode = self.plugins_profile_mode();
         let (all_toolbar_items, all_status_items) = {
             let center = self.plugin_center.read(cx);
@@ -1261,77 +1243,67 @@ impl Desktop {
         let weak = cx.weak_entity();
         let live = self.live_playback();
         let font_px = f32::from(t.text_sm);
-        let left_min_w = timestamp_min_w(state.duration, state.position, 2., font_px);
-        let right_min_w = timestamp_min_w(state.duration, state.position, 0., font_px);
+        let total = state.duration.map(time_label);
+        let clock_min_w = timestamp_min_w(state.duration, state.position, 2., font_px)
+            + total.as_ref().map_or(0., |_| {
+                timestamp_min_w(state.duration, state.position, 0., font_px) + font_px * 1.9
+            });
         let clock = if live {
             live_clock(a, &elapsed)
         } else {
             div()
                 .id("jump-time")
                 .flex_none()
-                .min_w(px(left_min_w))
+                .min_w(px(clock_min_w))
                 .px(px(2.))
                 .rounded(t.r_sm)
                 .font_family(a.mono())
+                .text_size(t.text_sm)
                 .text_color(t.text)
                 .whitespace_nowrap()
+                .flex()
                 .child(elapsed.clone())
-                .when_some(state.duration, |v, _| {
-                    v.role(Role::Button)
-                        .accessibility_id("jump-time")
-                        .aria_label(a.label("跳转到指定时间", "Jump to time"))
-                        .aria_value(elapsed)
-                        .track_focus(&self.timeline.jump)
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(rgba(0))
-                        .hover(move |s| s.bg(t.hover).text_color(t.accent))
-                        .focus_visible(move |s| s.border_color(t.accent))
-                        .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
-                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                .when_some(total, |v, total| {
+                    v.child(
+                        div()
+                            .text_color(with_alpha(t.text, 0.7))
+                            .child(format!(" / {total}"))
+                            .when(state.ended && !vis.compact, |v| {
+                                v.child(a.label(" · 已结束", " · Ended"))
+                            }),
+                    )
+                    .role(Role::Button)
+                    .accessibility_id("jump-time")
+                    .aria_label(a.label("跳转到指定时间", "Jump to time"))
+                    .aria_value(elapsed)
+                    .track_focus(&self.timeline.jump)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgba(0))
+                    .hover(move |s| s.bg(t.hover))
+                    .focus_visible(move |s| s.border_color(t.accent))
+                    .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
+                    .on_a11y_action(
+                        AccessibleAction::Click,
+                        move |_, window, cx| {
                             let _ = weak.update(cx, |view, cx| jump(view, window, cx));
-                        })
+                        },
+                    )
                 })
         };
-        let timeline_shown = self.timeline_visible(window);
-        let timeline_row_h = if timeline_shown {
-            super::timeline_height(t)
-        } else {
-            0.
-        };
-        let edge = pad_x + dock_ink(t);
-        let timeline = timeline_shown.then(|| {
+        let timeline = self.timeline_visible(window).then(|| {
             div()
                 .id(&self.timeline.focus)
-                .h(px(timeline_row_h))
+                .h(px(super::timeline_height(t)))
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(t.sp_2)
-                .pl(px(if live { edge } else { edge - CLOCK_INSET }))
-                .pr(px(edge))
-                .text_size(t.text_sm)
-                .child(clock)
+                .px(px(TIMELINE_PAD))
                 .when(live && state.duration.is_none(), |v| {
                     v.child(self.live_timeline_track(cx))
                 })
-                .when_some(state.duration, |v, total| {
-                    v.child(self.slider(Slider::Time, true, cx)).child(
-                        div()
-                            .flex_none()
-                            .min_w(px(right_min_w))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .font_family(a.mono())
-                            .text_color(t.text_dim)
-                            .whitespace_nowrap()
-                            .child(if state.ended {
-                                format!("{} · {}", a.label("已结束", "Ended"), time_label(total))
-                            } else {
-                                time_label(total)
-                            }),
-                    )
+                .when(state.duration.is_some(), |v| {
+                    v.child(self.slider(Slider::Time, true, cx))
                 })
         });
 
@@ -1349,10 +1321,6 @@ impl Desktop {
             [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
         });
         let [frame_back_h, frame_fwd_h, ab_h] = fine_handles.read(cx).clone();
-        let extra_handles = window.use_keyed_state("dock-extra-btns", cx, |_, cx| {
-            [cx.focus_handle(), cx.focus_handle()]
-        });
-        let [fav_h, info_h] = extra_handles.read(cx).clone();
         let dock_handles = dock_handles.read(cx);
         let owner = self.media.as_ref().map(|media| media.id());
         let gap = px(if vis.compact { 2. } else { 4. });
@@ -1381,248 +1349,263 @@ impl Desktop {
             }))
             .child(self.button(Button::Mute, window, cx))
             .child(self.slider(Slider::Volume, track, cx))
-            .when(boosted || (track && !vis.compact), |v| {
-                let readout = div()
-                    .id("vol-readout")
-                    .flex_none()
-                    .min_w(px((f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.)))
-                    .text_right()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .font_family(a.mono())
-                    .text_size(t.text_sm)
-                    .text_color(if state.muted {
-                        t.text_faint
-                    } else if boosted {
-                        t.accent
-                    } else {
-                        t.text_dim
-                    })
-                    .tooltip(kit::tooltip_view(
-                        t,
-                        a.label("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
-                        None,
-                    ))
-                    .child(if state.muted { 0 } else { state.volume }.to_string());
-                v.child(self.bind_right_reset_volume(readout, owner, cx))
-            });
+            .when(
+                boosted || (self.audio_controls.volume_hover && !vis.compact),
+                |v| {
+                    v.child(
+                        div()
+                            .id("vol-readout")
+                            .flex_none()
+                            .min_w(px((f32::from(t.text_sm) * 2.1 + 3.).ceil().max(26.)))
+                            .text_right()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .font_family(a.mono())
+                            .text_size(t.text_sm)
+                            .text_color(if state.muted {
+                                t.text_faint
+                            } else if boosted {
+                                t.accent
+                            } else {
+                                t.text_dim
+                            })
+                            .tooltip(kit::tooltip_view(
+                                t,
+                                a.label("音量 · 右键恢复 100%", "Volume · right-click for 100%"),
+                                None,
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, _, _, cx| {
+                                    if !view.modal_open()
+                                        && !view.choosing
+                                        && owner.is_some_and(|id| view.player.is_current(id))
+                                    {
+                                        view.perform(Action::Volume(100), cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if state.muted { 0 } else { state.volume }.to_string()),
+                    )
+                },
+            );
 
         let audio_lang_tag = (vis.audio && vis.audio_lang)
             .then(|| {
+                let ord = state.audio?.ordinal;
                 let lang = self
                     .audio_controls
                     .names
-                    .get(state.audio?.ordinal.checked_sub(1)?)?
+                    .get(ord.checked_sub(1)?)?
                     .language
                     .as_deref()?;
-                let short: String = lang
+                let short = lang
                     .split(['-', '_'])
                     .next()
                     .unwrap_or(lang)
                     .chars()
                     .take(3)
-                    .collect();
-                (!short.is_empty()).then(|| short.to_ascii_uppercase())
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                (!short.is_empty()).then_some(short)
             })
             .flatten();
         let audio = vis.audio.then(|| {
             let button = self.button(Button::Audio, window, cx);
-            let inner = match state.audio.filter(|tr| tr.count > 1) {
-                Some(tr) => div()
+            let inner = match state.audio.filter(|track| track.count > 1) {
+                Some(track) => div()
                     .id("audio-track")
                     .accessibility_id("audio-track")
                     .role(Role::Status)
                     .aria_label(format!(
                         "{} {}/{}",
                         a.label("音轨", "Track"),
-                        tr.ordinal,
-                        tr.count
+                        track.ordinal,
+                        track.count
                     ))
                     .flex_none()
                     .child(button)
                     .into_any_element(),
                 None => button.into_any_element(),
             };
-            let Some(tag) = audio_lang_tag else {
-                return inner;
-            };
-            let pill = div()
-                .id("audio-lang-badge")
-                .accessibility_id("audio-lang-badge")
-                .flex_none()
-                .px(px(3.))
-                .h(px(16.))
-                .rounded(t.r_xs)
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.line)
-                .flex()
-                .items_center()
-                .font_family(a.mono())
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(tag);
-            kit::hstack(2.)
-                .flex_none()
-                .child(inner)
-                .child(pill)
-                .into_any_element()
+            match audio_lang_tag {
+                Some(tag) => div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(inner)
+                    .child(
+                        div()
+                            .id("audio-lang-badge")
+                            .accessibility_id("audio-lang-badge")
+                            .flex_none()
+                            .px(px(3.))
+                            .h(px(16.))
+                            .rounded(t.r_xs)
+                            .bg(t.hover)
+                            .flex()
+                            .items_center()
+                            .font_family(a.mono())
+                            .text_size(t.text_xs)
+                            .text_color(t.text_dim)
+                            .child(tag),
+                    )
+                    .into_any_element(),
+                None => inner,
+            }
         });
         let fine_tools =
             (self.fine_tools && !state.still_image && state.duration.is_some()).then(|| {
-                use iris_app::shortcuts::Command::{
-                    CycleAbLoop as CmdAb, FrameBack as CmdFb, FrameForward as CmdFf,
-                };
-                let cs = state.can_step_frames;
-                let items = [
-                    (
-                        "dock-frame-back",
-                        a.label("上一帧", "Previous frame"),
-                        "−1f",
-                        5.,
-                        &frame_back_h,
-                        CmdFb,
-                        Action::FrameBack,
-                        cs,
-                        false,
-                    ),
-                    (
-                        "dock-frame-fwd",
-                        a.label("下一帧", "Next frame"),
-                        "+1f",
-                        5.,
-                        &frame_fwd_h,
-                        CmdFf,
-                        Action::FrameForward,
-                        cs && !state.ended,
-                        false,
-                    ),
-                    (
-                        "dock-ab-loop",
-                        a.label("A-B 循环", "A-B loop"),
-                        "A-B",
-                        6.,
-                        &ab_h,
-                        CmdAb,
-                        Action::CycleAbLoop,
-                        true,
-                        state.ab_loop != iris_app::AbLoop::Off,
-                    ),
-                ];
-                group().children(
-                    items.map(|(id, label, text, pad, focus, cmd, act, on, sel)| {
-                        let btn = command_button(id, label, focus, cx, move |v, _, cx| {
-                            if on && owner.is_some_and(|id| v.player.is_current(id)) {
-                                v.perform(act, cx);
+                let can_step = state.can_step_frames;
+                let can_fwd = can_step && !state.ended;
+                let ab_active = state.ab_loop != iris_app::AbLoop::Off;
+                let fine_btn = |id: &'static str,
+                                label: &'static str,
+                                text: &'static str,
+                                px_pad: f32,
+                                focus: &gpui::FocusHandle,
+                                cmd: iris_app::shortcuts::Command,
+                                action: Action,
+                                enabled: bool,
+                                active: bool| {
+                    kit::style_mono_button(
+                        command_button(id, label, focus, cx, move |view, _, cx| {
+                            if enabled && owner.is_some_and(|id| view.player.is_current(id)) {
+                                view.perform(action, cx);
                             }
                         })
-                        .when(!on, |el| {
+                        .when(!enabled, |el| {
                             el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
                         })
                         .tooltip(kit::tooltip_view(
                             t,
                             label,
                             self.key_hint(cmd),
-                        ));
-                        kit::style_mono_button(btn, sel, !on, t)
-                            .px(px(pad))
-                            .child(text)
-                    }),
-                )
+                        )),
+                        active,
+                        !enabled,
+                        t,
+                    )
+                    .px(px(px_pad))
+                    .child(text)
+                };
+                group()
+                    .child(fine_btn(
+                        "dock-frame-back",
+                        a.label("上一帧", "Previous frame"),
+                        "−1f",
+                        5.,
+                        &frame_back_h,
+                        iris_app::shortcuts::Command::FrameBack,
+                        Action::FrameBack,
+                        can_step,
+                        false,
+                    ))
+                    .child(fine_btn(
+                        "dock-frame-fwd",
+                        a.label("下一帧", "Next frame"),
+                        "+1f",
+                        5.,
+                        &frame_fwd_h,
+                        iris_app::shortcuts::Command::FrameForward,
+                        Action::FrameForward,
+                        can_fwd,
+                        false,
+                    ))
+                    .child(fine_btn(
+                        "dock-ab-loop",
+                        a.label("A-B 循环", "A-B loop"),
+                        "A-B",
+                        6.,
+                        &ab_h,
+                        iris_app::shortcuts::Command::CycleAbLoop,
+                        Action::CycleAbLoop,
+                        true,
+                        ab_active,
+                    ))
             });
-        let fav_uri = self.current_favorite_uri();
-        let is_fav = fav_uri
-            .as_deref()
-            .is_some_and(|uri| self.is_favorite_uri(uri, cx));
-        let favorite_btn = vis.favorite.then(|| {
-            let label = if is_fav {
-                a.label("取消收藏", "Remove favorite")
-            } else {
-                a.label("收藏", "Favorite")
-            };
-            let glyph = if is_fav { Glyph::StarFill } else { Glyph::Star };
-            self.dock_icon_action(
-                ("dock-favorite", label, glyph),
-                (is_fav, fav_uri.is_some(), None),
-                &fav_h,
-                t,
-                cx,
-                |view, _, cx| view.toggle_current_favorite(cx),
-            )
-        });
-        let info_btn = vis.info.then(|| {
-            self.dock_icon_action(
-                ("dock-info", a.label("媒体信息", "Media info"), Glyph::Info),
-                (self.details.is_open(), self.details_available(), None),
-                &info_h,
-                t,
-                cx,
-                |view, window, cx| view.begin_details(window, cx),
-            )
-        });
+        let plugin_toolbar_items: Vec<_> = all_toolbar_items
+            .into_iter()
+            .take(vis.toolbar_inline)
+            .collect();
+        let plugin_status_items: Vec<_> = all_status_items
+            .into_iter()
+            .take(vis.status_inline)
+            .collect();
         let options = group()
-            .children(
-                all_status_items
-                    .into_iter()
-                    .take(vis.status_inline)
-                    .enumerate()
-                    .map(|(i, badge)| {
-                        kit::hstack(0.)
-                            .id(("plugin-status-badge", i))
-                            .flex_none()
-                            .px(px(5.))
-                            .h(px(18.))
-                            .rounded(t.r_xs)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.line)
-                            .text_size(t.text_xs)
-                            .text_color(t.text_muted)
-                            .child(badge.label)
-                    }),
-            )
-            .children(
-                all_toolbar_items
-                    .into_iter()
-                    .take(vis.toolbar_inline)
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let (id_c, id_a, weak_a, label) = (
-                            item.plugin_id.clone(),
-                            item.plugin_id,
-                            cx.weak_entity(),
-                            item.label,
-                        );
-                        let btn = div()
-                            .id(("plugin-toolbar-item", i))
-                            .role(Role::Button)
-                            .aria_label(label.clone())
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.begin_plugins_for(Some(&id_c), w, cx)
-                            }))
-                            .on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
-                                _ = weak_a
-                                    .update(cx, |v, cx| v.begin_plugins_for(Some(&id_a), w, cx));
-                            })
-                            .px(px(5.))
-                            .child(label);
-                        kit::style_mono_button(btn, false, false, t)
-                    }),
-            )
-            .children(favorite_btn)
-            .children(info_btn)
+            .when(!plugin_status_items.is_empty(), |v| {
+                v.children(
+                    plugin_status_items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, badge)| {
+                            div()
+                                .id(("plugin-status-badge", i))
+                                .flex_none()
+                                .px(px(5.))
+                                .h(px(18.))
+                                .rounded(t.r_xs)
+                                .bg(t.hover)
+                                .flex()
+                                .items_center()
+                                .text_size(t.text_xs)
+                                .text_color(t.text_muted)
+                                .child(badge.label)
+                        }),
+                )
+            })
+            .when(!plugin_toolbar_items.is_empty(), |v| {
+                v.children(
+                    plugin_toolbar_items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let plugin_id = item.plugin_id;
+                            let plugin_id_ax = plugin_id.clone();
+                            let weak_ax = cx.weak_entity();
+                            let label = item.label;
+                            kit::style_mono_button(
+                                div()
+                                    .id(("plugin-toolbar-item", i))
+                                    .role(Role::Button)
+                                    .aria_label(label.clone())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.begin_plugins_for(Some(&plugin_id), window, cx);
+                                    }))
+                                    .on_a11y_action(
+                                        AccessibleAction::Click,
+                                        move |_, window, cx| {
+                                            let _ = weak_ax.update(cx, |view, cx| {
+                                                view.begin_plugins_for(
+                                                    Some(&plugin_id_ax),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                    .px(px(5.))
+                                    .child(label),
+                                false,
+                                false,
+                                t,
+                            )
+                        }),
+                )
+            })
             .when(vis.subtitles, |v| v.child(self.subtitle_button(cx)))
             .children(audio)
             .when(vis.speed, |v| v.child(self.speed_button(cx)))
-            .child(self.more_button(window, cx))
             .child(self.button(Button::Screen, window, cx));
 
         // A new load gets a new speed handle. Scope the entire transport subtree
         // to it so retained system actions cannot affect a replacement item.
         let footer = div()
             .id(&self.speed_focus)
-            .h(t.dock_h)
+            .h(px(dock_row_height(t)))
             .flex_none()
             .flex()
             .items_center()
@@ -1630,6 +1613,7 @@ impl Desktop {
             .gap(px(if vis.compact { 6. } else { 12. }))
             .overflow_hidden()
             .child(transport)
+            .child(clock)
             .child(volume)
             .children(fine_tools)
             .when(vis.loop_tag, |v| {
@@ -1644,63 +1628,46 @@ impl Desktop {
                 place.set(dock);
             }
         };
-        let hover_listener = cx.listener(|view, hovered: &bool, _, cx| {
-            if view.dock_hover != *hovered {
-                view.dock_hover = *hovered;
-                cx.notify();
-            }
-        });
-        let dock_body = div()
+        let controls = div()
             .on_children_prepainted(measure)
-            .id(if floating {
-                "playback-dock-card"
-            } else {
-                "playback-dock"
-            })
+            .id("playback-dock")
             .w_full()
             .flex()
             .flex_col()
-            .bg(if floating && self.chrome_over_picture(window) {
-                t.overlay
-            } else {
-                t.dock_bg
-            })
-            .border_color(t.line_strong)
-            .on_hover(hover_listener)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .pb(px(DOCK_END))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if view.dock_hover != *hovered {
+                    view.dock_hover = *hovered;
+                    cx.notify();
+                }
+            }))
             .children(timeline)
             .child(footer);
-        if floating {
-            // Keep the floating dock card free of `overflow_hidden` so the hover
-            // preview card (`seek-preview`) can float cleanly above Row 0.
-            let card = dock_body
-                .map(|v| {
-                    if self.dock_floating {
-                        v.max_w(px(FLOATING_DOCK_MAX_W))
-                            .rounded(px(7.))
-                            .border_1()
-                            .shadow(t.elevation_shadow())
-                    } else {
-                        v.border_t_1()
-                    }
-                })
-                .occlude()
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation());
-            let [left, right] = self.gallery.dock_sides(window);
-            div()
-                .absolute()
-                .left(px(left))
-                .right(px(right))
-                .when(!self.dock_floating, |v| v.bottom_0())
-                .when(self.dock_floating, |v| v.bottom(px(8.)).px(px(12.)))
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element()
-        } else {
-            dock_body.flex_none().border_t_1().into_any_element()
-        }
+        self.dock_seat(controls)
+    }
+
+    /// The controls have no ground of their own. Over the picture they fade it
+    /// out, and the picture below the fade still takes the pointer.
+    fn dock_seat(&self, controls: gpui::Stateful<gpui::Div>) -> gpui::Div {
+        let over = self.chrome_over_picture();
+        let controls = controls
+            .when(over, |v| v.occlude())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        div()
+            .flex_none()
+            .w_full()
+            .when(over, |v| {
+                v.absolute().left_0().bottom_0().pt(px(DOCK_FADE)).child(
+                    div().absolute().inset_0().bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0), 0.),
+                        linear_color_stop(rgba(0x000000b3), 1.),
+                    )),
+                )
+            })
+            .child(controls)
     }
 
     pub(super) fn render_photo_dock(
@@ -1709,11 +1676,30 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let state = self.player.state();
-        self.photo_toolbar(window, cx)
+        let toolbar = self
+            .photo_toolbar(window, cx)
             .when(state.can_toggle_animation(), |toolbar| {
                 toolbar.child(self.button(Button::Toggle, window, cx))
             })
             .child(self.button(Button::Screen, window, cx))
+            .when(
+                self.filmstrip_open() && !self.strip_inline(window),
+                |toolbar| toolbar.child(gpui::div().flex_1().min_w_0()),
+            );
+        self.dock_seat(
+            div()
+                .id("photo-dock")
+                .w_full()
+                .h(px(self.dock_height(false, window)))
+                .map(|dock| {
+                    if self.filmstrip_open() && self.strip_inline(window) {
+                        dock.flex().items_center()
+                    } else {
+                        dock.flex().items_end().pb(px(DOCK_END))
+                    }
+                })
+                .child(toolbar),
+        )
     }
 }
 
@@ -1732,23 +1718,24 @@ mod tests {
     #[test]
     fn accessibility_uses_absolute_seconds_and_percent_with_the_advertised_bounds() {
         let end = Duration::from_secs(10);
-        let set_lim = |k: Slider, v, lim| k.set_value(Some(&ActionData::NumericValue(v)), end, lim);
-        let set = |k: Slider, v| set_lim(k, v, 100);
+        let set = |kind: Slider, v| kind.set_value(Some(&ActionData::NumericValue(v)), end, 100);
         assert_eq!(
             set(Slider::Time, 1.5),
             Some(Action::Seek(Duration::from_millis(1500)))
         );
         assert_eq!(set(Slider::Time, -1.), Some(Action::Seek(Duration::ZERO)));
         assert_eq!(set(Slider::Time, f64::MAX), Some(Action::Seek(end)));
-        for (v, lim, exp) in [
-            (37., 100, 37),
-            (36.6, 100, 37),
-            (180., 100, 100),
-            (180., 200, 180),
-            (220., 200, 200),
-        ] {
-            assert_eq!(set_lim(Slider::Volume, v, lim), Some(Action::Volume(exp)));
-        }
+        assert_eq!(set(Slider::Volume, 37.), Some(Action::Volume(37)));
+        assert_eq!(set(Slider::Volume, 36.6), Some(Action::Volume(37)));
+        assert_eq!(set(Slider::Volume, 180.), Some(Action::Volume(100)));
+        assert_eq!(
+            Slider::Volume.set_value(Some(&ActionData::NumericValue(180.)), end, 200),
+            Some(Action::Volume(180))
+        );
+        assert_eq!(
+            Slider::Volume.set_value(Some(&ActionData::NumericValue(220.)), end, 200),
+            Some(Action::Volume(200))
+        );
         for kind in [Slider::Time, Slider::Volume] {
             for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 assert_eq!(set(kind, bad), None);
@@ -1768,16 +1755,12 @@ mod tests {
     #[test]
     fn slider_maps_only_the_visible_track_and_time_preserves_hours() {
         let track = Bounds::new(gpui::point(px(100.), px(0.)), gpui::size(px(200.), px(4.)));
-        for (x, exp) in [
-            (20., Some(0.)),
-            (150., Some(0.25)),
-            (330., Some(1.)),
-            (f32::NAN, None),
-            (f32::INFINITY, None),
-        ] {
-            assert_eq!(fraction(px(x), track), exp);
-        }
+        assert_eq!(fraction(px(20.), track), Some(0.));
+        assert_eq!(fraction(px(150.), track), Some(0.25));
+        assert_eq!(fraction(px(330.), track), Some(1.));
         assert_eq!(fraction(px(1.), Bounds::default()), None);
+        assert_eq!(fraction(px(f32::NAN), track), None);
+        assert_eq!(fraction(px(f32::INFINITY), track), None);
         let mut invalid = track;
         invalid.size.width = px(f32::INFINITY);
         assert_eq!(fraction(px(150.), invalid), None);
@@ -1788,33 +1771,57 @@ mod tests {
     fn live_clock_exposes_elapsed_text_through_accesskit_value_for_role_label() {
         use crate::ui::kit::Appearance;
         use gpui::Element;
+
         let zh = Appearance::default();
-        for (a, expected) in [(zh, "直播  00:05"), (zh.with_english(true), "Live  00:05")] {
-            let element = live_clock(a, &time_label(Duration::from_secs(5)));
+        let en = Appearance::default().with_english(true);
+
+        for (appearance, expected) in [(zh, "直播  00:05"), (en, "Live  00:05")] {
+            let element = live_clock(appearance, &time_label(Duration::from_secs(5)));
             let role = element.a11y_role().expect("live-elapsed role");
             assert_eq!(role, Role::Label);
             let mut node = accesskit::Node::new(role);
             element.write_a11y_info(&mut node);
-            assert_eq!(
-                (node.author_id(), node.value(), node.label()),
-                (Some("live-elapsed"), Some(expected), None)
-            );
+            assert_eq!(node.author_id(), Some("live-elapsed"));
+            assert_eq!(node.value(), Some(expected));
+            assert_eq!(node.label(), None);
         }
     }
 
     #[test]
     fn timestamp_min_w_reserves_stable_width_across_minute_and_hour_boundaries() {
-        let min_w = |tot, pos| {
-            timestamp_min_w(
-                Some(Duration::from_secs(tot)),
-                Duration::from_secs(pos),
-                0.,
-                11.,
-            )
-        };
-        assert_eq!((min_w(600, 599), min_w(600, 600)), (36.0, 36.0));
-        assert_eq!((min_w(7200, 5), min_w(7200, 3605)), (50.0, 50.0));
-        assert!(min_w(40_000, 0) > 50.0);
+        let short_a = timestamp_min_w(
+            Some(Duration::from_secs(600)),
+            Duration::from_secs(599),
+            0.,
+            11.,
+        );
+        let short_b = timestamp_min_w(
+            Some(Duration::from_secs(600)),
+            Duration::from_secs(600),
+            0.,
+            11.,
+        );
+        assert_eq!(short_a, 36.0);
+        assert_eq!(short_a, short_b);
+
+        let hour_start = timestamp_min_w(
+            Some(Duration::from_secs(7200)),
+            Duration::from_secs(5),
+            0.,
+            11.,
+        );
+        let hour_mid = timestamp_min_w(
+            Some(Duration::from_secs(7200)),
+            Duration::from_secs(3605),
+            0.,
+            11.,
+        );
+        assert_eq!(hour_start, 50.0);
+        assert_eq!(hour_start, hour_mid);
+        assert!(
+            timestamp_min_w(Some(Duration::from_secs(40_000)), Duration::ZERO, 0., 11.)
+                > hour_start
+        );
     }
 
     #[test]

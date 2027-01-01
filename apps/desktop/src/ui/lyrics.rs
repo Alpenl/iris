@@ -3,103 +3,25 @@
 use super::{
     Desktop,
     controls::command_button,
-    kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, tokens::with_alpha},
+    kit::{self, Glyph, tokens::with_alpha},
+    titlebar::top_row_height,
 };
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, MouseButton, Role, ScrollHandle, SharedString, Window,
-    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgba,
+    Context, Div, FocusHandle, MouseButton, Rgba, Role, ScrollHandle, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, relative, rgba,
 };
 use iris_app::{Action, LoadId, SubtitleSlot};
 use iris_media::Update;
-use std::{borrow::Cow, time::Duration};
+use std::time::Duration;
 
-const LINE_IDS: [&str; 5] = [
-    "music-line-0",
-    "music-line-1",
-    "music-line-2",
-    "music-line-3",
-    "music-line-4",
-];
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CueCursor {
-    index: usize,
-    last_clock: Option<Duration>,
-}
-
-impl CueCursor {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn find_active_row<R>(
-        &mut self,
-        rows: &[R],
-        clock: Duration,
-        time_of: impl Fn(&R) -> Duration,
-        is_active: impl Fn(&R) -> bool,
-    ) -> Option<usize> {
-        let len = rows.len();
-        if len == 0 {
-            return None;
-        }
-        let forward = self.last_clock.is_some_and(|prev| clock >= prev);
-        self.last_clock = Some(clock);
-        if forward && self.index < len {
-            if is_active(&rows[self.index]) {
-                return Some(self.index);
-            }
-            if self.index + 1 < len && is_active(&rows[self.index + 1]) {
-                self.index += 1;
-                return Some(self.index);
-            }
-            if time_of(&rows[self.index]) <= clock
-                && (self.index + 1 == len || clock < time_of(&rows[self.index + 1]))
-            {
-                return None;
-            }
-        }
-        let split = rows.partition_point(|r| time_of(r) <= clock);
-        if split == 0 {
-            self.index = 0;
-            return is_active(&rows[0]).then_some(0);
-        }
-        let last_t = time_of(&rows[split - 1]);
-        let lo = if split >= 2 && time_of(&rows[split - 2]) == last_t {
-            rows[..split].partition_point(|r| time_of(r) < last_t)
-        } else {
-            split - 1
-        };
-        let hit = (lo.saturating_sub(1)..(split + 1).min(len)).find(|&i| is_active(&rows[i]));
-        self.index = hit.unwrap_or(split - 1);
-        hit
-    }
-}
-
-fn visible_window<R>(
-    rows: &[R],
-    active: Option<usize>,
-    clock: Duration,
-    time_of: impl Fn(&R) -> Duration,
-) -> &[R] {
-    if rows.len() <= LINE_IDS.len() {
-        return rows;
-    }
-    let center = active.unwrap_or_else(|| rows.partition_point(|r| time_of(r) < clock));
-    let first = center
-        .saturating_sub(LINE_IDS.len() / 2)
-        .min(rows.len() - LINE_IDS.len());
-    &rows[first..first + LINE_IDS.len()]
-}
-
-fn lyric_row_label<'a>(primary: Option<&'a str>, secondary: Option<&'a str>) -> Cow<'a, str> {
-    match (primary, secondary) {
-        (Some(p), Some(s)) => Cow::Owned(format!("{p} · {s}")),
-        (Some(p), None) => Cow::Borrowed(p),
-        (None, Some(s)) => Cow::Borrowed(s),
-        (None, None) => Cow::Borrowed(""),
-    }
-}
+/// The ground of the music page, a little warmer than black.
+pub(super) const GROUND: Rgba = Rgba {
+    r: 0x1d as f32 / 255.,
+    g: 0x15 as f32 / 255.,
+    b: 0x12 as f32 / 255.,
+    a: 1.,
+};
+const COVER_ROUND: f32 = 16.;
 
 /// Commands retained by accessibility clients can run after a track change.
 /// Delayed lyrics have different seek targets even with the same selection.
@@ -111,7 +33,6 @@ struct Source {
 }
 
 impl Source {
-    #[cfg(test)]
     fn permits(
         self,
         current: Option<Self>,
@@ -123,34 +44,11 @@ impl Source {
             && duration.is_some_and(|total| target < total)
             && rows.any(|time| time == target)
     }
-
-    fn permits_slice<R>(
-        self,
-        current: Option<Self>,
-        target: Duration,
-        duration: Option<Duration>,
-        rows: &[R],
-        seek_of: impl Fn(&R) -> Duration,
-    ) -> bool {
-        if current != Some(self) || !duration.is_some_and(|total| target < total) || rows.is_empty()
-        {
-            return false;
-        }
-        if rows.len() <= 16 {
-            return rows.iter().any(|r| seek_of(r) == target);
-        }
-        let split = rows.partition_point(|r| seek_of(r) < target);
-        let lo = split.saturating_sub(2);
-        let hi = (split + 3).min(rows.len());
-        rows[lo..hi].iter().any(|r| seek_of(r) == target)
-    }
 }
 
 pub(super) struct Lyrics {
     source: Option<Source>,
     current: Option<Duration>,
-    active_index: Option<usize>,
-    cursor: CueCursor,
     lines: [FocusHandle; 5],
     load: FocusHandle,
     scroll: ScrollHandle,
@@ -161,8 +59,6 @@ impl Lyrics {
         Self {
             source: None,
             current: None,
-            active_index: None,
-            cursor: CueCursor::default(),
             lines: std::array::from_fn(|_| cx.focus_handle().tab_index(14).tab_stop(true)),
             load: cx.focus_handle().tab_index(15).tab_stop(true),
             scroll: ScrollHandle::new(),
@@ -173,12 +69,9 @@ impl Lyrics {
 impl Desktop {
     pub(super) fn observe_lyrics(&mut self, update: &Update) {
         let Some(song) = &update.subtitles.song else {
-            (
-                self.lyrics.source,
-                self.lyrics.current,
-                self.lyrics.active_index,
-            ) = (None, None, None);
-            return self.lyrics.cursor.reset();
+            self.lyrics.source = None;
+            self.lyrics.current = None;
+            return;
         };
         let source = Source {
             owner: update.id,
@@ -187,27 +80,15 @@ impl Desktop {
         };
         if self.lyrics.source != Some(source) {
             self.lyrics.scroll = ScrollHandle::new();
-            (
-                self.lyrics.source,
-                self.lyrics.current,
-                self.lyrics.active_index,
-            ) = (Some(source), None, None);
-            self.lyrics.cursor.reset();
+            self.lyrics.source = Some(source);
+            self.lyrics.current = None;
         }
-        let active = self.lyrics.cursor.find_active_row(
-            &song.rows,
-            update.state.position,
-            |row| row.time,
-            |row| row.active,
-        );
-        self.lyrics.active_index = active;
+        let active = song.rows.iter().position(|row| row.active);
         let at = active.map(|i| song.rows[i].time);
         if at != self.lyrics.current {
             self.lyrics.current = at;
             if let Some(index) = active {
-                self.lyrics
-                    .scroll
-                    .scroll_to_item(index.min(LINE_IDS.len() - 1));
+                self.lyrics.scroll.scroll_to_item(index);
             }
         }
     }
@@ -222,11 +103,12 @@ impl Desktop {
         &self,
         cover_size: Option<[u32; 2]>,
         t: kit::ThemeTokens,
+        window: &Window,
     ) -> [f32; 2] {
         let ratio = cover_size
             .filter(|[w, h]| *w > 0 && *h > 0)
             .map_or(1., |[w, h]| (w as f32 / h as f32).clamp(0.6, 1.8));
-        let chrome_h = f32::from(t.titlebar_h) + f32::from(t.dock_h) + 28.;
+        let chrome_h = top_row_height(t) + self.dock_height(true, window) + 28.;
         let cover_h = (320. * t.ui_scale.max(1.)).round();
         let cover_w = (cover_h * ratio).round().clamp(300., 560.);
         let has_lyrics =
@@ -258,12 +140,11 @@ impl Desktop {
             return;
         }
         if let Some(song) = &self.subtitles.snapshot.song
-            && source.permits_slice(
+            && source.permits(
                 self.lyrics.source,
                 at,
                 self.player.state().duration,
-                &song.rows,
-                |row| row.seek,
+                song.rows.iter().map(|row| row.seek),
             )
         {
             self.perform(Action::Seek(at), cx);
@@ -277,32 +158,28 @@ impl Desktop {
         let Some(source) = self.lyrics.source else {
             return stage;
         };
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
-        let size = window.viewport_size();
-        let layout = CardLayout::new(f32::from(size.width), f32::from(size.height), t.ui_scale);
-        let s = layout.scale;
-        let non_empty = |opt: &Option<std::sync::Arc<str>>| {
-            opt.as_ref()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| SharedString::from(v.clone()))
+        let [width, height] = self.tools.room(window);
+        let layout = CardLayout::new(width, height, t.ui_scale);
+        let s = t.ui_scale;
+        let title = match &song.title {
+            Some(title) => title.to_string(),
+            None => self.shown_title(),
         };
-        let title = song
-            .title
-            .as_ref()
-            .map(|v| SharedString::from(v.clone()))
-            .unwrap_or_else(|| SharedString::from(self.title.clone()));
-        let square = kit::hstack(0.)
+        let artist = song.artist.as_deref().filter(|v| !v.trim().is_empty());
+        let album = song.album.as_deref().filter(|v| !v.trim().is_empty());
+        let square = div()
             .relative()
+            .flex()
             .flex_none()
+            .items_center()
             .justify_center()
-            .size(px(layout.cover))
-            .rounded(t.r_lg)
+            .w(px(layout.cover))
+            .h(px(layout.cover))
+            .rounded(px(COVER_ROUND))
             .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line)
-            .shadow(t.popover_shadow());
+            .bg(rgba(0xffffff0d));
         let cover = if song.cover {
             div()
                 .id("music-cover")
@@ -310,52 +187,71 @@ impl Desktop {
                 .role(Role::Image)
                 .aria_label(a.label("内嵌专辑封面", "Embedded album cover"))
                 .flex_none()
-                .child(self.video.compose_cover(square, t.r_lg))
+                .child(self.video.compose_cover(square, px(COVER_ROUND)))
         } else {
-            let icon_px = px((layout.cover * 0.32).round().max(18.));
             div()
                 .id("music-no-cover")
                 .role(Role::Group)
                 .aria_label(a.label("无专辑封面", "No album cover"))
                 .flex_none()
-                .child(square.child(kit::icons::render_px(Glyph::Music, icon_px, t.text_faint)))
+                .child(square.child(kit::icons::render_px(
+                    Glyph::Music,
+                    px((layout.cover * 0.32).round().max(18.)),
+                    t.text_faint,
+                )))
         };
-        let meta_line = |text: SharedString, sz: f32, lh: f32, ink: gpui::Rgba, bold: bool| {
-            kit::ellipsis_text(text)
-                .w_full()
-                .when(bold, |d| d.font_weight(FontWeight::MEDIUM))
-                .text_size(px((sz * s).round()))
-                .line_height(relative(lh))
-                .text_color(ink)
-        };
-        let (t_sz, ar_sz, al_sz) = if layout.compact {
-            (16., 13., 12.)
-        } else {
-            (18., 14., 13.)
-        };
-        let metadata = kit::vstack((2. * s).round())
+        let title_size = px(((if layout.compact { 16. } else { 18. }) * s).round());
+        let artist_size = px(((if layout.compact { 13. } else { 14. }) * s).round());
+        let album_size = px(((if layout.compact { 12. } else { 13. }) * s).round());
+        let metadata = div()
+            .flex()
+            .flex_col()
             .min_w_0()
+            .gap(px((2. * s).round()))
             .when(layout.compact, |v| v.flex_1())
             .when(!layout.compact, |v| v.w(px(layout.cover)))
-            .child(meta_line(title, t_sz, 1.38, t.text, true))
-            .when_some(non_empty(&song.artist), |v, ar| {
-                v.child(meta_line(ar, ar_sz, 1.4, t.text_muted, false))
+            .child(
+                kit::ellipsis_text(title)
+                    .w_full()
+                    .map(|el| kit::strong(el, a))
+                    .text_size(title_size)
+                    .line_height(relative(1.38))
+                    .text_color(t.text),
+            )
+            .when_some(artist, |v, artist| {
+                v.child(
+                    kit::ellipsis_text(artist.to_owned())
+                        .w_full()
+                        .text_size(artist_size)
+                        .line_height(relative(1.4))
+                        .text_color(t.text_muted),
+                )
             })
-            .when_some(non_empty(&song.album), |v, al| {
-                v.child(meta_line(al, al_sz, 1.4, t.text_dim, false))
+            .when_some(album, |v, album| {
+                v.child(
+                    kit::ellipsis_text(album.to_owned())
+                        .w_full()
+                        .text_size(album_size)
+                        .line_height(relative(1.4))
+                        .text_color(t.text_dim),
+                )
             });
-        let heading = kit::hstack(((if layout.compact { 12. } else { 14. }) * s).round())
+        let heading = div()
+            .flex()
             .flex_none()
+            .items_center()
+            .gap(px(((if layout.compact { 12. } else { 14. }) * s).round()))
             .when(layout.compact, |v| v.w_full())
             .when(!layout.compact, |v| v.flex_col())
             .child(cover)
-            .child(metadata);
-        let lyric_scale = (s * self.subtitles.lyric_scale()).clamp(0.75, 2.2);
+            // The column names the song when it is open.
+            .when(self.tools.seat(window).is_none(), |v| v.child(metadata));
+        let lyric_scale = (layout.lyrics * self.subtitles.lyric_scale()).clamp(0.5, 2.2);
         let gap = (2. + self.subtitles.lyric_gap() * 28.).round();
         let has_lyrics = self.subtitles.visible
             && (!song.rows.is_empty() || song.plain.iter().any(Option::is_some));
         let fade_h = px((24. * t.ui_scale).round());
-        let load = kit::style_button(
+        let load = kit::style_pill_button(
             command_button(
                 "music-load",
                 a.label("选择本地歌词文件", "Choose local lyrics file"),
@@ -367,83 +263,72 @@ impl Desktop {
                     }
                 },
             ),
-            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
             t,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(kit::icons::render(
-            Glyph::Subtitles,
-            IconSize::Sm,
-            t.text_dim,
-            t,
-        ))
         .child(a.label("加载歌词", "Load lyrics"));
-        let words = kit::vstack((4. * lyric_scale).round())
-            .id("music-lyrics")
-            .accessibility_id("music-lyrics")
-            .role(Role::Group)
-            .aria_label(a.label("歌词", "Lyrics"))
-            .size_full()
-            .when(has_lyrics, |v| v.py(fade_h))
-            .overflow_y_scroll()
-            .track_scroll(&self.lyrics.scroll);
-        let (words, footer_load) = if !self.subtitles.visible || !has_lyrics {
-            let caption = if !self.subtitles.visible {
-                a.label("歌词已隐藏", "Lyrics hidden")
-            } else {
+        let empty = (!has_lyrics).then(|| {
+            let caption = if self.subtitles.visible {
                 empty_lyrics_label(
                     a,
                     self.subtitles.snapshot.tracks.is_empty(),
                     source.delay_ms < 0 && source.selected.iter().any(Option::is_some),
                 )
+            } else {
+                a.label("歌词已隐藏", "Lyrics hidden")
             };
-            let empty = kit::vstack(f32::from(t.sp_2))
-                .flex_1()
-                .min_h(px(64.))
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .max_w_full()
                 .items_center()
-                .justify_center()
-                .px(t.sp_3)
-                .child(kit::icons::render(
-                    Glyph::Subtitles,
-                    IconSize::Lg,
-                    t.text_faint,
-                    t,
-                ))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text_dim)
-                        .text_center()
-                        .child(caption),
-                )
-                .child(div().pt(t.sp_1).child(load));
-            (words.child(empty), None)
-        } else {
-            let state = self.player.state();
-            let shown = visible_window(&song.rows, self.lyrics.active_index, state.position, |r| {
-                r.time
-            });
-            let rows = shown
-                .iter()
-                .zip(&self.lyrics.lines)
-                .zip(LINE_IDS)
-                .enumerate()
-                .map(|(i, ((row, focus), id))| {
-                    let (at, active) = (row.seek, row.active);
-                    let label = lyric_row_label(row.primary.as_deref(), row.secondary.as_deref());
-                    let line = if state.duration.is_some_and(|total| at < total) {
+                .gap(px(12.))
+                .text_size(t.text_md)
+                .text_color(t.text_dim)
+                .text_center()
+                .child(caption)
+                .child(load)
+        });
+        let words = div()
+            .id("music-lyrics")
+            .accessibility_id("music-lyrics")
+            .role(Role::Group)
+            .aria_label(a.label("歌词", "Lyrics"))
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px((4. * lyric_scale).round()))
+            .py(fade_h)
+            .overflow_y_scroll()
+            .track_scroll(&self.lyrics.scroll);
+        let words = words
+            .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
+                |(i, (row, focus))| {
+                    let at = row.seek;
+                    let active = row.active;
+                    let id = format!("music-line-{i}");
+                    let label = [row.primary.as_deref(), row.secondary.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let line = if self.player.state().duration.is_some_and(|total| at < total) {
                         command_button(
                             id,
                             seek_lyric_label(a, at, &label),
                             focus,
                             cx,
-                            move |v, _, cx| v.play_lyric(source, at, cx),
+                            move |view, _, cx| view.play_lyric(source, at, cx),
                         )
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .hover(move |d| {
-                            d.bg(t.hover)
-                                .text_color(if active { t.text } else { t.text_muted })
+                            d.bg(with_alpha(t.text, 0.06)).text_color(if active {
+                                t.text
+                            } else {
+                                t.text_muted
+                            })
                         })
                         .active(move |d| d.bg(t.selected))
                         .focus_visible(move |d| d.border_color(t.accent).bg(t.hover))
@@ -452,15 +337,7 @@ impl Desktop {
                             .id(("music-static-line", i))
                             .accessibility_id(id)
                             .role(Role::Group)
-                            .aria_label(label.into_owned())
-                    };
-                    let text_line = |tx: &std::sync::Arc<str>, sz: f32, lh: f32, ink, bold| {
-                        div()
-                            .text_size(px((sz * lyric_scale).round()))
-                            .line_height(relative(lh))
-                            .text_color(ink)
-                            .when(bold, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(SharedString::from(tx.clone()))
+                            .aria_label(label)
                     };
                     line.relative()
                         .flex()
@@ -468,69 +345,61 @@ impl Desktop {
                         .flex_col()
                         .w_full()
                         .gap(px(gap))
-                        .rounded(t.r_sm)
+                        .rounded(px(10.))
                         .border_1()
-                        .border_color(if active { t.line } else { rgba(0) })
-                        .pl(px(14.))
-                        .pr(px(10.))
-                        .py(px(((if active { 8. } else { 6. }) * lyric_scale).round()))
+                        .border_color(rgba(0))
+                        .px(px(10.))
                         .text_color(if active { t.text } else { t.text_dim })
-                        .when(active, |v| {
-                            v.bg(t.surface).child(
+                        .when_some(row.primary.as_deref(), |v, text| {
+                            v.child(
                                 div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(4.))
-                                    .bottom(px(4.))
-                                    .w(px(2.))
-                                    .bg(t.accent),
+                                    .text_size(px(
+                                        ((if active { 34. } else { 24. }) * lyric_scale).round()
+                                    ))
+                                    .line_height(px(((if active { 50. } else { 42. })
+                                        * lyric_scale)
+                                        .round()))
+                                    .when(active, |d| kit::strong(d, a))
+                                    .child(text.to_owned()),
                             )
                         })
-                        .when_some(row.primary.as_ref(), |v, tx| {
-                            let (sz, ink) = if active {
-                                (19., t.text)
-                            } else {
-                                (15., t.text_dim)
-                            };
-                            v.child(text_line(tx, sz, 1.48, ink, active))
+                        .when_some(row.secondary.as_deref(), |v, text| {
+                            v.child(
+                                div()
+                                    .text_size(px(
+                                        ((if active { 20. } else { 17. }) * lyric_scale).round()
+                                    ))
+                                    .line_height(relative(1.45))
+                                    .text_color(if active { t.text_muted } else { t.text_faint })
+                                    .child(text.to_owned()),
+                            )
                         })
-                        .when_some(row.secondary.as_ref(), |v, tx| {
-                            let (sz, ink) = if active {
-                                (14., t.text_muted)
-                            } else {
-                                (13., t.text_faint)
-                            };
-                            v.child(text_line(tx, sz, 1.45, ink, false))
-                        })
-                });
-            let plain = song.plain.iter().enumerate().filter_map(|(i, item)| {
-                let text = SharedString::from(item.as_ref()?.clone());
-                let (sz, ink) = if i == 0 {
-                    (16., t.text)
-                } else {
-                    (14., t.text_muted)
-                };
+                },
+            ))
+            .children(song.plain.iter().filter_map(|item| {
+                let text = item.as_deref()?;
                 Some(
                     div()
                         .w_full()
                         .flex_none()
-                        .px(px(12.))
-                        .py(px((4. * lyric_scale).round()))
-                        .text_size(px((sz * lyric_scale).round()))
-                        .line_height(relative(1.5))
-                        .text_color(ink)
-                        .child(text),
+                        .px(px(10.))
+                        .text_size(px((24. * lyric_scale).round()))
+                        .line_height(px((42. * lyric_scale).round()))
+                        .text_color(t.text_muted)
+                        .child(text.to_owned()),
                 )
-            });
-            (words.children(rows).children(plain), Some(load))
-        };
+            }));
         let fade = |angle: f32| {
-            let grad = linear_gradient(
-                angle,
-                linear_color_stop(t.bg, 0.),
-                linear_color_stop(with_alpha(t.bg, 0.), 1.),
-            );
-            div().absolute().left_0().right_0().h(fade_h).bg(grad)
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(fade_h)
+                .bg(linear_gradient(
+                    angle,
+                    linear_color_stop(GROUND, 0.),
+                    linear_color_stop(with_alpha(GROUND, 0.), 1.),
+                ))
         };
         let lyrics_panel = div()
             .id("music-lyrics-panel")
@@ -542,20 +411,19 @@ impl Desktop {
             .overflow_hidden()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(words)
-            .when(has_lyrics, |d| {
-                d.child(fade(180.).top_0()).child(fade(0.).bottom_0())
-            });
-        let body = kit::vstack(f32::from(t.sp_2))
+            .child(fade(180.).top_0())
+            .child(fade(0.).bottom_0());
+        let body = div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .gap(t.sp_2)
             .when(layout.compact, |v| v.w_full())
             .when(!layout.compact, |v| v.h_full())
-            .child(lyrics_panel)
-            .when_some(footer_load, |v, load| {
-                v.child(kit::hstack(0.).flex_none().pt(t.sp_1).child(load))
-            });
-        let pad_x = px((if layout.compact { 16. } else { 32. * s }).round());
+            .child(lyrics_panel);
+        let pad_x = px((if layout.compact { 16. } else { 64. * s }).round());
         let top_pad = px(if self.message.is_some() {
             52.
         } else if layout.compact {
@@ -573,26 +441,30 @@ impl Desktop {
                 .items_center()
                 .min_h_0()
                 .w_full()
-                .max_w(px((920. * s).round()))
+                .max_w(px(layout.cover * 3.6))
                 .h_full()
                 .px(pad_x)
                 .pt(top_pad)
                 .pb(px((if layout.compact { 14. } else { 24. * s }).round()))
-                .gap(px((if layout.compact { 14. } else { 36. * s }).round()))
-                .bg(t.bg)
+                .gap(px((if layout.compact { 14. } else { 48. * s }).round()))
                 .text_color(t.text)
-                .when(layout.compact, |v| v.flex_col())
+                .when(layout.compact || !has_lyrics, |v| v.flex_col())
+                .when(!has_lyrics, |v| v.justify_center())
                 .child(heading)
-                .child(body),
+                .map(|v| match empty {
+                    Some(empty) => v.child(empty),
+                    None => v.child(body),
+                }),
         )
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CardLayout {
-    scale: f32,
     compact: bool,
     cover: f32,
+    /// How large the words are. One beside a cover of full size.
+    lyrics: f32,
 }
 
 impl CardLayout {
@@ -603,28 +475,24 @@ impl CardLayout {
             1.
         };
         let (w, h) = (width / ui_scale, height / ui_scale);
-        let step = if w >= 1500. && h >= 820. {
-            1.45
-        } else if w >= 1040. && h >= 560. {
-            1.2
-        } else {
-            1.
-        };
-        let scale = step * ui_scale;
-        let room = (height - (72. + 86.) * scale).max(0.);
-        let compact = w < 640. || h < 480. || room < 112. * scale;
+        let compact = w < 640. || h < 480.;
         let cover = if compact {
             (68. * ui_scale)
                 .min((height * 0.22).max(48.))
                 .min((width * 0.28).max(48.))
-                .round()
         } else {
-            room.min(220. * scale).max(112. * ui_scale).round()
+            (w * 0.31).min(h * 0.45).min(460.) * ui_scale
+        }
+        .round();
+        let lyrics = if compact {
+            0.62 * ui_scale
+        } else {
+            (cover / 320.).max(0.7 * ui_scale)
         };
         Self {
-            scale,
             compact,
             cover,
+            lyrics,
         }
     }
 }
@@ -668,39 +536,42 @@ mod tests {
     fn held_clicks_require_the_same_load_tracks_delay_and_visible_target() {
         let mut player = iris_app::Player::default();
         let mut next_load = || player.open("song.wav".into()).unwrap().id();
-        let src = Source {
+        let source = Source {
             owner: next_load(),
             selected: [Some(1), Some(2)],
             delay_ms: 50,
         };
-        let (target, total) = (Duration::from_millis(1050), Some(Duration::from_secs(3)));
-        assert!(src.permits(Some(src), target, total, std::iter::once(target)));
-        for cur in [
+        let target = Duration::from_millis(1050);
+        let total = Some(Duration::from_secs(3));
+        let visible = || std::iter::once(target);
+        assert!(source.permits(Some(source), target, total, visible()));
+        for current in [
             None,
             Some(Source {
                 owner: next_load(),
-                ..src
+                ..source
             }),
             Some(Source {
                 selected: [Some(2), Some(1)],
-                ..src
+                ..source
             }),
             Some(Source {
                 delay_ms: -50,
-                ..src
+                ..source
             }),
         ] {
-            assert!(!src.permits(cur, target, total, std::iter::once(target)));
+            assert!(!source.permits(current, target, total, visible()));
         }
-        assert!(!src.permits(Some(src), target, total, std::iter::empty()));
-        assert!(!src.permits(Some(src), target, Some(target), std::iter::once(target)));
-        assert!(!src.permits(Some(src), target, None, std::iter::once(target)));
+        assert!(!source.permits(Some(source), target, total, std::iter::empty()));
+        assert!(!source.permits(Some(source), target, Some(target), visible()));
+        assert!(!source.permits(Some(source), target, None, visible()));
     }
 
     #[test]
     fn lyrics_labels_preserve_default_chinese_and_provide_english() {
         let zh = crate::ui::kit::Appearance::default();
         let en = zh.with_english(true);
+
         assert_eq!(
             empty_lyrics_label(zh, true, false),
             "暂无歌词，可选择本地 LRC、SRT、VTT 或 TXT"
@@ -730,92 +601,23 @@ mod tests {
     #[test]
     fn card_layout_scales_with_viewport_and_fits_small_windows() {
         let wide = CardLayout::new(1120., 680., 1.);
-        assert!(!wide.compact && wide.scale == 1.2 && wide.cover >= 112. && wide.cover <= 264.);
+        assert!(!wide.compact);
+        assert_eq!(wide.cover, 306.);
+        assert!(wide.lyrics < 1. && wide.lyrics > 0.9);
+
         let narrow = CardLayout::new(480., 600., 1.);
-        assert!(narrow.compact && narrow.cover <= 68.);
-        for w in [320., 480., 640., 960., 1280., 1920.] {
-            for h in [240., 360., 520., 760., 1080.] {
-                for s in [0.9, 1., 1.35] {
-                    let l = CardLayout::new(w, h, s);
-                    assert!(l.cover >= 48. && l.cover <= w && l.cover < h);
+        assert!(narrow.compact);
+        assert!(narrow.cover <= 68.);
+
+        for width in [320., 480., 640., 960., 1280., 1920.] {
+            for height in [240., 360., 520., 760., 1080.] {
+                for scale in [0.9, 1., 1.35] {
+                    let layout = CardLayout::new(width, height, scale);
+                    assert!(layout.cover >= 48.);
+                    assert!(layout.cover <= width);
+                    assert!(layout.cover < height);
                 }
             }
         }
-    }
-
-    #[test]
-    fn cue_cursor_and_window_projection_handle_seeks_interludes_and_50k_lines() {
-        use std::{hint::black_box, time::Instant};
-        const N: usize = 50_000;
-        let ms = Duration::from_millis;
-        let cues: Vec<(Duration, Duration)> = (0..N)
-            .map(|i| (ms(i as u64 * 2_000), ms(i as u64 * 2_000 + 1_500)))
-            .collect();
-        let mut cursor = CueCursor::default();
-        for t in [
-            0_u64, 700, 1_750, 2_100, 2_400, 3_600, 99_998_100, 99_999_800, 42_000, 43_800,
-        ] {
-            let c = ms(t);
-            let exp = cues.iter().position(|&(s, e)| s <= c && c < e);
-            assert_eq!(
-                cursor.find_active_row(&cues, c, |r| r.0, |&(s, e)| s <= c && c < e),
-                exp
-            );
-            let win = visible_window(&cues, exp, c, |r| r.0);
-            assert!(win.len() == 5 && exp.is_none_or(|i| win.iter().any(|r| r.0 == cues[i].0)));
-        }
-        // Negative-delay clipped run of 12 identical `time == 0` rows still locates row 9.
-        let mut clipped = vec![(Duration::ZERO, false); 12];
-        clipped[9].1 = true;
-        cursor.reset();
-        assert_eq!(
-            cursor.find_active_row(&clipped, Duration::ZERO, |r| r.0, |r| r.1),
-            Some(9)
-        );
-        let src = Source {
-            owner: iris_app::Player::default()
-                .open("bench.flac".into())
-                .unwrap()
-                .id(),
-            selected: [Some(1), None],
-            delay_ms: 0,
-        };
-        let total = Some(ms(N as u64 * 2_000 + 5_000));
-        let clocks: Vec<Duration> = (0..5_000)
-            .map(|t| ms(70_000_000 + t as u64 * 16))
-            .chain((0..1_000).map(|k| ms(((k * 37_199) % N) as u64 * 2_000 + 250)))
-            .collect();
-        let targets: Vec<Duration> = (0..1_000)
-            .map(|k| ms(((k * 41_233) % N) as u64 * 2_000))
-            .collect();
-
-        let t0 = Instant::now();
-        let mut b_acc = 0usize;
-        for &c in &clocks {
-            b_acc =
-                b_acc.wrapping_add(cues.iter().position(|&(s, e)| s <= c && c < e).unwrap_or(N));
-        }
-        for &t in &targets {
-            b_acc += usize::from(src.permits(Some(src), t, total, cues.iter().map(|&(s, _)| s)));
-        }
-        let before_elapsed = t0.elapsed();
-
-        let t1 = Instant::now();
-        let (mut a_acc, mut fast) = (0usize, CueCursor::default());
-        for &c in &clocks {
-            let hit = fast.find_active_row(black_box(&cues), c, |r| r.0, |&(s, e)| s <= c && c < e);
-            a_acc = a_acc.wrapping_add(hit.unwrap_or(N));
-        }
-        for &t in &targets {
-            a_acc += usize::from(src.permits_slice(Some(src), t, total, black_box(&cues), |r| r.0));
-        }
-        let after_elapsed = t1.elapsed();
-
-        assert_eq!(b_acc, a_acc);
-        let speedup = before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9);
-        println!(
-            "[BENCH lyrics/subtitles 50k lines (7k ops)] BEFORE={before_elapsed:?} AFTER={after_elapsed:?} SPEEDUP={speedup:.1}x"
-        );
-        assert!(speedup > 10.0, "expected >10x speedup, got {speedup:.1}x");
     }
 }

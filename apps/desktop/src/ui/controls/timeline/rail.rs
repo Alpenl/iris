@@ -108,7 +108,7 @@ impl Desktop {
         });
         Rail {
             curve: self.timeline_curve(state, cx),
-            tokens: self.workspace_appearance(cx).tokens(),
+            tokens: self.stage_appearance(cx).tokens(),
             duration: state.duration.unwrap_or_default(),
             ab_loop: state.ab_loop,
             info,

@@ -1,16 +1,16 @@
-//! Tabs, the side list, the split and the status line.
+//! The open note, the list of notes and what lies around them.
 mod bottom;
 mod files;
 mod follow;
 mod insert;
 mod keep;
 mod keys;
+mod parts;
 mod pictures;
 mod popup;
 mod progress;
 mod side;
 mod split;
-mod strip;
 mod tabs;
 #[cfg(test)]
 pub(in crate::ui::notes) mod tests;
@@ -32,8 +32,8 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    App, AsyncApp, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, font, prelude::*, px,
+    App, AsyncApp, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Render,
+    SharedString, Subscription, Task, Window, div, font, prelude::*, px,
 };
 use insert::Insertion;
 use iris_app::resume::MediaKey;
@@ -44,12 +44,18 @@ use keep::Waiting;
 use pictures::Pictures;
 use popup::Popup;
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
+    rc::Rc,
     time::Duration,
 };
 use tabs::Tab;
 use text::Piece;
 
+/// The widest the text gets in a window of its own.
+const MEASURE: f32 = 680.;
+/// A narrower window shows the list in the place of the text.
+const WIDE: f32 = 720.;
 const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 const BUSY_PAUSE: Duration = Duration::from_millis(500);
@@ -71,10 +77,15 @@ pub(in crate::ui) struct NotesView {
     active: Option<u64>,
     next_tab: u64,
     opening: Option<Task<()>>,
-    strip: ScrollHandle,
+    /// The list lies over the text. Only where both do not fit.
+    browsing: bool,
+    /// The window has room for the list beside the text.
+    wide: bool,
+    /// The search field was asked for.
+    finding: bool,
+    /// Where the view lies in its window.
+    area: Rc<Cell<Bounds<Pixels>>>,
 
-    side: bool,
-    folded: [bool; 3],
     search: Entity<Editor>,
     listing: Listing,
     related: Vec<Place>,
@@ -153,6 +164,7 @@ impl NotesView {
                     }
                 }
                 EditorEvent::Cancel => {
+                    v.finding = false;
                     if !search.read(cx).text().is_empty() {
                         search.update(cx, |s, cx| s.set_text("", cx));
                         v.refresh_list(Duration::ZERO, cx);
@@ -175,9 +187,10 @@ impl NotesView {
             active: None,
             next_tab: 0,
             opening: None,
-            strip: ScrollHandle::new(),
-            side: true,
-            folded: Default::default(),
+            browsing: false,
+            wide: false,
+            finding: false,
+            area: Default::default(),
             search,
             listing: Default::default(),
             related: Vec::new(),
@@ -202,13 +215,18 @@ impl NotesView {
 
     pub fn show(&mut self, docked: bool, _: &mut Window, cx: &mut Context<Self>) {
         if self.docked != docked {
-            (self.docked, self.popup) = (docked, None);
-            self.tabs
-                .iter()
-                .for_each(|t| t.editor.update(cx, |e, cx| e.hide_find(cx)));
+            self.docked = docked;
+            self.popup = None;
+            let style = note_style(self.appearance, docked);
+            for tab in &self.tabs {
+                tab.editor.update(cx, |e, cx| {
+                    e.hide_find(cx);
+                    e.set_style(style.clone(), cx);
+                });
+            }
         }
         self.refresh_list(Duration::ZERO, cx);
-        self.refresh_mentions(cx);
+        self.refresh_mentions(true, cx);
         self.focus_editor(cx);
     }
 
@@ -221,12 +239,11 @@ impl NotesView {
             s.set_style(search_style(a), cx);
             s.set_labels(search_labels(a), cx);
         });
-        let (style, lbl) = (note_style(a), labels(a));
+        let docked = self.docked;
         for tab in &self.tabs {
-            let lbl = lbl.clone();
             tab.editor.update(cx, |e, cx| {
-                e.set_style(style.clone(), cx);
-                e.set_labels(lbl, cx);
+                e.set_style(note_style(a, docked), cx);
+                e.set_labels(labels(a), cx);
             });
         }
         cx.notify();
@@ -244,7 +261,7 @@ impl NotesView {
         if changed {
             self.position = None;
             self.mentions.clear();
-            self.refresh_mentions(cx);
+            self.refresh_mentions(true, cx);
             if let Some(key) = key {
                 self.read_digest(key, cx);
             }
@@ -260,14 +277,17 @@ impl NotesView {
     }
 
     pub(in crate::ui) fn apply_piece(&mut self, piece: super::Piece, cx: &mut Context<Self>) {
-        use super::Piece as P;
         match piece {
-            P::Page(m) => self.begin_note(m, false, cx),
-            P::Time(m, at) => self.insert(m, Piece::Time(at), cx),
-            P::Frame(m, at, jpg) => self.insert(m, Piece::frame(at, jpg), cx),
-            P::Caption(m, at, s) => self.insert(m, Piece::Caption(at, s), cx),
-            P::Point(m, x, y) => self.insert(m, Piece::Point(x, y), cx),
-            P::Excerpt(s) => self.create_note(NoteTarget::General, text::quote(&s), false, cx),
+            super::Piece::Page(media) => self.begin_note(media, false, cx),
+            super::Piece::Time(media, at) => self.insert(media, Piece::Time(at), cx),
+            super::Piece::Frame(media, at, jpeg) => self.insert(media, Piece::frame(at, jpeg), cx),
+            super::Piece::Caption(media, at, text) => {
+                self.insert(media, Piece::Caption(at, text), cx)
+            }
+            super::Piece::Point(media, x, y) => self.insert(media, Piece::Point(x, y), cx),
+            super::Piece::Excerpt(excerpt) => {
+                self.create_note(NoteTarget::General, text::quote(&excerpt), false, cx)
+            }
         }
     }
 
@@ -287,11 +307,11 @@ impl NotesView {
 
     pub(in crate::ui) fn say(
         &mut self,
-        msg: impl Into<SharedString>,
+        message: impl Into<SharedString>,
         tone: BannerTone,
         cx: &mut Context<Self>,
     ) {
-        self.notice = Some((msg.into(), tone));
+        self.notice = Some((message.into(), tone));
         self.tasks[3] = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
             let _ = this.update(cx, |v, cx| {
@@ -304,9 +324,10 @@ impl NotesView {
 
     pub fn moments(&self, media: MediaKey) -> Vec<Duration> {
         self.active().map_or_else(Vec::new, |tab| {
-            let own = matches!(tab.target, NoteTarget::Media(k) if k == media);
-            tab.reading
-                .moments(self.digests.get(&media).map(String::as_str), own)
+            tab.reading.moments(
+                self.digests.get(&media).map(String::as_str),
+                matches!(tab.target, NoteTarget::Media(k) if k == media),
+            )
         })
     }
 
@@ -319,6 +340,7 @@ impl NotesView {
     fn warn(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.say(msg, BannerTone::Danger, cx);
     }
+
     pub(in crate::ui) fn warn_l(
         &mut self,
         zh: &'static str,
@@ -327,9 +349,11 @@ impl NotesView {
     ) {
         self.say(self.appearance.label(zh, en), BannerTone::Danger, cx);
     }
+
     fn tell(&mut self, zh: &'static str, en: &'static str, cx: &mut Context<Self>) {
         self.say(self.appearance.label(zh, en), BannerTone::Info, cx);
     }
+
     fn later(
         &mut self,
         cx: &mut Context<Self>,
@@ -376,14 +400,22 @@ impl NotesView {
         }));
     }
 
-    fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
+    /// `greet` opens the note about the current file when none is open.
+    fn refresh_mentions(&mut self, greet: bool, cx: &mut Context<Self>) {
         self.tasks[2] = self.media.as_ref().and_then(|m| m.key).map(|key| {
             self.run_db(
                 cx,
                 move |db| store::mentions(db, key),
-                |v, found, cx| {
+                move |v, found, cx| {
                     if let Ok(rows) = found {
                         v.mentions = rows;
+                        if greet
+                            && v.active.is_none()
+                            && !v.browsing
+                            && let Some(row) = v.mentions.first()
+                        {
+                            v.open(row.key, cx);
+                        }
                         cx.notify();
                     }
                 },
@@ -392,24 +424,17 @@ impl NotesView {
     }
 
     fn refresh_related(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) else {
+        let Some(tab) = self.active() else {
             self.related.clear();
             self.tasks[1] = None;
             return;
         };
-        let links = tab.reading.media_links().clone();
-        if tab.related_sent.as_ref() == Some(&links) {
-            return;
-        }
-        tab.related_sent = Some(links.clone());
-        let (id, target) = (tab.id, tab.target.clone());
+        let (target, links) = (tab.target.clone(), tab.reading.media_links().clone());
         self.tasks[1] = Some(self.run_db(
             cx,
             move |db| store::related_links(db, &links, target.clone()),
-            move |v, found, cx| {
-                if v.active == Some(id)
-                    && let Ok(places) = found
-                {
+            |v, found, cx| {
+                if let Ok(places) = found {
                     v.related = places;
                     cx.notify();
                 }
@@ -433,15 +458,24 @@ fn search_labels(a: Appearance) -> Labels {
     }
 }
 
-fn note_style(a: Appearance) -> Style {
-    let (t, hs) = (a.tokens(), gpui::Hsla::from);
-    let size = f32::from(t.text_md) * 14. / 13.;
+/// The column sets its text a little smaller than a window of its own.
+fn note_style(a: Appearance, docked: bool) -> Style {
+    let t = a.tokens();
+    let scale = f32::from(t.text_md) / 13.;
+    let (size, line, heading) = if docked {
+        (15., 25., 1.3)
+    } else {
+        (17., 29., 32. / 17.)
+    };
     Style {
-        font: font(a.mono_font_name().to_owned()),
+        font: font(a.strong_font_name().to_owned()),
         ui_font: font(a.ui_font_name().to_owned()),
-        size: px(size),
-        line_height: px((size * 1.85).round()),
-        line_numbers: true,
+        code_font: font(a.mono_font_name().to_owned()),
+        size: px(size * scale),
+        line_height: px((line * scale).round()),
+        line_numbers: false,
+        heading,
+        measure: (!docked).then(|| px(MEASURE * scale)),
         background: t.bg.into(),
         raised: t.surface_raised.into(),
         border: t.line.into(),
@@ -450,19 +484,18 @@ fn note_style(a: Appearance) -> Style {
         code: t.text_muted.into(),
         link: t.accent.into(),
         caret: t.accent.into(),
-        selection: hs(t.accent).opacity(0.3),
-        current_line: hs(t.text).opacity(0.04),
-        matched: hs(t.accent).opacity(0.2),
+        selection: gpui::Hsla::from(t.accent).opacity(0.3),
+        current_line: gpui::transparent_black(),
+        matched: gpui::Hsla::from(t.accent).opacity(0.2),
     }
 }
 
 fn search_style(a: Appearance) -> Style {
     let t = a.tokens();
     Style {
-        font: font(a.ui_font_name().to_owned()),
-        size: t.text_sm,
-        line_height: px((f32::from(t.text_sm) * 1.5).round()),
-        ..note_style(a)
+        size: t.text_md,
+        line_height: px((f32::from(t.text_md) * 1.5).round()),
+        ..note_style(a, true)
     }
 }
 
@@ -475,33 +508,50 @@ impl Render for NotesView {
             });
         }
         let (a, t) = (self.appearance, self.appearance.tokens());
-        let main: Div = strip::vcol()
+        let room = window.viewport_size().width / t.ui_scale.max(1.);
+        self.wide = !self.docked && room >= px(WIDE);
+        let listed = !self.wide && (self.browsing || self.active().is_none());
+        let area = self.area.clone();
+        let main = parts::vcol()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.render_strip(window, cx))
-            .child(if self.active().is_some() {
-                self.render_body(window, cx)
-            } else {
-                self.render_empty(window, cx)
+            .children((!self.docked).then(|| self.render_top(window, cx)))
+            .map(|el| {
+                if listed {
+                    el.child(self.render_list(window, cx))
+                } else if self.active().is_some() {
+                    el.child(self.render_body(window, cx))
+                } else {
+                    el.child(div().flex_1())
+                }
             })
-            .children(self.render_mentions(window, cx))
             .children(self.render_damaged(window, cx))
-            .children(self.render_notice(t));
-        strip::root_box("notes-view", a)
+            .children(self.render_notice(t))
+            .map(|el| {
+                if listed || self.active().is_none() {
+                    el.child(self.render_ways(window, cx))
+                } else {
+                    el.children(self.render_foot(window, cx))
+                }
+            });
+        parts::root_box("notes-view", a)
             .accessibility_id("notes-view")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key))
             .child(
                 div()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(bounds) = bounds.first() {
+                            area.set(*bounds);
+                        }
+                    })
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .children((!self.docked && self.side).then(|| self.render_side(window, cx)))
+                    .children(self.wide.then(|| self.render_side(window, cx)))
                     .child(main),
             )
-            .children(self.render_inserts(window, cx))
-            .child(self.render_status(window, cx))
             .children(self.render_popup(window, cx))
     }
 }

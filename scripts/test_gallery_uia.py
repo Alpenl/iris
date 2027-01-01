@@ -61,7 +61,7 @@ class GalleryUIATests(unittest.TestCase):
             ("缩略图已就绪", "缩略图加载中"),
             ("397/398  打开失败", "397/398  已选媒体"),
             ("4/398  已选媒体  a.png", "2/398  已选媒体  a.png"),
-            ("gallery-width", "volume"),
+            ("tools-width", "volume"),
             ("choices gallery-all", "choices gallery-media"),
             ("gallery-photos ControlType", "gallery-all ControlType"),
             ("photo-filmstrip", "gallery-list"),

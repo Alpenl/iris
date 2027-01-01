@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-const WIDTH: u32 = 960;
+const WIDTH: u32 = 1440;
 
 #[derive(Default)]
 pub(super) struct Pictures {

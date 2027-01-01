@@ -1,4 +1,10 @@
-//! Direction C visual tokens, WCAG contrast math, and layout metrics.
+//! Direction C "Modular panels" visual tokens, WCAG contrast math, and layout metrics.
+//!
+//! All built-in themes share one modular visual language: small radii that grow with
+//! the surface (`r_xs..r_lg`), `1px` `line`/`line_strong` hairlines, layered surfaces
+//! (`bg` -> `surface` -> `surface_raised` -> `hover` -> `selected`), four calibrated
+//! WCAG AA text tiers (`text`, `text_muted`, `text_dim`, `text_faint`), and
+//! `Space Grotesk` + `IBM Plex Mono` typography scaled across all four `UiSize` tiers.
 #![allow(dead_code)]
 
 use gpui::{BoxShadow, Pixels, Rgba, point, px, rgb, rgba};
@@ -7,25 +13,30 @@ use super::model::Appearance;
 
 pub const FONT_UI: &str = "Space Grotesk";
 pub const FONT_MONO: &str = "IBM Plex Mono";
+
 pub const SPACE_XS: f32 = 4.;
 pub const SPACE_SM: f32 = 8.;
 pub const SPACE_MD: f32 = 12.;
 pub const SPACE_LG: f32 = 16.;
 pub const FLOAT_GAP: f32 = SPACE_LG;
+
 pub const ROW_H: f32 = 28.;
-pub const TIMELINE_IDLE_H: f32 = 4.;
-pub const TIMELINE_ACTIVE_H: f32 = 6.;
+
+pub const TIMELINE_IDLE_H: f32 = 3.;
+pub const TIMELINE_ACTIVE_H: f32 = 5.;
 pub const TIMELINE_HIT_H: f32 = 18.;
 
 const SHARP_END_RADIUS_PX: f32 = 1.;
 const PILL_RADIUS_PX: f32 = 999.;
 const MIN_TEXT_CONTRAST: f32 = 4.5;
 
+/// Converts a 24-bit RGB hex value into an opaque GPUI [`Rgba`].
 #[inline]
 pub(crate) fn rgb_opaque(hex: u32) -> Rgba {
     rgb(hex & 0x00ff_ffff)
 }
 
+/// Returns `color` with its alpha channel replaced by `alpha` (clamped to `0.0..=1.0`).
 #[inline]
 pub(crate) fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba {
@@ -34,6 +45,7 @@ pub(crate) fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     }
 }
 
+/// Linearly blends `from` toward `to` by `t` in sRGB space, preserving opaque alpha.
 #[inline]
 pub(crate) fn blend(from: Rgba, to: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0., 1.);
@@ -56,6 +68,7 @@ fn linearize_srgb(channel: f32) -> f32 {
     }
 }
 
+/// WCAG 2.1 relative luminance (`0.0` black .. `1.0` white).
 #[inline]
 pub(crate) fn relative_luminance(color: Rgba) -> f32 {
     0.2126 * linearize_srgb(color.r)
@@ -63,6 +76,7 @@ pub(crate) fn relative_luminance(color: Rgba) -> f32 {
         + 0.0722 * linearize_srgb(color.b)
 }
 
+/// Alpha-composites `foreground` over opaque `background`.
 #[inline]
 pub(crate) fn composite(foreground: Rgba, background: Rgba) -> Rgba {
     let a = foreground.a.clamp(0., 1.);
@@ -74,6 +88,7 @@ pub(crate) fn composite(foreground: Rgba, background: Rgba) -> Rgba {
     }
 }
 
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`) of `foreground` composited over `background`.
 #[inline]
 pub(crate) fn contrast_ratio(foreground: Rgba, background: Rgba) -> f32 {
     let a = relative_luminance(composite(foreground, background));
@@ -81,13 +96,19 @@ pub(crate) fn contrast_ratio(foreground: Rgba, background: Rgba) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// Picks a WCAG-legible foreground color on top of `accent` and `accent_hover`.
+///
+/// Matches main's Direction C rule (`accent_text = window_bg`) whenever `bg`
+/// clears 4.5:1 on both resting and hovered accent surfaces, falling back to
+/// dark ink or pure white when a custom palette requires higher contrast.
 fn derive_on_accent(bg: Rgba, accent: Rgba, accent_hover: Rgba) -> Rgba {
     if contrast_ratio(bg, accent) >= MIN_TEXT_CONTRAST
         && contrast_ratio(bg, accent_hover) >= MIN_TEXT_CONTRAST
     {
         return bg;
     }
-    let (dark, light) = (rgb_opaque(0x0e0f11), rgb_opaque(0xffffff));
+    let dark = rgb_opaque(0x0e0f11);
+    let light = rgb_opaque(0xffffff);
     let dark_min = contrast_ratio(dark, accent).min(contrast_ratio(dark, accent_hover));
     let light_min = contrast_ratio(light, accent).min(contrast_ratio(light, accent_hover));
     if dark_min >= light_min { dark } else { light }
@@ -180,16 +201,6 @@ impl Default for ThemeTokens {
     }
 }
 
-fn box_shadow(color: Rgba, y: f32, blur: f32) -> BoxShadow {
-    BoxShadow {
-        color: color.into(),
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(0.),
-        inset: false,
-    }
-}
-
 impl ThemeTokens {
     /// Derives the complete token table from `appearance`.
     pub fn from_appearance(appearance: Appearance) -> Self {
@@ -234,35 +245,37 @@ impl ThemeTokens {
                 rgb_opaque(ext.card_bg),
             )
         } else {
-            let contrast_ink = rgb_opaque(if is_light { 0x000000 } else { 0xffffff });
-            let raised = blend(
-                surface,
-                if is_light {
-                    rgb_opaque(0xffffff)
-                } else {
-                    hover
-                },
-                if is_light { 0.5 } else { 0.55 },
-            );
-            let strong = blend(line, contrast_ink, if is_light { 0.14 } else { 0.12 });
+            let raised = if is_light {
+                blend(surface, rgb_opaque(0xffffff), 0.5)
+            } else {
+                blend(surface, hover, 0.55)
+            };
+            let strong = if is_light {
+                blend(line, rgb_opaque(0x000000), 0.14)
+            } else {
+                blend(line, rgb_opaque(0xffffff), 0.12)
+            };
             let danger = rgb_opaque(if is_light { 0xc81e1e } else { 0xf05252 });
             let overlay = with_alpha(surface, if is_light { 0.92 } else { 0.90 });
-            let buffer = blend(track, contrast_ink, 0.18);
+            let buffer = if is_light {
+                blend(track, rgb_opaque(0x000000), 0.18)
+            } else {
+                blend(track, rgb_opaque(0xffffff), 0.18)
+            };
             (
                 raised, strong, danger, overlay, buffer, hover, surface, surface, bg,
             )
         };
 
-        let tint_alpha = if is_light { 0.12 } else { 0.15 };
-        let accent_tint = with_alpha(accent, tint_alpha);
-        let accent_hover = blend(
-            accent,
-            rgb_opaque(if is_light { 0x000000 } else { 0xffffff }),
-            0.10,
-        );
+        let accent_tint = with_alpha(accent, if is_light { 0.12 } else { 0.15 });
+        let accent_hover = if is_light {
+            blend(accent, rgb_opaque(0x000000), 0.10)
+        } else {
+            blend(accent, rgb_opaque(0xffffff), 0.10)
+        };
         let accent_glow = with_alpha(accent, if is_light { 0.22 } else { 0.28 });
         let on_accent = derive_on_accent(bg, accent, accent_hover);
-        let danger_tint = with_alpha(danger, tint_alpha);
+        let danger_tint = with_alpha(danger, if is_light { 0.12 } else { 0.15 });
 
         let space_scale = (m.text / 13.).max(1.);
         let sp = |base: f32| px((base * space_scale).round());
@@ -349,13 +362,6 @@ impl ThemeTokens {
         px(SHARP_END_RADIUS_PX)
     }
 
-    /// `(width, height, radius)` for the timeline scrub thumb, a slim upright bar.
-    #[inline]
-    pub fn timeline_thumb_geometry(self, active: bool) -> (f32, f32, Pixels) {
-        let (w, h) = if active { (6., 12.) } else { (4., 10.) };
-        (w, h, px(SHARP_END_RADIUS_PX))
-    }
-
     /// Layered drop shadow calibrated for floating docks, palette spotlight, and modals.
     pub fn elevation_shadow(self) -> Vec<BoxShadow> {
         let (outer, inner) = if self.is_light {
@@ -363,17 +369,38 @@ impl ThemeTokens {
         } else {
             (rgba(0x00000073), rgba(0x00000040))
         };
-        vec![box_shadow(outer, 8., 24.), box_shadow(inner, 2., 6.)]
+        vec![
+            BoxShadow {
+                color: outer.into(),
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            BoxShadow {
+                color: inner.into(),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ]
     }
 
     /// Compact crisp shadow for popovers, tooltips, and floating HUD cards.
     pub fn popover_shadow(self) -> Vec<BoxShadow> {
-        let color = rgba(if self.is_light {
-            0x0f172a1c
+        let color = if self.is_light {
+            rgba(0x0f172a1c)
         } else {
-            0x00000059
-        });
-        vec![box_shadow(color, 4., 14.)]
+            rgba(0x00000059)
+        };
+        vec![BoxShadow {
+            color: color.into(),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(14.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
     }
 }
 

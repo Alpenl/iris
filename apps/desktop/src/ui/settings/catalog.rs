@@ -143,10 +143,8 @@ define_opts! {
     OPT_START_WINDOW = [opt("继承上次状态", "Restore previous"), opt("默认尺寸居中", "Default centered")];
     OPT_UI_SIZE = [opt("小", "Small"), opt("标准", "Standard"), opt("大", "Large"), opt("特大", "Extra large")];
     OPT_FRAME = [opt("标准", "Standard"), opt("无边框", "Frameless")];
-    OPT_DOCK = [opt("贴底", "Docked"), opt("悬浮胶囊", "Floating")];
     OPT_TIMELINE_VIS = [opt("悬停", "Hover"), opt("始终", "Always"), opt("隐藏", "Hidden")];
     OPT_TIMELINE_STYLE = [opt("传统", "Standard"), opt("高能", "Energy")];
-    OPT_SIDEBAR_SIDE = [opt("左侧", "Left"), opt("右侧", "Right")];
     OPT_ON_TOP = [opt("从不", "Never"), opt("始终", "Always"), opt("仅播放时", "Playing")];
     OPT_HIDE_MS = [same("1.5s"), same("2s"), same("3s"), same("5s")];
     OPT_OSD_POS = [opt("顶部居中", "Top center"), opt("左上", "Top left"), opt("右上", "Top right"), opt("底部居中", "Bottom center")];
@@ -239,17 +237,12 @@ define_settings! {
     StartWindow ("start_window") in General : ("启动窗口", "Startup window") | "launch startup restore centered" => Segmented(OPT_START_WINDOW);
     UiSize ("ui_size") in Appearance : ("界面大小", "Interface size") | "scale zoom density 缩放 字体大小" => Segmented(OPT_UI_SIZE);
     FramelessWindow ("frameless_window") in Appearance : ("窗口", "Window") | "frame chrome borderless 无边框" => Segmented(OPT_FRAME);
-    DockStyle ("dock_style") in Appearance : ("控制栏", "Controls bar") | "dock floating pill 悬浮 贴底" => Segmented(OPT_DOCK);
     TimelineVisibility ("timeline_visibility") in Appearance : ("进度条显示", "Timeline display") | "timeline scrub seekbar 进度条 悬停 隐藏" => Segmented(OPT_TIMELINE_VIS);
     TimelineStyle ("timeline_style") in Appearance : ("进度条样式", "Timeline style")
         desc ("高能用曲线显示热度或响度", "Energy shows a heat or loudness curve")
         | "curve heatmap loudness 高能 曲线 传统" => Segmented(OPT_TIMELINE_STYLE);
-    SidebarSide ("sidebar_side") in Appearance : ("侧栏位置", "Sidebar side")
-        desc ("笔记在另一侧", "Notes open on the other side")
-        | "sidebar left right 侧边栏 左侧 右侧" => Segmented(OPT_SIDEBAR_SIDE);
     AlwaysOnTopMode ("always_on_top_mode") in Appearance @adv [SECTION_WINDOW] : ("窗口置顶", "Always on top") | "pin topmost float 置顶" => Segmented(OPT_ON_TOP);
     MusicModeFit ("music_mode_fit") in Appearance @adv [SECTION_WINDOW] : ("音乐模式贴合封面", "Fit window to album cover") | "music audio cover fit 音乐 封面" => Toggle;
-    SidebarEdgeReveal ("sidebar_edge_reveal") in Appearance @adv [SECTION_WINDOW] : ("窗口边缘悬停展开侧栏", "Reveal sidebar on window edge hover") | "edge hover reveal sidebar 悬停 侧栏" => Toggle;
     FineTools ("fine_tools") in Appearance @adv [SECTION_CONTROLS] : ("控制栏精修工具", "Dock precision tools")
         desc ("显示逐帧和 A-B 循环按钮", "Show frame-step and A-B loop buttons in dock")
         | "frame step ab loop precision 逐帧 循环" => Toggle;
@@ -391,10 +384,8 @@ define_string_segments! {
     Language => (language, 1, ["system", "zh", "en"]),
     StartWindow => (start_window, 0, ["inherit", "default"]),
     UiSize => (ui_size, 1, ["small", "standard", "large", "xlarge"]),
-    DockStyle => (dock_style, 0, ["docked", "floating"]),
     TimelineVisibility => (timeline_visibility, 1, ["hover", "always", "hidden"]),
     TimelineStyle => (timeline_style, 0, ["standard", "energy"]),
-    SidebarSide => (sidebar_side, 0, ["left", "right"]),
     AlwaysOnTopMode => (always_on_top_mode, 0, ["never", "always", "while_playing"]),
     OsdPosition => (osd_position, 0, ["top_center", "top_left", "top_right", "bottom_center"]),
     FullscreenClock => (fullscreen_clock, 0, ["off", "hm", "hms"]),
@@ -429,7 +420,7 @@ macro_rules! define_toggles {
 }
 
 define_toggles! {
-    MusicModeFit => music_mode_fit, SidebarEdgeReveal => sidebar_edge_reveal,
+    MusicModeFit => music_mode_fit,
     FineTools => fine_tools, ResumePlayback => resume_playback,
     SingleWindow => single_window, FitWindowToVideo => fit_window_to_video,
     RememberWindowSize => remember_window_size, SimultaneousPlayback => simultaneous_playback,

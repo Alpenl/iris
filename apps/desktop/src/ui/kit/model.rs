@@ -411,6 +411,13 @@ impl Appearance {
             .as_ref()
             .map_or(self.font(), FontName::as_str)
     }
+    /// The bundled UI face comes in one weight, so heavier text uses the
+    /// system family.
+    pub fn strong_font_name(&self) -> &str {
+        self.ui_font_custom
+            .as_ref()
+            .map_or(".SystemUIFont", FontName::as_str)
+    }
     /// Active monospace font family including validated custom font names.
     pub fn mono_font_name(&self) -> &str {
         self.mono_font_custom

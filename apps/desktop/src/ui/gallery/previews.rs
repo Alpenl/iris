@@ -321,32 +321,26 @@ impl Desktop {
 pub(super) struct ArtSpec {
     pub width: f32,
     pub height: f32,
+    /// Zero stands for a bare icon.
+    pub radius: f32,
     pub current: bool,
     pub selected: bool,
-    pub framed: bool,
-    pub cover: bool,
 }
 
 impl Desktop {
     pub(super) fn gallery_art(&self, row: Row, glyph: Glyph, spec: ArtSpec, t: ThemeTokens) -> Div {
         let previews = &self.gallery.previews;
-        let frame_border = if spec.current || spec.selected {
-            t.line_strong
-        } else {
-            t.line
-        };
+        let framed = spec.radius > 0.;
         let frame = div()
             .flex_none()
             .w(px(spec.width))
             .h(px(spec.height))
-            .rounded(t.r_sm)
+            .rounded(px(spec.radius))
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
-            .when(spec.framed, |el| {
-                el.bg(t.bg).border_1().border_color(frame_border)
-            });
+            .when(framed, |el| el.bg(t.hover));
         if row.pictured()
             && previews.owner.same(&self.gallery.mount)
             && previews.queue.verified(row.id)
@@ -355,11 +349,8 @@ impl Desktop {
             return frame.child(
                 img(tile.image.clone())
                     .size_full()
-                    .object_fit(if spec.cover {
-                        ObjectFit::Cover
-                    } else {
-                        ObjectFit::Contain
-                    }),
+                    .rounded(px(spec.radius))
+                    .object_fit(ObjectFit::Cover),
             );
         }
         if row.photo
@@ -391,7 +382,7 @@ impl Desktop {
         };
         frame.child(kit::icons::render_px(
             glyph,
-            px(spec.height.min(if spec.framed { 16. } else { 14. })),
+            px(spec.height.min(if spec.height > 40. { 20. } else { 16. })),
             icon_color,
         ))
     }

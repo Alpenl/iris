@@ -286,14 +286,10 @@ STEPS = r"""
             }
             Mark 'stopped'
             $list = Find-IrisNode 'gallery-list'
-            if (!$list) { throw 'gallery missing' }
             $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty,$types::ListItem)
-            if ($list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
-            # The gallery trigger exposes ExpandCollapse, not Invoke.
-            $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
-            $expand = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
-            $trigger.GetCurrentPattern($expand).Collapse()
-            $null = Wait-Iris 'gallery-closed' { !(Find-IrisNode 'gallery-list') }
+            if ($list -and $list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
+            # With nothing open the column always stays, so it has no switch.
+            if (Find-IrisNode 'tools') { throw 'column can be hidden' }
         } elseif ($case -ceq 'split') {
             Source-Button 'video' '\.mp4'
             Source-Button 'choose-audio' '^选择独立音轨'

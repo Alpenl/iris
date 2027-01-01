@@ -269,9 +269,6 @@ preferences! {
     /// An energy curve needs data. Without it the bar looks standard.
     timeline_style, TimelineStyle: String = "energy";
     timeline_visibility, TimelineVisibility: String = "always";
-    dock_style, DockStyle: String = "docked";
-    sidebar_side, SidebarSide: String = "left";
-    sidebar_edge_reveal, SidebarEdgeReveal: bool = false;
     end_behavior, EndBehavior: String = "pause";
     /// Percent while the right arrow is held. Zero leaves the key alone.
     hold_speed, HoldSpeed: u16 = 200u16;
@@ -348,8 +345,6 @@ impl Preferences {
             && ok(&self.language, "system|zh|en")
             && ok(&self.timeline_style, "standard|energy")
             && ok(&self.timeline_visibility, "hover|always|hidden")
-            && ok(&self.dock_style, "docked|floating")
-            && ok(&self.sidebar_side, "left|right")
             && ok(&self.end_behavior, "pause|next|repeat_all|loop|shuffle")
             && ok(&self.screenshot_format, "png|jpeg|webp")
             && ok(&self.start_window, "inherit|default")

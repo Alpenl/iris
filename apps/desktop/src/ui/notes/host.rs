@@ -37,7 +37,6 @@ struct Link {
 #[derive(Default)]
 pub(in crate::ui) struct Capture {
     panel: Option<panel::Panel>,
-    typing: bool,
     link: Option<Link>,
     look: Option<Appearance>,
     jump: jump::Jump,
@@ -52,9 +51,7 @@ impl Capture {
     pub(in crate::ui) fn followed(&self) -> bool {
         self.link.is_some()
     }
-    pub(in crate::ui) fn typing(&self) -> bool {
-        self.typing
-    }
+
     pub(in crate::ui) fn moments(&self) -> &[Duration] {
         self.link.as_ref().map_or(&[], |l| &l.moments)
     }

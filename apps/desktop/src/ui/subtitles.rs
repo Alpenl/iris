@@ -303,12 +303,12 @@ impl Desktop {
     /// them above the controls itself.
     pub(super) fn lift_embedded_captions(&self, window: &Window) {
         let Some(media) = &self.media else { return };
-        let stage = window.viewport_size();
-        let stage_h = f64::from(f32::from(stage.height));
+        let [width, height] = self.tools.room(window);
+        let stage_h = f64::from(height);
         let shown = self
             .video
             .layout()
-            .and_then(|layout| layout.fit(f32::from(stage.width).into(), stage_h));
+            .and_then(|layout| layout.fit(width.into(), stage_h));
         media.lift_captions(shown.map_or(0, |(_, picture_h)| {
             covered_percent(self.floating_dock(window).into(), stage_h, picture_h)
         }));

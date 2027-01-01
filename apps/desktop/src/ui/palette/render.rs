@@ -100,10 +100,12 @@ fn row_value(page: Page, row: &Candidate, hint: &SharedString, a: Appearance) ->
 
 impl Desktop {
     /// The leading title bar menu on Windows and Linux.
-    pub(in crate::ui) fn menu_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let a = self.workspace_appearance(cx);
+    pub(in crate::ui) fn menu_button(
+        &self,
+        a: kit::Appearance,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = a.tokens();
-        let open = self.palette.is_some();
         let label = a.label("命令面板", "Commands");
         let keys = self
             .keymap
@@ -116,7 +118,7 @@ impl Desktop {
             |view, window, cx| view.begin_palette(window, cx),
         )
         .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")));
-        kit::style_title_button(button, Glyph::Menu, open, t).tooltip(kit::tooltip_view(
+        kit::style_round_button(button, Glyph::Menu, t).tooltip(kit::tooltip_view(
             t,
             label,
             keys.into_iter().next().map(Into::into),

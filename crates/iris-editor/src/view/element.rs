@@ -13,7 +13,6 @@ use std::{ops::Range, rc::Rc};
 
 pub(super) const FOLD_WIDTH: Pixels = px(20.);
 pub(super) const SCROLLBAR: Pixels = px(12.);
-const TAG_INSET: Point<Pixels> = point(px(2.), px(3.));
 
 pub(super) struct EditorElement {
     pub editor: Entity<Editor>,
@@ -118,10 +117,11 @@ impl Element for EditorElement {
                     if let Some((img, _)) = &line.picture {
                         if let Some(a) = line.picture_bounds(origin) {
                             let _ =
-                                w.paint_image(a, a, Corners::all(px(6.)), img.clone(), 0, false);
+                                w.paint_image(a, a, Corners::all(px(10.)), img.clone(), 0, false);
                         }
                     } else {
-                        let _ = line.shaped.paint(origin, lh, TextAlign::Left, None, w, cx);
+                        let rh = line.row_height(lh);
+                        let _ = line.shaped.paint(origin, rh, TextAlign::Left, None, w, cx);
                     }
                 }
                 p.over.drain(..).for_each(|q| w.paint_quad(q));
@@ -188,8 +188,11 @@ impl Editor {
             FOLD_WIDTH
         };
         let right = if multi { SCROLLBAR + px(4.) } else { px(2.) };
-        let tl = bounds.left() + gutter;
-        let tr = (bounds.right() - right).max(tl + px(40.));
+        let spare = style.measure.map_or(px(0.), |measure| {
+            (bounds.size.width - gutter - right - measure).max(px(0.))
+        });
+        let tl = bounds.left() + gutter + (spare / 2.).round();
+        let tr = (bounds.right() - right - (spare / 2.).round()).max(tl + px(40.));
         let text = Bounds::from_corners(point(tl, bounds.top()), point(tr, bounds.bottom()));
         if self.wrap != text.size.width {
             self.wrap = text.size.width;
@@ -237,13 +240,6 @@ impl Editor {
                 let b = rect(point(bounds.left(), *y), bounds.size.width, line.height(lh));
                 under.push(fill(b, style.current_line));
             }
-            for tag in &line.tags {
-                for r in line.cover(tag.clone(), false, origin, lh) {
-                    let a =
-                        Bounds::from_corners(r.origin + TAG_INSET, r.bottom_right() - TAG_INSET);
-                    under.push(fill(a, style.link.opacity(0.14)).corner_radii(px(4.)));
-                }
-            }
             let mut cover = |r: &Range<usize>, past: bool, color| {
                 if r.start <= span.end && r.end >= span.start {
                     let p = r.start.max(span.start) - span.start..r.end.min(span.end) - span.start;
@@ -281,17 +277,23 @@ impl Editor {
             if multi {
                 if style.line_numbers {
                     let num = self.chrome(if active { 2 } else { 1 }, line.index, w);
-                    labels.push((num.clone(), point(tl - FOLD_WIDTH - num.width(), *y)));
+                    let drop = (line.row_height(lh) - lh) / 2.;
+                    let at = point(tl - FOLD_WIDTH - num.width(), *y + drop);
+                    labels.push((num.clone(), at));
                 }
                 if let Some(range) = self.model.fold_range(line.index) {
                     let folded = self.model.is_folded(line.index);
                     let sign = self.chrome(3, usize::from(folded), w);
                     let sx = tl - FOLD_WIDTH + (FOLD_WIDTH - sign.width()) / 2.;
-                    labels.push((sign, point(sx, *y)));
+                    let drop = (line.row_height(lh) - lh) / 2.;
+                    labels.push((sign, point(sx, *y + drop)));
                     if folded {
                         let row = line.rows.len() - 1;
                         let note = format!("{} {}", range.len(), self.labels.folded);
-                        let pos = point(left + line.x(row, line.len()) + px(16.), *y + lh * row);
+                        let pos = point(
+                            left + line.x(row, line.len()) + px(16.),
+                            *y + drop + line.row_height(lh) * row,
+                        );
                         labels.push((self.label(note, style.dim, w), pos));
                     }
                 }

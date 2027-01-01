@@ -684,7 +684,7 @@ impl Desktop {
     }
 
     /// The bar holds decisions about the opened files. An item that simply
-    /// plays needs none, as the title and the sidebar already name it.
+    /// plays needs none, as the title and the column already name it.
     fn needs_input_bar(&self) -> bool {
         let rows = &self.inputs.navigation;
         let Some(item) = rows.batch.items().get(rows.row) else {
@@ -694,7 +694,7 @@ impl Desktop {
             || rows.can_select(&self.player)
             || self.gallery.slideshow_active()
             || self.software_offer(rows.row).is_some()
-            // The sidebar lists only media, so a mixed gesture reaches its
+            // The list shows only media, so a mixed gesture reaches its
             // documents from here.
             || rows
                 .batch

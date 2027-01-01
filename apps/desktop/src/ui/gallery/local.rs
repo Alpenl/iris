@@ -161,8 +161,8 @@ mod tests {
         let after = batch(&["a.jpg", "b.mp4", "a.jpg"]);
         let next = source(&after, &browser).unwrap();
         assert_eq!(
-            rows.replace(next.rows, None, true, 48. + 9.),
-            Some(96. + 9.)
+            rows.replace(next.rows, None, true, 80. + 9.),
+            Some(160. + 9.)
         );
         let row = rows.selected().unwrap();
         assert_eq!(row.slot, 3);
@@ -237,7 +237,7 @@ mod tests {
         let mut rows = Rows::default();
         rows.replace(input.rows, batch.start_row(), false, 0.)
             .unwrap();
-        assert_eq!(rows.navigate("pagedown", 375.), Some(6));
+        assert_eq!(rows.navigate("pagedown", 375.), Some(3));
         assert_eq!(rows.navigate("pageup", 375.), Some(0));
         assert_eq!(rows.navigate("down", 375.), Some(1));
         let first = rows.selected().unwrap();
@@ -270,7 +270,7 @@ mod tests {
         rows.follow(batch.start_row());
         assert_eq!(rows.target(), Some(3));
         assert_eq!(rows.navigate("end", 308.), Some(396));
-        assert_eq!(rows.strip_range(880.), 386..397);
+        assert_eq!(rows.strip_range(880.), 387..397);
         assert_eq!(rows.target(), Some(3));
         assert_eq!(batch.start_row(), Some(3));
     }

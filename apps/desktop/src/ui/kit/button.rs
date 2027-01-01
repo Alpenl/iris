@@ -1,4 +1,9 @@
 //! Theme-driven Direction C action buttons and composable `Stateful<Div>` style decorators.
+//!
+//! Preserves full AccessKit semantics (`Role::Button`, `accessibility_id`, `aria_label`,
+//! `aria_description`, optional `aria_toggled`, `set_disabled`/`set_busy`, `focus_visible`)
+//! and guarantees one single availability decision (`!disabled && !busy`) governs pointer
+//! callbacks, keyboard/AX actions, cursor style, hover/active states, and disabled opacity.
 #![allow(dead_code)]
 
 use gpui::{
@@ -8,10 +13,15 @@ use gpui::{
 };
 
 use super::icons::{self, Glyph, IconSize};
-use super::tokens::ThemeTokens;
+use super::tokens::{ThemeTokens, with_alpha};
 
+/// Group name registered on ghost/icon buttons so child glyphs brighten on hover.
 pub const GHOST_GROUP: &str = "kit-ghost";
 
+/// Diameter of a round icon button at the standard size.
+const ROUND: f32 = 36.;
+
+/// Visual appearance variants matching main's Direction C modular button hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -21,6 +31,7 @@ pub enum ButtonVariant {
     Chip,
 }
 
+/// Height and padding scale aligned with [`ThemeTokens`] control metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonSize {
     Xs,
@@ -28,6 +39,7 @@ pub enum ButtonSize {
     Md,
 }
 
+/// Composable visual state for button styling decorators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ButtonStyle {
     pub variant: ButtonVariant,
@@ -52,48 +64,24 @@ impl ButtonStyle {
         self.selected = selected;
         self
     }
+
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
+
     pub const fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
     }
+
     #[inline]
     pub const fn enabled(self) -> bool {
         !self.disabled && !self.busy
     }
 }
 
-fn gate_enabled(el: Stateful<Div>, enabled: bool) -> Stateful<Div> {
-    if enabled {
-        el
-    } else {
-        el.opacity(0.45).cursor_default()
-    }
-}
-
-fn style_ghost_states(
-    el: Stateful<Div>,
-    enabled: bool,
-    selected: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    gate_enabled(
-        el.when(selected, |d| d.bg(t.selected)).when(enabled, |d| {
-            d.group(GHOST_GROUP)
-                .cursor_pointer()
-                .when(!selected, |d| {
-                    d.hover(move |s| s.bg(t.hover).text_color(t.text))
-                })
-                .active(move |s| s.bg(t.selected))
-                .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
-        }),
-        enabled,
-    )
-}
-
+/// Applies cursor and disabled dimming while gating `action` on `enabled`.
 pub fn resolve_action<A>(
     base: Stateful<Div>,
     enabled: bool,
@@ -120,90 +108,112 @@ pub fn bind_in_row(
     }
 }
 
+/// Renders a glyph inside a `GHOST_GROUP` button that brightens to `t.text` on hover.
 pub fn icon_on_ghost(glyph: Glyph, size: IconSize, color: Rgba, t: ThemeTokens) -> Svg {
     icons::render(glyph, size, color, t).group_hover(GHOST_GROUP, move |s| s.text_color(t.text))
 }
 
-/// Decorates an existing `Stateful<Div>` with Direction C button geometry, fills, and focus ring
+/// Decorates an existing `Stateful<Div>` (such as `kit::command_button(...)`) with
+/// Direction C button geometry, borders, fills, hover/active states, and focus ring
 /// without altering its AccessKit ID, role, focus handle, or listeners.
 pub fn style_button(el: Stateful<Div>, style: ButtonStyle, t: ThemeTokens) -> Stateful<Div> {
-    let (enabled, selected) = (style.enabled(), style.selected);
-    let xs_h = px((f32::from(t.control_h_sm) - 2.).max(20.));
-    let (h, pad_x, text_sz, default_r) = match style.size {
-        ButtonSize::Xs => (xs_h, px(7.), t.text_xs, t.r_sm),
+    let enabled = style.enabled();
+    let selected = style.selected;
+    let (h, pad_x, text_sz, default_radius) = match style.size {
+        ButtonSize::Xs => (
+            px((f32::from(t.control_h_sm) - 2.).max(20.)),
+            px(7.),
+            t.text_xs,
+            t.r_sm,
+        ),
         ButtonSize::Sm => (t.control_h_sm, t.sp_2, t.text_sm, t.r_sm),
         ButtonSize::Md => (t.control_h_md, t.sp_3, t.text_md, t.r_md),
     };
-    let is_ghost = style.variant == ButtonVariant::Ghost;
-    let is_chip = style.variant == ButtonVariant::Chip;
+    let radius = match style.variant {
+        ButtonVariant::Ghost | ButtonVariant::Chip => t.r_sm,
+        ButtonVariant::Primary | ButtonVariant::Secondary | ButtonVariant::Danger => default_radius,
+    };
+    let pad_x = match style.variant {
+        ButtonVariant::Ghost => px(6.),
+        _ => pad_x,
+    };
+    let gap = match style.variant {
+        ButtonVariant::Chip => px(5.),
+        _ => px(6.),
+    };
+
     let base = el
         .flex_none()
         .h(h)
-        .px(if is_ghost { px(6.) } else { pad_x })
+        .px(pad_x)
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(if is_chip { 5. } else { 6. }))
-        .rounded(if is_ghost || is_chip {
-            t.r_sm
-        } else {
-            default_r
-        })
+        .gap(gap)
+        .rounded(radius)
         .border_1()
         .text_size(text_sz)
         .whitespace_nowrap();
 
-    let cta_states = |d: Stateful<Div>, hover_bg: Rgba, hover_fg: Rgba| {
-        gate_enabled(
-            d.when(enabled, |d| {
+    let base = match style.variant {
+        ButtonVariant::Primary => base
+            .bg(t.accent)
+            .border_color(t.accent)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.on_accent)
+            .when(enabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    .hover(move |s| s.bg(t.accent_hover))
                     .active(|s| s.opacity(0.85))
                     .focus_visible(move |s| s.border_color(t.text))
             }),
-            enabled,
-        )
+        ButtonVariant::Secondary | ButtonVariant::Chip => base
+            .bg(if selected { t.selected } else { t.hover })
+            .border_color(rgba(0))
+            .text_color(if selected { t.text } else { t.text_muted })
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .when(!selected, |d| {
+                        d.hover(move |s| s.bg(t.selected).text_color(t.text))
+                    })
+                    .active(move |s| s.bg(t.selected))
+                    .focus_visible(move |s| s.border_color(t.accent))
+            }),
+        ButtonVariant::Ghost => base
+            .border_color(rgba(0))
+            .when(selected, |d| d.bg(t.selected))
+            .text_color(if selected { t.text } else { t.text_dim })
+            .when(enabled, |d| {
+                d.group(GHOST_GROUP)
+                    .cursor_pointer()
+                    .when(!selected, |d| {
+                        d.hover(move |s| s.bg(t.hover).text_color(t.text))
+                    })
+                    .active(move |s| s.bg(t.selected))
+                    .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
+            }),
+        ButtonVariant::Danger => base
+            .bg(if selected { t.danger_tint } else { t.hover })
+            .border_color(rgba(0))
+            .text_color(t.danger)
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(t.danger).text_color(t.bg))
+                    .active(|s| s.opacity(0.85))
+                    .focus_visible(move |s| s.border_color(t.text))
+            }),
     };
-    match style.variant {
-        ButtonVariant::Primary => cta_states(
-            base.bg(t.accent)
-                .border_color(t.accent)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.on_accent),
-            t.accent_hover,
-            t.on_accent,
-        ),
-        ButtonVariant::Danger => cta_states(
-            base.bg(if selected { t.danger_tint } else { t.hover })
-                .border_color(rgba(0))
-                .text_color(t.danger),
-            t.danger,
-            t.bg,
-        ),
-        ButtonVariant::Secondary | ButtonVariant::Chip => gate_enabled(
-            base.bg(if selected { t.selected } else { t.hover })
-                .border_color(rgba(0))
-                .text_color(if selected { t.text } else { t.text_muted })
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .when(!selected, |d| {
-                            d.hover(move |s| s.bg(t.selected).text_color(t.text))
-                        })
-                        .active(move |s| s.bg(t.selected))
-                        .focus_visible(move |s| s.border_color(t.accent))
-                }),
-            enabled,
-        ),
-        ButtonVariant::Ghost => style_ghost_states(
-            base.border_color(rgba(0))
-                .text_color(if selected { t.text } else { t.text_dim }),
-            enabled,
-            selected,
-            t,
-        ),
+
+    if enabled {
+        base
+    } else {
+        base.opacity(0.45).cursor_default()
     }
 }
 
+/// Decorates an existing `Stateful<Div>` (such as `command_button`) as a crisp Direction C
+/// square icon button (`compact = false` -> `control_h_md`/`IconSize::Md`, `compact = true`
+/// -> `control_h_sm`/`IconSize::Sm`) and mounts the tinted SVG glyph.
 pub fn style_icon_button(
     el: Stateful<Div>,
     glyph: Glyph,
@@ -219,28 +229,36 @@ pub fn style_icon_button(
         (t.control_h_md, IconSize::Md)
     };
     let fg = if selected { t.text } else { t.text_dim };
-    style_ghost_states(
-        el.flex_none()
-            .h(h)
-            .min_w(h)
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(t.r_sm)
-            .border_1()
-            .border_color(rgba(0))
-            .text_color(fg),
-        enabled,
-        selected,
-        t,
-    )
-    .child(
-        icons::render(glyph, icon_sz, fg, t).when(enabled && !selected, |s| {
-            s.group_hover(GHOST_GROUP, move |st| st.text_color(t.text))
-        }),
-    )
+    el.flex_none()
+        .h(h)
+        .min_w(h)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.r_sm)
+        .border_1()
+        .border_color(rgba(0))
+        .text_color(fg)
+        .when(selected, |d| d.bg(t.selected))
+        .when(enabled, |d| {
+            d.group(GHOST_GROUP)
+                .cursor_pointer()
+                .when(!selected, |d| {
+                    d.hover(move |s| s.bg(t.hover).text_color(t.text))
+                })
+                .active(move |s| s.bg(t.selected))
+                .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
+        })
+        .when(!enabled, |d| d.opacity(0.45).cursor_default())
+        .child(
+            icons::render(glyph, icon_sz, fg, t).when(enabled && !selected, |s| {
+                s.group_hover(GHOST_GROUP, move |st| st.text_color(t.text))
+            }),
+        )
 }
 
+/// Decorates an existing `Stateful<Div>` as the button before a title that
+/// leads back to the page above.
 pub fn style_back_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
     style_button(
         el,
@@ -254,29 +272,59 @@ pub fn style_back_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
     .child("‹")
 }
 
-pub fn style_title_button(
-    el: Stateful<Div>,
-    glyph: Glyph,
-    open: bool,
-    t: ThemeTokens,
-) -> Stateful<Div> {
-    let ink = if open { t.text } else { t.text_dim };
+/// Decorates an existing `Stateful<Div>` as a round icon button. It has no
+/// ground until the pointer is on it, so it works on a picture as well.
+pub fn style_round_button(el: Stateful<Div>, glyph: Glyph, t: ThemeTokens) -> Stateful<Div> {
+    let scale = t.ui_scale.max(1.);
     el.flex_none()
-        .size(t.control_h_sm)
+        .size(px((ROUND * scale).round()))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(t.r_sm)
+        .rounded_full()
         .border_1()
         .border_color(rgba(0))
-        .group(GHOST_GROUP)
         .cursor_pointer()
-        .hover(move |s| s.bg(t.hover))
-        .active(move |s| s.bg(t.selected))
+        .hover(move |s| s.bg(with_alpha(t.text, 0.1)))
+        .active(move |s| s.bg(with_alpha(t.text, 0.16)))
         .focus_visible(move |s| s.border_color(t.accent))
-        .child(icon_on_ghost(glyph, IconSize::Md, ink, t))
+        .child(icons::render_px(glyph, px((18. * scale).round()), t.text))
 }
 
+/// Decorates an existing `Stateful<Div>` as a pill with a soft ground.
+pub fn style_pill_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
+    let height = px((32. * t.ui_scale.max(1.)).round());
+    el.flex_none()
+        .h(height)
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(height / 2.)
+        .border_1()
+        .border_color(rgba(0))
+        .bg(t.hover)
+        .whitespace_nowrap()
+        .text_size(t.text_md)
+        .text_color(t.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.selected))
+        .focus_visible(move |s| s.border_color(t.accent))
+}
+
+/// The row of pills that ends the column.
+pub fn pill_row() -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .px(px(20.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+}
+
+/// Decorates an existing `Stateful<Div>` as a monospace ghost text button (e.g. `1.00×`, `1:1`).
 pub fn style_mono_button(
     el: Stateful<Div>,
     selected: bool,
@@ -293,6 +341,7 @@ pub fn style_mono_button(
     .font_family(t.font_mono)
 }
 
+/// Decorates an existing `Stateful<Div>` as a compact Direction C chip button.
 pub fn style_chip_button(
     el: Stateful<Div>,
     active: bool,
@@ -322,7 +371,7 @@ enum Face {
 
 type TooltipBuilder = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
 
-/// Self-contained Direction C button builder sealing availability, AccessKit semantics,
+/// Self-contained Direction C button builder that seals availability, AccessKit semantics,
 /// focus visibility, and event registration in one pass.
 pub struct Button {
     id: ElementId,
@@ -408,6 +457,7 @@ impl Button {
     ) -> Self {
         Self::text(id, label, ButtonVariant::Primary, ButtonSize::Md, t)
     }
+
     pub fn secondary(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -415,9 +465,11 @@ impl Button {
     ) -> Self {
         Self::text(id, label, ButtonVariant::Secondary, ButtonSize::Md, t)
     }
+
     pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>, t: ThemeTokens) -> Self {
         Self::text(id, label, ButtonVariant::Ghost, ButtonSize::Sm, t)
     }
+
     pub fn danger(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -425,6 +477,7 @@ impl Button {
     ) -> Self {
         Self::text(id, label, ButtonVariant::Danger, ButtonSize::Md, t)
     }
+
     pub fn chip(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -434,6 +487,7 @@ impl Button {
         Self::text(id, label, ButtonVariant::Chip, ButtonSize::Sm, t).selected(active)
     }
 
+    /// Monospace ghost text button (`1.00×`, `1:1`).
     pub fn mono(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -451,6 +505,7 @@ impl Button {
         btn
     }
 
+    /// Standard icon button (`control_h_md` × `IconSize::Md`). Always requires an accessible name.
     pub fn icon(
         id: impl Into<ElementId>,
         glyph: Glyph,
@@ -468,6 +523,7 @@ impl Button {
         )
     }
 
+    /// Compact icon button (`control_h_sm` × `IconSize::Sm`). Always requires an accessible name.
     pub fn compact_icon(
         id: impl Into<ElementId>,
         glyph: Glyph,
@@ -485,6 +541,7 @@ impl Button {
         )
     }
 
+    /// Custom-content interactive button surface; callers populate children via `.child(...)`.
     pub fn surface(
         id: impl Into<ElementId>,
         aria_label: impl Into<SharedString>,
@@ -492,21 +549,27 @@ impl Button {
         active: Option<StyleRefinement>,
         t: ThemeTokens,
     ) -> Self {
-        let face = Face::Surface {
-            hover: hover.map(Box::new),
-            active: active.map(Box::new),
-        };
-        Self::new(id, aria_label, face, t)
+        Self::new(
+            id,
+            aria_label,
+            Face::Surface {
+                hover: hover.map(Box::new),
+                active: active.map(Box::new),
+            },
+            t,
+        )
     }
 
     pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
         self.accessibility_id = Some(id.into());
         self
     }
+
     pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.aria_label = label.into();
         self
     }
+
     pub fn aria_description(mut self, desc: impl Into<SharedString>) -> Self {
         let desc = desc.into();
         if !desc.is_empty() {
@@ -514,35 +577,44 @@ impl Button {
         }
         self
     }
+
+    /// Sets `aria_toggled` ONLY for true toggle buttons (not regular command buttons).
     pub fn toggled(mut self, on: bool) -> Self {
         self.aria_toggled = Some(on);
         self.selected = on;
         self
     }
+
     pub fn focus_handle(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self
     }
+
     pub fn leading_icon(mut self, glyph: Glyph) -> Self {
         self.leading = Some(glyph);
         self
     }
+
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
     }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
+
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
     }
+
     pub fn stop_mouse_down(mut self, button: MouseButton) -> Self {
         self.stop_buttons.push(button);
         self
     }
+
     pub fn tooltip(mut self, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
         self.tooltip = Some(Box::new(build));
         self
@@ -557,18 +629,25 @@ impl Button {
         let t = self.theme;
         let enabled = self.is_enabled();
         let busy = self.busy;
+
         let mut base = match &self.focus {
             Some(handle) => div().id(handle),
             None => div().id(self.id),
+        };
+        if let Some(a11y_id) = self.accessibility_id {
+            base = base.accessibility_id(a11y_id);
         }
-        .role(Role::Button)
-        .aria_label(self.aria_label)
-        .when_some(self.accessibility_id, |d, id| d.accessibility_id(id))
-        .when_some(self.aria_description, |d, desc| d.aria_description(desc))
-        .when_some(self.aria_toggled, |d, on| d.aria_toggled(on.into()))
-        .when_some(self.tooltip, |d, tip| d.tooltip(tip));
+        base = base.role(Role::Button).aria_label(self.aria_label);
+        if let Some(desc) = self.aria_description {
+            base = base.aria_description(desc);
+        }
+        if let Some(toggled) = self.aria_toggled {
+            base = base.aria_toggled(toggled.into());
+        }
         if enabled {
-            base = base.when_some(self.focus.as_ref(), |d, h| d.track_focus(h));
+            if let Some(handle) = &self.focus {
+                base = base.track_focus(handle);
+            }
         } else {
             base = base.a11y_synthetic_children(move |tree| {
                 tree.parent_node().set_disabled();
@@ -580,22 +659,37 @@ impl Button {
         for mouse_btn in self.stop_buttons {
             base = base.on_mouse_down(mouse_btn, |_, _, cx| cx.stop_propagation());
         }
+        if let Some(tip_fn) = self.tooltip {
+            base = base.tooltip(tip_fn);
+        }
+
+        let icon_color_for = |variant: ButtonVariant| match variant {
+            ButtonVariant::Primary => t.on_accent,
+            ButtonVariant::Danger => t.danger,
+            ButtonVariant::Ghost => {
+                if self.selected {
+                    t.text
+                } else {
+                    t.text_dim
+                }
+            }
+            ButtonVariant::Secondary | ButtonVariant::Chip => {
+                if self.selected {
+                    t.text
+                } else {
+                    t.text_muted
+                }
+            }
+        };
 
         let mut base = match self.face {
             Face::Framed(variant, size) => {
-                let icon_sz = if matches!(size, ButtonSize::Md) {
-                    IconSize::Md
-                } else {
-                    IconSize::Sm
+                let icon_sz = match size {
+                    ButtonSize::Xs | ButtonSize::Sm => IconSize::Sm,
+                    ButtonSize::Md => IconSize::Md,
                 };
-                let fg = match variant {
-                    ButtonVariant::Primary => t.on_accent,
-                    ButtonVariant::Danger => t.danger,
-                    _ if self.selected => t.text,
-                    ButtonVariant::Ghost => t.text_dim,
-                    ButtonVariant::Secondary | ButtonVariant::Chip => t.text_muted,
-                };
-                style_button(
+                let fg = icon_color_for(variant);
+                let styled = style_button(
                     base,
                     ButtonStyle {
                         variant,
@@ -605,43 +699,49 @@ impl Button {
                         busy: self.busy,
                     },
                     t,
-                )
-                .when(self.mono, |d| d.font_family(t.font_mono))
-                .when_some(self.leading, |d, g| {
-                    let svg = icons::render(g, icon_sz, fg, t);
-                    d.child(
-                        if variant == ButtonVariant::Ghost && enabled && !self.selected {
-                            svg.group_hover(GHOST_GROUP, move |s| s.text_color(t.text))
-                        } else {
-                            svg
-                        },
-                    )
-                })
-                .when_some(self.label, |d, text| d.child(text))
+                );
+                styled
+                    .when(self.mono, |d| d.font_family(t.font_mono))
+                    .when_some(self.leading, |d, g| {
+                        let svg = icons::render(g, icon_sz, fg, t);
+                        d.child(
+                            if variant == ButtonVariant::Ghost && enabled && !self.selected {
+                                svg.group_hover(GHOST_GROUP, move |s| s.text_color(t.text))
+                            } else {
+                                svg
+                            },
+                        )
+                    })
+                    .when_some(self.label, |d, text| d.child(text))
             }
             Face::Icon { glyph, compact } => {
                 style_icon_button(base, glyph, compact, self.selected, !enabled, t)
             }
-            Face::Surface { hover, active } => gate_enabled(
-                base.when(self.selected, |d| d.bg(t.selected))
-                    .when(enabled, |d| {
-                        d.cursor_pointer()
-                            .group(GHOST_GROUP)
-                            .when_some(hover, |d, st| d.hover(|_| *st))
-                            .when_some(active, |d, st| d.active(|_| *st))
-                            .focus_visible(move |s| s.border_color(t.accent))
-                    }),
-                enabled,
-            ),
+            Face::Surface { hover, active } => base
+                .when(self.selected, |d| d.bg(t.selected))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .group(GHOST_GROUP)
+                        .when_some(hover, |d, st| d.hover(|_| *st))
+                        .when_some(active, |d, st| d.active(|_| *st))
+                        .focus_visible(move |s| s.border_color(t.accent))
+                })
+                .when(!enabled, |d| d.opacity(0.45).cursor_default()),
         };
 
         base.style().refine(&self.style);
         if !self.extra_children.is_empty() {
             base = base.children(self.extra_children);
         }
-        (base, enabled.then_some(actions))
+
+        if enabled {
+            (base, Some(actions))
+        } else {
+            (base, None)
+        }
     }
 
+    /// Binds pointer/keyboard click AND native `AccessibleAction::Click` without needing `Context<T>`.
     pub fn on_press(
         self,
         invoke: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -651,11 +751,13 @@ impl Button {
             let click = invoke.clone();
             d.on_click(move |_, window, cx| click(window, cx))
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    invoke(window, cx)
+                    invoke(window, cx);
                 })
         })
     }
 
+    /// Inline row action with full AccessKit `AccessibleAction::Click` support.
+    /// Stops click propagation even when disabled so enclosing rows never activate.
     pub fn on_press_in_row(
         self,
         invoke: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -670,6 +772,8 @@ impl Button {
             .into_any_element()
     }
 
+    /// Binds pointer/keyboard click (`ClickEvent`) when enabled. Prefer [`Self::on_activate`]
+    /// or [`Self::on_press`] when also exposing native `AccessibleAction::Click`.
     pub fn on_click(
         self,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -679,6 +783,8 @@ impl Button {
             .into_any_element()
     }
 
+    /// Binds both GPUI `on_click` (pointer + Enter/Space) and AccessKit `AccessibleAction::Click`
+    /// onto an entity listener, matching `kit::command_button` semantics.
     pub fn on_activate<T: 'static>(
         self,
         cx: &Context<T>,
@@ -695,6 +801,7 @@ impl Button {
         })
     }
 
+    /// Inline row action: stops click propagation even when disabled.
     pub fn on_click_in_row(
         self,
         click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -719,48 +826,62 @@ mod tests {
         let t = ThemeTokens::default();
         for (disabled, busy) in [(true, false), (false, true), (true, true), (false, false)] {
             let calls = Rc::new(Cell::new(0));
-            let (c1, c2) = (calls.clone(), calls.clone());
-            let _p = Button::primary("p", "Apply", t)
+            let c1 = calls.clone();
+            let c2 = calls.clone();
+            let _primary = Button::primary("p", "Apply", t)
                 .disabled(disabled)
                 .busy(busy)
                 .on_click(move |_, _, _| c1.set(c1.get() + 1));
-            let _c = Button::chip("c", "Active", true, t)
+            let _chip = Button::chip("c", "Active", true, t)
                 .disabled(disabled)
                 .busy(busy)
                 .on_click_in_row(move |_, _, _| c2.set(c2.get() + 1));
             let enabled = !disabled && !busy;
             assert_eq!(Rc::strong_count(&calls), if enabled { 3 } else { 1 });
 
-            let st = ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md)
-                .selected(true)
-                .disabled(disabled)
-                .busy(busy);
-            let mut styled = style_button(div().id("s"), st, t);
+            let mut styled = style_button(
+                div().id("s"),
+                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md)
+                    .selected(true)
+                    .disabled(disabled)
+                    .busy(busy),
+                t,
+            );
             assert_eq!(styled.style().background, Some(t.selected.into()));
-            let exp = if enabled {
-                (Some(CursorStyle::PointingHand), None)
+            if enabled {
+                assert_eq!(styled.style().mouse_cursor, Some(CursorStyle::PointingHand));
+                assert!(styled.style().opacity.is_none());
             } else {
-                (Some(CursorStyle::Arrow), Some(0.45))
-            };
-            assert_eq!((styled.style().mouse_cursor, styled.style().opacity), exp);
+                assert_eq!(styled.style().mouse_cursor, Some(CursorStyle::Arrow));
+                assert_eq!(styled.style().opacity, Some(0.45));
+            }
         }
     }
 
     #[test]
     fn all_variants_and_icon_decorators_resolve_cleanly_across_themes() {
-        use ButtonSize::{Md, Sm, Xs};
-        use ButtonVariant::{Chip, Danger, Ghost, Primary, Secondary};
         for id in ["graphite", "oled", "studio", "glacier", "daylight", "paper"] {
             let t = ThemeTokens::for_theme(id);
-            for v in [Primary, Secondary, Ghost, Danger, Chip] {
-                for sz in [Xs, Sm, Md] {
-                    let mut el = style_button(div().id("v"), ButtonStyle::new(v, sz), t);
+            for variant in [
+                ButtonVariant::Primary,
+                ButtonVariant::Secondary,
+                ButtonVariant::Ghost,
+                ButtonVariant::Danger,
+                ButtonVariant::Chip,
+            ] {
+                for size in [ButtonSize::Xs, ButtonSize::Sm, ButtonSize::Md] {
+                    let mut el = style_button(div().id("v"), ButtonStyle::new(variant, size), t);
                     assert_eq!(el.style().mouse_cursor, Some(CursorStyle::PointingHand));
                 }
             }
-            let mut prim = style_button(div().id("prim"), ButtonStyle::new(Primary, Md), t);
-            assert_eq!(prim.style().background, Some(t.accent.into()));
-            assert_eq!(prim.style().text.color, Some(t.on_accent.into()));
+            let mut primary = style_button(
+                div().id("prim"),
+                ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Md),
+                t,
+            );
+            assert_eq!(primary.style().background, Some(t.accent.into()));
+            assert_eq!(primary.style().text.color, Some(t.on_accent.into()));
+
             let mut icon = style_icon_button(div().id("ico"), Glyph::Play, false, true, false, t);
             assert_eq!(icon.style().background, Some(t.selected.into()));
             assert_eq!(icon.style().text.color, Some(t.text.into()));

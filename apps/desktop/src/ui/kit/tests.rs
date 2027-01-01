@@ -384,16 +384,27 @@ fn theme_tokens_verify_wcag_aa_and_monotonic_tiers_across_all_six_builtin_themes
     let oled = ThemeTokens::for_theme("oled");
     assert!(contrast_ratio(oled.selected, oled.surface) >= 1.25);
     assert!(contrast_ratio(oled.hover, oled.surface) >= 1.12);
-    for (id, hex) in [
-        ("graphite", 0x1b1d20),
-        ("oled", 0x050506),
-        ("studio", 0x23201e),
-        ("glacier", 0x161d2a),
-        ("daylight", 0xeceef2),
-        ("paper", 0xe6e2da),
-    ] {
-        assert_eq!(ThemeTokens::for_theme(id).titlebar_bg, rgb_opaque(hex));
-    }
+    assert_eq!(
+        ThemeTokens::for_theme("graphite").titlebar_bg,
+        rgb_opaque(0x1b1d20)
+    );
+    assert_eq!(oled.titlebar_bg, rgb_opaque(0x050506));
+    assert_eq!(
+        ThemeTokens::for_theme("studio").titlebar_bg,
+        rgb_opaque(0x23201e)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("glacier").titlebar_bg,
+        rgb_opaque(0x161d2a)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("daylight").titlebar_bg,
+        rgb_opaque(0xeceef2)
+    );
+    assert_eq!(
+        ThemeTokens::for_theme("paper").titlebar_bg,
+        rgb_opaque(0xe6e2da)
+    );
     assert_eq!(builtin_theme_id("nonexistent"), None);
 }
 
@@ -402,71 +413,73 @@ fn theme_tokens_metrics_and_spacing_scale_across_all_four_ui_sizes() {
     let expected = [
         (
             UiSize::Small,
-            [10., 11., 12., 13.],
-            [12., 16., 20.],
-            [24., 28., 28., 30., 30.],
-            [4., 8., 12., 16.],
+            (10., 11., 12., 13.),
+            (12., 16., 20.),
+            (24., 28., 28., 30., 30.),
+            (4., 8., 12., 16.),
         ),
         (
             UiSize::Standard,
-            [11., 12., 13., 15.],
-            [14., 16., 20.],
-            [24., 28., 28., 30., 32.],
-            [4., 8., 12., 16.],
+            (11., 12., 13., 15.),
+            (14., 16., 20.),
+            (24., 28., 28., 30., 32.),
+            (4., 8., 12., 16.),
         ),
         (
             UiSize::Large,
-            [12., 13., 15., 17.],
-            [16., 18., 22.],
-            [28., 32., 32., 34., 36.],
-            [5., 9., 14., 18.],
+            (12., 13., 15., 17.),
+            (16., 18., 22.),
+            (28., 32., 32., 34., 36.),
+            (5., 9., 14., 18.),
         ),
         (
             UiSize::XLarge,
-            [13., 15., 17., 20.],
-            [18., 20., 24.],
-            [32., 36., 36., 38., 40.],
-            [5., 10., 16., 21.],
+            (13., 15., 17., 20.),
+            (18., 20., 24.),
+            (32., 36., 36., 38., 40.),
+            (5., 10., 16., 21.),
         ),
     ];
+
     for (
         size,
-        [xs, sm, md, lg],
-        [ism, imd, ilg],
-        [csm, cmd, row, dock, title],
-        [sp1, sp2, sp3, sp4],
+        (xs, sm, md, lg),
+        (ism, imd, ilg),
+        (csm, cmd, row, dock, title),
+        (sp1, sp2, sp3, sp4),
     ) in expected
     {
         let a = Appearance::default().with_size(size);
         assert_eq!(a.ui_size(), size);
         let t = a.tokens();
         assert_eq!(
-            [t.text_xs, t.text_sm, t.text_md, t.text_lg],
-            [px(xs), px(sm), px(md), px(lg)]
+            (t.text_xs, t.text_sm, t.text_md, t.text_lg),
+            (px(xs), px(sm), px(md), px(lg))
         );
         assert_eq!(
-            [t.icon_sm, t.icon_md, t.icon_lg],
-            [px(ism), px(imd), px(ilg)]
+            (t.icon_sm, t.icon_md, t.icon_lg),
+            (px(ism), px(imd), px(ilg))
         );
         assert_eq!(
-            [
+            (
                 t.control_h_sm,
                 t.control_h_md,
                 t.row_h,
                 t.dock_h,
-                t.titlebar_h
-            ],
-            [px(csm), px(cmd), px(row), px(dock), px(title)]
+                t.titlebar_h,
+            ),
+            (px(csm), px(cmd), px(row), px(dock), px(title))
         );
         assert_eq!(
-            [t.sp_1, t.sp_2, t.sp_3, t.sp_4],
-            [px(sp1), px(sp2), px(sp3), px(sp4)]
+            (t.sp_1, t.sp_2, t.sp_3, t.sp_4),
+            (px(sp1), px(sp2), px(sp3), px(sp4))
         );
         assert_eq!(
-            [t.timeline_idle, t.timeline_active, t.timeline_hit],
-            [px(4.), px(6.), px(18.)]
+            (t.timeline_idle, t.timeline_active, t.timeline_hit),
+            (px(3.), px(5.), px(18.))
         );
-        assert_eq!((t.font_ui, t.font_mono), (FONT_UI, FONT_MONO));
+        assert_eq!(t.font_ui, FONT_UI);
+        assert_eq!(t.font_mono, FONT_MONO);
     }
 }
 
@@ -480,14 +493,11 @@ fn custom_palette_derives_safe_contrast_tokens_and_rounded_override() {
     assert!(contrast_ratio(t.on_accent, t.accent) >= 4.5);
     assert!(contrast_ratio(t.on_accent, t.accent_hover) >= 4.5);
     assert!(t.overlay.a > 0.85 && t.overlay.a < 1.0);
-
-    assert_eq!(t.timeline_thumb_geometry(false), (4., 10., px(1.)));
-    assert_eq!(t.timeline_thumb_geometry(true), (6., 12., px(1.)));
 }
 
 #[test]
-fn bundled_svg_glyphs_cover_all_64_icons_and_round_trip_names() {
-    assert_eq!(Glyph::ALL.len(), 64);
+fn bundled_svg_glyphs_cover_every_icon_and_round_trip_names() {
+    assert_eq!(Glyph::ALL.len(), 67);
     for &g in Glyph::ALL {
         let name = g.name();
         assert_eq!(Glyph::from_name(name), Some(g), "lookup failed for {name}");

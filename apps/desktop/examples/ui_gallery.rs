@@ -14,7 +14,7 @@ use accesskit::ActionData;
 use gpui::{
     AccessibleAction, Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, Orientation, Pixels, QuitMode, Role, ScrollHandle, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, relative, rgba, size,
+    WindowOptions, div, prelude::*, px, rgba, size,
 };
 use kit::{
     Appearance, BadgeTone, BannerTone, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize,
@@ -205,7 +205,6 @@ impl Gallery {
         let focus = self.handle(Control::Position);
         let id = Control::Position.id();
         let progress = f32::from(self.sample.seconds) / f32::from(LENGTH);
-        let (thumb_w, thumb_h, thumb_r) = t.timeline_thumb_geometry(false);
         let measured = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let hit = measured.clone();
         let origin = focus.clone();
@@ -253,19 +252,7 @@ impl Gallery {
                     view.focus(Control::Position, window, cx);
                 }),
             )
-            .child(
-                kit::track(a, id, progress, true).child(
-                    div()
-                        .absolute()
-                        .left(relative(progress.clamp(0., 1.)))
-                        .ml(px(-thumb_w * 0.5))
-                        .top(px(-(thumb_h - f32::from(t.timeline_idle)) * 0.5))
-                        .w(px(thumb_w))
-                        .h(px(thumb_h))
-                        .rounded(thumb_r)
-                        .bg(t.timeline_fill),
-                ),
-            );
+            .child(kit::track(a, id, progress, true));
         for action in [
             AccessibleAction::SetValue,
             AccessibleAction::Increment,

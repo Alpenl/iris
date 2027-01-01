@@ -128,7 +128,7 @@ impl Desktop {
         state: State,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let a = self.workspace_appearance(cx);
+        let a = self.stage_appearance(cx);
         let t = a.tokens();
         let at = p.at();
         let picture = self

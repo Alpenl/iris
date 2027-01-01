@@ -1,8 +1,10 @@
 //! Menus and short lists that lie over the view.
-use super::{NotesView, keys, progress::Job, strip::section_head};
+use super::super::{NotesEvent, Spot};
+use super::{NotesView, keys, parts::section_head, progress::Job};
 use crate::ui::{
     context_menu::{ContextMenuKey, ContextMenuState, MenuEntry, render_context_menu},
     kit,
+    titlebar::top_row_height,
 };
 use gpui::{
     AnyElement, Context, Pixels, Point, Role, SharedString, Window, anchored, deferred, div, point,
@@ -20,6 +22,9 @@ pub(super) enum Popup {
     Outline {
         selected: usize,
     },
+    Related {
+        selected: usize,
+    },
     Originals {
         rows: Vec<(String, Arc<Original>)>,
         selected: usize,
@@ -27,12 +32,8 @@ pub(super) enum Popup {
 }
 
 impl NotesView {
-    pub(super) fn open_menu(
-        &mut self,
-        at: Point<Pixels>,
-        tab: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let tab = self.active;
         let (a, mut entries) = (self.appearance, Vec::new());
         let item = |id, zh, en| MenuEntry::action(id, a.label(zh, en).to_owned());
         if let Some(tab) = tab.and_then(|id| self.tab(id)) {
@@ -40,7 +41,6 @@ impl NotesView {
                 .saved_text
                 .as_deref()
                 .is_some_and(|s| s != tab.editor.read(cx).text());
-            let titled = !tab.reading.title.is_empty();
             entries.extend([
                 item("note-save", "保存", "Save")
                     .shortcut(keys::main_hint("S"))
@@ -51,17 +51,43 @@ impl NotesView {
                     "Go back to the saved text",
                 )
                 .enabled(changed),
-                item("note-export", "导出 ZIP", "Export ZIP").enabled(titled),
+                item("note-export", "导出 ZIP", "Export ZIP")
+                    .enabled(!tab.reading.title.is_empty()),
                 item("note-close", "关闭", "Close").shortcut(keys::main_hint("W")),
                 MenuEntry::Separator,
             ]);
+        }
+        let (headings, linked) = (
+            self.active().map_or(0, |tab| tab.reading.outline.len()),
+            self.related.len(),
+        );
+        if tab.is_some() {
+            entries.extend([
+                item("note-outline", "大纲", "Outline").enabled(headings > 0),
+                item("note-related", "关联内容", "Linked files").enabled(linked > 0),
+                MenuEntry::toggle(
+                    "note-split",
+                    a.label("显示预览", "Show the preview"),
+                    self.split,
+                ),
+            ]);
+        }
+        if !self.docked && self.media.is_some() {
+            let label = a.label("只跟随这个播放窗口", "Follow only this player");
+            entries.push(MenuEntry::toggle("note-fix", label, self.fixed));
+        }
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
         }
         entries.extend([
             item("note-new", "新建笔记", "New note").shortcut(keys::main_hint("N")),
             item("note-originals", "找回原文", "Recover lost text"),
         ]);
-        let origin = [at.x.into(), at.y.into()];
-        self.popup = Some(Popup::Menu(ContextMenuState::new(origin, entries, tab)));
+        self.popup = Some(Popup::Menu(ContextMenuState::new(
+            [at.x.into(), at.y.into()],
+            entries,
+            tab,
+        )));
         cx.notify();
     }
 
@@ -74,6 +100,13 @@ impl NotesView {
         match (action, target) {
             ("note-new", _) => self.new_note(cx),
             ("note-originals", _) => self.find_originals(cx),
+            ("note-outline", _) => {
+                let selected = self.section(cx).unwrap_or(0);
+                self.popup = Some(Popup::Outline { selected });
+            }
+            ("note-related", _) => self.popup = Some(Popup::Related { selected: 0 }),
+            ("note-split", _) => self.set_split(!self.split, cx),
+            ("note-fix", _) => cx.emit(NotesEvent::Fix),
             ("note-save", Some(id)) => self.want(id, Job::Save, cx),
             ("note-revert", Some(id)) => self.revert(id, cx),
             ("note-export", Some(id)) => self.export(id, cx),
@@ -104,6 +137,11 @@ impl NotesView {
                     self.go_to(offset, cx);
                 }
             }
+            Some(Popup::Related { .. }) => {
+                if let Some(place) = self.related.get(at).cloned() {
+                    self.jump(place, Spot::Start, cx);
+                }
+            }
             Some(Popup::Originals { mut rows, .. }) if at < rows.len() => {
                 self.recover(rows.swap_remove(at).1, cx)
             }
@@ -119,6 +157,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> bool {
         let headings = self.active().map_or(0, |tab| tab.reading.outline.len());
+        let linked = self.related.len();
         let Some(popup) = &mut self.popup else {
             return false;
         };
@@ -138,6 +177,7 @@ impl NotesView {
                 return true;
             }
             Popup::Outline { selected } => (headings, selected),
+            Popup::Related { selected } => (linked, selected),
             Popup::Originals { rows, selected } => (rows.len(), selected),
         };
         match key {
@@ -182,11 +222,20 @@ impl NotesView {
                 move |id, _, cx| _ = weak.update(cx, |v, cx| v.choose(id, cx)),
                 dismiss,
             ),
-            Popup::Outline { selected } | Popup::Originals { selected, .. } => {
+            Popup::Outline { selected }
+            | Popup::Related { selected }
+            | Popup::Originals { selected, .. } => {
                 let (name, rows): (_, Vec<(SharedString, u8)>) = match popup {
                     Popup::Originals { rows, .. } => (
                         a.label("找回原文", "Recover lost text"),
                         rows.iter().map(|(t, _)| (self.named(t), 1)).collect(),
+                    ),
+                    Popup::Related { .. } => (
+                        a.label("关联内容", "Linked files"),
+                        self.related
+                            .iter()
+                            .map(|place| (place.title.clone().into(), 1))
+                            .collect(),
                     ),
                     _ => (
                         a.label("大纲", "Outline"),
@@ -199,47 +248,60 @@ impl NotesView {
                         }),
                     ),
                 };
-                let sel = (*selected).min(rows.len().saturating_sub(1));
-                let items = rows.into_iter().enumerate().map(|(at, (label, level))| {
-                    let id = ("notes-popup-row", Some(at));
-                    self.list_row(id, label.clone(), at == sel, window, cx, move |v, _, cx| {
-                        v.pick(at, cx)
-                    })
-                    .pl(indent(level))
-                    .child(kit::ellipsis_text(label).flex_1())
-                });
-                let card = kit::floating_surface(t)
-                    .id("notes-popup")
-                    .accessibility_id("notes-popup")
-                    .role(Role::List)
-                    .aria_label(name)
-                    .absolute()
-                    .top(t.titlebar_h + t.control_h_md)
-                    .right(px(8.))
-                    .w(px(LIST_W * t.ui_scale.max(1.)))
-                    .max_h(px(LIST_H).min(viewport.height * 0.7))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .p(px(4.))
-                    .child(section_head(name, t))
-                    .children(items);
                 div()
                     .absolute()
                     .inset_0()
                     .child(kit::menu_backdrop("notes-popup-backdrop", dismiss))
-                    .child(card)
+                    .child(
+                        kit::floating_surface(t)
+                            .id("notes-popup")
+                            .accessibility_id("notes-popup")
+                            .role(Role::List)
+                            .aria_label(name)
+                            .absolute()
+                            .top(if self.docked {
+                                self.area.get().top()
+                            } else {
+                                px(top_row_height(t))
+                            })
+                            .right(px(12.))
+                            .w(px(LIST_W * t.ui_scale.max(1.)))
+                            .max_h(px(LIST_H).min(viewport.height * 0.7))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .p(px(4.))
+                            .child(section_head(name, t))
+                            .children(rows.into_iter().enumerate().map(|(at, (label, level))| {
+                                self.list_row(
+                                    ("notes-popup-row", Some(at)),
+                                    label.clone(),
+                                    at == *selected,
+                                    window,
+                                    cx,
+                                    move |v, _, cx| v.pick(at, cx),
+                                )
+                                .pl(indent(level))
+                                .child(kit::ellipsis_text(label).flex_1())
+                            })),
+                    )
                     .into_any_element()
             }
         };
-        let overlay = div()
-            .relative()
-            .w(viewport.width)
-            .h(viewport.height)
-            .font_family(SharedString::from(a.ui_font_name().to_owned()))
-            .text_color(t.text)
-            .child(layer);
-        Some(deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).into_any_element())
+        Some(
+            deferred(
+                anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .relative()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .font_family(SharedString::from(a.ui_font_name().to_owned()))
+                        .text_color(t.text)
+                        .child(layer),
+                ),
+            )
+            .into_any_element(),
+        )
     }
 
     pub(super) fn named(&self, title: &str) -> SharedString {

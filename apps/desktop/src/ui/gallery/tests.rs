@@ -27,7 +27,7 @@ fn photo_marks_project_existing_occurrences_without_changing_playback_or_losing_
     let video = rows.at(15).unwrap();
     let other = rows.at(32).unwrap();
     let matching = HashSet::from([other.id, video.id, chosen.id, neighbor.id]);
-    rows.filter_marked(&matching, 14. * 48.);
+    rows.filter_marked(&matching, 14. * 80.);
     assert_eq!(rows.selected(), Some(chosen));
     assert_eq!(rows.photo_count, 3);
     assert_eq!(rows.at(1), Some(neighbor));
@@ -158,12 +158,12 @@ fn strip_wheel_tracks_small_steps_on_the_dominant_axis_and_resets_on_reversal() 
 #[test]
 fn compacting_keeps_the_same_item_and_inset_instead_of_jumping_down_the_list() {
     let mut list = directory();
-    let y = 131. * 48. + 13.;
-    assert_eq!((y / 28_f32).floor() as usize, 225);
+    let y = 131. * 80. + 13.;
+    assert_eq!((y / 40_f32).floor() as usize, 262);
     let top = list.toggle_density(y);
-    assert_eq!(top, 131. * 28. + 13.);
+    assert_eq!(top, 131. * 40. + 13.);
     assert_eq!(list.toggle_density(top), y);
-    assert_eq!(list.toggle_density(47.), 27.);
+    assert_eq!(list.toggle_density(79.), 39.);
     assert_eq!(list.toggle_density(f32::NAN), 0.);
 }
 
@@ -171,11 +171,11 @@ fn compacting_keeps_the_same_item_and_inset_instead_of_jumping_down_the_list() {
 fn mixed_filter_restores_both_viewports_and_does_not_commit_a_browse() {
     let mut list = directory();
     list.select(131);
-    let y = 131. * 48. + 11.;
-    assert_eq!(list.filter_to(Filter::Photos, y), 66. * 48. + 11.);
+    let y = 131. * 80. + 11.;
+    assert_eq!(list.filter_to(Filter::Photos, y), 66. * 80. + 11.);
     assert_eq!(list.len(), 199);
     assert_eq!(list.selected().unwrap().slot, 132);
-    let photos_y = 90. * 48. + 3.;
+    let photos_y = 90. * 80. + 3.;
     assert_eq!(list.filter_to(Filter::All, photos_y), y);
     assert_eq!(list.selected().unwrap().slot, 131);
     assert_eq!(list.filter_to(Filter::Photos, y), photos_y);
@@ -205,8 +205,8 @@ fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
             video: false,
         },
     );
-    let offset = list.replace(next.clone(), None, true, 130. * 48. + 5.);
-    assert_eq!(offset, Some(395. * 48. + 5.));
+    let offset = list.replace(next.clone(), None, true, 130. * 80. + 5.);
+    assert_eq!(offset, Some(395. * 80. + 5.));
     assert_eq!(list.selected().unwrap().id, previous);
     assert!(!list.moved);
     next.remove(395);
@@ -217,7 +217,7 @@ fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
     invalid[3].id = invalid[5].id;
     assert_eq!(list.replace(invalid, None, true, 0.), None);
     assert_eq!(list.selected().unwrap().slot, 395);
-    assert_eq!(list.replace(episodes(), Some(7), false, 0.), Some(7. * 48.));
+    assert_eq!(list.replace(episodes(), Some(7), false, 0.), Some(7. * 80.));
     assert_eq!(list.selected().unwrap().slot, 7);
     assert!(!list.moved);
 }
@@ -226,10 +226,10 @@ fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
 fn pictures_and_videos_get_cover_rows_and_only_mixed_lists_offer_a_filter() {
     let mut list = directory();
     assert!(list.covers() && list.filterable());
-    let y = 40. * 48. + 6.;
+    let y = 40. * 80. + 6.;
     let media = list.filter_to(Filter::Media, y);
     assert!(!list.covers() && list.filterable());
-    assert_eq!((list.height(), media), (28., 20. * 28. + 6.));
+    assert_eq!((list.height(), media), (40., 20. * 40. + 6.));
     assert_eq!(list.filter_to(Filter::All, media), y);
     assert!(list.covers());
 
@@ -268,9 +268,9 @@ fn empty_filter_and_out_of_range_callbacks_do_not_open_another_item() {
 fn keyboard_pages_beyond_the_virtual_window_and_does_not_wrap() {
     let mut list = directory();
     assert_eq!(list.navigate("up", 350.), Some(0));
-    assert_eq!(list.navigate("pagedown", 350.), Some(6));
-    assert_eq!(list.navigate("down", 350.), Some(7));
-    assert_eq!(list.navigate("pageup", 12.), Some(6));
+    assert_eq!(list.navigate("pagedown", 350.), Some(3));
+    assert_eq!(list.navigate("down", 350.), Some(4));
+    assert_eq!(list.navigate("pageup", 12.), Some(3));
     assert_eq!(list.navigate("end", 350.), Some(397));
     assert_eq!(list.navigate("pagedown", f32::INFINITY), Some(397));
     assert_eq!(list.navigate("home", 350.), Some(0));
@@ -318,26 +318,26 @@ fn filmstrip_is_centered_on_a_stable_occurrence_and_never_materializes_the_direc
     assert_eq!(rows.strip_range(1920.), 0..11);
     rows.select(199);
     assert_eq!(rows.strip_range(1920.), 194..205);
-    assert_eq!(rows.strip_range(430.), 196..202);
+    assert_eq!(rows.strip_range(430.), 197..201);
     assert!(rows.strip_range(90.).is_empty());
     assert!(rows.strip_range(f32::INFINITY).is_empty());
     rows.navigate("end", 100.);
-    assert_eq!(rows.strip_range(800.), 387..398);
+    assert_eq!(rows.strip_range(800.), 389..398);
     rows.filter_to(Filter::Media, 0.);
     assert!(!rows.has_photos);
     rows.filter_to(Filter::Photos, 0.);
-    assert_eq!(rows.strip_range(800.), 188..199);
+    assert_eq!(rows.strip_range(800.), 190..199);
     assert_eq!(rows.selected().unwrap().slot, 396);
 }
 
 #[test]
 fn scrollbar_grab_and_cancel_preserve_fractional_offsets_without_moving_selection() {
     let viewport = 310.;
-    let content = 398. * 48.;
+    let content = 398. * 80.;
     assert!(Thumb::new(viewport, viewport, 0.).is_none());
     assert!(Thumb::new(12., content, 0.).is_none());
     assert!(Thumb::new(viewport, f32::INFINITY, 0.).is_none());
-    let original = 83. * 48. + 0.75;
+    let original = 83. * 80. + 0.75;
     let thumb = Thumb::new(viewport, content, original).unwrap();
     assert_eq!(thumb.size, 20.);
     let origin = 128.;

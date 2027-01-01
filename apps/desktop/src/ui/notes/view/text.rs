@@ -147,12 +147,6 @@ impl Reading {
         &self.media_links
     }
 
-    pub fn same_marks(&self, other: &Self) -> bool {
-        self.own_moments == other.own_moments
-            && self.media_moments == other.media_moments
-            && self.media_points == other.media_points
-    }
-
     pub fn section(&self, caret: usize) -> Option<usize> {
         cursor_index(&self.outline, &self.section_cursor, |h| h.offset <= caret)
     }

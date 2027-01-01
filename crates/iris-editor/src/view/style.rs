@@ -5,9 +5,15 @@ use gpui::{Font, Hsla, Pixels, SharedString, font, px, rgb, rgba};
 pub struct Style {
     pub font: Font,
     pub ui_font: Font,
+    pub code_font: Font,
     pub size: Pixels,
     pub line_height: Pixels,
     pub line_numbers: bool,
+    /// How much larger than the text a first-level heading is. Lower levels
+    /// come closer to the text.
+    pub heading: f32,
+    /// The widest the text gets. Wider views center it.
+    pub measure: Option<Pixels>,
     pub background: Hsla,
     pub raised: Hsla,
     pub border: Hsla,
@@ -32,10 +38,13 @@ impl Default for Style {
         };
         Self {
             font: font(mono),
+            code_font: font(mono),
             ui_font: font(".SystemUIFont"),
             size: px(14.),
             line_height: px(26.),
             line_numbers: true,
+            heading: 1.,
+            measure: None,
             background: rgb(0x1b1a18).into(),
             raised: rgb(0x22211d).into(),
             border: rgb(0x35332e).into(),

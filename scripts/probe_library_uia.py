@@ -283,7 +283,7 @@ PICKER = r"""
 
     function Add-Album {
         Assert-Album
-        Invoke-IrisButton (Get-IrisFocus 'gallery-more' '更多' $true)
+        Invoke-IrisButton (Get-IrisFocus 'gallery-more' '列表选项' $true)
         $add = Get-IrisFocus 'gallery-add' '添加目录到资料库' $true
         $oldAdd = $add.GetCurrentPattern($invoke)
         Invoke-IrisButton $add
@@ -537,7 +537,7 @@ OBSERVE = r"""
     }
 
     function Show-Library {
-        Click-Control 'gallery-more' '更多'
+        Click-Control 'gallery-more' '列表选项'
         Click-Control 'gallery-library' '资料库'
     }
 
@@ -577,7 +577,7 @@ OBSERVE = r"""
     $clock = Wait-Iris 'position' { Find-IrisNode 'position' }
     Test-IrisRange 'position' 1.5 $true
     $position = $clock.GetCurrentPattern($range).Current.Value
-    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
+    $trigger = Get-IrisFocus 'tools' '展开右栏' $true
     $expand = $trigger.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     if ($expand.Current.ExpandCollapseState.ToString() -cne 'Collapsed') { throw 'unexpected panel' }
     Assert-IrisOwner $trigger
@@ -919,8 +919,8 @@ def expected(stage, records):
     anchor = rows("gallery-list", "图库项目", 0, ("gallery-option-1",), ("当前目标，影音，anchor.y4m",))
     paused = "same paused clip"
     begin = [button("transport", "暂停"), button("transport", "播放"),
-             "position ControlType.Slider 播放进度 0/1.5/10", button("gallery", "左侧面板"), anchor, paused]
-    more = button("gallery-more", "更多")
+             "position ControlType.Slider 播放进度 0/1.5/10", button("tools", "展开右栏"), anchor, paused]
+    more = button("gallery-more", "列表选项")
     add = [more, button("gallery-add", "添加目录到资料库"), "folder owned verified", album(0), "retired add rejected"]
     show = [more, button("gallery-library", "资料库")]
     back = button("library-back", "返回图库")
