@@ -24,8 +24,9 @@ import sys
 import tempfile
 import time
 import tomllib
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, mock_open, patch
 from zipfile import ZIP_STORED
 
 import deck
@@ -92,42 +93,56 @@ def compile_fixture(source, output, args):
 
 
 def stamp(info):
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino
+            or getattr(info, "st_reparse_tag", 0)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise PermissionError("not a single regular file")
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # Windows Python 3.12 lstat and fstat can disagree about ctime. Bind
+    # them by creation time and file identity, then track each ctime separately.
+    clock = info.st_ctime_ns
+    if hasattr(info, "st_file_attributes") and hasattr(info, "st_birthtime_ns"):
+        clock = info.st_birthtime_ns
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, clock), info.st_ctime_ns
+
+
+def read_revision(path, revision, expected_ctime=None):
+    with path.open("rb") as handle:
+        opened, ctime = stamp(os.fstat(handle.fileno()))
+        if opened != revision or (expected_ctime is not None and ctime != expected_ctime):
+            raise PermissionError("reopened object changed")
+        data = handle.read(revision[2] + 1)
+        if len(data) != revision[2] or stamp(os.fstat(handle.fileno())) != (opened, ctime):
+            raise PermissionError("object changed during read")
+        return data, ctime
 
 
 @dataclass(frozen=True)
 class Reviewed:
     path: Path
     revision: tuple
+    path_ctime: int
+    handle_ctime: int
     digest: bytes
 
     @classmethod
     def capture(cls, path, limit):
-        before = stamp(path.lstat())
+        before, path_ctime = stamp(path.lstat())
         if not 0 < before[2] <= limit:
             raise ValueError("fixture size")
-        with path.open("rb") as handle:
-            if stamp(os.fstat(handle.fileno())) != before:
-                raise PermissionError("review changed")
-            data = handle.read(limit + 1)
-        item = cls(path, before, hashlib.sha256(data).digest())
+        data, handle_ctime = read_revision(path, before)
+        item = cls(path, before, path_ctime, handle_ctime, hashlib.sha256(data).digest())
         item.check()
         return item
 
     def check(self):
-        if stamp(self.path.lstat()) != self.revision:
+        if stamp(self.path.lstat()) != (self.revision, self.path_ctime):
             raise PermissionError("review changed")
 
     def verified(self):
         self.check()
-        with self.path.open("rb") as handle:
-            if stamp(os.fstat(handle.fileno())) != self.revision:
-                raise PermissionError("reopened object changed")
-            data = handle.read(self.revision[2] + 1)
+        data, _ = read_revision(self.path, self.revision, self.handle_ctime)
         self.check()
-        if len(data) != self.revision[2] or hashlib.sha256(data).digest() != self.digest:
+        if hashlib.sha256(data).digest() != self.digest:
             raise PermissionError("digest changed")
         return data
 
@@ -272,6 +287,52 @@ def read_page(reader, pdf, page):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=3)
+
+
+class ReviewTests(unittest.TestCase):
+    def test_windows_path_and_open_handle_keep_separate_change_times(self):
+        # Python 3.12 can report different ctimes for one Windows file.
+        # Keep the full file ID and both independent clocks across both reads.
+        attrs = dict(st_mode=stat.S_IFREG | 0o644, st_file_attributes=0, st_nlink=1,
+                     st_dev=4, st_ino=2**70 + 3, st_size=6, st_mtime_ns=14, st_birthtime_ns=12)
+
+        def read(view=None, step=0, data=b"slides", **changes):
+            rows = {"path": [attrs | dict(st_ctime_ns=12)] * 4,
+                    "handle": [attrs | dict(st_ctime_ns=20)] * 4}
+            if view:
+                rows[view][step] = rows[view][step] | changes
+            path = Mock(spec=Path)
+            path.open = mock_open(read_data=data)
+            path.lstat.side_effect = [SimpleNamespace(**row) for row in rows["path"]]
+            with patch.object(os, "fstat", side_effect=[SimpleNamespace(**row) for row in rows["handle"]]):
+                return Reviewed.capture(path, 16).verified()
+
+        self.assertEqual(read(), b"slides")
+        for view in ("path", "handle"):
+            for step in (1, 2, 3):
+                with self.subTest(view=view, step=step), self.assertRaises(PermissionError):
+                    read(view, step, st_ctime_ns=21)
+        for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+            with self.subTest(field=key), self.assertRaises(PermissionError):
+                read("handle", **{key: attrs[key] + 1})
+        for change in (dict(st_nlink=2), dict(st_ino=0), dict(st_reparse_tag=0xA0000003),
+                       dict(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            with self.subTest(change=change), self.assertRaises(PermissionError):
+                read("handle", **change)
+        for data in (b"short", b"longer!"):
+            with self.subTest(data=data), self.assertRaises(PermissionError):
+                read(data=data)
+
+    def test_same_clock_and_size_cannot_hide_new_bytes(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_dev=1, st_ino=2,
+                               st_size=6, st_mtime_ns=3, st_ctime_ns=4)
+        path = Mock(spec=Path)
+        path.lstat.return_value = info
+        path.open.side_effect = [mock_open(read_data=value)() for value in (b"slides", b"edited")]
+        with patch.object(os, "fstat", return_value=info):
+            original = Reviewed.capture(path, 6)
+            with self.assertRaisesRegex(PermissionError, "digest changed"):
+                original.verified()
 
 
 class StaticSlides(unittest.TestCase):
