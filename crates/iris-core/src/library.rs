@@ -854,12 +854,22 @@ fn digits(s: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// Compare digit runs without parsing into a finite-width integer, folding case
-/// lazily only if comparison reaches a non-ASCII uppercase difference.
+/// lazily from byte 0 only when comparison reaches a cased non-ASCII scalar.
 fn natural_ci_titles(left: &str, right: &str) -> Ordering {
     natural_cmp(left, right, false)
 }
 
-fn natural_cmp(mut left: &str, mut right: &str, folded: bool) -> Ordering {
+fn natural_cmp(orig_left: &str, orig_right: &str, folded: bool) -> Ordering {
+    let (mut left, mut right) = (orig_left, orig_right);
+    let keep_or_fold = |c: char| {
+        if c.is_ascii() {
+            Some(c.to_ascii_lowercase())
+        } else if folded || c.to_lowercase().eq([c]) {
+            Some(c)
+        } else {
+            None
+        }
+    };
     loop {
         let (a, b) = (left.as_bytes(), right.as_bytes());
         let (Some(&x), Some(&y)) = (a.first(), b.first()) else {
@@ -884,15 +894,13 @@ fn natural_cmp(mut left: &str, mut right: &str, folded: bool) -> Ordering {
             (left, right) = (&left[1..], &right[1..]);
         } else {
             let (ca, cb) = (left.chars().next().unwrap(), right.chars().next().unwrap());
-            if folded || (!ca.is_uppercase() && !cb.is_uppercase()) {
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-                let len = ca.len_utf8();
-                (left, right) = (&left[len..], &right[len..]);
-            } else {
-                return natural_cmp(&left.to_lowercase(), &right.to_lowercase(), true);
+            let (Some(fa), Some(fb)) = (keep_or_fold(ca), keep_or_fold(cb)) else {
+                return natural_cmp(&orig_left.to_lowercase(), &orig_right.to_lowercase(), true);
+            };
+            if fa != fb {
+                return fa.cmp(&fb);
             }
+            (left, right) = (&left[ca.len_utf8()..], &right[cb.len_utf8()..]);
         }
     }
 }

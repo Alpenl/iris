@@ -859,69 +859,144 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     let shape = value
         .serialize(shape_ser::ShapeSerializer)
         .map_err(|_| BoundedJsonError::Invalid)?;
-    let raw: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| BoundedJsonError::Invalid)?;
-    shape_ser::matches_shape(&shape, &raw)
-        .then_some(value)
-        .ok_or(BoundedJsonError::Invalid)
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    serde::de::DeserializeSeed::deserialize(shape_ser::ShapeCheck(&shape), &mut d)
+        .map_err(|_| BoundedJsonError::Invalid)?;
+    d.end().map_err(|_| BoundedJsonError::Invalid)?;
+    Ok(value)
 }
 
 mod shape_ser {
-    use serde::ser::{
-        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
-        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    use super::BorrowedKey;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
     };
-    use serde_json::{Error as SerError, Value};
-    use std::{borrow::Cow, collections::BTreeMap};
+    use serde::ser::{
+        self, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
+        SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+        Serializer,
+    };
+    use std::{borrow::Cow, fmt};
 
-    type ShapeObject = BTreeMap<Cow<'static, str>, Shape>;
+    type KeyStr = Cow<'static, str>;
 
     pub(super) enum Shape {
         Scalar,
         Skipped,
+        ScalarArray(usize),
         Array(Vec<Shape>),
-        Object(ShapeObject),
+        /// Sorted by key in place at `end()` (no allocation beyond the Vec itself).
+        Object(Vec<(KeyStr, Shape)>),
     }
 
     fn singleton(key: &'static str, value: Shape) -> Shape {
-        Shape::Object(BTreeMap::from([(Cow::Borrowed(key), value)]))
+        Shape::Object(vec![(Cow::Borrowed(key), value)])
     }
 
-    fn is_scalar(v: &Value) -> bool {
-        !matches!(v, Value::Array(_) | Value::Object(_))
+    pub(super) struct ShapeCheck<'a>(pub(super) &'a Shape);
+    impl<'de> DeserializeSeed<'de> for ShapeCheck<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
     }
-
-    pub(super) fn matches_shape(shape: &Shape, v: &Value) -> bool {
-        match (shape, v) {
-            (Shape::Scalar, _) => is_scalar(v),
-            (Shape::Skipped, Value::Array(a)) => a.is_empty(),
-            (Shape::Skipped, Value::Object(m)) => m.values().all(is_scalar),
-            (Shape::Skipped, _) => true,
-            (Shape::Array(exp), Value::Array(act)) => {
-                exp.len() == act.len() && exp.iter().zip(act).all(|(s, x)| matches_shape(s, x))
+    macro_rules! ok_visitors {
+        ($($m:ident($($t:ty),*)),+ $(,)?) => {
+            $(fn $m<E: de::Error>(self, $(_: $t),*) -> Result<(), E> { Ok(()) })+
+        };
+    }
+    impl<'de> Visitor<'de> for ShapeCheck<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON value matching expected shape")
+        }
+        ok_visitors!(
+            visit_bool(bool),
+            visit_i64(i64),
+            visit_u64(u64),
+            visit_i128(i128),
+            visit_u128(u128),
+            visit_f64(f64),
+            visit_str(&str),
+            visit_borrowed_str(&'de str),
+            visit_unit(),
+            visit_none(),
+        );
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            match self.0 {
+                Shape::Array(expected) => {
+                    for item in expected {
+                        seq.next_element_seed(ShapeCheck(item))?
+                            .ok_or_else(|| de::Error::custom("short array"))?;
+                    }
+                }
+                Shape::ScalarArray(len) => {
+                    for _ in 0..*len {
+                        seq.next_element_seed(ShapeCheck(&Shape::Scalar))?
+                            .ok_or_else(|| de::Error::custom("short array"))?;
+                    }
+                }
+                Shape::Skipped => {}
+                Shape::Scalar | Shape::Object(_) => return Err(de::Error::custom("bad array")),
             }
-            (Shape::Object(exp), Value::Object(act)) => act
-                .iter()
-                .all(|(k, x)| exp.get(k.as_str()).is_some_and(|s| matches_shape(s, x))),
-            _ => false,
+            seq.next_element::<IgnoredAny>()?
+                .is_none()
+                .then_some(())
+                .ok_or_else(|| de::Error::custom("extra array element"))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            match self.0 {
+                Shape::Object(entries) => {
+                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                        let at = entries
+                            .binary_search_by(|(k, _)| k.as_ref().cmp(key.0.as_ref()))
+                            .map_err(|_| de::Error::custom("unknown field"))?;
+                        map.next_value_seed(ShapeCheck(&entries[at].1))?;
+                    }
+                    Ok(())
+                }
+                Shape::Skipped => {
+                    while map.next_key::<IgnoredAny>()?.is_some() {
+                        map.next_value_seed(ShapeCheck(&Shape::Scalar))?;
+                    }
+                    Ok(())
+                }
+                Shape::Scalar | Shape::Array(_) | Shape::ScalarArray(_) => {
+                    Err(de::Error::custom("bad object"))
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ShapeError;
+    impl fmt::Display for ShapeError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("invalid JSON shape")
+        }
+    }
+    impl std::error::Error for ShapeError {}
+    impl ser::Error for ShapeError {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Self
         }
     }
 
     pub(super) struct ShapeSerializer;
     macro_rules! const_ser_fns {
         ($ret:ty => $body:expr; $($m:ident($($t:ty),*)),+ $(,)?) => {
-            $(fn $m(self, $(_: $t),*) -> Result<$ret, SerError> { $body })+
+            $(fn $m(self, $(_: $t),*) -> Result<$ret, ShapeError> { $body })+
         };
     }
     macro_rules! forward_ser_fns {
         ($ret:ty; $($m:ident($($p:ty),*)),+ $(,)?) => {
-            $(fn $m<T: ?Sized + Serialize>(self, $(_: $p,)* v: &T) -> Result<$ret, SerError> { v.serialize(self) })+
+            $(fn $m<T: ?Sized + Serialize>(self, $(_: $p,)* v: &T) -> Result<$ret, ShapeError> { v.serialize(self) })+
         };
     }
 
     impl Serializer for ShapeSerializer {
         type Ok = Shape;
-        type Error = SerError;
+        type Error = ShapeError;
         type SerializeSeq = ShapeSeq;
         type SerializeTuple = ShapeSeq;
         type SerializeTupleStruct = ShapeSeq;
@@ -938,17 +1013,14 @@ mod shape_ser {
             serialize_unit(), serialize_unit_struct(&'static str),
             serialize_unit_variant(&'static str, u32, &'static str),
         );
-        const_ser_fns!(ShapeSeq => Ok(ShapeSeq(None, Vec::new()));
+        const_ser_fns!(ShapeSeq => Ok(ShapeSeq(None, SeqKind::Scalars(0)));
             serialize_seq(Option<usize>), serialize_tuple(usize),
             serialize_tuple_struct(&'static str, usize),
         );
-        const_ser_fns!(ShapeMap => Ok(ShapeMap(None, BTreeMap::new(), None));
-            serialize_map(Option<usize>), serialize_struct(&'static str, usize),
-        );
         forward_ser_fns!(Shape; serialize_some(), serialize_newtype_struct(&'static str));
 
-        fn serialize_bytes(self, v: &[u8]) -> Result<Shape, SerError> {
-            Ok(Shape::Array((0..v.len()).map(|_| Shape::Scalar).collect()))
+        fn serialize_bytes(self, v: &[u8]) -> Result<Shape, ShapeError> {
+            Ok(Shape::ScalarArray(v.len()))
         }
         fn serialize_newtype_variant<T: ?Sized + Serialize>(
             self,
@@ -956,7 +1028,7 @@ mod shape_ser {
             _: u32,
             variant: &'static str,
             v: &T,
-        ) -> Result<Shape, SerError> {
+        ) -> Result<Shape, ShapeError> {
             Ok(singleton(variant, v.serialize(self)?))
         }
         fn serialize_tuple_variant(
@@ -965,39 +1037,72 @@ mod shape_ser {
             _: u32,
             variant: &'static str,
             _: usize,
-        ) -> Result<ShapeSeq, SerError> {
-            Ok(ShapeSeq(Some(variant), Vec::new()))
+        ) -> Result<ShapeSeq, ShapeError> {
+            Ok(ShapeSeq(Some(variant), SeqKind::Scalars(0)))
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<ShapeMap, ShapeError> {
+            Ok(ShapeMap::new(None, len.unwrap_or(0)))
+        }
+        fn serialize_struct(self, _: &'static str, len: usize) -> Result<ShapeMap, ShapeError> {
+            Ok(ShapeMap::new(None, len))
         }
         fn serialize_struct_variant(
             self,
             _: &'static str,
             _: u32,
             variant: &'static str,
-            _: usize,
-        ) -> Result<ShapeMap, SerError> {
-            Ok(ShapeMap(Some(variant), BTreeMap::new(), None))
+            len: usize,
+        ) -> Result<ShapeMap, ShapeError> {
+            Ok(ShapeMap::new(Some(variant), len))
         }
     }
 
-    fn wrap_variant(variant: Option<&'static str>, inner: Shape) -> Result<Shape, SerError> {
+    fn wrap_variant(variant: Option<&'static str>, inner: Shape) -> Result<Shape, ShapeError> {
         Ok(match variant {
             Some(v) => singleton(v, inner),
             None => inner,
         })
     }
 
-    pub(super) struct ShapeSeq(Option<&'static str>, Vec<Shape>);
-
+    enum SeqKind {
+        Scalars(usize),
+        Mixed(Vec<Shape>),
+    }
+    pub(super) struct ShapeSeq(Option<&'static str>, SeqKind);
+    impl ShapeSeq {
+        fn push<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            match (&mut self.1, v.serialize(ShapeSerializer)?) {
+                (SeqKind::Scalars(n), Shape::Scalar) => *n += 1,
+                (slot @ SeqKind::Scalars(_), other) => {
+                    let SeqKind::Scalars(n) = *slot else {
+                        unreachable!()
+                    };
+                    let mut items = Vec::with_capacity(n + 1);
+                    items.extend((0..n).map(|_| Shape::Scalar));
+                    items.push(other);
+                    *slot = SeqKind::Mixed(items);
+                }
+                (SeqKind::Mixed(items), other) => items.push(other),
+            }
+            Ok(())
+        }
+        fn finish(self) -> Result<Shape, ShapeError> {
+            wrap_variant(
+                self.0,
+                match self.1 {
+                    SeqKind::Scalars(n) => Shape::ScalarArray(n),
+                    SeqKind::Mixed(items) => Shape::Array(items),
+                },
+            )
+        }
+    }
     macro_rules! impl_seq_ser {
         ($($tr:ident::$f:ident),+ $(,)?) => {
             $(impl $tr for ShapeSeq {
                 type Ok = Shape;
-                type Error = SerError;
-                fn $f<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
-                    self.1.push(v.serialize(ShapeSerializer)?);
-                    Ok(())
-                }
-                fn end(self) -> Result<Shape, SerError> { wrap_variant(self.0, Shape::Array(self.1)) }
+                type Error = ShapeError;
+                fn $f<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> { self.push(v) }
+                fn end(self) -> Result<Shape, ShapeError> { self.finish() }
             })+
         };
     }
@@ -1008,60 +1113,115 @@ mod shape_ser {
         SerializeTupleVariant::serialize_field,
     );
 
-    pub(super) struct ShapeMap(Option<&'static str>, ShapeObject, Option<Cow<'static, str>>);
+    pub(super) struct ShapeMap(Option<&'static str>, Vec<(KeyStr, Shape)>, Option<KeyStr>);
+    impl ShapeMap {
+        fn new(variant: Option<&'static str>, len: usize) -> Self {
+            Self(variant, Vec::with_capacity(len), None)
+        }
+        fn finish(mut self) -> Result<Shape, ShapeError> {
+            self.1.reverse();
+            self.1.sort_by(|a, b| a.0.cmp(&b.0));
+            self.1.dedup_by(|next, kept| next.0 == kept.0);
+            wrap_variant(self.0, Shape::Object(self.1))
+        }
+    }
     impl SerializeMap for ShapeMap {
         type Ok = Shape;
-        type Error = SerError;
-        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
-            struct SingleKey<'a, K: ?Sized>(&'a K);
-            impl<K: ?Sized + Serialize> Serialize for SingleKey<'_, K> {
-                fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                    let mut m = s.serialize_map(Some(1))?;
-                    m.serialize_entry(self.0, &())?;
-                    m.end()
-                }
-            }
-            let Some(Value::Object(obj)) = serde_json::to_value(SingleKey(k)).ok() else {
-                return Err(ser::Error::custom("bad map key"));
-            };
-            self.2 = Some(Cow::Owned(
-                obj.into_iter()
-                    .next()
-                    .ok_or_else(|| ser::Error::custom("bad map key"))?
-                    .0,
-            ));
+        type Error = ShapeError;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), ShapeError> {
+            self.2 = Some(k.serialize(MapKeyStr)?);
             Ok(())
         }
-        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
-            let k = self
-                .2
-                .take()
-                .ok_or_else(|| ser::Error::custom("missing key"))?;
-            self.1.insert(k, v.serialize(ShapeSerializer)?);
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
+            let key = self.2.take().ok_or(ShapeError)?;
+            self.1.push((key, v.serialize(ShapeSerializer)?));
             Ok(())
         }
-        fn end(self) -> Result<Shape, SerError> {
-            wrap_variant(self.0, Shape::Object(self.1))
+        fn end(self) -> Result<Shape, ShapeError> {
+            self.finish()
         }
     }
     macro_rules! impl_struct_ser {
         ($($tr:ident),+ $(,)?) => {
             $(impl $tr for ShapeMap {
                 type Ok = Shape;
-                type Error = SerError;
-                fn serialize_field<T: ?Sized + Serialize>(&mut self, k: &'static str, v: &T) -> Result<(), SerError> {
-                    self.1.insert(Cow::Borrowed(k), v.serialize(ShapeSerializer)?);
+                type Error = ShapeError;
+                fn serialize_field<T: ?Sized + Serialize>(&mut self, k: &'static str, v: &T) -> Result<(), ShapeError> {
+                    self.1.push((Cow::Borrowed(k), v.serialize(ShapeSerializer)?));
                     Ok(())
                 }
-                fn skip_field(&mut self, k: &'static str) -> Result<(), SerError> {
-                    self.1.insert(Cow::Borrowed(k), Shape::Skipped);
+                fn skip_field(&mut self, k: &'static str) -> Result<(), ShapeError> {
+                    self.1.push((Cow::Borrowed(k), Shape::Skipped));
                     Ok(())
                 }
-                fn end(self) -> Result<Shape, SerError> { wrap_variant(self.0, Shape::Object(self.1)) }
+                fn end(self) -> Result<Shape, ShapeError> { self.finish() }
             })+
         };
     }
     impl_struct_ser!(SerializeStruct, SerializeStructVariant);
+
+    struct MapKeyStr;
+    macro_rules! key_to_str {
+        ($($m:ident($t:ty)),+ $(,)?) => {
+            $(fn $m(self, v: $t) -> Result<KeyStr, ShapeError> { Ok(Cow::Owned(v.to_string())) })+
+        };
+    }
+    impl Serializer for MapKeyStr {
+        type Ok = KeyStr;
+        type Error = ShapeError;
+        type SerializeSeq = Impossible<KeyStr, ShapeError>;
+        type SerializeTuple = Impossible<KeyStr, ShapeError>;
+        type SerializeTupleStruct = Impossible<KeyStr, ShapeError>;
+        type SerializeTupleVariant = Impossible<KeyStr, ShapeError>;
+        type SerializeMap = Impossible<KeyStr, ShapeError>;
+        type SerializeStruct = Impossible<KeyStr, ShapeError>;
+        type SerializeStructVariant = Impossible<KeyStr, ShapeError>;
+
+        key_to_str!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_i128(i128),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_u128(u128),
+            serialize_char(char),
+            serialize_str(&str),
+        );
+        const_ser_fns!(KeyStr => Err(ShapeError);
+            serialize_f32(f32), serialize_f64(f64), serialize_bytes(&[u8]),
+            serialize_none(), serialize_unit(), serialize_unit_struct(&'static str),
+        );
+        const_ser_fns!(Impossible<KeyStr, ShapeError> => Err(ShapeError);
+            serialize_seq(Option<usize>), serialize_tuple(usize),
+            serialize_tuple_struct(&'static str, usize),
+            serialize_tuple_variant(&'static str, u32, &'static str, usize),
+            serialize_map(Option<usize>), serialize_struct(&'static str, usize),
+            serialize_struct_variant(&'static str, u32, &'static str, usize),
+        );
+        forward_ser_fns!(KeyStr; serialize_some(), serialize_newtype_struct(&'static str));
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            v: &'static str,
+        ) -> Result<KeyStr, ShapeError> {
+            Ok(Cow::Borrowed(v))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<KeyStr, ShapeError> {
+            Err(ShapeError)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1341,5 +1501,35 @@ mod tests {
             );
         }
         assert!(decode_exact::<AlwaysSkipped>(br#"{"ignored":{"flat":1}}"#, 4096).is_ok());
+
+        #[derive(Debug, PartialEq)]
+        struct BytesBox(Vec<u8>);
+        impl Serialize for BytesBox {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_bytes(&self.0)
+            }
+        }
+        impl<'de> Deserialize<'de> for BytesBox {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Raw {
+                    Str(String),
+                    Arr(Vec<u8>),
+                }
+                Ok(Self(match Raw::deserialize(d)? {
+                    Raw::Str(s) => s.into_bytes(),
+                    Raw::Arr(b) => b,
+                }))
+            }
+        }
+        assert_eq!(
+            decode_exact::<BytesBox>(br#""abc""#, 64).unwrap(),
+            BytesBox(b"abc".to_vec())
+        );
+        assert_eq!(
+            decode_exact::<BytesBox>(b"[97,98,99]", 64).unwrap(),
+            BytesBox(b"abc".to_vec())
+        );
     }
 }

@@ -27,9 +27,7 @@ fn measure_hotspots() {
             format!("https://cdn.example.com/media/season01/episode_{i:04}.mp4")
         };
         let m = if i % 10 == 0 {
-            format!(
-                "https://alice:s3cret@nas.example.com/dav/ep_{i:04}.mp4?token=abc{i}&page=2#t=10"
-            )
+            format!("https://alice:s3cret@nas.example.com/dav/ep_{i:04}.mp4?token=abc{i}&page=2#t")
         } else {
             c.clone()
         };
@@ -66,16 +64,15 @@ fn measure_hotspots() {
 
     let entries = (1..=50_000u64).map(|i| {
         let title = format!("电影_Episode_{i:05}.mkv");
-        let path = PathBuf::from(format!("/media/{title}"));
-        let f = LocalFile {
-            path,
+        let loc = Location::Local(LocalFile {
+            path: PathBuf::from(format!("/media/{title}")),
             object: Some((1, i)),
             digest: [0; 32],
             captured: Some(i as i64),
-        };
+        });
         Entry {
             key: key(i),
-            location: Location::Local(f),
+            location: loc,
             title,
             available: true,
             favorite: i % 10 == 0,
@@ -91,13 +88,15 @@ fn measure_hotspots() {
     let sha = "a5".repeat(32);
     let mut md = String::with_capacity(50_000 * 48);
     for i in 0..50_000 {
-        match i % 50 {
-            10 => md.push_str("```rust\nlet x = \"[fake](#t=1)\";\n```\n"),
-            0 | 25 => md.push_str(&format!(
+        if i % 50 == 10 {
+            md.push_str("```rust\nlet x = \"[fake](#t=1)\";\n```\n");
+        } else if i % 25 == 0 {
+            md.push_str(&format!(
                 "- 笔记段落 {i} [01:23](#t={}&media={sha})\n",
                 i * 100
-            )),
-            _ => md.push_str("普通学习笔记文本行，没有任何链接或引用标记。\n"),
+            ));
+        } else {
+            md.push_str("普通学习笔记文本行，没有任何链接或引用标记。\n");
         }
     }
     b!("MARKDOWN_REFS_50K_LINES" => References::lines(black_box(&md)).times.len());
@@ -141,15 +140,10 @@ fn measure_hotspots() {
         })
         .collect();
     let enc = TimeMarker::encode(&sha, &items).unwrap();
-    let mut mp = Player::default();
+    let (mut mp, mut st_hr) = (Player::default(), State::default());
+    st_hr.duration = Some(Duration::from_secs(3600));
     let load = mp.open("/tmp/v.mp4".into()).unwrap().id();
-    mp.observe(
-        load,
-        State {
-            duration: Some(Duration::from_secs(3600)),
-            ..State::default()
-        },
-    );
+    mp.observe(load, st_hr);
     let tgt = Target {
         mode: ProfileMode::Normal,
         session: 1,

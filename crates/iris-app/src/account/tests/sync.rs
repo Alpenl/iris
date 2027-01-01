@@ -280,33 +280,18 @@ fn incomplete_history_invalid_rows_and_reused_change_ids_stop_a_merge() {
 
 #[test]
 fn quota_allows_reduction_while_full_and_never_overflows() {
-    let quota = Quota {
-        used: 103,
-        limit: 100,
-    };
+    let q = |used, limit| Quota { used, limit };
+    let quota = q(103, 100);
     assert!(quota.warn());
     for (old, new, ok) in [(0, 1, false), (1, 0, true), (1, 1, true), (104, 0, false)] {
         assert_eq!(quota.can_replace(old, new), ok);
     }
-    let near = Quota {
-        used: u64::MAX - 1,
-        limit: u64::MAX,
-    };
-    assert!(near.warn() && near.can_replace(0, 1) && !near.can_replace(0, 2));
-    assert!(
-        Quota {
-            used: 80,
-            limit: 100
-        }
-        .warn()
-    );
-    assert!(
-        !Quota {
-            used: 80,
-            limit: 101
-        }
-        .warn()
-    );
+    let near = q(u64::MAX - 1, u64::MAX);
+    assert!(near.warn());
+    assert!(near.can_replace(0, 1));
+    assert!(!near.can_replace(0, 2));
+    assert!(q(80, 100).warn());
+    assert!(!q(80, 101).warn());
 }
 
 #[test]
@@ -354,15 +339,7 @@ fn selections_and_revision_headers_are_rechecked_and_a_missing_remote_never_resu
         .err(),
         Some(PreviewError::WrongOwner)
     );
-    let view = preview(
-        &a,
-        lease_for(&a, 10, now),
-        &[Category::Favorite],
-        ours,
-        theirs,
-        now,
-    )
-    .unwrap();
+    let view = preview_favs(&a, 10, (ours.stamp, theirs.stamp), &rows, &[], now);
     assert_eq!(
         view.review(&a, now).unwrap().rows[0].decision,
         Decision::Unpaired
@@ -571,9 +548,7 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
         )
     };
     assert!(send(&mut client, 10).is_none());
-    let first = client
-        .begin(Action::Login(GOOGLE), now, later(now))
-        .unwrap();
+    let first = begin(&mut client, Action::Login(GOOGLE), now).unwrap();
     service
         .answer(&mut client, &first, GOOGLE, 10, now)
         .unwrap();
@@ -584,7 +559,9 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
     let (delivery_a, ack_a) = send(&mut client, 10).unwrap();
     assert_eq!(client.pending_count(now), Some(1));
     assert!(client.logout().is_some());
-    assert!(!repo.live(now) && !media.live(now) && client.pending_count(now).is_none());
+    assert!(!repo.live(now));
+    assert!(!media.live(now));
+    assert!(client.pending_count(now).is_none());
 
     // Both exchanges succeed at the mock service with the same email and
     // opaque credential number. Deliver A's result to B's new attempt first.
@@ -609,6 +586,7 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
     assert!(send(&mut client, 10).is_none());
 
     let src = Authority::External(source(9));
+    let repo_auth = Authority::External(repository());
     let current_source = client.lease(src, now).unwrap();
     assert!(client.resolve(&media, src, now).is_none());
     assert!(
@@ -617,11 +595,7 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
             .is_none()
     );
     assert!(client.revoke(repository()).is_some());
-    assert!(
-        client
-            .lease(Authority::External(repository()), now)
-            .is_none()
-    );
+    assert!(client.lease(repo_auth, now).is_none());
     assert!(client.resolve(&current_source, src, now).is_some());
 
     let (delivery_b, ack_b) = send(&mut client, 11).unwrap();
@@ -645,14 +619,8 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
         .unwrap();
     assert_eq!(client.pending_count(now), Some(0));
     assert!(client.logout().is_some());
-    let back = client
-        .begin(Action::Login(GOOGLE), now, later(now))
-        .unwrap();
+    let back = begin(&mut client, Action::Login(GOOGLE), now).unwrap();
     service.answer(&mut client, &back, GOOGLE, 10, now).unwrap();
     assert_eq!(client.pending_count(now), Some(1));
-    assert!(
-        client
-            .lease(Authority::External(repository()), now)
-            .is_none()
-    );
+    assert!(client.lease(repo_auth, now).is_none());
 }

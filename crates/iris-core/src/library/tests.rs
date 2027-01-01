@@ -400,3 +400,50 @@ fn try_update_rolls_back_all_indices_and_search_matches_mixed_ascii_unicode_orde
             .any(|e| e.title == "İstanbul_01.mkv")
     );
 }
+
+#[test]
+fn natural_sort_preserves_strict_weak_order_for_greek_final_sigma_and_titlecase() {
+    use std::cmp::Ordering;
+    let samples = [
+        "αaςz", "αaΣ!", "Αaςa", "AΣ!", "aςz", "ǅep", "ǆep", "Ǆep", "ǅep_2", "ǆep_10", "K_1", "k_1",
+        "~_1",
+    ];
+    for a in samples {
+        assert_eq!(super::natural_ci_titles(a, a), Ordering::Equal);
+        for b in samples {
+            let ab = super::natural_ci_titles(a, b);
+            assert_eq!(ab.reverse(), super::natural_ci_titles(b, a), "{a} vs {b}");
+            for c in samples {
+                let (bc, ac) = (
+                    super::natural_ci_titles(b, c),
+                    super::natural_ci_titles(a, c),
+                );
+                if ab == Ordering::Less && bc != Ordering::Greater {
+                    assert_eq!(ac, Ordering::Less, "cycle on ({a}, {b}, {c})");
+                }
+                if ab == Ordering::Equal && bc == Ordering::Equal {
+                    assert_eq!(ac, Ordering::Equal, "equiv break on ({a}, {b}, {c})");
+                }
+            }
+        }
+    }
+    for (x, y) in [("ǅep", "ǆep"), ("ǆep", "Ǆep"), ("ǅep", "Ǆep")] {
+        assert_eq!(super::natural_ci_titles(x, y), Ordering::Equal);
+    }
+    for perm in [
+        ["αaςz", "αaΣ!", "Αaςa"],
+        ["αaΣ!", "Αaςa", "αaςz"],
+        ["Αaςa", "αaςz", "αaΣ!"],
+    ] {
+        let mut lib = Library::restore(ProfileId(7), []).unwrap();
+        for (i, name) in perm.into_iter().enumerate() {
+            let _ = lib.add(file(name, (i + 1) as u64, (i + 1) as u8)).unwrap();
+        }
+        let sorted: Vec<_> = lib
+            .search(Scope::Local, "", Filter::All, Sort::Name, false)
+            .into_iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(sorted, ["αaΣ!", "Αaςa", "αaςz"]);
+    }
+}

@@ -341,17 +341,6 @@ impl<'a> References<'a> {
     }
 
     fn parse(source: &'a str, mut indexed: Option<&mut ReferenceLines<'a>>) -> Self {
-        fn find_pat(s: &str, mut from: usize, ch: char, tail: &[u8]) -> Option<usize> {
-            let b = s.as_bytes();
-            while let Some(rel) = s[from..].find(ch) {
-                let at = from + rel;
-                if b[at + 1..].starts_with(tail) {
-                    return Some(at);
-                }
-                from = at + 1;
-            }
-            None
-        }
         let mut refs = Self {
             source,
             images: Vec::new(),
@@ -359,77 +348,11 @@ impl<'a> References<'a> {
             points: Vec::new(),
             media: Vec::new(),
         };
-        let Some(first_link) = find_pat(source, 0, ']', b"(") else {
+        if !source.contains("](") {
             return refs;
-        };
-        let bytes = source.as_bytes();
-        let (mut next_link, mut next_bt, mut next_tl) = (
-            Some(first_link),
-            find_pat(source, 0, '`', b"``"),
-            find_pat(source, 0, '~', b"~~"),
-        );
-        let has_cr = source.find('\r').is_some();
-        let refresh = |slot: &mut Option<usize>, from: usize, ch: char, tail: &[u8]| {
-            if slot.is_some_and(|p| p < from) {
-                *slot = find_pat(source, from, ch, tail);
-            }
-            *slot
-        };
+        }
         let (mut row, mut offset, mut fence, mut labels) = (0, 0, None, Vec::new());
-        while offset < bytes.len() {
-            let (bt, tl) = (
-                refresh(&mut next_bt, offset, '`', b"``"),
-                refresh(&mut next_tl, offset, '~', b"~~"),
-            );
-            let next_hit = match fence {
-                Some((b'`', _)) => bt,
-                Some((b'~', _)) => tl,
-                _ => [refresh(&mut next_link, offset, ']', b"("), bt, tl]
-                    .into_iter()
-                    .flatten()
-                    .min(),
-            };
-            let Some(hit) = next_hit else { break };
-            let rpos = if !has_cr {
-                source[offset..hit].rfind('\n')
-            } else {
-                bytes[offset..hit]
-                    .iter()
-                    .rposition(|&b| matches!(b, b'\n' | b'\r'))
-            };
-            let line_start = rpos.map_or(offset, |p| offset + p + 1);
-            if indexed.is_some() && line_start > offset {
-                let slice = &bytes[offset..line_start];
-                row += if !has_cr {
-                    let (chunks, rem) = slice.as_chunks::<128>();
-                    chunks
-                        .iter()
-                        .map(|c| usize::from(c.iter().fold(0u8, |a, &b| a + u8::from(b == b'\n'))))
-                        .sum::<usize>()
-                        + rem.iter().map(|&b| usize::from(b == b'\n')).sum::<usize>()
-                } else {
-                    slice
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, &b)| {
-                            b == b'\n' || (b == b'\r' && slice.get(i + 1) != Some(&b'\n'))
-                        })
-                        .count()
-                };
-            }
-            let nl = if !has_cr {
-                source[hit..].find('\n')
-            } else {
-                bytes[hit..]
-                    .iter()
-                    .position(|&b| matches!(b, b'\n' | b'\r'))
-            };
-            let (end, next_offset) = nl.map_or((bytes.len(), bytes.len()), |rel| {
-                let at = hit + rel;
-                let crlf = has_cr && bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n');
-                (at, at + 1 + usize::from(crlf))
-            });
-            let line = &source[line_start..end];
+        let process = |line: &'a str| {
             let trimmed = line.trim_start();
             if let Some((first, width)) = fence {
                 if trimmed.bytes().take_while(|c| *c == first).count() >= width
@@ -445,12 +368,17 @@ impl<'a> References<'a> {
             } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 let first = trimmed.as_bytes()[0];
                 fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
-            } else {
-                refs.inline(line, line_start, row, &mut labels, indexed.as_deref_mut());
+            } else if line.contains("](") {
+                refs.inline(line, offset, row, &mut labels, indexed.as_deref_mut());
             }
-            row += usize::from(nl.is_some());
-            offset = next_offset;
-        }
+            offset += line.len();
+            // A classic CR-only break ends a row; the CR of a CRLF pair does not.
+            row += usize::from(
+                line.ends_with('\n')
+                    || (line.ends_with('\r') && !source[offset..].starts_with('\n')),
+            );
+        };
+        source.split_inclusive(['\r', '\n']).for_each(process);
         refs
     }
 

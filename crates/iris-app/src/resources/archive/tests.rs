@@ -253,86 +253,53 @@ fn http_case(reply: Reply) {
                 range.start,
                 range.end - 1
             )));
-            if matches!(reply, Reply::Cancel | Reply::CancelTail) && seen == allowed.len() {
-                cancel.cancel();
-                continue;
-            }
-            if matches!(reply, Reply::ChangedTail) && seen == allowed.len() {
-                socket
+            let at_last = seen == allowed.len();
+            let ok_hdr = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"selected\"\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            );
+            match reply {
+                Reply::Cancel | Reply::CancelTail if at_last => {
+                    cancel.cancel();
+                }
+                Reply::ChangedTail if at_last => socket
                     .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap(),
+                // Send just the headers; refused before accepting full body or prefix.
+                Reply::WholeTail if at_last => socket.write_all(ok_hdr.as_bytes()).unwrap(),
+                Reply::Whole => {
+                    assert_eq!(seen, 1);
+                    socket.write_all(ok_hdr.as_bytes()).unwrap();
+                    socket.write_all(&bytes).unwrap();
+                }
+                _ => {
+                    write!(
+                        socket,
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"selected\"\r\nCache-Control: no-store\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                        range.start,
+                        range.end - 1,
+                        bytes.len(),
+                        range.len()
+                    )
                     .unwrap();
-                continue;
+                    socket.write_all(&bytes[range]).unwrap();
+                }
             }
-            if matches!(reply, Reply::WholeTail) && seen == allowed.len() {
-                // Send just the headers. The reply must be refused before
-                // accepting a full body or delivering the earlier prefix.
-                write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nETag: \"selected\"\r\nContent-Length: {}\r\n\r\n",
-                    bytes.len()
-                )
-                .unwrap();
-                continue;
-            }
-            if matches!(reply, Reply::Whole) {
-                assert_eq!(seen, 1);
-                let mut whole = format!(
-                    "HTTP/1.1 200 OK\r\nETag: \"selected\"\r\nContent-Length: {}\r\n\r\n",
-                    bytes.len()
-                )
-                .into_bytes();
-                whole.extend_from_slice(&bytes);
-                socket.write_all(&whole).unwrap();
-                continue;
-            }
-            let mut response=format!(
-                "HTTP/1.1 206 Partial Content\r\nETag: \"selected\"\r\nCache-Control: no-store\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
-                range.start,range.end-1,bytes.len(),range.len()
-            ).into_bytes();
-            response.extend_from_slice(&bytes[range]);
-            socket.write_all(&response).unwrap();
         }
         task.join().unwrap()
     });
-    match reply {
-        Reply::Split => {
-            assert_eq!(seen, 6);
-            assert_eq!(result.unwrap(), vec![11; MAX_READ_BYTES + 7]);
-            assert_eq!(sibling.check(), Ok(()));
-        }
-        Reply::ChangedTail | Reply::WholeTail => {
-            assert_eq!(seen, 6);
-            assert_eq!(
-                result,
-                Err(if matches!(reply, Reply::ChangedTail) {
-                    ReadError::Changed
-                } else {
-                    INVALID
-                })
-            );
-            assert_eq!(sibling.check(), Err(ReadError::Revoked));
-        }
-        Reply::CancelTail => {
-            assert_eq!(seen, 6);
-            assert_eq!(result, Err(ReadError::Revoked));
-            assert_eq!(sibling.check(), Ok(()));
-        }
-        Reply::Whole => {
-            assert_eq!(seen, 1);
-            assert_eq!(result, Err(INVALID));
-            assert_eq!(sibling.check(), Err(ReadError::Revoked));
-        }
-        Reply::Cancel => {
-            assert_eq!(seen, 5);
-            assert_eq!(result, Err(ReadError::Revoked));
-            assert_eq!(sibling.check(), Ok(()));
-        }
-        Reply::Exact => {
-            assert_eq!(seen, 5);
-            assert_eq!(result.unwrap(), b"selected page");
-            assert_eq!(sibling.check(), Ok(()));
-        }
-    }
+    let (exp_seen, exp_res, exp_sib) = match reply {
+        Reply::Split => (6, Ok(vec![11; MAX_READ_BYTES + 7]), Ok(())),
+        Reply::ChangedTail => (6, Err(ReadError::Changed), Err(ReadError::Revoked)),
+        Reply::WholeTail => (6, Err(INVALID), Err(ReadError::Revoked)),
+        Reply::CancelTail => (6, Err(ReadError::Revoked), Ok(())),
+        Reply::Whole => (1, Err(INVALID), Err(ReadError::Revoked)),
+        Reply::Cancel => (5, Err(ReadError::Revoked), Ok(())),
+        Reply::Exact => (5, Ok(b"selected page".to_vec()), Ok(())),
+    };
+    assert_eq!(seen, exp_seen);
+    assert_eq!(result, exp_res);
+    assert_eq!(sibling.check(), exp_sib);
 }
 
 #[test]

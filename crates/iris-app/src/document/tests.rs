@@ -38,11 +38,15 @@ fn page(number: u32) -> RenderedPage {
     }
 }
 
+fn show(view: &mut DocumentView, target: PageTarget, n: u32) {
+    let req = view.request(target).unwrap();
+    view.commit(req.finish(Ok(page(n)))).unwrap();
+}
+
 #[test]
 fn independent_views_reject_each_others_pages_and_lose_access_on_revision_change() {
     let origin = source(ID);
-    let mut left = view(&origin);
-    let mut right = view(&origin);
+    let (mut left, mut right) = (view(&origin), view(&origin));
     let third = left.request(PageTarget::Number(3)).unwrap();
     let last = right.request(PageTarget::Number(80)).unwrap();
     assert_eq!(
@@ -50,8 +54,7 @@ fn independent_views_reject_each_others_pages_and_lose_access_on_revision_change
         Err(DocumentError::Stale)
     );
     left.commit(third.finish(Ok(page(3)))).unwrap();
-    let last = right.request(PageTarget::Number(80)).unwrap();
-    right.commit(last.finish(Ok(page(80)))).unwrap();
+    show(&mut right, PageTarget::Number(80), 80);
     assert_eq!(left.page().unwrap().page, 3);
     assert_eq!(
         right.page().unwrap().text,
@@ -64,7 +67,8 @@ fn independent_views_reject_each_others_pages_and_lose_access_on_revision_change
         .finish(Ok(page(79)));
     origin.revoke_all();
     assert!(pending.read_at(0, 5).is_err());
-    assert!(left.page().is_none() && right.page().is_none());
+    assert!(left.page().is_none());
+    assert!(right.page().is_none());
     assert!(right.commit(ready).is_err());
     let mut updated = view(&source(ResourceId { revision: 6, ..ID }));
     assert_eq!(
@@ -76,8 +80,7 @@ fn independent_views_reject_each_others_pages_and_lose_access_on_revision_change
 #[test]
 fn failed_or_late_render_keeps_the_last_complete_page_and_text() {
     let mut view = view(&source(ID));
-    let first = view.request(PageTarget::First).unwrap();
-    view.commit(first.finish(Ok(page(1)))).unwrap();
+    show(&mut view, PageTarget::First, 1);
     let late = view.request(PageTarget::Next).unwrap();
     let current = view.request(PageTarget::Last).unwrap();
     assert!(late.read_at(0, 5).is_err());
@@ -89,24 +92,19 @@ fn failed_or_late_render_keeps_the_last_complete_page_and_text() {
         view.commit(current.finish(Err(DocumentError::Render))),
         Err(DocumentError::Render)
     );
+    let bad_page = |count, width, height, bytes| RenderedPage {
+        count,
+        width,
+        height,
+        bgra: vec![0; bytes],
+        ..page(80)
+    };
     for bad in [
         page(2),
-        RenderedPage {
-            count: 81,
-            ..page(80)
-        },
-        RenderedPage {
-            width: 0,
-            ..page(80)
-        },
-        RenderedPage {
-            height: u32::MAX,
-            ..page(80)
-        },
-        RenderedPage {
-            bgra: vec![0; 3],
-            ..page(80)
-        },
+        bad_page(81, 1, 1, 4),
+        bad_page(80, 0, 1, 4),
+        bad_page(80, 1, u32::MAX, 4),
+        bad_page(80, 1, 1, 3),
     ] {
         let request = view.request(PageTarget::Last).unwrap();
         assert!(view.commit(request.finish(Ok(bad))).is_err());
@@ -118,8 +116,7 @@ fn failed_or_late_render_keeps_the_last_complete_page_and_text() {
     }
     assert!(view.request(PageTarget::Previous).is_err());
     assert!(view.request(PageTarget::Number(81)).is_err());
-    let next = view.request(PageTarget::Next).unwrap();
-    view.commit(next.finish(Ok(page(2)))).unwrap();
+    show(&mut view, PageTarget::Next, 2);
     assert_eq!(view.page().unwrap().page, 2);
 }
 
@@ -261,8 +258,7 @@ fn geometry_and_semantics_are_bounded_independently() {
 #[test]
 fn manual_jump_supersedes_the_timer_and_the_last_visible_page_pauses() {
     let mut view = view(&source(ID));
-    let target = view.request(PageTarget::Number(79)).unwrap();
-    view.commit(target.finish(Ok(page(79)))).unwrap();
+    show(&mut view, PageTarget::Number(79), 79);
     let now = Instant::now();
     assert!(view.play(now).unwrap().is_none());
     for seconds in [5, 10, 15, 30, 3] {
@@ -299,7 +295,6 @@ fn dropped_jobs_and_undeliverable_results_leave_a_retryable_view() {
     assert!(view.loading());
     drop(finished);
     assert!(!view.loading());
-    let next = view.request(PageTarget::Number(3)).unwrap();
-    view.commit(next.finish(Ok(page(3)))).unwrap();
+    show(&mut view, PageTarget::Number(3), 3);
     assert_eq!(view.page().unwrap().page, 3);
 }

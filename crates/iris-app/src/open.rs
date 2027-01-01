@@ -150,33 +150,13 @@ impl LocalBatch {
     }
 }
 
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "asf", "ogv", "3gp", "3g2", "mts",
+    "m2ts", "ts", "mpg", "mpeg", "vob", "m2v", "y4m", "rm", "rmvb", "mxf",
+];
+
 fn is_video_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "mp4"
-            | "m4v"
-            | "mov"
-            | "mkv"
-            | "webm"
-            | "avi"
-            | "flv"
-            | "wmv"
-            | "asf"
-            | "ogv"
-            | "3gp"
-            | "3g2"
-            | "mts"
-            | "m2ts"
-            | "ts"
-            | "mpg"
-            | "mpeg"
-            | "vob"
-            | "m2v"
-            | "y4m"
-            | "rm"
-            | "rmvb"
-            | "mxf"
-    )
+    VIDEO_EXTS.contains(&ext)
 }
 
 fn lower_ext<'a>(path: &Path, buf: &'a mut [u8; 10]) -> Option<&'a str> {

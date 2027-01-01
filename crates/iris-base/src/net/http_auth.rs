@@ -438,6 +438,34 @@ fn decode_param_key(raw_key: &str) -> Cow<'_, str> {
     )
 }
 
+fn write_scrubbed_param(out: &mut String, part: &str) -> bool {
+    match part.split_once('=') {
+        Some((raw_k, _)) => {
+            let decoded = decode_param_key(raw_k);
+            if !is_sensitive_param_key(&decoded) {
+                out.push_str(part);
+                return false;
+            }
+            if decoded.contains(['=', '&', ';', '?', '#', '%']) {
+                out.push_str("REDACTED");
+            } else {
+                out.push_str(raw_k);
+                out.push_str("=REDACTED");
+            }
+            true
+        }
+        None => {
+            if is_sensitive_param_key(&decode_param_key(part)) {
+                out.push_str("REDACTED");
+                true
+            } else {
+                out.push_str(part);
+                false
+            }
+        }
+    }
+}
+
 fn redact_matrix_path(path: &str) -> Option<String> {
     if !path.as_bytes().contains(&b';') {
         return None;
@@ -451,18 +479,7 @@ fn redact_matrix_path(path: &str) -> Option<String> {
         out.push_str(parts.next().unwrap_or_default());
         for param in parts {
             out.push(';');
-            match param.split_once('=') {
-                Some((k, _)) if is_sensitive_param_key(&decode_param_key(k)) => {
-                    out.push_str(k);
-                    out.push_str("=REDACTED");
-                    changed = true;
-                }
-                None if is_sensitive_param_key(&decode_param_key(param)) => {
-                    out.push_str("REDACTED");
-                    changed = true;
-                }
-                _ => out.push_str(param),
-            }
+            changed |= write_scrubbed_param(&mut out, param);
         }
     }
     changed.then_some(out)
@@ -475,14 +492,7 @@ fn push_scrubbed_query(out: &mut String, raw_query: &str) {
         .enumerate()
     {
         out.push(if i == 0 { '?' } else { '&' });
-        let raw_k = part.split_once('=').map_or(part, |(k, _)| k);
-        let decoded = decode_param_key(raw_k);
-        if is_sensitive_param_key(&decoded) {
-            out.push_str(&decoded);
-            out.push_str("=REDACTED");
-        } else {
-            out.push_str(part);
-        }
+        write_scrubbed_param(out, part);
     }
 }
 
@@ -1050,6 +1060,36 @@ mod tests {
             assert!(!matrix_and_semi.contains(leaked), "{matrix_and_semi}");
         }
         assert!(matrix_and_semi.contains("page=2") && matrix_and_semi.contains("codec=avc1"));
+        for (raw, expected) in [
+            (
+                "https://example.com/play?jwt_eyJhbGciOiJIUzI1NiJ9",
+                "https://example.com/play?REDACTED",
+            ),
+            (
+                "https://nas.invalid/cb?token%3Dtopsecret",
+                "https://nas.invalid/cb?REDACTED",
+            ),
+            (
+                "https://nas.invalid/cb?next%3Ftoken%3Dtopsecret=1",
+                "https://nas.invalid/cb?REDACTED",
+            ),
+            (
+                "https://nas.invalid/cb?api+key=topsecret",
+                "https://nas.invalid/cb?api+key=REDACTED",
+            ),
+            (
+                "https://nas.invalid/dav;token%3Dtopsecret=1/file.mp4",
+                "https://nas.invalid/dav;REDACTED/file.mp4",
+            ),
+            (
+                "https://nas.invalid/dav;token%3Dtopsecret",
+                "https://nas.invalid/dav;REDACTED",
+            ),
+        ] {
+            let scrubbed = redact_url_credentials(raw);
+            assert_eq!(scrubbed, expected, "{raw}");
+            assert!(!scrubbed.contains("topsecret") && !scrubbed.contains(' '));
+        }
         for hdr in "Authorization|WWW-Authenticate|X-Api-Key|X-Auth-Token|X-Access-Token|Authentication-Info|Proxy-Authentication-Info|X-Client-Secret".split('|') {
             assert_eq!(redact_header_for_log(hdr, "topsecret"), "[REDACTED]", "{hdr}");
         }

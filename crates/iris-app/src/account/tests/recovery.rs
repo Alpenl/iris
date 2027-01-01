@@ -3,11 +3,31 @@ mod reconnect;
 
 use super::*;
 use crate::account::sync::{
-    Category, Coverage, Decision, Key, LocalRow, Preview, PreviewError, Record, RemoteRow,
-    Resolution, Snapshot, Stamp, Value, preview,
+    Category, Cost, Coverage, Decision, Key, LocalRow, Preview, PreviewError, Quota, Record,
+    RemoteRow, Resolution, Snapshot, Stamp, Value, preview,
 };
 
 const CATEGORIES: &[Category] = &[Category::Favorite, Category::Progress];
+
+fn cost(change: u64, previous: u64, next: u64) -> Cost {
+    Cost {
+        change: id(change),
+        previous,
+        next,
+    }
+}
+
+fn quota(used: u64, limit: u64) -> Quota {
+    Quota { used, limit }
+}
+
+fn snap<T>(stamp: Stamp, rows: &[T]) -> Snapshot<'_, T> {
+    Snapshot {
+        stamp,
+        rows,
+        coverage: Coverage::Full,
+    }
+}
 
 fn at(revision: u64) -> Stamp {
     Stamp {
@@ -69,16 +89,8 @@ fn compare(
         a,
         a.lease(Authority::Iris(space(10)), now).unwrap(),
         CATEGORIES,
-        Snapshot {
-            stamp: at(4),
-            rows: local,
-            coverage: Coverage::Full,
-        },
-        Snapshot {
-            stamp: at(8),
-            rows: remote,
-            coverage: Coverage::Full,
-        },
+        snap(at(4), local),
+        snap(at(8), remote),
         now,
     )
 }
@@ -88,8 +100,8 @@ fn deliver(
     left: &[LocalRow],
     right: &[RemoteRow],
     now: Instant,
-    quota: crate::account::sync::Quota,
-    costs: &[crate::account::sync::Cost],
+    quota: Quota,
+    costs: &[Cost],
     expected: &[Id],
 ) {
     let batch = compare(a, left, right, now)
@@ -236,7 +248,6 @@ fn missing_remote_data_is_not_a_deletion_or_permission_to_resurrect() {
 
 #[test]
 fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
-    use crate::account::sync::{Cost, Quota};
     let now = Instant::now();
     let mut a = profile();
     let _active = login(&mut a, 10, now);
@@ -245,20 +256,8 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
         local_row(progress(4, 3_000), None, Some(8)),
     ];
     let right = [remote_row(favorite(true), 6)];
-    let erase = Cost {
-        change: id(7),
-        previous: 10,
-        next: 0,
-    };
-    let grow = Cost {
-        change: id(8),
-        previous: 0,
-        next: 5,
-    };
-    let over = || Quota {
-        used: 103,
-        limit: 100,
-    };
+    let (erase, grow) = (cost(7, 10, 0), cost(8, 0, 5));
+    let over = || quota(103, 100);
     let approve = |a: &mut Account, costs: &[Cost]| {
         compare(a, &left, &right, now)
             .unwrap()
@@ -267,22 +266,10 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
     for costs in [
         vec![grow],
         vec![erase, erase],
-        vec![
-            erase,
-            Cost {
-                change: id(9),
-                ..grow
-            },
-        ],
-        vec![Cost { next: 1, ..erase }, grow],
-        vec![
-            Cost {
-                previous: 104,
-                ..erase
-            },
-            grow,
-        ],
-        vec![erase, Cost { next: 0, ..grow }],
+        vec![erase, cost(9, 0, 5)],
+        vec![cost(7, 10, 1), grow],
+        vec![cost(7, 104, 0), grow],
+        vec![erase, cost(8, 0, 0)],
     ] {
         assert_eq!(
             approve(&mut a, &costs).err(),
@@ -307,20 +294,11 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
     assert_eq!(a.pending_count(now), Some(2));
     deliver(&mut a, &left, &right, now, over(), &[grow, erase], &[id(7)]);
     assert_eq!(a.pending_count(now), Some(1));
+    let near_max = quota(u64::MAX - 1, u64::MAX);
     assert_eq!(
         compare(&a, &left[1..], &[], now)
             .unwrap()
-            .confirm_pending(
-                &mut a,
-                at(4),
-                at(8),
-                now,
-                Quota {
-                    used: u64::MAX - 1,
-                    limit: u64::MAX
-                },
-                &[grow]
-            )
+            .confirm_pending(&mut a, at(4), at(8), now, near_max, &[grow])
             .err(),
         Some(PreviewError::OverQuota)
     );
@@ -330,10 +308,7 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
         &left[1..],
         &[],
         now,
-        Quota {
-            used: 93,
-            limit: 100,
-        },
+        quota(93, 100),
         &[grow],
         &[grow.change],
     );
@@ -342,26 +317,18 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
 
 #[test]
 fn successful_delivery_fences_a_second_preview_of_the_same_change() {
-    use crate::account::sync::{Cost, Quota};
     let now = Instant::now();
     let mut a = profile();
     let _active = login(&mut a, 10, now);
     let left = [local_row(favorite(true), None, Some(11))];
     let stale = compare(&a, &left, &[], now).unwrap();
-    let costs = [Cost {
-        change: id(11),
-        previous: 0,
-        next: 40,
-    }];
-    let quota = || Quota {
-        used: 60,
-        limit: 100,
-    };
-    deliver(&mut a, &left, &[], now, quota(), &costs, &[id(11)]);
+    let costs = [cost(11, 0, 40)];
+    let q = || quota(60, 100);
+    deliver(&mut a, &left, &[], now, q(), &costs, &[id(11)]);
     assert!(stale.review(&a, now).is_none());
     assert_eq!(
         stale
-            .confirm_pending(&mut a, at(4), at(8), now, quota(), &costs)
+            .confirm_pending(&mut a, at(4), at(8), now, q(), &costs)
             .err(),
         Some(PreviewError::Stale)
     );
@@ -378,16 +345,8 @@ fn accepting_a_snapshot_rejects_a_late_full_pull_even_with_no_overlapping_keys()
             a,
             a.lease(Authority::Iris(space(10)), now).unwrap(),
             CATEGORIES,
-            Snapshot {
-                stamp: at(5),
-                rows: &[],
-                coverage: Coverage::Full,
-            },
-            Snapshot {
-                stamp: at(7),
-                rows: &[],
-                coverage: Coverage::Full,
-            },
+            snap(at(5), &[]),
+            snap(at(7), &[]),
             now,
         )
     };
@@ -409,7 +368,6 @@ fn accepting_a_snapshot_rejects_a_late_full_pull_even_with_no_overlapping_keys()
 
 #[test]
 fn resolving_a_parked_edit_clears_only_the_committed_change() {
-    use crate::account::sync::{Cost, Quota};
     let now = Instant::now();
     let mut a = profile();
     let _active = login(&mut a, 10, now);
@@ -417,11 +375,7 @@ fn resolving_a_parked_edit_clears_only_the_committed_change() {
         local_row(favorite(true), None, Some(3)),
         local_row(progress(1, 60_000), None, Some(4)),
     ];
-    let costs = [3, 4].map(|n| Cost {
-        change: id(n),
-        previous: 0,
-        next: 2,
-    });
+    let costs = [3, 4].map(|n| cost(n, 0, 2));
     let approved = compare(&a, &edits, &[], now)
         .unwrap()
         .confirm_pending(
@@ -429,10 +383,7 @@ fn resolving_a_parked_edit_clears_only_the_committed_change() {
             at(4),
             at(8),
             now,
-            Quota {
-                used: u64::MAX - 3,
-                limit: u64::MAX,
-            },
+            quota(u64::MAX - 3, u64::MAX),
             &costs,
         )
         .unwrap();

@@ -80,54 +80,24 @@ pub struct PlaylistRow {
     pub track: Track,
 }
 
-const MAX_DENSE_ROW_ID: u64 = 65_535;
-const ABSENT_POS: u16 = u16::MAX;
-
+/// `(row id, position)` sorted by id. Appended ids always exceed the
+/// high-water mark, so appends keep it sorted without a rebuild.
 #[derive(Clone)]
-enum RowIndex {
-    Dense(Vec<u16>),
-    Sparse(Vec<(RowId, u16)>),
-}
+struct RowIndex(Vec<(u64, u16)>);
 
 impl RowIndex {
-    fn build(last_row: u64, rows: &[PlaylistRow]) -> Result<Self, PlaylistError> {
-        if last_row <= MAX_DENSE_ROW_ID {
-            let mut table = vec![ABSENT_POS; last_row as usize + 1];
-            for (i, r) in rows.iter().enumerate() {
-                let slot = &mut table[r.id.0 as usize];
-                if *slot != ABSENT_POS {
-                    return Err(PlaylistError::Invalid);
-                }
-                *slot = i as u16;
-            }
-            Ok(Self::Dense(table))
-        } else {
-            let mut pairs: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.id, i as u16))
-                .collect();
-            pairs.sort_unstable_by_key(|&(id, _)| id.0);
-            if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
-                return Err(PlaylistError::Invalid);
-            }
-            Ok(Self::Sparse(pairs))
+    fn build(rows: &[PlaylistRow]) -> Result<Self, PlaylistError> {
+        let mut pairs: Vec<_> = (0u16..).zip(rows).map(|(i, r)| (r.id.0, i)).collect();
+        pairs.sort_unstable();
+        if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(PlaylistError::Invalid);
         }
+        Ok(Self(pairs))
     }
 
-    #[inline]
     fn get(&self, row: RowId) -> Option<usize> {
-        match self {
-            Self::Dense(t) => t
-                .get(usize::try_from(row.0).ok()?)
-                .copied()
-                .filter(|&p| p != ABSENT_POS)
-                .map(usize::from),
-            Self::Sparse(p) => p
-                .binary_search_by_key(&row.0, |&(id, _)| id.0)
-                .ok()
-                .map(|i| usize::from(p[i].1)),
-        }
+        let at = self.0.binary_search_by_key(&row.0, |&(id, _)| id).ok()?;
+        Some(usize::from(self.0[at].1))
     }
 }
 
@@ -202,7 +172,7 @@ impl Playlist {
         {
             return Err(PlaylistError::Invalid);
         }
-        let index = OnceLock::from(RowIndex::build(last_row, &rows)?);
+        let index = OnceLock::from(RowIndex::build(&rows)?);
         Ok(Self {
             version,
             name,
@@ -239,7 +209,7 @@ impl Playlist {
             .or_else(|| (self.rows[len - 1].id == row).then_some(len - 1))
     }
 
-    /// O(1) dense lookup for `row` (lazily built after reorders so edit bursts stay allocation-free).
+    /// O(log N) lookup for `row` (lazily rebuilt after reorders so edit bursts stay allocation-free).
     #[inline]
     pub fn position_of(&self, row: RowId) -> Option<usize> {
         if let Some(idx) = self.index.get() {
@@ -247,7 +217,7 @@ impl Playlist {
         }
         self.quick_probe(row).or_else(|| {
             self.index
-                .get_or_init(|| RowIndex::build(self.last_row, &self.rows).expect("valid rows"))
+                .get_or_init(|| RowIndex::build(&self.rows).expect("valid rows"))
                 .get(row)
         })
     }
@@ -343,15 +313,12 @@ impl Playlist {
         if appending {
             let start = self.rows.len();
             self.rows.extend(rows);
-            if last <= MAX_DENSE_ROW_ID
-                && let Some(RowIndex::Dense(table)) = self.index.get_mut()
-            {
-                table.resize(last as usize + 1, ABSENT_POS);
-                for (offset, r) in self.rows[start..].iter().enumerate() {
-                    table[r.id.0 as usize] = (start + offset) as u16;
-                }
-            } else {
-                self.index.take();
+            if let Some(RowIndex(pairs)) = self.index.get_mut() {
+                pairs.extend(
+                    (start as u16..)
+                        .zip(&self.rows[start..])
+                        .map(|(i, r)| (r.id.0, i)),
+                );
             }
         } else {
             self.rows.splice(position..position, rows);

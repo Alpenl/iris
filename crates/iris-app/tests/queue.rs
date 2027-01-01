@@ -30,14 +30,15 @@ fn opening(action: Option<QueueAction>) -> OpenRequest {
     request
 }
 
+fn ended() -> State {
+    State {
+        ended: true,
+        ..State::default()
+    }
+}
+
 fn eof(player: &mut Player, id: LoadId) -> Option<QueueAction> {
-    assert!(player.observe(
-        id,
-        State {
-            ended: true,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(id, ended()));
     player.advance_on_eof(id)
 }
 
@@ -63,13 +64,7 @@ fn duplicate_paths_and_late_callbacks_do_not_move_the_committed_row() {
     let last = opening(eof(&mut player, second.id()));
     assert_eq!(last.path(), first.path());
     assert_ne!(first.id(), last.id());
-    assert!(!player.observe(
-        first.id(),
-        State {
-            ended: true,
-            ..State::default()
-        }
-    ));
+    assert!(!player.observe(first.id(), ended()));
     assert!(!player.failed(second.id()));
     assert_eq!(player.queue_row(), Some(3));
     assert!(player.observe(last.id(), State::default()));
@@ -80,13 +75,7 @@ fn duplicate_paths_and_late_callbacks_do_not_move_the_committed_row() {
     assert_eq!(player.cycle_playback_mode(), PlaybackMode::RepeatAll);
     assert!(eof(&mut player, last.id()).is_none());
     assert!(player.observe(last.id(), State::default()));
-    assert!(player.observe(
-        last.id(),
-        State {
-            ended: true,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(last.id(), ended()));
     assert!(player.advance_on_eof(first.id()).is_none());
     let wrapped = opening(player.advance_on_eof(last.id()));
     assert_eq!(wrapped.path(), first.path());

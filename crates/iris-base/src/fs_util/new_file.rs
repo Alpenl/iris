@@ -462,7 +462,9 @@ mod tests {
                 .is_err()
         );
         let first = NewFile::selected_for_batch(&path).unwrap();
-        for name in "|.|..|/x|c:x|..\\x|a/./b|x/|n.|x\0|x\n".split('|') {
+        for name in [
+            "", ".", "..", "/x", "c:x", "..\\x", "a/./b", "x/", "n.", "x\0", "x\n",
+        ] {
             assert!(first.sibling(name.as_ref()).is_err());
         }
         let other = first.sibling("other.jpg".as_ref()).unwrap();

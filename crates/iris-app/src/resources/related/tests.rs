@@ -222,28 +222,49 @@ fn matching_content_never_overrides_the_selection_domain_or_purpose() {
     let [digest, _] = references(&model);
     let item = *selected(&files.textures[0]).identity();
     let mut out = Vec::new();
+    let alt = |profile, account, source, revision, representation| ResourceId {
+        profile,
+        account,
+        source,
+        object: item.object,
+        revision,
+        representation,
+    };
     for id in [
-        ResourceId { profile: 2, ..item },
-        ResourceId { account: 2, ..item },
-        ResourceId {
-            source: item.source.wrapping_add(1),
-            ..item
-        },
-        ResourceId {
-            representation: 3,
-            ..item
-        },
-        ResourceId {
-            revision: 0,
-            ..item
-        },
+        alt(
+            2,
+            item.account,
+            item.source,
+            item.revision,
+            item.representation,
+        ),
+        alt(
+            item.profile,
+            2,
+            item.source,
+            item.revision,
+            item.representation,
+        ),
+        alt(
+            item.profile,
+            item.account,
+            item.source.wrapping_add(1),
+            item.revision,
+            item.representation,
+        ),
+        alt(item.profile, item.account, item.source, item.revision, 3),
+        alt(
+            item.profile,
+            item.account,
+            item.source,
+            0,
+            item.representation,
+        ),
     ] {
-        let file = SelectedFile::new(
-            fs_util::open_regular_file(&files.textures[0])
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        let open = fs_util::open_regular_file(&files.textures[0])
+            .unwrap()
+            .unwrap();
+        let file = SelectedFile::new(open).unwrap();
         let handle = grant(&ReadSource::from_file(id, file).unwrap().no_store(), &view);
         deny_append(&model, &handle, &digest, &mut out);
     }
@@ -325,19 +346,14 @@ fn related_selection_approves_per_file_declines_unapproved_and_rejects_swapped_m
         selected(&files.textures[1]),
     );
     let [red_hash, green_hash] = references(&grant(&model_src, &view));
+    let member = |hash: &str, src: Option<&ReadSource>| RelatedMember {
+        expected_digest: hash.to_owned(),
+        handle: src.map(|s| grant(s, &view)),
+    };
     let approve = |first: Option<&ReadSource>, second: Option<&ReadSource>| {
         RelatedSelection::approve(
             grant(&model_src, &view),
-            vec![
-                RelatedMember {
-                    expected_digest: red_hash.clone(),
-                    handle: first.map(|s| grant(s, &view)),
-                },
-                RelatedMember {
-                    expected_digest: green_hash.clone(),
-                    handle: second.map(|s| grant(s, &view)),
-                },
-            ],
+            vec![member(&red_hash, first), member(&green_hash, second)],
             TOTAL,
         )
     };
@@ -386,21 +402,18 @@ fn renewing_reader_refreshes_short_lease_without_retry_loops_and_isolates_window
         src.grant(ReadPurpose::Open, 0..32, Instant::now() + ttl)
             .unwrap()
     };
+    let mk_reader = |src: &ReadSource, ms: u64, view: CancelToken, max: usize| {
+        RenewingReader::new(
+            grant_for(src, Duration::from_millis(ms)),
+            view,
+            Duration::from_secs(1),
+            max,
+        )
+        .unwrap()
+    };
     let (view_a, view_b) = (CancelToken::new(), CancelToken::new());
-    let mut reader_a = RenewingReader::new(
-        grant_for(&src_a, Duration::from_millis(50)),
-        view_a.clone(),
-        Duration::from_secs(1),
-        2,
-    )
-    .unwrap();
-    let mut reader_b = RenewingReader::new(
-        grant_for(&src_b, Duration::from_millis(50)),
-        view_b,
-        Duration::from_secs(1),
-        2,
-    )
-    .unwrap();
+    let mut reader_a = mk_reader(&src_a, 50, view_a.clone(), 2);
+    let mut reader_b = mk_reader(&src_b, 50, view_b, 2);
 
     let mut calls_a = 0;
     let chunk_a = reader_a
@@ -435,13 +448,7 @@ fn renewing_reader_refreshes_short_lease_without_retry_loops_and_isolates_window
 
     let src_other_account =
         ReadSource::from_bytes(ResourceId { account: 99, ..id }, Arc::clone(&payload)).no_store();
-    let mut reader_c = RenewingReader::new(
-        grant_for(&src_b, Duration::from_millis(10)),
-        CancelToken::new(),
-        Duration::from_secs(1),
-        4,
-    )
-    .unwrap();
+    let mut reader_c = mk_reader(&src_b, 10, CancelToken::new(), 4);
     let mut attempts = 0;
     assert_eq!(
         reader_c.read_at(0, 8, |_| {
