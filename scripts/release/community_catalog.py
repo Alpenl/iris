@@ -159,7 +159,7 @@ def object_bytes(root, key, limit):
     return raw
 
 
-def verify(root, pointer, policy, openssl):
+def signed_header(root, pointer, policy, openssl):
     require(set(pointer) == {"index", "signature"}, "invalid_pointer")
     raw = object_bytes(root, pointer["index"], MAX_METADATA)
     header = parse_evidence_json(raw)
@@ -177,11 +177,19 @@ def verify(root, pointer, policy, openssl):
     require(topics.verified_signature(openssl, policy["directory_key"], message, unhex(pointer["signature"], 64)),
             "unapproved_snapshot")
     community.revocations(header["revocations"])
+    return header
+
+
+def snapshot_pages(root, header, policy, openssl):
     require(isinstance(header["pages"], list) and len(header["pages"]) <= MAX_PAGES, "invalid_pages")
     pages = tuple(object_bytes(root, key, community.REGISTRY_LIMIT) for key in header["pages"])
-    index = index_for(policy, first, stop, openssl)
-    index.restore(header["checkpoint"], pages, at, header["revision"])
+    index = index_for(policy, header["first"], header["stop"], openssl)
+    index.restore(header["checkpoint"], pages, header["observed_at"], header["revision"])
     return Snapshot(header, index.preview)
+
+
+def verify(root, pointer, policy, openssl):
+    return snapshot_pages(root, signed_header(root, pointer, policy, openssl), policy, openssl)
 
 
 def current(root, policy, openssl):
@@ -321,15 +329,20 @@ def refresh(cache, origin, policy, now, openssl):
     with writer(cache):
         prior, denied = cached_state(cache, policy, openssl, writing=True)
         pointer = parse_evidence_json(read(origin / "current.json", 1024))
-        incoming = verify(origin, pointer, policy, openssl)
-        header = incoming.header
+        header = signed_header(origin, pointer, policy, openssl)
         require(header["observed_at"] <= now < header["valid_until"], "expired_snapshot")
         if prior:
-            require(prior.digest == incoming.digest or prior.preview.observed_at < incoming.preview.observed_at,
+            require(prior.digest == pointer["index"] or prior.preview.observed_at < header["observed_at"],
                     "stale_snapshot")
+        # The signature covers the denial list directly. A missing display page
+        # cannot undo a fresh, authenticated denial or replace the last good view.
         merged = community.revocations(denied, header["revocations"])
         if merged != denied:
             save_denials(cache, merged)
+        incoming = snapshot_pages(origin, header, policy, openssl)
+        for row in incoming.preview.audit:
+            if not community.revoked(merged, row.plugin_id, row.version, row.repository, row.publisher_sha256):
+                require(row.is_bound(policy["keys"], policy["licenses"]), "unverified_source")
         if not prior or prior.digest != incoming.digest:
             switch(cache, incoming, unhex(pointer["signature"], 64), policy, openssl)
         return incoming
@@ -353,6 +366,14 @@ def reviewed_archives(reviews):
     return result
 
 
+def read_reviews(path):
+    # Parse optional display labels only after recording independent denials.
+    if path:
+        rows = parse_evidence_json(read(path, MAX_METADATA))
+        require(isinstance(rows, list), "invalid_reviews")
+        yield from rows
+
+
 def report(snapshot, policy, denied, now, *, reviews=(), failure=None):
     if snapshot is None:
         return dict(status="unavailable", complete=False, reason=failure or "empty_cache", entries=[])
@@ -367,10 +388,13 @@ def report(snapshot, policy, denied, now, *, reviews=(), failure=None):
             if community.revoked(denied, row.plugin_id, row.version, row.repository, row.publisher_sha256):
                 continue
             key = row.plugin_id, row.repository.lower(), row.version, row.archive_sha256, row.publisher_sha256
+            bound = row.is_bound(policy["keys"], policy["licenses"])
+            if not bound:
+                failure = failure or "unverified_source"
             entries.append(dict(entry=entry, version=row.version, sha256=row.archive_sha256,
                                 publisher=row.publisher_sha256, repository_id=row.repository_id,
-                                license_sha256=row.license_sha256, reviewed=key in reviewed,
-                                featured=reviewed.get(key, False)))
+                                license_sha256=row.license_sha256, reviewed=bound and key in reviewed,
+                                featured=bound and reviewed.get(key, False)))
     return dict(status="unverified" if failure else "verified", complete=failure is None, reason=failure,
                 source=policy["source"], snapshot_sha256=snapshot.digest, observed_at=at, valid_until=expiry,
                 findings=snapshot.preview.findings, new_findings=snapshot.preview.new_findings, entries=entries)
@@ -425,14 +449,13 @@ def main(argv=None, *, openssl="openssl"):
                 retained = current(args.directory, policy, openssl)
                 result = report(retained, policy, policy["revocations"], now, failure=reason(error))
         else:
-            reviews = parse_evidence_json(read(args.reviews, MAX_METADATA)) if args.reviews else []
             failure = None
             if args.command == "refresh":
                 try:
                     refresh(args.cache, args.directory, policy, now, openssl)
                 except INVALID as error:
                     failure = reason(error)
-            result = view(args.cache, policy, now, openssl, reviews=reviews, failure=failure)
+            result = view(args.cache, policy, now, openssl, reviews=read_reviews(args.reviews), failure=failure)
     except INVALID as error:
         result = dict(status="unavailable", complete=False, entries=[], reason=reason(error))
     print(json.dumps(result, sort_keys=True, allow_nan=False))

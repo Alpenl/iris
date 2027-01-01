@@ -606,6 +606,64 @@ class StaticCatalogTests(unittest.TestCase):
                 action()
             self.assertFalse((self.cache / "denials.json").exists())
 
+    def test_new_authenticated_denials_survive_a_missing_page_without_accepting_its_snapshot(self):
+        items = {1: self.first, 2: self.author.capture(2, pid="second.reader")}
+        self.record(2000, items)
+        old = self.stage()
+        self.refresh()
+        self.record(2001, items)
+        denial = dict(self.policy["revocations"], versions={PID: ["0.0.1"]})
+        with patch.dict(self.policy, revocations=denial):
+            newer = self.stage()
+        (self.directory / newer.header["pages"][0]).unlink()
+        pointer = self.directory / "current.json"
+        valid = pointer.read_bytes()
+        pointer.write_bytes(topics.encode(dict(json.loads(valid), signature="0" * 128)))
+        with self.assertRaisesRegex(topics.Incomplete, "unapproved_snapshot"):
+            self.refresh()
+        self.assertEqual(len(self.view()["entries"]), 2)
+        pointer.write_bytes(valid)
+        with self.assertRaisesRegex(topics.Incomplete, "unavailable_file"):
+            self.refresh()
+        retained = self.view()
+        self.assertEqual(retained["snapshot_sha256"], old.digest)
+        self.assertEqual([row["entry"]["id"] for row in retained["entries"]], ["second.reader"])
+
+    def test_bad_optional_review_input_does_not_suppress_local_denials(self):
+        self.stage()
+        denied = dict(self.policy["revocations"], versions={PID: ["0.0.1"]})
+        self.policy_path.write_bytes(topics.encode(dict(self.settings, revocations=denied)))
+        bad = self.root / "bad.json"
+        bad.write_bytes(b'{"incomplete":')
+        for command in ("show", "refresh"):
+            with self.subTest(command=command):
+                self.cache = self.root / command
+                self.refresh()
+                args = [command, "--cache", str(self.cache), "--policy", str(self.policy_path), "--reviews", str(bad)]
+                if command == "refresh":
+                    args.extend(["--directory", str(self.directory)])
+                with redirect_stdout(io.StringIO()), patch.object(catalog.time, "time", return_value=2010):
+                    self.assertEqual(catalog.main(args, openssl=self.openssl), 1)
+                self.assertFalse(self.view()["entries"])
+
+    def test_lost_author_or_license_binding_retains_rows_without_endorsing_or_refreshing_them(self):
+        old = self.stage()
+        self.refresh()
+        self.record(2001, {1: self.first})
+        self.stage()
+        review = dict(id=PID, repository="author/reader-1", version="0.0.1", featured=True,
+                      publisher=sha256(self.author.public).hexdigest(), sha256=sha256(self.first.archive).hexdigest())
+        for change in (dict(keys={}), dict(keys={(1, "author/reader-1"): bytes(32)}), dict(licenses={})):
+            with self.subTest(change=change), patch.dict(self.policy, change):
+                with self.assertRaisesRegex(topics.Incomplete, "unverified_source"):
+                    self.refresh()
+                retained = self.view(reviews=[review])
+                self.assertEqual(retained["snapshot_sha256"], old.digest)
+                self.assertEqual(retained["status"], "unverified")
+                row, = retained["entries"]
+                self.assertFalse(row["reviewed"] or row["featured"])
+        self.assertTrue(self.view(reviews=[review])["entries"][0]["featured"])
+
     def test_local_denials_survive_empty_cache_and_an_unreadable_current_snapshot(self):
         self.stage()
         denial = dict(self.policy["revocations"], versions={PID: ["0.0.1"]})

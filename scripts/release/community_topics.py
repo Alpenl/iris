@@ -240,6 +240,11 @@ class ArchiveIdentity(NamedTuple):
     def identity(self):
         return self.repository_id, self.repository.lower(), self.publisher_sha256, self.plugin_id
 
+    def is_bound(self, keys, licenses):
+        public = keys.get((self.repository_id, self.repository.lower()))
+        return (public is not None and sha256(public).hexdigest() == self.publisher_sha256
+                and self.license_sha256 in licenses)
+
 
 @dataclass(frozen=True)
 class Preview:
@@ -437,11 +442,9 @@ class TopicIndex:
                     # Only a full reconciliation or an explicit denial can
                     # remove a listing; a broken update cannot erase its pin.
                     repo = row.entry["github_spec"]
-                    public = self.keys.get((row.repository_id, repo.lower()))
                     if community.revoked(self.denials, row.entry["id"], row.version, repo, row.publisher):
                         findings.append((row.repository_id, "revoked"))
-                    elif (not public or sha256(public).hexdigest() != row.publisher
-                          or row.license_digest not in self.licenses or key in self.manual):
+                    elif not row.archive().is_bound(self.keys, self.licenses) or key in self.manual:
                         raise Incomplete("full_refresh_required")
                     else:
                         rows[key] = row
