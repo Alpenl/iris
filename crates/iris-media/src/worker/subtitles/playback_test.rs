@@ -210,58 +210,179 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
 
 #[test]
 fn embedded_line_seeks_follow_the_paused_primary_across_a_gap_and_reject_stale_input() {
-    embedded_line_seeks(start_clip);
+    embedded_line_seeks(crate::timeline::CLIP, start_clip);
 }
 
 #[test]
 fn one_video_thread_must_not_shorten_the_embedded_subtitle_search() {
+    embedded_line_seeks(crate::timeline::CLIP, single_thread);
+}
+
+#[test]
+fn interleaved_subtitles_beyond_the_paused_video_packet_queue() {
+    embedded_line_seeks(&interleaved_movie(), single_thread);
+}
+
+// The same cue times and VFR gap as timeline.mkv, but with full I420
+// frames. Reading the current frame need not demux the following line.
+fn interleaved_movie() -> Vec<u8> {
+    use crate::timeline::ebml_element as element;
+    let info = [
+        element(&[0x2a, 0xd7, 0xb1], &1_000_000_u32.to_be_bytes()),
+        element(&[0x44, 0x89], &7500_f64.to_be_bytes()),
+    ]
+    .concat();
+    let video = [
+        element(&[0xb0], &320_u16.to_be_bytes()),
+        element(&[0xba], &[192]),
+        element(&[0x2e, 0xb5, 0x24], b"I420"),
+    ]
+    .concat();
+    let video_track = [
+        element(&[0xd7], &[1]),
+        element(&[0x73, 0xc5], &[1]),
+        element(&[0x83], &[1]),
+        element(&[0x86], b"V_UNCOMPRESSED"),
+        element(&[0x23, 0xe3, 0x83], &50_000_000_u32.to_be_bytes()),
+        element(&[0xe0], &video),
+    ]
+    .concat();
+    let subtitle_track = [
+        element(&[0xd7], &[2]),
+        element(&[0x73, 0xc5], &[2]),
+        element(&[0x83], &[17]),
+        element(&[0x88], &[0]),
+        element(&[0x86], b"S_TEXT/UTF8"),
+    ]
+    .concat();
+    let audio = [
+        element(&[0xb5], &8000_f64.to_be_bytes()),
+        element(&[0x9f], &[1]),
+        element(&[0x62, 0x64], &[16]),
+    ]
+    .concat();
+    let audio_track = [
+        element(&[0xd7], &[3]),
+        element(&[0x73, 0xc5], &[3]),
+        element(&[0x83], &[2]),
+        element(&[0x86], b"A_PCM/INT/LIT"),
+        element(&[0xe1], &audio),
+    ]
+    .concat();
+    let tracks = [
+        element(&[0xae], &video_track),
+        element(&[0xae], &subtitle_track),
+        element(&[0xae], &audio_track),
+    ]
+    .concat();
+    let mut segment = [
+        element(&[0x15, 0x49, 0xa9, 0x66], &info),
+        element(&[0x16, 0x54, 0xae, 0x6b], &tracks),
+    ]
+    .concat();
+    for second in [0_u16, 1, 3, 4, 5] {
+        for ms in (0_u16..1000).step_by(50) {
+            let mut cluster = element(&[0xe7], &(1500 + second * 1000 + ms).to_be_bytes());
+            let mut audio = [0; 804];
+            audio[0] = 0x83;
+            audio[3] = 0x80;
+            cluster.extend(element(&[0xa3], &audio));
+            if ms == 250 {
+                let block = [&[0x82, 0, 0, 0][..], format!("TAG-{second}").as_bytes()].concat();
+                let group = [
+                    element(&[0xa1], &block),
+                    element(&[0x9b], &500_u16.to_be_bytes()),
+                ]
+                .concat();
+                cluster.extend(element(&[0xa0], &group));
+            }
+            if !matches!(second, 1 | 4) || ms.is_multiple_of(100) {
+                let mut frame = vec![0x80; 4 + 320 * 192 * 3 / 2];
+                frame[0] = 0x81;
+                frame[1..3].copy_from_slice(&0_u16.to_be_bytes());
+                cluster.extend(element(&[0xa3], &frame));
+            }
+            segment.extend(element(&[0x1f, 0x43, 0xb6, 0x75], &cluster));
+        }
+    }
+    let mut file = crate::timeline::CLIP[..40].to_vec();
+    file.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment));
+    file
+}
+
+fn single_thread(path: PathBuf) -> (Session, LoadId, Playback, Receiver<()>) {
     use crate::{Shared, VideoOutput, worker};
     use iris_base::rt::{ThreadRole, spawn_thread};
 
-    embedded_line_seeks(|path| {
-        let mut session = Session::default();
-        let id = session.begin().unwrap();
-        let (tx, wake) = sync_channel(1);
-        let shared = Arc::new(Shared::new(VideoOutput::Software));
-        let inner = Arc::clone(&shared);
-        let (commands, incoming) = sync_channel(crate::COMMAND_LIMIT);
-        let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
-            let client = Arc::new(worker::open(0.into()).unwrap());
-            client.command(&["set", "vd-lavc-threads", "1"]).unwrap();
-            assert_eq!(client.get_property_f64("vd-lavc-threads").unwrap(), 1.0);
-            let option = "demuxer-readahead-secs";
-            let original = client.get_property_f64(option).unwrap();
-            worker::pump(
-                id,
-                path.to_str().unwrap(),
-                0.into(),
-                &inner,
-                incoming,
-                |_| {
-                    let _ = tx.try_send(());
-                },
-                Arc::clone(&client),
-            )
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, wake) = sync_channel(1);
+    let shared = Arc::new(Shared::new(VideoOutput::Software));
+    let inner = Arc::clone(&shared);
+    let (commands, incoming) = sync_channel(crate::COMMAND_LIMIT);
+    let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
+        let client = Arc::new(worker::open(0.into()).unwrap());
+        client.command(&["set", "vd-lavc-threads", "1"]).unwrap();
+        assert_eq!(client.get_property_f64("vd-lavc-threads").unwrap(), 1.0);
+        let option = "demuxer-readahead-secs";
+        let original = client.get_property_f64(option).unwrap();
+        let cache = client
+            .get_property_string("demuxer-seekable-cache")
             .unwrap();
-            // The scenario finishes with the internal track switched off.
-            assert_eq!(client.get_property_f64(option).unwrap(), original);
-        })
-        .unwrap();
-        let playback = Playback {
+        let bytes = client.get_property_f64("demuxer-max-bytes").unwrap();
+        assert_eq!(
+            client.get_property_f64("demuxer-max-back-bytes").unwrap(),
+            1.0
+        );
+        let preroll = client.get_property_f64("hr-seek-demuxer-offset").unwrap();
+        worker::pump(
             id,
-            shared,
-            commands,
-            thread: Some(thread),
-            preview_worker: None,
-        };
-        (session, id, playback, wake)
-    });
+            path.to_str().unwrap(),
+            0.into(),
+            &inner,
+            incoming,
+            |_| {
+                let _ = tx.try_send(());
+            },
+            Arc::clone(&client),
+        )
+        .unwrap();
+        // The scenario finishes with the internal track switched off.
+        assert_eq!(client.get_property_f64(option).unwrap(), original);
+        assert_eq!(
+            client
+                .get_property_string("demuxer-seekable-cache")
+                .unwrap(),
+            cache
+        );
+        assert_eq!(client.get_property_f64("demuxer-max-bytes").unwrap(), bytes);
+        assert_eq!(
+            client.get_property_f64("demuxer-max-back-bytes").unwrap(),
+            1.0
+        );
+        assert_eq!(
+            client.get_property_f64("hr-seek-demuxer-offset").unwrap(),
+            preroll
+        );
+    })
+    .unwrap();
+    let playback = Playback {
+        id,
+        shared,
+        commands,
+        thread: Some(thread),
+        preview_worker: None,
+    };
+    (session, id, playback, wake)
 }
 
-fn embedded_line_seeks(start: impl FnOnce(PathBuf) -> (Session, LoadId, Playback, Receiver<()>)) {
+fn embedded_line_seeks(
+    source: &[u8],
+    start: impl FnOnce(PathBuf) -> (Session, LoadId, Playback, Receiver<()>),
+) {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("embedded.mkv");
-    std::fs::write(&clip, crate::timeline::CLIP).unwrap();
+    std::fs::write(&clip, source).unwrap();
     let (mut session, id, playback, wake) = start(clip);
     let wait = |expected: &[Receipt], ready: fn(&crate::Update) -> bool| {
         let until = Instant::now() + Duration::from_secs(5);
@@ -359,6 +480,7 @@ fn embedded_line_seeks(start: impl FnOnce(PathBuf) -> (Session, LoadId, Playback
     assert_eq!(first.state.position, Duration::from_millis(400));
     let edge = [
         Receipt::Rejected(send(previous)),
+        Receipt::Rejected(send(previous)),
         Receipt::Applied(send(next)),
     ];
     let after = wait(&edge, |u| {
@@ -371,6 +493,30 @@ fn embedded_line_seeks(start: impl FnOnce(PathBuf) -> (Session, LoadId, Playback
     ];
     let restored = wait(&stale, |u| u.subtitles.embedded_selected.is_some());
     assert!(restored.state.paused && restored.state.position == after.state.position);
+    let step = |forward| {
+        Action::Subtitle(
+            restored
+                .subtitles
+                .seek_line(forward, restored.state.duration)
+                .unwrap(),
+        )
+    };
+    let steps = [send(step(true)), send(step(true)), send(step(true))];
+    let last = wait(&steps.map(Receipt::Applied), |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-5")
+    });
+    assert!(last.state.paused);
+    assert_eq!(last.state.position, Duration::from_millis(5400));
+    let end = [
+        Receipt::Rejected(send(step(true))),
+        Receipt::Rejected(send(step(true))),
+        Receipt::Applied(send(step(false))),
+    ];
+    let previous = wait(&end, |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-4")
+    });
+    assert!(previous.state.paused);
+    assert_eq!(previous.state.position, Duration::from_millis(4400));
     let reset = [
         send(select(None)),
         send(Action::Seek(Duration::from_millis(150))),

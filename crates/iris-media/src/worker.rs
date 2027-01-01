@@ -83,6 +83,15 @@ fn open_with_sink<const TIMED_NULL: bool>(
         }
         _ => {}
     }
+    if matches!(
+        input,
+        crate::PlaybackInput::File | crate::PlaybackInput::Split(_)
+    ) {
+        // During a paused embedded line request, borrow only unused space
+        // in the forward buffer. In mpv's prune_old_packets, zero disables
+        // borrowing and one byte exactly offsets its reserved byte.
+        client.set_option("demuxer-max-back-bytes", "1")?;
+    }
     client.initialize()?;
     if let crate::PlaybackInput::Live(stream) = input {
         client.install_live(stream.clone())?;
@@ -554,6 +563,9 @@ impl Observed {
         #[cfg(test)]
         self.probe.observe(&event);
         match event {
+            Event::PropertyChange { id, name, .. }
+                if id & transport::LINE_OBSERVER != 0
+                    && matches!(name.as_str(), "seeking" | "demuxer-cache-idle") => {}
             Event::PropertyChange { name, value, .. } => self.property(&name, value),
             Event::FileLoaded => self.loaded = true,
             Event::AudioReconfig | Event::VideoReconfig | Event::Seek => self.av_sync_ms = None,
@@ -704,7 +716,7 @@ fn pump(
     current.state.volume_boost = levels.volume_boost;
     let mut was_visible = false;
     let mut caption_lift = 0;
-    while !shared.stop.is_cancelled() {
+    'pump: while !shared.stop.is_cancelled() {
         let before = (current.can_publish(), current.state);
         let old_size = current.render_size(limit, software);
         let old_layout = current.layout();
@@ -712,7 +724,7 @@ fn pump(
         let embedded = current.subtitles.native_active();
         while let Some(event) = client.wait_event(0.0) {
             if shared.stop.is_cancelled() {
-                return Ok(());
+                break 'pump;
             }
             let failure = receipts.observe(&client, &mut current, &event)?;
             receipts.settle(failure);
@@ -775,7 +787,11 @@ fn pump(
         was_visible = visible;
         // Unpublished receipts must not spin the pump while audio is down.
         let completed = receipts.finished.len() > prior;
-        if let Some(update) = current.update(id, before, frame, video, &mut receipts.finished) {
+        // Keep the last visible frame and caption while mpv fills and
+        // confirms the original PTS, including a possible cache miss.
+        if !receipts.staging_line()
+            && let Some(update) = current.update(id, before, frame, video, &mut receipts.finished)
+        {
             if let Some(resume) = recovery.take() {
                 resume.verify()?;
                 if !update.state.paused
@@ -804,6 +820,7 @@ fn pump(
             });
         }
     }
+    receipts.cancel_line(&client);
     Ok(())
 }
 

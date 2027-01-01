@@ -7,6 +7,7 @@ use super::{
 };
 mod ab_loop;
 mod chapter;
+mod line;
 mod switch;
 use iris_core::{Action, Command, Receipt, SubtitleAction};
 use iris_mpv::{Event, Format, Mpv, Value};
@@ -15,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use switch::{Progress, Request, ResumeClock, Switch};
+
+// Temporary observers have a per-command id distinct from the normal
+// property subscriptions. A late value must not change the playback state.
+pub(super) const LINE_OBSERVER: u64 = 1 << 63;
 
 // One outstanding transport command per session. The client can deliver
 // its receipt after newer observations. Never use a receipt as a clock.
@@ -31,6 +36,7 @@ pub(super) struct Receipts {
     switching: Option<Switch>,
     resume_clock: Option<ResumeClock>,
     motion: Option<Motion>,
+    line: Option<line::Preparation>,
     paused_chapter: Option<chapter::Paused>,
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
@@ -44,12 +50,13 @@ pub(super) struct Receipts {
 /// the next input in either case.
 struct Motion {
     action: Action,
+    origin: Duration,
     deadline: Instant,
     waiting: Waiting,
 }
 
 enum Waiting {
-    NextFrame(Duration),
+    NextFrame,
     Seek,
     CheckingLine(u64),
     CheckingClock(u64),
@@ -60,6 +67,13 @@ enum Waiting {
 }
 
 impl Motion {
+    fn line_observer(&self) -> Option<u64> {
+        match self.waiting {
+            Waiting::CheckingLine(id) => Some(id),
+            _ => None,
+        }
+    }
+
     fn begin(action: Action, position: Duration, now: Instant) -> Option<Self> {
         let waiting = match action {
             Action::Replay
@@ -69,11 +83,12 @@ impl Motion {
             | Action::FrameBack
             | Action::NextChapter
             | Action::PrevChapter => Waiting::Seek,
-            Action::FrameForward => Waiting::NextFrame(position),
+            Action::FrameForward => Waiting::NextFrame,
             _ => return None,
         };
         Some(Self {
             action,
+            origin: position,
             deadline: now + Duration::from_secs(3),
             waiting,
         })
@@ -107,24 +122,21 @@ impl Motion {
 
     fn observe(&mut self, event: &Event) {
         match event {
-            Event::GetPropertyReply {
+            Event::PropertyChange {
                 id,
                 name,
                 value: Value::Flag(false),
-                error: 0,
-            } if name == "seeking"
-                && matches!(self.waiting, Waiting::CheckingLine(read) if read == *id) =>
-            {
+            } if name == "seeking" && self.line_observer() == Some(*id) => {
                 self.waiting = Waiting::Rejected;
             }
-            Event::Seek if !matches!(self.waiting, Waiting::NextFrame(_)) => {
+            Event::Seek if !matches!(self.waiting, Waiting::NextFrame) => {
                 self.waiting = Waiting::Restart;
             }
             Event::PropertyChange {
                 name,
                 value: Value::Flag(true),
                 ..
-            } if name == "pause" && matches!(self.waiting, Waiting::NextFrame(_)) => {
+            } if name == "pause" && matches!(self.waiting, Waiting::NextFrame) => {
                 self.waiting = Waiting::Settled;
             }
             // A forward seek landing directly on `keep-open=yes` EOF may not emit `PlaybackRestart`.
@@ -151,9 +163,11 @@ impl Motion {
             return false;
         }
         match self.waiting {
-            Waiting::NextFrame(start) => {
-                current.state.paused && (current.state.position > start || current.state.ended)
+            Waiting::NextFrame => {
+                current.state.paused
+                    && (current.state.position > self.origin || current.state.ended)
             }
+            Waiting::Settled if matches!(self.action, Action::Subtitle(_)) => false,
             Waiting::Settled | Waiting::Confirmed => {
                 !matches!(self.action, Action::FrameBack | Action::FrameForward)
                     || current.state.paused
@@ -259,8 +273,17 @@ impl Receipts {
     ) -> Result<Option<Action>, Error> {
         let now = Instant::now();
         if let Some(motion) = &mut self.motion {
+            let observer = motion.line_observer();
             motion.observe(event);
             motion.read_clock(event, current, now);
+            if let Some(id) = observer
+                && motion.line_observer().is_none()
+            {
+                client.unobserve_property(id).map_err(|_| Error::Decoder)?;
+            }
+        }
+        if let Some(line) = &mut self.line {
+            line.observe(self.last, current, event, now);
         }
         self.chapter_event(event);
         self.output.observe(event, now);
@@ -346,43 +369,59 @@ impl Receipts {
                 return Ok(Some(failed));
             }
         }
+        if self.line.is_some() {
+            return self.poll_line(client, current, Instant::now());
+        }
         let serial = self.next_id();
         if self.pending.is_none()
             && let Some(motion) = &mut self.motion
         {
-            let read = match motion.waiting {
-                // At a subtitle boundary mpv accepts sub-seek without performing a seek.
+            match motion.waiting {
+                // A read inside the command dispatch can see seeking=false
+                // before mpv executes a queued sub-seek. A new observer is
+                // sampled after execute_queued_seek in the next playloop.
+                // A boundary is accepted by mpv but emits no Seek.
                 Waiting::Seek
                     if matches!(
                         motion.action,
                         Action::Subtitle(SubtitleAction::SeekLine { .. })
                     ) =>
                 {
-                    Some(("seeking", Format::Flag, Waiting::CheckingLine(serial)))
+                    let id = LINE_OBSERVER | serial;
+                    client
+                        .observe_property(id, "seeking", Format::Flag)
+                        .map_err(|_| Error::Decoder)?;
+                    self.last = serial;
+                    motion.waiting = Waiting::CheckingLine(id);
                 }
                 // On a paused VFR seek mpv can report PlaybackRestart before it
                 // replaces the requested time with the actual decoded frame PTS.
                 // Resolve the next input only against that frame.
                 Waiting::Settled
-                    if current.state.paused
-                        && current.state.can_step_frames
-                        && !current.seeking
-                        && !current.state.ended =>
+                    if !current.seeking
+                        && (matches!(motion.action, Action::Subtitle(_))
+                            || (current.state.paused
+                                && current.state.can_step_frames
+                                && !current.state.ended)) =>
                 {
-                    Some(("time-pos", Format::Double, Waiting::CheckingClock(serial)))
+                    motion.waiting = if client
+                        .get_property_async(serial, "time-pos", Format::Double)
+                        .is_ok()
+                    {
+                        self.last = serial;
+                        Waiting::CheckingClock(serial)
+                    } else {
+                        Waiting::Rejected
+                    };
                 }
-                _ => None,
-            };
-            if let Some((name, format, waiting)) = read {
-                motion.waiting = if client.get_property_async(serial, name, format).is_ok() {
-                    self.last = serial;
-                    waiting
-                } else {
-                    Waiting::Rejected
-                };
+                _ => {}
             }
         }
+        let observer = self.motion.as_ref().and_then(Motion::line_observer);
         if let Some(failed) = self.poll_motion(current, Instant::now()) {
+            if let Some(id) = observer {
+                client.unobserve_property(id).map_err(|_| Error::Decoder)?;
+            }
             // A native forward step can temporarily unpause the player.
             // A subsequent seek would discard its automatic pause.
             if failed == Action::FrameForward {
@@ -462,6 +501,7 @@ impl Receipts {
             && self.pending.is_none()
             && self.switching.is_none()
             && self.motion.is_none()
+            && self.line.is_none()
             && self.loop_change.is_none()
             && self.levels.is_none()
             && self.subtitle.is_none()
@@ -554,6 +594,23 @@ impl Receipts {
             return self.motion.take().map(|motion| motion.action);
         }
         if self.pending.is_none() && motion.settled(current) {
+            // An independent A–B loop restart can also produce Seek and
+            // PlaybackRestart. Confirm the direction and the track actually
+            // selected at dispatch before attributing the motion to a line.
+            if let Action::Subtitle(request @ SubtitleAction::SeekLine { forward, .. }) =
+                motion.action
+                && ((if forward {
+                    current.state.position <= motion.origin
+                } else {
+                    current.state.position >= motion.origin
+                }) || current.subtitles.resolve_line(
+                    request,
+                    motion.origin,
+                    current.state.duration,
+                ) != Some(motion.action))
+            {
+                return self.motion.take().map(|motion| motion.action);
+            }
             self.motion = None;
         }
         None
@@ -762,6 +819,11 @@ impl Receipts {
                 return (observed.seeking
                     || !self.output.begin_effects(device, effects, Instant::now()))
                 .then_some(action);
+            }
+            Action::Subtitle(request @ SubtitleAction::SeekLine { .. })
+                if line::Preparation::needed(observed) =>
+            {
+                return self.start_line(client, request, observed.state.position);
             }
             Action::Subtitle(SubtitleAction::SeekLine { forward, .. }) => {
                 client.command_with_reply(id, &["sub-seek", if forward { "1" } else { "-1" }])
@@ -977,23 +1039,73 @@ mod tests {
     }
 
     #[test]
-    fn a_subtitle_boundary_requires_its_own_read_and_cannot_overrule_a_real_seek() {
+    fn a_false_seeking_read_cannot_reject_a_queued_subtitle_seek() {
         let now = Instant::now();
-        let action = Action::Subtitle(SubtitleAction::SeekLine {
-            revision: 1,
-            forward: true,
-        });
-        let mut motion = Motion::begin(action, Duration::ZERO, now).unwrap();
-        motion.waiting = Waiting::CheckingLine(5);
-        motion.observe(&answer(4, "seeking", Value::Flag(false)));
-        assert!(matches!(motion.waiting, Waiting::CheckingLine(5)));
-        motion.observe(&answer(5, "seeking", Value::Flag(false)));
-        assert!(matches!(motion.waiting, Waiting::Rejected));
+        let mut current = Observed::default();
+        current.state.duration = Some(Duration::from_secs(5));
+        current.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 1,
+            title: String::new(),
+            language: String::new(),
+        }]);
+        current.subtitles.embedded_selected(Some(1));
+        let action = Action::Subtitle(
+            current
+                .subtitles
+                .snapshot(Duration::ZERO)
+                .seek_line(true, current.state.duration)
+                .unwrap(),
+        );
+        let mut r = Receipts::default();
+        let id = started(&mut r, action);
+        r.motion = Motion::begin(action, Duration::ZERO, now);
+        assert_eq!(r.reply(id, 0), Reply::Done);
+        let observation = (id + 1) | LINE_OBSERVER;
+        let flag = |id| Event::PropertyChange {
+            id,
+            name: "seeking".into(),
+            value: Value::Flag(false),
+        };
+        r.motion.as_mut().unwrap().waiting = Waiting::CheckingLine(observation);
+        r.motion.as_mut().unwrap().observe(&flag(observation - 1));
+        r.motion
+            .as_mut()
+            .unwrap()
+            .observe(&answer(id + 1, "seeking", Value::Flag(false)));
+        assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+        let motion = r.motion.as_mut().unwrap();
         motion.observe(&Event::Seek);
+        motion.observe(&flag(observation));
         motion.observe(&answer(5, "seeking", Value::Flag(false)));
         assert!(!motion.settled(&Observed::default()));
         motion.observe(&Event::PlaybackRestart);
-        assert!(motion.settled(&Observed::default()));
+        assert!(!motion.settled(&current));
+        motion.waiting = Waiting::CheckingClock(6);
+        motion.read_clock(
+            &answer(6, "time-pos", Value::Double(2.0)),
+            &mut current,
+            now,
+        );
+        assert!(r.poll_motion(&current, now).is_none() && r.ready());
+        // A loop back to 2s is not a successful forward line from 4s.
+        r.motion = Motion::begin(action, Duration::from_secs(4), now);
+        r.motion.as_mut().unwrap().waiting = Waiting::Confirmed;
+        assert_eq!(r.poll_motion(&current, now), Some(action));
+        current.subtitles.embedded_selected(None);
+        current.subtitles.embedded_selected(Some(1));
+        r.motion = Motion::begin(action, Duration::ZERO, now);
+        r.motion.as_mut().unwrap().waiting = Waiting::Confirmed;
+        assert_eq!(r.poll_motion(&current, now), Some(action));
+        r.motion = Motion::begin(action, Duration::ZERO, now);
+        let motion = r.motion.as_mut().unwrap();
+        motion.waiting = Waiting::CheckingLine(observation + 1);
+        motion.observe(&flag(observation + 1));
+        assert_eq!(r.poll_motion(&current, now), Some(action));
+        r.motion = Motion::begin(action, Duration::ZERO, now);
+        let deadline = r.motion.as_ref().unwrap().deadline;
+        assert_eq!(r.poll_motion(&current, deadline), Some(action));
+        assert!(r.ready());
     }
 
     #[test]
