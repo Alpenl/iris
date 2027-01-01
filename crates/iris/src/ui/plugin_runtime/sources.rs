@@ -19,7 +19,10 @@ pub(in crate::ui) fn render_source_filters(
     let filters = m.plugins().source_filters().to_vec();
     div()
         .id("source-filter-options")
-        .max_h(px(144.))
+        // Plugin filter groups wrap on narrow sidebars; reserve enough height for
+        // category, personal, and action filters while keeping a scroll fallback
+        // for unusually short windows.
+        .max_h(px(240.))
         .overflow_y_scroll()
         .flex()
         .flex_col()
