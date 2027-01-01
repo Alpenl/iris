@@ -45,14 +45,13 @@ fn record_output(view: &Desktop) {
     );
 }
 
-fn drag_to_volume(window: &mut Window, cx: &mut App, from_time: bool) -> Result<()> {
-    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+fn press_slider(window: &mut Window, cx: &mut App, from_time: bool) -> Result<()> {
+    use gpui::{MouseButton, MouseDownEvent, PlatformInput};
     let start = if from_time {
         macos_input::slider_point(window, "position", "播放进度", 0.63)?
     } else {
         macos_input::slider_point(window, "volume", "音量", 0.18)?
     };
-    let end = macos_input::slider_point(window, "volume", "音量", 0.75)?;
     let press = window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position: start,
@@ -65,6 +64,12 @@ fn drag_to_volume(window: &mut Window, cx: &mut App, from_time: bool) -> Result<
     if press.propagate {
         return Err("slider did not accept the press");
     }
+    Ok(())
+}
+
+fn release_over_volume(window: &mut Window, cx: &mut App) -> Result<()> {
+    use gpui::{MouseButton, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let end = macos_input::slider_point(window, "volume", "音量", 0.75)?;
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position: end,
@@ -109,6 +114,9 @@ enum Stage {
     Pausing,
     Paused(Duration, Instant),
     VolumeDrag,
+    VolumeBlur(gpui::FocusHandle),
+    VolumeReturned(gpui::FocusHandle),
+    VolumeCancelled(Instant),
     Volume,
     Seed,
     CrossedSliders(Instant),
@@ -308,10 +316,31 @@ impl Probe {
                     return Err("pause moved or was invoked twice");
                 }
                 println!("iris-probe: paused once");
-                drag_to_volume(window, cx, false)?;
+                press_slider(window, cx, false)?;
+                release_over_volume(window, cx)?;
                 self.stage = Stage::VolumeDrag;
             }
             Stage::VolumeDrag if (72..=78).contains(&state.volume) => {
+                let other = view.toggle_focus.clone();
+                press_slider(window, cx, false)?;
+                let pressed = window.focused(cx).ok_or("volume slider has no focus")?;
+                window.focus(&other, cx);
+                self.stage = Stage::VolumeBlur(pressed);
+            }
+            Stage::VolumeBlur(ref pressed)
+                if (15..=21).contains(&state.volume) && view.toggle_focus.is_focused(window) =>
+            {
+                window.focus(pressed, cx);
+                self.stage = Stage::VolumeReturned(pressed.clone());
+            }
+            Stage::VolumeReturned(ref pressed) if pressed.is_focused(window) => {
+                release_over_volume(window, cx)?;
+                self.stage = Stage::VolumeCancelled(Instant::now());
+            }
+            Stage::VolumeCancelled(start) if start.elapsed() >= Duration::from_millis(200) => {
+                if !(15..=21).contains(&state.volume) {
+                    return Err("a cancelled volume drag resumed after focus returned");
+                }
                 if !macos_input::slider(window, "volume", "音量", Slider::Set(37.))? {
                     return Err("native volume slider unavailable");
                 }
@@ -343,7 +372,8 @@ impl Probe {
                     return Ok(false);
                 }
                 println!("iris-probe: AX volume 37");
-                drag_to_volume(window, cx, true)?;
+                press_slider(window, cx, true)?;
+                release_over_volume(window, cx)?;
                 self.stage = Stage::CrossedSliders(Instant::now());
             }
             Stage::CrossedSliders(start) if start.elapsed() >= Duration::from_millis(200) => {

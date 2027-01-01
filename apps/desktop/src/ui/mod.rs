@@ -279,6 +279,7 @@ impl Desktop {
             view.gallery
                 .preview_visibility(visibility.is_visible(), window, cx);
             if !visibility.is_visible() {
+                view.audio_controls.volume_press = None;
                 view.shortcut_keys.clear();
                 view.stop_slideshow(window, cx);
                 view.gallery.cancel_drag(cx);
@@ -418,6 +419,10 @@ impl Desktop {
             .detach();
         cx.on_blur(&view.focus, window, |_, _, cx| cx.notify())
             .detach();
+        cx.on_blur(&view.volume_focus, window, |view, _, _| {
+            view.audio_controls.volume_press = None;
+        })
+        .detach();
         cx.observe_in(&view.plugin_center, window, |view, _, window, cx| {
             view.sync_appearance(window, cx);
         })
