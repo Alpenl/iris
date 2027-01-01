@@ -105,19 +105,83 @@ def _segment(value):
             and ".." not in value and not value.endswith("."))
 
 
+def stable_origin(repo, tag, version):
+    # Feed::configured and Target::allows require a separate, non-latest GitHub release.
+    require(isinstance(repo, str) and repo.count("/") == 1 and all(map(_segment, repo.split("/")))
+            and repo.lower() != "alpenl/iris" and _segment(tag)
+            and not {"latest", "dev", "preview"}.intersection(re.split("[._-]", tag.lower())),
+            "invalid stable Next origin")
+    # Unversioned stable tags are allowed, but a version in a tag must match the files.
+    versions = re.findall(r"(?:^|[-_.])v?([0-9]+\.[0-9]+\.[0-9]+)(?=$|[-_.])", tag.lower())
+    require(all(found == version for found in versions), "tag names a different version")
+    return f"https://github.com/{repo}/releases/download/{tag}/"
+
+
+def check_delta(item, version, packages, seen):
+    platform, old = item.get("platform"), item.get("from_version")
+    require(platform in release.PLATFORMS and platform not in seen and isinstance(old, str)
+            and re.fullmatch(r"0\.0\.(0|[1-9][0-9]{0,4})", old)
+            and release.version_key(old) < release.version_key(version), "wrong or repeated delta target")
+    seen.add(platform)
+    windows = platform == "windows-x86_64"
+    full = packages[platform.replace("x86_64", "x64") + "-zip"]["size"]
+    if windows:
+        # build-delta.py uses the smaller full download even for a ZIP-only delta.
+        full = min(full, packages["windows-x64-installer"]["size"])
+    compatible = item.get("inno_compatible", False)
+    tree = item.get("target_tree_sha256")
+    require(item.keys() <= {"name", "url", "sha256", "size", "from_version", "platform", "target_kind",
+                            "target_tree_sha256", "full_size", "inno_compatible"}
+            and item["name"].endswith(f"-{old}-to-{version}-{platform}.delta.zip")
+            and item.get("target_kind") == ("windows_dir" if windows else "mac_app_zip")
+            and isinstance(tree, str) and install.DIGEST.fullmatch(tree)
+            and type(compatible) is bool and (windows or not compatible)
+            and ("full_size" not in item or (type(item["full_size"]) is int and item["full_size"] == full))
+            and item["size"] < full, "inconsistent delta metadata")
+
+
+def check_update_fields(raw, source):
+    """Compare the signed schema-1 assets to actual files. The host owns feed decoding."""
+    doc = _json(raw)
+    files = source["files"]
+    packages = {row["role"]: {"name": name, "size": row["size"]}
+                for name, row in files.items() if row["role"] in tasks.RELEASE_FILES}
+    deltas = {name for name, row in files.items() if row["role"] == "delta"}
+    require(packages.keys() == tasks.RELEASE_FILES, "incomplete desktop roles")
+    repo, tag = source["repository"], source["tag"]
+    require(doc.keys() <= {"schema", "version", "tag", "html_url", "published_at", "notes", "assets", "deltas"}
+            and type(doc.get("schema")) is int and doc["schema"] == 1
+            and doc.get("version") == source["version"] and doc.get("tag") == tag
+            and doc.get("html_url") == f"https://github.com/{repo}/releases/tag/{tag}"
+            and isinstance(doc.get("notes", ""), str)
+            and (doc.get("published_at") is None or isinstance(doc["published_at"], str)),
+            "unsupported update document or mismatched release")
+    seen = set()
+    for key, expected in (("assets", {p["name"] for p in packages.values()}), ("deltas", deltas)):
+        items = doc.get(key, [])
+        require(isinstance(items, list) and len(items) == len(expected), "wrong number of update entries")
+        remaining = expected.copy()
+        for item in items:
+            require(isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"] in remaining,
+                    "wrong or repeated update file")
+            name = item["name"]
+            remaining.remove(name)
+            row = source["files"][name]
+            require(item.get("url") == row["url"] and release.fingerprint(item.get("size"), item.get("sha256"))
+                    == (row["size"], row["sha256"]), "update file differs from the inventory")
+            if key == "assets":
+                require(item.keys() == {"name", "url", "size", "sha256"}, "unexpected update asset field")
+            else:
+                check_delta(item, source["version"], packages, seen)
+
+
 def _inventory(delivery, receipt, identity):
     require(isinstance(delivery, dict) and delivery.keys() == identity.keys() | {
         "repository", "tag", "enabled", "files"}, "incomplete delivery inventory")
     expected = dict(identity, enabled=receipt["enabled"])
     require(install.encode({k: delivery[k] for k in expected}) == install.encode(expected)
             and "M0-6d" not in receipt["enabled"], "wrong revision, channel, build or activation scope")
-    # Feed::configured and Target::allows require a separate, non-latest GitHub release.
-    repo, tag = delivery["repository"], delivery["tag"]
-    require(isinstance(repo, str) and repo.count("/") == 1 and all(map(_segment, repo.split("/")))
-            and repo.lower() != "alpenl/iris" and _segment(tag)
-            and not {"latest", "dev", "preview"}.intersection(re.split("[._-]", tag.lower())),
-            "invalid stable Next origin")
-    prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+    prefix = stable_origin(delivery["repository"], delivery["tag"], identity["version"])
     files = delivery["files"]
     require(isinstance(files, dict) and 0 < len(files) <= install.MAX_FILES, "missing delivery files")
     packages = _packages(identity["version"], identity["build"])
@@ -167,7 +231,8 @@ def _snapshot(root, names, records):
     return files
 
 
-def _compare(folder, locale, identity, records, keys, openssl):
+def _compare(folder, locale, identity, delivery, keys, openssl):
+    records = delivery["files"]
     files = {name: row for name, row in records.items()
              if row["role"] not in PAGES or row["role"].endswith("-" + locale)}
     before = _snapshot(folder, files.keys() | {"capture.json"}, files)
@@ -186,6 +251,10 @@ def _compare(folder, locale, identity, records, keys, openssl):
     # The signed bytes are pinned to the reviewed artifact. The host owns feed decoding.
     require(release.sign.verify_manifest_signature(signed["manifest"], signed["signature"], keys, openssl),
             "Next manifest signature mismatch")
+    try:
+        check_update_fields(signed["manifest"], delivery)
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
+        raise Mismatch("signed update fields disagree with verified downloads") from error
     return before, sha256(raw).hexdigest()
 
 
@@ -219,7 +288,7 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
     observed = {}
     for locale in LANGUAGES:
-        observed[locale] = _compare(root / locale, locale, identity, files, keys, openssl)
+        observed[locale] = _compare(root / locale, locale, identity, inventory["redelivery"], keys, openssl)
     require(all(p.name in LANGUAGES for p in root.iterdir()), "unexpected capture directories")
     for locale, (before, _) in observed.items():
         require(_snapshot(root / locale, before.keys(), files) == before, "capture changed during comparison")
@@ -232,7 +301,7 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
                 files_per_locale={k: len(v[0]) - 1 for k, v in observed.items()},
                 capture_sha256={k: v[1] for k, v in observed.items()},
                 release_eligible=False, public_fetch_verified=False, manual_review_required=True,
-                history_audited=False, feed_decoded=False, installation_verified=False)
+                history_audited=False, asset_fields_checked=True, feed_decoded=False, installation_verified=False)
 
 
 def main(argv=None):

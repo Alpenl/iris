@@ -27,7 +27,6 @@ sys.path[:0] = [str(RELEASE_DIR), str(SCRIPTS_DIR)]
 
 import iris_tasks
 import next_install as install
-import publish_release as release
 import redelivery
 from run_evidence import COMMIT, DIGEST, parse_evidence_json
 
@@ -93,16 +92,7 @@ def _validate_identity(version: str, build: int, commit: str, repository: str, t
     _require(type(build) is int and 1 <= build <= 65535, f"invalid build number: {build!r}")
     _require(isinstance(commit, str) and COMMIT.fullmatch(commit) is not None and commit != "0" * 40,
              f"invalid commit SHA: {commit!r}")
-    _require(isinstance(repository, str) and repository.count("/") == 1
-             and all(redelivery._segment(part) for part in repository.split("/"))
-             and repository.casefold() != "alpenl/iris",
-             f"Next candidate must use a separate repository, not Alpenl/iris: {repository!r}")
-    _require(isinstance(tag, str) and redelivery._segment(tag)
-             and not {"latest", "dev", "preview"}.intersection(re.split(r"[._-]", tag.lower())),
-             f"invalid candidate tag: {tag!r}")
-    versions = re.findall(r"(?:^|[-_.])v?([0-9]+\.[0-9]+\.[0-9]+)(?=$|[-_.])", tag.lower())
-    _require(all(found == version for found in versions), "tag version differs from candidate version")
-    return f"https://github.com/{repository}/releases/download/{tag}/"
+    return redelivery.stable_origin(repository, tag, version)
 
 
 def _verify_next_checks(runs_snapshot: dict, jobs_snapshot: dict, run_id: int, commit: str) -> dict:
@@ -131,37 +121,6 @@ def _scan_directory(directory: Path) -> dict[str, Path]:
         seen_folded.add(folded)
         entries[name] = child
     return entries
-
-
-def _validate_delta_meta(delta: dict, version: str, artifacts: dict[str, dict], seen_platforms: set[str]) -> None:
-    allowed_keys = {
-        "name", "url", "size", "sha256", "platform", "from_version",
-        "target_kind", "target_tree_sha256", "full_size", "inno_compatible",
-    }
-    _require(isinstance(delta, dict) and set(delta.keys()) <= allowed_keys, "unexpected delta metadata field")
-    platform = delta.get("platform")
-    from_version = delta.get("from_version")
-    _require(platform in release.PLATFORMS and platform not in seen_platforms, f"invalid or duplicate delta platform: {platform!r}")
-    seen_platforms.add(platform)
-    _require(isinstance(from_version, str) and VERSION_RE.fullmatch(from_version) is not None
-             and release.version_key(from_version) < release.version_key(version),
-             f"invalid delta from_version: {from_version!r}")
-    windows = platform == "windows-x86_64"
-    zip_role = platform.replace("x86_64", "x64") + "-zip"
-    full_size = artifacts[zip_role]["size"]
-    if windows:
-        full_size = min(full_size, artifacts["windows-x64-installer"]["size"])
-    expected_kind = "windows_dir" if windows else "mac_app_zip"
-    tree = delta.get("target_tree_sha256")
-    inno_compat = delta.get("inno_compatible", False)
-    _require(delta.get("target_kind") == expected_kind, f"invalid delta target_kind for {platform}")
-    _require(isinstance(tree, str) and DIGEST.fullmatch(tree) is not None, "invalid delta target_tree_sha256")
-    _require(type(inno_compat) is bool and (windows or not inno_compat), "invalid inno_compatible flag")
-    _require(delta["name"].endswith(f"-{from_version}-to-{version}-{platform}.delta.zip"),
-             f"delta filename mismatch: {delta['name']}")
-    if "full_size" in delta:
-        _require(type(delta["full_size"]) is int and delta["full_size"] == full_size, "delta full_size mismatch")
-    _require(delta["size"] < full_size, "delta archive must be smaller than full download")
 
 
 def _format_sha256sums(entries: dict[str, str]) -> str:
@@ -249,7 +208,7 @@ def build_candidate(
         url = prefix + name
         _require(redelivery._public(url), f"invalid delta URL: {url}")
         record = dict(raw_delta, name=name, size=size, sha256=digest, url=url)
-        _validate_delta_meta(record, version, artifacts, seen_delta_platforms)
+        redelivery.check_delta(record, version, artifacts, seen_delta_platforms)
         delta_records.append(record)
         summed[name] = digest
 
@@ -387,7 +346,7 @@ def verify_candidate(
         size, digest = _sha256_file(entries[name])
         _require(row.get("size") == size and row.get("sha256") == digest, f"delta fingerprint mismatch: {name}")
         _require(row.get("url") == prefix + name and redelivery._public(row["url"]), f"delta URL mismatch: {name}")
-        _validate_delta_meta(row, version, artifacts, seen_delta_platforms)
+        redelivery.check_delta(row, version, artifacts, seen_delta_platforms)
         expected_sums[name] = digest
 
     sums_name = doc["sha256sums_file"]

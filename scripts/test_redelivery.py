@@ -61,11 +61,13 @@ class Redelivery(unittest.TestCase):
         public = subprocess.run([binary, "pkey", "-pubout", "-outform", "DER"], input=pem,
                                 capture_output=True, check=True).stdout[-32:]
         cls.keys = base64.b64encode(public) + b"\n"
-        cls.manifest = b"opaque fixture for the approved decoder\n"
+        cls.binary, cls.pem, cls.public = binary, pem.decode(), public
+
+    def sign(self, raw):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "feed"
-            path.write_bytes(cls.manifest)
-            cls.signature = publish_release.sign.sign_manifest(path, pem.decode(), [public], binary)
+            path.write_bytes(raw)
+            return publish_release.sign.sign_manifest(path, self.pem, [self.public], self.binary)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -98,10 +100,14 @@ class Redelivery(unittest.TestCase):
             "recovery-en": "recovery-en.html", "recovery-zh-Hans": "recovery-zh.html",
         }
         self.bytes = {name: ("fixture " + role).encode() for role, name in labels.items()}
-        self.bytes["next-feed"] = self.manifest
-        self.bytes["next-feed.sig"] = self.signature
         self.zip = self.packages["windows-x64-zip"]
         self.bytes[self.zip] = archive()
+        self.feed = dict(schema=1, version=self.identity["version"], tag=self.tag,
+                         html_url=f"https://github.com/{self.repository}/releases/tag/{self.tag}",
+                         assets=[dict(name=name, url=self.site + name, size=len(self.bytes[name]),
+                                      sha256=digest(self.bytes[name])) for name in self.packages.values()])
+        self.manifest = self.bytes["next-feed"] = encode(self.feed)
+        self.bytes["next-feed.sig"] = self.sign(self.manifest)
         self.files = {}
         for role, name in labels.items():
             host = "https://example.invalid/" if role.startswith(("entry-", "recovery-")) else self.site
@@ -145,6 +151,14 @@ class Redelivery(unittest.TestCase):
         self.receipt["artifact_sha256"] = digest(raw)
         (self.root / "receipt").write_bytes(encode(self.receipt))
         self.pinned = self.args + ["--receipt-sha256", digest(encode(self.receipt))]
+
+    def resign(self, feed):
+        raw = feed if isinstance(feed, bytes) else encode(feed)
+        for name, body in (("next-feed", raw), ("next-feed.sig", self.sign(raw))):
+            for locale in self.snapshots:
+                (self.readback / locale / name).write_bytes(body)
+            self.files[name].update(size=len(body), sha256=digest(body))
+        self.pin()
 
     def test_summary_alone_cannot_detect_repackaging(self):
         # A valid public receipt has no paths to a fresh public capture.
@@ -191,6 +205,7 @@ class Redelivery(unittest.TestCase):
         self.assertEqual(report["capture_sha256"], {
             lang: digest((self.readback / lang / "capture.json").read_bytes()) for lang in self.snapshots})
         self.assertTrue(report["manual_review_required"])
+        self.assertTrue(report["asset_fields_checked"])
         self.assertFalse(any(report[k] for k in ("release_eligible", "public_fetch_verified", "history_audited",
                                                 "installation_verified", "feed_decoded")))
         self.assertNotIn("task", report)
@@ -355,6 +370,33 @@ class Redelivery(unittest.TestCase):
             for lang in self.snapshots:
                 (self.readback / lang / name).write_bytes(self.bytes[name])
 
+    def test_valid_signature_does_not_bind_a_different_feed_to_the_inventory(self):
+        first, *rest = self.feed["assets"]
+        malformed = [b"opaque signed bytes", b'{"schema":1,' + self.manifest[1:]]
+        for change in (dict(url=rest[0]["url"]), dict(sha256="0" * 64), dict(size=True),
+                       dict(name=rest[0]["name"]), dict(size=first["size"] + 1)):
+            malformed.append(dict(self.feed, assets=[dict(first, **change), *rest]))
+        for index, feed in enumerate([
+            *malformed, dict(self.feed, schema=True), dict(self.feed, channel="preview"),
+            dict(self.feed, version="0.0.67"), dict(self.feed, tag="stable-v0.0.67"),
+            dict(self.feed, html_url="https://github.com/Alpenl/iris/releases/tag/v0.0.68"),
+            dict(self.feed, assets=rest), dict(self.feed, deltas=[first]),
+        ]):
+            with self.subTest(index=index):
+                self.resign(feed)
+                self.reject("signed update")
+
+    def test_consistent_signed_urls_cannot_relabel_a_different_tag_version(self):
+        tag = "stable-v0.0.69"
+        self.delivery["tag"] = tag
+        for row in self.files.values():
+            row["url"] = row["url"].replace(self.tag, tag)
+        for lang, snapshot in self.snapshots.items():
+            urls = {name: self.files[name]["url"] for name in snapshot["files"]}
+            (self.readback / lang / "capture.json").write_bytes(encode(snapshot | {"files": urls}))
+        self.resign(json.loads(self.manifest.decode().replace(self.tag, tag)))
+        self.reject("tag")
+
     def test_legacy_or_empty_keyring_and_missing_verifier_stop_comparison(self):
         with patch.object(tool.shutil, "which", return_value=None):
             self.reject("OpenSSL")
@@ -399,14 +441,19 @@ class Redelivery(unittest.TestCase):
         self.reject("missing file")
 
     def test_approved_delta_must_use_the_next_channel(self):
-        name, raw = "upgrade.delta.zip", b"single step test artifact"
+        name, raw = "Iris-Next-0.0.67-to-0.0.68-macos-arm64.delta.zip", b"dx"
         self.files[name] = dict(role="delta", size=len(raw), sha256=digest(raw), url=self.site + name)
         for lang, snapshot in self.snapshots.items():
             (self.readback / lang / name).write_bytes(raw)
             snapshot["files"][name] = self.site + name
             (self.readback / lang / "capture.json").write_bytes(encode(snapshot))
-        self.pin()
+        delta = dict(name=name, size=len(raw), sha256=digest(raw), url=self.site + name, platform="macos-arm64",
+                     from_version="0.0.67", target_kind="mac_app_zip", target_tree_sha256="1" * 64)
+        self.resign(dict(self.feed, deltas=[delta]))
         self.assertEqual(self.invoke()[0], 0)
+        self.resign(dict(self.feed, deltas=[dict(delta, from_version="0.0.68")]))
+        self.reject("signed update")
+        self.resign(dict(self.feed, deltas=[delta]))
         self.files[name]["url"] = "https://github.com/Alpenl/iris/releases/download/v0.0.68/" + name
         self.pin()
         self.reject("download channel")
