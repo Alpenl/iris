@@ -1,9 +1,11 @@
 """The unsigned path must never mint publication evidence, even with all platforms present."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tomllib
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import test_next_install as fixtures
@@ -16,6 +18,33 @@ else:
 class NextPreviewTests(fixtures._Fixture):
     commit = "1" * 40
     version = "0.0.67"
+
+    def test_apple_preparation_uses_the_offline_tree_without_touching_global_cargo(self):
+        lock = (preview.ROOT / "Cargo.lock").read_bytes()
+        gpui, = [slug for slug, row in preview.rebuild.locked_crates(lock).items() if row["name"] == "gpui"]
+        for target, (_, host) in preview.HOSTS.items():
+            scratch = self.root / target
+            scratch.mkdir()
+            with self.subTest(target=target), patch.dict(os.environ, CARGO_HOME="original"), \
+                    patch.object(preview.subprocess, "run") as run:
+                if target.startswith("macos-"):
+                    vendor = scratch / "rust-vendor"
+                    path = vendor / gpui / "src/gpui.rs"
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(b"locked source")
+                    env = preview.prepare_cargo(target, scratch)
+                    run.assert_called_once_with(
+                        ["cargo", "vendor", "--locked", "--versioned-dirs", vendor],
+                        cwd=preview.ROOT, check=True, stdout=preview.subprocess.DEVNULL,
+                    )
+                    self.assertEqual(Path(env["CARGO_HOME"]), scratch / ".cargo")
+                    self.assertEqual((vendor / "gpui/src/gpui.rs").read_bytes(), b"locked source")
+                else:
+                    env = preview.prepare_cargo(target, scratch)
+                    run.assert_called_once_with(["cargo", "fetch", "--locked", "--target", host],
+                                                cwd=preview.ROOT, check=True)
+                    self.assertEqual(env["CARGO_HOME"], "original")
+                self.assertEqual(os.environ["CARGO_HOME"], "original")
 
     def create(self, target="macos-arm64"):
         install = preview.install

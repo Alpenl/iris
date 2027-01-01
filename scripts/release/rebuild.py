@@ -133,6 +133,36 @@ def locked_crates(lock: bytes) -> dict:
     return locked
 
 
+def _vendor_layout(lock: bytes) -> dict[str, str]:
+    """Map verified archive names to their unique Cargo directory names."""
+    crates = locked_crates(lock)
+    names = {slug: slug for slug in crates}
+    # gpui_platform_apple 0.3 generates its Metal header from ../gpui.
+    # Without that sibling it invokes cargo metadata on its own Cargo.lock,
+    # which requires packages and versions outside the application lock.
+    if any(row["name"] == "gpui_platform_apple" for row in crates.values()):
+        matches = [slug for slug, row in crates.items() if row["name"] == "gpui"]
+        if len(matches) != 1 or not re.fullmatch(r"gpui-[a-zA-Z0-9.+-]+", matches[0]):
+            raise ValueError("Expected exactly one locked gpui for the Apple build")
+        names[matches[0]] = "gpui"
+    return names
+
+
+def configure_vendor(root: Path, lock: bytes) -> None:
+    """Prepare a fresh private tree after Cargo vendoring or archive verification."""
+    vendor = root / "rust-vendor"
+    for slug, directory in _vendor_layout(lock).items():
+        if slug == directory:
+            continue
+        source = vendor / slug
+        target = vendor / directory
+        if not (source / "src/gpui.rs").is_file() or os.path.lexists(target):
+            raise ValueError("Missing or ambiguous vendored gpui source")
+        source.rename(target)
+    (root / ".cargo").mkdir()
+    (root / ".cargo/config.toml").write_text(VENDOR_CONFIG, encoding="utf-8", newline="\n")
+
+
 def verify_vendor_archive(path: Path | BinaryIO, lock: bytes, *, destination: Path | None = None) -> dict:
     """Bind complete versioned vendor directories to the independently verified application lock."""
     locked = locked_crates(lock)
@@ -279,8 +309,7 @@ def restore_sources(app, app_digest, rust, rust_digest, output, *, dev=None):
                     raise ValueError("Next Dev source tree, workspace version or toolchain mismatch")
             lock = (source / "Cargo.lock").read_bytes()
             vendor = verify_vendor_archive(rust_stream, lock, destination=source / "rust-vendor")
-        (source / ".cargo").mkdir()
-        (source / ".cargo/config.toml").write_text(VENDOR_CONFIG, encoding="utf-8", newline="\n")
+        configure_vendor(source, lock)
         output.mkdir()
         source.rename(output / "source")
     print(f"Restored {len(names)} application files and {len(vendor)} locked registry packages")
@@ -330,6 +359,7 @@ def verify_metadata(source, lock, env):
     if (len(ids) != len(graph["packages"]) or len(nodes) != len(ids) or {n["id"] for n in nodes} != ids
             or not set(graph["workspace_members"]) <= ids):
         raise ValueError("Incomplete or duplicate Cargo resolution nodes")
+    layout = _vendor_layout(lock)
     members, registry, resolved, local_paths = set(), set(), set(), set()
     for crate in graph["packages"]:
         manifest = Path(crate["manifest_path"]).resolve(strict=True)
@@ -343,11 +373,11 @@ def verify_metadata(source, lock, env):
                 local_paths.add(manifest)
         else:
             slug = f"{crate['name']}-{crate['version']}"
-            if (crate["source"] != REGISTRY or slug in registry
-                    or manifest != source / "rust-vendor" / slug / "Cargo.toml"):
+            if (crate["source"] != REGISTRY or slug in registry or slug not in layout
+                    or manifest != source / "rust-vendor" / layout[slug] / "Cargo.toml"):
                 raise ValueError(f"Unexpected package outside restored vendor directory: {slug}")
             registry.add(slug)
-    if (registry != locked_crates(lock).keys() or members != expected or local_paths != patches
+    if (registry != layout.keys() or members != expected or local_paths != patches
             or len(graph["workspace_members"]) != len(expected) or resolved != local
             or (source / "Cargo.lock").read_bytes() != lock):
         raise ValueError("Resolved Cargo metadata differs from the restored workspace or lock")

@@ -324,6 +324,33 @@ class RebuildTests(unittest.TestCase):
                   self.assertRaises(ValueError)):
                 rebuild.verify_metadata(source, self.lock, env)
 
+    def test_offline_apple_build_finds_one_locked_gpui_without_another_resolution(self):
+        vendor = self.root / "rust-vendor"
+        installed = vendor / "gpui-0.3.0"
+        installed.mkdir()
+        (installed / "src").mkdir()
+        (installed / "src/gpui.rs").write_bytes(b"source from verified archive")
+
+        def entry(name, version="0.3.0"):
+            return (f'[[package]]\nname="{name}"\nversion="{version}"\n'
+                    f'source="{rebuild.REGISTRY}"\nchecksum="{"a" * 64}"\n').encode()
+
+        lock = self.lock + entry("gpui_platform_apple")
+        with self.assertRaises(ValueError):
+            rebuild.configure_vendor(self.root, lock)
+        lock += entry("gpui")
+        with self.assertRaises(ValueError):
+            rebuild.configure_vendor(self.root, lock + entry("gpui", "0.4.0"))
+        (vendor / "gpui").mkdir()
+        with self.assertRaises(ValueError):
+            rebuild.configure_vendor(self.root, lock)
+        (vendor / "gpui").rmdir()
+        self.assertFalse((self.root / ".cargo").exists())
+        rebuild.configure_vendor(self.root, lock)
+        self.assertFalse(installed.exists())
+        self.assertEqual((vendor / "gpui/src/gpui.rs").read_bytes(), b"source from verified archive")
+        self.assertEqual((self.root / ".cargo/config.toml").read_text(), rebuild.VENDOR_CONFIG)
+
     def test_inherited_cargo_config_rejected_without_starting_tools(self):
         (self.root / ".cargo").mkdir()
         (self.root / ".cargo/config").write_text("[build]\nrustc-wrapper = 'unexpected'\n")

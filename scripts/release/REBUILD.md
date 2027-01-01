@@ -21,6 +21,8 @@ python3 -I -B scripts/release/rebuild.py \
 
 默认只解包到 `cold-1/source`。程序核对必需的工作区文件、本地补丁、测试夹具和复建说明，将每个依赖目录、版本、包摘要及文件清单与 `Cargo.lock` 和 `.cargo-checksum.json` 比对。还检查 SQLite 的 C 源、头文件与原生绑定。目录中的包摘要来自上游归档，不能从解压后的文件还原原始 `.crate` 压缩字节。须保存可信的整包摘要。
 
+macOS 的 `gpui_platform_apple` 0.3 会从同级 `gpui` 目录生成 Metal 头文件。缺少该目录时，上游脚本会自行解析另一份依赖锁，其中包含主工程没有的包。复建工具先按版本和摘要核验归档，再在临时副本内将唯一锁定的 `gpui` 目录命名为 `gpui`。依赖解析仍逐包核对原版本和路径。macOS 的未签名预览也用 `cargo vendor --locked --versioned-dirs` 准备同样的私有目录，编译阶段保持离线。无需修改系统 Cargo 缓存。
+
 每次改用新的输出目录，按需追加以下参数。
 
 | 参数 | 执行内容 | 额外准备 |

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -13,8 +14,10 @@ import tomllib
 
 if __package__:
     from . import next_install as install
+    from . import rebuild
 else:
     import next_install as install
+    import rebuild
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -35,10 +38,21 @@ def matrix():
     return {"include": [{"target": target, "runner": HOSTS[target][0]} for target in install.FORMS]}
 
 
-def build(output, target, commit, number, version):
-    def run(*command):
-        subprocess.run(command, cwd=ROOT, check=True)
+def prepare_cargo(target, scratch):
+    env = os.environ.copy()
+    if target.startswith("macos-"):
+        # Match the offline source rebuild. The Apple shader generator needs
+        # the gpui sibling, even on a runner with an empty registry cache.
+        subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", scratch / "rust-vendor"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        rebuild.configure_vendor(scratch, (ROOT / "Cargo.lock").read_bytes())
+        env["CARGO_HOME"] = str(scratch / ".cargo")
+    else:
+        subprocess.run(["cargo", "fetch", "--locked", "--target", HOSTS[target][1]], cwd=ROOT, check=True)
+    return env
 
+
+def build(output, target, commit, number, version):
     def read(*command):
         return subprocess.check_output(command, cwd=ROOT, text=True).strip()
 
@@ -64,8 +78,7 @@ def build(output, target, commit, number, version):
             args.extend(["--sdk", sdk, "--sdk-manifest-sha256", digest])
             if target == "windows-x86_64":
                 args.append("--windows-setup")
-        run("cargo", "fetch", "--locked", "--target", host)
-        run(*args)
+        subprocess.run(args, cwd=ROOT, check=True, env=prepare_cargo(target, scratch))
 
 
 def source_digest():
