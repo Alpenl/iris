@@ -234,6 +234,10 @@ impl Directory {
 }
 
 impl Entry {
+    pub(in crate::resources) fn is_stored(&self) -> bool {
+        self.method == 0
+    }
+
     pub(super) fn layout(&self, header: &[u8]) -> Result<Layout> {
         if header.len() != LOCAL
             || !header.starts_with(b"PK\x03\x04")

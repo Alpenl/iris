@@ -105,8 +105,8 @@ impl Desktop {
                 if !panel.holds_source(&cancel) {
                     return;
                 }
-                if let Some(session) = &panel.session {
-                    host.remote_queue.revoke_source(session.id());
+                if let Some(id) = panel.session_id() {
+                    host.remote_queue.revoke_source(id);
                 }
                 panel.disconnect_with_ui(cx);
                 panel.notice = Some(message(Error::Cancelled, host.appearance.english()));

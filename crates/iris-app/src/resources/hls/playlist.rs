@@ -6,9 +6,13 @@ use iris_core::{
 };
 use std::time::Duration;
 
+#[derive(Clone)]
 pub(super) struct Playlist {
-    pub live: Option<Live>,
+    pub live: bool,
     pub names: Vec<String>,
+    pub intervals: Vec<Duration>,
+    pub target: Duration,
+    pub sequence: u64,
     pub duration: Duration,
 }
 
@@ -16,10 +20,29 @@ pub(super) struct Playlist {
 pub(super) const MAX_LIVE_WINDOW_SEGMENTS: usize = 6;
 pub(super) const MAX_LIVE_WINDOW_SECS: u64 = 120;
 
-#[derive(Clone, Copy)]
-pub(super) struct Live {
-    pub sequence: u64,
-    pub target: Duration,
+impl Playlist {
+    /// Both playback and recording must reject a rewritten overlap, even
+    /// when segment names are unchanged and only the timing was altered.
+    pub fn overlap(&self, next: &Self, same_revision: bool) -> Result<usize> {
+        use iris_core::resource::ReadError::Changed;
+        let drop = next
+            .sequence
+            .checked_sub(self.sequence)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Changed)?;
+        let common = self.names.get(drop..).ok_or(Changed)?;
+        if self.target != next.target
+            || !next.names.starts_with(common)
+            || !next.intervals.starts_with(&self.intervals[drop..])
+            || same_revision && (drop != 0 || next.names != self.names || next.live != self.live)
+            || next.names[common.len()..]
+                .iter()
+                .any(|name| self.names.contains(name))
+        {
+            return Err(Changed);
+        }
+        Ok(common.len())
+    }
 }
 
 fn integer(text: &str) -> Result<u64> {
@@ -56,7 +79,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
     if lines.next() != Some("#EXTM3U") {
         return Err(Invalid);
     }
-    let (mut names, mut duration) = (Vec::new(), Duration::ZERO);
+    let (mut names, mut intervals, mut duration) = (Vec::new(), Vec::new(), Duration::ZERO);
     let (mut target, mut version, mut sequence, mut pending) = (None, None, None, None);
     let (mut vod, mut independent, mut ended) = (false, false, false);
     for line in lines.filter(|l| !l.is_empty()) {
@@ -83,6 +106,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
                 return Err(Limit);
             }
             names.push(line.to_owned());
+            intervals.push(length);
         } else if let Some(info) = line.strip_prefix("#EXTINF:") {
             pending = Some(interval(info, target.ok_or(Invalid)?, version.is_some())?);
         } else if line == "#EXT-X-ENDLIST" && !names.is_empty() {
@@ -122,24 +146,23 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
     {
         return Err(Invalid);
     }
-    let live = if ended {
-        None
-    } else {
-        let secs = target.filter(|&s| !vod && s <= 30).ok_or(Invalid)?;
+    if !ended {
+        if vod || sequence.is_none() || target.is_none_or(|s| s > 30) {
+            return Err(Invalid);
+        }
         if names.len() > MAX_LIVE_WINDOW_SEGMENTS
             || duration > Duration::from_secs(MAX_LIVE_WINDOW_SECS)
         {
             return Err(Limit);
         }
-        Some(Live {
-            sequence: sequence.ok_or(Invalid)?,
-            target: Duration::from_secs(secs),
-        })
-    };
+    }
     Ok(Playlist {
         names,
+        intervals,
+        target: Duration::from_secs(target.ok_or(Invalid)?),
+        sequence: sequence.unwrap_or(0),
         duration,
-        live,
+        live: !ended,
     })
 }
 

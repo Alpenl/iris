@@ -398,3 +398,6 @@ fn verified_split_audio_video_tracks_enforce_digest_and_shared_revocation() {
     audio.source.revoke_all();
     assert_eq!(split.check(), Err(ReadError::Revoked));
 }
+
+#[cfg(feature = "devtools")]
+mod offline;

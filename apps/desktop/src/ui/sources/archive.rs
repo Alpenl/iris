@@ -24,6 +24,8 @@ pub(super) enum Action {
     Next,
     Previous,
     Preview,
+    #[cfg(feature = "devtools")]
+    Play,
     Back,
     Exit,
 }
@@ -145,6 +147,35 @@ pub(super) struct RowDisplay {
 }
 
 impl Browser {
+    #[cfg(feature = "devtools")]
+    pub(super) fn package(&self) -> Option<std::sync::Arc<iris_app::resources::archive::Archive>> {
+        let Stage::Book(book) = &self.stage else {
+            return None;
+        };
+        let directory = &book.directory;
+        if !self.live()
+            || book.selected.is_some()
+            || !book.page.prefix.is_empty()
+            || !iris_app::resources::hls::offline::is_index(
+                &directory.archive,
+                &directory.rows.first()?.name,
+            )
+        {
+            return None;
+        }
+        Some(directory.archive.clone())
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn playback_scope(&self) -> (CancelToken, Instant) {
+        (self.owner.clone(), self.expires)
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn playback_work(&mut self, task: Option<Task<()>>) {
+        self.work = task;
+    }
+
     /// The first entry shown, how many are, and how many there are.
     pub(super) fn position(&self) -> Option<(usize, usize, usize)> {
         let Stage::Book(book) = &self.stage else {
@@ -266,6 +297,10 @@ impl Browser {
                             add(Action::Preview);
                         }
                     } else {
+                        #[cfg(feature = "devtools")]
+                        if self.package().is_some() {
+                            add(Action::Play);
+                        }
                         for &i in book.page.visible() {
                             add(Action::Row(i));
                         }

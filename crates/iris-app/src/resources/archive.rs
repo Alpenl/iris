@@ -25,6 +25,16 @@ pub struct Archive {
 }
 
 impl Archive {
+    pub(super) fn size(&self) -> u64 {
+        self.reader.size()
+    }
+
+    pub(super) fn permits_offline_playback(&self) -> bool {
+        self.reader.is_open_full()
+            && self.reader.identity().account == 0
+            && !matches!(self.reader.source.data, Data::Http(_))
+    }
+
     /// Never fall back to a download. Even on small remote archives, fetch
     /// just the fixed trailer followed by exact central-directory ranges.
     pub fn open(reader: ReadHandle) -> Result<Self> {

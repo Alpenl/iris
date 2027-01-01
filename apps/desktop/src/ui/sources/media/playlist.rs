@@ -84,7 +84,7 @@ fn resolve(session: &Session, names: &[String]) -> Result<(Vec<Segment>, u64), F
 
 pub(in crate::ui::sources) struct Playlist {
     plan: Plan,
-    pub(super) revision: u64,
+    pub(in crate::ui::sources) revision: u64,
     listing: (u64, u64),
     row: usize,
     segments: Vec<Segment>,
@@ -143,20 +143,56 @@ impl Playlist {
             .map(|(name, segment)| (name.as_str(), segment.size))
     }
 
-    pub(super) fn approve(
-        self,
-        session: &mut Session,
+    fn check_selection(
+        &self,
+        session: &Session,
         row: usize,
         source: &ReadSource,
-    ) -> Result<Segments, Failure> {
+    ) -> Result<(), ReadError> {
         self.plan.check()?;
         if session.listing_id() != self.listing
             || row != self.row
             || source.identity().source != session.id()
             || !self.plan.authorized_by(source)
         {
-            return Err(ReadError::Changed.into());
+            return Err(ReadError::Changed);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(in crate::ui::sources) fn for_download(
+        self,
+        session: &mut Session,
+        row: usize,
+        source: &ReadSource,
+        caption: Option<usize>,
+    ) -> Result<(Plan, iris_app::resources::hls::offline::Selection), ReadError> {
+        self.check_selection(session, row, source)?;
+        let root = download_file(session, row)?;
+        let segments = self
+            .segments
+            .into_iter()
+            .map(|item| download_file(session, item.index))
+            .collect::<Result<_, _>>()?;
+        let subtitle = caption.map(|i| download_file(session, i)).transpose()?;
+        Ok((
+            self.plan,
+            iris_app::resources::hls::offline::Selection {
+                root,
+                segments,
+                subtitle,
+            },
+        ))
+    }
+
+    pub(super) fn approve(
+        self,
+        session: &mut Session,
+        row: usize,
+        source: &ReadSource,
+    ) -> Result<Segments, Failure> {
+        self.check_selection(session, row, source)?;
         // Each selection remains bound to this session. Segments links these
         // exact grants to the manifest so cancellation also aborts a segment.
         let mut handles = Vec::with_capacity(self.segments.len());
@@ -183,29 +219,65 @@ pub(super) struct Feed {
     pub writer: iris_media::LiveWriter,
 }
 
+fn refresh_manifest(
+    session: &mut Session,
+    matches: impl Fn(&str) -> bool,
+) -> Result<usize, Failure> {
+    let listing = session
+        .request(session.folder().clone())
+        .and_then(|r| r.run())
+        .map_err(|_| Failure::Hls)?;
+    session.receive(listing).map_err(|_| Failure::Hls)?;
+    let mut roots = session
+        .rows()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match &item.target {
+            Target::File { url, .. } if matches(url.as_str()) => Some(i),
+            _ => None,
+        });
+    let row = roots.next().ok_or(Failure::Hls)?;
+    if roots.next().is_some() || !offered(session, row) {
+        return Err(Failure::Hls);
+    }
+    Ok(row)
+}
+
+#[cfg(feature = "devtools")]
+fn download_file(
+    session: &mut Session,
+    row: usize,
+) -> Result<iris_app::resources::ReadHandle, ReadError> {
+    if !session.confirmed_local() || session.is_authenticated() {
+        return Err(ReadError::Denied);
+    }
+    let file = session.select(row).map_err(|_| ReadError::Denied)?;
+    file.source
+        .grant(ReadPurpose::Download, 0..file.size, file.expires)
+}
+
+#[cfg(feature = "devtools")]
+pub(in crate::ui::sources) fn advance_recording(
+    session: &mut Session,
+    save: iris_app::download::HlsDownload,
+) -> Result<iris_app::download::HlsDownload, iris_app::download::DownloadError> {
+    save.check()?;
+    let row = refresh_manifest(session, |url| save.matches_manifest(url))
+        .map_err(|_| ReadError::Changed)?;
+    let root = download_file(session, row)?;
+    save.advance(root, |names| {
+        let (segments, _) = resolve(session, names).map_err(|_| ReadError::Changed)?;
+        segments
+            .into_iter()
+            .map(|item| download_file(session, item.index))
+            .collect()
+    })
+}
+
 impl Feed {
     fn refresh(&mut self, session: &mut Session) -> Result<Vec<u8>, Failure> {
         self.cursor.check()?;
-        let listing = session
-            .request(session.folder().clone())
-            .and_then(|r| r.run())
-            .map_err(|_| Failure::Hls)?;
-        session.receive(listing).map_err(|_| Failure::Hls)?;
-        let mut roots =
-            session
-                .rows()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, item)| match &item.target {
-                    Target::File { url, .. } if self.cursor.matches_manifest(url.as_str()) => {
-                        Some(i)
-                    }
-                    _ => None,
-                });
-        let row = roots.next().ok_or(Failure::Hls)?;
-        if roots.next().is_some() || !offered(session, row) {
-            return Err(Failure::Hls);
-        }
+        let row = refresh_manifest(session, |url| self.cursor.matches_manifest(url))?;
         let file = session.open(row).map_err(|_| Failure::Hls)?;
         let plan = Plan::open(
             file.source

@@ -1,5 +1,8 @@
 //! Explicit single-file saves. The desktop owns the chooser and schedules bounded
 //! steps on a managed worker. No private queue, stored URL, or background retry.
+mod hls;
+pub use hls::HlsDownload;
+
 use crate::resources::{MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose};
 use iris_base::{
     fs_util::new_file::{FileCheckpoint, NewFile, PendingFile},

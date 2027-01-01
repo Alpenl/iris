@@ -204,6 +204,8 @@ pub(super) struct Pair {
 }
 
 pub(super) enum Grant {
+    #[cfg(feature = "devtools")]
+    Offline(std::sync::Arc<iris_app::resources::archive::Archive>),
     Split(Box<Pair>),
     Single(ReadHandle),
     Photo(ReadHandle),
@@ -216,6 +218,8 @@ pub(super) enum Grant {
 impl Grant {
     pub(super) fn check(&self) -> Result<(), ReadError> {
         match self {
+            #[cfg(feature = "devtools")]
+            Self::Offline(archive) => archive.is_active().then_some(()).ok_or(ReadError::Revoked),
             Self::Single(file) | Self::Photo(file) => file.check(),
             Self::Hls { group, .. } => group.check(),
             Self::Split(pair) => pair.tracks.check(),
@@ -224,6 +228,8 @@ impl Grant {
 
     pub(super) fn revoke(&self) {
         match self {
+            #[cfg(feature = "devtools")]
+            Self::Offline(archive) => archive.cancel(),
             Self::Single(file) | Self::Photo(file) => file.revoke(),
             Self::Split(pair) => pair.tracks.cancel(),
             Self::Hls { group, live } => {
@@ -398,6 +404,41 @@ pub(super) fn prepare_segments(root: Scratch, group: Box<Segments>) -> Result<In
         )
     });
     finish(root, stage, Grant::Hls { group, live }, size)
+}
+
+#[cfg(feature = "devtools")]
+pub(super) struct Offline {
+    pub input: Input,
+    pub subtitle: Option<iris_media::SubtitleTrack>,
+    pub summary: iris_app::resources::hls::offline::Summary,
+}
+
+#[cfg(feature = "devtools")]
+pub(super) fn prepare_offline(
+    root: Scratch,
+    archive: std::sync::Arc<iris_app::resources::archive::Archive>,
+) -> Result<Offline, Failure> {
+    root.check()?;
+    let replay = iris_app::resources::hls::offline::verify(&archive)?;
+    let subtitle = replay
+        .subtitle
+        .as_deref()
+        .map(|text| iris_media::SubtitleTrack::parse("vtt", text).ok_or(Failure::Hls))
+        .transpose()?;
+    let size = replay.media.len() as u64;
+    let mut stage = create(&root, size)?;
+    for chunk in replay.media.chunks(MAX_READ_BYTES) {
+        archive.check()?;
+        root.check()?;
+        stage.append(chunk)?;
+    }
+    archive.check()?;
+    let input = finish(root, stage, Grant::Offline(archive), size)?;
+    Ok(Offline {
+        input,
+        subtitle,
+        summary: replay.summary,
+    })
 }
 
 fn create(root: &Scratch, size: u64) -> Result<PendingFile, Failure> {

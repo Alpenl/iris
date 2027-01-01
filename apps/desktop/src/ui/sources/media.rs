@@ -2,6 +2,8 @@
 //! queue or the library. Only a verified private stage reaches Playback.
 mod format;
 mod input;
+#[cfg(feature = "devtools")]
+mod offline;
 mod playlist;
 mod split;
 pub(super) use split::Split;
@@ -25,10 +27,14 @@ use iris_app::{
     resume::MediaKey,
 };
 use iris_base::rt::{CancelCallbackRegistration, CancelToken};
+#[cfg(feature = "devtools")]
+pub(super) use playlist::advance_recording;
 pub(super) use playlist::{Playlist, manifest as is_manifest, offered};
 use std::{rc::Rc, time::Instant};
 
 enum Owner {
+    #[cfg(feature = "devtools")]
+    Archive(Box<super::archive::Browser>),
     Session(Box<Session>),
     Token(CancelToken),
     Photo(crate::library::Request),
@@ -44,6 +50,8 @@ enum DirectOutcome {
 impl Owner {
     fn revoke(self) {
         match self {
+            #[cfg(feature = "devtools")]
+            Self::Archive(browser) => drop(browser),
             Self::Session(session) => drop(session),
             Self::Photo(request) => drop(request),
             Self::Token(token) => {

@@ -2,6 +2,8 @@
 //! progress and cancellation. A separate gesture can keep an opaque receipt
 //! for the selected file. No path, URL or credential is logged or persisted.
 mod checkpoint;
+#[cfg(feature = "devtools")]
+pub(super) mod offline;
 mod pair;
 pub(super) use pair::PairAction;
 #[cfg(test)]

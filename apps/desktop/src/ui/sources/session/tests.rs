@@ -57,11 +57,24 @@ pub(in crate::ui::sources) fn exchange_series<T: Send>(
     on_request: impl FnOnce(),
     run: impl FnOnce() -> T + Send,
 ) -> T {
+    let expected = requests
+        .iter()
+        .map(|&(name, path, body)| (name, path, "\"v1\"", body))
+        .collect::<Vec<_>>();
+    exchange_versions(server, &expected, on_request, run)
+}
+
+pub(in crate::ui::sources) fn exchange_versions<T: Send>(
+    server: &TcpListener,
+    requests: &[(&str, &str, &str, &[u8])],
+    on_request: impl FnOnce(),
+    run: impl FnOnce() -> T + Send,
+) -> T {
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     let result = std::thread::scope(|scope| {
         let client = scope.spawn(run);
         let mut on_request = Some(on_request);
-        for &(name, path, response) in requests {
+        for &(name, path, tag, response) in requests {
             let expires = Instant::now() + Duration::from_secs(5);
             let mut socket = loop {
                 match server.accept() {
@@ -100,7 +113,7 @@ pub(in crate::ui::sources) fn exchange_series<T: Send>(
             } else {
                 assert!(headers.starts_with(&format!("GET /dav/{name} HTTP/1.1\r\n")));
                 assert!(headers.contains(&format!("\r\nRange: bytes={path}\r\n")));
-                assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
+                assert!(headers.contains(&format!("\r\nIf-Match: {tag}\r\n")));
             }
             drop(reader);
             if let Some(callback) = on_request.take() {

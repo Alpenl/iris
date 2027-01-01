@@ -15,6 +15,8 @@ mod queue;
 pub(super) use queue::RemoteQueue;
 mod render;
 mod save;
+#[cfg(feature = "devtools")]
+use save::offline;
 pub(in crate::ui) use save::target::is_reserved_device_name;
 mod session;
 #[cfg(test)]
@@ -224,6 +226,8 @@ pub(super) struct Panel {
     related_draft: Option<RelatedDraft>,
     related_selection: Option<RelatedSelection>,
     save: Option<save::Save>,
+    #[cfg(feature = "devtools")]
+    offline: Option<offline::Save>,
     reading: Option<Rc<ReadSource>>,
     media_progress: Option<media::Progress>,
     playlist: Option<media::Playlist>,
@@ -241,6 +245,8 @@ enum Action {
     EnableSource(usize),
     ManageSources,
     ChangeSource,
+    #[cfg(feature = "devtools")]
+    Offline(offline::Action),
     CycleAuthMode,
     Check,
     CheckDirectUrl,
@@ -300,6 +306,10 @@ impl Action {
         use archive::Action as Book;
         use save::PairAction as Pair;
         match self {
+            #[cfg(feature = "devtools")]
+            Self::Offline(action) => action.place(),
+            #[cfg(feature = "devtools")]
+            Self::Archive(Book::Play) => Place::Main,
             Self::Back | Self::Up | Self::Archive(Book::Back) => Place::Back,
             Self::CycleAuthMode => Place::Field,
             Self::Row(_)
@@ -386,7 +396,19 @@ fn message(error: Error, english: bool) -> &'static str {
 }
 
 impl Panel {
+    fn session_id(&self) -> Option<u64> {
+        #[cfg(feature = "devtools")]
+        if let Some(id) = self.offline.as_ref().and_then(offline::Save::session_id) {
+            return Some(id);
+        }
+        self.session.as_ref().map(Session::id)
+    }
+
     fn editing(&self) -> bool {
+        #[cfg(feature = "devtools")]
+        if self.offline.is_some() {
+            return false;
+        }
         self.archive.is_none()
             && self.playing.is_none()
             && self.session.is_none()
@@ -408,6 +430,10 @@ impl Panel {
         self.direct_review = None;
         self.archive = None;
         self.save = None;
+        #[cfg(feature = "devtools")]
+        {
+            self.offline = None;
+        }
         if let Some(mut session) = self.session.take() {
             session.revoke();
         }
@@ -432,6 +458,12 @@ impl Panel {
     fn rebuild(&mut self, cx: &Context<Desktop>) -> FocusHandle {
         let mut controls: Vec<(Action, FocusHandle)> = Vec::new();
         let mut add = |action| controls.push((action, cx.focus_handle()));
+        #[cfg(feature = "devtools")]
+        if let Some(save) = &self.offline {
+            save.controls(&mut add);
+            add(Action::Close);
+            return self.bind_controls(controls, cx);
+        }
         if let Some(browser) = &self.archive {
             browser.controls(|command| add(Action::Archive(command)));
             if self.session.is_some() {
@@ -456,6 +488,13 @@ impl Panel {
             if self.reading.is_some() {
                 add(Action::CancelPlay);
                 if self.playlist.is_some() {
+                    #[cfg(feature = "devtools")]
+                    if session.confirmed_local()
+                        && !session.is_authenticated()
+                        && self.profile.is_some()
+                    {
+                        add(Action::Offline(offline::Action::Review));
+                    }
                     add(Action::ApprovePlaylist);
                 }
             } else if self.loading.is_none() {
@@ -539,6 +578,14 @@ impl Panel {
             add(Action::Archive(archive::Action::Pick));
         }
         add(Action::Close);
+        self.bind_controls(controls, cx)
+    }
+
+    fn bind_controls(
+        &mut self,
+        mut controls: Vec<(Action, FocusHandle)>,
+        cx: &Context<Desktop>,
+    ) -> FocusHandle {
         controls.sort_by_key(|(action, _)| action.place());
         let focus = if self.editing() {
             self.field.read(cx).focus.clone()
@@ -664,6 +711,8 @@ impl Desktop {
             related_draft: None,
             related_selection: None,
             save: None,
+            #[cfg(feature = "devtools")]
+            offline: None,
             archive: None,
             reading: None,
             media_progress: None,
@@ -777,8 +826,18 @@ impl Desktop {
                 }
                 panel.disconnect_with_ui(cx);
             }
+            #[cfg(feature = "devtools")]
+            Action::Archive(archive::Action::Play) => {
+                self.play_hls_archive(window, cx);
+                return;
+            }
             Action::Archive(command) => {
                 panel.archive_action(command, window, cx);
+                return;
+            }
+            #[cfg(feature = "devtools")]
+            Action::Offline(command) => {
+                self.hls_save_action(command, window, cx);
                 return;
             }
             Action::ChooseRelated => {
@@ -1101,6 +1160,13 @@ impl Desktop {
                 window.focus(&focus, cx);
             }
             "escape" if !event.is_held => {
+                #[cfg(feature = "devtools")]
+                if let Some(save) = &panel.offline {
+                    self.source_action(save.escape(), window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 let action = if let Some(browser) = &panel.archive {
                     Action::Archive(browser.escape())
                 } else if panel.reading.is_some() || panel.direct_cancel.is_some() {

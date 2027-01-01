@@ -248,10 +248,20 @@ impl ReadHandle {
     }
 
     pub(super) fn is_open_full(&self) -> bool {
-        self.purpose() == ReadPurpose::Open
-            && !self.cacheable()
+        self.is_full_for(ReadPurpose::Open)
+    }
+
+    /// A fresh save decision must be distinct from the non-retainable
+    /// handles used to review and play the exact same resources.
+    fn is_full_for(&self, purpose: ReadPurpose) -> bool {
+        self.purpose() == purpose
             && self.range() == (0..self.size())
             && self.identity().revision != 0
+            && match purpose {
+                ReadPurpose::Open => !self.cacheable(),
+                ReadPurpose::Download => self.may_retain(),
+                ReadPurpose::Preview | ReadPurpose::Component => false,
+            }
     }
 
     pub(super) fn link_bidirectional(&self, cancel: &CancelToken) -> Result<(), ReadError> {

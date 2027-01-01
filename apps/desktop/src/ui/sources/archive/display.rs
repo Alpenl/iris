@@ -54,6 +54,8 @@ impl Action {
             Self::Browse => ("查看 ZIP / CBZ 权限", "Review ZIP / CBZ access"),
             Self::Approve => ("允许只读目录", "Allow read-only index"),
             Self::Preview => ("允许预览此项", "Allow item preview"),
+            #[cfg(feature = "devtools")]
+            Self::Play => ("校验并播放离线包", "Verify and play offline"),
             Self::Next => ("下一页", "Next page"),
             Self::Previous => ("上一页", "Previous page"),
             Self::Back if matches!(browser.map(|b| &b.stage), Some(Stage::Book(book)) if book.selected.is_none()) => {
@@ -198,6 +200,11 @@ impl Browser {
         if self.work.is_some() {
             let notice = match self.stage {
                 #[cfg(feature = "devtools")]
+                Stage::Book(_) if self.package().is_some() => a.label(
+                    "正在离线核对时间线、分片和字幕，可取消。",
+                    "Checking timeline, segments and captions offline. You can cancel.",
+                ),
+                #[cfg(feature = "devtools")]
                 Stage::Probing => a.label(
                     "正在核对文件大小和版本，未读取压缩包内容。",
                     "Checking file size and version without reading the archive body.",
@@ -255,6 +262,11 @@ impl Browser {
             _ => return body,
         };
         let Some(row) = book.row() else {
+            #[cfg(feature = "devtools")]
+            let body = body.when(self.package().is_some(), |b| b.child(note_l(
+                "可在断网状态下核对并播放整个离线包。仅将校验通过的音视频写入私有临时目录，停播后清理。不会跟随清单中的链接。",
+                "Verify and play the entire package offline. Only verified media is staged privately and cleared on stop. No playlist links are followed.",
+            )));
             return body
                 .child(archive_breadcrumbs(&book.page.prefix, en, t))
                 .when(book.page.len() == 0, |b| {

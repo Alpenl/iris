@@ -202,6 +202,10 @@ impl Remote {
         .ok_or(ReadError::Denied)
     }
 
+    pub(super) fn same_validator(&self, other: &Self) -> bool {
+        self.etag == other.etag
+    }
+
     pub(super) fn resume_binding(&self, id: &super::ResourceId) -> Option<[u8; 32]> {
         let url = self.scope.source();
         if id.profile == 0

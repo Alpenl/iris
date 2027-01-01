@@ -22,8 +22,8 @@ pub(super) fn append_verified(
 ) -> Result<(), ReadError> {
     if !valid_digest(expected)
         || !root.same_scope_as(member)
-        || !root.is_open_full()
-        || !member.is_open_full()
+        || !root.is_full_for(root.purpose())
+        || !member.is_full_for(root.purpose())
         || root.size() == 0
         || member.size() == 0
     {
@@ -37,7 +37,11 @@ pub(super) fn append_verified(
     let verify = || {
         check()?;
         root.check_revision()?;
-        member.check_revision()
+        member.check_revision()?;
+        if !root.is_full_for(root.purpose()) || !member.is_full_for(root.purpose()) {
+            return Err(ReadError::Denied);
+        }
+        Ok(())
     };
     verify()?;
     output

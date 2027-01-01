@@ -13,6 +13,8 @@ use std::{
     net::{Ipv4Addr, TcpListener},
 };
 
+mod offline;
+
 const MANIFEST: &[u8] = include_bytes!("fixtures/test.m3u8");
 const ONE: &[u8] = include_bytes!("fixtures/test-0.ts");
 const TWO: &[u8] = include_bytes!("fixtures/test-1.ts");
@@ -33,6 +35,10 @@ fn listener() -> TcpListener {
 }
 
 fn source(addr: SocketAddr, path: &str, size: usize, id: ResourceId) -> ReadSource {
+    tagged(addr, path, size, id, "\"approved\"")
+}
+
+fn tagged(addr: SocketAddr, path: &str, size: usize, id: ResourceId, etag: &str) -> ReadSource {
     ReadSource::from_http(
         id,
         HttpSelection {
@@ -40,7 +46,7 @@ fn source(addr: SocketAddr, path: &str, size: usize, id: ResourceId) -> ReadSour
             destination: HttpDestination::ConfirmedLocal(addr),
             url: &format!("http://{addr}/vod/{path}"),
             size: size as u64,
-            etag: "\"approved\"",
+            etag,
             auth: crate::resources::HttpAuth::Anonymous,
         },
     )
@@ -75,6 +81,9 @@ fn name(bytes: &[u8]) -> String {
 
 enum Reply<'a> {
     Exact,
+    Retain,
+    Refresh,
+    Variant,
     Whole,
     Withdraw(&'a dyn Fn()),
 }
@@ -118,11 +127,16 @@ fn serve<T: Send>(
             let size = bytes.len();
             let last = size - 1;
             assert!(request.starts_with(&format!("GET /vod/{leaf} HTTP/1.1\r\n")));
-            assert!(request.contains("\r\nIf-Match: \"approved\"\r\n"));
+            let etag = if matches!(reply, Reply::Refresh) {
+                "\"next\""
+            } else {
+                "\"approved\""
+            };
+            assert!(request.contains(&format!("\r\nIf-Match: {etag}\r\n")));
             assert!(request.contains(&format!("\r\nRange: bytes=0-{last}\r\n")));
             assert!(!request.to_ascii_lowercase().contains("authorization:"));
             let status = match reply {
-                Reply::Exact => {
+                Reply::Exact | Reply::Retain | Reply::Refresh | Reply::Variant => {
                     format!("206 Partial Content\r\nContent-Range: bytes 0-{last}/{size}")
                 }
                 Reply::Whole => "200 OK".to_owned(),
@@ -140,7 +154,15 @@ fn serve<T: Send>(
                     continue;
                 }
             };
-            let mut response = format!("HTTP/1.1 {status}\r\nETag: \"approved\"\r\nCache-Control: no-store\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+            let policy = match reply {
+                Reply::Retain | Reply::Refresh => "Cache-Control: private, max-age=10",
+                Reply::Variant => "Vary: Accept-Language",
+                _ => "Cache-Control: no-store",
+            };
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nETag: {etag}\r\n{policy}\r\nContent-Length: {size}\r\n\r\n"
+            )
+            .into_bytes();
             response.extend_from_slice(bytes);
             socket.write_all(&response).unwrap();
         }
@@ -530,12 +552,7 @@ fn bounded_live_hls_window_reads_once_stops_on_revocation_and_rejects_unbounded_
     let first = no_store(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID });
     let second = no_store(addr, &name(TWO), TWO.len(), ResourceId { object: 3, ..ID });
 
-    assert!(
-        playlist::parse(live_manifest.as_bytes())
-            .unwrap()
-            .live
-            .is_some()
-    );
+    assert!(playlist::parse(live_manifest.as_bytes()).unwrap().live);
     let plan = serve(
         &listener,
         &[("live.m3u8", live_manifest.as_bytes(), Reply::Exact)],

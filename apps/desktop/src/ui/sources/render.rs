@@ -716,6 +716,10 @@ fn session_auth_status_row(
 
 impl Panel {
     fn heading(&self, a: Appearance) -> &'static str {
+        #[cfg(feature = "devtools")]
+        if self.offline.is_some() {
+            return a.label("保存 HLS 离线包", "Save offline HLS package");
+        }
         if let Some(browser) = &self.archive {
             return browser.heading(a.english());
         }
@@ -881,6 +885,10 @@ impl Panel {
         let t = a.tokens();
         let lead_l = |zh, english| lead(a.label(zh, english), t);
         let hint_l = |zh, english| hint(a.label(zh, english), t);
+        #[cfg(feature = "devtools")]
+        if let Some(save) = &self.offline {
+            return save.contents(self, a, |path| canonical_address(path, None, t));
+        }
         if let Some(browser) = &self.archive {
             return browser.contents(|address| canonical_address(address, None, t), a);
         }
@@ -1255,6 +1263,8 @@ impl Panel {
                 };
                 return format!("{} {}", a.label("启用", "Enable"), offer.label);
             }
+            #[cfg(feature = "devtools")]
+            Action::Offline(command) => return command.label(self, a),
             Action::CycleAuthMode => return self.auth_mode.button_label(en),
             Action::Pair(command) => return command.label(en),
             Action::ToggleRelated(idx) => {
