@@ -407,6 +407,10 @@ fn fenced_code_and_empty_or_tabbed_tasks_never_pollute_title_or_excerpt() {
         title_and_excerpt("# 标题\n```sh\nrm -rf /\n```\n安全摘要"),
         ("标题".into(), "安全摘要".into())
     );
+    assert_eq!(
+        title_and_excerpt("# 标题\n标题\n后续正文"),
+        ("标题".into(), "后续正文".into())
+    );
     assert_eq!(title("- [x]\n- [ ]\t实际任务"), "实际任务");
     let custom_own = |t: &str| t.starts_with("#t=");
     assert_eq!(count("山谷 [[#t=1000   ]]", custom_own), 4);

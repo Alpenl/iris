@@ -116,7 +116,7 @@ pub(super) fn title_and_excerpt(md: &str) -> (String, String) {
         let head = inline::plain_cow(raw);
         if !head.is_empty() {
             let t = clip(&head);
-            let ex = excerpt_from(lines, &t, true);
+            let ex = excerpt_from(lines, &t, false);
             return (t, ex);
         }
     }
