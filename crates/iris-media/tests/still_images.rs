@@ -51,6 +51,111 @@ fn png(rgba: &[u8]) -> Vec<u8> {
     encode_png(2, 1, |e| e.set_color(png::ColorType::Rgba), rgba)
 }
 
+fn bitmap(w: i32, h: i32, depth: u16, dib: usize, palette: &[[u8; 4]], rows: &[u8]) -> Vec<u8> {
+    let start = 14 + dib + palette.len() * 4;
+    let mut data = vec![0; start];
+    data[..2].copy_from_slice(b"BM");
+    data[2..6].copy_from_slice(&((start + rows.len()) as u32).to_le_bytes());
+    data[10..14].copy_from_slice(&(start as u32).to_le_bytes());
+    data[14..18].copy_from_slice(&(dib as u32).to_le_bytes());
+    data[18..22].copy_from_slice(&w.to_le_bytes());
+    data[22..26].copy_from_slice(&h.to_le_bytes());
+    data[26..28].copy_from_slice(&1u16.to_le_bytes());
+    data[28..30].copy_from_slice(&depth.to_le_bytes());
+    data[46..50].copy_from_slice(&(palette.len() as u32).to_le_bytes());
+    if dib >= 108 {
+        data[70..74].copy_from_slice(&0x73524742u32.to_le_bytes());
+    }
+    data[14 + dib..].copy_from_slice(palette.as_flattened());
+    data.extend_from_slice(rows);
+    data
+}
+
+#[test]
+fn bitmap_rows_palette_and_alpha_agree_in_viewer_gallery_and_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("颜色.BmP");
+    let stop = iris_base::rt::CancelToken::new();
+    let palette = [[0, 0, 255, 0], [255, 0, 0, 19]];
+    let expected = [0, 0, 255, 255, 255, 0, 0, 255];
+    for bytes in [
+        bitmap(2, 1, 1, 40, &palette, &[0x40, 9, 9, 9]),
+        bitmap(2, 1, 4, 40, &palette, &[0x01, 9, 9, 9]),
+        bitmap(2, 1, 8, 40, &palette, &[0, 1, 9, 9]),
+        bitmap(2, 1, 16, 40, &[], &[0, 0x7c, 0x1f, 0]),
+        bitmap(2, 1, 24, 40, &[], &[0, 0, 255, 255, 0, 0, 9, 9]),
+        bitmap(2, 1, 32, 40, &[], &[0, 0, 255, 0, 255, 0, 0, 0]),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        let image = load(&path).unwrap();
+        assert!(image.state.still_image && !image.state.animated_image);
+        let stamp = image.still_revision.unwrap();
+        assert_eq!(pixels(image, (2, 1)), expected);
+        let tile = iris_media::thumbnail::load_indexed(&path, stamp, None, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tile.bgra, expected);
+        let original = iris_media::thumbnail::reference(&path, &stop).unwrap();
+        assert_eq!(original.bgra, expected);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    for (h, rows) in [
+        (2, [4, 5, 6, 0, 1, 2, 3, 127]),
+        (-2, [1, 2, 3, 127, 4, 5, 6, 0]),
+    ] {
+        let bytes = bitmap(1, h, 32, 40, &[], &rows);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            pixels(load(&path).unwrap(), (1, 2)),
+            [1, 2, 3, 127, 4, 5, 6, 0]
+        );
+    }
+}
+
+#[test]
+fn bitmap_v4_panorama_preserves_source_geometry_and_downsamples_to_the_display_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panorama.bmp");
+    let mut bytes = bitmap(17408, 272, 24, 108, &[], &[255, 0, 0].repeat(17408 * 272));
+    let length = bytes.len() as u32 - 122;
+    bytes[34..38].copy_from_slice(&length.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let image = load(&path).unwrap();
+    assert_eq!(image.full_size, Some((17408, 272)));
+    assert_eq!(
+        pixels(image, (8192, 128)),
+        [255, 0, 0, 255].repeat(8192 * 128)
+    );
+}
+
+#[test]
+fn bitmap_rejects_missing_rows_bad_palette_and_huge_dimensions_before_allocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid.bmp");
+    let stop = iris_base::rt::CancelToken::new();
+    let mut overlap = bitmap(1, 1, 24, 40, &[], &[0; 4]);
+    overlap[10..14].copy_from_slice(&14u32.to_le_bytes());
+    let mut compressed = bitmap(1, 1, 24, 40, &[], &[0; 4]);
+    compressed[30] = 1;
+    let mut linked_profile = bitmap(1, 1, 24, 124, &[], &[0; 4]);
+    linked_profile[70..74].copy_from_slice(&0x4c49_4e4bu32.to_le_bytes());
+    for (bytes, error) in [
+        (overlap, Error::Open),
+        (compressed, Error::ImageUnsupported),
+        (linked_profile, Error::ImageProfile),
+        (bitmap(3, 1, 24, 40, &[], &[0; 9]), Error::Open),
+        (bitmap(1, 1, 8, 40, &[[0; 4]], &[1, 0, 0, 0]), Error::Open),
+        (bitmap(65536, 1, 24, 40, &[], &[]), Error::ImageLimit),
+        (bitmap(1, i32::MIN, 24, 40, &[], &[]), Error::ImageLimit),
+        (bitmap(65535, 65535, 1, 40, &[], &[]), Error::ImageLimit),
+        (bitmap(8192, 8192, 1, 40, &[], &[]), Error::ImageLimit),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(load(&path).unwrap_err(), error);
+        assert!(matches!(iris_media::thumbnail::load(&path, None, &stop), Err(e) if e == error));
+    }
+}
+
 #[test]
 fn replaced_png_keeps_each_loads_unpremultiplied_alpha() {
     let dir = tempfile::tempdir().unwrap();

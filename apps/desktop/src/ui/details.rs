@@ -37,6 +37,11 @@ use std::{path::PathBuf, sync::Arc};
 const PROMPT: &str = "仅复制或导出上方快照，不含文件名和路径。";
 const READ_ONLY: &str = "当前模式仅可查看，复制和导出已停用。";
 
+enum PhotoSource {
+    Pending(PathBuf),
+    Decoded(Photo),
+}
+
 #[derive(Default)]
 pub(super) struct Details {
     owner: Option<LoadId>,
@@ -44,8 +49,7 @@ pub(super) struct Details {
     pub(super) embedded_sensor: Option<(u32, u32)>,
     full_size: Option<(u32, u32)>,
     source_color: Option<Arc<iris_media::SourceColor>>,
-    pending: Option<PathBuf>,
-    photo: Option<Photo>,
+    photo_source: Option<PhotoSource>,
     stats: stats::Received,
     media_stats: iris_media::PlaybackStats,
     show_stats: bool,
@@ -71,7 +75,14 @@ impl Details {
         self.clear();
         self.owner = Some(request.id());
         if mode == Mode::Normal && request.path().is_absolute() {
-            self.pending = Some(request.path().to_owned());
+            self.photo_source = Some(PhotoSource::Pending(request.path().to_owned()));
+        }
+    }
+
+    fn photo(&self) -> Option<&Photo> {
+        match self.photo_source.as_ref()? {
+            PhotoSource::Pending(_) => None,
+            PhotoSource::Decoded(photo) => Some(photo),
         }
     }
 
@@ -89,9 +100,9 @@ impl Details {
         self.captions =
             Captions::observed(&subtitles.tracks, subtitles.selected, subtitles.delay_ms);
         let frame = update.frame.as_ref();
-        if !update.state.still_image {
-            self.pending = None;
-            self.photo = None;
+        if !update.state.still_image || update.state.animated_image || update.state.animation_failed
+        {
+            self.photo_source = None;
         }
         // A clock-only update keeps the last frame. A new opaque frame has
         // no exposed dimensions and must not inherit an earlier bitmap's.
@@ -104,19 +115,21 @@ impl Details {
             } else {
                 None
             };
-            // A gallery cursor, filename or opaque video surface is never a
-            // grant. The decoder must supply the stamp of these exact pixels.
-            self.photo = self
-                .pending
-                .take()
-                .filter(|_| {
-                    update.state.still_image
-                        && self.embedded_sensor.is_none()
-                        && !update.state.animated_image
-                        && !update.state.animation_failed
-                        && self.pixels.is_some()
-                })
-                .and_then(|path| Photo::decoded(&path, update.still_revision?));
+            // Only the first still may bind the request. Rotations and flips
+            // deliver new pixels but cannot grant a different file or revive
+            // an original revoked by a successful move to the system trash.
+            let revision = update
+                .still_revision
+                .filter(|_| self.embedded_sensor.is_none() && self.pixels.is_some());
+            self.photo_source = match (self.photo_source.take(), revision) {
+                (Some(PhotoSource::Pending(path)), Some(stamp)) => {
+                    Photo::decoded(&path, stamp).map(PhotoSource::Decoded)
+                }
+                (Some(PhotoSource::Decoded(photo)), Some(stamp)) if photo.revision() == stamp => {
+                    Some(PhotoSource::Decoded(photo))
+                }
+                _ => None,
+            };
         }
     }
 }
@@ -732,6 +745,88 @@ mod tests {
     use iris_app::Player;
 
     #[test]
+    fn photo_transfer_after_rotation_keeps_the_original_only_for_the_same_file() {
+        use iris_base::fs_util::{FileStamp, new_file::NewFile};
+        use std::{fs, sync::mpsc, time::Duration};
+
+        // A 2×1 uncompressed BMP with two different pixels and row padding.
+        let mut bytes = vec![0; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[2] = 62;
+        bytes[10] = 54;
+        bytes[14] = 40;
+        bytes[18] = 2;
+        bytes[22] = 1;
+        bytes[26] = 1;
+        bytes[28] = 24;
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 0, 0]);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = root.join("photo.BMP");
+        fs::write(&path, &bytes).unwrap();
+        let mut model = Player::default();
+        let request = model.open(path.clone()).unwrap();
+        let mut details = Details::default();
+        details.authorize_photo(&request, Mode::Normal);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let playback = iris_media::Playback::start(request.id(), path.clone(), 0, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+        let receive = || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            playback.take().unwrap().unwrap()
+        };
+        let first = receive();
+        assert!(model.observe(first.id, first.state));
+        details.observe(&first);
+        assert!(details.photo().is_some());
+        let rotate = iris_app::Action::Video(iris_app::VideoAction::RotateClockwise);
+        playback.send(model.command(rotate).unwrap()).unwrap();
+        let mut rotated = receive();
+        playback.shutdown().unwrap();
+        assert!(model.observe(rotated.id, rotated.state));
+        details.observe(&rotated);
+        assert_eq!(details.pixels, Some((1, 2)));
+        let original = details.photo().expect("rotating lost the original");
+        let cancel = CancelToken::new();
+        let copy = root.join(original.save_name(false, 1));
+        original
+            .save_original(NewFile::selected(&copy).unwrap(), &cancel)
+            .unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let Some(Frame::Bgra {
+            width,
+            height,
+            bgra,
+        }) = &rotated.frame
+        else {
+            panic!("expected rotated bitmap");
+        };
+        let encoded =
+            crate::platform::photo_actions::png(original, *width, *height, bgra, &cancel).unwrap();
+        let png = image::load_from_memory(&encoded).unwrap().to_rgba8();
+        assert_eq!(png.dimensions(), (1, 2));
+        assert_eq!(png.as_raw(), &[3, 2, 1, 255, 6, 5, 4, 255]);
+        // A same-size copy is a different file. Neither a mismatched frame
+        // nor a delayed frame with the old stamp may reauthorize the source.
+        rotated.still_revision = FileStamp::read(&copy).unwrap();
+        details.observe(&rotated);
+        assert!(details.photo_source.is_none());
+        details.observe(&first);
+        assert!(details.photo_source.is_none());
+        details.authorize_photo(&request, Mode::Safe);
+        details.observe(&first);
+        assert!(details.photo_source.is_none());
+        details.authorize_photo(&request, Mode::Normal);
+        details.observe(&first);
+        details.photo_source = None;
+        details.observe(&first);
+        assert!(details.photo_source.is_none());
+    }
+
+    #[test]
     fn an_open_request_grants_no_photo_action_before_matching_still_delivery() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("example.png");
@@ -740,18 +835,18 @@ mod tests {
         let mut details = Details::default();
         details.authorize_photo(&request, Mode::Normal);
         assert_eq!(details.owner, Some(request.id()));
-        assert_eq!(details.pending.as_deref(), Some(path.as_path()));
-        assert!(details.photo.is_none());
+        assert!(matches!(&details.photo_source, Some(PhotoSource::Pending(p)) if p == &path));
+        assert!(details.photo().is_none());
         let next = model.open(path).unwrap();
         details.authorize_photo(&next, Mode::Safe);
         assert_eq!(details.owner, Some(next.id()));
-        assert!(details.pending.is_none());
-        assert!(details.photo.is_none());
+        assert!(details.photo_source.is_none());
+        assert!(details.photo().is_none());
         #[cfg(feature = "devtools")]
         for mode in [Mode::Private, Mode::Probe] {
             details.authorize_photo(&next, mode);
-            assert!(details.pending.is_none());
-            assert!(details.photo.is_none());
+            assert!(details.photo_source.is_none());
+            assert!(details.photo().is_none());
         }
         details.clear();
         assert!(details.owner.is_none());

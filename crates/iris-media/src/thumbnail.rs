@@ -1,6 +1,6 @@
 //! Bounded local still previews. This module is a child of worker::still so
 //! it can share the native decoders and EXIF transform without exposing them.
-use super::{MAX_INPUT, Pixels, jpeg, png, webp};
+use super::{MAX_INPUT, Pixels, bmp, jpeg, png, webp};
 use crate::{Error, Frame};
 use iris_base::{
     fs_util::{FileStamp, open_regular_file, read_file_bounded},
@@ -28,10 +28,14 @@ pub struct Thumbnail {
 
 type Decoder = fn(&[u8], &CancelToken) -> Result<Option<Pixels>, Error>;
 
-pub(super) fn supported_extension(ext: &OsStr) -> bool {
-    ["png", "jpg", "jpeg", "jpe", "jfif", "webp", "tif", "tiff"]
-        .iter()
-        .any(|kind| ext.eq_ignore_ascii_case(kind))
+/// Canonical suffix for a local still that can be decoded as its own image.
+/// Embedded previews and animation posters are never original stills.
+pub fn still_extension(ext: &OsStr) -> Option<&'static str> {
+    [
+        "png", "jpg", "jpeg", "jpe", "jfif", "webp", "tif", "tiff", "bmp",
+    ]
+    .into_iter()
+    .find(|kind| ext.eq_ignore_ascii_case(kind))
 }
 
 /// Use the same signatures for playback and thumbnails. Animated images
@@ -40,6 +44,7 @@ pub(super) fn decoder(header: &[u8]) -> Option<Decoder> {
     match header {
         [137, 80, 78, 71, 13, 10, 26, 10, ..] => Some(png),
         [255, 216, 255, ..] => Some(jpeg),
+        [b'B', b'M', ..] => Some(bmp::decode),
         [
             b'R',
             b'I',
@@ -190,7 +195,8 @@ fn read(
     if super::is_unsupported_image_extension(path) {
         return Err(Error::ImageUnsupported);
     }
-    if !(path.extension().is_some_and(supported_extension) || (reduce && super::dng::accepts(path)))
+    if !(path.extension().and_then(still_extension).is_some()
+        || (reduce && super::dng::accepts(path)))
     {
         return Err(Error::Open);
     }

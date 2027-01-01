@@ -51,10 +51,7 @@ impl Photo {
                 return None;
             }
         }
-        let suffix = path.extension()?;
-        let extension = ["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
-            .into_iter()
-            .find(|ext| suffix.eq_ignore_ascii_case(ext))?;
+        let extension = iris_media::thumbnail::still_extension(path.extension()?)?;
         Some(Self {
             path: path.to_owned(),
             revision,
@@ -71,7 +68,7 @@ impl Photo {
         &self.path
     }
 
-    pub(super) fn revision(&self) -> FileStamp {
+    pub(crate) fn revision(&self) -> FileStamp {
         self.revision
     }
 

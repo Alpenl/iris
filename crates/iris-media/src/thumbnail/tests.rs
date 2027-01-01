@@ -18,11 +18,16 @@ fn alpha_pair() -> Vec<u8> {
 
 #[test]
 fn shared_probe_preserves_media_fallback_but_a_gallery_request_cannot_play_a_movie() {
-    for ext in ["PNG", "jpg", "JPEG", "jpe", "JfIf", "WebP", "tif", "TIFF"] {
-        assert!(supported_extension(OsStr::new(ext)));
+    for ext in [
+        "PNG", "jpg", "JPEG", "jpe", "JfIf", "WebP", "tif", "TIFF", "BmP",
+    ] {
+        assert_eq!(
+            still_extension(OsStr::new(ext)).unwrap(),
+            ext.to_ascii_lowercase()
+        );
     }
-    for ext in ["mp4", "mjpeg", "png.old", ""] {
-        assert!(!supported_extension(OsStr::new(ext)));
+    for ext in ["mp4", "mjpeg", "png.old", "dng", "gif", "apng", ""] {
+        assert_eq!(still_extension(OsStr::new(ext)), None);
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("motion.jpg");

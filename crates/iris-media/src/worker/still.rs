@@ -17,6 +17,7 @@ use std::{
 mod animation;
 #[cfg(test)]
 pub(super) use animation::Patch;
+mod bmp;
 mod dng;
 mod icc;
 mod orientation;
@@ -26,8 +27,7 @@ mod tiff;
 
 // Recognized still formats whose bounded local decoder is intentionally not
 // shipped. Fail closed instead of falling through to unbounded libmpv.
-const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] =
-    &["jxl", "cr2", "nef", "arw", "avif", "heic", "heif", "bmp"];
+const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["jxl", "cr2", "nef", "arw", "avif", "heic", "heif"];
 
 pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -280,12 +280,11 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     let is_unsupported_ext = is_unsupported_image_extension(path);
     if !staged
         && !is_dng
-        && !is_tiff
         && !is_unsupported_ext
         && let Some(ext) = path.extension()
-        && !["png", "apng", "gif", "jpg", "jpeg", "jpe", "jfif", "webp"]
-            .iter()
-            .any(|kind| ext.eq_ignore_ascii_case(kind))
+        && thumbnail::still_extension(ext).is_none()
+        && !ext.eq_ignore_ascii_case("apng")
+        && !ext.eq_ignore_ascii_case("gif")
     {
         return Ok(None);
     }
@@ -299,6 +298,13 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
         .map_err(|_| Error::Open)?;
     let header = &header[..count];
     if is_unsupported_ext || is_jxl_signature(header) {
+        return Err(Error::ImageUnsupported);
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bmp"))
+        && !header.starts_with(b"BM")
+    {
         return Err(Error::ImageUnsupported);
     }
     if is_dng || is_tiff {

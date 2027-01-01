@@ -84,7 +84,7 @@ async fn save_selected(
 
 impl Desktop {
     pub(in crate::ui) fn current_photo(&self) -> Option<&Photo> {
-        self.details.photo.as_ref().filter(|_| {
+        self.details.photo().filter(|_| {
             self.mode == Mode::Normal
                 && self.details_available()
                 && self.player.state().still_image
@@ -358,7 +358,7 @@ impl Desktop {
                     // immediately revoke the original, even if the user closed
                     // the dialog while the system was finishing its move.
                     view.detail_action(Action::Close, &token, window, cx);
-                    view.details.photo = None;
+                    view.details.photo_source = None;
                     view.message = Some("已移至系统回收站，窗口中仅保留预览。");
                     cx.notify();
                     return;
