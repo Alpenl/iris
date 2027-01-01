@@ -264,14 +264,14 @@ impl Pending {
         self,
         client: &mut Client,
         now: Instant,
-        commit: impl FnOnce(&[Id]) -> bool,
+        commit: impl FnOnce(&sync::Receipt) -> bool,
     ) -> Result<(), PreviewError> {
         let mut origin = self.remote;
         let response = self.answer.map(|answer| {
             let receipt = answer.recv().unwrap().unwrap();
             origin.local.device = receipt.device;
             origin.space = receipt.space;
-            receipt.ids
+            Ok(receipt.accepted)
         });
         self.delivery.acknowledge(
             &mut client.account,
@@ -376,7 +376,10 @@ fn two_clients_hold_late_login_and_sync_replies_across_account_switches() {
             Err(PreviewError::Stale)
         );
         assert_eq!(right.account.pending_count(now), Some(1));
-        own.finish(&mut left, now, |ids| ids == [id(41)]).unwrap();
+        own.finish(&mut left, now, |receipt| {
+            receipt.revision == id(5) && receipt.changes == [id(41)]
+        })
+        .unwrap();
         assert_eq!(left.account.pending_count(now), Some(0));
         left.sign_out(service);
         left.perform(service, GOOGLE, now).unwrap();

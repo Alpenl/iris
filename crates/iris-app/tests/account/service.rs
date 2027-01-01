@@ -70,7 +70,7 @@ pub struct Server {
 pub struct Receipt {
     pub device: Id,
     pub space: Space,
-    pub ids: Vec<Id>,
+    pub accepted: sync::Receipt,
 }
 
 impl Server {
@@ -188,10 +188,21 @@ impl Server {
             return Err(Error::WrongTarget);
         }
         self.report.deliveries.push((device, target, ids.clone()));
+        // The two clients start from revision 3. Each accepted write advances
+        // only its own space, including writes whose replies are still queued.
+        let writes = self
+            .report
+            .deliveries
+            .iter()
+            .filter(|(_, space, _)| *space == target)
+            .count();
         Ok(Receipt {
             device,
             space: target,
-            ids,
+            accepted: sync::Receipt {
+                revision: id(3 + writes as u64),
+                changes: ids,
+            },
         })
     }
 }
