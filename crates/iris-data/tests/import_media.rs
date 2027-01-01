@@ -326,6 +326,86 @@ fn changed_target_and_local_edits_are_never_overwritten_or_recreated() {
 }
 
 #[test]
+fn a_reviewed_playlist_copy_is_distinct_and_reuses_its_identity_after_restart() {
+    use iris_data::import::media::{QUEUE_LIST, preview_with_playlist_copy};
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (_, uri, _) = local(&old, &mut db);
+    let file = old.join("queue.json");
+    let original = queue(&uri);
+    fs::write(&file, &original).unwrap();
+    let review = |db: &Database<'_>| preview_with_playlist_copy(&old, db, Queue).unwrap();
+    let mut first = review(&db);
+    assert!(first.playlist_copy().is_none());
+    assert_eq!(first.confirm(&mut db), Ok(Outcome::Imported));
+    let id = PlaylistStore::catalog(&db).unwrap()[0].version.id;
+    let mut store = PlaylistStore::open(&db, id).unwrap().unwrap();
+    store
+        .edit(&mut db, |list| list.rename(list.version(), "Local".into()))
+        .unwrap();
+    let incoming = String::from_utf8(original)
+        .unwrap()
+        .replace("First", "Later");
+    fs::write(&file, &incoming).unwrap();
+    assert_eq!(
+        preview(&old, &db, Queue).unwrap().status(),
+        Status::Conflict
+    );
+    let mut stale = review(&db);
+    store
+        .edit(&mut db, |list| list.rename(list.version(), "Newer".into()))
+        .unwrap();
+    assert_eq!(stale.confirm(&mut db), Err(ImportError::TargetChanged));
+    let before = db.revision().unwrap();
+    review(&db).cancel();
+    assert_eq!(db.revision(), Ok(before));
+    let mut action = review(&db);
+    assert_eq!(action.status(), Status::Ready);
+    let copy = action.playlist_copy().unwrap();
+    assert_eq!(copy.current_rows, 2);
+    assert_eq!(copy.changed_positions, [1]);
+    assert!(copy.renamed);
+    assert!(copy.write_bytes > 0 && copy.name.starts_with(QUEUE_LIST));
+    let name = copy.name.clone();
+    assert_eq!(action.confirm(&mut db), Ok(Outcome::Imported));
+    assert_eq!(action.confirm(&mut db), Ok(Outcome::AlreadyMatches));
+    drop(db);
+
+    let mut db = Database::open_current(&profile).unwrap();
+    fs::write(&file, format!("\n{incoming}\n")).unwrap();
+    let mut again = review(&db);
+    assert_eq!(again.status(), Status::AlreadyMatches);
+    assert_eq!(again.playlist_copy().unwrap().write_bytes, 0);
+    assert_eq!(again.confirm(&mut db), Ok(Outcome::AlreadyMatches));
+    assert_eq!(db.revision(), Ok(before + 1));
+    let lists = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0].name, "Newer");
+    assert_eq!(lists[1].name, name);
+    let mut copy = PlaylistStore::open(&db, lists[1].version.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.list().rows().len(), 2);
+    assert_eq!(copy.list().rows()[0].track.title.as_deref(), Some("Later"));
+    assert_eq!(copy.list().rows()[1].track.title.as_deref(), Some("再看"));
+    assert_eq!(copy.checkpoint(), None);
+    copy.edit(&mut db, |list| {
+        list.rename(list.version(), "Personal copy".into())
+    })
+    .unwrap();
+    assert_eq!(review(&db).confirm(&mut db), Err(ImportError::Conflict));
+    assert_eq!(PlaylistStore::catalog(&db).unwrap().len(), 2);
+    copy.delete(&mut db).unwrap();
+    assert_eq!(review(&db).status(), Status::Conflict);
+    assert_eq!(PlaylistStore::catalog(&db).unwrap().len(), 1);
+    fs::write(&file, queue("https://example.invalid/clip")).unwrap();
+    let blocked = review(&db);
+    assert_eq!(blocked.status(), Status::Conflict);
+    assert!(blocked.playlist_copy().is_none());
+    assert_eq!(blocked.unmatched(), 2);
+}
+
+#[test]
 fn same_named_user_list_is_never_adopted() {
     let (_temp, old, profile) = setup();
     let mut db = Database::open(&profile).unwrap();

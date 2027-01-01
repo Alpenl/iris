@@ -18,7 +18,11 @@ use crate::{
     playlist::PlaylistStore,
     profile::next_session,
 };
-use iris_base::{bounded_json, fs_util::FileStamp, text::has_control_or_bidi};
+use iris_base::{
+    bounded_json,
+    fs_util::FileStamp,
+    text::{has_control_or_bidi, hex_encode},
+};
 use iris_core::{
     library::Location,
     playlist::{MAX_PLAYLIST_ROWS, PlaylistId, Track, valid_label},
@@ -157,6 +161,124 @@ struct Write {
 struct Plan {
     summary: Report,
     writes: Vec<Write>,
+    playlist_copy: Option<PlaylistCopy>,
+}
+
+/// Compare by occurrence and order. The generated name and counts can be
+/// shown without disclosing private titles, file paths or the local list name.
+#[derive(PartialEq, Eq)]
+pub struct PlaylistCopy {
+    pub name: String,
+    pub current_rows: usize,
+    pub renamed: bool,
+    /// One-based positions with different titles, media, order or presence.
+    pub changed_positions: Vec<usize>,
+    /// Encoded keys and values, excluding database and filesystem overhead.
+    pub write_bytes: u64,
+}
+
+impl Plan {
+    fn playlist(
+        &mut self,
+        db: &Database<'_>,
+        mut marker: String,
+        mut name: String,
+        tracks: Vec<Track>,
+        binding: &[u8],
+        offer_copy: bool,
+    ) -> Result<()> {
+        let collection = Collection::Queue;
+        if let Some(original) = db.get(collection, &marker)? {
+            // Never adopt a same-named list or recreate a removed one.
+            let Some(current) = PlaylistStore::open(db, PlaylistId(original.revision))? else {
+                return Ok(());
+            };
+            if original.value.len() != binding.len() {
+                return Err(DbError::Corrupt.into());
+            }
+            let rows = current.list().rows();
+            let renamed = current.list().name() != name;
+            let changed_positions: Vec<_> = (0..rows.len().max(tracks.len()))
+                .filter(|&i| rows.get(i).map(|row| &row.track) != tracks.get(i))
+                .map(|i| i + 1)
+                .collect();
+            if original.value == binding && !renamed && changed_positions.is_empty() {
+                self.summary.status = Status::AlreadyMatches;
+                return Ok(());
+            }
+            if !offer_copy || tracks.is_empty() {
+                return Ok(());
+            }
+            // A retry may see reformatted JSON or a renamed primary list.
+            // Only the selected occurrences, media revisions and titles
+            // identify this independent copy, never either file's timestamp.
+            let mut content = digest::Context::new(&SHA256);
+            content.update(binding);
+            for track in &tracks {
+                let title = track.title.as_deref().unwrap_or_default().as_bytes();
+                content.update(&(title.len() as u64).to_be_bytes());
+                content.update(title);
+            }
+            marker = format!("{marker}/{}", hex_encode(content.finish().as_ref()));
+            let prior = db.get(collection, &marker)?;
+            let id = match &prior {
+                Some(record) => record.revision,
+                None => db.revision()?.checked_add(1).ok_or(DbError::Limit)?,
+            };
+            name = format!("{name} ({id})");
+            self.playlist_copy = Some(PlaylistCopy {
+                name: name.clone(),
+                current_rows: rows.len(),
+                renamed,
+                changed_positions,
+                write_bytes: 0,
+            });
+            if let Some(record) = prior {
+                if record.value == binding
+                    && PlaylistStore::open(db, PlaylistId(id))?.is_some_and(|store| {
+                        store.list().name() == name
+                            && store
+                                .list()
+                                .rows()
+                                .iter()
+                                .map(|row| &row.track)
+                                .eq(tracks.iter())
+                    })
+                {
+                    self.summary.status = Status::AlreadyMatches;
+                }
+                return Ok(());
+            }
+        }
+        if tracks.is_empty() {
+            self.summary.status = Status::AlreadyMatches;
+            return Ok(());
+        }
+        if PlaylistStore::catalog(db)?
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(&name))
+        {
+            return Ok(());
+        }
+        let (key, value) = PlaylistStore::prepare_create(db, name, tracks)?;
+        if let Some(copy) = &mut self.playlist_copy {
+            copy.write_bytes = (key.len() + value.len() + marker.len() + binding.len()) as u64;
+        }
+        self.writes.push(Write {
+            collection,
+            key,
+            expected: None,
+            value,
+        });
+        self.writes.push(Write {
+            collection,
+            key: marker,
+            expected: None,
+            value: binding.to_vec(),
+        });
+        self.summary.status = Status::Ready;
+        Ok(())
+    }
 }
 
 fn index_wanted_uris<'a>(
@@ -209,15 +331,15 @@ pub(super) fn library(db: &Database<'_>) -> Result<LibraryIndex> {
     })
 }
 
-fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
+fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8], offer_copy: bool) -> Result<Plan> {
     let library = library(db)?;
-    let (collection, marker, list_name) = match selection {
+    let (marker, list_name) = match selection {
         Selection::Annotations => return metadata::annotations(db, &library, bytes),
         Selection::FolderSkips => return metadata::skips(db, &library, bytes),
         Selection::Progress => return metadata::progress(db, &library, bytes),
-        Selection::Favorites => (Collection::Library, "legacy/favorites", None),
-        Selection::Queue => (Collection::Queue, "legacy/queue", Some(QUEUE_LIST)),
-        Selection::Recent => (Collection::Queue, "legacy/recent", Some(RECENT_LIST)),
+        Selection::Favorites => ("legacy/favorites", None),
+        Selection::Queue => ("legacy/queue", Some(QUEUE_LIST)),
+        Selection::Recent => ("legacy/recent", Some(RECENT_LIST)),
     };
     let rows = rows(selection, bytes)?;
     let wanted: HashSet<_> = rows.iter().map(|row| row.uri.as_str()).collect();
@@ -250,53 +372,41 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     let mut plan = Plan {
         summary,
         writes: Vec::new(),
+        playlist_copy: None,
     };
     if !plan.summary.unmatched.is_empty() {
         return Ok(plan);
     }
     let binding = bind.finish();
+    if let Some(name) = list_name {
+        plan.playlist(
+            db,
+            marker.into(),
+            name.into(),
+            tracks,
+            binding.as_ref(),
+            offer_copy,
+        )?;
+        return Ok(plan);
+    }
+    let collection = Collection::Library;
     if let Some(record) = db.get(collection, marker)? {
-        let unchanged = record.value == binding.as_ref()
-            && if let Some(name) = list_name {
-                PlaylistStore::open(db, PlaylistId(record.revision))?.is_some_and(|s| {
-                    s.list().name() == name
-                        && s.list().rows().iter().map(|r| &r.track).eq(tracks.iter())
-                })
-            } else {
-                all_fav
-            };
-        if unchanged {
+        if record.value == binding.as_ref() && all_fav {
             plan.summary.status = Status::AlreadyMatches;
         }
         return Ok(plan);
     }
-    if tracks.is_empty() || (list_name.is_none() && all_fav) {
+    if all_fav {
         plan.summary.status = Status::AlreadyMatches;
         return Ok(plan);
     }
-    if let Some(name) = list_name {
-        if PlaylistStore::catalog(db)?
-            .iter()
-            .any(|l| l.name.eq_ignore_ascii_case(name))
-        {
-            return Ok(plan);
-        }
-        let (key, value) = PlaylistStore::prepare_create(db, name.into(), tracks)?;
+    for (key, row) in library.favorite_changes(db, tracks.iter().map(|t| t.media))? {
         plan.writes.push(Write {
             collection,
             key,
-            expected: None,
-            value,
+            expected: Some(row.revision),
+            value: row.value,
         });
-    } else {
-        for (key, row) in library.favorite_changes(db, tracks.iter().map(|t| t.media))? {
-            plan.writes.push(Write {
-                collection,
-                key,
-                expected: Some(row.revision),
-                value: row.value,
-            });
-        }
     }
     plan.writes.push(Write {
         collection,
@@ -317,33 +427,54 @@ pub struct Preview {
     destination: FileStamp,
     revision: u64,
     summary: Report,
+    playlist_copy: Option<PlaylistCopy>,
 }
 
 fn read_report(
     source: &Path,
     db: &Database<'_>,
     selection: Selection,
-) -> Result<(u64, Snapshot, Report)> {
+    offer_copy: bool,
+) -> Result<(u64, Snapshot, Plan)> {
     let revision = db.revision()?;
     let snapshot = selection.read(source, db)?;
-    let summary = plan(db, selection, &snapshot.bytes)?.summary;
+    let plan = plan(db, selection, &snapshot.bytes, offer_copy)?;
     snapshot.verify()?;
     if db.revision()? != revision {
         return Err(TargetChanged);
     }
-    Ok((revision, snapshot, summary))
+    Ok((revision, snapshot, plan))
 }
 
 /// A read-only database is sufficient. A subsequent import requires a fresh
 /// preview in its own profile session, even if every item is now registered.
 pub fn inspect(source: &Path, db: &Database<'_>, selection: Selection) -> Result<Report> {
-    let (_, _, report) = read_report(source, db, selection)?;
-    Ok(report)
+    let (_, _, plan) = read_report(source, db, selection, false)?;
+    Ok(plan.summary)
 }
 
 pub fn preview(source: &Path, db: &Database<'_>, selection: Selection) -> Result<Preview> {
+    review(source, db, selection, false)
+}
+
+/// For an interactive review that can display the proposed separate list
+/// and ask for explicit confirmation. No other conflict can be converted.
+pub fn preview_with_playlist_copy(
+    source: &Path,
+    db: &Database<'_>,
+    selection: Selection,
+) -> Result<Preview> {
+    review(source, db, selection, true)
+}
+
+fn review(
+    source: &Path,
+    db: &Database<'_>,
+    selection: Selection,
+    offer_copy: bool,
+) -> Result<Preview> {
     let destination = db.writable_stamp()?;
-    let (revision, snapshot, summary) = read_report(source, db, selection)?;
+    let (revision, snapshot, plan) = read_report(source, db, selection, offer_copy)?;
     if db.writable_stamp()? != destination {
         return Err(TargetChanged);
     }
@@ -355,7 +486,8 @@ pub fn preview(source: &Path, db: &Database<'_>, selection: Selection) -> Result
         session: db.session_id(),
         destination,
         revision,
-        summary,
+        summary: plan.summary,
+        playlist_copy: plan.playlist_copy,
     })
 }
 
@@ -384,6 +516,9 @@ impl Preview {
     pub fn report(&self) -> &Report {
         &self.summary
     }
+    pub fn playlist_copy(&self) -> Option<&PlaylistCopy> {
+        self.playlist_copy.as_ref()
+    }
     pub fn duplicates(&self) -> usize {
         self.summary.duplicates
     }
@@ -395,6 +530,9 @@ impl Preview {
         match result {
             Ok(_) => {
                 self.summary.status = Status::AlreadyMatches;
+                if let Some(copy) = &mut self.playlist_copy {
+                    copy.write_bytes = 0;
+                }
                 self.destination = db.writable_stamp()?;
                 self.revision = db.revision()?;
             }
@@ -420,9 +558,17 @@ impl Preview {
         {
             return Err(SourceChanged);
         }
-        let plan = plan(db, self.selection, &snapshot.bytes)?;
+        let plan = plan(
+            db,
+            self.selection,
+            &snapshot.bytes,
+            self.playlist_copy.is_some(),
+        )?;
         snapshot.verify()?;
-        if plan.summary != self.summary || self.destination != db.writable_stamp()? {
+        if plan.summary != self.summary
+            || self.playlist_copy != plan.playlist_copy
+            || self.destination != db.writable_stamp()?
+        {
             return Err(TargetChanged);
         }
         match self.status() {

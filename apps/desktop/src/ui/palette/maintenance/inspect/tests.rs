@@ -149,7 +149,7 @@ fn long_lists_bound_the_visible_positions_and_explain_how_to_inspect_the_rest() 
         offline: 0,
         duplicates: 0,
     };
-    let text = media_summary(&report, false);
+    let text = media_summary(&report, Selection::Favorites, None, false);
     assert!(text.contains("未匹配 21 项"));
     assert!(text.contains("\n20 · 未登记"));
     assert!(!text.contains("\n21 · 未登记"));
@@ -269,7 +269,56 @@ fn indexed_progress_and_recent_items_need_a_fresh_confirmation_and_never_launch_
     assert_eq!(db.revision(), Ok(revision + 2));
     assert!(db.recent().unwrap().is_empty());
     assert_eq!(fs::read_to_string(progress).unwrap(), record);
-    assert_eq!(fs::read_to_string(recent).unwrap(), last);
+    assert_eq!(fs::read_to_string(&recent).unwrap(), last);
+
+    // Local edits and a changed legacy title must both survive a reimport.
+    use iris_data::playlist::PlaylistStore;
+    let first_id = PlaylistStore::catalog(&db).unwrap()[0].version.id;
+    let mut first = PlaylistStore::open(&db, first_id).unwrap().unwrap();
+    first
+        .edit(&mut db, |list| {
+            list.rename(list.version(), "private version".into())
+        })
+        .unwrap();
+    let other = format!("{key}\t{}\n", hex_encode(b"private new title"));
+    fs::write(&recent, &other).unwrap();
+    let before = db.revision().unwrap();
+    let (summary, cancel) = review(&db, Topic::Recent);
+    assert!(
+        summary.contains("1 个位置有差异") && !summary.contains("private"),
+        "{summary}"
+    );
+    assert_eq!(cancel.unwrap().label().0, "另存独立列表");
+    assert!(summary.contains("当前列表已改名") && summary.contains("差异位置 1"));
+    assert_eq!(db.revision(), Ok(before));
+    let (summary, action) =
+        read(&db, owner, &old, Topic::Recent, &CancelToken::new(), true).unwrap();
+    assert!(summary.contains("1 differing position") && !summary.contains("private"));
+    let action = action.unwrap();
+    assert_eq!(action.label().1, "Import as separate playlist");
+    fs::write(&recent, &last).unwrap();
+    assert_eq!(action.commit(owner, &mut db), Err(Issue::Changed));
+    fs::write(&recent, &other).unwrap();
+    review(&db, Topic::Recent)
+        .1
+        .unwrap()
+        .commit(owner, &mut db)
+        .unwrap();
+    assert!(review(&db, Topic::Recent).1.is_none());
+    assert_eq!(db.revision(), Ok(before + 1));
+    let catalog = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(catalog.len(), 2);
+    let titles = catalog
+        .iter()
+        .map(|row| {
+            let current = PlaylistStore::open(&db, row.version.id).unwrap().unwrap();
+            current.list().rows()[0].track.title.clone().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["private title", "private new title"]);
+    assert_eq!(catalog[0].name, "private version");
+    assert!(db.recent().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&recent).unwrap(), other);
 }
 
 #[test]

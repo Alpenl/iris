@@ -110,7 +110,12 @@ fn conclusion(status: Status, unmatched: bool, en: bool) -> &'static str {
     }
 }
 
-fn media_summary(report: &Report, en: bool) -> String {
+fn media_summary(
+    report: &Report,
+    selection: Selection,
+    copy: Option<&media::PlaylistCopy>,
+    en: bool,
+) -> String {
     const SHOWN: usize = 20;
     let pick = |zh, eng| if en { eng } else { zh };
     let missing = report.unmatched.len();
@@ -174,6 +179,78 @@ fn media_summary(report: &Report, en: bool) -> String {
             text.push_str(pick(zh, eng));
         }
     }
+    if let Some(copy) = copy {
+        let media::PlaylistCopy {
+            name,
+            current_rows,
+            renamed,
+            changed_positions,
+            write_bytes,
+        } = copy;
+        if report.status == Status::Conflict {
+            text.push_str(pick(
+                "\n\n独立列表已更改、移除或重名。不会再次创建。",
+                "\n\nThe separate playlist has changed, was removed or has a name conflict. No new copy will be created.",
+            ));
+        } else {
+            let changed = changed_positions.len();
+            if en {
+                let suffix = if changed == 1 { "" } else { "s" };
+                let _ = write!(
+                    text,
+                    "\n\nItems in current list · {current_rows} · {changed} differing position{suffix}"
+                );
+            } else {
+                let _ = write!(
+                    text,
+                    "\n\n当前列表共 {current_rows} 项，{changed} 个位置有差异。"
+                );
+            }
+            if *renamed {
+                text.push_str(pick(
+                    "\n当前列表已改名。",
+                    "\nThe current list was renamed.",
+                ));
+            }
+            if changed > 0 {
+                text.push_str(pick("\n差异位置", "\nPositions"));
+                for i in changed_positions.iter().take(SHOWN) {
+                    let _ = write!(text, " {i}");
+                }
+                if changed > SHOWN {
+                    text.push('…');
+                }
+            }
+            if en {
+                let _ = write!(
+                    text,
+                    "\nSeparate playlist · {name}\nData to add · {write_bytes} bytes. Existing lists and playback stay unchanged."
+                );
+            } else {
+                let _ = write!(
+                    text,
+                    "\n独立列表「{name}」，将增加 {write_bytes} 字节的记录。已有列表和当前播放不变。"
+                );
+            }
+        }
+    } else if report.status != Status::Conflict && report.items > 0 {
+        let name = match selection {
+            Selection::Queue => media::QUEUE_LIST,
+            Selection::Recent => media::RECENT_LIST,
+            _ => return text,
+        };
+        if en {
+            let _ = write!(
+                text,
+                "\n\nSeparate playlist · {name}\nPlayback and recent history stay unchanged."
+            );
+        } else {
+            let _ = write!(
+                text,
+                "\n\n独立播放列表「{name}」。当前播放和最近打开记录不变。"
+            );
+        }
+    }
     text
 }
 
@@ -188,6 +265,9 @@ pub(in crate::ui::palette) enum Operation {
 impl Operation {
     pub(super) fn label(&self) -> (&'static str, &'static str) {
         match self {
+            Self::Media(plan) if plan.playlist_copy().is_some() => {
+                ("另存独立列表", "Import as separate playlist")
+            }
             Self::Note(plan) if plan.copy_of().is_some() => ("另存独立副本", "Import as copy"),
             Self::Archive(_) => ("确认备份", "Confirm backup"),
             Self::RepairWorks(_) => ("补回缺失原件", "Recover originals"),
@@ -406,34 +486,18 @@ pub(super) fn read(
                 Topic::Recent => Selection::Recent,
                 _ => Selection::FolderSkips,
             };
-            let (mut summary, action) = if db.is_read_only() {
-                (media_summary(&media::inspect(&folder, db, sel)?, en), None)
+            if db.is_read_only() {
+                (
+                    media_summary(&media::inspect(&folder, db, sel)?, sel, None, en),
+                    None,
+                )
             } else {
-                let plan = media::preview(&folder, db, sel)?;
-                let text = media_summary(plan.report(), en);
+                let plan = media::preview_with_playlist_copy(&folder, db, sel)?;
+                let text = media_summary(plan.report(), sel, plan.playlist_copy(), en);
                 let action =
                     (plan.status() == Status::Ready).then(|| Operation::Media(Box::new(plan)));
                 (text, action)
-            };
-            if matches!(sel, Selection::Queue | Selection::Recent) {
-                let name = if sel == Selection::Queue {
-                    media::QUEUE_LIST
-                } else {
-                    media::RECENT_LIST
-                };
-                if en {
-                    let _ = write!(
-                        summary,
-                        "\n\nSeparate playlist · {name}\nPlayback and recent history stay unchanged."
-                    );
-                } else {
-                    let _ = write!(
-                        summary,
-                        "\n\n独立播放列表「{name}」。当前播放和最近打开记录不变。"
-                    );
-                }
             }
-            (summary, action)
         }
         Topic::Recovery | Topic::Import | Topic::Backup | Topic::Location => {
             return Err(Issue::Folder);

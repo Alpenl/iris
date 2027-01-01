@@ -126,6 +126,7 @@ impl Plan {
         Self {
             summary,
             writes: vec![],
+            playlist_copy: None,
         }
     }
 

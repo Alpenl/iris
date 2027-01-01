@@ -208,6 +208,11 @@ impl Desktop {
                 } else if topic == Topic::Note {
                     view.refresh_note_history(cx);
                     view.appearance.label("已导入。可在笔记历史中查看。", "Imported. Open note history to review it.")
+                } else if matches!(topic, Topic::Queue | Topic::Recent) {
+                    view.appearance.label(
+                        "已导入。可在图库的“保存的列表”中查看。当前播放和旧版原件不变。",
+                        "Imported. Open Gallery > Saved lists to review it. Playback and legacy originals are unchanged.",
+                    )
                 } else {
                     view.appearance.label("已导入当前资料。旧版原件未改动。", "Imported into this profile. Legacy originals are unchanged.")
                 };

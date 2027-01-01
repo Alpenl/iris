@@ -117,11 +117,11 @@ impl Topic {
         let (steps, commands) = match self {
             Self::Import => (
                 if en {
-                    "Choose an item here and select the old profile folder. For a note, select its .md file in the old notes folder. Review before confirming. Esc cancels. Recent items and the queue become separate playlists. If a note conflicts, review an independent copy. For unmatched local media, use Gallery > Add folder and preview again.\n\n\
+                    "Choose an item here and select the old profile folder. For a note, select its .md file in the old notes folder. Review before confirming. Esc cancels. Recent items and the queue become separate playlists in Gallery > Saved lists. For a changed note or list, review the proposed independent copy. For unmatched local media, use Gallery > Add folder and preview again.\n\n\
                  For terminal use, quit Iris and run one example at a time. Replace PARENT with the folder containing iris-next and OLD with the old profile folder. Use separate, existing local folders and full paths. For a new profile only, start with iris --profile-dir \"PARENT\" --init-profile. To open the profile, run iris --profile-dir \"PARENT\".\n\n\
                  The note example imports the general note and verified frames. For a media note, replace notes with the original 64-character lowercase hexadecimal name without the extension. Accounts and permissions stay separate."
                 } else {
-                    "在这里选一项，再选择旧资料目录。导入笔记请选择旧版 notes 目录内的一篇 .md 文件。核对预览后确认，按 Esc 取消。最近打开和队列各存为独立播放列表。笔记冲突时可以另存副本。若本地媒体未登记，请先到图库选择“添加目录”，再重新预览。\n\n\
+                    "在这里选一项，再选择旧资料目录。导入笔记请选择旧版 notes 目录内的一篇 .md 文件。核对预览后确认，按 Esc 取消。最近打开和队列各存为独立播放列表，可在图库的“保存的列表”中查看。笔记或列表有改动时，可核对差异后另存副本。若本地媒体未登记，请先到图库选择“添加目录”，再重新预览。\n\n\
                  如使用终端，请退出 Iris 后每次运行下面一条命令。把 PARENT 换成包含 iris-next 的父目录，OLD 换成旧资料目录。两处都要使用已存在、互相独立的本地绝对路径。只有新资料才先执行 iris --profile-dir \"PARENT\" --init-profile。用 iris --profile-dir \"PARENT\" 打开普通窗口。\n\n\
                  笔记示例导入通用笔记和校验通过的附件。导入媒体笔记时，将 notes 换成旧文件名中 64 位小写十六进制名称，不含扩展名。账号和授权不会迁入。"
                 },
