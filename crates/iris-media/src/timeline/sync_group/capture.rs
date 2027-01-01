@@ -92,7 +92,7 @@ impl<'a> Capture<'a> {
             return Sample::Outside;
         }
         let index = ((elapsed + self.step_ms / 2) / self.step_ms) as usize;
-        let Some(frame) = self.samples.chunks_exact(32).nth(index) else {
+        let Some(frame) = self.samples.as_chunks::<32>().0.get(index) else {
             return Sample::Outside;
         };
         let field = |at: usize| i16::from_le_bytes([frame[at], frame[at + 1]]);

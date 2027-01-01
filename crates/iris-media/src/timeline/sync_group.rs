@@ -42,7 +42,7 @@ fn inspect(frame: &Frame, back: bool) -> Option<Picture> {
         return None;
     }
     let mut dots = [(0, 0, 0); 3];
-    for (i, pixel) in bgra.chunks_exact(4).enumerate() {
+    for (i, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
         let joint = match pixel {
             [221..=255, 0..=31, 0..=31, _] => 0,
             [0..=31, 221..=255, 0..=31, _] => 1,
