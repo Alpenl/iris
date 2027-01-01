@@ -558,6 +558,7 @@ icons! {
     Sliders => "sliders",
     Bookmark => "bookmark",
     Link => "link",
+    MessageCircle => "message-circle",
     Menu => "menu",
 }
 
@@ -633,6 +634,7 @@ mod tests {
             ("sliders", Icon::Sliders),
             ("bookmark", Icon::Bookmark),
             ("link", Icon::Link),
+            ("message-circle", Icon::MessageCircle),
             ("puzzle", Icon::Puzzle),
             ("star", Icon::Star),
             ("star-fill", Icon::StarFill),
