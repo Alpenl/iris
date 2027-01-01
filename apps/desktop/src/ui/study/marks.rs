@@ -27,13 +27,18 @@ enum Edit {
 impl Edit {
     fn command(command: Command) -> Option<Self> {
         use Command::*;
+        let rates = [
+            ClearPhotoRating,
+            RatePhoto1,
+            RatePhoto2,
+            RatePhoto3,
+            RatePhoto4,
+            RatePhoto5,
+        ];
+        if let Some(n) = rates.into_iter().position(|c| c == command) {
+            return Some(Self::Rate(n as u8));
+        }
         Some(match command {
-            ClearPhotoRating => Self::Rate(0),
-            RatePhoto1 => Self::Rate(1),
-            RatePhoto2 => Self::Rate(2),
-            RatePhoto3 => Self::Rate(3),
-            RatePhoto4 => Self::Rate(4),
-            RatePhoto5 => Self::Rate(5),
             PhotoReject => Self::Reject,
             PhotoUndo => Self::Undo,
             PhotoRedo => Self::Redo,
@@ -98,12 +103,12 @@ impl Desktop {
     }
 
     pub(super) fn photo_marks_current(&self) -> bool {
-        self.mark_target().is_some_and(|(target, photo)| {
+        self.mark_target().is_some_and(|(t, p)| {
             self.study
                 .marks
                 .book
                 .as_ref()
-                .is_some_and(|book| book.matches(target, photo))
+                .is_some_and(|book| book.matches(t, p))
         })
     }
 
@@ -117,10 +122,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(edit) = Edit::command(command) else {
-            return false;
-        };
-        self.start_marks(edit, window, cx)
+        Edit::command(command).is_some_and(|edit| self.start_marks(edit, window, cx))
     }
 
     pub(in crate::ui) fn begin_photo_marks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,38 +231,39 @@ impl Desktop {
 }
 
 fn report(a: Appearance, edit: Edit, result: &Result<MarkSnapshot, DbError>) -> &'static str {
-    match result {
-        Ok(_) if edit == Edit::Read => a.label(
+    let (zh, en) = match (edit, result) {
+        (Edit::Read, Ok(_)) => (
             "标记只保存在本机资料中。",
             "Marks are stored in the local profile.",
         ),
-        Ok(_) if edit == Edit::Rate(0) => a.label(
+        (Edit::Rate(0), Ok(_)) => (
             "已清除评分，色标不变。",
             "Rating cleared. Color label kept.",
         ),
-        Ok(mark) if edit == Edit::Reject && mark.value().rejected() => a.label(
+        (Edit::Reject, Ok(m)) if m.value().rejected() => (
             "已标记淘汰。原图仍保留。",
             "Marked rejected. The original is unchanged.",
         ),
-        Ok(_) if edit == Edit::Reject => a.label("已取消淘汰标记。", "Rejection cleared."),
-        Ok(_) if edit == Edit::Undo => a.label("已撤销本次标记。", "Photo mark undone."),
-        Ok(_) if edit == Edit::Redo => a.label("已重做本次标记。", "Photo mark redone."),
-        Ok(_) => a.label("照片标记已保存。", "Photo mark saved."),
-        Err(DbError::Conflict) => a.label(
+        (Edit::Reject, Ok(_)) => ("已取消淘汰标记。", "Rejection cleared."),
+        (Edit::Undo, Ok(_)) => ("已撤销本次标记。", "Photo mark undone."),
+        (Edit::Redo, Ok(_)) => ("已重做本次标记。", "Photo mark redone."),
+        (_, Ok(_)) => ("照片标记已保存。", "Photo mark saved."),
+        (_, Err(DbError::Conflict)) => (
             "其他窗口已修改这项标记。请重新读取。",
             "Another window changed this mark. Reload first.",
         ),
-        Err(DbError::Invalid) if matches!(edit, Edit::Undo | Edit::Redo) => a.label(
+        (Edit::Undo | Edit::Redo, Err(DbError::Invalid)) => (
             "当前照片没有可恢复的操作。",
             "No change to undo or redo on this photo.",
         ),
-        Err(DbError::Stale) => a.label(
+        (_, Err(DbError::Stale)) => (
             "照片或资料已改变，请重新打开。",
             "The photo or profile changed. Reopen the photo.",
         ),
-        Err(_) => a.label(
+        (_, Err(_)) => (
             "未能确认标记，请重新读取后核对。",
             "The change could not be confirmed. Reload to check.",
         ),
-    }
+    };
+    a.label(zh, en)
 }

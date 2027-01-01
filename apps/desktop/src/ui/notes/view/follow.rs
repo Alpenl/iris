@@ -39,35 +39,19 @@ impl NotesView {
             .active()
             .map_or(NoteTarget::General, |t| t.target.clone());
         let u = f32::from(PointLink::UNIT);
-        match to {
-            Destination::Time { position_ms, media } => {
-                let media = media.map(str::to_owned);
-                self.locate(
-                    Spot::Time(Duration::from_millis(position_ms)),
-                    media,
-                    note,
-                    cx,
-                );
-            }
-            Destination::Point { x, y, media } => self.locate(
+        let (spot, media) = match to {
+            Destination::Time { position_ms, media } => (
+                Spot::Time(Duration::from_millis(position_ms)),
+                media.map(str::to_owned),
+            ),
+            Destination::Point { x, y, media } => (
                 Spot::Point(f32::from(x) / u, f32::from(y) / u),
                 Some(media.to_owned()),
-                note,
-                cx,
             ),
-            Destination::Picture(_) => self.set_split(true, cx),
-            Destination::Web(url) => cx.open_url(url),
-            Destination::Note(name) => self.open_named(name.trim().to_owned(), cx),
-        }
-    }
-
-    fn locate(
-        &mut self,
-        spot: Spot,
-        media: Option<String>,
-        note: NoteTarget,
-        cx: &mut Context<Self>,
-    ) {
+            Destination::Picture(_) => return self.set_split(true, cx),
+            Destination::Web(url) => return cx.open_url(url),
+            Destination::Note(name) => return self.open_named(name.trim().to_owned(), cx),
+        };
         self.opening = Some(self.run_db(
             cx,
             move |db| store::locate(db, media.as_deref(), &note),
@@ -110,25 +94,12 @@ impl NotesView {
         self.opening = Some(self.run_db(
             cx,
             |db| store::list(db, ""),
-            move |view, listing, cx| {
-                match listing {
-                    Ok(listing) => match listing
-                        .rows
-                        .iter()
-                        .find(|r| text::same_title(&r.title, &name))
-                    {
-                        Some(row) => view.open(row.key, cx),
-                        None => view.create_note(
-                            NoteTarget::General,
-                            format!("# {name}\n\n"),
-                            false,
-                            cx,
-                        ),
-                    },
-                    Err(_) => {
-                        view.warn_l("读不出笔记列表。", "Could not read the list of notes.", cx)
-                    }
-                }
+            move |v, listing, cx| match listing {
+                Ok(l) => match l.rows.iter().find(|r| text::same_title(&r.title, &name)) {
+                    Some(row) => v.open(row.key, cx),
+                    None => v.create_note(NoteTarget::General, format!("# {name}\n\n"), false, cx),
+                },
+                Err(_) => v.warn_l("读不出笔记列表。", "Could not read the list of notes.", cx),
             },
         ));
     }

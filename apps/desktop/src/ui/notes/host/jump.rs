@@ -13,12 +13,7 @@ impl Drop for CancelOnDrop {
 }
 
 enum Stage {
-    Checking {
-        ticket: u64,
-        inputs: u64,
-        showing: Option<LoadId>,
-        _cancel: CancelOnDrop,
-    },
+    Checking(u64, u64, Option<LoadId>, #[expect(dead_code)] CancelOnDrop),
     Opening(u64),
     Loading(LoadId),
 }
@@ -60,7 +55,9 @@ pub(super) fn landing(spot: Spot, duration: Option<Duration>, still: bool) -> La
                 Landing::Beyond
             }
         }
-        Spot::Point(x, y) if still => Landing::Mark(x, y),
+        Spot::Point(x, y) if still && x.is_finite() && y.is_finite() => {
+            Landing::Mark(x.clamp(0., 1.), y.clamp(0., 1.))
+        }
         Spot::Start | Spot::Time(_) | Spot::Point(..) => Landing::Stay,
     }
 }
@@ -80,12 +77,7 @@ impl Jump {
             place,
             spot,
             paused,
-            stage: Stage::Checking {
-                ticket: self.tickets,
-                inputs,
-                showing,
-                _cancel: CancelOnDrop(cancel.clone()),
-            },
+            stage: Stage::Checking(self.tickets, inputs, showing, CancelOnDrop(cancel.clone())),
         });
         (self.tickets, cancel)
     }
@@ -95,21 +87,17 @@ impl Jump {
     }
 
     pub fn checked(&mut self, ticket: u64, inputs: u64, showing: Option<LoadId>) -> bool {
-        match self.pending.as_ref().map(|j| &j.stage) {
-            Some(Stage::Checking {
-                ticket: t,
-                inputs: i,
-                showing: s,
-                ..
-            }) if *t == ticket => {
-                let live = *i == inputs && *s == showing;
-                if !live {
-                    self.pending = None;
-                }
-                live
-            }
-            _ => false,
+        let Some(Stage::Checking(t, i, s, _)) = self.pending.as_ref().map(|j| &j.stage) else {
+            return false;
+        };
+        if *t != ticket {
+            return false;
         }
+        let live = *i == inputs && *s == showing;
+        if !live {
+            self.pending = None;
+        }
+        live
     }
 
     pub fn opening(&mut self, inputs: u64) {
@@ -260,15 +248,20 @@ mod tests {
 
     #[test]
     fn a_moment_after_the_end_is_refused() {
-        assert_eq!(landing(Spot::Time(AT), Some(AT), false), Landing::Seek(AT));
-        assert_eq!(
-            landing(Spot::Time(AT), Some(Duration::from_secs(59)), false),
-            Landing::Beyond
-        );
-        assert_eq!(landing(Spot::Time(AT), None, false), Landing::Beyond);
-        assert_eq!(
-            landing(Spot::Point(0.2, 0.4), None, true),
-            Landing::Mark(0.2, 0.4)
-        );
+        for (spot, dur, still, want) in [
+            (Spot::Time(AT), Some(AT), false, Landing::Seek(AT)),
+            (
+                Spot::Time(AT),
+                Some(Duration::from_secs(59)),
+                false,
+                Landing::Beyond,
+            ),
+            (Spot::Time(AT), None, false, Landing::Beyond),
+            (Spot::Point(0.2, 0.4), None, true, Landing::Mark(0.2, 0.4)),
+            (Spot::Point(f32::NAN, 0.4), None, true, Landing::Stay),
+            (Spot::Point(-0.5, 1.5), None, true, Landing::Mark(0., 1.)),
+        ] {
+            assert_eq!(landing(spot, dur, still), want);
+        }
     }
 }

@@ -16,8 +16,10 @@ pub(super) fn omitted(issues: &[FrameIssue], english: bool) -> Option<String> {
     let damaged = issues.len() - missing;
     let names: Vec<_> = issues
         .iter()
-        .map(|i| match i {
-            FrameIssue::Missing(d) | FrameIssue::Damaged(d) => d.get(..8).unwrap_or(d),
+        .map(|(FrameIssue::Missing(d) | FrameIssue::Damaged(d))| {
+            d.char_indices()
+                .nth(8)
+                .map_or(d.as_str(), |(at, _)| &d[..at])
         })
         .collect();
     Some(if english {
@@ -58,53 +60,50 @@ impl NotesView {
             }
             let note = loop {
                 let state = this.update(cx, |v, cx| {
-                    let tab = v.tab(id)?;
-                    let (note, settled) =
-                        (tab.note, tab.progress.settled() && tab.frames.is_empty());
-                    if settled && tab.progress.dirty() && !tab.progress.failed {
+                    let (note, settled, dirty, failed, saved) = {
+                        let tab = v.tab(id)?;
+                        (
+                            tab.note,
+                            tab.progress.settled() && tab.frames.is_empty(),
+                            tab.progress.dirty(),
+                            tab.progress.failed,
+                            tab.saved_text.is_some(),
+                        )
+                    };
+                    if settled && dirty && !failed {
                         v.want(id, Job::Save, cx);
                         return Some((false, note, false));
                     }
-                    Some((
-                        settled,
-                        note,
-                        tab.saved_text.is_some() && !tab.progress.dirty(),
-                    ))
+                    Some((settled, note, saved && !dirty))
                 });
                 match state {
                     Ok(Some((true, note, true))) => break note,
-                    Ok(Some((true, _, false))) | Ok(None) | Err(_) => return,
                     Ok(Some((false, ..))) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
                     }
+                    _ => return,
                 }
             };
-            let done = ask(&profile, cx, move |db| {
-                store::export(db, note, path.clone())
-            })
-            .await;
+            let done = ask(&profile, cx, move |db| store::export(db, note, path.clone())).await;
             let _ = this.update(cx, |v, cx| match done {
                 Ok(issues) => match omitted(&issues, v.appearance.english()) {
                     Some(msg) => v.warn(msg, cx),
                     None => v.tell("已导出。", "Exported.", cx),
                 },
-                Err(DbError::Conflict) => v.warn_l(
-                    "已有同名文件，没有覆盖它。请换个名字再导出。",
-                    "A file with this name exists and was not replaced. Choose another name.",
-                    cx,
-                ),
-                Err(DbError::Invalid) => v.warn_l(
-                    "不能导出到这里，请选一个本机的文件夹。",
-                    "Notes cannot be exported here. Choose a folder on this computer.",
-                    cx,
-                ),
-                Err(_) => v.warn_l(
-                    "导出失败，请稍后再试。",
-                    "Export failed. Please try again later.",
-                    cx,
-                ),
+                Err(e) => {
+                    let (zh, en) = match e {
+                        DbError::Conflict => (
+                            "已有同名文件，没有覆盖它。请换个名字再导出。",
+                            "A file with this name exists and was not replaced. Choose another name.",
+                        ),
+                        DbError::Invalid => (
+                            "不能导出到这里，请选一个本机的文件夹。",
+                            "Notes cannot be exported here. Choose a folder on this computer.",
+                        ),
+                        _ => ("导出失败，请稍后再试。", "Export failed. Please try again later."),
+                    };
+                    v.warn_l(zh, en, cx);
+                }
             });
         })
         .detach();

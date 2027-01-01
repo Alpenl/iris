@@ -91,55 +91,44 @@ impl NotesView {
                 cx.notify();
             }));
         let weak = cx.weak_entity();
-        let preview = vcol()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                hrow()
-                    .flex_none()
-                    .h(strip_h(t))
-                    .pl(t.sp_3)
-                    .pr(t.sp_1)
-                    .gap(t.sp_1)
-                    .border_b_1()
-                    .border_color(t.line)
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(
-                        kit::ellipsis_text(format!(
-                            "{}{}",
-                            a.label("预览：", "Preview: "),
-                            self.title(tab)
-                        ))
-                        .flex_1(),
-                    )
-                    .child(self.icon(
-                        "notes-preview-close",
-                        Glyph::Close,
-                        ("关闭预览", "Close the preview"),
-                        window,
-                        cx,
-                        |v, _, cx| v.set_split(false, cx),
-                    )),
-            )
-            .child(
-                div()
-                    .id(("notes-preview", tab.id))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(t.sp_4)
-                    .py(t.sp_3)
-                    .child(self.pictures.page.render(
-                        &self.pictures.ready,
-                        t,
-                        a.english(),
-                        Rc::new(move |target, _, cx| {
-                            _ = weak.update(cx, |v, cx| v.follow(target, cx))
-                        }),
-                    )),
-            );
+        let close = self.icon(
+            "notes-preview-close",
+            Glyph::Close,
+            ("关闭预览", "Close the preview"),
+            window,
+            cx,
+            |v, _, cx| v.set_split(false, cx),
+        );
+        let head_title = format!("{}{}", a.label("预览：", "Preview: "), self.title(tab));
+        let head = hrow()
+            .flex_none()
+            .h(strip_h(t))
+            .pl(t.sp_3)
+            .pr(t.sp_1)
+            .gap(t.sp_1)
+            .border_b_1()
+            .border_color(t.line)
+            .text_size(t.text_sm)
+            .text_color(t.text_dim)
+            .child(kit::ellipsis_text(head_title).flex_1())
+            .child(close);
+        let open = Rc::new(move |target: &str, _: &mut Window, cx: &mut gpui::App| {
+            _ = weak.update(cx, |v, cx| v.follow(target, cx))
+        });
+        let page = self
+            .pictures
+            .page
+            .render(&self.pictures.ready, t, a.english(), open);
+        let preview = vcol().flex_1().min_w_0().min_h_0().child(head).child(
+            div()
+                .id(("notes-preview", tab.id))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(t.sp_4)
+                .py(t.sp_3)
+                .child(page),
+        );
         body.on_drag_move::<Divider>(cx.listener(|view, e: &DragMoveEvent<Divider>, _, cx| {
             let (at, b) = (e.event.position, e.bounds);
             view.ratio = ratio(if view.docked {

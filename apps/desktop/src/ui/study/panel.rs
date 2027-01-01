@@ -55,71 +55,50 @@ enum Place {
 }
 
 impl Button {
-    fn id(self) -> &'static str {
+    fn meta(self, mode: Mode) -> (&'static str, &'static str, Place) {
+        use {
+            Place::*,
+            transcript::Control::{Earlier, Later},
+        };
         match self {
-            Close => "study-close",
-            Keep => "study-keep",
-            Discard => "study-discard",
-            Reload => "study-reload",
-            Previous => "study-previous",
-            Next => "study-next",
-            New => "study-new",
-            Record => "study-record",
-            Save => "study-save",
-            Review => "study-review",
-            Confirm => "study-confirm",
-            Reject => "study-reject",
-            Subtitle => "study-subtitle",
-            Transcript(action) => action.strings().0,
-            Transcribe(action) => action.strings().0,
-            Frame => "study-frame",
-            Analyze => "study-analyze",
-            Play => "study-play",
-            Restore => "study-restore",
-            Unbind => "study-unbind",
-        }
-    }
-
-    fn label(self, mode: Mode) -> &'static str {
-        match self {
-            Close => "关闭",
-            Keep => "继续编辑",
-            Discard => "放弃未提交文字并关闭",
-            Reload => "重新读取",
-            Previous => "上一份",
-            Next => "下一份",
-            New if mode == Mode::Minutes => "新建通用笔记",
-            New => "新建媒体草稿",
-            Record => "把这段文字记入草稿",
-            Save => "保存作品",
-            Review if mode == Mode::Minutes => "核对纪要和目标",
-            Review => "把最近的高能点记入笔记",
-            Confirm => "确认追加一次",
-            Reject => "取消追加",
-            Subtitle => "摘录当前字幕",
-            Transcript(action) => action.strings().1,
-            Transcribe(action) => action.strings().1,
-            Frame => "插入暂停帧",
-            Analyze => "分析当前位置起 15 秒响度",
-            Play if mode == Mode::Highlight(Command::NextHighlight) => "跳到下一个高能点",
-            Play => "开始或停止连播",
-            Restore => "确认恢复旧快捷键",
-            Unbind => "撤销快捷键恢复",
+            Close => ("study-close", "关闭", Header),
+            Reload => ("study-reload", "重新读取", Header),
+            Keep => ("study-keep", "继续编辑", Answer),
+            Discard => ("study-discard", "放弃未提交文字并关闭", Main),
+            Previous => ("study-previous", "上一份", Target),
+            Next => ("study-next", "下一份", Target),
+            New if mode == Mode::Minutes => ("study-new", "新建通用笔记", Answer),
+            New => ("study-new", "新建媒体草稿", Answer),
+            Record => ("study-record", "把这段文字记入草稿", Main),
+            Save => ("study-save", "保存作品", Answer),
+            Review if mode == Mode::Minutes => ("study-review", "核对纪要和目标", Main),
+            Review => ("study-review", "把最近的高能点记入笔记", Main),
+            Confirm => ("study-confirm", "确认追加一次", Main),
+            Reject => ("study-reject", "取消追加", Answer),
+            Subtitle => ("study-subtitle", "摘录当前字幕", Insert),
+            Frame => ("study-frame", "插入暂停帧", Insert),
+            Transcript(a) => {
+                let (id, lbl) = a.strings();
+                let p = if matches!(a, Earlier | Later) {
+                    Line
+                } else {
+                    Cue
+                };
+                (id, lbl, p)
+            }
+            Transcribe(a) => (a.strings().0, a.strings().1, Task),
+            Analyze => ("study-analyze", "分析当前位置起 15 秒响度", Task),
+            Play if mode == Mode::Highlight(Command::NextHighlight) => {
+                ("study-play", "跳到下一个高能点", Main)
+            }
+            Play => ("study-play", "开始或停止连播", Main),
+            Restore => ("study-restore", "确认恢复旧快捷键", Task),
+            Unbind => ("study-unbind", "撤销快捷键恢复", Task),
         }
     }
 
     fn place(self) -> Place {
-        use transcript::Control::{Earlier, Later};
-        match self {
-            Previous | Next => Place::Target,
-            Subtitle | Frame => Place::Insert,
-            Transcript(Earlier | Later) => Place::Line,
-            Transcript(_) => Place::Cue,
-            Transcribe(_) | Analyze | Restore | Unbind => Place::Task,
-            New | Save | Keep | Reject => Place::Answer,
-            Record | Review | Play | Confirm | Discard => Place::Main,
-            Reload | Close => Place::Header,
-        }
+        self.meta(Mode::Editor).2
     }
 }
 
@@ -139,15 +118,15 @@ impl Controls {
         ))
     }
     fn first(&self, wanted: &[Button]) -> &FocusHandle {
-        let found = wanted
+        &wanted
             .iter()
-            .find_map(|b| self.0.iter().find(|(k, _)| k == b));
-        &found.unwrap_or(&self.0[0]).1
+            .find_map(|b| self.0.iter().find(|(k, _)| k == b))
+            .unwrap_or(&self.0[0])
+            .1
     }
     pub(super) fn has(&self, button: Button) -> bool {
         self.0.iter().any(|(k, _)| *k == button)
     }
-
     pub(super) fn focus_transcript(
         &self,
         action: transcript::Control,
@@ -160,11 +139,11 @@ impl Controls {
             Follow => Pin,
             _ => action,
         };
-        if let Some((_, focus)) = [next, action, Earlier]
+        if let Some((_, f)) = [next, action, Earlier]
             .into_iter()
             .find_map(|a| self.0.iter().find(|(b, _)| *b == Transcript(a)))
         {
-            window.focus(focus, cx);
+            window.focus(f, cx);
         }
     }
 }
@@ -181,24 +160,19 @@ impl Panel {
 
 impl Desktop {
     pub(super) fn mount_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.study.entry.clone() else {
+        let (Some(entry), Some(panel)) = (self.study.entry.clone(), self.study.panel.as_ref())
+        else {
             return;
         };
-        let Some(panel) = self.study.panel.as_ref() else {
-            return;
-        };
-        let mode = entry.mode;
-        let mut buttons = vec![Close];
-        let mut key = None;
+        let (mode, mut buttons, mut key) = (entry.mode, vec![Close], None);
+        let has = |cap| entry.auth.contains(cap);
         if panel.discard {
             buttons = vec![Keep, Discard];
         } else if panel.review.is_some() {
             buttons.extend([Reject, Confirm]);
         } else if panel.pending.is_none() {
             if let Mode::Highlight(cmd) = mode {
-                if entry.auth.contains(Capability::ReadMediaAudio)
-                    && entry.auth.contains(Capability::ReadState)
-                {
+                if has(Capability::ReadMediaAudio) && has(Capability::ReadState) {
                     buttons.push(Analyze);
                 }
                 if self.study_peaks(&entry, cx) {
@@ -209,19 +183,13 @@ impl Desktop {
                     }
                     match self.study_status(cmd, cx) {
                         Status::AwaitingConfirmation => {
+                            let content = self.shortcut_content();
                             key = self
                                 .study
                                 .bindings
-                                .review(
-                                    &self.keymap,
-                                    cmd,
-                                    self.shortcut_content(),
-                                    entry.auth.owner(),
-                                )
+                                .review(&self.keymap, cmd, content, entry.auth.owner())
                                 .ok();
-                            if key.is_some() {
-                                buttons.push(Restore)
-                            }
+                            buttons.extend(key.is_some().then_some(Restore));
                         }
                         Status::Restored => buttons.push(Unbind),
                         _ => {}
@@ -239,13 +207,8 @@ impl Desktop {
                         .map(Transcript),
                 );
                 if mode == Mode::Editor {
-                    buttons.extend(
-                        panel
-                            .transcription
-                            .controls(entry.auth.contains(Capability::TranscribeAudio))
-                            .into_iter()
-                            .map(Transcribe),
-                    );
+                    let ok = has(Capability::TranscribeAudio);
+                    buttons.extend(panel.transcription.controls(ok).into_iter().map(Transcribe));
                 }
                 buttons.push(Reload);
                 if let Some(catalog) = &panel.catalog {
@@ -254,17 +217,11 @@ impl Desktop {
                         buttons.extend([Previous, Next]);
                     }
                     if let Some(row) = panel.row() {
-                        if row.draft.is_some() {
-                            buttons.push(Save)
-                        }
+                        buttons.extend(row.draft.map(|_| Save));
                         if mode == Mode::Editor {
                             buttons.push(Record);
-                            if entry.auth.contains(Capability::ReadSubtitleCue) {
-                                buttons.push(Subtitle)
-                            }
-                            if entry.auth.contains(Capability::InsertVideoFrame) {
-                                buttons.push(Frame)
-                            }
+                            buttons.extend(has(Capability::ReadSubtitleCue).then_some(Subtitle));
+                            buttons.extend(has(Capability::InsertVideoFrame).then_some(Frame));
                         } else if mode == Mode::Minutes {
                             buttons.push(Review);
                         }
@@ -276,14 +233,12 @@ impl Desktop {
         let Some(panel) = self.study.panel.as_mut() else {
             return;
         };
-        panel.key = key;
-        panel.controls = controls;
+        (panel.key, panel.controls) = (key, controls);
         let focus = if panel.editable(mode) {
-            &panel.field.read(cx).focus
+            panel.field.read(cx).focus.clone()
         } else {
-            panel.controls.first(&[Keep, Reject, Close])
+            panel.controls.first(&[Keep, Reject, Close]).clone()
         };
-        let focus = focus.clone();
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -295,22 +250,22 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.study.marks.is_open() {
-            self.photo_marks_key(event, window, cx);
-            return;
+            return self.photo_marks_key(event, window, cx);
         }
-        let Some(panel) = self.study.panel.as_ref() else {
+        let (Some(panel), Some(entry)) = (self.study.panel.as_ref(), self.study.entry.as_ref())
+        else {
             return;
         };
-        let Some(entry) = self.study.entry.as_ref() else {
-            return;
-        };
-        let key = &event.keystroke;
-        let mods = key.modifiers;
+        let (key, mods, editable) = (
+            &event.keystroke,
+            event.keystroke.modifiers,
+            panel.editable(entry.mode),
+        );
         if !super::foreground(window)
             || mods.platform
             || mods.control
             || mods.alt
-            || (panel.editable(entry.mode) && panel.field.read(cx).draft.mark.is_some())
+            || (editable && panel.field.read(cx).draft.mark.is_some())
         {
             return;
         }
@@ -327,12 +282,8 @@ impl Desktop {
                 self.study_action(&controls, action, window, cx);
             }
             "tab" | "f6" => {
-                let mut all = controls
-                    .0
-                    .iter()
-                    .map(|(_, h)| h.clone())
-                    .collect::<Vec<_>>();
-                if panel.editable(entry.mode) {
+                let mut all: Vec<_> = controls.0.iter().map(|(_, h)| h.clone()).collect();
+                if editable {
                     let at = controls
                         .0
                         .iter()
@@ -340,10 +291,10 @@ impl Desktop {
                         .count();
                     all.insert(at, panel.field.read(cx).focus.clone());
                 }
-                let n = all.len();
-                if n == 0 {
+                if all.is_empty() {
                     return;
                 }
+                let n = all.len();
                 let next = all
                     .iter()
                     .position(|h| h.is_focused(window))
@@ -351,16 +302,14 @@ impl Desktop {
                 window.focus(&all[next], cx);
             }
             "enter"
-                if !event.is_held
-                    && panel.editable(entry.mode)
-                    && panel.field.read(cx).focus.is_focused(window) =>
+                if !event.is_held && editable && panel.field.read(cx).focus.is_focused(window) =>
             {
-                let action = if entry.mode == Mode::Editor {
+                let act = if entry.mode == Mode::Editor {
                     Record
                 } else {
                     Review
                 };
-                self.study_action(&controls, action, window, cx);
+                self.study_action(&controls, act, window, cx);
             }
             _ => return,
         }
@@ -372,31 +321,30 @@ impl Desktop {
         if self.study.marks.is_open() {
             return self.study.marks.render(cx);
         }
-        let entry = self.study.entry.as_ref()?;
-        let panel = self.study.panel.as_ref()?;
-        let mode = entry.mode;
-        let t = self.appearance.tokens();
+        let (entry, panel) = (self.study.entry.as_ref()?, self.study.panel.as_ref()?);
+        let (mode, t, live, row) = (
+            entry.mode,
+            self.appearance.tokens(),
+            self.study_live(cx),
+            panel.row(),
+        );
         let title = match mode {
             Mode::Editor => "学习笔记",
             Mode::Minutes => "追加到通用笔记",
             Mode::Highlight(_) => "高能片段",
         };
-        let live = self.study_live(cx);
-        let row = panel.row();
-        let (mut turns, mut insert, mut steps, mut cue, mut task, mut answers, mut top) =
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        for (action, focus) in &panel.controls.0 {
-            let action = *action;
+        let mut groups: [Vec<Stateful<Div>>; 7] = Default::default();
+        for &(action, ref focus) in &panel.controls.0 {
             if !live && action != Close {
                 continue;
             }
             let choices = panel.controls.clone();
-            let label = action.label(mode);
-            let base = command_button(action.id().to_owned(), label, focus, cx, move |v, w, cx| {
+            let (id, label, place) = action.meta(mode);
+            let base = command_button(id.to_owned(), label, focus, cx, move |v, w, cx| {
                 v.study_action(&choices, action, w, cx);
             });
             if action == Close {
-                top.push(style_icon_button(
+                groups[6].push(style_icon_button(
                     base,
                     Glyph::Close,
                     false,
@@ -406,51 +354,54 @@ impl Desktop {
                 ));
                 continue;
             }
-            use {ButtonSize::*, ButtonVariant::*};
-            let (group, variant, size) = match action.place() {
-                Place::Target => (&mut turns, Ghost, Xs),
-                Place::Line => (&mut steps, Ghost, Xs),
-                Place::Insert => (&mut insert, Secondary, Sm),
-                Place::Cue => (&mut cue, Secondary, Sm),
-                Place::Task => (&mut task, Secondary, Sm),
-                Place::Header => (&mut top, Ghost, Md),
-                Place::Answer if action == New && row.is_none() => (&mut answers, Primary, Md),
-                Place::Answer => (&mut answers, Secondary, Md),
-                Place::Main if action == Discard => (&mut answers, Danger, Md),
-                Place::Main => (&mut answers, Primary, Md),
+            use {ButtonSize::*, ButtonVariant::*, Place::*};
+            let (slot, variant, size) = match place {
+                Target => (0, Ghost, Xs),
+                Insert => (1, Secondary, Sm),
+                Line => (2, Ghost, Xs),
+                Cue => (3, Secondary, Sm),
+                Task => (4, Secondary, Sm),
+                Header => (6, Ghost, Md),
+                Answer if action == New && row.is_none() => (5, Primary, Md),
+                Answer => (5, Secondary, Md),
+                Main if action == Discard => (5, Danger, Md),
+                Main => (5, Primary, Md),
             };
-            group.push(
+            groups[slot].push(
                 style_button(base, ButtonStyle::new(variant, size), t)
                     .max_w_full()
                     .child(ellipsis_text(label)),
             );
         }
+        let [
+            mut turns,
+            mut insert,
+            mut steps,
+            mut cue,
+            mut task,
+            answers,
+            top,
+        ] = groups;
 
-        // Each section covers one subject. A line keeps neighbours apart.
         let mut sections: Vec<Div> = Vec::new();
         if !live {
             sections.push(section(t).child(quiet(DENIED, t).text_color(t.danger)));
         }
         if live && let Mode::Highlight(cmd) = mode {
-            let mut part = section(t);
-            let mut any = !task.is_empty();
+            let (mut part, mut any) = (section(t), !task.is_empty());
             if !self.study_peaks(entry, cx) {
                 any = true;
-                part = part.child(quiet(
-                    if panel.controls.has(Analyze) {
-                        "暂无高能数据。可在本地分析单音轨 16 位 PCM WAV。声音不会外发。"
-                    } else {
-                        "没有可用的热度或响度授权，保留普通进度条。"
-                    },
-                    t,
-                ));
+                let msg = if panel.controls.has(Analyze) {
+                    "暂无高能数据。可在本地分析单音轨 16 位 PCM WAV。声音不会外发。"
+                } else {
+                    "没有可用的热度或响度授权，保留普通进度条。"
+                };
+                part = part.child(quiet(msg, t));
             }
             if self.study_status(cmd, cx) == Status::Conflict {
                 any = true;
-                part = part.child(
-                    quiet("旧快捷键与现有操作冲突，请先在快捷键设置中处理。", t)
-                        .text_color(t.danger),
-                );
+                let msg = "旧快捷键与现有操作冲突，请先在快捷键设置中处理。";
+                part = part.child(quiet(msg, t).text_color(t.danger));
             } else if panel.key.is_some() {
                 any = true;
                 let keys = self.keymap.recorded(cmd, self.shortcut_content());
@@ -462,75 +413,47 @@ impl Desktop {
         }
         if live && let Some(catalog) = &panel.catalog {
             let total = catalog.rows.len();
-            if let Some(row) = catalog.row() {
-                let number = catalog.selected.unwrap_or_default() + 1;
-                let kind = if row.target.draft.is_some() {
+            if let Some(r) = catalog.row() {
+                let n = catalog.selected.unwrap_or_default() + 1;
+                let kind = if r.target.draft.is_some() {
                     "媒体草稿"
-                } else if row.target.media.is_some() {
+                } else if r.target.media.is_some() {
                     "媒体笔记"
                 } else {
                     "通用笔记"
                 };
-                let revision = format!("修订 {}", row.target.revision);
-                let empty = row.preview.is_empty();
-                sections.push(
-                    section(t)
-                        .child(line(
-                            vec![kind.into(), format!("{number} / {total}"), revision],
-                            std::mem::take(&mut turns),
-                            t,
-                        ))
-                        .child(
-                            document(
-                                "study-target",
-                                format!(
-                                    "{kind}，第 {number} 份，共 {total} 份，修订 {}",
-                                    row.target.revision
-                                ),
-                                row.preview.clone(),
-                                t,
-                            )
-                            .when(empty, |v| v.text_color(t.text_dim).child("（空白）")),
-                        ),
-                );
-            } else if total != 0 {
-                sections.push(section(t).child(line(
-                    vec![format!("共有 {total} 份可选笔记，用上一份或下一份选择。")],
+                let rev = r.target.revision;
+                let lbl = format!("{kind}，第 {n} 份，共 {total} 份，修订 {rev}");
+                let doc = document("study-target", lbl, r.preview.clone(), t)
+                    .when(r.preview.is_empty(), |v| {
+                        v.text_color(t.text_dim).child("（空白）")
+                    });
+                let facts_line = line(
+                    vec![kind.into(), format!("{n} / {total}"), format!("修订 {rev}")],
                     std::mem::take(&mut turns),
                     t,
-                )));
+                );
+                sections.push(section(t).child(facts_line).child(doc));
+            } else if total != 0 {
+                let msg = format!("共有 {total} 份可选笔记，用上一份或下一份选择。");
+                sections.push(section(t).child(line(vec![msg], std::mem::take(&mut turns), t)));
             }
         }
         if live && panel.discard {
-            sections.push(
-                section(t).child(
-                    div()
-                        .w_full()
-                        .p(px(12.))
-                        .rounded(t.r_sm)
-                        .border_1()
-                        .border_color(t.line)
-                        .bg(t.bg)
-                        .line_height(relative(1.5))
-                        .child(panel.field.read(cx).draft.text.clone()),
-                ),
-            );
+            let draft = panel.field.read(cx).draft.text.clone();
+            sections.push(section(t).child(text_card(t).child(draft)));
         } else if live && panel.editable(mode) {
-            let mut part = section(t)
-                .child(panel.field.clone())
-                .children(tools(std::mem::take(&mut insert)));
-            if mode == Mode::Minutes {
-                part = part.child(quiet(
-                    "只追加你在这里填写的纯文本。插件看不到笔记正文或文件路径。",
-                    t,
-                ));
+            let hint = if mode == Mode::Minutes {
+                "只追加你在这里填写的纯文本。插件看不到笔记正文或文件路径。"
             } else {
-                part = part.child(quiet(
-                    "摘录使用当前显示的文字字幕。插帧前请暂停，硬件表面不可直接读取时保留原画面。",
-                    t,
-                ));
-            }
-            sections.push(part);
+                "摘录使用当前显示的文字字幕。插帧前请暂停，硬件表面不可直接读取时保留原画面。"
+            };
+            sections.push(
+                section(t)
+                    .child(panel.field.clone())
+                    .children(tools(std::mem::take(&mut insert)))
+                    .child(quiet(hint, t)),
+            );
         }
         if live && mode == Mode::Editor {
             if let Some((title, content)) = self.transcript_view(panel, entry) {
@@ -541,157 +464,115 @@ impl Desktop {
                         .children(tools(std::mem::take(&mut cue))),
                 );
             } else if !cue.is_empty() || !steps.is_empty() {
-                let mut part = section(t);
-                if panel.controls.has(Transcript(transcript::Control::Choose)) {
-                    part = part.child(quiet(
-                        "可选择已有的本地 SRT，按媒体时间跟随。文件仅本次使用，不改变播放字幕。",
-                        t,
-                    ));
-                }
+                let has_choose = panel.controls.has(Transcript(transcript::Control::Choose));
                 steps.append(&mut cue);
-                sections.push(part.children(tools(std::mem::take(&mut steps))));
+                sections.push(
+                    section(t)
+                        .when(has_choose, |p| {
+                            p.child(quiet(
+                                "可选择已有的本地 SRT，按媒体时间跟随。文件仅本次使用，不改变播放字幕。",
+                                t,
+                            ))
+                        })
+                        .children(tools(std::mem::take(&mut steps))),
+                );
             }
             let status = panel
                 .transcription
                 .status_detail(entry.auth.contains(Capability::TranscribeAudio));
             if status.is_some() || !task.is_empty() {
+                let label = status.map(|text| {
+                    quiet(text.clone(), t)
+                        .id("study-transcription-status")
+                        .role(Role::Status)
+                        .accessibility_id("study-transcription-status")
+                        .aria_label(text)
+                });
                 sections.push(
                     section(t)
-                        .children(status.map(|text| {
-                            div()
-                                .id("study-transcription-status")
-                                .role(Role::Status)
-                                .accessibility_id("study-transcription-status")
-                                .aria_label(text.clone())
-                                .w_full()
-                                .child(quiet(text, t))
-                        }))
+                        .children(label)
                         .children(tools(std::mem::take(&mut task))),
                 );
             }
-            let missing: Vec<_> = [
-                (
-                    Capability::ReadSubtitleCue,
-                    "未授权读取字幕，不能跟随转写或摘录字幕。",
-                ),
-                (Capability::InsertVideoFrame, "未授权插入视频帧。"),
-            ]
-            .into_iter()
-            .filter(|(capability, _)| !entry.auth.contains(*capability))
-            .map(|(_, text)| quiet(text, t))
-            .collect();
+            let mut missing = Vec::new();
+            if !entry.auth.contains(Capability::ReadSubtitleCue) {
+                missing.push(quiet("未授权读取字幕，不能跟随转写或摘录字幕。", t));
+            }
+            if !entry.auth.contains(Capability::InsertVideoFrame) {
+                missing.push(quiet("未授权插入视频帧。", t));
+            }
             if !missing.is_empty() {
                 sections.push(section(t).children(missing));
             }
         }
-        if live && let Some(review) = panel.review.as_ref().map(|a| &a.request) {
-            let text = if review.contract.is_some() {
-                format!(
-                    "{} → 通用笔记 · notes.append v1 · {} 字节",
-                    review.sender.id(),
-                    review.bytes
-                )
+        if live && let Some(r) = panel.review.as_ref().map(|a| &a.request) {
+            let target_lbl = if r.contract.is_some() {
+                "通用笔记 · notes.append v1"
             } else {
-                format!(
-                    "{} → 选定媒体笔记 · {} 字节",
-                    review.sender.id(),
-                    review.bytes
-                )
+                "选定媒体笔记"
             };
+            let text = format!("{} → {target_lbl} · {} 字节", r.sender.id(), r.bytes);
             sections.push(
                 section(t)
                     .child(quiet(text.clone(), t))
-                    .child(document(
-                        "study-review-body",
-                        text,
-                        review.preview.clone(),
-                        t,
-                    ))
+                    .child(document("study-review-body", text, r.preview.clone(), t))
                     .child(quiet("仅确认这一次，60 秒内有效。", t)),
             );
         }
 
         let empty = sections.is_empty();
         let body = (!empty).then(|| {
-            let mut body = div()
+            let base = vstack(14.)
                 .id("study-body")
                 .w_full()
                 .flex_shrink_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(14.));
-            for (index, part) in sections.into_iter().enumerate() {
-                body = body
-                    .when(index != 0, |v| v.child(divider_h(t).flex_none()))
-                    .child(part);
-            }
-            body
+                .p(px(16.));
+            sections.into_iter().enumerate().fold(base, |b, (i, part)| {
+                b.when(i != 0, |v| v.child(divider_h(t).flex_none()))
+                    .child(part)
+            })
         });
-        let receipt = panel.receipt.as_ref().map(|response| {
-            let (status, problem) = match response.outcome {
+        let receipt = panel.receipt.as_ref().map(|r| {
+            let (s, err) = match r.outcome {
                 Outcome::Completed => ("已完成", false),
                 Outcome::Rejected => ("已拒绝", true),
                 Outcome::Failed => ("未写入", true),
                 Outcome::Unknown => ("结果不确定", false),
             };
-            facts(
-                vec![(
-                    format!("本次请求 {} · {status}", response.id.0).into(),
-                    problem,
-                )],
-                t,
-            )
-            .flex_none()
+            facts(vec![(format!("本次请求 {} · {s}", r.id.0).into(), err)], t).flex_none()
         });
+        let tone = if empty || panel.review.is_some() {
+            BannerTone::Accent
+        } else {
+            BannerTone::Info
+        };
         let status = live.then(|| {
+            let banner = status_banner("study-status", panel.status, tone, t);
             hbetween(12.)
                 .w_full()
                 .flex_none()
                 .px(px(16.))
                 .pb(px(12.))
                 .when(empty, |v| v.pt(px(16.)))
-                .child(div().flex_1().min_w_0().child(status_banner(
-                    "study-status",
-                    panel.status,
-                    if empty || panel.review.is_some() {
-                        BannerTone::Accent
-                    } else {
-                        BannerTone::Info
-                    },
-                    t,
-                )))
+                .child(div().flex_1().min_w_0().child(banner))
                 .children(receipt)
         });
-        let subtitle = format!("{} · {}", entry.name, entry.auth.owner().id());
+        let subtitle = format!("{} · {}", entry.name, entry.auth.owner().id()).into();
         let top = hstack(4.).flex_none().children(top).into_any_element();
-        let scale = t.ui_scale.max(1.);
-        let card = modal_card(
-            &panel.dialog,
-            title,
-            (620. * scale).round(),
-            (620. * scale).round(),
-            false,
-            t,
-        )
-        .accessibility_id("study-dialog")
-        .font_family(self.appearance.font())
-        .text_size(t.text_md)
-        .text_color(t.text)
-        .child(modal_header(
-            None,
-            title,
-            Some(subtitle.into()),
-            Some(top),
-            t,
-        ))
-        .children(body)
-        .children(status)
-        .when(!answers.is_empty(), |v| {
-            v.child(modal_footer(t).children(answers))
-        });
+        let dim = (620. * t.ui_scale.max(1.)).round();
+        let card = modal_card(&panel.dialog, title, dim, dim, false, t)
+            .accessibility_id("study-dialog")
+            .font_family(self.appearance.font())
+            .text_size(t.text_md)
+            .text_color(t.text)
+            .child(modal_header(None, title, Some(subtitle), Some(top), t))
+            .children(body)
+            .children(status)
+            .when(!answers.is_empty(), |v| {
+                v.child(modal_footer(t).children(answers))
+            });
         Some(
             modal_backdrop("study-backdrop", px(0.), t)
                 .on_pinch(|_, _, cx| cx.stop_propagation())
@@ -733,27 +614,31 @@ fn tools(buttons: Vec<Stateful<Div>>) -> Option<Div> {
     (!buttons.is_empty()).then(|| hstack(8.).w_full().flex_wrap().children(buttons))
 }
 
-pub(super) fn document(
-    id: &'static str,
-    label: String,
-    text: String,
-    t: ThemeTokens,
-) -> Stateful<Div> {
+fn text_card(t: ThemeTokens) -> Div {
     div()
-        .id(id)
-        .role(Role::Document)
-        .accessibility_id(id)
-        .aria_label(label)
-        .aria_value(text.clone())
         .w_full()
-        .flex_none()
-        .max_h(px((132. * t.ui_scale).round()))
-        .overflow_y_scroll()
         .p(px(12.))
         .rounded(t.r_sm)
         .bg(t.bg)
         .border_1()
         .border_color(t.line)
         .line_height(relative(1.5))
+}
+
+pub(super) fn document(
+    id: &'static str,
+    label: String,
+    text: String,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    text_card(t)
+        .id(id)
+        .role(Role::Document)
+        .accessibility_id(id)
+        .aria_label(label)
+        .aria_value(text.clone())
+        .flex_none()
+        .max_h(px((132. * t.ui_scale).round()))
+        .overflow_y_scroll()
         .when(!text.is_empty(), |v| v.child(text))
 }

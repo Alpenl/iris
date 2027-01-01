@@ -107,32 +107,29 @@ mod tests {
 
     #[test]
     fn typing_and_editor_shortcuts_pass_through() {
-        let main = Held {
-            main: true,
-            ..Held::default()
+        let h = |main, control, alt, shift| Held {
+            main,
+            control,
+            alt,
+            shift,
         };
-        let alt = Held {
-            alt: true,
-            ..Held::default()
-        };
+        let (main, alt, shift) = (
+            h(true, false, false, false),
+            h(false, false, true, false),
+            h(true, false, false, true),
+        );
         assert_eq!(command("w", main), Some(Command::Close));
         assert_eq!(command("t", alt), Some(Command::Insert(Insert::Time)));
-        assert_eq!(command("]", main), None);
-        assert_eq!(command("tab", Held::default()), None);
-        assert_eq!(command("t", Held::default()), None);
-        let altgr = Held {
-            main: true,
-            control: true,
-            alt: true,
-            shift: false,
-        };
-        for key in ["t", "f", "c", "s", "n", "w"] {
-            assert_eq!(command(key, altgr), None);
+        for (k, held) in [
+            ("]", main),
+            ("tab", Held::default()),
+            ("t", Held::default()),
+        ] {
+            assert_eq!(command(k, held), None);
         }
-        let shift = Held {
-            shift: true,
-            ..main
-        };
+        for key in ["t", "f", "c", "s", "n", "w"] {
+            assert_eq!(command(key, h(true, true, true, false)), None);
+        }
         assert_eq!(command("}", shift), Some(Command::Step { back: false }));
         assert_eq!(command("[", shift), Some(Command::Step { back: true }));
     }

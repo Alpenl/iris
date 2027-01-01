@@ -35,6 +35,8 @@ pub(super) struct Tab {
     pub editor: Entity<Editor>,
     pub progress: Progress,
     pub reading: Reading,
+    pub reading_rev: u64,
+    pub related_sent: Option<Arc<[Option<String>]>>,
     pub saved_text: Option<Arc<str>>,
     pub frames: VecDeque<Frame>,
     pub closing: bool,
@@ -75,7 +77,11 @@ pub(super) fn note_of(key: Key) -> NoteId {
 }
 
 pub(super) fn step(at: usize, count: usize, back: bool) -> usize {
-    (at + if back { count - 1 } else { 1 }) % count
+    if count <= 1 {
+        0
+    } else {
+        (at % count + if back { count - 1 } else { 1 }) % count
+    }
 }
 
 pub(super) fn neighbor(at: usize, left: usize) -> Option<usize> {
@@ -110,23 +116,18 @@ impl NotesView {
     pub(super) fn active(&self) -> Option<&Tab> {
         self.active.and_then(|id| self.tab(id))
     }
-
     pub(super) fn tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == id)
     }
-
     pub(super) fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
-
     pub(super) fn title(&self, tab: &Tab) -> SharedString {
         self.named(&tab.reading.title)
     }
-
     pub(super) fn tab_pos(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
-
     fn with_note(&self, note: NoteId) -> Option<u64> {
         self.tabs.iter().find(|t| t.note == note).map(|t| t.id)
     }
@@ -139,7 +140,7 @@ impl NotesView {
         self.opening = Some(self.run_db(
             cx,
             move |db| open_latest(db, key),
-            |v, opened, cx| match opened {
+            |v, res, cx| match res {
                 Ok(opened) => _ = v.open_tab(opened, true, cx),
                 Err(_) => {
                     v.refresh_list(Duration::ZERO, cx);
@@ -167,29 +168,25 @@ impl NotesView {
                 if for_insert {
                     v.creating = false;
                 }
-                match opened {
-                    Ok(mut opened) => {
-                        let quoted = !start.is_empty();
-                        opened.text = start;
-                        let id = v.open_tab(opened, false, cx);
-                        if quoted {
-                            v.want(id, Job::Keep, cx);
-                        }
-                        if for_insert {
-                            v.pump(Some(id), cx);
-                        }
+                let Ok(mut opened) = opened else {
+                    if for_insert {
+                        v.insertions.retain(|i| i.tab.is_some());
+                        v.pump(None, cx);
                     }
-                    Err(_) => {
-                        if for_insert {
-                            v.insertions.retain(|i| i.tab.is_some());
-                            v.pump(None, cx);
-                        }
-                        v.warn_l(
-                            "现在不能新建笔记，请稍后再试。",
-                            "A note cannot be created now. Please try again later.",
-                            cx,
-                        );
-                    }
+                    return v.warn_l(
+                        "现在不能新建笔记，请稍后再试。",
+                        "A note cannot be created now. Please try again later.",
+                        cx,
+                    );
+                };
+                let quoted = !start.is_empty();
+                opened.text = start;
+                let id = v.open_tab(opened, false, cx);
+                if quoted {
+                    v.want(id, Job::Keep, cx);
+                }
+                if for_insert {
+                    v.pump(Some(id), cx);
                 }
             },
         )
@@ -236,14 +233,18 @@ impl NotesView {
             ),
             EditorEvent::Submit { .. } | EditorEvent::Cancel => {}
         });
+        let (rev, reading) = {
+            let e = editor.read(cx);
+            (e.revision(), Reading::of(e.text()))
+        };
+        let mut progress = Progress::opened(rev, stored, opened.saved);
+        if !opened.text.is_empty() {
+            progress.written();
+        }
         let at = self
             .active
             .and_then(|id| self.tab_pos(id))
             .map_or(self.tabs.len(), |at| at + 1);
-        let mut progress = Progress::opened(editor.read(cx).revision(), stored, opened.saved);
-        if !opened.text.is_empty() {
-            progress.written();
-        }
         self.tabs.insert(
             at,
             Tab {
@@ -252,7 +253,9 @@ impl NotesView {
                 target: opened.target,
                 work: opened.work,
                 progress,
-                reading: Reading::of(editor.read(cx).text()),
+                reading,
+                reading_rev: rev,
+                related_sent: None,
                 saved_text: opened.saved.then(|| opened.text.into()),
                 editor,
                 frames: VecDeque::new(),
@@ -268,12 +271,31 @@ impl NotesView {
         id
     }
 
+    fn clamp_outline_popup(&mut self, max_len: usize) {
+        if let Some(super::popup::Popup::Outline { selected }) = &mut self.popup {
+            if max_len == 0 {
+                self.popup = None;
+            } else {
+                *selected = (*selected).min(max_len - 1);
+            }
+        }
+    }
+
     fn changed(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
         tab.closing = false;
-        let editor = tab.editor.read(cx);
-        tab.progress.edited(editor.revision());
-        tab.reading = Reading::of(editor.text());
+        let (marks_changed, outline_len) = {
+            let editor = tab.editor.read(cx);
+            let rev = editor.revision();
+            tab.progress.edited(rev);
+            if tab.reading_rev == rev {
+                return;
+            }
+            let next = Reading::of(editor.text());
+            let (changed, len) = (!tab.reading.same_marks(&next), next.outline.len());
+            (tab.reading, tab.reading_rev) = (next, rev);
+            (changed, len)
+        };
         tab.pause = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
             _ = this.update(cx, |v, cx| {
@@ -284,7 +306,10 @@ impl NotesView {
             });
         }));
         if self.active == Some(id) {
-            self.bump_marks();
+            self.clamp_outline_popup(outline_len);
+            if marks_changed {
+                self.bump_marks();
+            }
             self.sync_page(cx);
         }
         cx.notify();
@@ -309,8 +334,12 @@ impl NotesView {
 
     pub(super) fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.active != Some(id) {
+            self.clamp_outline_popup(0);
             if let Some(before) = self.active.replace(id) {
                 self.want(before, Job::Keep, cx);
+            }
+            if let Some(tab) = self.tab_mut(id) {
+                tab.related_sent = None;
             }
             self.bump_marks();
             self.related.clear();
@@ -324,14 +353,19 @@ impl NotesView {
     }
 
     pub(super) fn step_tab(&mut self, back: bool, cx: &mut Context<Self>) {
-        if let Some(at) = self.active.and_then(|id| self.tab_pos(id)) {
+        if self.tabs.len() > 1
+            && let Some(at) = self.active.and_then(|id| self.tab_pos(id))
+        {
             self.activate(self.tabs[step(at, self.tabs.len(), back)].id, cx);
         }
     }
 
     pub(super) fn move_tab(&mut self, id: u64, place: Option<u64>, cx: &mut Context<Self>) {
         let to = place.map_or(self.tabs.len().checked_sub(1), |p| self.tab_pos(p));
-        if let Some((from, to)) = self.tab_pos(id).zip(to) {
+        if let Some((from, to)) = self.tab_pos(id).zip(to)
+            && from != to
+            && !self.tabs[from].closing
+        {
             carry(&mut self.tabs, from, to);
             self.activate(id, cx);
         }
@@ -339,8 +373,7 @@ impl NotesView {
 
     pub(super) fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
-            tab.closing = true;
-            tab.progress.failed = false;
+            (tab.closing, tab.progress.failed) = (true, false);
             self.drive(id, cx);
         }
     }
@@ -349,20 +382,16 @@ impl NotesView {
         let Some(at) = self.tab_pos(id) else { return };
         self.tabs.remove(at);
         if self.active == Some(id) {
+            self.clamp_outline_popup(0);
             self.active = None;
             self.bump_marks();
-            match neighbor(at, self.tabs.len()) {
-                Some(next) => {
-                    let next = self.tabs[next].id;
-                    self.select(next, cx);
-                    self.focus_editor(cx);
-                }
-                None => {
-                    self.refresh_related(cx);
-                    self.sync_page(cx);
-                    self.focus_editor(cx);
-                }
+            if let Some(next) = neighbor(at, self.tabs.len()) {
+                self.select(self.tabs[next].id, cx);
+            } else {
+                self.refresh_related(cx);
+                self.sync_page(cx);
             }
+            self.focus_editor(cx);
         }
         self.refresh_list(Duration::ZERO, cx);
         self.refresh_mentions(cx);
@@ -524,14 +553,15 @@ impl NotesView {
             .filter(|t| t.progress.settled() && t.progress.exposed() && !t.progress.failed)
             .map(|t| t.id)
             .collect();
-        exposed
-            .into_iter()
-            .for_each(|id| self.want(id, Job::Keep, cx));
-        let settled = self
+        for id in exposed {
+            self.want(id, Job::Keep, cx);
+        }
+        if self
             .tabs
             .iter()
-            .all(|t| t.progress.settled() && t.frames.is_empty());
-        if let Some(waiting) = self.waiting.verdict().filter(|_| settled) {
+            .all(|t| t.progress.settled() && t.frames.is_empty())
+            && let Some(waiting) = self.waiting.verdict()
+        {
             let stored = waiting && !self.tabs.iter().any(|t| t.progress.exposed());
             self.flushes.drain(..).for_each(|r| _ = r.send(stored));
         }

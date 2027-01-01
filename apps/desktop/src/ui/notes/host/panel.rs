@@ -101,6 +101,23 @@ impl Desktop {
         )
     }
 
+    fn set_notes_width(
+        &mut self,
+        window: &Window,
+        delta: Option<f32>,
+        exact: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(seat) = self.notes_seat(window) {
+            match (delta, exact) {
+                (Some(d), _) => self.notes.width.set(seat.width + d, seat),
+                (_, Some(w)) => self.notes.width.set(w, seat),
+                _ => self.notes.width.auto(),
+            }
+            cx.notify();
+        }
+    }
+
     fn notes_grip(
         &self,
         panel: &Panel,
@@ -108,18 +125,22 @@ impl Desktop {
         a: kit::Appearance,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (t, dragging) = (a.tokens(), self.notes.width.resizing());
-        let right = self.gallery.on_right(TOOLS);
+        let (t, dragging, right) = (
+            a.tokens(),
+            self.notes.width.resizing(),
+            self.gallery.on_right(TOOLS),
+        );
+        let desc = a.label(
+            "用方向键调整，按 Home 或双击恢复默认宽度。",
+            "Use arrow keys to resize. Press Home or double-click to reset.",
+        );
         let mut grip = div()
             .id("notes-width")
             .track_focus(&panel.grip)
             .accessibility_id("notes-width")
             .role(Role::Slider)
             .aria_label(a.label("笔记宽度", "Notes width"))
-            .aria_description(a.label(
-                "用方向键调整，按 Home 或双击恢复默认宽度。",
-                "Use arrow keys to resize. Press Home or double-click to reset.",
-            ))
+            .aria_description(desc)
             .aria_orientation(Orientation::Horizontal)
             .aria_numeric_value(f64::from(seat.width))
             .aria_min_numeric_value(f64::from(self.notes.width.minimum))
@@ -140,22 +161,14 @@ impl Desktop {
                 if e.keystroke.modifiers.modified() {
                     return;
                 }
-                let Some(seat) = v.notes_seat(w) else {
-                    return;
-                };
-                let width = &mut v.notes.width;
-                match (e.keystroke.key.as_str(), right) {
-                    ("home", _) => width.auto(),
-                    ("up", _) | ("left", true) | ("right", false) => {
-                        width.set(seat.width + STEP, seat);
-                    }
-                    ("down", _) | ("right", true) | ("left", false) => {
-                        width.set(seat.width - STEP, seat);
-                    }
+                let delta = match (e.keystroke.key.as_str(), right) {
+                    ("home", _) => None,
+                    ("up", _) | ("left", true) | ("right", false) => Some(STEP),
+                    ("down", _) | ("right", true) | ("left", false) => Some(-STEP),
                     _ => return,
-                }
+                };
+                v.set_notes_width(w, delta, None, cx);
                 cx.stop_propagation();
-                cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -180,20 +193,13 @@ impl Desktop {
         ] {
             let weak = cx.weak_entity();
             grip = grip.on_a11y_action(action, move |value, w, cx| {
-                _ = weak.update(cx, |v, cx| {
-                    let Some(seat) = v.notes_seat(w) else {
-                        return;
-                    };
-                    let wanted = match (action, value) {
-                        (AccessibleAction::Increment, _) => seat.width + STEP,
-                        (AccessibleAction::Decrement, _) => seat.width - STEP,
-                        (AccessibleAction::SetValue, Some(ActionData::NumericValue(n))) => {
-                            *n as f32
-                        }
-                        _ => return,
-                    };
-                    v.notes.width.set(wanted, seat);
-                    cx.notify();
+                _ = weak.update(cx, |v, cx| match (action, value) {
+                    (AccessibleAction::Increment, _) => v.set_notes_width(w, Some(STEP), None, cx),
+                    (AccessibleAction::Decrement, _) => v.set_notes_width(w, Some(-STEP), None, cx),
+                    (AccessibleAction::SetValue, Some(ActionData::NumericValue(n))) => {
+                        v.set_notes_width(w, None, Some(*n as f32), cx)
+                    }
+                    _ => {}
                 });
             });
         }
@@ -241,14 +247,13 @@ impl Desktop {
             AccessibleAction::Expand
         };
         let weak = cx.weak_entity();
-        let button =
-            kit::command_button("notes", label, &self.notes_focus, cx, |view, window, cx| {
-                view.open_notes(window, cx)
-            })
-            .aria_expanded(open)
-            .on_a11y_action(action, move |_, window, cx| {
-                _ = weak.update(cx, |view, cx| view.open_notes(window, cx));
-            });
+        let button = kit::command_button("notes", label, &self.notes_focus, cx, |v, w, cx| {
+            v.open_notes(w, cx)
+        })
+        .aria_expanded(open)
+        .on_a11y_action(action, move |_, w, cx| {
+            _ = weak.update(cx, |v, cx| v.open_notes(w, cx))
+        });
         kit::style_title_button(button, kit::Glyph::Notes, open, t)
             .tooltip(kit::tooltip_view(t, label, None))
     }

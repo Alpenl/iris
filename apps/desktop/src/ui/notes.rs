@@ -8,7 +8,9 @@ mod store;
 mod view;
 
 pub(in crate::ui) use host::{Capture, Piece};
-pub(in crate::ui) use view::{NotesView, NotesWindow};
+#[cfg(test)]
+pub(in crate::ui) use view::bench_run;
+pub(in crate::ui) use view::{NotesView, NotesWindow, cursor_index};
 
 use iris_app::resume::{MediaKey, PointLink};
 use std::{path::PathBuf, time::Duration};
@@ -106,11 +108,18 @@ impl<'a> Destination<'a> {
             return Some(Self::Point { x, y, media });
         }
         if let Some(d) = target.strip_prefix("attachment:") {
-            Some(Self::Picture(d))
-        } else if target.starts_with("https://") || target.starts_with("http://") {
-            Some(Self::Web(target))
+            valid_digest(d).then_some(Self::Picture(d))
+        } else if let Some(rest) = target
+            .strip_prefix("https://")
+            .or_else(|| target.strip_prefix("http://"))
+        {
+            (!rest.trim().is_empty() && !iris_base::text::has_control_or_bidi(target))
+                .then_some(Self::Web(target))
         } else {
-            (!target.is_empty() && !target.starts_with('#')).then_some(Self::Note(target))
+            (!target.is_empty()
+                && !target.starts_with('#')
+                && !iris_base::text::has_control_or_bidi(target))
+            .then_some(Self::Note(target))
         }
     }
 }

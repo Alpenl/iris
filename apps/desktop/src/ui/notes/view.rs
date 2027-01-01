@@ -13,10 +13,13 @@ mod split;
 mod strip;
 mod tabs;
 #[cfg(test)]
-mod tests;
+pub(in crate::ui::notes) mod tests;
 mod text;
 mod window;
 
+#[cfg(test)]
+pub(in crate::ui) use tests::bench_run;
+pub(in crate::ui) use text::cursor_index;
 pub(in crate::ui) use window::NotesWindow;
 
 use super::{
@@ -83,7 +86,7 @@ pub(in crate::ui) struct NotesView {
 
     insertions: VecDeque<Insertion>,
     digests: HashMap<MediaKey, String>,
-    digest_task: Option<Task<()>>,
+    digest_task: Option<(MediaKey, Task<()>)>,
     creating: bool,
     waiting: Waiting,
     pub(super) marks_rev: u64,
@@ -199,11 +202,10 @@ impl NotesView {
 
     pub fn show(&mut self, docked: bool, _: &mut Window, cx: &mut Context<Self>) {
         if self.docked != docked {
-            self.docked = docked;
-            self.popup = None;
-            for tab in &self.tabs {
-                tab.editor.update(cx, |e, cx| e.hide_find(cx));
-            }
+            (self.docked, self.popup) = (docked, None);
+            self.tabs
+                .iter()
+                .for_each(|t| t.editor.update(cx, |e, cx| e.hide_find(cx)));
         }
         self.refresh_list(Duration::ZERO, cx);
         self.refresh_mentions(cx);
@@ -219,10 +221,12 @@ impl NotesView {
             s.set_style(search_style(a), cx);
             s.set_labels(search_labels(a), cx);
         });
+        let (style, lbl) = (note_style(a), labels(a));
         for tab in &self.tabs {
+            let lbl = lbl.clone();
             tab.editor.update(cx, |e, cx| {
-                e.set_style(note_style(a), cx);
-                e.set_labels(labels(a), cx);
+                e.set_style(style.clone(), cx);
+                e.set_labels(lbl, cx);
             });
         }
         cx.notify();
@@ -256,17 +260,14 @@ impl NotesView {
     }
 
     pub(in crate::ui) fn apply_piece(&mut self, piece: super::Piece, cx: &mut Context<Self>) {
+        use super::Piece as P;
         match piece {
-            super::Piece::Page(media) => self.begin_note(media, false, cx),
-            super::Piece::Time(media, at) => self.insert(media, Piece::Time(at), cx),
-            super::Piece::Frame(media, at, jpeg) => self.insert(media, Piece::frame(at, jpeg), cx),
-            super::Piece::Caption(media, at, text) => {
-                self.insert(media, Piece::Caption(at, text), cx)
-            }
-            super::Piece::Point(media, x, y) => self.insert(media, Piece::Point(x, y), cx),
-            super::Piece::Excerpt(excerpt) => {
-                self.create_note(NoteTarget::General, text::quote(&excerpt), false, cx)
-            }
+            P::Page(m) => self.begin_note(m, false, cx),
+            P::Time(m, at) => self.insert(m, Piece::Time(at), cx),
+            P::Frame(m, at, jpg) => self.insert(m, Piece::frame(at, jpg), cx),
+            P::Caption(m, at, s) => self.insert(m, Piece::Caption(at, s), cx),
+            P::Point(m, x, y) => self.insert(m, Piece::Point(x, y), cx),
+            P::Excerpt(s) => self.create_note(NoteTarget::General, text::quote(&s), false, cx),
         }
     }
 
@@ -286,11 +287,11 @@ impl NotesView {
 
     pub(in crate::ui) fn say(
         &mut self,
-        message: impl Into<SharedString>,
+        msg: impl Into<SharedString>,
         tone: BannerTone,
         cx: &mut Context<Self>,
     ) {
-        self.notice = Some((message.into(), tone));
+        self.notice = Some((msg.into(), tone));
         self.tasks[3] = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
             let _ = this.update(cx, |v, cx| {
@@ -303,10 +304,9 @@ impl NotesView {
 
     pub fn moments(&self, media: MediaKey) -> Vec<Duration> {
         self.active().map_or_else(Vec::new, |tab| {
-            tab.reading.moments(
-                self.digests.get(&media).map(String::as_str),
-                matches!(tab.target, NoteTarget::Media(k) if k == media),
-            )
+            let own = matches!(tab.target, NoteTarget::Media(k) if k == media);
+            tab.reading
+                .moments(self.digests.get(&media).map(String::as_str), own)
         })
     }
 
@@ -319,7 +319,6 @@ impl NotesView {
     fn warn(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.say(msg, BannerTone::Danger, cx);
     }
-
     pub(in crate::ui) fn warn_l(
         &mut self,
         zh: &'static str,
@@ -328,11 +327,9 @@ impl NotesView {
     ) {
         self.say(self.appearance.label(zh, en), BannerTone::Danger, cx);
     }
-
     fn tell(&mut self, zh: &'static str, en: &'static str, cx: &mut Context<Self>) {
         self.say(self.appearance.label(zh, en), BannerTone::Info, cx);
     }
-
     fn later(
         &mut self,
         cx: &mut Context<Self>,
@@ -395,17 +392,24 @@ impl NotesView {
     }
 
     fn refresh_related(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active() else {
+        let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) else {
             self.related.clear();
             self.tasks[1] = None;
             return;
         };
-        let (target, text) = (tab.target.clone(), tab.editor.read(cx).text().to_owned());
+        let links = tab.reading.media_links().clone();
+        if tab.related_sent.as_ref() == Some(&links) {
+            return;
+        }
+        tab.related_sent = Some(links.clone());
+        let (id, target) = (tab.id, tab.target.clone());
         self.tasks[1] = Some(self.run_db(
             cx,
-            move |db| store::related(db, &text, target.clone()),
-            |v, found, cx| {
-                if let Ok(places) = found {
+            move |db| store::related_links(db, &links, target.clone()),
+            move |v, found, cx| {
+                if v.active == Some(id)
+                    && let Ok(places) = found
+                {
                     v.related = places;
                     cx.notify();
                 }
@@ -430,7 +434,7 @@ fn search_labels(a: Appearance) -> Labels {
 }
 
 fn note_style(a: Appearance) -> Style {
-    let t = a.tokens();
+    let (t, hs) = (a.tokens(), gpui::Hsla::from);
     let size = f32::from(t.text_md) * 14. / 13.;
     Style {
         font: font(a.mono_font_name().to_owned()),
@@ -446,9 +450,9 @@ fn note_style(a: Appearance) -> Style {
         code: t.text_muted.into(),
         link: t.accent.into(),
         caret: t.accent.into(),
-        selection: gpui::Hsla::from(t.accent).opacity(0.3),
-        current_line: gpui::Hsla::from(t.text).opacity(0.04),
-        matched: gpui::Hsla::from(t.accent).opacity(0.2),
+        selection: hs(t.accent).opacity(0.3),
+        current_line: hs(t.text).opacity(0.04),
+        matched: hs(t.accent).opacity(0.2),
     }
 }
 
@@ -481,11 +485,7 @@ impl Render for NotesView {
             } else {
                 self.render_empty(window, cx)
             })
-            .children(
-                self.docked
-                    .then(|| self.render_mentions(window, cx))
-                    .flatten(),
-            )
+            .children(self.render_mentions(window, cx))
             .children(self.render_damaged(window, cx))
             .children(self.render_notice(t));
         strip::root_box("notes-view", a)
@@ -500,11 +500,7 @@ impl Render for NotesView {
                     .children((!self.docked && self.side).then(|| self.render_side(window, cx)))
                     .child(main),
             )
-            .children(
-                self.docked
-                    .then(|| self.render_inserts(window, cx))
-                    .flatten(),
-            )
+            .children(self.render_inserts(window, cx))
             .child(self.render_status(window, cx))
             .children(self.render_popup(window, cx))
     }

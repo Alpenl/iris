@@ -101,19 +101,19 @@ impl Progress {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, Progress};
+    use super::{Job::*, Progress};
 
     #[test]
     fn a_late_reply_does_not_cover_newer_text() {
         let mut p = Progress::opened(1, true, true);
         p.edited(2);
-        p.want(Job::Save);
-        assert_eq!(p.next(), Some(Job::Save));
+        p.want(Save);
+        assert_eq!(p.next(), Some(Save));
         p.edited(3);
         p.done(true);
         assert!(p.dirty() && p.exposed());
-        p.want(Job::Save);
-        assert_eq!(p.next(), Some(Job::Save));
+        p.want(Save);
+        assert_eq!(p.next(), Some(Save));
         p.done(true);
         assert!(!p.dirty());
     }
@@ -122,14 +122,14 @@ mod tests {
     fn jobs_wait_for_each_other_and_a_save_outranks_a_checkpoint() {
         let mut p = Progress::opened(1, false, false);
         p.edited(2);
-        p.want(Job::Keep);
-        assert_eq!(p.next(), Some(Job::Keep));
+        p.want(Keep);
+        assert_eq!(p.next(), Some(Keep));
         p.edited(3);
-        p.want(Job::Save);
-        p.want(Job::Keep);
+        p.want(Save);
+        p.want(Keep);
         assert_eq!(p.next(), None);
         p.done(true);
-        assert_eq!(p.next(), Some(Job::Save));
+        assert_eq!(p.next(), Some(Save));
         p.done(true);
         assert_eq!(p.next(), None);
     }
@@ -138,13 +138,12 @@ mod tests {
     fn a_failed_save_keeps_the_note_unsaved_until_asked_again() {
         let mut p = Progress::opened(1, true, true);
         p.edited(2);
-        p.want(Job::Save);
+        p.want(Save);
         p.next();
         p.done(false);
-        assert!(p.failed && p.exposed());
-        assert_eq!(p.next(), None);
-        p.want(Job::Keep);
-        assert_eq!(p.next(), Some(Job::Keep));
+        assert!(p.failed && p.exposed() && p.next().is_none());
+        p.want(Keep);
+        assert_eq!(p.next(), Some(Keep));
         p.done(true);
         assert!(!p.failed && p.dirty());
     }
@@ -155,7 +154,7 @@ mod tests {
         assert!(!p.dirty() && p.unrecorded());
         p.edited(2);
         assert!(p.dirty() && p.unrecorded());
-        p.want(Job::Keep);
+        p.want(Keep);
         p.next();
         assert!(!p.unrecorded());
         p.done(true);
@@ -164,8 +163,7 @@ mod tests {
         let mut quoted = Progress::opened(1, false, false);
         quoted.written();
         assert!(quoted.exposed());
-
-        let recovered = Progress::opened(1, true, false);
-        assert!(recovered.dirty() && !recovered.exposed() && !recovered.unrecorded());
+        let rec = Progress::opened(1, true, false);
+        assert!(rec.dirty() && !rec.exposed() && !rec.unrecorded());
     }
 }

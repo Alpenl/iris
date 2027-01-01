@@ -3,11 +3,10 @@ use super::super::{
     preview::{Page, Picture},
     store,
 };
-use super::{NotesView, ask, tabs::Tab};
+use super::{NotesView, ask};
 use gpui::{App, Context, RenderImage, Task};
 use image::RgbaImage;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -60,14 +59,6 @@ fn shrink(image: RgbaImage) -> RgbaImage {
     image::imageops::thumbnail(&image, WIDTH, height)
 }
 
-fn wanted_pictures<'a>(split: bool, page: &Page, tab: Option<&'a Tab>) -> Cow<'a, [String]> {
-    if split {
-        Cow::Owned(page.pictures())
-    } else {
-        Cow::Borrowed(tab.map_or(&[][..], |t| &t.reading.frames))
-    }
-}
-
 impl NotesView {
     pub(super) fn sync_page(&mut self, cx: &mut Context<Self>) {
         let next = self.active().filter(|_| self.split).map(|tab| {
@@ -90,10 +81,12 @@ impl NotesView {
             self.pictures.clear(cx);
             self.pictures.tab = self.active;
         }
-        let active = self
-            .active
-            .and_then(|id| self.tabs.iter().find(|t| t.id == id));
-        let wanted = wanted_pictures(self.split, &self.pictures.page, active);
+        let wanted = if self.split {
+            self.pictures.page.pictures()
+        } else {
+            self.active()
+                .map_or_else(Vec::new, |t| t.reading.frames.clone())
+        };
         if wanted.is_empty() {
             if !self.pictures.ready.is_empty() {
                 self.pictures.clear(cx);
@@ -158,46 +151,48 @@ impl NotesView {
         }
         let Some(tab) = self.active() else { return };
         let (id, work, profile) = (tab.id, tab.work.clone(), self.profile.clone());
-        let Some(digest) = wanted_pictures(self.split, &self.pictures.page, Some(tab))
-            .iter()
+        let list = if self.split {
+            self.pictures.page.pictures()
+        } else {
+            tab.reading.frames.clone()
+        };
+        let Some(digest) = list
+            .into_iter()
             .find(|d| matches!(self.pictures.ready.get(d.as_str()), Some(Picture::Loading)))
-            .cloned()
         else {
             return;
         };
         let key = digest.clone();
-        self.pictures.loading = Some((
-            key,
-            cx.spawn(async move |this, cx| {
-                let wanted = digest.clone();
-                let picture =
-                    match ask(&profile, cx, move |db| store::picture(db, &work, &wanted)).await {
-                        Ok(Some(img)) => {
-                            let img = cx
-                                .background_executor()
-                                .spawn(async move { shrink(img) })
-                                .await;
-                            Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(img)])))
-                        }
-                        _ => Picture::Missing,
-                    };
-                _ = this.update(cx, |v, cx| {
-                    v.pictures.loading = None;
-                    if v.pictures.tab == Some(id)
-                        && let Some(slot) = v.pictures.ready.get_mut(&digest)
-                    {
-                        v.pictures.dirty |= matches!(picture, Picture::Ready(_))
-                            || matches!(slot, Picture::Ready(_));
-                        release(std::mem::replace(slot, picture), cx);
-                    } else {
-                        release(picture, cx);
+        let task = cx.spawn(async move |this, cx| {
+            let wanted = digest.clone();
+            let picture =
+                match ask(&profile, cx, move |db| store::picture(db, &work, &wanted)).await {
+                    Ok(Some(img)) => {
+                        let img = cx
+                            .background_executor()
+                            .spawn(async move { shrink(img) })
+                            .await;
+                        Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(img)])))
                     }
-                    v.show_pictures(cx);
-                    v.load_picture(cx);
-                    cx.notify();
-                });
-            }),
-        ));
+                    _ => Picture::Missing,
+                };
+            _ = this.update(cx, |v, cx| {
+                v.pictures.loading = None;
+                if v.pictures.tab == Some(id)
+                    && let Some(slot) = v.pictures.ready.get_mut(&digest)
+                {
+                    v.pictures.dirty |=
+                        matches!(picture, Picture::Ready(_)) || matches!(slot, Picture::Ready(_));
+                    release(std::mem::replace(slot, picture), cx);
+                } else {
+                    release(picture, cx);
+                }
+                v.show_pictures(cx);
+                v.load_picture(cx);
+                cx.notify();
+            });
+        });
+        self.pictures.loading = Some((key, task));
     }
 
     pub(super) fn set_split(&mut self, on: bool, cx: &mut Context<Self>) {

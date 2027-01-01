@@ -2,52 +2,82 @@
 //! No playback attachment, model task, path or note identity is retained.
 use iris_media::SubtitleTrack;
 use iris_plugin_host::highlights::study::SourceClock;
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, ops::Range, sync::Arc};
+
+const GAP: u32 = u32::MAX;
 
 pub(super) struct Line {
     pub span: Range<u64>,
     pub text: Arc<str>,
-    source: usize,
 }
 
 pub(super) struct Lines {
-    track: SubtitleTrack,
     rows: Vec<Line>,
-    order: Vec<usize>,
+    changes: Vec<(u64, u32)>,
     selected: Option<usize>,
+    cursor: Cell<usize>,
+}
+
+fn push_change(changes: &mut Vec<(u64, u32)>, at: u64, slot: u32) {
+    if let Some(last) = changes.last_mut().filter(|(t, _)| *t == at) {
+        last.1 = slot;
+        if changes.len() >= 2 && changes[changes.len() - 2].1 == slot {
+            changes.pop();
+        }
+    } else if changes.last().is_none_or(|&(_, prev)| prev != slot) {
+        changes.push((at, slot));
+    }
 }
 
 impl Lines {
     pub fn new(track: SubtitleTrack, duration_ms: u64) -> Option<Self> {
         let cues = track.subrip_cues()?;
-        let mut rows = Vec::with_capacity(cues.len());
-        for (source, (span, text)) in cues.enumerate() {
-            rows.push(Line {
-                span: SourceClock::subrip_interval(span, duration_ms)?,
-                text,
-                source,
-            });
-        }
-        if rows.is_empty() {
+        if cues.len() == 0 || cues.len() >= GAP as usize {
             return None;
         }
-        // Chronological navigation includes every cue, even equal starts.
-        rows.sort_unstable_by_key(|row| (row.span.start, row.source));
-        let mut order = vec![0; rows.len()];
-        for (index, row) in rows.iter().enumerate() {
-            order[row.source] = index;
+        let mut items = Vec::with_capacity(cues.len());
+        for (source, (span, text)) in cues.enumerate() {
+            items.push((
+                Line {
+                    span: SourceClock::subrip_interval(span, duration_ms)?,
+                    text,
+                },
+                source,
+            ));
+        }
+        items.sort_unstable_by_key(|(row, source)| (row.span.start, *source));
+        let rows: Vec<Line> = items.into_iter().map(|(row, _)| row).collect();
+
+        let (mut changes, mut edges, mut active) = (
+            Vec::with_capacity(rows.len() * 2),
+            Vec::with_capacity(rows.len() * 2),
+            BTreeSet::new(),
+        );
+        for (idx, row) in rows.iter().enumerate() {
+            edges.push((row.span.start, true, idx as u32));
+            edges.push((row.span.end, false, idx as u32));
+        }
+        edges.sort_unstable();
+        for (at, start, idx) in edges {
+            if start {
+                active.insert(idx);
+            } else {
+                active.remove(&idx);
+            }
+            push_change(&mut changes, at, active.last().copied().unwrap_or(GAP));
         }
         Some(Self {
-            track,
             rows,
-            order,
+            changes,
             selected: None,
+            cursor: Cell::new(0),
         })
     }
 
     fn active(&self, ms: u64) -> Option<usize> {
-        let source = self.track.visible_subrip_cue(ms.try_into().ok()?)?;
-        self.order.get(source).copied()
+        let idx = crate::ui::notes::cursor_index(&self.changes, &self.cursor, |&(at, _)| at <= ms)?;
+        let slot = self.changes[idx].1;
+        (slot != GAP).then_some(slot as usize)
     }
 
     pub fn displayed(&self, ms: u64) -> Option<(usize, &Line)> {
@@ -69,12 +99,13 @@ impl Lines {
     }
 
     pub fn step(&mut self, ms: u64, next: bool) -> bool {
-        let current = self.selected.or_else(|| self.active(ms));
-        let right = self.rows.partition_point(|row| row.span.start <= ms);
-        let target = if next {
-            Some(current.map_or(right, |index| index + 1))
-        } else {
-            current.unwrap_or(right).checked_sub(1)
+        let target = match (self.selected.or_else(|| self.active(ms)), next) {
+            (Some(i), true) => Some(i + 1),
+            (Some(i), false) => i.checked_sub(1),
+            (None, _) => {
+                let at = self.rows.partition_point(|r| r.span.start <= ms);
+                if next { Some(at) } else { at.checked_sub(1) }
+            }
         };
         let Some(index) = target.filter(|&i| i < self.rows.len()) else {
             return false;
@@ -191,5 +222,61 @@ mod tests {
             assert_eq!(preview.visible_subrip_cue(100), None);
             assert!(Lines::new(preview, 1000).is_none());
         }
+    }
+
+    #[test]
+    fn direct_interval_index_and_cursor_cache_match_subtitle_track_across_overlaps() {
+        let srt = "1\n00:00:00,200 --> 00:00:00,500\nA\n\n\
+                   2\n00:00:00,500 --> 00:00:00,900\nB\n\n\
+                   3\n00:00:00,300 --> 00:00:00,700\nC\n\n\
+                   4\n00:00:00,300 --> 00:00:00,400\nD\n\n\
+                   5\n00:00:01,100 --> 00:00:01,500\nE\n";
+        let track_ref = SubtitleTrack::parse("srt", srt).unwrap();
+        let raw_cues: Vec<_> = track_ref.subrip_cues().unwrap().collect();
+        let lines = Lines::new(SubtitleTrack::parse("srt", srt).unwrap(), 2000).unwrap();
+        let check = |ms: u64| {
+            let expected = track_ref
+                .visible_subrip_cue(ms as i64)
+                .map(|i| raw_cues[i].1.as_ref());
+            assert_eq!(
+                lines.displayed(ms).map(|(_, l)| l.text.as_ref()),
+                expected,
+                "ms={ms}"
+            );
+        };
+        for ms in (0..=1600)
+            .step_by(25)
+            .chain((0..=1600).rev().step_by(33))
+            .chain([399, 1100, 200, 500, 300, 1500, 0, 700, 400])
+        {
+            check(ms);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_transcript_deliverable_hotspots() {
+        use crate::ui::study::tests::bench;
+        let fmt = |ms| super::super::stamp(ms).replace('.', ",");
+        let mut srt = String::with_capacity(640_000);
+        for i in 0..10_000u64 {
+            srt.push_str(&format!(
+                "{}\n{} --> {}\n第 {i} 句课堂讲解转写内容\n\n",
+                i + 1,
+                fmt(i * 1000),
+                fmt(i * 1000 + 850)
+            ));
+        }
+        let mut lines = Lines::new(SubtitleTrack::parse("srt", &srt).unwrap(), 10_001_000).unwrap();
+        bench("4a_10k_transcript_60k_playback_lookups", 5, || {
+            lines.follow();
+            (0..60_000u64)
+                .filter(|tick| lines.displayed(tick * 166).is_some())
+                .count()
+        });
+        bench("4b_10k_transcript_10k_steps", 5, || {
+            lines.follow();
+            std::iter::from_fn(|| lines.step(0, true).then_some(())).count()
+        });
     }
 }

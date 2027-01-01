@@ -35,23 +35,27 @@ impl<'a> Iterator for LineIter<'a> {
         if self.done {
             return None;
         }
-        let (bytes, start) = (self.source.as_bytes(), self.offset);
-        let mut i = start;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'\n' || b == b'\r' {
-                self.offset = i + 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
-                return Some(Line {
-                    text: &self.source[start..i],
-                    offset: start,
-                });
-            }
-            i += 1;
+        let start = self.offset;
+        let rest = &self.source[start..];
+        let nl = rest.find('\n');
+        let window = nl.map_or(rest, |n| &rest[..n]);
+        if let Some(cr) = window.as_bytes().iter().position(|&b| b == b'\r') {
+            self.offset = start + cr + 1 + usize::from(nl == Some(cr + 1));
+            return Some(Line {
+                text: &rest[..cr],
+                offset: start,
+            });
         }
-        self.done = true;
-        self.offset = bytes.len();
+        let Some(n) = nl else {
+            (self.done, self.offset) = (true, self.source.len());
+            return Some(Line {
+                text: rest,
+                offset: start,
+            });
+        };
+        self.offset = start + n + 1;
         Some(Line {
-            text: &self.source[start..],
+            text: window,
             offset: start,
         })
     }
@@ -63,6 +67,12 @@ pub(super) fn iter_lines(source: &str) -> LineIter<'_> {
         offset: 0,
         done: false,
     }
+}
+
+#[inline]
+pub(super) fn may_have_heading(source: &str) -> bool {
+    let b = source.as_bytes();
+    b.contains(&b'#') || b.contains(&b'=') || b.contains(&b'-')
 }
 
 /// Streaming 2-line lookahead block parser.
@@ -83,19 +93,16 @@ impl<'a, I: Iterator<Item = Line<'a>>> Blocks<'a, I> {
             headings_only,
         }
     }
-
     #[inline]
     fn peek(&self) -> Option<Line<'a>> {
         self.look[0]
     }
-
     #[inline]
     fn bump(&mut self) -> Option<Line<'a>> {
         let cur = self.look[0];
         self.look = [self.look[1], self.source.next()];
         cur
     }
-
     #[inline]
     fn skip_while(&mut self, mut keep: impl FnMut(&'a str) -> bool) {
         while self.peek().is_some_and(|l| keep(l.text)) {
@@ -141,16 +148,7 @@ impl<'a, I: Iterator<Item = Line<'a>>> Blocks<'a, I> {
             let rest = &body[m.len..];
             let gap = rest.len() - rest.trim_start().len();
             let content = indent(line.text) + m.len + if gap > 4 { 1 } else { gap.max(1) };
-            let mut text = rest.trim_start();
-            let task = [("[ ]", false), ("[x]", true), ("[X]", true)]
-                .into_iter()
-                .find_map(|(k, done)| {
-                    text = text
-                        .strip_prefix(k)
-                        .filter(|r| r.is_empty() || r.starts_with([' ', '\t']))?
-                        .trim_start();
-                    Some(done)
-                });
+            let (task, text) = strip_task(rest.trim_start());
             let mut lines = vec![Line {
                 text,
                 offset: line.offset + (line.text.len() - text.len()),
@@ -223,7 +221,7 @@ impl<'a, I: Iterator<Item = Line<'a>>> Blocks<'a, I> {
     #[inline]
     fn interrupts(&self, body: &str) -> bool {
         let f = body.as_bytes()[0];
-        (matches!(
+        let special = matches!(
             f,
             b'-' | b'*' | b'+' | b'_' | b'>' | b'#' | b'`' | b'~' | b'0'..=b'9'
         ) && (f == b'>'
@@ -231,8 +229,8 @@ impl<'a, I: Iterator<Item = Line<'a>>> Blocks<'a, I> {
             || heading(body).is_some()
             || fence(body).is_some()
             || Marker::of(body)
-                .is_some_and(|m| body.len() > m.len && m.number.is_none_or(|n| n == 1))))
-            || (body.as_bytes().contains(&b'|') && self.table_here().is_some())
+                .is_some_and(|m| body.len() > m.len && m.number.is_none_or(|n| n == 1)));
+        special || (body.as_bytes().contains(&b'|') && self.table_here().is_some())
     }
 }
 
@@ -333,6 +331,18 @@ impl Marker {
     }
 }
 
+#[inline]
+fn strip_task(s: &str) -> (Option<bool>, &str) {
+    for (k, done) in [("[ ]", false), ("[x]", true), ("[X]", true)] {
+        if let Some(r) = s.strip_prefix(k)
+            && (r.is_empty() || r.starts_with([' ', '\t']))
+        {
+            return (Some(done), r.trim_start());
+        }
+    }
+    (None, s)
+}
+
 pub(super) fn bare(line: &str) -> Option<&str> {
     let mut body = trim_fast(line);
     for _ in 0..DEPTH {
@@ -344,11 +354,7 @@ pub(super) fn bare(line: &str) -> Option<&str> {
         } else if let Some(rest) = body.strip_prefix('>') {
             rest.trim_start()
         } else if let Some(m) = Marker::of(body) {
-            let r = body[m.len..].trim_start();
-            ["[ ] ", "[x] ", "[X] "]
-                .iter()
-                .find_map(|k| r.strip_prefix(k))
-                .unwrap_or(r)
+            strip_task(body[m.len..].trim_start()).1
         } else {
             break;
         };
@@ -357,7 +363,7 @@ pub(super) fn bare(line: &str) -> Option<&str> {
 }
 
 #[inline]
-fn trim_fast(s: &str) -> &str {
+pub(super) fn trim_fast(s: &str) -> &str {
     let b = s.as_bytes();
     if let (Some(&f), Some(&l)) = (b.first(), b.last())
         && (0x21..0x80).contains(&f)
@@ -369,7 +375,7 @@ fn trim_fast(s: &str) -> &str {
 }
 
 #[inline]
-fn is_blank(line: &str) -> bool {
+pub(super) fn is_blank(line: &str) -> bool {
     let b = line.as_bytes();
     b.is_empty() || (!(0x21..0x80).contains(&b[0]) && line.trim().is_empty())
 }
@@ -387,7 +393,7 @@ fn ws_advance(line: &str, max_cols: usize) -> (usize, usize) {
 }
 
 #[inline]
-fn indent(line: &str) -> usize {
+pub(super) fn indent(line: &str) -> usize {
     if !matches!(line.as_bytes().first(), Some(b' ' | b'\t')) {
         0
     } else {
@@ -406,18 +412,13 @@ fn outdent(line: &str, cols: usize) -> &str {
 }
 
 fn join(lines: &[Line<'_>]) -> String {
-    let mut text = String::with_capacity(lines.iter().map(|l| l.text.len() + 1).sum());
-    for (at, l) in lines.iter().enumerate() {
-        if at > 0 {
-            text.push('\n');
-        }
-        text.push_str(l.text);
-    }
-    text
+    let mut out = Vec::with_capacity(lines.len());
+    lines.iter().for_each(|l| out.push(l.text));
+    out.join("\n")
 }
 
 #[inline]
-fn fence(body: &str) -> Option<(u8, usize)> {
+pub(super) fn fence(body: &str) -> Option<(u8, usize)> {
     let &mark = body
         .as_bytes()
         .first()
@@ -427,7 +428,7 @@ fn fence(body: &str) -> Option<(u8, usize)> {
 }
 
 #[inline]
-fn heading(body: &str) -> Option<(u8, &str)> {
+pub(super) fn heading(body: &str) -> Option<(u8, &str)> {
     if !body.starts_with('#') {
         return None;
     }

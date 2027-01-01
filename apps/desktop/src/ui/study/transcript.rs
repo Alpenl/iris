@@ -52,16 +52,14 @@ pub(super) struct Document {
     cut: Cut,
     digest: String,
     lines: Lines,
-    sent: Option<Command>,
+    pub(super) sent: Option<Command>,
 }
 
-// A clock change or a reply to an earlier click on the same timestamp is
-// not evidence that this request reached the decoder.
 fn settle(sent: &mut Option<Command>, receipts: &[Receipt]) -> Option<bool> {
-    let request = (*sent)?;
-    let applied = if receipts.contains(&Receipt::Rejected(request)) {
+    let req = (*sent)?;
+    let applied = if receipts.contains(&Receipt::Rejected(req)) {
         false
-    } else if receipts.contains(&Receipt::Applied(request)) {
+    } else if receipts.contains(&Receipt::Applied(req)) {
         true
     } else {
         return None;
@@ -103,7 +101,7 @@ impl Panel {
     }
 }
 
-fn stamp(ms: u64) -> String {
+pub(super) fn stamp(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         ms / 3_600_000,
@@ -121,9 +119,9 @@ fn read(path: &Path, duration: Duration) -> Option<Lines> {
         return None;
     }
     let path = crate::startup::resolve_local(path)?;
-    if !path.extension()?.eq_ignore_ascii_case("srt") {
-        return None;
-    }
+    path.extension()?
+        .eq_ignore_ascii_case("srt")
+        .then_some(())?;
     Lines::new(
         Selection::subtitle_file(&path)?,
         duration.as_millis().try_into().ok()?,
@@ -209,36 +207,26 @@ impl Desktop {
         {
             return;
         }
-        let Some(cut) = self
-            .transcript_cut()
-            .filter(|cut| cut.target == entry.target)
-        else {
-            self.study_done(super::CHANGED, window, cx);
-            return;
+        let Some(cut) = self.transcript_cut().filter(|c| c.target == entry.target) else {
+            return self.study_done(super::CHANGED, window, cx);
         };
         if action == Choose {
-            self.pick_transcript(entry, cut, window, cx);
-            return;
+            return self.pick_transcript(entry, cut, window, cx);
         }
-        let Some(doc) = &panel.transcript else {
-            return;
-        };
+        let Some(doc) = &panel.transcript else { return };
         if doc.cut != cut
             || panel
                 .catalog
                 .as_ref()
                 .is_none_or(|c| c.digest != doc.digest)
         {
-            self.clear_transcript(super::CHANGED, window, cx);
-            return;
+            return self.clear_transcript(super::CHANGED, window, cx);
         }
         if action == Remove {
-            self.clear_transcript("已移除本次转写，原文件未更改。", window, cx);
-            return;
+            return self.clear_transcript("已移除本次转写，原文件未更改。", window, cx);
         }
-        if action == Jump || action == Quote {
-            self.use_transcript(entry, action, window, cx);
-            return;
+        if matches!(action, Jump | Quote) {
+            return self.use_transcript(entry, action, window, cx);
         }
         let ms = self.transcript_ms();
         let Some(panel) = &mut self.study.panel else {
@@ -247,7 +235,6 @@ impl Desktop {
         let Some(doc) = &mut panel.transcript else {
             return;
         };
-        // Navigating again owns the status line; ignore a delayed seek reply.
         doc.sent = None;
         panel.status = match action {
             Pin if !doc.lines.pin(ms) => "此处没有转写文字，请选择上一句或下一句。",
@@ -264,17 +251,11 @@ impl Desktop {
         }
     }
 
-    fn clear_transcript(
-        &mut self,
-        message: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(panel) = &mut self.study.panel {
-            panel.transcript = None;
-            panel.status = message;
+    fn clear_transcript(&mut self, msg: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.study.panel {
+            (p.transcript, p.status) = (None, msg);
         }
-        self.mount_study(window, cx);
+        self.mount_study(w, cx);
     }
 
     fn pick_transcript(
@@ -302,15 +283,14 @@ impl Desktop {
             let _ = weak.update_in(cx, |view, window, cx| {
                 view.choosing = false;
                 cx.notify();
-                let Some(panel) = view.study.panel.as_ref() else {
-                    return;
-                };
-                if !Arc::ptr_eq(&surface, &panel.surface)
-                    || !foreground(window)
-                    || view.transcript_cut() != Some(cut)
-                    || !view.study_live(cx)
-                    || !panel.transcript_controls(&entry).contains(&Choose)
-                {
+                let ok = view.study.panel.as_ref().is_some_and(|p| {
+                    Arc::ptr_eq(&surface, &p.surface)
+                        && foreground(window)
+                        && view.transcript_cut() == Some(cut)
+                        && view.study_live(cx)
+                        && p.transcript_controls(&entry).contains(&Choose)
+                });
+                if !ok {
                     return;
                 }
                 let path = match result {
@@ -319,19 +299,19 @@ impl Desktop {
                     _ => return view.study_done("请选择一份本地 SRT 文件。", window, cx),
                 };
                 let Some(guard) = view.study_guard(&entry, Capability::ReadSubtitleCue, cx) else {
-                    view.revoke_study(window, cx);
-                    return;
+                    return view.revoke_study(window, cx);
                 };
                 view.study_pending(&guard, "正在读取所选 SRT…", window, cx);
+                let worker = guard.clone();
                 cx.spawn_in(window, async move |weak, cx| {
-                    let worker = guard.clone();
                     let loaded = cx
                         .background_executor()
                         .spawn(async move {
-                            if !worker.active() {
-                                return None;
-                            }
-                            read(&path, cut.duration).filter(|_| worker.active())
+                            worker
+                                .active()
+                                .then(|| read(&path, cut.duration))
+                                .flatten()
+                                .filter(|_| worker.active())
                         })
                         .await;
                     let _ = weak.update_in(cx, |view, window, cx| {
@@ -344,12 +324,8 @@ impl Desktop {
                             && let Some(catalog) = &panel.catalog
                             && let Some(lines) = loaded
                         {
-                            panel.transcript = Some(Document {
-                                cut,
-                                digest: catalog.digest.clone(),
-                                lines,
-                                sent: None,
-                            });
+                            let digest = catalog.digest.clone();
+                            panel.transcript = Some(Document { cut, digest, lines, sent: None });
                             "正在跟随本地 SRT。选中一句后可定位，选择媒体笔记后可摘录。"
                         } else {
                             "无法读取。请选择本地 UTF-8 SRT，文件不超过 8 MiB、每句不超过 4096 字节，时间需在媒体范围内。"
@@ -386,6 +362,7 @@ impl Desktop {
             && let Some(doc) = &mut panel.transcript
             && let Some(applied) = settle(&mut doc.sent, receipts)
             && panel.pending.is_none()
+            && panel.review.is_none()
             && !panel.discard
         {
             panel.status = if applied {
@@ -393,6 +370,7 @@ impl Desktop {
             } else {
                 "播放器拒绝了定位，请重试。"
             };
+            cx.notify();
         }
     }
 }

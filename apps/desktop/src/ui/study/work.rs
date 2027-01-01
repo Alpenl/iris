@@ -3,14 +3,15 @@
 use super::{
     Addition, AppendTarget, Capability, Command, Contribution, Invocation, Mode, NoteTarget, Target,
 };
-use iris_base::rt::CancelToken;
+use iris_base::{rt::CancelToken, text::has_control_or_bidi};
 use iris_data::{
-    annotations::Draft,
+    annotations::{Draft, Latest, Note},
     db::{Database, DbError},
     library::LibraryIndex,
 };
 use iris_plugin_host::highlights::DeliveryOutcome as Outcome;
-use std::{sync::Arc, time::Instant};
+use std::{cmp::Reverse, collections::HashSet, sync::Arc, time::Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone)]
 pub(super) struct Guard {
@@ -144,27 +145,42 @@ fn accepts(target: Target, mode: Mode, row: AppendTarget) -> bool {
 }
 
 fn preview(text: &str, mode: Mode) -> String {
-    // This stays in the native confirmation UI. A sender only receives
-    // the delivery outcome. Never send it this label or the original.
-    let text = if mode == Mode::Minutes {
+    let lines = if mode == Mode::Minutes {
         text.lines()
             .find(|s| !s.trim().is_empty())
-            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>()
     } else {
-        text
+        let mut tail: Vec<_> = text.lines().rev().take(5).collect();
+        tail.reverse();
+        tail
     };
-    let mut lines = text.lines().rev().take(5).collect::<Vec<_>>();
-    lines.reverse();
-    let s = lines.join("\n");
-    let mut preview: String = s
-        .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .take(380)
-        .collect();
-    if preview.trim().is_empty() {
-        preview = "空白笔记".into()
+    let (mut out, mut chars) = (String::new(), 0usize);
+    'outer: for (idx, line) in lines.into_iter().enumerate() {
+        if idx > 0 {
+            if chars >= 380 {
+                break;
+            }
+            out.push('\n');
+            chars += 1;
+        }
+        for g in line.graphemes(true) {
+            if has_control_or_bidi(g) || g.chars().any(char::is_control) {
+                continue;
+            }
+            let len = g.chars().count();
+            if chars + len > 380 {
+                break 'outer;
+            }
+            chars += len;
+            out.push_str(g);
+        }
     }
-    preview
+    if out.trim().is_empty() {
+        "空白笔记".into()
+    } else {
+        out
+    }
 }
 
 fn catalog(
@@ -175,12 +191,10 @@ fn catalog(
     selected: Option<AppendTarget>,
     digest: String,
 ) -> Result<Catalog, DbError> {
-    let mut rows = Vec::new();
-    let mut open = std::collections::HashSet::new();
+    let (mut rows, mut open) = (Vec::new(), HashSet::new());
     for draft in db.drafts()?.open {
         guard.check()?;
         if matches!(draft.target(), NoteTarget::Unmatched(_)) {
-            // Retain unmatched originals without letting them block other notes.
             continue;
         }
         let to = draft.append_target(db)?;
@@ -192,9 +206,8 @@ fn catalog(
             });
         }
     }
-    for id in db.search_notes("")?.matches {
+    let mut push_saved = |note: Note| -> Result<(), DbError> {
         guard.check()?;
-        let note = db.note(id)?;
         if let Some(to) = note.append_target()
             && accepts(target, mode, to)
             && !open.contains(&to.note)
@@ -203,6 +216,21 @@ fn catalog(
                 target: to,
                 preview: preview(note.markdown(), mode),
             });
+        }
+        Ok(())
+    };
+    if mode != Mode::Minutes {
+        for item in db.notes_about(target.media, None)? {
+            if let Latest::Saved(note) = item {
+                push_saved(note)?;
+            }
+        }
+    } else {
+        let mut saved = Vec::new();
+        db.visit_notes("", |note| saved.push(note))?;
+        saved.sort_by_key(|n| Reverse(n.revision()));
+        for note in saved {
+            push_saved(note)?;
         }
     }
     let selected = selected.and_then(|s| rows.iter().position(|r| r.target == s));
@@ -218,23 +246,33 @@ fn editor(db: &Database<'_>, row: AppendTarget) -> Result<Draft, DbError> {
     if row.draft.is_some() {
         return open
             .into_iter()
-            .find(|draft| draft.append_target(db) == Ok(row))
+            .find(|d| d.append_target(db) == Ok(row))
             .ok_or(DbError::Conflict);
     }
-    if open.iter().any(|draft| {
-        draft
-            .append_target(db)
-            .is_ok_and(|target| target.note == row.note)
-    }) {
+    if open
+        .iter()
+        .any(|d| d.append_target(db).is_ok_and(|t| t.note == row.note))
+    {
         return Err(DbError::Conflict);
     }
-    for id in db.search_notes("")?.matches {
-        let note = db.note(id)?;
-        if note.append_target() == Some(row) {
-            return note.edit();
-        }
+    if let Some(media) = row.media {
+        return db
+            .notes_about(media, None)?
+            .into_iter()
+            .find_map(|item| match item {
+                Latest::Saved(n) if n.append_target() == Some(row) => Some(n),
+                _ => None,
+            })
+            .ok_or(DbError::Conflict)?
+            .edit();
     }
-    Err(DbError::Conflict)
+    let mut found = None;
+    db.visit_notes("", |n| {
+        if found.is_none() && n.append_target() == Some(row) {
+            found = Some(n)
+        }
+    })?;
+    found.ok_or(DbError::Conflict)?.edit()
 }
 
 fn commit(

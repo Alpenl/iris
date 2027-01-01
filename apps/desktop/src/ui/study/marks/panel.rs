@@ -14,15 +14,15 @@ use gpui::{
 };
 
 // Calibrated theme-independent color-label swatches matching main (`annotations.rs`).
-const fn color_swatch_hex(label: ColorLabel) -> u32 {
+const fn color_meta(label: ColorLabel) -> (u32, &'static str, &'static str) {
     match label {
-        ColorLabel::Red => 0xE75654,
-        ColorLabel::Orange => 0xEF913A,
-        ColorLabel::Yellow => 0xE7BE43,
-        ColorLabel::Green => 0x48B683,
-        ColorLabel::Blue => 0x528DEA,
-        ColorLabel::Purple => 0xA079D7,
-        ColorLabel::Gray => 0x94979E,
+        ColorLabel::Red => (0xE75654, "红色", "Red"),
+        ColorLabel::Orange => (0xEF913A, "橙色", "Orange"),
+        ColorLabel::Yellow => (0xE7BE43, "黄色", "Yellow"),
+        ColorLabel::Green => (0x48B683, "绿色", "Green"),
+        ColorLabel::Blue => (0x528DEA, "蓝色", "Blue"),
+        ColorLabel::Purple => (0xA079D7, "紫色", "Purple"),
+        ColorLabel::Gray => (0x94979E, "灰色", "Gray"),
     }
 }
 
@@ -37,55 +37,46 @@ enum Button {
 }
 
 fn color_name(a: Appearance, color: Option<ColorLabel>) -> &'static str {
-    use ColorLabel::*;
     match color {
         None => a.label("无色标", "No label"),
-        Some(Red) => a.label("红色", "Red"),
-        Some(Orange) => a.label("橙色", "Orange"),
-        Some(Yellow) => a.label("黄色", "Yellow"),
-        Some(Green) => a.label("绿色", "Green"),
-        Some(Blue) => a.label("蓝色", "Blue"),
-        Some(Purple) => a.label("紫色", "Purple"),
-        Some(Gray) => a.label("灰色", "Gray"),
+        Some(c) => {
+            let (_, zh, en) = color_meta(c);
+            a.label(zh, en)
+        }
     }
 }
 
 impl Button {
     fn label(self, a: Appearance, rejected: bool) -> (String, String) {
-        use Button::*;
-        use Edit::*;
+        use {Button::*, Edit::*};
         let (id, zh, en) = match self {
-            Close => ("marks-close", "关闭", "Close"),
-            Change(Read) => ("marks-read", "重新读取", "Reload"),
-            Change(Undo) => ("marks-undo", "撤销", "Undo"),
-            Change(Redo) => ("marks-redo", "重做", "Redo"),
-            Change(Reject) if rejected => ("marks-restore", "取消淘汰", "Clear rejection"),
-            Change(Reject) => ("marks-reject", "标记淘汰", "Mark rejected"),
-            Change(Rate(0)) => ("marks-unrate", "清除评分", "Clear rating"),
+            Close => ("close", "关闭", "Close"),
+            Change(Read) => ("read", "重新读取", "Reload"),
+            Change(Undo) => ("undo", "撤销", "Undo"),
+            Change(Redo) => ("redo", "重做", "Redo"),
+            Change(Reject) if rejected => ("restore", "取消淘汰", "Clear rejection"),
+            Change(Reject) => ("reject", "标记淘汰", "Mark rejected"),
+            Change(Rate(0)) => ("unrate", "清除评分", "Clear rating"),
             Change(Rate(n)) => {
-                let label = if a.english() {
-                    if n == 1 {
-                        "1 star".into()
-                    } else {
-                        format!("{n} stars")
-                    }
-                } else {
-                    format!("{n} 星")
+                let s = match (a.english(), n) {
+                    (true, 1) => "1 star".into(),
+                    (true, _) => format!("{n} stars"),
+                    (false, _) => format!("{n} 星"),
                 };
-                return (format!("marks-rate-{n}"), label);
+                return (format!("marks-rate-{n}"), s);
             }
-            Change(Color(None)) => ("marks-unlabel", "清除色标", "Clear label"),
-            Change(Color(Some(color))) => {
-                let name = color_name(a, Some(color));
-                let label = if a.english() {
+            Change(Color(None)) => ("unlabel", "清除色标", "Clear label"),
+            Change(Color(Some(c))) => {
+                let name = color_name(a, Some(c));
+                let s = if a.english() {
                     format!("{name} label")
                 } else {
                     format!("{name}标记")
                 };
-                return (format!("marks-color-{}", color.as_str()), label);
+                return (format!("marks-color-{}", c.as_str()), s);
             }
         };
-        (id.into(), a.label(zh, en).into())
+        (format!("marks-{id}"), a.label(zh, en).into())
     }
 
     fn place(self) -> Place {
@@ -227,8 +218,7 @@ impl Desktop {
             let prior = editor.prior.upgrade().unwrap_or_else(|| self.focus.clone());
             let state = &mut self.study.marks;
             state.cancel();
-            state.editor = None;
-            state.watch = None;
+            (state.editor, state.watch) = (None, None);
             window.focus(&prior, cx);
             cx.notify();
         }
@@ -243,8 +233,7 @@ impl Desktop {
         let Some(editor) = self.study.marks.editor.as_ref() else {
             return;
         };
-        let key = &event.keystroke;
-        let mods = key.modifiers;
+        let (key, mods) = (&event.keystroke, event.keystroke.modifiers);
         if !foreground(window) || mods.alt || mods.control || mods.platform {
             return;
         }
@@ -329,53 +318,49 @@ impl State {
                         t,
                     ));
                 }
-                Button::Change(Edit::Read) => {
-                    top.push(style_button(base, quiet(ButtonSize::Md), t).child(label));
+                Button::Change(Edit::Read | Edit::Undo | Edit::Redo) => {
+                    let dst = if matches!(button, Button::Change(Edit::Read)) {
+                        &mut top
+                    } else {
+                        &mut aside
+                    };
+                    dst.push(style_button(base, quiet(ButtonSize::Md), t).child(label));
                 }
                 Button::Change(Edit::Rate(n)) if *n != 0 => {
-                    let filled = marks.is_some_and(|m| *n <= m.rating());
-                    let (glyph, ink) = if filled {
+                    let (g, ink) = if marks.is_some_and(|m| *n <= m.rating()) {
                         (Glyph::StarFill, star_color(t))
                     } else {
                         (Glyph::Star, t.text_dim)
                     };
-                    let star = icons::render(glyph, IconSize::Md, ink, t).into_any_element();
-                    stars.push(square(base, star));
+                    stars.push(square(
+                        base,
+                        icons::render(g, IconSize::Md, ink, t).into_any_element(),
+                    ));
                 }
                 Button::Change(Edit::Color(Some(c))) => {
-                    let dot = color_dot(color_swatch_hex(*c), 12., t).into_any_element();
+                    let dot = color_dot(color_meta(*c).0, 12., t).into_any_element();
                     colors.push(
                         square(base, dot)
                             .when(current, |v| v.bg(t.selected))
                             .tooltip(tooltip_view(t, label, None)),
                     );
                 }
-                Button::Change(Edit::Rate(_)) => {
-                    stars.push(
+                Button::Change(Edit::Rate(_) | Edit::Color(None)) => {
+                    let dst = if matches!(button, Button::Change(Edit::Rate(_))) {
+                        &mut stars
+                    } else {
+                        &mut colors
+                    };
+                    dst.push(
                         style_button(base, quiet(ButtonSize::Sm), t)
                             .ml_auto()
                             .child(label),
                     );
                 }
-                Button::Change(Edit::Color(None)) => {
-                    colors.push(
-                        style_button(base, quiet(ButtonSize::Sm), t)
-                            .ml_auto()
-                            .child(label),
-                    );
+                Button::Change(Edit::Reject) => {
+                    let st = ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md);
+                    answers.push(style_button(base, st, t).child(label));
                 }
-                Button::Change(Edit::Undo | Edit::Redo) => {
-                    aside.push(style_button(base, quiet(ButtonSize::Md), t).child(label));
-                }
-                // A rejection only marks the photo and can be cleared again.
-                Button::Change(Edit::Reject) => answers.push(
-                    style_button(
-                        base,
-                        ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
-                        t,
-                    )
-                    .child(label),
-                ),
             }
         }
 
@@ -391,6 +376,14 @@ impl State {
             )
         };
         let body = summary.clone().map(|text| {
+            let summary_el = div()
+                .id("marks-summary")
+                .role(Role::Document)
+                .accessibility_id("marks-summary")
+                .aria_label(text.clone())
+                .w_full()
+                .pb(t.sp_1)
+                .child(text);
             div()
                 .id("marks-body")
                 .w_full()
@@ -401,16 +394,7 @@ impl State {
                 .flex()
                 .flex_col()
                 .gap(t.sp_2)
-                .child(
-                    div()
-                        .id("marks-summary")
-                        .role(Role::Document)
-                        .accessibility_id("marks-summary")
-                        .aria_label(text.clone())
-                        .w_full()
-                        .pb(t.sp_1)
-                        .child(text),
-                )
+                .child(summary_el)
                 .child(row(a.label("评分", "Rating")).children(stars))
                 .child(row(a.label("色标", "Label")).children(colors))
         });
@@ -418,49 +402,38 @@ impl State {
             Some(current) => format!("{current} · {}", editor.status),
             None => editor.status.into(),
         };
+        let tone = if empty {
+            BannerTone::Accent
+        } else {
+            BannerTone::Info
+        };
         let status = div()
             .w_full()
             .flex_none()
             .px(px(16.))
             .pb(px(12.))
             .when(empty, |v| v.pt(px(16.)))
-            .child(
-                status_banner(
-                    "marks-status",
-                    editor.status,
-                    if empty {
-                        BannerTone::Accent
-                    } else {
-                        BannerTone::Info
-                    },
-                    t,
-                )
-                .aria_label(announcement),
-            );
+            .child(status_banner("marks-status", editor.status, tone, t).aria_label(announcement));
         let top = hstack(4.).flex_none().children(top).into_any_element();
-        let scale = t.ui_scale.max(1.);
-        let card = modal_card(
-            &editor.dialog,
-            title,
-            (480. * scale).round(),
-            (560. * scale).round(),
-            false,
-            t,
-        )
-        .accessibility_id("marks-dialog")
-        .font_family(a.font())
-        .text_size(t.text_md)
-        .text_color(t.text)
-        .child(modal_header(None, title, None, Some(top), t))
-        .children(body)
-        .child(status)
-        .when(!answers.is_empty(), |v| {
-            v.child(
-                modal_footer(t)
-                    .child(hstack(4.).ml(px(-7.)).mr_auto().children(aside))
-                    .children(answers),
-            )
-        });
+        let (w, h) = (
+            (480. * t.ui_scale.max(1.)).round(),
+            (560. * t.ui_scale.max(1.)).round(),
+        );
+        let card = modal_card(&editor.dialog, title, w, h, false, t)
+            .accessibility_id("marks-dialog")
+            .font_family(a.font())
+            .text_size(t.text_md)
+            .text_color(t.text)
+            .child(modal_header(None, title, None, Some(top), t))
+            .children(body)
+            .child(status)
+            .when(!answers.is_empty(), |v| {
+                v.child(
+                    modal_footer(t)
+                        .child(hstack(4.).ml(px(-7.)).mr_auto().children(aside))
+                        .children(answers),
+                )
+            });
         Some(
             modal_backdrop("marks-backdrop", px(0.), t)
                 .on_pinch(|_, _, cx| cx.stop_propagation())

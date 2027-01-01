@@ -74,16 +74,13 @@ pub(super) fn levels(
                 }
                 let slice = &mut buf[..(count * stride) as usize];
                 source.read_exact(slice).ok()?;
-                let energy = slice
+                let sum: f64 = slice
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|p| {
-                        let v = f64::from(i16::from_le_bytes(*p)) / 32768.;
-                        v * v
-                    })
-                    .sum::<f64>()
-                    / (slice.len() / 2) as f64;
+                    .map(|p| (f64::from(i16::from_le_bytes(*p)) / 32768.).powi(2))
+                    .sum();
+                let energy = sum / (slice.len() / 2) as f64;
                 let db = (10. * energy.max(1e-12).log10()) as f32;
                 levels.push((start_ms + first * 1000 / rate, db));
             }

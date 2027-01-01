@@ -26,17 +26,13 @@ pub(super) struct Citation {
 impl Citation {
     pub(super) fn resolve(&self, db: &Database<'_>, guard: &Guard) -> Result<Duration, DbError> {
         guard.check()?;
-        let target = self.cut.target;
-        let digest = work::digest(db, target)?;
-        let requested = NoteTarget::Media(target.media).seek(
-            &self.marker,
-            target.media,
-            &digest,
-            self.cut.duration,
-        );
+        let t = self.cut.target;
+        let digest = work::digest(db, t)?;
+        let req =
+            NoteTarget::Media(t.media).seek(&self.marker, t.media, &digest, self.cut.duration);
         guard.check()?;
-        match requested {
-            Some(Action::Seek(position)) => Ok(position),
+        match req {
+            Some(Action::Seek(pos)) => Ok(pos),
             _ => Err(DbError::Stale),
         }
     }
@@ -45,12 +41,13 @@ impl Citation {
 impl Document {
     pub(super) fn citation(&self) -> Option<Citation> {
         let line = self.lines.selected()?;
+        let marker = TimeLink {
+            position_ms: line.span.start,
+            media: Some(self.digest.clone()),
+        };
         Some(Citation {
             cut: self.cut,
-            marker: TimeLink {
-                position_ms: line.span.start,
-                media: Some(self.digest.clone()),
-            },
+            marker,
         })
     }
 
@@ -67,19 +64,20 @@ impl Document {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let position = Position {
+        let pos = Position {
             scene,
             ms: line.span.start,
             digest: &self.digest,
         };
+        let cap = Captured::Subtitle(line.text.to_string());
         let mut work = None;
-        Insertion::begin(host, event, target, position)?.finish(
+        Insertion::begin(host, event, target, pos)?.finish(
             host,
             Some(target),
-            position,
-            Captured::Subtitle(line.text.to_string()),
-            |to, item| {
-                work = Some(Work::Insert(to, item));
+            pos,
+            cap,
+            |to, v| {
+                work = Some(Work::Insert(to, v));
                 Outcome::Unknown
             },
         )?;
@@ -139,31 +137,25 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = &self.study.panel else {
+        let (Some(panel), Some(scene)) = (self.study.panel.as_ref(), self.study_scene(&entry))
+        else {
             return;
         };
         let Some(doc) = &panel.transcript else {
             return;
         };
-        let Some(scene) = self.study_scene(&entry) else {
-            return;
-        };
         let cap = Capability::ReadSubtitleCue;
         let Some(mut guard) = self.study_guard(&entry, cap, cx) else {
-            self.revoke_study(window, cx);
-            return;
+            return self.revoke_study(window, cx);
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         guard.limit(deadline);
         if action == Control::Quote {
-            let Some(row) = panel.row() else {
-                return;
-            };
-            let result = entry.call(self, cap, cx, |host, binding| {
-                let event = Invocation::begin(host, binding, deadline)?;
-                doc.quote(host, event, scene, row)
-            });
-            match result {
+            let Some(row) = panel.row() else { return };
+            match entry.call(self, cap, cx, |host, b| {
+                let ev = Invocation::begin(host, b, deadline)?;
+                doc.quote(host, ev, scene, row)
+            }) {
                 Ok(task) => self.study_work(guard, task, None, window, cx),
                 Err(_) => self.study_done("无法验证所选句或写入授权，没有摘录。", window, cx),
             }
@@ -176,16 +168,14 @@ impl Desktop {
             return;
         };
         let Some(profile) = self.profile.as_ref() else {
-            self.study_done(CHANGED, window, cx);
-            return;
+            return self.study_done(CHANGED, window, cx);
         };
         let writer = guard.clone();
         let Ok(task) = profile.submit(move |db| {
-            let position = citation.resolve(db, &writer)?;
-            Ok::<_, DbError>((citation, position))
+            let pos = citation.resolve(db, &writer)?;
+            Ok::<_, DbError>((citation, pos))
         }) else {
-            self.study_done(BUSY, window, cx);
-            return;
+            return self.study_done(BUSY, window, cx);
         };
         self.study_pending(&guard, "正在核对所选句和当前媒体…", window, cx);
         cx.spawn_in(window, async move |weak, cx| {
@@ -195,12 +185,10 @@ impl Desktop {
                     return;
                 }
                 let Ok(Ok((citation, position))) = reply else {
-                    view.study_done(CHANGED, window, cx);
-                    return;
+                    return view.study_done(CHANGED, window, cx);
                 };
                 if view.study_scene(&entry) != Some(scene) {
-                    view.study_done(CHANGED, window, cx);
-                    return;
+                    return view.study_done(CHANGED, window, cx);
                 }
                 let link = Link {
                     window,

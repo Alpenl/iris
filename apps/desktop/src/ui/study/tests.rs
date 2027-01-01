@@ -91,15 +91,24 @@ pub(super) fn approved(
     }
     let entry = Contribution::bind(&index, &session, &owner, scope, 1, command, target).unwrap();
     assert!(!entry.auth.contains(Capability::InsertVideoFrame));
-    let sessions = std::slice::from_mut(&mut session);
-    let guard = Guard::new(
-        &entry,
-        entry.primary,
-        Arc::new(entry.auth.lease(&index, sessions, entry.primary).unwrap()),
-        Arc::new(entry.auth.lease(&index, sessions, entry.primary).unwrap()),
-    )
-    .unwrap();
+    let guard = guard_for(&entry, &index, &mut session, entry.primary);
     (index, session, entry, guard)
+}
+
+pub(super) fn guard_for(
+    entry: &Contribution,
+    index: &ManifestIndex,
+    session: &mut Session,
+    cap: Capability,
+) -> Guard {
+    let sessions = std::slice::from_mut(session);
+    Guard::new(
+        entry,
+        cap,
+        Arc::new(entry.auth.lease(index, sessions, entry.primary).unwrap()),
+        Arc::new(entry.auth.lease(index, sessions, cap).unwrap()),
+    )
+    .unwrap()
 }
 
 pub(super) fn row(reply: work::Reply) -> AppendTarget {
@@ -178,6 +187,20 @@ fn expired_review_lost_activation_and_reissued_grants_cannot_revive_queued_work(
     });
 }
 
+macro_rules! with_auth {
+    ($entry:expr, $index:expr, $session:expr, $cap:expr, |$host:ident, $grant:ident| $body:block) => {
+        $entry
+            .auth
+            .with(
+                $index,
+                std::slice::from_mut(&mut $session),
+                $cap,
+                |$host, $grant| $body,
+            )
+            .unwrap()
+    };
+}
+
 #[test]
 fn note_and_current_subtitle_survive_save_but_stale_or_revoked_work_cannot_append() {
     with_library(|db, target| {
@@ -208,43 +231,30 @@ fn note_and_current_subtitle_survive_save_but_stale_or_revoked_work_cannot_appen
             digest: &digest,
         };
         let cap = Capability::ReadSubtitleCue;
-        let sessions = std::slice::from_mut(&mut session);
-        let subtitle = Guard::new(
-            &entry,
-            cap,
-            Arc::new(entry.auth.lease(&index, sessions, entry.primary).unwrap()),
-            Arc::new(entry.auth.lease(&index, sessions, cap).unwrap()),
-        )
-        .unwrap();
-        assert_eq!(
-            work::run(
-                db,
-                &subtitle,
-                target,
-                entry.mode,
-                Some(&digest),
-                Work::Save(edited)
-            )
-            .outcome,
-            Outcome::Rejected
+        let subtitle = guard_for(&entry, &index, &mut session, cap);
+        let bad_save = work::run(
+            db,
+            &subtitle,
+            target,
+            entry.mode,
+            Some(&digest),
+            Work::Save(edited),
         );
+        assert_eq!(bad_save.outcome, Outcome::Rejected);
         let mut task = None;
-        entry
-            .auth
-            .with(&index, sessions, cap, |host, binding| {
-                let event = Invocation::begin(host, binding, expires())?;
-                Insertion::begin(host, event, edited, position)?.finish(
-                    host,
-                    Some(edited),
-                    position,
-                    Captured::Subtitle("当前字幕".into()),
-                    |to, item| {
-                        task = Some(Work::Insert(to, item));
-                        Outcome::Unknown
-                    },
-                )
-            })
-            .unwrap();
+        with_auth!(entry, &index, session, cap, |host, binding| {
+            let event = Invocation::begin(host, binding, expires())?;
+            Insertion::begin(host, event, edited, position)?.finish(
+                host,
+                Some(edited),
+                position,
+                Captured::Subtitle("当前字幕".into()),
+                |to, item| {
+                    task = Some(Work::Insert(to, item));
+                    Outcome::Unknown
+                },
+            )
+        });
         let added = row(work::run(
             db,
             &subtitle,
@@ -258,13 +268,9 @@ fn note_and_current_subtitle_survive_save_but_stale_or_revoked_work_cannot_appen
         assert!(saved.draft.is_none());
         let token = db.search_notes("").unwrap().matches[0];
         let document = db.note(token).unwrap();
-        assert!(document.markdown().contains("我的批注"));
-        assert!(document.markdown().contains("当前字幕"));
-        assert!(
-            document
-                .markdown()
-                .contains(&format!("#t=2500&media={digest}"))
-        );
+        for needle in ["我的批注", "当前字幕", &format!("#t=2500&media={digest}")] {
+            assert!(document.markdown().contains(needle));
+        }
 
         let mut peer = document.edit().unwrap();
         peer.markdown.push_str("\n\n另一个窗口");
@@ -290,38 +296,22 @@ fn native_minutes_must_be_reviewed_once_and_do_not_target_a_peer_draft() {
             work::run(db, &guard, target, entry.mode, None, command)
         };
         let selected = row(apply(db, Work::New));
-        let mut deliveries = Deliveries::default();
-        let mut task = None;
-        entry
-            .auth
-            .with(
-                &index,
-                std::slice::from_mut(&mut session),
-                entry.primary,
-                |host, grant| {
-                    let event = Invocation::begin(host, grant, expires())?;
-                    let review =
-                        deliveries.review_minutes(host, event, selected, "这是一条纪要".into())?;
-                    assert!(review.note == Some(selected));
-                    deliveries.confirm_note(
-                        review.id,
-                        host,
-                        Some(selected),
-                        None,
-                        |to, item| {
-                            task = Some(Work::Insert(to, item));
-                            Outcome::Unknown
-                        },
-                    )?;
-                    assert!(
-                        deliveries
-                            .confirm_note(review.id, host, Some(selected), None, |_, _| panic!())
-                            .is_err()
-                    );
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let (mut deliveries, mut task) = (Deliveries::default(), None);
+        with_auth!(entry, &index, session, entry.primary, |host, grant| {
+            let event = Invocation::begin(host, grant, expires())?;
+            let review = deliveries.review_minutes(host, event, selected, "这是一条纪要".into())?;
+            assert!(review.note == Some(selected));
+            deliveries.confirm_note(review.id, host, Some(selected), None, |to, item| {
+                task = Some(Work::Insert(to, item));
+                Outcome::Unknown
+            })?;
+            assert!(
+                deliveries
+                    .confirm_note(review.id, host, Some(selected), None, |_, _| panic!())
+                    .is_err()
+            );
+            Ok(())
+        });
         let token = db.search_notes("").unwrap().matches[0];
         assert!(db.note(token).unwrap().markdown().is_empty());
         let committed = row(apply(db, task.unwrap()));
@@ -331,11 +321,75 @@ fn native_minutes_must_be_reviewed_once_and_do_not_target_a_peer_draft() {
         let mut peer = note.edit().unwrap();
         peer.checkpoint(db).unwrap();
         assert!(apply(db, Work::Read).result.unwrap().rows.is_empty());
-        let failed = apply(
-            db,
-            Work::Insert(committed, Addition::Minutes("另一次".into())),
-        );
-        assert_eq!(failed.outcome, Outcome::Rejected);
+        let dup = Work::Insert(committed, Addition::Minutes("另一次".into()));
+        assert_eq!(apply(db, dup).outcome, Outcome::Rejected);
         assert_eq!(db.note(token).unwrap().revision(), committed.revision);
+    });
+}
+
+#[test]
+fn study_preview_preserves_emoji_graphemes_strips_bidi_and_filters_target_notes() {
+    use iris_data::annotations::Draft;
+    with_library(|db, target| {
+        let (_index, _session, entry, guard) = approved(target, true);
+        let digest = work::digest(db, target).unwrap();
+        for i in 0..8 {
+            let mut other = Draft::new(db, NoteTarget::General).unwrap();
+            other.markdown = format!("通用 {i}");
+            other.save(db).unwrap();
+        }
+        let body = format!("{}\u{202E}👨‍👩‍👧", "山".repeat(378));
+        let mut draft = Draft::new(db, NoteTarget::Media(target.media)).unwrap();
+        draft.markdown = body.clone();
+        draft.checkpoint(db).unwrap();
+        let to = draft.append_target(db).unwrap();
+        let rec = work::run(
+            db,
+            &guard,
+            target,
+            entry.mode,
+            Some(&digest),
+            Work::Record(to, body),
+        );
+        assert_eq!(rec.outcome, Outcome::Failed);
+        let catalog = work::run(db, &guard, target, entry.mode, Some(&digest), Work::Read)
+            .result
+            .unwrap();
+        assert_eq!(catalog.rows.len(), 1);
+        let preview = &catalog.rows[0].preview;
+        assert!(!preview.contains('\u{202E}') && !preview.contains('\u{200D}'));
+        assert_eq!(preview, &"山".repeat(378));
+    });
+}
+
+pub(super) fn bench<R>(name: &str, iters: u32, f: impl FnMut() -> R) {
+    crate::ui::notes::bench_run("BENCH_HOTSPOT", name, iters, f);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_study_deliverable_hotspots() {
+    use iris_data::annotations::Draft;
+    with_library(|db, target| {
+        let (_index, _session, entry, guard) = approved(target, true);
+        let body = "普通课堂笔记内容，包含多行观察与讨论。\n".repeat(40);
+        for i in 0..300 {
+            let mut d = Draft::new(db, NoteTarget::General).unwrap();
+            d.markdown = format!("# 通用笔记 {i}\n{body}");
+            d.save(db).unwrap();
+        }
+        for i in 0..3 {
+            let mut d = Draft::new(db, NoteTarget::Media(target.media)).unwrap();
+            d.markdown = format!("# 本片笔记 {i}\n{body}");
+            d.save(db).unwrap();
+        }
+        let digest = work::digest(db, target).unwrap();
+        bench("5_study_catalog_read_300_profile_notes", 5, || {
+            work::run(db, &guard, target, entry.mode, Some(&digest), Work::Read)
+                .result
+                .unwrap()
+                .rows
+                .len()
+        });
     });
 }

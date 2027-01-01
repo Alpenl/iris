@@ -20,6 +20,7 @@ pub(super) enum File {
 }
 
 pub(super) struct Enrolling {
+    owner: (u64, u64),
     load: LoadId,
     waiting: Vec<Make>,
     _request: Request,
@@ -27,23 +28,21 @@ pub(super) struct Enrolling {
 
 impl Desktop {
     pub(super) fn unlisted_file(&self) -> Option<&Path> {
-        (self.source_playback.is_none() && self.notes_showing())
-            .then(|| {
-                self.inputs
-                    .current_path(&self.player)
-                    .filter(|p| p.is_absolute())
-            })
-            .flatten()
+        if self.source_playback.is_some() || !self.notes_showing() {
+            return None;
+        }
+        self.inputs
+            .current_path(&self.player)
+            .filter(|p| p.is_absolute())
     }
 
     pub(super) fn note_file(&self, load: LoadId) -> Option<File> {
-        (self.command_owner() == Some(load))
-            .then(|| {
-                self.current_media()
-                    .map(|t| File::Known(t.media))
-                    .or_else(|| self.unlisted_file().map(|p| File::Unlisted(p.to_owned())))
-            })
-            .flatten()
+        if self.command_owner() != Some(load) {
+            return None;
+        }
+        self.current_media()
+            .map(|t| File::Known(t.media))
+            .or_else(|| self.unlisted_file().map(|p| File::Unlisted(p.to_owned())))
     }
 
     pub(super) fn attach_to_notes(
@@ -62,26 +61,38 @@ impl Desktop {
         piece: impl FnOnce(MediaKey) -> Piece + 'static,
         cx: &mut Context<Self>,
     ) {
-        if let Some(entry) = self.notes.enrolling.iter_mut().find(|e| e.load == load) {
-            return entry.waiting.push(Box::new(piece));
+        let Some(owner) = self.note_owner() else {
+            return;
+        };
+        if let Some(e) = self
+            .notes
+            .enrolling
+            .iter_mut()
+            .find(|e| e.load == load && e.owner == owner)
+        {
+            return e.waiting.push(Box::new(piece));
         }
         if let Some(target) = self.current_media().filter(|t| t.load == load) {
             return self.hand_to_notes(piece(target.media), cx);
         }
         let path = match file {
-            Some(File::Known(key)) => return self.hand_to_notes(piece(key), cx),
+            Some(File::Known(key)) if key.profile.0 == owner.0 => {
+                return self.hand_to_notes(piece(key), cx);
+            }
+            Some(File::Known(_)) => return,
             Some(File::Unlisted(path)) => path,
             None => return self.tell_local_only(cx),
         };
         let Some(client) = self.profile.clone() else {
             return;
         };
-        let request = Request::default();
-        let token = request.token();
+        let _request = Request::default();
+        let token = _request.token();
         self.notes.enrolling.push(Enrolling {
+            owner,
             load,
             waiting: vec![Box::new(piece)],
-            _request: request,
+            _request,
         });
         let work = cx
             .background_executor()
@@ -95,14 +106,11 @@ impl Desktop {
             cx.background_executor().timer(PATIENCE).await;
             let _ = view.update(cx, |v, cx| {
                 if v.notes.enrolling.iter().any(|e| e.load == load) {
-                    v.notify_notes(
-                        v.appearance.label(
-                            "文件较大，正在读取，读完就插入",
-                            "This is a large file. It is being read and will be inserted shortly",
-                        ),
-                        false,
-                        cx,
+                    let msg = v.appearance.label(
+                        "文件较大，正在读取，读完就插入",
+                        "This is a large file. It is being read and will be inserted shortly",
                     );
+                    v.notify_notes(msg, false, cx);
                 }
             });
         })
@@ -119,16 +127,23 @@ impl Desktop {
             return;
         };
         let entry = self.notes.enrolling.remove(at);
+        if self.note_owner() != Some(entry.owner) || self.player.phase() == iris_app::Phase::Closed
+        {
+            return;
+        }
         match found {
             Ok(key) => {
-                if self.player.is_current(load) {
+                let current = self.player.is_current(load);
+                if current {
                     self.know_media(key, load);
                     self.follow_notes(cx);
                 }
-                entry
-                    .waiting
-                    .into_iter()
-                    .for_each(|make| self.hand_to_notes(make(key), cx));
+                if current && (self.notes.followed() || self.notes.docked()) {
+                    entry
+                        .waiting
+                        .into_iter()
+                        .for_each(|make| self.hand_to_notes(make(key), cx));
+                }
                 cx.notify();
             }
             Err(error) => self.notify_notes(error.message(self.appearance.english()), true, cx),

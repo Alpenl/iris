@@ -34,37 +34,44 @@ impl Passage {
         english: bool,
         open: Open,
     ) -> Self {
-        let (mut highlights, mut fonts, mut at) = (Vec::new(), Vec::new(), 0);
-        for &(len, mark) in &rich.runs {
-            let range = at..at + len;
-            at = range.end;
-            if mark.0 == 0 {
-                continue;
+        let styled = if rich.is_plain() {
+            StyledText::new(rich.text.clone())
+        } else {
+            let mono = SharedString::from(t.font_mono);
+            let (mut highlights, mut fonts, mut at) =
+                (Vec::with_capacity(rich.runs.len()), Vec::new(), 0);
+            for &(len, mark) in &rich.runs {
+                let range = at..at + len;
+                at = range.end;
+                if mark.0 == 0 {
+                    continue;
+                }
+                if mark.has(Mark::CODE | Mark::STAMP) {
+                    fonts.push((range.clone(), mono.clone()));
+                }
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        color: mark.has(Mark::LINK).then(|| t.accent.into()),
+                        font_weight: mark.has(Mark::BOLD).then_some(FontWeight::BOLD),
+                        font_style: mark.has(Mark::ITALIC).then_some(FontStyle::Italic),
+                        background_color: mark.has(Mark::CODE).then(|| t.surface_raised.into()),
+                        strikethrough: mark.has(Mark::STRIKE).then(|| StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        }),
+                        ..Default::default()
+                    },
+                ));
             }
-            if mark.has(Mark::CODE | Mark::STAMP) {
-                fonts.push((range.clone(), SharedString::from(t.font_mono)));
-            }
-            highlights.push((
-                range,
-                HighlightStyle {
-                    color: mark.has(Mark::LINK).then(|| t.accent.into()),
-                    font_weight: mark.has(Mark::BOLD).then_some(FontWeight::BOLD),
-                    font_style: mark.has(Mark::ITALIC).then_some(FontStyle::Italic),
-                    background_color: mark.has(Mark::CODE).then(|| t.surface_raised.into()),
-                    strikethrough: mark.has(Mark::STRIKE).then(|| StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    }),
-                    ..Default::default()
-                },
-            ));
-        }
+            StyledText::new(rich.text.clone())
+                .with_highlights(highlights)
+                .with_font_family_overrides(fonts)
+        };
         Self {
             id,
             text: rich.text.clone(),
-            styled: StyledText::new(rich.text.clone())
-                .with_highlights(highlights)
-                .with_font_family_overrides(fonts),
+            styled,
             links: rich.links.clone(),
             level,
             t,
@@ -84,13 +91,8 @@ impl Passage {
             return parts;
         }
         let layout = self.styled.layout();
-        let (height, mut origin, mut start, mut first, mut rows) = (
-            layout.line_height(),
-            layout.bounds().origin,
-            0,
-            0,
-            Vec::new(),
-        );
+        let (height, mut origin) = (layout.line_height(), layout.bounds().origin);
+        let (mut start, mut first, mut rows) = (0, 0, Vec::new());
         for line in layout.line_layouts() {
             let text = &line.unwrapped_layout;
             rows.clear();
@@ -195,11 +197,9 @@ impl Element for Passage {
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
     }
-
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
         None
     }
-
     fn a11y_role(&self) -> Option<Role> {
         Some(if self.level.is_some() {
             Role::Heading
@@ -207,7 +207,6 @@ impl Element for Passage {
             Role::Label
         })
     }
-
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         if let Some(level) = self.level {
             node.set_level(level.into());

@@ -225,46 +225,17 @@ fn an_outline_points_at_its_lines() {
 
 #[test]
 fn broken_input_never_panics() {
-    let parts = [
-        "[",
-        "]",
-        "(",
-        ")",
-        "![",
-        "[[",
-        "]]",
-        "](",
-        "*",
-        "**",
-        "_",
-        "~~",
-        "`",
-        "``",
-        "\\",
-        "\n",
-        "\r",
-        " ",
-        "\t",
-        "    ",
-        "#",
-        "# ",
-        "> ",
-        "- ",
-        "1. ",
-        "|",
-        "|-|",
-        "---",
-        "===",
-        "```",
-        "山",
-        "👨‍👩‍👧",
-        "a",
-        "#t=1",
-        "attachment:",
-        "\"",
-        "[x]",
-    ];
-    // A fixed sequence, so a failure can be repeated.
+    let parts: Vec<&str> = concat!(
+        "[|]|(|)|![|[[|]]|](|*|**|_|~~|`|``|\\|\n|\r| |\t|    |",
+        "#|# |> |- |1. |PIPE|PIPE-PIPE|---|===|```|山|👨‍👩‍👧|a|#t=1|attachment:|\"|[x]"
+    )
+    .split('|')
+    .map(|s| match s {
+        "PIPE" => "|",
+        "PIPE-PIPE" => "|-|",
+        other => other,
+    })
+    .collect();
     let mut seed = 7u32;
     for _ in 0..20_000 {
         let mut source = String::new();
@@ -290,38 +261,13 @@ fn broken_input_never_panics() {
 #[test]
 fn the_largest_note_is_read_quickly() {
     const SIZE: usize = 256 * 1024;
-    for unit in [
-        "[00:12:41.000](#t=761000) 太阳落到**山脊**后面，见 [[光线笔记]]。\n",
-        "- a\n",
-        "> ",
-        "- ",
-        "1. ",
-        "  - a\n",
-        "[",
-        "![",
-        "[[",
-        "[[#t=",
-        "](",
-        "[a](",
-        "[a](b)",
-        "![a",
-        "*a ",
-        "*a **b ",
-        "a* ",
-        "**a_b",
-        "`a``b```",
-        "~~",
-        "|",
-        "a|",
-        "|a|\n|-|\n",
-        "# ",
-        "\\",
-        "\t",
-        "\n",
-        "```\n",
-        "a\n",
-        "山",
-    ] {
+    let units = concat!(
+        "[00:12:41.000](#t=761000) 太阳落到**山脊**后面，见 [[光线笔记]]。\n\0",
+        "- a\n\0> \0- \01. \0  - a\n\0[\0![\0[[\0[[#t=\0](\0[a](\0[a](b)\0![a\0",
+        "*a \0*a **b \0a* \0**a_b\0`a``b```\0~~\0|\0a|\0|a|\n|-|\n\0# \0\\\0\t\0\n\0```\n\0a\n\0山"
+    )
+    .split('\0');
+    for unit in units {
         for (head, tail) in [
             ("", ""),
             ("![", "](x)"),
@@ -329,7 +275,6 @@ fn the_largest_note_is_read_quickly() {
             ("", " \")"),
             ("", "]]"),
         ] {
-            // The endings only matter to an open bracket.
             if !tail.is_empty() && !unit.contains('[') {
                 continue;
             }
@@ -337,15 +282,14 @@ fn the_largest_note_is_read_quickly() {
             assert_quick(&source, &format!("{head}{unit:?}{tail}"));
         }
     }
-    // Captions inside captions.
     let deep = SIZE / 12;
-    let source = format!(
+    let nested = format!(
         "{}{}{}",
         "![b".repeat(deep),
         "a".repeat(9999),
         "](x)".repeat(deep)
     );
-    assert_quick(&source, "nested captions");
+    assert_quick(&nested, "nested captions");
 }
 
 /// The best of three runs counts, and the limit leaves room for a busy machine.
@@ -424,9 +368,56 @@ fn title_and_outline_match_independent_passes() {
 }
 
 #[test]
+fn unclosed_link_never_swallows_timestamp_and_balanced_parens_work() {
+    let url = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+    let found = links(&format!(
+        "[broken](not_closed   [00:12.000](#t=12000) [Rust]({url})"
+    ));
+    assert_eq!(
+        found,
+        [
+            ("00:12".into(), "#t=12000".into()),
+            ("Rust".into(), url.into())
+        ]
+    );
+    for invalid in [
+        "attachment:",
+        "attachment:zz",
+        "attachment:../etc/passwd",
+        "https://",
+        "http://   ",
+        "https://example.com/\u{202E}evil",
+        "note\u{202E}spoof",
+    ] {
+        assert_eq!(Destination::parse(invalid), None, "{invalid:?}");
+    }
+    assert_eq!(
+        Destination::parse(&format!("attachment:{A}")),
+        Some(Destination::Picture(A))
+    );
+}
+
+#[test]
+fn fenced_code_and_empty_or_tabbed_tasks_never_pollute_title_or_excerpt() {
+    use super::{excerpt, title_and_excerpt};
+    let fenced = "```rust\n# 内部代码\nlet x = 1;\n```\n真正的正文\n补充说明";
+    assert_eq!(title(fenced), "真正的正文");
+    assert_eq!(excerpt(fenced, "真正的正文"), "补充说明");
+    assert_eq!(
+        title_and_excerpt("# 标题\n```sh\nrm -rf /\n```\n安全摘要"),
+        ("标题".into(), "安全摘要".into())
+    );
+    assert_eq!(title("- [x]\n- [ ]\t实际任务"), "实际任务");
+    let custom_own = |t: &str| t.starts_with("#t=");
+    assert_eq!(count("山谷 [[#t=1000   ]]", custom_own), 4);
+    assert_eq!(count("山谷 [00:01](#t=1000   )", custom_own), 9);
+}
+
+#[test]
 #[ignore = "benchmark"]
 fn bench_preview_workloads() {
     use super::excerpt;
+    use crate::ui::notes::view::tests::bench_run;
     const SIZE: usize = 256 * 1024;
     let own =
         |t: &str| t.starts_with("#t=") || t.starts_with("#p=") || t.starts_with("attachment:");
@@ -434,12 +425,14 @@ fn bench_preview_workloads() {
         "## 章节 标题\n[00:12:41.000](#t=761000&media={A}) 太阳落到**山脊**后面，见 [[光线笔记]] 和 `code`。\n- [x] 要点 *一* ~~旧~~\n> 引用段落\n| 镜头 | 光圈 |\n|:--|--:|\n| **35** | 1.4 |\n![视频帧](attachment:{B})\n\n"
     );
     let realistic = unit.repeat(SIZE / unit.len());
-    let realistic_title = title(&realistic);
-    let headingless = "a\n".repeat(SIZE / 2);
-    let delims = "*a **b ".repeat(SIZE / 7);
-    let table = "|a|\n|-|\n".repeat(SIZE / 8);
-    let pipes = "a|".repeat(SIZE / 2);
-    let brackets = "[".repeat(SIZE);
+    let r_title = title(&realistic);
+    let plain = "a\n".repeat(SIZE / 2);
+    let (delims, table, pipes, brackets) = (
+        "*a **b ".repeat(SIZE / 7),
+        "|a|\n|-|\n".repeat(SIZE / 8),
+        "a|".repeat(SIZE / 2),
+        "[".repeat(SIZE),
+    );
     let deep = SIZE / 12;
     let nested = format!(
         "{}{}{}",
@@ -448,36 +441,22 @@ fn bench_preview_workloads() {
         "](x)".repeat(deep)
     );
     let cjk = "山".repeat(SIZE / "山".len());
-    fn run<R>(name: &str, iters: u32, mut f: impl FnMut() -> R) {
-        std::hint::black_box(f());
-        let best = (0..3)
-            .map(|_| {
-                let s = Instant::now();
-                for _ in 0..iters {
-                    std::hint::black_box(f());
-                }
-                s.elapsed()
-            })
-            .min()
-            .unwrap();
-        let per = best / iters;
-        println!(
-            "BENCH {name:<32} {:>8.3} ms ({:>8} us)",
-            per.as_secs_f64() * 1000.0,
-            per.as_micros()
-        );
-    }
     let all = |s: &str| (Page::parse(s), title(s), outline(s));
-    run("realistic_256k/parse", 5, || Page::parse(&realistic));
-    run("realistic_256k/title", 5, || title(&realistic));
-    run("realistic_256k/excerpt", 5, || {
-        excerpt(&realistic, &realistic_title)
+
+    bench_run("BENCH", "realistic_256k/parse", 5, || {
+        Page::parse(&realistic)
     });
-    run("realistic_256k/outline", 5, || outline(&realistic));
-    run("realistic_256k/count", 5, || count(&realistic, own));
-    run("headingless_256k/title", 5, || title(&headingless));
-    run("headingless_256k/outline", 5, || outline(&headingless));
-    run("headingless_256k/parse", 5, || Page::parse(&headingless));
+    bench_run("BENCH", "realistic_256k/title", 5, || title(&realistic));
+    bench_run("BENCH", "realistic_256k/excerpt", 5, || {
+        excerpt(&realistic, &r_title)
+    });
+    bench_run("BENCH", "realistic_256k/outline", 5, || outline(&realistic));
+    bench_run("BENCH", "realistic_256k/count", 5, || {
+        count(&realistic, own)
+    });
+    bench_run("BENCH", "headingless_256k/title", 5, || title(&plain));
+    bench_run("BENCH", "headingless_256k/outline", 5, || outline(&plain));
+    bench_run("BENCH", "headingless_256k/parse", 5, || Page::parse(&plain));
     for (name, src) in [
         ("delims_256k/parse+title+outline", delims.as_str()),
         ("table_256k/parse+title+outline", table.as_str()),
@@ -485,9 +464,9 @@ fn bench_preview_workloads() {
         ("brackets_256k/parse+title+out", brackets.as_str()),
         ("nested_cap_256k/parse+t+o", nested.as_str()),
     ] {
-        run(name, 3, || all(src));
+        bench_run("BENCH", name, 3, || all(src));
     }
-    run("cjk_256k/parse+title+out+count", 3, || {
+    bench_run("BENCH", "cjk_256k/parse+title+out+count", 3, || {
         (all(&cjk), count(&cjk, own))
     });
 }

@@ -2,12 +2,12 @@
 use super::super::NotesEvent;
 use super::{
     NotesView,
-    strip::{focus, hrow, root_box},
+    strip::{hrow, root_box},
 };
 use crate::{
     platform,
     ui::{
-        kit::{self, Button, Glyph},
+        kit::{self, Glyph},
         titlebar::plain_titlebar,
         window_placement::remember_notes,
     },
@@ -31,60 +31,66 @@ impl Render for NotesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let a = self.view.read(cx).appearance;
         let t = a.tokens();
-        let buttons = self.view.update(cx, |view, cx| {
-            let label = a.label("分屏", "Split");
-            let toggle = Button::compact_icon("notes-split", Glyph::Preview, label, t)
-                .accessibility_id("notes-split")
-                .toggled(view.split)
-                .focus_handle(&focus(window, "notes-split", cx))
-                .tooltip(kit::tooltip_view(t, label, None))
-                .disabled(view.active.is_none())
-                .on_activate(cx, |v, _, cx| v.set_split(!v.split, cx))
-                .into_any_element();
-            let dock = view.icon(
+        let buttons = self.view.update(cx, |v, cx| {
+            let mut btn =
+                |id,
+                 g,
+                 lbl,
+                 on,
+                 off,
+                 act: fn(&mut NotesView, &mut Window, &mut Context<NotesView>)| {
+                    v.icon_state(id, g, lbl, on, off, window, cx, act)
+                };
+            let split = btn(
+                "notes-split",
+                Glyph::Preview,
+                ("分屏", "Split"),
+                Some(v.split),
+                v.active.is_none(),
+                |v, _, cx| v.set_split(!v.split, cx),
+            );
+            let fix = v.media.is_some().then(|| {
+                let g = if v.fixed { Glyph::PinFill } else { Glyph::Pin };
+                let lbl = ("只跟随这个播放窗口", "Follow only this player");
+                btn("notes-fix", g, lbl, Some(v.fixed), false, |_, _, cx| {
+                    cx.emit(NotesEvent::Fix)
+                })
+            });
+            let dock_lbl = ("贴回播放窗口", "Dock in the player window");
+            let dock = btn(
                 "notes-dock",
                 Glyph::PanelRight,
-                ("贴回播放窗口", "Dock in the player window"),
-                window,
-                cx,
+                dock_lbl,
+                None,
+                false,
                 |_, _, cx| cx.emit(NotesEvent::Dock),
             );
-            let fixed = view.fixed;
-            let label = a.label("只跟随这个播放窗口", "Follow only this player");
-            let glyph = if fixed { Glyph::PinFill } else { Glyph::Pin };
-            let fix = view.media.is_some().then(|| {
-                Button::compact_icon("notes-fix", glyph, label, t)
-                    .accessibility_id("notes-fix")
-                    .toggled(fixed)
-                    .focus_handle(&focus(window, "notes-fix", cx))
-                    .tooltip(kit::tooltip_view(t, label, None))
-                    .on_activate(cx, |_, _, cx| cx.emit(NotesEvent::Fix))
-                    .into_any_element()
-            });
             hrow()
                 .flex_none()
                 .gap(px(2.))
                 .pr(px(8.))
-                .child(toggle)
+                .child(split)
                 .children(fix)
                 .child(dock)
                 .into_any_element()
         });
-        let follows = self.view.read(cx).media.as_ref().map(|media| {
-            SharedString::from(if a.english() {
-                format!("Following {}", media.title)
-            } else {
-                format!("跟随 {}", media.title)
-            })
+        let follows = self.view.read(cx).media.as_ref().map(|m| {
+            let prefix = a.label("跟随 ", "Following ");
+            SharedString::from(format!("{prefix}{}", m.title))
         });
         let view = self.view.downgrade();
         let close = move |_: &mut Window, cx: &mut gpui::App| {
             _ = view.update(cx, |_, cx| cx.emit(NotesEvent::Close))
         };
-        // Linux draws the bar above. The buttons get a row of their own there.
         let bar = if platform::IS_MACOS || platform::DRAWS_CAPTION {
-            let name = a.label("笔记", "Notes");
-            plain_titlebar(name, follows, Some(buttons), a, window, close)
+            plain_titlebar(
+                a.label("笔记", "Notes"),
+                follows,
+                Some(buttons),
+                a,
+                window,
+                close,
+            )
         } else {
             Some(
                 hrow()

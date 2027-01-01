@@ -40,6 +40,7 @@ impl NotesView {
                 .saved_text
                 .as_deref()
                 .is_some_and(|s| s != tab.editor.read(cx).text());
+            let titled = !tab.reading.title.is_empty();
             entries.extend([
                 item("note-save", "保存", "Save")
                     .shortcut(keys::main_hint("S"))
@@ -50,8 +51,7 @@ impl NotesView {
                     "Go back to the saved text",
                 )
                 .enabled(changed),
-                item("note-export", "导出 ZIP", "Export ZIP")
-                    .enabled(!tab.reading.title.is_empty()),
+                item("note-export", "导出 ZIP", "Export ZIP").enabled(titled),
                 item("note-close", "关闭", "Close").shortcut(keys::main_hint("W")),
                 MenuEntry::Separator,
             ]);
@@ -60,11 +60,8 @@ impl NotesView {
             item("note-new", "新建笔记", "New note").shortcut(keys::main_hint("N")),
             item("note-originals", "找回原文", "Recover lost text"),
         ]);
-        self.popup = Some(Popup::Menu(ContextMenuState::new(
-            [at.x.into(), at.y.into()],
-            entries,
-            tab,
-        )));
+        let origin = [at.x.into(), at.y.into()];
+        self.popup = Some(Popup::Menu(ContextMenuState::new(origin, entries, tab)));
         cx.notify();
     }
 
@@ -202,56 +199,47 @@ impl NotesView {
                         }),
                     ),
                 };
+                let sel = (*selected).min(rows.len().saturating_sub(1));
+                let items = rows.into_iter().enumerate().map(|(at, (label, level))| {
+                    let id = ("notes-popup-row", Some(at));
+                    self.list_row(id, label.clone(), at == sel, window, cx, move |v, _, cx| {
+                        v.pick(at, cx)
+                    })
+                    .pl(indent(level))
+                    .child(kit::ellipsis_text(label).flex_1())
+                });
+                let card = kit::floating_surface(t)
+                    .id("notes-popup")
+                    .accessibility_id("notes-popup")
+                    .role(Role::List)
+                    .aria_label(name)
+                    .absolute()
+                    .top(t.titlebar_h + t.control_h_md)
+                    .right(px(8.))
+                    .w(px(LIST_W * t.ui_scale.max(1.)))
+                    .max_h(px(LIST_H).min(viewport.height * 0.7))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .p(px(4.))
+                    .child(section_head(name, t))
+                    .children(items);
                 div()
                     .absolute()
                     .inset_0()
                     .child(kit::menu_backdrop("notes-popup-backdrop", dismiss))
-                    .child(
-                        kit::floating_surface(t)
-                            .id("notes-popup")
-                            .accessibility_id("notes-popup")
-                            .role(Role::List)
-                            .aria_label(name)
-                            .absolute()
-                            .top(t.titlebar_h + t.control_h_md)
-                            .right(px(8.))
-                            .w(px(LIST_W * t.ui_scale.max(1.)))
-                            .max_h(px(LIST_H).min(viewport.height * 0.7))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .p(px(4.))
-                            .child(section_head(name, t))
-                            .children(rows.into_iter().enumerate().map(|(at, (label, level))| {
-                                self.list_row(
-                                    ("notes-popup-row", Some(at)),
-                                    label.clone(),
-                                    at == *selected,
-                                    window,
-                                    cx,
-                                    move |v, _, cx| v.pick(at, cx),
-                                )
-                                .pl(indent(level))
-                                .child(kit::ellipsis_text(label).flex_1())
-                            })),
-                    )
+                    .child(card)
                     .into_any_element()
             }
         };
-        Some(
-            deferred(
-                anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .relative()
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .font_family(SharedString::from(a.ui_font_name().to_owned()))
-                        .text_color(t.text)
-                        .child(layer),
-                ),
-            )
-            .into_any_element(),
-        )
+        let overlay = div()
+            .relative()
+            .w(viewport.width)
+            .h(viewport.height)
+            .font_family(SharedString::from(a.ui_font_name().to_owned()))
+            .text_color(t.text)
+            .child(layer);
+        Some(deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).into_any_element())
     }
 
     pub(super) fn named(&self, title: &str) -> SharedString {
