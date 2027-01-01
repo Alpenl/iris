@@ -94,3 +94,24 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+      - name: Rehearse the six offline plugin candidates with ephemeral keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          for project in tests/fixtures/learning/*/Cargo.toml; do
+            cargo fetch --locked --manifest-path "$project" --target wasm32-unknown-unknown
+          done
+          python -B scripts/official_packages.py assemble "$RUNNER_TEMP/guests" > "$RUNNER_TEMP/guest-build.json"
+          pin="$(python -B -c 'import json,sys; print(json.load(sys.stdin)["index_sha256"])' < "$RUNNER_TEMP/guest-build.json")"
+          python -B scripts/official_packages.py verify-candidates "$RUNNER_TEMP/guests" --index-sha256 "$pin"
+          cargo run --locked --offline --release -p iris-plugin-host --example distribution -- \
+            rehearse "$RUNNER_TEMP/guests" "$pin" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iris-next-offline-plugins-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/guests/
+          if-no-files-found: error
+          retention-days: 14

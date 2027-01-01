@@ -7,7 +7,7 @@
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
 | [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)。仅此作业为[新增登记复核](HARNESS.md#签收与重开)取完整历史，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
-| [next-preview.yml](../.github/workflows/next-preview.yml) | 仅本仓推送到 `codex/iris-next` 且最末提交消息含 `[next-preview]` 时构建。按安装清单分派四个原生目标，检查解包启动、实物集合和摘要。 | 只读检出。保留开发包和构建记录 14 天，无发行签名、公证、公开分发或分支写入权限。 |
+| [next-preview.yml](../.github/workflows/next-preview.yml) | 仅本仓推送到 `codex/iris-next` 且最末提交消息含 `[next-preview]` 时构建。按安装清单分派四个原生目标，检查解包启动、实物集合和摘要。Linux 另做[六个离线插件的开发联调](RELEASE.md#六个离线插件的开发联调)。 | 只读检出。保留开发包、插件候选和构建记录 14 天，无发行签名、公证、公开分发或分支写入权限。 |
 | [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、Linux 无头与两种虚拟图形会话、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |

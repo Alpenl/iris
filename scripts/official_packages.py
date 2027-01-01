@@ -4,18 +4,26 @@
     python3 -B scripts/official_packages.py inventory
     python3 -B scripts/official_packages.py prepare /path/to/new-directory
     python3 -B scripts/official_packages.py verify /path/to/new-directory
+    python3 -B scripts/official_packages.py assemble /path/to/empty-destination
+    python3 -B scripts/official_packages.py verify-candidates /path/to/directory --index-sha256 DIGEST
 
 Inventory exits 1 while any product lacks an installable release. Prepare
 and verify check only the original distribution files and exit 0 for an
-exact copy. All commands report installation blockers separately on stdout.
-No Cargo, network, guest execution, approval import or profile changes.
+exact copy. Only assemble invokes Cargo, locked and offline. Candidate
+readback requires a separately retained index digest. None of these operations
+executes a guest, creates trust, writes a profile or authorizes a release.
 """
 import argparse
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
+import tomllib
 from types import SimpleNamespace
+import zipfile
 
 if __package__:
     from . import official_source as source
@@ -41,6 +49,7 @@ ON_DEMAND = (
     ("挑片", "studio.culling", "tests/fixtures/learning/culling"),
     ("媒体笔记", "studio.notebook", "tests/fixtures/learning/notebook"),
 )
+CANDIDATES = "CANDIDATES.json"
 
 
 def _records(index):
@@ -76,14 +85,106 @@ def _distribution():
     return files, checked, index["source_sha256"]
 
 
-def _prepare_copy(destination, files):
+def _prepare_copy(destination, files, marker="index.json"):
     target = _fresh(destination, source.ROOT / "Resources")
     _windows_tree(target, files)
-    # Same no-clobber handoff as the local application staging tool. Publish
-    # the original index last. No derived manifest or local signature.
-    with _prepare(target, "index.json") as scratch:
+    # Transfer the index last. No candidate directory may overwrite a prior set.
+    with _prepare(target, marker) as scratch:
         source._export(scratch, files)
     return target
+
+
+def bundled_candidates():
+    """Do not replace either of the immutable v0.0.67 distributions."""
+    frozen, _, _ = _distribution()
+    webdav = source.ROOT / "plugins/bundled/webdav"
+    parts = {name: _small(webdav / name) for name in ("plugin.json", "plugin.js")}
+    manifest = legacy.parse_evidence_json(parts["plugin.json"])
+    version = legacy.plugin._strict_version(manifest["version"])
+    require(version and version[:2] == (0, 0) and version > legacy.plugin._strict_version(SHIPPED["iris.webdav"][1])
+            and manifest["id"] == "iris.webdav" and manifest["entry"] == "plugin.js"
+            and manifest["api_version"] == legacy.plugin.PLUGIN_API_VERSION
+            and manifest["protocol"] == 2 and manifest["abi"] == 2
+            and manifest["permissions"] == ["media_source", "net_http", "secrets"]
+            and manifest["source_provider"]["add_command_id"] == "add_server",
+            "Unexpected WebDAV candidate identity or capability change")
+    legacy.declarations(manifest)
+    return {"iris.guides": (SHIPPED["iris.guides"][1], frozen["iris.guides.irisplugin"]),
+            "iris.webdav": (manifest["version"], legacy.packed(parts))}
+
+
+def _guest_wasm(project, crate):
+    target = source.ROOT / "target/next-guests"
+    subprocess.run(["cargo", "build", "--locked", "--offline", "--release", "--target", legacy.TARGET,
+                    "--target-dir", target, "--manifest-path", project / "Cargo.toml"],
+                   cwd=source.ROOT, check=True, stdout=sys.stderr)
+    return _small(target / legacy.TARGET / "release" / (crate.replace("-", "_") + ".wasm"))
+
+
+def _candidate_files(read=None):
+    """Generate the exact set from the checkout, taking only Wasm bytes from a pinned readback."""
+    files = {}
+    rows = []
+
+    def record(identity, version, bundled, archive):
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = legacy.parse_evidence_json(package.read("plugin.json"))
+            entry = package.read(manifest["entry"])
+        require((manifest["id"], manifest["version"]) == (identity, version), "Unexpected candidate")
+        filename = f"{identity}-v{version}.irisplugin"
+        files[filename] = archive
+        rows.append(dict(id=identity, version=version, file=filename, bundled=bundled,
+                         api_version=manifest["api_version"], permissions=manifest["permissions"],
+                         sha256=sha256(archive).hexdigest(), entry_sha256=sha256(entry).hexdigest()))
+
+    for identity, (version, archive) in bundled_candidates().items():
+        record(identity, version, True, archive)
+    for _, identity, relative in ON_DEMAND:
+        project = source.ROOT / relative
+        cargo = tomllib.loads(_small(project / "Cargo.toml").decode())["package"]
+        raw = _small(project / "plugin.json")
+        m = legacy.parse_evidence_json(raw)
+        legacy.plugin.validate_manifest(m)
+        legacy.declarations(m)
+        require(m["id"] == identity and m["version"] == cargo["version"]
+                and cargo["name"] == identity.replace(".", "-") and m["entry"] == "plugin.wasm",
+                "Candidate project mismatch")
+        wasm = (_guest_wasm(project, cargo["name"]) if read is None
+                else read(identity, m["version"]))
+        legacy.wasm_exports(wasm)
+        record(identity, m["version"], False, legacy.packed({"plugin.json": raw, "plugin.wasm": wasm}))
+    index = dict(schema="iris-offline-candidates/v1", release_eligible=False, packages=rows)
+    files[CANDIDATES] = (json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
+    return files
+
+
+def assemble(destination):
+    target = _fresh(destination, source.ROOT / "Resources")
+    files = _candidate_files()
+    _prepare_copy(target, files, CANDIDATES)
+    return verify_candidates(target, sha256(files[CANDIDATES]).hexdigest())
+
+
+def verify_candidates(directory, expected):
+    directory = _directory(directory)
+    index = _small(directory / CANDIDATES)
+    require(sha256(index).hexdigest() == expected, "Unrecognized candidate index")
+    doc = legacy.parse_evidence_json(index)
+    pins = {row["id"]: row["sha256"] for row in doc["packages"]}
+
+    def read(identity, version):
+        data = _small(directory / f"{identity}-v{version}.irisplugin")
+        require(sha256(data).hexdigest() == pins[identity], "Changed candidate archive")
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            member = package.getinfo("plugin.wasm")
+            require(member.compress_type == zipfile.ZIP_STORED and member.file_size <= len(data),
+                    "Expected bounded stored Wasm")
+            return package.read(member)
+
+    files = _candidate_files(read)
+    source._unchanged(directory, files)
+    require(files[CANDIDATES] == index, "Index does not describe this checkout")
+    return dict(doc, index_sha256=expected)
 
 
 def _readback(directory, files):
@@ -156,7 +257,20 @@ def main(argv=None):
     commands.add_parser("inventory", help="Report installation readiness and all missing inputs")
     for action in ("prepare", "verify"):
         commands.add_parser(action).add_argument("directory", type=Path)
+    commands.add_parser("assemble", help="Build six unsigned candidates offline").add_argument("directory", type=Path)
+    verify = commands.add_parser("verify-candidates", help="Check six pinned candidates without Cargo")
+    verify.add_argument("directory", type=Path)
+    verify.add_argument("--index-sha256", required=True)
     args = parser.parse_args(argv)
+    if args.operation in ("assemble", "verify-candidates"):
+        try:
+            report = (assemble(args.directory) if args.operation == "assemble"
+                      else verify_candidates(args.directory, args.index_sha256))
+        except legacy.INVALID:
+            print("Cannot verify the complete offline candidate set.", file=sys.stderr)
+            return 1
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     report = inventory(args.operation, getattr(args, "directory", None))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return int("error" in report or (args.operation == "inventory" and report["readiness"] != "ready"))

@@ -18,6 +18,25 @@
 
 在工作树或冷还原源码运行 `python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins` 可离线核对原件。规范构建在完整检出的 Linux 环境中使用原固定容器并运行 `--container --verify-embedded`，其他平台核对该次独立产物。冷还原树不能直接运行容器编译，普通校验不能证明编译可复现。应同时保留同提交的规范构建结果和新版 SDK 兼容回放。旧站点的作者页只从冻结发行提交读取，禁止引用未发布的候选说明。
 
+### 六个离线插件的开发联调
+
+保留冻结原件后，可用同一提交的[候选组装工具](../scripts/official_packages.py)准备六个独立归档。需要预先安装 `wasm32-unknown-unknown` 和四个学习项目锁定的 Cargo 依赖。`assemble` 在本机离线编译，输出到尚未创建的绝对目录。复核时从先前保留的组装结果取得 `index_sha256`，不要从待验文件临时生成预期值。
+
+```sh
+python3 -B scripts/official_packages.py assemble "$GUESTS"
+python3 -B scripts/official_packages.py verify-candidates "$GUESTS" --index-sha256 "$PIN"
+cargo run --locked --offline -p iris-plugin-host --example distribution -- rehearse "$GUESTS" "$PIN"
+```
+
+这一组包含冻结的构图辅助线、[新版来源脚本](../plugins/bundled/webdav/plugin.json)和四个按需项目。旧 WebDAV 归档留在冻结证据中。按需项目仍使用待登记的作者 ID，走独立作者校验。演练使用临时目录和当次内存密钥，检查无批准时拒绝、查看后取消、安装、重新打开、撤销和卸载。它不执行插件、不授予权限，不会登记正式发行身份。Checks 之外的[分支测试包](AUTOMATION.md#取回分支测试包)附带本次联调归档，不附密钥。
+
+独立取得播放器发行公钥、清单原文、分离签名及归档后，可运行下列只读检查。公钥为 32 字节原始 Ed25519 公钥，签名为 64 字节。签名覆盖完整的 `iris-plugin-release/v1` 清单，详见[宿主验证](../crates/iris-plugin-host/src/catalog/trust/distribution.rs)。此命令只核对给定签发者和实物，来源审批、最新撤销、安装选择和启用权限各自复核。
+
+```sh
+cargo run --locked --offline -p iris-plugin-host --example distribution -- \
+  review "$ISSUER" "$CLAIM" "$SIGNATURE" "$ARCHIVE"
+```
+
 ## 分支与渠道
 
 重写在 `codex/iris-next` 集中实现，保留 Git 历史和已发布标签。切换前该分支只生成隔离候选，原主线继续服务已有安装。确认全部必需证据后一次切换。正式发行前再次比对 `main` 的新增提交、已发布文件和真实插件目录，补验新增承诺及数据保护、授权、无障碍和更新问题。

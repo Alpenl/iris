@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 if __package__:
     from . import official_packages as packages
@@ -21,6 +23,44 @@ class OfficialPackages(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).resolve() / "prepared"
         self.originals = packages.source.ROOT / "Resources/Plugins"
+
+    def test_frozen_guide_and_adapted_provider_are_packaged_independently(self):
+        current = packages.bundled_candidates()
+        self.assertEqual(set(current), {"iris.guides", "iris.webdav"})
+        self.assertEqual(current["iris.guides"], ("0.0.7", (self.originals / "iris.guides.irisplugin").read_bytes()))
+        version, archive = current["iris.webdav"]
+        self.assertEqual(version, "0.0.14")
+        self.assertNotEqual(archive, (self.originals / "iris.webdav.irisplugin").read_bytes())
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            self.assertEqual(sorted(package.namelist()), ["plugin.js", "plugin.json"])
+            for filename in package.namelist():
+                self.assertEqual(package.read(filename),
+                                 (packages.source.ROOT / "plugins/bundled/webdav" / filename).read_bytes())
+
+    def test_local_candidates_require_independent_digest_before_readback(self):
+        # Exercise archive transport only. Real guest builds and installations run separately.
+        with zipfile.ZipFile(self.originals / "iris.guides.irisplugin") as original:
+            sample = original.read("plugin.wasm")
+        with patch.object(packages, "_guest_wasm", return_value=sample):
+            result = packages.assemble(self.folder)
+            with self.assertRaises(ValueError):
+                packages.assemble(self.folder)
+        self.assertFalse(result["release_eligible"])
+        self.assertEqual(len(result["packages"]), 6)
+        pin = result["index_sha256"]
+        with self.assertRaises(ValueError):
+            packages.verify_candidates(self.folder, "0" * 64)
+        with patch.object(packages, "_guest_wasm", side_effect=AssertionError("build during readback")):
+            self.assertEqual(packages.verify_candidates(self.folder, pin), result)
+        item = self.folder / result["packages"][-1]["file"]
+        archive = item.read_bytes()
+        item.write_bytes(archive[:-4])
+        with self.assertRaises(ValueError):
+            packages.verify_candidates(self.folder, pin)
+        item.write_bytes(archive)
+        (self.folder / "issuer.pub").write_bytes(bytes(32))
+        with self.assertRaises(ValueError):
+            packages.verify_candidates(self.folder, pin)
 
     def command(self, *args, exit_code=0):
         output = io.StringIO()
