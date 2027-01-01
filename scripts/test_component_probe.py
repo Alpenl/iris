@@ -249,9 +249,9 @@ def start_worker(worker, args, *, control, sid=None):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
-def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
-    if len(pixels) != 12:
-        raise ValueError("invalid input size")
+@contextmanager
+def admitted_worker(worker, mode, *, sid=None, report=False):
+    """Yield one verified fixture worker, then close its pipes and reap on every exit."""
     control = mode == "control"
     if not supported():
         raise PermissionError("no tested isolation backend")
@@ -259,7 +259,7 @@ def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
     with socket.socket() as listener, ExitStack() as endpoints:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        args = ["wait" if mode in ("cancel", "timeout") else mode, str(listener.getsockname()[1])]
+        args = [mode, str(listener.getsockname()[1])]
         if win:
             receiver = endpoints.enter_context(windows.endpoints(listener))
             args.append(str(receiver.getsockname()[1]))
@@ -274,7 +274,8 @@ def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
                         accepted.close()
                         if receiver.recvfrom(2)[0] != b"W":
                             raise RuntimeError("control datagram missing")
-                    return permissions
+                    yield child, permissions
+                    return
                 if not permissions:
                     raise RuntimeError(f"sandbox or native worker failed to start (exit {child.wait(timeout=3)})")
                 expected = (b"DDDD", b"DDDA", b"DDTD", b"DDTA") if win else (b"DDD",)
@@ -289,30 +290,40 @@ def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
                         udp = "denied" if permissions[3:] == b"D" else "locally queued"
                         print(f"M0-6e AppContainer SID verified, no capabilities or loopback exemption, "
                               f"TCP {tcp}, UDP {udp}, neither delivered, both controls reached", flush=True)
-                child.stdin.write(pixels)
-                child.stdin.close()
-                if mode in ("cancel", "timeout"):
-                    if read_pipe(child.stdout, 1) != b"W":
-                        raise RuntimeError("worker did not acknowledge the input")
-                    if mode == "cancel":
-                        child.terminate()
-                        return child.wait(timeout=3)
-                    read_pipe(child.stdout, 1, timeout=0.05, phase="conversion")
-                    raise RuntimeError("expected a deadline overrun")
-                output = read_pipe(child.stdout, len(GRAYMAP) + 1)
-                if len(output) > len(GRAYMAP):
-                    raise ValueError("excess output")
-                if child.wait(timeout=3):
-                    raise ChildProcessError(f"worker exit {child.returncode}")
-                if len(output) != len(GRAYMAP):
-                    raise ValueError("short output")
-                if not output.startswith(HEADER):
-                    raise ValueError("wrong graymap header")
-                return output
+                yield child, permissions
             finally:
                 if child.poll() is None:
                     child.kill()
                 child.wait(timeout=3)
+
+
+def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
+    if len(pixels) != 12:
+        raise ValueError("invalid input size")
+    case = "wait" if mode in ("cancel", "timeout") else mode
+    with admitted_worker(worker, case, sid=sid, report=report) as (child, permissions):
+        if mode == "control":
+            return permissions
+        child.stdin.write(pixels)
+        child.stdin.close()
+        if mode in ("cancel", "timeout"):
+            if read_pipe(child.stdout, 1) != b"W":
+                raise RuntimeError("worker did not acknowledge the input")
+            if mode == "cancel":
+                child.terminate()
+                return child.wait(timeout=3)
+            read_pipe(child.stdout, 1, timeout=0.05, phase="conversion")
+            raise RuntimeError("expected a deadline overrun")
+        output = read_pipe(child.stdout, len(GRAYMAP) + 1)
+        if len(output) > len(GRAYMAP):
+            raise ValueError("excess output")
+        if child.wait(timeout=3):
+            raise ChildProcessError(f"worker exit {child.returncode}")
+        if len(output) != len(GRAYMAP):
+            raise ValueError("short output")
+        if not output.startswith(HEADER):
+            raise ValueError("wrong graymap header")
+        return output
 
 
 class AdmissionTests(unittest.TestCase):
