@@ -512,6 +512,23 @@ fn replacing_never_touches_what_is_not_shown() {
 }
 
 #[test]
+fn editing_literal_indentation_reclassifies_links_and_search_results() {
+    let mut m = concealed("    [一](#t=1)\n[二](#t=2)");
+    m.set_query("#t");
+    assert!(m.atoms(0).is_empty());
+    assert_eq!(m.find.matches().len(), 1);
+    m.select_one(Selection::new(0, 4));
+    assert!(m.insert("", Kind::Other));
+    assert_eq!(m.atoms(0).len(), 1);
+    assert!(m.find.matches().is_empty());
+    assert!(m.undo());
+    assert_eq!(m.kinds, markdown::line_kinds(&m.text));
+    assert_eq!(m.find.matches().len(), 1);
+    assert!(m.atoms(0).is_empty());
+    assert_eq!(m.atoms(1).len(), 1);
+}
+
+#[test]
 fn concealed_atoms_match_links_around_wiki_links_holding_a_link_marker() {
     let m = concealed("[[a](#t=1)]]\n[[a](b]] [00:12](#t=1)");
     assert!(m.atoms(0).is_empty());

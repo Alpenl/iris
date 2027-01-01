@@ -7,11 +7,12 @@ pub(crate) enum LineKind {
     Heading(u8),
     Fence,
     Code,
+    Indented,
 }
 
 impl LineKind {
     pub fn is_code(self) -> bool {
-        matches!(self, Self::Fence | Self::Code)
+        matches!(self, Self::Fence | Self::Code | Self::Indented)
     }
 }
 
@@ -25,6 +26,10 @@ pub struct Link {
 pub(crate) fn is_fence_like(line: &str) -> bool {
     let b = line.trim_start().as_bytes();
     b.starts_with(b"```") || b.starts_with(b"~~~")
+}
+
+fn indented(line: &str) -> bool {
+    line.starts_with("    ") || line.starts_with('\t')
 }
 pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
     let mut fence = None;
@@ -49,6 +54,9 @@ fn tone(tone: Tone) -> Class {
 }
 
 pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> LineKind {
+    if fence.is_none() && indented(line) {
+        return LineKind::Indented;
+    }
     let bytes = line.as_bytes();
     let plain = |&b: &u8| (0x21..0x80).contains(&b) && !matches!(b, b'`' | b'~' | b'#');
     if fence.is_none() && bytes.first().is_some_and(plain) {
@@ -151,6 +159,11 @@ pub(crate) struct Class {
 
 /// Scans every Markdown link in `line` in strictly O(L) time.
 fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, bool)) {
+    if indented(line) {
+        return;
+    }
+    let bytes = line.as_bytes();
+    let mut code = 0;
     let (mut at, mut wiki, mut mid, mut close) = (0, Some(0), Some(0), Some(0));
     let next = |slot: &mut Option<usize>, from: usize, pat: &str| {
         if (*slot)? < from {
@@ -158,10 +171,32 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
         }
         *slot
     };
-    while (wiki.is_some() || mid.is_some())
-        && let Some(open) = line[at..].find('[').map(|i| at + i)
-    {
-        at = open + 1;
+    while at < bytes.len() && (wiki.is_some() || mid.is_some()) {
+        // Match the reference indexer's literal spans. A quoted link must not
+        // activate a host command or conceal any part of its source text.
+        if bytes[at] == b'`' {
+            let width = bytes[at..].iter().take_while(|&&b| b == b'`').count();
+            if code == 0 {
+                code = width;
+            } else if code == width {
+                code = 0;
+            }
+            at += width;
+            continue;
+        }
+        if code == 0 && bytes[at] == b'\\' {
+            at += if bytes[at..].starts_with(b"\\![") {
+                3
+            } else {
+                2
+            };
+            continue;
+        }
+        let open = at;
+        at += 1;
+        if code != 0 || bytes[open] != b'[' {
+            continue;
+        }
         if line[open..].starts_with("[[") {
             if let Some(end) = next(&mut wiki, open + 2, "]]")
                 && end > open + 2
@@ -233,7 +268,7 @@ pub(crate) fn runs(
     let has_marks = line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~'));
     match kind {
         LineKind::Fence => return vec![(line.len(), tone(Tone::Dim))],
-        LineKind::Code => return vec![(line.len(), tone(Tone::Code))],
+        LineKind::Code | LineKind::Indented => return vec![(line.len(), tone(Tone::Code))],
         LineKind::Text
             if !has_marks
                 && links.is_empty()
@@ -365,6 +400,26 @@ mod tests {
             assert_eq!((p.len, p.next.as_str(), p.is_item), (len, next, item));
             assert_eq!(Prefix::item_len(line), item.then_some(len));
         }
+    }
+
+    #[test]
+    fn literal_links_in_minutes_code_and_escaped_text_stay_visible_and_inert() {
+        for line in [
+            "    [[会议]] [跳](#t=12) ![图](attachment:1) [去](https://example.invalid)",
+            "\t[切换](#t=13)",
+            "`[[会议]] [跳](#t=14)`",
+            "``[一](#t=1) ` [二](#t=2)``",
+            r"\[一](#t=1) \[[记录]] \[网](https://example.invalid) \![图](attachment:a)",
+        ] {
+            assert!(links(line).is_empty(), "{line}");
+            assert!(atoms(line, &|_| true).is_empty(), "{line}");
+        }
+        let s = r"\山 [前](#t=1) `[忽略](#t=2)` \[[记录]] \\[后](#t=3) [[真实]]";
+        let targets: Vec<_> = links(s).into_iter().map(|l| l.target).collect();
+        assert_eq!(targets, ["#t=1", "#t=3", "真实"]);
+        assert_eq!(atoms(s, &|_| true).len(), 2);
+        let kinds = line_kinds("    ```\n    [[未授权]]\n[跳](#t=1)");
+        assert!(kinds[0].is_code() && kinds[1].is_code() && !kinds[2].is_code());
     }
 
     #[test]

@@ -491,7 +491,10 @@ impl Model {
     fn apply_single_multiline(&mut self, range: Range<usize>, new_text: &str) {
         let (first, old_last) = (self.line_of(range.start), self.line_of(range.end));
         let old = &self.kinds[first..=old_last];
-        let all_plain = old.iter().all(|k| !k.is_code());
+        // Indented code can become plain text by editing its own prefix.
+        let all_plain = old
+            .iter()
+            .all(|k| !matches!(k, LineKind::Fence | LineKind::Code));
         let all_code = old.iter().all(|k| *k == LineKind::Code);
         let mut heading = old.iter().any(|k| matches!(k, LineKind::Heading(_)));
         let bd = new_text.len() as isize - range.len() as isize;
