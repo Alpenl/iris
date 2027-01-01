@@ -59,19 +59,9 @@ fn font(start: u32) -> (String, Vec<String>) {
 }
 
 pub fn sample(count: u32) -> Vec<u8> {
-    let (font, extra) = font(4 + count * 2);
-    let pages = (0..count)
-        .map(|i| format!("{} 0 R ", 4 + i * 2))
-        .collect::<String>();
-    let mut objects = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        format!("<< /Type /Pages /Count {count} /Kids [{pages}] >>"),
-        font,
-    ];
+    let mut drawings = Vec::new();
     for i in 0..count {
-        let content = 5 + i * 2;
         let angle = if i == 1 { 90 } else { 0 };
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate {angle} /Contents {content} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"));
         let mut drawing = "1 0 0 rg 0 50 100 50 re f\n0 0 1 rg 100 0 100 50 re f\n".to_string();
         if i != 0 {
             writeln!(
@@ -81,18 +71,41 @@ pub fn sample(count: u32) -> Vec<u8> {
             )
             .unwrap();
         }
-        objects.push(stream(&drawing));
+        drawings.push((angle, drawing));
     }
-    objects.extend(extra);
-    let mut pdf = "%PDF-1.7\n".to_owned();
+    let mut comments = String::new();
     if count == 80 {
         // Force multiple signed-off input reads without materializing a large
         // file in the repository. The xref below includes these PDF comments.
         let line = format!("%{}\n", "x".repeat(126));
         for _ in 0..8192 {
-            pdf.push_str(&line);
+            comments.push_str(&line);
         }
     }
+    document(200, 100, drawings, &comments)
+}
+
+/// Share the embedded alphabet and PDF writer with the isolated slide probe.
+/// Drawing operators come only from these two synthetic data generators.
+pub fn document(width: u32, height: u32, drawings: Vec<(u32, String)>, comments: &str) -> Vec<u8> {
+    let count = drawings.len() as u32;
+    let (font, extra) = font(4 + count * 2);
+    let pages = (0..count)
+        .map(|i| format!("{} 0 R ", 4 + i * 2))
+        .collect::<String>();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Count {count} /Kids [{pages}] >>"),
+        font,
+    ];
+    for (index, (angle, drawing)) in drawings.into_iter().enumerate() {
+        let content = 5 + index * 2;
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Rotate {angle} /Contents {content} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"));
+        objects.push(stream(&drawing));
+    }
+    objects.extend(extra);
+    let mut pdf = "%PDF-1.7\n".to_owned();
+    pdf.push_str(comments);
     let mut xref = "0000000000 65535 f \n".to_owned();
     let size = objects.len() + 1;
     for (index, object) in objects.into_iter().enumerate() {
