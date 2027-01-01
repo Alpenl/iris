@@ -32,7 +32,6 @@ import redelivery
 from run_evidence import COMMIT, DIGEST, parse_evidence_json
 
 GATE = runpy.run_path(str(RELEASE_DIR / "check-release-gate.py"))
-PREVIEW_CHECKS = runpy.run_path(str(SCRIPTS_DIR / "preview-next-checks.py"))
 
 SCHEMA = 2
 CHANNEL = "next-candidate"
@@ -107,9 +106,7 @@ def _validate_identity(version: str, build: int, commit: str, repository: str, t
 
 
 def _verify_next_checks(runs_snapshot: dict, jobs_snapshot: dict, run_id: int, commit: str) -> dict:
-    attempt = PREVIEW_CHECKS["latest_attempt"](runs_snapshot, run_id, commit)
-    preview_errors = PREVIEW_CHECKS["check_jobs"](jobs_snapshot, run_id, attempt, commit)
-    _require(not preview_errors, "Next preview checks failed: " + "; ".join(preview_errors))
+    attempt = GATE["next_attempt"](runs_snapshot, run_id, commit)
     passed, reason = GATE["next_jobs_verdict"](jobs_snapshot, attempt, run_id=run_id, sha=commit)
     _require(passed, "Next qualification gate failed: " + reason)
     return {

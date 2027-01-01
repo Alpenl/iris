@@ -24,19 +24,29 @@ NEXT_DESKTOP_RUNNERS = {
     NEXT_WINDOWS_JOB: "windows-2025",
 }
 NEXT_PLAYBACK_STEP = "Verify non-empty Next playback tests using the workspace binaries"
+NEXT_RUNTIME_STEPS = (
+    "Verify canonical official plugin archives and build native Wasm when required",
+    "Verify isolated offline PDF worker and document tests",
+    NEXT_PLAYBACK_STEP,
+    "Check Next desktop startup",
+)
 NEXT_REQUIRED_STEPS = {
     "changes": ("Classify changed files",),
     "official-plugins": ("Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte",),
     "wasm-fixtures": ("Verify fresh or cached Wasm example and contract fixtures",),
     "linux-headless": ("Test portable session and player logic without a desktop SDK",),
     NEXT_LINUX_JOB: (
+        "Link desktop, inspect the loader and verify offline playback",
+        "Verify the accessibility tree of the ordinary desktop on X11 and Wayland",
+        "Check MPRIS ownership against real Iris windows",
         "Verify X11 window, frames and keyboard in a private X server",
         "Verify Wayland window, frames and keyboard on a separate nested Weston",
     ),
-    NEXT_MAC_ARM_JOB: (NEXT_PLAYBACK_STEP,),
-    NEXT_MAC_INTEL_JOB: (NEXT_PLAYBACK_STEP,),
+    NEXT_MAC_ARM_JOB: NEXT_RUNTIME_STEPS,
+    NEXT_MAC_INTEL_JOB: NEXT_RUNTIME_STEPS,
     "windows-media / build": (),
-    NEXT_WINDOWS_JOB: (NEXT_PLAYBACK_STEP,),
+    NEXT_WINDOWS_JOB: (*NEXT_RUNTIME_STEPS, "Load pinned Windows test runtime",
+                       "Check Windows DLL imports with the release packager"),
     "Next checks summary": ("Compare job results with the selected checks",),
     "advisories": (),
 }
@@ -59,6 +69,8 @@ def gh_api(path):
 
 
 def complete_list(data, key):
+    if not isinstance(data, dict):
+        raise ValueError(f"{key}: missing API response")
     items, count = data.get(key), data.get("total_count")
     if not isinstance(items, list) or type(count) is not int or count != len(items):
         raise ValueError(f"{key}: incomplete or invalid API list (total_count mismatch)")
@@ -136,23 +148,45 @@ def checks(repo, sha, fetch):
     return False, message
 
 
-def next_jobs_verdict(data, attempt, *, run_id, sha):
-    """Next-dedicated push Checks qualification. Never authorizes legacy latest.json."""
-    if (
-        type(attempt) is not int or attempt < 1
-        or type(run_id) is not int or run_id < 1
-        or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+def next_records(data, key):
+    rows = complete_list(data, key)
+    ids = set()
+    for row in rows:
+        identifier = row.get("id") if isinstance(row, dict) else None
+        if type(identifier) is not int or identifier < 1 or identifier in ids:
+            raise ValueError(f"{key}: invalid or duplicate ID")
+        ids.add(identifier)
+    return rows
+
+
+def next_attempt(runs, run_id, sha):
+    """Select the latest attempt of one exact push, independently of job results."""
+    if (type(run_id) is not int or run_id < 1 or not isinstance(sha, str)
+            or not re.fullmatch("[0-9a-f]{40}", sha) or sha == "0" * 40):
+        raise ValueError("expected a positive run ID and a full lowercase commit SHA")
+    run = next((row for row in next_records(runs, "workflow_runs") if row["id"] == run_id), None)
+    if run is None:
+        raise ValueError("requested run missing from workflow_runs")
+    if not isinstance(run.get("event"), str) or not all(
+        isinstance(run.get(key), dict) for key in ("repository", "head_repository")
     ):
+        raise ValueError("missing run event or repository")
+    eligible, reason = run_eligibility(run, REPOSITORY, sha)
+    if not eligible:
+        raise ValueError(reason)
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        raise ValueError("the entire selected run must have completed successfully")
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+        raise ValueError("invalid latest attempt in workflow_runs")
+    return run["run_attempt"]
+
+
+def next_job_errors(data, run_id, attempt, sha):
+    """Used for both offline comparisons and live push checks. No publish authority."""
+    if (type(attempt) is not int or attempt < 1 or type(run_id) is not int or run_id < 1
+            or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40):
         raise ValueError("expected positive run_id/attempt and full lowercase commit SHA")
-    jobs = complete_list(data, "jobs")
-    ids = []
-    for job in jobs:
-        if not isinstance(job, dict):
-            raise ValueError("jobs: invalid job record")
-        jid = job.get("id")
-        if type(jid) is not int or jid < 1 or jid in ids:
-            raise ValueError("jobs: invalid or duplicate job ID")
-        ids.append(jid)
+    jobs = next_records(data, "jobs")
     reasons = []
     if any(not isinstance(job.get("name"), str) or job["name"] not in NEXT_REQUIRED_STEPS for job in jobs):
         reasons.append("unexpected jobs outside the Next push workflow")
@@ -166,14 +200,13 @@ def next_jobs_verdict(data, attempt, *, run_id, sha):
             reasons.append(f"{name}: wrong run or commit")
         elif type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt:
             reasons.append(f"{name}: wrong attempt")
-        workflows = (None, "Checks", "Build pinned media SDK") if name == "windows-media / build" else (None, "Checks")
-        if job.get("head_branch") not in (None, "main") or job.get("workflow_name") not in workflows:
+        workflows = ("Checks", "Build pinned media SDK") if name == "windows-media / build" else ("Checks",)
+        if job.get("head_branch") != "main" or job.get("workflow_name") not in workflows:
             reasons.append(f"{name}: wrong branch or workflow")
-        labels = job.get("labels")
-        if name in NEXT_DESKTOP_RUNNERS and labels is not None:
-            other_targets = set(NEXT_DESKTOP_RUNNERS.values()) - {NEXT_DESKTOP_RUNNERS[name]}
-            if not isinstance(labels, list) or any(not isinstance(label, str) or label in other_targets for label in labels):
-                reasons.append(f"{name}: conflicting runner labels")
+        # All four native jobs select exactly one hosted runner in check.yml.
+        # A display name alone is insufficient (Intel PR jobs run on Ubuntu).
+        if name in NEXT_DESKTOP_RUNNERS and job.get("labels") != [NEXT_DESKTOP_RUNNERS[name]]:
+            reasons.append(f"{name}: expected runner {NEXT_DESKTOP_RUNNERS[name]}")
         expected = "skipped" if name == "advisories" else "success"
         if job.get("status") != "completed" or job.get("conclusion") != expected:
             reasons.append(f"{name}: {job.get('status')}/{job.get('conclusion')} (expected completed/{expected})")
@@ -187,6 +220,11 @@ def next_jobs_verdict(data, attempt, *, run_id, sha):
             results = [(row.get("status"), row.get("conclusion")) for row in steps if row.get("name") == step]
             if results != [("completed", "success")]:
                 reasons.append(f"{name}: missing or unsuccessful step {step}")
+    return reasons
+
+
+def next_jobs_verdict(data, attempt, *, run_id, sha):
+    reasons = next_job_errors(data, run_id, attempt, sha)
     return not reasons, "; ".join(reasons)
 
 
@@ -194,29 +232,34 @@ def next_checks(repo, sha, fetch):
     """Qualify a Next candidate push run without authorizing legacy publication."""
     if repo != REPOSITORY:
         return False, f"Checks must come from {REPOSITORY}"
-    runs = complete_list(fetch(f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&per_page=100"), "workflow_runs")
+    endpoint = f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&per_page=100"
+    snapshot = fetch(endpoint)
+    runs = next_records(snapshot, "workflow_runs")
     if not runs:
         return False, f"No Checks runs found for {sha}. A successful Next Checks push run on main is required."
-    if len({run.get("id") for run in runs}) != len(runs):
-        return False, "Ambiguous latest attempt: duplicate Checks run ID"
     reasons, pending = [], False
     for run in runs:
-        eligible, reason = run_eligibility(run, repo, sha)
-        label = f"run {run.get('id')} ({run.get('html_url')}) attempt {run.get('run_attempt')}"
-        if not eligible:
-            reasons.append(f"{label}: ignored: {reason}")
+        run_id = run["id"]
+        link = f"https://github.com/{repo}/actions/runs/{run_id}"
+        label = f"run {run_id} ({link}) attempt {run.get('run_attempt')}"
+        try:
+            attempt = next_attempt(snapshot, run_id, sha)
+        except ValueError as error:
+            reasons.append(f"{label}: ignored: {error}")
+            pending |= run.get("status") != "completed"
             continue
-        attempt, run_id = run.get("run_attempt"), run.get("id")
-        if type(attempt) is not int or attempt < 1 or type(run_id) is not int or run_id < 1:
-            raise ValueError(f"{label}: invalid run id/attempt")
         data = fetch(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
         passed, reason = next_jobs_verdict(data, attempt, run_id=run_id, sha=sha)
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            passed = False
-            reason = f"run {run.get('status')}/{run.get('conclusion')} {reason}".strip()
         if passed:
-            return True, f"Next checks qualified (candidate only; release_authorized=false): {run['html_url']} attempt {attempt}"
-        pending |= run.get("status") != "completed" or any(job.get("status") != "completed" for job in data["jobs"])
+            # A retry may have superseded this attempt during the jobs read.
+            try:
+                current = next_attempt(fetch(endpoint), run_id, sha)
+            except ValueError as error:
+                return False, f"{label}: Checks changed during verification: {error}"
+            if current != attempt:
+                return False, f"{label}: latest attempt changed to {current} during verification"
+            return True, f"Next checks qualified (candidate only; release_authorized=false): {link} attempt {attempt}"
+        pending |= any(job.get("status") != "completed" for job in data["jobs"])
         reasons.append(f"{label}: {reason}")
     message = "No qualifying Next Checks run passed.\n" + "\n".join(reasons)
     if pending:
