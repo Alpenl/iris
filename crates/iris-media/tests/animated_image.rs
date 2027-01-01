@@ -259,6 +259,15 @@ fn damaged_second_frame_retains_the_first_and_reports_interruption() {
     assert!(!broken.state.can_toggle_animation());
     assert!(picture.session.command(Action::Toggle).is_none());
     assert!(picture.receive(Duration::from_millis(220)).is_none());
+    // Still commands (e.g. rotate) keep working on the retained frame after interruption.
+    let rotate = picture
+        .session
+        .command(Action::Video(iris_core::VideoAction::RotateClockwise))
+        .unwrap();
+    picture.playback.send(rotate).unwrap();
+    let rotated = picture.next();
+    assert_eq!(rotated.receipts, [Receipt::Applied(rotate)]);
+    assert_eq!(pixels(&rotated), RED);
     picture.playback.shutdown().unwrap();
 }
 

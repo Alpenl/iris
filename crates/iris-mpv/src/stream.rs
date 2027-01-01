@@ -136,7 +136,8 @@ unsafe extern "C" fn read(cookie: *mut c_void, out: *mut c_char, capacity: u64) 
             let bytes = &reader.chunk[reader.offset..];
             let length = bytes
                 .len()
-                .min(usize::try_from(capacity).unwrap_or(usize::MAX));
+                .min(usize::try_from(capacity).unwrap_or(usize::MAX))
+                .min(i64::MAX as usize);
             // SAFETY: at most capacity bytes are written to mpv's private
             // buffer, disjoint from our locked Vec. No uninitialized Rust slice.
             unsafe {

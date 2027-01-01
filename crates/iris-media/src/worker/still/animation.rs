@@ -166,8 +166,9 @@ impl Plan {
         viewer.state.animated_image = animated;
         viewer.state.paused = !animated;
         let mut current = first.frame;
+        viewer.wait_ready(path)?;
         let initial = super::clone_frame(&current).ok_or(Error::ImageLimit)?;
-        viewer.first_frame(path, initial)?;
+        viewer.publish(Some(initial), Vec::new());
         if !animated {
             viewer.present_static(&mut current, commands);
             return Ok(());
@@ -204,29 +205,22 @@ impl Plan {
             // current frame and drain controls before replacing its pixels.
             wait(viewer, &mut current, &commands, started, delay)?;
             check(stop)?;
-            match next {
-                Ok(mut next) => {
-                    if !super::transform_frame(&mut next.frame, viewer.transform) {
-                        viewer.state.animated_image = false;
-                        viewer.state.animation_failed = true;
-                        viewer.state.paused = true;
-                        viewer.publish(None, Vec::new());
-                        return Ok(());
-                    }
-                    let Some(copy) = super::clone_frame(&next.frame) else {
-                        return Err(Error::ImageLimit);
-                    };
-                    current = next.frame;
-                    viewer.publish(Some(copy), Vec::new());
-                    delay = next.delay;
-                }
-                Err(_) => {
-                    viewer.state.animated_image = false;
-                    viewer.state.animation_failed = true;
-                    viewer.state.paused = true;
-                    viewer.publish(None, Vec::new());
-                    return Ok(());
-                }
+            if let Ok(mut next) = next
+                && super::transform_frame(&mut next.frame, viewer.transform)
+            {
+                let Some(copy) = super::clone_frame(&next.frame) else {
+                    return Err(Error::ImageLimit);
+                };
+                current = next.frame;
+                viewer.publish(Some(copy), Vec::new());
+                delay = next.delay;
+            } else {
+                viewer.state.animated_image = false;
+                viewer.state.animation_failed = true;
+                viewer.state.paused = true;
+                viewer.publish(None, Vec::new());
+                viewer.present_static(&mut current, commands);
+                return Ok(());
             }
         }
     }

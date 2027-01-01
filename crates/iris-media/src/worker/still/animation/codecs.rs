@@ -10,7 +10,7 @@ use std::{io::Cursor, num::NonZeroU64, time::Duration};
 type Source<'a> = Cursor<&'a [u8]>;
 enum Decoder<'a> {
     Gif(Box<gif::Decoder<Source<'a>>>),
-    Png(Box<png::Reader<Source<'a>>>),
+    Png(Box<png::Reader<Source<'a>>>, Vec<u8>),
     WebP(Box<image_webp::WebPDecoder<Source<'a>>>),
 }
 
@@ -109,7 +109,7 @@ impl<'a> Frames<'a> {
                 let control = info.animation_control.ok_or(Error::Open)?;
                 let orientation = orientation::read(info.exif_metadata.as_deref());
                 (
-                    Decoder::Png(Box::new(reader)),
+                    Decoder::Png(Box::new(reader), Vec::new()),
                     control.num_frames,
                     control.num_plays,
                     orientation,
@@ -170,7 +170,7 @@ impl<'a> Frames<'a> {
         check(stop)?;
         match &mut self.decoder {
             Decoder::Gif(reader) => **reader = gif_reader(bytes, false)?,
-            Decoder::Png(reader) => **reader = png_reader(bytes)?,
+            Decoder::Png(reader, _) => **reader = png_reader(bytes)?,
             Decoder::WebP(reader) => reader.reset_animation(),
         }
         self.canvas.raw.fill(0);
@@ -211,9 +211,17 @@ impl<'a> Frames<'a> {
                     Duration::from_millis(u64::from(image.delay) * 10),
                 )
             }
-            Decoder::Png(reader) => {
-                let mut data = buffer(reader.output_buffer_size().ok_or(Error::ImageLimit)?)?;
-                let info = reader.next_frame(&mut data).map_err(png_error)?;
+            Decoder::Png(reader, scratch) => {
+                let needed = reader.output_buffer_size().ok_or(Error::ImageLimit)?;
+                if scratch.len() < needed {
+                    scratch
+                        .try_reserve_exact(needed - scratch.len())
+                        .map_err(|_| Error::ImageLimit)?;
+                    scratch.resize(needed, 0);
+                }
+                let info = reader
+                    .next_frame(&mut scratch[..needed])
+                    .map_err(png_error)?;
                 let ctl = reader.info().frame_control.ok_or(Error::Open)?;
                 if (info.width, info.height) != (ctl.width, ctl.height)
                     || info.bit_depth != png::BitDepth::Eight
@@ -232,7 +240,7 @@ impl<'a> Frames<'a> {
                     size: (ctl.width, ctl.height),
                     channels,
                     stride,
-                    bytes: &data,
+                    bytes: &scratch[..needed],
                     over: ctl.blend_op == png::BlendOp::Over,
                     dispose: ctl.dispose_op,
                 };

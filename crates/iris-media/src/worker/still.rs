@@ -153,7 +153,7 @@ fn publish_batch(viewer: &Viewer<'_>, current: &Frame, updated: bool, mut receip
 }
 
 impl Viewer<'_> {
-    fn first_frame(&self, path: &Path, frame: Frame) -> Result<(), Error> {
+    fn wait_ready(&self, path: &Path) -> Result<(), Error> {
         while !self.shared.stop.is_cancelled() && !self.shared.visible.load(Ordering::Relaxed) {
             thread::park();
         }
@@ -163,7 +163,6 @@ impl Viewer<'_> {
         if FileStamp::follow(path).ok() != Some(self.revision) {
             return Err(Error::Open);
         }
-        self.publish(Some(frame), Vec::new());
         Ok(())
     }
 
@@ -241,8 +240,11 @@ impl Still {
         };
         let result = match self.image {
             Image::Single(mut frame) => {
-                let first = clone_frame(&frame).ok_or(Error::ImageLimit)?;
-                let ok = viewer.first_frame(path, first);
+                let ok = viewer.wait_ready(path).and_then(|()| {
+                    let first = clone_frame(&frame).ok_or(Error::ImageLimit)?;
+                    viewer.publish(Some(first), Vec::new());
+                    Ok(())
+                });
                 if ok.is_ok() {
                     viewer.present_static(&mut frame, commands);
                 }
@@ -253,12 +255,7 @@ impl Still {
         if shared.stop.is_cancelled() {
             return Ok(());
         }
-        result?;
-        // A failed sequence keeps its last published frame until cancelled.
-        while !shared.stop.is_cancelled() {
-            thread::park();
-        }
-        Ok(())
+        result
     }
 }
 

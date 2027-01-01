@@ -140,6 +140,32 @@ fn seek_at_dispatch(action: Action, observed: &Observed) -> Action {
     Action::Seek(target.min(observed.state.duration.unwrap_or(Duration::MAX)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FrameBackPlan {
+    StepBack,
+    SeekToEnd {
+        pause_first: bool,
+        duration: Duration,
+    },
+}
+
+// At natural EOF, libmpv's `frame-back-step` can leave the clock on a
+// post-video audio timestamp (e.g. 5.96s after a 5.95s final frame) so the
+// next backstep lands on the same final frame again. Pausing and seeking to
+// `duration` clamps cleanly onto the final video frame PTS.
+fn frame_back_plan(observed: &Observed) -> FrameBackPlan {
+    if observed.state.ended
+        && let Some(duration) = observed.state.duration
+    {
+        FrameBackPlan::SeekToEnd {
+            pause_first: !observed.state.paused,
+            duration,
+        }
+    } else {
+        FrameBackPlan::StepBack
+    }
+}
+
 impl Receipts {
     pub(super) fn settle(&mut self, failed: Option<Action>) {
         if failed.is_some() {
@@ -613,7 +639,25 @@ impl Receipts {
                 return Some(action);
             }
             Action::FrameForward => client.command_with_reply(id, &["frame-step"]),
-            Action::FrameBack => client.command_with_reply(id, &["frame-back-step"]),
+            Action::FrameBack => match frame_back_plan(observed) {
+                FrameBackPlan::SeekToEnd {
+                    pause_first,
+                    duration,
+                } => {
+                    if pause_first && client.command_async(&["set", "pause", "yes"]).is_err() {
+                        return Some(action);
+                    }
+                    client.command_with_reply(
+                        id,
+                        &[
+                            "seek",
+                            &duration.as_secs_f64().to_string(),
+                            "absolute+exact",
+                        ],
+                    )
+                }
+                FrameBackPlan::StepBack => client.command_with_reply(id, &["frame-back-step"]),
+            },
             // Keep the direction relative until the worker has settled the
             // previous motion. Native previous also restarts a long chapter.
             Action::PrevChapter if observed.state.chapter.is_some() => {
@@ -1350,140 +1394,132 @@ mod tests {
         }
     }
 
+    fn enable_paused_preroll(r: &mut Receipts, c: &mut Observed, now: Instant) {
+        let rate = request(r, c, now, Request::SampleRate);
+        r.audio_event(&answer(rate, "", Value::None), c, now);
+        let enable = request(r, c, now, Request::EnablePreroll);
+        wait(r, c, now);
+        assert_eq!(r.reply(enable, 0), Reply::Done);
+    }
+
     #[test]
     fn paused_video_resyncs_once_and_waits_for_restore_before_seeking() {
         let now = Instant::now();
-        let (mut receipts, mut current) = change_at(now);
-        current.property("aid", Value::Str("17".into()));
-        current.property("pause", Value::Flag(true));
-        current.has_frame = true;
-        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
-        assert_eq!(receipts.reply(receipts.last, 0), Reply::Done);
-        let rate = request(&mut receipts, &current, now, Request::SampleRate);
-        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
-        let enable = request(&mut receipts, &current, now, Request::EnablePreroll);
-        wait(&mut receipts, &current, now);
-        assert_eq!(receipts.reply(enable, 0), Reply::Done);
-        let seek = request(
-            &mut receipts,
-            &current,
-            now,
-            Request::Resync(Duration::ZERO),
-        );
+        let (mut r, mut c) = change_at(now);
+        c.property("aid", Value::Str("17".into()));
+        c.property("pause", Value::Flag(true));
+        c.has_frame = true;
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        assert_eq!(r.reply(r.last, 0), Reply::Done);
+        enable_paused_preroll(&mut r, &mut c, now);
+        let seek = request(&mut r, &c, now, Request::Resync(Duration::ZERO));
         // A restart may precede its receipt. Neither one alone releases commands.
-        receipts.audio_event(&Event::Seek, &mut current, now);
-        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
-        wait(&mut receipts, &current, now);
-        assert_eq!(receipts.reply(seek, 0), Reply::Done);
-        let restore = request(&mut receipts, &current, now, Request::Restore);
-        assert_eq!(receipts.reply(seek, 0), Reply::Stale);
-        wait(&mut receipts, &current, now);
-        receipts.audio_event(
+        r.audio_event(&Event::Seek, &mut c, now);
+        r.audio_event(&Event::PlaybackRestart, &mut c, now);
+        wait(&mut r, &c, now);
+        assert_eq!(r.reply(seek, 0), Reply::Done);
+        let restore = request(&mut r, &c, now, Request::Restore);
+        assert_eq!(r.reply(seek, 0), Reply::Stale);
+        wait(&mut r, &c, now);
+        r.audio_event(
             &Event::CommandReply {
                 id: restore,
                 error: 0,
             },
-            &mut current,
+            &mut c,
             now,
         );
-        assert_eq!(receipts.reply(restore, 0), Reply::Done);
-        assert!(!receipts.restoring());
-        let rate = request(&mut receipts, &current, now, Request::SampleRate);
-        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
-        wait(&mut receipts, &current, now);
-        let later = now + Duration::from_millis(20);
-        request(&mut receipts, &current, later, Request::SampleRate);
+        assert_eq!(r.reply(restore, 0), Reply::Done);
+        assert!(!r.restoring());
+        let rate = request(&mut r, &c, now, Request::SampleRate);
+        r.audio_event(&answer(rate, "", Value::None), &mut c, now);
+        wait(&mut r, &c, now);
+        request(
+            &mut r,
+            &c,
+            now + Duration::from_millis(20),
+            Request::SampleRate,
+        );
     }
 
     #[test]
     fn paused_resync_ignores_an_unrelated_restart_and_waits_for_seek_completion() {
         let now = Instant::now();
-        let mut receipts = Receipts {
+        let mut r = Receipts {
             switching: Some(Switch::new(17, Action::CycleAudio, now)),
             ..Receipts::default()
         };
-        let mut current = Observed {
+        let mut c = Observed {
             has_frame: true,
             audio_output: true,
             ..Observed::default()
         };
-        current.property("pause", Value::Flag(true));
-        current.property("time-pos", Value::Double(1.5));
-        let select = request(&mut receipts, &current, now, Request::Select(17));
-        assert_eq!(receipts.reply(select, 0), Reply::Done);
-        current.property("aid", Value::Str("17".into()));
-        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
+        c.property("pause", Value::Flag(true));
+        c.property("time-pos", Value::Double(1.5));
+        let select = request(&mut r, &c, now, Request::Select(17));
+        assert_eq!(r.reply(select, 0), Reply::Done);
+        c.property("aid", Value::Str("17".into()));
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
         // A transient position during reconfiguration must not become the
         // destination of the in-place recovery or a speculative UI clock.
-        current.property("time-pos", Value::Double(2.0));
-        let rate = request(&mut receipts, &current, now, Request::SampleRate);
-        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
-        let enable = request(&mut receipts, &current, now, Request::EnablePreroll);
-        assert_eq!(receipts.reply(enable, 0), Reply::Done);
-        current.property("seeking", Value::Flag(true));
-        wait(&mut receipts, &current, now);
-        current.property("seeking", Value::Flag(false));
+        c.property("time-pos", Value::Double(2.0));
+        enable_paused_preroll(&mut r, &mut c, now);
+        c.property("seeking", Value::Flag(true));
+        wait(&mut r, &c, now);
+        c.property("seeking", Value::Flag(false));
         let seek = request(
-            &mut receipts,
-            &current,
+            &mut r,
+            &c,
             now,
             Request::Resync(Duration::from_millis(1500)),
         );
-        assert_eq!(current.state.position, Duration::from_secs(2));
+        assert_eq!(c.state.position, Duration::from_secs(2));
 
         // A late restart from the track change precedes the resync's own Seek.
-        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
-        assert_eq!(receipts.reply(seek, 0), Reply::Done);
-        wait(&mut receipts, &current, now);
-        assert!(receipts.restoring());
-        receipts.audio_event(&Event::Seek, &mut current, now);
-        current.property("seeking", Value::Flag(true));
-        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
-        wait(&mut receipts, &current, now);
-        current.property("seeking", Value::Flag(false));
+        r.audio_event(&Event::PlaybackRestart, &mut c, now);
+        assert_eq!(r.reply(seek, 0), Reply::Done);
+        wait(&mut r, &c, now);
+        assert!(r.restoring());
+        r.audio_event(&Event::Seek, &mut c, now);
+        c.property("seeking", Value::Flag(true));
+        r.audio_event(&Event::PlaybackRestart, &mut c, now);
+        wait(&mut r, &c, now);
+        c.property("seeking", Value::Flag(false));
         // A new Seek in the same batch invalidates the earlier restart.
-        receipts.audio_event(&Event::Seek, &mut current, now);
-        wait(&mut receipts, &current, now);
-        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
-        request(&mut receipts, &current, now, Request::Restore);
+        r.audio_event(&Event::Seek, &mut c, now);
+        wait(&mut r, &c, now);
+        r.audio_event(&Event::PlaybackRestart, &mut c, now);
+        request(&mut r, &c, now, Request::Restore);
     }
 
     #[test]
     fn in_flight_seek_precedes_selection_and_failed_restore_retires_the_client() {
         let now = Instant::now();
-        let mut receipts = Receipts {
+        let mut r = Receipts {
             switching: Some(Switch::new(17, Action::CycleAudio, now)),
             ..Receipts::default()
         };
-        let mut current = Observed {
+        let mut c = Observed {
             seeking: true,
             has_frame: true,
             audio_output: true,
             ..Observed::default()
         };
-        wait(&mut receipts, &current, now);
-        current.seeking = false;
-        let select = request(&mut receipts, &current, now, Request::Select(17));
-        assert_eq!(receipts.reply(select, 0), Reply::Done);
-        current.property("pause", Value::Flag(true));
-        current.property("aid", Value::Str("17".into()));
-        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
-        let rate = request(&mut receipts, &current, now, Request::SampleRate);
-        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
-        let enable = request(&mut receipts, &current, now, Request::EnablePreroll);
-        assert_eq!(receipts.reply(enable, 0), Reply::Done);
-        let seek = request(
-            &mut receipts,
-            &current,
-            now,
-            Request::Resync(Duration::ZERO),
-        );
-        assert_eq!(receipts.reply(seek, 0), Reply::Done);
-        wait(&mut receipts, &current, now);
-        receipts.audio_event(&Event::Seek, &mut current, now);
-        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
-        let restore = request(&mut receipts, &current, now, Request::Restore);
-        assert_eq!(receipts.reply(restore, -1), Reply::Retire);
+        wait(&mut r, &c, now);
+        c.seeking = false;
+        let select = request(&mut r, &c, now, Request::Select(17));
+        assert_eq!(r.reply(select, 0), Reply::Done);
+        c.property("pause", Value::Flag(true));
+        c.property("aid", Value::Str("17".into()));
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        enable_paused_preroll(&mut r, &mut c, now);
+        let seek = request(&mut r, &c, now, Request::Resync(Duration::ZERO));
+        assert_eq!(r.reply(seek, 0), Reply::Done);
+        wait(&mut r, &c, now);
+        r.audio_event(&Event::Seek, &mut c, now);
+        r.audio_event(&Event::PlaybackRestart, &mut c, now);
+        let restore = request(&mut r, &c, now, Request::Restore);
+        assert_eq!(r.reply(restore, -1), Reply::Retire);
     }
 
     #[test]
@@ -1611,6 +1647,35 @@ mod tests {
         assert_eq!(r.reply(stale, 0), Reply::Stale);
         assert_eq!(r.reply(fresh, 0), Reply::Done);
         assert!(r.ready());
+    }
+
+    #[test]
+    fn eof_frame_back_plans_exact_seek_to_duration_with_pause_when_playing() {
+        let mut observed = Observed::default();
+        observed.state.duration = Some(Duration::from_secs(6));
+        assert_eq!(frame_back_plan(&observed), FrameBackPlan::StepBack);
+
+        observed.state.ended = true;
+        observed.state.paused = false;
+        assert_eq!(
+            frame_back_plan(&observed),
+            FrameBackPlan::SeekToEnd {
+                pause_first: true,
+                duration: Duration::from_secs(6),
+            }
+        );
+
+        observed.state.paused = true;
+        assert_eq!(
+            frame_back_plan(&observed),
+            FrameBackPlan::SeekToEnd {
+                pause_first: false,
+                duration: Duration::from_secs(6),
+            }
+        );
+
+        observed.state.duration = None;
+        assert_eq!(frame_back_plan(&observed), FrameBackPlan::StepBack);
     }
 
     #[test]

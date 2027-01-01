@@ -341,4 +341,18 @@ fn an_embedded_track_and_a_primary_file_replace_each_other() {
     let delay = SubtitleAction::DelayByMs(-250);
     assert!(deck.apply(command(&session, delay)));
     assert_eq!(deck.player_write(delay), write("sub-delay", "-0.250"));
+
+    // Clearing all tracks (including embedded) must reset delay_ms consistently with snapshot().
+    assert!(deck.apply(command(&session, SubtitleAction::Remove(1))));
+    assert!(deck.apply(command(&session, SubtitleAction::Remove(2))));
+    deck.embedded_tracks(&[]);
+    assert_eq!(deck.snapshot(Duration::ZERO).delay_ms, 0);
+    // Re-attaching an embedded track afterwards must stay at 0 ms, not leak the stale -250 ms.
+    deck.embedded_tracks(&[iris_mpv::Track {
+        kind: iris_mpv::TrackKind::Subtitle,
+        id: 3,
+        language: "eng".to_owned(),
+        title: String::new(),
+    }]);
+    assert_eq!(deck.snapshot(Duration::ZERO).delay_ms, 0);
 }

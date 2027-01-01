@@ -205,6 +205,9 @@ impl Subtitles {
             self.embedded = tracks;
             self.embedded_changed = true;
         }
+        if self.tracks.is_empty() && self.embedded.is_empty() {
+            self.delay_ms = 0;
+        }
     }
 
     pub(super) fn embedded_selected(&mut self, id: Option<u32>) {
@@ -287,6 +290,31 @@ impl Subtitles {
     }
 
     pub(super) fn snapshot(&self, position: Duration) -> SubtitleSnapshot {
+        if self.tracks.is_empty()
+            && self.embedded.is_empty()
+            && !self.tags.audio
+            && self.delay_ms == 0
+        {
+            return SubtitleSnapshot::default();
+        }
+        let embedded_selected = self
+            .showing
+            .filter(|id| self.embedded.iter().any(|track| track.id == *id));
+        if self.selected == [None, None] {
+            return SubtitleSnapshot {
+                tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
+                embedded: Arc::clone(&self.embedded),
+                embedded_selected,
+                embedded_text: embedded_selected.and(self.saying.clone()),
+                selected: self.selected,
+                delay_ms: self.delay_ms,
+                previous: None,
+                next: None,
+                primary: None,
+                secondary: None,
+                song: self.song([None, None], &[], None, None, None),
+            };
+        }
         // Keep the source timeline signed. A positive user delay can bring
         // an early LRC cue back into the playable range.
         let origin = -i64::from(self.delay_ms);
@@ -301,36 +329,60 @@ impl Subtitles {
                 .map(|(_, track)| track)
         };
         let [primary, secondary] = self.selected.map(get);
-        let reference = [primary, secondary]
-            .into_iter()
-            .flatten()
-            .find(|track| track.plain.is_none());
+        let primary_timed = primary.filter(|track| track.plain.is_none());
+        let secondary_timed = secondary.filter(|track| track.plain.is_none());
+        let (reference, ref_is_primary) = match primary_timed {
+            Some(track) => (Some(track), true),
+            None => (secondary_timed, false),
+        };
         let starts = reference.map_or(&[][..], |track| track.starts.as_slice());
         // Both offsets can put many starts before the medium. Only the
         // cue actually visible at zero can be reached by seeking to zero.
         // Its identity may precede a short, overlapping cue that already ended.
-        let skipped = starts.partition_point(|&t| t < origin);
+        let skipped = if starts.first().is_none_or(|&t| t >= origin) {
+            0
+        } else {
+            starts.partition_point(|&t| t < origin)
+        };
         let starts = &starts[skipped..];
         let clipped = reference
             .filter(|_| skipped != 0)
             .and_then(|track| track.seek_point(origin, origin).map(|point| point.0))
             .filter(|&t| t < origin);
-        let point = reference.and_then(|track| track.seek_point(clock?, origin));
+        let point_with_idx = reference.and_then(|track| track.seek_point_index(clock?, origin));
+        let point = point_with_idx.map(|(at, restored, _)| (at, restored));
         let current = point.map(|point| point.0);
         let display_time = |&start: &i64| self.display_time(start);
-        let mut before = starts.partition_point(|start| display_time(start) < position);
+        let before_pos = starts.partition_point(|start| display_time(start) < position);
+        let mut before = before_pos;
         if let Some(active) = current
             && starts[..before].last() == Some(&active)
         {
             // Skip the currently spoken cue, including equal-time entries.
             // An older line restored after an overlap isn't a new start.
             let at = display_time(&active);
-            before = starts.partition_point(|start| display_time(start) < at);
+            while before > 0 && display_time(&starts[before - 1]) >= at {
+                before -= 1;
+            }
         }
-        let after = starts.partition_point(|start| display_time(start) <= position);
-        let embedded_selected = self
-            .showing
-            .filter(|id| self.embedded.iter().any(|track| track.id == *id));
+        let after = if starts
+            .get(before_pos)
+            .is_none_or(|start| display_time(start) > position)
+        {
+            before_pos
+        } else {
+            before_pos
+                + 1
+                + starts[before_pos + 1..].partition_point(|s| display_time(s) <= position)
+        };
+        let ref_text = reference
+            .zip(point_with_idx)
+            .map(|(track, (_, _, idx))| track.cue_text(idx));
+        let (primary_text, secondary_text) = if ref_is_primary {
+            (ref_text, secondary.and_then(|track| track.at(clock?)))
+        } else {
+            (primary.and_then(|track| track.at(clock?)), ref_text)
+        };
         SubtitleSnapshot {
             tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
             embedded: Arc::clone(&self.embedded),
@@ -347,8 +399,8 @@ impl Subtitles {
                         .map(|_| Duration::ZERO)
                 }),
             next: starts.get(after).map(display_time),
-            primary: primary.and_then(|track| track.at(clock?)),
-            secondary: secondary.and_then(|track| track.at(clock?)),
+            primary: primary_text,
+            secondary: secondary_text,
             song: self.song([primary, secondary], starts, clipped, clock, point),
         }
     }

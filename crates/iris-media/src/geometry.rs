@@ -169,16 +169,38 @@ impl VideoLayout {
             return false;
         }
         if swap {
+            const TILE: usize = 32;
             let mut rotated = Vec::new();
             if rotated.try_reserve_exact(bgra.len()).is_err() {
                 return false;
             }
+            rotated.resize(bgra.len(), 0);
             let pixels = bgra.as_chunks::<4>().0;
-            for row in 0..w {
-                let src_x = if y { w - 1 - row } else { row };
-                for col in 0..h {
-                    let src_y = if x { h - 1 - col } else { col };
-                    rotated.extend_from_slice(&pixels[src_y * w + src_x]);
+            let dst = rotated.as_chunks_mut::<4>().0;
+            let mut tile = [[0_u8; 4]; TILE * TILE];
+            for sy0 in (0..h).step_by(TILE) {
+                let th = (h - sy0).min(TILE);
+                let dst_col0 = if x { h - sy0 - th } else { sy0 };
+                for sx0 in (0..w).step_by(TILE) {
+                    let tw = (w - sx0).min(TILE);
+                    let dst_row0 = if y { w - sx0 - tw } else { sx0 };
+                    for dy in 0..th {
+                        let src_row = &pixels[(sy0 + dy) * w + sx0..(sy0 + dy) * w + sx0 + tw];
+                        let col = if x { th - 1 - dy } else { dy };
+                        if y {
+                            for (r, &px) in src_row.iter().rev().enumerate() {
+                                tile[r * TILE + col] = px;
+                            }
+                        } else {
+                            for (r, &px) in src_row.iter().enumerate() {
+                                tile[r * TILE + col] = px;
+                            }
+                        }
+                    }
+                    for r in 0..tw {
+                        let start = (dst_row0 + r) * h + dst_col0;
+                        dst[start..start + th].copy_from_slice(&tile[r * TILE..r * TILE + th]);
+                    }
                 }
             }
             *bgra = rotated;

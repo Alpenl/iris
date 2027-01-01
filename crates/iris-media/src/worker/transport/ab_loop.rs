@@ -277,45 +277,72 @@ mod tests {
         current
     }
 
+    fn start_read(r: &mut Receipts, current: &Observed) {
+        assert_eq!(
+            r.start_loop(Action::CycleAbLoop, current, |_, op| op == ReadClock),
+            None
+        );
+    }
+
+    fn observe_only(
+        r: &mut Receipts,
+        current: &mut Observed,
+        event: &Event,
+    ) -> Result<Option<Action>, Error> {
+        r.observe_loop(current, event, |_, _| panic!("unexpected loop write"))
+    }
+
+    fn observe_write(r: &mut Receipts, current: &mut Observed, event: &Event, expected: Request) {
+        assert_eq!(
+            r.observe_loop(current, event, |_, op| op == expected),
+            Ok(None)
+        );
+    }
+
+    fn observe_clock_write(
+        r: &mut Receipts,
+        current: &mut Observed,
+        seconds: f64,
+        expected: Request,
+    ) {
+        let ev = clock(r.last, seconds);
+        observe_write(r, current, &ev, expected);
+    }
+
+    fn observe_reply_only(
+        r: &mut Receipts,
+        current: &mut Observed,
+        error: i32,
+    ) -> Result<Option<Action>, Error> {
+        let ev = reply(r.last, error);
+        observe_only(r, current, &ev)
+    }
+
     #[test]
     fn marks_follow_the_latest_track_and_ignore_superseded_reads() {
         let mut r = Receipts::default();
         let mut current = paused_audio();
         let mark = Action::CycleAbLoop;
-        let read = |_, request| request == ReadClock;
         for (name, updated) in [
             ("aid", Value::Str("17".into())),
             ("aid", Value::Str("3".into())),
             ("track-list", crate::worker::tests::audio_tracks(&[3, 42])),
             ("duration", Value::Double(15.)),
         ] {
-            assert_eq!(r.start_loop(mark, &current, read), None);
+            start_read(&mut r, &current);
             current.property(name, updated);
             let stale = clock(r.last, 5.);
-            assert_eq!(
-                r.observe_loop(&mut current, &stale, |_, _| panic!("stale clock")),
-                Ok(Some(mark))
-            );
+            assert_eq!(observe_only(&mut r, &mut current, &stale), Ok(Some(mark)));
             assert!(r.ready());
             assert_eq!(current.state.ab_loop, AbLoop::Off);
         }
         let late = clock(r.last, 5.);
-        assert_eq!(r.start_loop(mark, &current, read), None);
+        start_read(&mut r, &current);
         current.property("track-list", crate::worker::tests::audio_tracks(&[3, 42]));
-        assert_eq!(
-            r.observe_loop(&mut current, &late, |_, _| panic!()),
-            Ok(None)
-        );
+        assert_eq!(observe_only(&mut r, &mut current, &late), Ok(None));
         let position = Duration::from_millis(1375);
-        let fresh = clock(r.last, 1.375);
-        assert_eq!(
-            r.observe_loop(&mut current, &fresh, |_, op| op == A(Some(position))),
-            Ok(None)
-        );
-        assert_eq!(
-            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
-            Ok(None)
-        );
+        observe_clock_write(&mut r, &mut current, 1.375, A(Some(position)));
+        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
         assert_eq!(current.state.ab_loop, AbLoop::Start(position));
     }
 
@@ -339,35 +366,22 @@ mod tests {
                 value: Value::Flag(true),
             },
         ] {
-            assert_eq!(r.start_loop(mark, &current, |_, op| op == ReadClock), None);
+            start_read(&mut r, &current);
             let stale = clock(r.last, 5.);
-            assert_eq!(
-                r.observe_loop(&mut current, &event, |_, _| panic!()),
-                Ok(Some(mark))
-            );
-            assert_eq!(
-                r.observe_loop(&mut current, &stale, |_, _| panic!()),
-                Ok(None)
-            );
+            assert_eq!(observe_only(&mut r, &mut current, &event), Ok(Some(mark)));
+            assert_eq!(observe_only(&mut r, &mut current, &stale), Ok(None));
             assert!(r.ready());
             assert_eq!(current.state.ab_loop, AbLoop::Off);
         }
         current.state.ended = true;
-        assert_eq!(r.start_loop(mark, &current, |_, op| op == ReadClock), None);
+        start_read(&mut r, &current);
         let end = current.state.duration.unwrap();
+        observe_clock_write(&mut r, &mut current, 12., A(Some(end)));
         assert_eq!(
-            r.observe_loop(&mut current, &clock(r.last, 12.), |_, op| op
-                == A(Some(end))),
+            observe_only(&mut r, &mut current, &Event::AudioReconfig),
             Ok(None)
         );
-        assert_eq!(
-            r.observe_loop(&mut current, &Event::AudioReconfig, |_, _| panic!()),
-            Ok(None)
-        );
-        assert_eq!(
-            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
-            Ok(None)
-        );
+        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
         assert_eq!(current.state.ab_loop, AbLoop::Start(end));
     }
 
@@ -377,23 +391,14 @@ mod tests {
         current.property("track-list", crate::worker::tests::audio_tracks(&[3]));
         current.property("aid", Value::Str("3".into()));
         let mut r = Receipts::default();
+        start_read(&mut r, &current);
         assert_eq!(
-            r.start_loop(Action::CycleAbLoop, &current, |_, op| op == ReadClock),
-            None
-        );
-        assert_eq!(
-            r.observe_loop(&mut current, &Event::AudioReconfig, |_, _| panic!()),
+            observe_only(&mut r, &mut current, &Event::AudioReconfig),
             Ok(None)
         );
         let at = Duration::from_secs(4);
-        assert_eq!(
-            r.observe_loop(&mut current, &clock(r.last, 4.), |_, op| op == A(Some(at))),
-            Ok(None)
-        );
-        assert_eq!(
-            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
-            Ok(None)
-        );
+        observe_clock_write(&mut r, &mut current, 4., A(Some(at)));
+        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
         assert_eq!(current.state.ab_loop, AbLoop::Start(at));
     }
 
@@ -409,21 +414,11 @@ mod tests {
             (3, A(Some(t(3)))),
         ] {
             let before = current.state.ab_loop;
-            assert_eq!(
-                r.start_loop(Action::CycleAbLoop, &current, |_, op| op == ReadClock),
-                None
-            );
-            let at = clock(r.last, f64::from(second));
-            assert_eq!(
-                r.observe_loop(&mut current, &at, |_, op| op == expected),
-                Ok(None)
-            );
+            start_read(&mut r, &current);
+            observe_clock_write(&mut r, &mut current, f64::from(second), expected);
             assert_eq!(current.state.ab_loop, before);
             assert!(!r.ready());
-            assert_eq!(
-                r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
-                Ok(None)
-            );
+            assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
             assert!(r.ready());
         }
         assert_eq!(
@@ -458,29 +453,26 @@ mod tests {
         current.seeking = true;
         assert_eq!(r.start_loop(mark, &current, |_, _| panic!()), Some(mark));
         current.seeking = false;
-        let read = |_, op| op == ReadClock;
-        assert_eq!(r.start_loop(mark, &current, read), None);
+        start_read(&mut r, &current);
         let stale = r.last;
         assert_eq!(
             r.poll_loop(Instant::now() + Duration::from_secs(4)),
             Ok(Some(mark))
         );
         for seconds in [f64::NAN, f64::INFINITY, -1., 13.] {
-            assert_eq!(r.start_loop(mark, &current, read), None);
+            start_read(&mut r, &current);
             assert_eq!(
-                r.observe_loop(&mut current, &clock(stale, 3.), |_, _| panic!()),
+                observe_only(&mut r, &mut current, &clock(stale, 3.)),
                 Ok(None)
             );
             assert!(!r.ready());
-            assert_eq!(
-                r.observe_loop(&mut current, &clock(r.last, seconds), |_, _| panic!()),
-                Ok(Some(mark))
-            );
+            let bad = clock(r.last, seconds);
+            assert_eq!(observe_only(&mut r, &mut current, &bad), Ok(Some(mark)));
             assert!(r.ready());
         }
-        assert_eq!(r.start_loop(mark, &current, read), None);
+        start_read(&mut r, &current);
         assert_eq!(
-            r.observe_loop(&mut current, &Event::Seek, |_, _| panic!()),
+            observe_only(&mut r, &mut current, &Event::Seek),
             Ok(Some(mark))
         );
         assert_eq!(current.state.ab_loop, AbLoop::Off);
@@ -500,26 +492,16 @@ mod tests {
             let mut r = Receipts::default();
             assert_eq!(r.start_loop(clear, &current, |_, op| op == B(None)), None);
             let first = r.last;
+            observe_write(&mut r, &mut current, &reply(first, 0), A(None));
             assert_eq!(
-                r.observe_loop(&mut current, &reply(first, 0), |_, op| op == A(None)),
-                Ok(None)
-            );
-            assert_eq!(
-                r.observe_loop(&mut current, &reply(first, -1), |_, _| panic!()),
+                observe_only(&mut r, &mut current, &reply(first, -1)),
                 Ok(None)
             );
             assert_eq!(current.state.ab_loop, original);
-            assert_eq!(
-                r.observe_loop(&mut current, &reply(r.last, -1), |_, op| op
-                    == B(Some(t(9)))),
-                Ok(None)
-            );
+            let fail = reply(r.last, -1);
+            observe_write(&mut r, &mut current, &fail, B(Some(t(9))));
             assert!(!r.ready());
-            let result = r.observe_loop(
-                &mut current,
-                &reply(r.last, if restored { 0 } else { -1 }),
-                |_, _| panic!(),
-            );
+            let result = observe_reply_only(&mut r, &mut current, if restored { 0 } else { -1 });
             assert_eq!(
                 result,
                 if restored {
@@ -545,15 +527,12 @@ mod tests {
             let mut r = Receipts::default();
             let mut current = timed();
             current.state.ab_loop = original;
-            assert_eq!(r.start_loop(mark, &current, |_, op| op == ReadClock), None);
-            assert_eq!(
-                r.observe_loop(&mut current, &clock(r.last, 2.), |_, op| op
-                    == A(Some(t(2)))),
-                Ok(None)
-            );
+            start_read(&mut r, &current);
+            observe_clock_write(&mut r, &mut current, 2., A(Some(t(2))));
             let mut writes = vec![];
+            let ok = reply(r.last, 0);
             assert_eq!(
-                r.observe_loop(&mut current, &reply(r.last, 0), |_, op| {
+                r.observe_loop(&mut current, &ok, |_, op| {
                     writes.push(op);
                     enqueue || op == A(Some(t(9)))
                 }),
@@ -564,7 +543,7 @@ mod tests {
             if !enqueue {
                 assert_eq!(writes[1], A(Some(t(9))));
             }
-            let result = r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!());
+            let result = observe_reply_only(&mut r, &mut current, 0);
             assert_eq!(result, Ok((!enqueue).then_some(mark)));
             assert_eq!(current.state.ab_loop, if enqueue { pair } else { original });
             assert!(r.ready());

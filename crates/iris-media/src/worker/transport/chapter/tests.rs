@@ -21,6 +21,18 @@ fn audio() -> Observed {
     current
 }
 
+fn prop(id: u64, name: &str, value: Value) -> Event {
+    Event::PropertyChange {
+        id,
+        name: name.into(),
+        value,
+    }
+}
+
+fn reply_ok(id: u64) -> Event {
+    Event::CommandReply { id, error: 0 }
+}
+
 fn value(id: u64, name: &str, value: Value) -> Event {
     Event::GetPropertyReply {
         id,
@@ -99,11 +111,7 @@ fn clock_read_cannot_overwrite_a_conflicting_observation_or_outlive_its_motion()
         if expired {
             now += Duration::from_secs(3);
         } else {
-            r.chapter_event(&Event::PropertyChange {
-                id: 2,
-                name: "time-pos".into(),
-                value: Value::Double(1.375),
-            });
+            r.chapter_event(&prop(2, "time-pos", Value::Double(1.375)));
             c.property("time-pos", Value::Double(1.375));
         }
         let observed = c.state.position;
@@ -162,18 +170,10 @@ fn an_unchanged_track_preserves_the_landing_but_a_new_seek_revokes_it() {
     let mut c = audio();
     let mut r = Receipts::default();
     land(&mut r, &mut c, Action::NextChapter, 1, 0.94);
-    r.chapter_event(&Event::PropertyChange {
-        id: 15,
-        name: "aid".into(),
-        value: Value::Str("3".into()),
-    });
+    r.chapter_event(&prop(15, "aid", Value::Str("3".into())));
     assert_eq!(r.mark_position(&mut c, 0.94), Some(Duration::from_secs(1)));
     for seeking in [true, false] {
-        r.chapter_event(&Event::PropertyChange {
-            id: 19,
-            name: "seeking".into(),
-            value: Value::Flag(seeking),
-        });
+        r.chapter_event(&prop(19, "seeking", Value::Flag(seeking)));
         c.property("seeking", Value::Flag(seeking));
     }
     assert_eq!(
@@ -202,11 +202,10 @@ fn a_newer_direct_clock_can_disprove_a_paused_landing() {
     assert_eq!(c.state.position, at);
     assert!(r.paused_chapter.is_none());
     assert_eq!(c.state.ab_loop, AbLoop::Off);
-    let written = Event::CommandReply {
-        id: r.last,
-        error: 0,
-    };
-    assert_eq!(r.observe_loop(&mut c, &written, |_, _| panic!()), Ok(None));
+    assert_eq!(
+        r.observe_loop(&mut c, &reply_ok(r.last), |_, _| panic!()),
+        Ok(None)
+    );
     assert_eq!(c.state.ab_loop, AbLoop::Start(at));
 }
 
@@ -241,11 +240,10 @@ fn ordinary_paused_seek_near_a_chapter_marks_only_the_fresh_clock() {
         r.observe_loop(&mut c, &fresh, |_, op| op == Request::A(Some(at))),
         Ok(None)
     );
-    let written = Event::CommandReply {
-        id: r.last,
-        error: 0,
-    };
-    assert_eq!(r.observe_loop(&mut c, &written, |_, _| panic!()), Ok(None));
+    assert_eq!(
+        r.observe_loop(&mut c, &reply_ok(r.last), |_, _| panic!()),
+        Ok(None)
+    );
     assert_eq!(c.state.ab_loop, AbLoop::Start(at));
 }
 
@@ -270,11 +268,7 @@ fn paused_audio_chapters_use_confirmed_starts_for_late_clock_and_reverse_marks()
         }
         // A coalesced time-pos can regress even after the restart and
         // the chapter's own confirmed clock read.
-        r.chapter_event(&Event::PropertyChange {
-            id: 2,
-            name: "time-pos".into(),
-            value: Value::Double(raw),
-        });
+        r.chapter_event(&prop(2, "time-pos", Value::Double(raw)));
         c.state.position = Duration::try_from_secs_f64(raw).unwrap();
         assert!(!r.poll_chapter(&mut c, Instant::now(), |_, _, _| panic!()));
         assert_eq!(c.state.position, if raw < 1. { one } else { two });
@@ -289,10 +283,7 @@ fn paused_audio_chapters_use_confirmed_starts_for_late_clock_and_reverse_marks()
                 r.observe_loop(&mut c, &event, |_, request| request == op),
                 Ok(None)
             );
-            event = Event::CommandReply {
-                id: r.last,
-                error: 0,
-            };
+            event = reply_ok(r.last);
         }
         assert_eq!(r.observe_loop(&mut c, &event, |_, _| panic!()), Ok(None));
     }
@@ -335,26 +326,10 @@ fn playback_other_motions_or_invalidated_routes_cannot_reuse_a_landing() {
         Event::AudioReconfig,
         Event::StartFile(2),
         Event::FileLoaded,
-        Event::PropertyChange {
-            id: 11,
-            name: "eof-reached".into(),
-            value: Value::Flag(true),
-        },
-        Event::PropertyChange {
-            id: 15,
-            name: "aid".into(),
-            value: Value::Str("17".into()),
-        },
-        Event::PropertyChange {
-            id: 1,
-            name: "pause".into(),
-            value: Value::Flag(false),
-        },
-        Event::PropertyChange {
-            id: 2,
-            name: "time-pos".into(),
-            value: Value::Double(1.5),
-        },
+        prop(11, "eof-reached", Value::Flag(true)),
+        prop(15, "aid", Value::Str("17".into())),
+        prop(1, "pause", Value::Flag(false)),
+        prop(2, "time-pos", Value::Double(1.5)),
     ] {
         let mut c = audio();
         let mut r = Receipts::default();
