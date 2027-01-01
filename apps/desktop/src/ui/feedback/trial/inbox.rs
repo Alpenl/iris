@@ -20,6 +20,19 @@ struct Letter {
     closed: Option<Instant>,
 }
 
+impl Letter {
+    fn expires(&self) -> Instant {
+        let ceiling = self.created + 90 * DAY;
+        self.closed.map_or(ceiling, |at| ceiling.min(at + 30 * DAY))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Expired {
+    Screenshot,
+    Report,
+}
+
 pub(super) struct Inbox {
     reception: Reception,
     letter: Option<Letter>,
@@ -52,18 +65,24 @@ impl Inbox {
             .map(|m| (m.text.as_ref(), m.screenshot.as_deref()))
     }
 
-    pub(super) fn cleanup(&mut self, now: Instant) {
-        if let Some(letter) = &mut self.letter {
-            let age = now.saturating_duration_since(letter.created);
-            if age >= 90 * DAY
-                || letter
-                    .closed
-                    .is_some_and(|t| now.saturating_duration_since(t) >= 30 * DAY)
-            {
-                self.letter = None;
-            } else if age >= 7 * DAY {
-                letter.screenshot = None;
-            }
+    pub(super) fn next_cleanup(&self) -> Option<Instant> {
+        let letter = self.letter.as_ref()?;
+        Some(if letter.screenshot.is_some() {
+            letter.created + 7 * DAY
+        } else {
+            letter.expires()
+        })
+    }
+
+    pub(super) fn cleanup(&mut self, now: Instant) -> Option<Expired> {
+        let letter = self.letter.as_mut()?;
+        if now >= letter.expires() {
+            self.letter = None;
+            Some(Expired::Report)
+        } else if now >= letter.created + 7 * DAY && letter.screenshot.take().is_some() {
+            Some(Expired::Screenshot)
+        } else {
+            None
         }
     }
 
@@ -125,7 +144,7 @@ impl Inbox {
                 "Local mock private reply · We received the reviewed text.",
             ),
             Action::RemoveScreenshot => {
-                letter.screenshot = None;
+                letter.screenshot.take()?;
                 a.label(
                     "模拟收件箱中的截图已删除。本机预览未改变。",
                     "Mock screenshot deleted. The local review is unchanged.",

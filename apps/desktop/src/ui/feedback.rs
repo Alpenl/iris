@@ -707,6 +707,9 @@ impl Desktop {
                 };
                 if let Some(status) = status {
                     dialog.status = status;
+                    if let Some(trial) = &mut dialog.trial {
+                        trial.schedule(window, cx);
+                    }
                 } else {
                     dialog.trial = None;
                     dialog.status = a.label(

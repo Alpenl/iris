@@ -4,8 +4,9 @@ mod inbox;
 #[cfg(test)]
 mod tests;
 
-use super::{Appearance, Mode};
-use inbox::Inbox;
+use super::{Appearance, Desktop, Mode, Page};
+use gpui::{Context, Task, Window};
+use inbox::{Expired, Inbox};
 use iris_app::{
     FeedbackPreview,
     diagnostics::Diagnostics,
@@ -65,6 +66,7 @@ impl Action {
 pub(super) struct Trial {
     delivery: Delivery,
     inbox: Inbox,
+    expiry: Option<Task<()>>,
 }
 
 impl Trial {
@@ -86,6 +88,7 @@ impl Trial {
         Some(Self {
             delivery: Delivery::new(review, owner, reception)?,
             inbox: Inbox::new(reception),
+            expiry: None,
         })
     }
 
@@ -150,10 +153,10 @@ impl Trial {
         a: Appearance,
     ) -> Option<&'static str> {
         use Action::*;
+        let expired = self.cleanup(now, a);
         if !self.actions(review).contains(&action) {
-            return None;
+            return expired;
         }
-        self.inbox.cleanup(now);
         let state = match action {
             Confirm | LoseReceipt => self.delivery.confirm(review, owner, |key, report| {
                 let result = self.inbox.receive(key, report, now);
@@ -194,5 +197,59 @@ impl Trial {
             ),
             DeliveryState::Finished => return None,
         })
+    }
+
+    fn cleanup(&mut self, now: Instant, a: Appearance) -> Option<&'static str> {
+        Some(match self.inbox.cleanup(now)? {
+            Expired::Screenshot => a.label(
+                "模拟收件箱中的截图已到期。本机预览未改变。",
+                "Mock screenshot expired. The local review is unchanged.",
+            ),
+            Expired::Report => {
+                self.delivery.finish();
+                a.label(
+                    "模拟反馈已到期，收件箱和查询凭据已清除。",
+                    "Mock report expired. The inbox and receipt key were cleared.",
+                )
+            }
+        })
+    }
+
+    /// Only the deadline crosses the await. Leaving the review drops this
+    /// task together with the temporary receiver. Recheck on user actions
+    /// too, since the process can be suspended across a deadline.
+    pub(super) fn schedule(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let Some(due) = self.inbox.next_cleanup() else {
+            self.expiry = None;
+            return;
+        };
+        // The longest retention interval exceeds a 32-bit millisecond timer.
+        let wait = due
+            .saturating_duration_since(Instant::now())
+            .min(std::time::Duration::from_secs(30 * 86_400));
+        let timer = cx.background_executor().timer(wait);
+        self.expiry = Some(cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                let Some(dialog) = view.feedback.as_mut() else {
+                    return;
+                };
+                let Some(trial) = dialog.trial.as_mut() else {
+                    return;
+                };
+                if trial.inbox.next_cleanup() != Some(due) {
+                    return;
+                }
+                let status = trial.cleanup(Instant::now(), dialog.appearance);
+                trial.schedule(window, cx);
+                if let Some(status) = status
+                    && dialog.page == Page::Review
+                    && dialog.work.is_none()
+                {
+                    dialog.status = status;
+                    dialog.mount(window, cx);
+                }
+            });
+        }));
     }
 }

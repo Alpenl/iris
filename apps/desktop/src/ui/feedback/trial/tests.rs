@@ -235,3 +235,41 @@ fn attachment_and_report_deadlines_are_independent_and_closing_cannot_extend_the
         assert_eq!(trial.delivery.state(), DeliveryState::Finished);
     }
 }
+
+#[test]
+fn an_idle_receiver_cleanup_and_a_late_remove_never_report_the_wrong_outcome() {
+    let owner = Diagnostics::new(Scope::Normal);
+    let a = Appearance::default().with_english(true);
+    let now = Instant::now();
+    let day = |n: u64| now + Duration::from_secs(86_400 * n);
+    let report = Arc::new(
+        FeedbackPreview::new("到期")
+            .unwrap()
+            .with_screenshot(Some(screenshot())),
+    );
+    let mut trial = open(&report, &owner, "memory-png");
+    trial.perform(Confirm, &report, &owner, now, a).unwrap();
+    assert_eq!(trial.inbox.next_cleanup(), Some(day(7)));
+    let status = trial
+        .perform(RemoveScreenshot, &report, &owner, day(7), a)
+        .unwrap();
+    assert!(status.contains("expired"));
+    assert!(!status.contains("deleted"));
+    assert_eq!(trial.inbox.snapshot(), Some((report.text(), None)));
+    assert_eq!(trial.inbox.next_cleanup(), Some(day(90)));
+    trial.perform(Close, &report, &owner, day(9), a).unwrap();
+    assert_eq!(trial.inbox.next_cleanup(), Some(day(39)));
+    assert!(trial.cleanup(day(38), a).is_none());
+    assert!(trial.cleanup(day(39), a).unwrap().contains("expired"));
+    assert!(trial.inbox.snapshot().is_none() && trial.inbox.next_cleanup().is_none());
+    assert!(trial.actions(&report).is_empty());
+    assert_eq!(trial.delivery.access(&owner, |_, _| ()), None);
+
+    let mut missed = open(&report, &owner, "memory-png");
+    missed
+        .perform(LoseReceipt, &report, &owner, now, a)
+        .unwrap();
+    assert!(missed.cleanup(day(91), a).unwrap().contains("expired"));
+    assert_eq!(missed.delivery.state(), DeliveryState::Finished);
+    assert!(missed.inbox.snapshot().is_none() && missed.inbox.next_cleanup().is_none());
+}
