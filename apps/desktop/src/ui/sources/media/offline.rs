@@ -112,7 +112,7 @@ impl Desktop {
                     cx,
                 );
                 host.subtitles.automatic = replay.subtitle;
-                host.transport_selected(id, true, cx);
+                host.transport_selected(&request, true, cx);
                 host.start_request(request, window, cx);
             });
             drop(join);
