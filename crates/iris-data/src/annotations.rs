@@ -1400,18 +1400,51 @@ impl Database<'_> {
     }
 }
 
-fn persist_new(
-    staged: NamedTempFile,
-    target: &Path,
-    verify: impl FnOnce() -> Result<()>,
-) -> Result<fs::File> {
-    staged.as_file().sync_all()?;
-    let stamp = fs_util::FileStamp::from_file(staged.as_file(), &staged.as_file().metadata()?)?;
-    verify()?;
-    fs_util::FileStamp::verify(staged.path(), Some(&stamp))?;
-    staged
-        .persist_noclobber(target)
-        .map_err(|err| DbError::from(err.error))
+/// A cancelled ZIP or Markdown write still owns its handle, but a renamed
+/// directory or reused scratch name may designate someone else's file.
+struct Staged(Option<NamedTempFile>);
+
+impl Staged {
+    fn new(folder: &Path) -> Result<Self> {
+        let mut file = NamedTempFile::new_in(folder)?;
+        file.disable_cleanup(true);
+        Ok(Self(Some(file)))
+    }
+
+    fn file(&mut self) -> Result<&mut fs::File> {
+        self.0
+            .as_mut()
+            .map(NamedTempFile::as_file_mut)
+            .ok_or(DbError::Stale)
+    }
+
+    fn publish(mut self, target: &Path, verify: impl FnOnce() -> Result<()>) -> Result<fs::File> {
+        let file = self.file()?;
+        file.sync_all()?;
+        let stamp = fs_util::FileStamp::from_file(file, &file.metadata()?)?;
+        let approved = verify();
+        let staged = self.0.take().ok_or(DbError::Stale)?;
+        fs_util::FileStamp::verify(staged.path(), Some(&stamp)).map_err(|_| DbError::Stale)?;
+        if let Err(error) = approved {
+            self.0 = Some(staged);
+            return Err(error);
+        }
+        staged.persist_noclobber(target).map_err(|err| {
+            self.0 = Some(err.file);
+            DbError::from(err.error)
+        })
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(file) = &mut self.0
+            && let Ok(Some(current)) = fs_util::open_regular_file(file.path())
+            && fs_util::same_directory(file.as_file(), &current).unwrap_or(false)
+        {
+            file.disable_cleanup(false);
+        }
+    }
 }
 
 /// A guarded study operation can publish a frame and a new immutable text
@@ -1510,10 +1543,10 @@ fn publish_immutable(
             }
         }
     }
-    let mut staged = NamedTempFile::new_in(&root)?;
-    staged.write_all(bytes)?;
+    let mut staged = Staged::new(&root)?;
+    staged.file()?.write_all(bytes)?;
     let revision = db.revision()?;
-    let file = persist_new(staged, &destination, || {
+    let file = staged.publish(&destination, || {
         if db.profile().works_dir()? != root {
             return Err(DbError::Stale);
         }
@@ -1616,8 +1649,8 @@ impl Note {
         self.verify(db)?;
         let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
         active().then_some(()).ok_or(DbError::Stale)?;
-        let mut staged = NamedTempFile::new_in(target.parent().ok_or(DbError::Invalid)?)?;
-        let mut zip = ZipWriter::new(staged.as_file_mut());
+        let mut staged = Staged::new(target.parent().ok_or(DbError::Invalid)?)?;
+        let mut zip = ZipWriter::new(staged.file()?);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Stored)
             .unix_permissions(0o600);
@@ -1684,7 +1717,7 @@ impl Note {
         add("note.json", &encode(&summary)?)?;
         zip.finish().map_err(|_| DbError::Storage)?;
         let _guard = db.profile().publish_guard()?;
-        persist_new(staged, &target, || {
+        staged.publish(&target, || {
             self.verify(db)?;
             (db.profile().works_dir()? == root
                 && export_destination(db, path)? == target

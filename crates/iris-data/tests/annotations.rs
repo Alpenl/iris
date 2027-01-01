@@ -553,6 +553,31 @@ fn withdrawn_grants_preserve_the_selected_draft_and_leave_no_partial_attachments
 }
 
 #[test]
+fn replacing_a_staged_export_must_not_delete_the_replacement() {
+    let (tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let note = save_note(&mut db, NoteTarget::General, "源文档");
+    let exports = tmp.path().canonicalize().unwrap().join("exports");
+    fs::create_dir(&exports).unwrap();
+    let target = exports.join("new.zip");
+    let mut replaced = None;
+    let result = note.export_checked(&db, &target, || {
+        if let Some(entry) = fs::read_dir(&exports).unwrap().next() {
+            let current = entry.unwrap().path();
+            fs::rename(&current, exports.join("moved")).unwrap();
+            fs::write(&current, b"external").unwrap();
+            replaced = Some(current);
+            return false;
+        }
+        true
+    });
+    assert_eq!(result, Err(DbError::Stale));
+    assert!(!target.exists());
+    assert_eq!(fs::read(replaced.unwrap()).unwrap(), b"external");
+    assert_eq!(db.note(note.id()).unwrap().markdown(), "源文档");
+}
+
+#[test]
 fn revoked_minutes_cannot_publish_a_detached_copy_or_change_a_saved_note() {
     use iris_core::annotations::Addition;
     let (_tmp, profile) = temp_profile();
