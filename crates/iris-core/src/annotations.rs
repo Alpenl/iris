@@ -308,6 +308,42 @@ enum Destination<'a> {
     Time(Range<usize>),
 }
 
+/// Recognize a complete destination and its optional title before extracting
+/// any media token. The desktop tests compare this bounded grammar with the
+/// independent GPUI editor, which cannot be a dependency of this crate.
+fn destination(source: &str) -> Option<(&str, usize)> {
+    let source = &source[..source.floor_char_boundary(2048)];
+    let rest = source.trim_start_matches([' ', '\t']);
+    let mut depth = 0;
+    let end = rest.find(|c| match c {
+        '(' if depth < 4 => {
+            depth += 1;
+            false
+        }
+        ')' if depth > 0 => {
+            depth -= 1;
+            false
+        }
+        '(' | ')' | '[' | ' ' | '\t' | '\r' | '\n' => true,
+        _ => false,
+    })?;
+    if end == 0 || depth != 0 {
+        return None;
+    }
+    let (target, suffix) = rest.split_at(end);
+    let mut suffix = suffix.trim_start_matches([' ', '\t']);
+    if let Some(title) = suffix.strip_prefix('"') {
+        let (title, after) = title.split_once('"')?;
+        if title.contains(['\r', '\n']) {
+            return None;
+        }
+        suffix = after.trim_start_matches([' ', '\t']);
+    }
+    suffix
+        .starts_with(')')
+        .then_some((target, source.len() - suffix.len() + 1))
+}
+
 /// Recognize the inline tokens emitted by the native editor. The Markdown
 /// stays authoritative, including unrecognized syntax and line endings.
 pub struct References<'a> {
@@ -433,12 +469,12 @@ impl<'a> References<'a> {
                     };
                     let start = i + 2;
                     let rest = &line[start..];
-                    let Some(end) = rest.find(')') else { break };
-                    let dest = rest[..end]
-                        .split_ascii_whitespace()
-                        .next()
-                        .unwrap_or_default();
-                    let target = offset + start + (rest.len() - rest.trim_ascii_start().len());
+                    let Some((dest, consumed)) = destination(rest) else {
+                        i = start;
+                        continue;
+                    };
+                    let target =
+                        offset + start + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
                     if let Some(ls) = image {
                         if let Some(d) =
                             dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
@@ -473,7 +509,8 @@ impl<'a> References<'a> {
                             }
                         }
                     }
-                    i = start + end;
+                    i = start + consumed;
+                    continue;
                 }
                 b']' => {
                     labels.pop();

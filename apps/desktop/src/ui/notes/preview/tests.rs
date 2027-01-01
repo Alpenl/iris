@@ -156,6 +156,43 @@ fn short_links_before_long_multibyte_text_keep_their_targets() {
 }
 
 #[test]
+fn malformed_or_overlong_titles_cannot_rebind_text_or_export_hidden_pictures() {
+    use iris_app::resume::References;
+
+    let long = format!(" \"{}\"", "中".repeat(701));
+    for suffix in [" 漏掉引号", " \"题\"x", " \"半句", &long] {
+        let source = format!(
+            "[时](#t=10&media={A}{suffix}) [点](#p=1,2&media={A}{suffix}) ![帧](attachment:{A}{suffix})"
+        );
+        assert!(iris_editor::links(&source).is_empty());
+        assert!(links(&source).is_empty());
+        assert!(!show(&source).contains("picture "));
+        let refs = References::read(&source);
+        assert_eq!(refs.bind_times(|_| Some(B.into())), source);
+        assert_eq!(refs.portable(Some(B)), source);
+        assert!(refs.media.is_empty());
+        assert_eq!(refs.frames().count(), 0);
+    }
+
+    let source = format!(
+        "[错](#t=12 无效) [时]( #t=13&media={A}\t\"题 ) 续\" ) ![帧](attachment:{B} \"图 (1)\")"
+    );
+    let refs = References::read(&source);
+    let editor = iris_editor::links(&source)
+        .into_iter()
+        .map(|l| l.target)
+        .collect::<Vec<_>>();
+    let preview = links(&source).into_iter().map(|l| l.1).collect::<Vec<_>>();
+    assert_eq!(
+        editor,
+        [format!("#t=13&media={A}"), format!("attachment:{B}")]
+    );
+    assert_eq!(preview, editor);
+    assert_eq!(refs.frames().collect::<Vec<_>>(), [B]);
+    assert_eq!(refs.media, [Some(A.into())]);
+}
+
+#[test]
 fn links_carry_the_target_the_editor_would_send() {
     let time = format!("#t=761000&media={A}");
     let point = format!("#p=5000,2500&media={A}");
