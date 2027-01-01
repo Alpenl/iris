@@ -55,6 +55,8 @@ OPTIONS = {
     "import-preferences": "--import-preferences",
     "import-note": "--import-note",
     "import-favorites": "--import-favorites",
+    "import-progress": "--import-progress",
+    "import-recent": "--import-recent",
     "import-queue": "--import-queue",
     "import-annotations": "--import-annotations",
     "import-folder-skips": "--import-folder-skips",

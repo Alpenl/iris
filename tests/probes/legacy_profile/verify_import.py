@@ -1,4 +1,4 @@
-"""End-to-end verification of frozen 0.0.67 annotations.json & folder-skips.json
+"""End-to-end verification of frozen 0.0.67 marks, folder rules and history
 acceptance samples against the real Iris Next ordinary binary (`iris-data` importer).
 
 Runs entirely in private temporary directories with isolated environment variables.
@@ -25,6 +25,7 @@ restart = probe.restart
 COLLECTION_LIBRARY = 1
 COLLECTION_PHOTO_MARKS = 2
 COLLECTION_PROGRESS = 5
+COLLECTION_QUEUE = 6
 COLLECTION_TIME_MARKERS = 7
 
 
@@ -235,6 +236,29 @@ def verify_corpus_explanations(player: probe.Maintenance, root: Path) -> None:
     ann_bytes = (base_p / "annotations.json").stat().st_size
     skip_bytes = (base_p / "folder-skips.json").stat().st_size
 
+    # The pinned synthetic corpus predates the records/queue lock requirement.
+    # Keep its digest unchanged and use independent, locked copies for the
+    # importer. Never manufacture missing locks inside the selected source.
+    history = player.case / "hc"
+    history.mkdir(mode=0o700)
+    for lock in (".iris-instance.lock", ".iris-profile-restore.lock", "records.lock", "queue.lock"):
+        probe.create(history / lock)
+    for name in ("records.tsv", "recent.tsv", "queue.json"):
+        probe.create(history / name, (base_p / name).read_bytes())
+    for action, name, count in (
+        ("import-favorites", "records.tsv", 1),
+        ("import-progress", "records.tsv", 1),
+        ("import-recent", "recent.tsv", 1),
+        ("import-queue", "queue.json", 2),
+    ):
+        _expect_explain(player, action, parent, history, status="conflict",
+                        source_bytes=(base_p / name).stat().st_size, items=count,
+                        unmatched_rows=[(n + 1, "non-local", "keep-original") for n in range(count)])
+        player.deny(action, "unmatched", parent=parent, folder=history)
+    (history / "records.tsv").write_bytes((corpus_dir / "cases" / "x" / "records.tsv").read_bytes())
+    for action in ("import-favorites", "import-progress"):
+        player.deny(action, "legacy", parent=parent, folder=history)
+
     if os.name == "nt":
         unmatched_ann = [(i, "unsupported", "keep-original") for i in (1, 2, 3)]
     else:
@@ -270,6 +294,49 @@ def verify_corpus_explanations(player: probe.Maintenance, root: Path) -> None:
 
     run.run("verify", corpus_dir)
     probe.require(sha256_tree(corpus_dir) == before_corpus, "corpus bytes or SHA-256 changed after inspection")
+
+
+def verify_history(player: probe.Maintenance, parent: Path, clip_a: Path, clip_b: Path) -> None:
+    """Check the old 16 big-endian words against the native little-endian progress payload."""
+    folder = player.case / "h"
+    folder.mkdir(mode=0o700)
+    for name in (".iris-instance.lock", ".iris-profile-restore.lock", "records.lock"):
+        probe.create(folder / name)
+    a, b = (frozen_local_uri(path).encode().hex() for path in (clip_a, clip_b))
+    words = (3, *([0] * 14), 1 << 63)
+    bits = struct.pack(">16Q", *words).hex()
+    records = f"{b}\t1\t0.000\t0.000\n{a}\t0\t42.501\t120.009\twatched={bits}\n".encode()
+    recent = f"{b}\t{'片段 B'.encode().hex()}\n{a}\n".encode()
+    probe.create(folder / "records.tsv", records)
+    probe.create(folder / "recent.tsv", recent)
+    before = sha256_tree(folder)
+    root = parent / "iris-next"
+    profile, revision, baseline = read_db(root)
+    for action, data, count in (("import-progress", records, 1), ("import-recent", recent, 2)):
+        args = player.args(action, parent=parent, folder=folder)
+        fields = dict(status="ready", source_bytes=len(data), items=count, unmatched=0, offline=0, duplicates=0)
+        _expect_explain(player, action, parent, folder, status="ready", source_bytes=len(data),
+                        items=count, unmatched_rows=[])
+        probe.review(player, args, action, fields, decision="cancel")
+        probe.review(player, args, action, fields, completed=dict(outcome="imported"), watch=(folder,))
+        player.reopen(parent=parent)
+        probe.review(player, args, action, dict(fields, status="already-matches"),
+                     completed=dict(outcome="already-matches"), watch=(folder,))
+    _, after, contents = read_db(root)
+    probe.require(after == revision + 2 and all(contents.get(k) == v for k, v in baseline.items()),
+                  "history import replayed a write or changed unrelated data")
+    checkpoints = {k: value for (col, k), (_, value) in contents.items()
+                   if col == COLLECTION_PROGRESS and k.startswith("progress/")}
+    expected = struct.pack("<BQIQI16Q", 1, 42, 501_000_000, 120, 9_000_000, *words)
+    probe.require(checkpoints == {f"progress/{profile}/1/1": expected}, "progress position or bin order changed")
+    lists = [json.loads(value)["document"]["List"] for (col, k), (_, value) in contents.items()
+             if col == COLLECTION_QUEUE and k.startswith("playlist/")]
+    probe.require(len(lists) == 1 and lists[0]["name"] == "Iris 0.0.67 · 最近打开"
+                  and lists[0]["checkpoint"] is None
+                  and [(r["content"], r["title"]) for r in lists[0]["rows"]] == [(3, "片段 B"), (1, None)]
+                  and not any(k.startswith("recent/") for col, k in contents if col == COLLECTION_QUEUE),
+                  "recent media were reordered, renamed or automatically selected")
+    probe.require(sha256_tree(folder) == before, "history originals changed")
 
 
 def verify_end_to_end_import(player: probe.Maintenance, work: Path) -> None:
@@ -489,6 +556,7 @@ def verify_end_to_end_import(player: probe.Maintenance, work: Path) -> None:
     probe.require(rev3 == 1 and all(c == COLLECTION_LIBRARY for c, _ in records3),
                   "ambiguous entry partially published records")
 
+    verify_history(player, parent1, clip_a, clip_b)
     # 8. Final byte-identical SHA-256 verification for all legacy originals and media files.
     probe.require(sha256_tree(legacy_base) == before_legacy_sha, "legacy_base originals changed during import")
     probe.require(sha256_tree(media) == before_media_sha, "media originals changed during import")
@@ -527,6 +595,8 @@ def verify(binary: Path, mpv_lib_dir: Path | None = None) -> dict:
             "target-conflict-protection",
             "unattributable-and-ambiguous-rejection",
             "byte-identical-originals-sha256",
+            "progress-and-watched-intervals",
+            "independent-recent-playlist",
         ],
     )
 

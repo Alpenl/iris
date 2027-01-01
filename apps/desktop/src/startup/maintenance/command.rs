@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path},
 };
 
-const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --backup-preferences DIR, --restore-preferences DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain], --import-annotations OLD_DIR [--explain], --import-folder-skips OLD_DIR [--explain] or --import-note OLD_DIR STEM";
+const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --backup-preferences DIR, --restore-preferences DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-progress OLD_DIR [--explain], --import-recent OLD_DIR [--explain], --import-queue OLD_DIR [--explain], --import-annotations OLD_DIR [--explain], --import-folder-skips OLD_DIR [--explain] or --import-note OLD_DIR STEM";
 const BAD_REPLY: &str = "profile maintenance confirmation rejected; preview again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub(super) enum Action<'a> {
     RestorePreferences,
     Preferences,
     Favorites,
+    Progress,
+    Recent,
     Queue,
     Annotations,
     FolderSkips,
@@ -32,6 +34,8 @@ impl Action<'_> {
             Self::RestorePreferences => "restore-preferences",
             Self::Preferences => "import-preferences",
             Self::Favorites => "import-favorites",
+            Self::Progress => "import-progress",
+            Self::Recent => "import-recent",
             Self::Queue => "import-queue",
             Self::Annotations => "import-annotations",
             Self::FolderSkips => "import-folder-skips",
@@ -69,6 +73,8 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         "--restore-preferences" => Action::RestorePreferences,
         "--import-preferences" => Action::Preferences,
         "--import-favorites" => Action::Favorites,
+        "--import-progress" => Action::Progress,
+        "--import-recent" => Action::Recent,
         "--import-queue" => Action::Queue,
         "--import-annotations" => Action::Annotations,
         "--import-folder-skips" => Action::FolderSkips,
@@ -88,7 +94,12 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
     };
     let explain = matches!(
         action,
-        Action::Favorites | Action::Queue | Action::Annotations | Action::FolderSkips
+        Action::Favorites
+            | Action::Progress
+            | Action::Recent
+            | Action::Queue
+            | Action::Annotations
+            | Action::FolderSkips
     ) && matches!(rest, [_, option] if option == "--explain");
     if rest.len() != 1 + usize::from(explain || matches!(action, Action::Note(_)))
         || !explicit(Path::new(parent))
@@ -188,6 +199,8 @@ mod tests {
             "--restore-preferences",
             "--import-preferences",
             "--import-favorites",
+            "--import-progress",
+            "--import-recent",
             "--import-queue",
         ] {
             let mut args = os_args(&["--profile-dir", PARENT, flag]);
@@ -233,10 +246,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_explicit_media_imports_can_request_a_read_only_explanation() {
+    fn only_explicit_media_imports_can_request_a_read_only_explanation() {
         let p = PARENT;
         for flag in [
             "--import-favorites",
+            "--import-progress",
+            "--import-recent",
             "--import-queue",
             "--import-annotations",
             "--import-folder-skips",

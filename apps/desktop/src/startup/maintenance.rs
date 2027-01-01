@@ -145,6 +145,8 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
                     Action::RestorePreferences => "Restore only missing settings for this profile. The library, device settings, accounts and permissions stay unchanged.",
                     Action::Preferences => "Copy supported preferences only. Accounts and permissions stay unchanged.",
                     Action::Favorites => "Mark favorites in the existing library only. No media or playback history will be copied.",
+                    Action::Progress => "Copy positions and watched intervals only for uniquely indexed media. Do not replace local checkpoints.",
+                    Action::Recent => "Copy recent files and their titles into a separate playlist, newest first. Do not replace recent history or open media.",
                     Action::Annotations => "Copy ratings, colors, rejection flags and time markers to uniquely indexed local media. Existing edits are protected.",
                     Action::FolderSkips => "Copy intro and credit rules for indexed local folders only. Existing rules are protected.",
                     Action::Queue => "Copy the queue into a separate playlist. Keep repeated entries and leave playback settings unchanged.",
@@ -329,9 +331,16 @@ fn execute(
             }
             imported(plan.confirm(&profile).map_err(import_error)?)
         }
-        Action::Favorites | Action::Annotations | Action::FolderSkips | Action::Queue => {
+        Action::Favorites
+        | Action::Progress
+        | Action::Recent
+        | Action::Annotations
+        | Action::FolderSkips
+        | Action::Queue => {
             let selection = match request.action {
                 Action::Favorites => Selection::Favorites,
+                Action::Progress => Selection::Progress,
+                Action::Recent => Selection::Recent,
                 Action::Annotations => Selection::Annotations,
                 Action::FolderSkips => Selection::FolderSkips,
                 Action::Queue => Selection::Queue,

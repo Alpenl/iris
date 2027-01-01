@@ -1,10 +1,16 @@
 //! Read the subset emitted at a0453e73 (store.rs, store/tsv.rs and media_uri.rs).
 //! No lookup, normalization against the current directory, or media I/O.
-use std::{collections::HashSet, fmt::Write, path::Path};
+use super::SourceRow;
+use iris_base::text::has_control_or_bidi;
+use iris_core::{
+    history::{Progress, Watched},
+    playlist::{MAX_LABEL_BYTES, valid_label},
+};
+use std::{collections::HashSet, fmt::Write, path::Path, time::Duration};
 
-fn uri(hex: &str) -> Option<String> {
+fn text(hex: &str, limit: usize) -> Option<String> {
     if hex.is_empty()
-        || hex.len() > 2 * 128 * 1024
+        || hex.len() > 2 * limit
         || !hex.len().is_multiple_of(2)
         || !hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -19,49 +25,120 @@ fn uri(hex: &str) -> Option<String> {
     (!text.chars().any(char::is_control)).then_some(text)
 }
 
-/// The record writer emits hex URI, favorite, position, duration and an
-/// optional 1024-bit watched bitmap. Neither progress nor extensions are
-/// imported. Reject ambiguous rows instead of picking a preferred duplicate.
-pub(super) fn favorites(bytes: &[u8]) -> Option<Vec<(usize, String)>> {
+fn lines(bytes: &[u8]) -> Option<std::str::Lines<'_>> {
     let text = std::str::from_utf8(bytes).ok()?;
-    if !text.is_empty() && !text.ends_with('\n') {
+    (text.is_empty() || text.ends_with('\n')).then(|| text.lines())
+}
+
+// The frozen writer prints seconds to three decimal places. Parse them as
+// integers so no millisecond is rounded, even for a very large input.
+fn time(raw: &str) -> Option<Duration> {
+    let (seconds, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if fraction.len() > 3
+        || raw.ends_with('.')
+        || !seconds
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
         return None;
     }
+    let ms = fraction
+        .bytes()
+        .fold(0_u32, |n, d| n * 10 + u32::from(d - b'0'))
+        * 10_u32.pow(3 - fraction.len() as u32);
+    Some(Duration::new(seconds.parse().ok()?, ms * 1_000_000))
+}
+
+pub(super) struct Record {
+    pub row: usize,
+    pub uri: String,
+    pub favorite: bool,
+    pub progress: Option<Progress>,
+}
+
+/// The new records have no opaque column store. Reject the entire selection
+/// if a row includes an extension, keeping its bytes in the original TSV.
+pub(super) fn records(bytes: &[u8]) -> Option<Vec<Record>> {
     let mut keys = HashSet::new();
     let mut selected = Vec::new();
-    for (line_number, line) in text.lines().enumerate() {
+    for (line_number, line) in lines(bytes)?.enumerate() {
         let mut fields = line.split('\t');
-        let key = uri(fields.next()?)?;
+        let key = text(fields.next()?, 128 * 1024)?;
         let favorite = match fields.next()? {
             "1" => true,
             "0" => false,
             _ => return None,
         };
-        let position = fields.next()?.parse::<f64>().ok()?;
-        let duration = fields.next()?.parse::<f64>().ok()?;
-        if !position.is_finite() || !duration.is_finite() || position < 0.0 || duration < 0.0 {
-            return None;
-        }
+        let position = time(fields.next()?)?;
+        let duration = time(fields.next()?)?;
+        let mut words = [0; 16];
         if let Some(field) = fields.next() {
             let bits = field.strip_prefix("watched=")?;
-            // The frozen reader compared at the writer's three-digit precision.
-            if duration == 0.0
-                || (duration < 0.001 && format!("{duration:.3}") == "0.000")
+            if duration.is_zero()
                 || bits.len() != 256
                 || !bits.bytes().all(|b| b.is_ascii_hexdigit())
                 || fields.next().is_some()
             {
                 return None;
             }
+            // store.rs writes the 16 chronological words in big-endian hex.
+            for (word, raw) in words.iter_mut().zip(bits.as_bytes().as_chunks::<16>().0) {
+                *word = u64::from_str_radix(std::str::from_utf8(raw).ok()?, 16).ok()?;
+            }
         }
-        if favorite {
-            selected.push((line_number + 1, key.clone()));
-        }
-        if !keys.insert(key) || keys.len() > 4096 {
+        if position > duration || !keys.insert(key.clone()) || keys.len() > 4096 {
             return None;
         }
+        selected.push(Record {
+            row: line_number + 1,
+            uri: key,
+            favorite,
+            progress: (!duration.is_zero()).then_some(Progress {
+                position,
+                duration,
+                watched: Watched::from_words(words),
+            }),
+        });
     }
     Some(selected)
+}
+
+pub(super) fn favorites(bytes: &[u8]) -> Option<Vec<(usize, String)>> {
+    Some(
+        records(bytes)?
+            .into_iter()
+            .filter(|r| r.favorite)
+            .map(|r| (r.row, r.uri))
+            .collect(),
+    )
+}
+
+/// recent.tsv is newest first. Carry the remembered title into an independent
+/// list, with no synthetic timestamps, playback selection or background opens.
+pub(super) fn recent(bytes: &[u8]) -> Option<Vec<SourceRow>> {
+    let mut keys = HashSet::new();
+    let mut rows = Vec::new();
+    for (line_number, line) in lines(bytes)?.enumerate() {
+        let mut fields = line.split('\t');
+        let uri = text(fields.next()?, 128 * 1024)?;
+        let title = match fields.next() {
+            Some(raw) => {
+                let v = text(raw, MAX_LABEL_BYTES)?;
+                Some((valid_label(&v) && !has_control_or_bidi(&v)).then_some(v)?)
+            }
+            None => None,
+        };
+        if fields.next().is_some() || !keys.insert(uri.clone()) || keys.len() > 20 {
+            return None;
+        }
+        rows.push(SourceRow {
+            row: line_number + 1,
+            uri,
+            title,
+        });
+    }
+    Some(rows)
 }
 
 /// Why an entry could not be matched, without retaining its URI or title.

@@ -15,7 +15,7 @@ use iris_base::{
 };
 use iris_core::{
     annotations::PhotoMarks,
-    history::{ColorLabel, FolderSkip, TimeMarker},
+    history::{ColorLabel, FolderSkip, TimeMarker, encode_progress, progress_key},
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,38 @@ pub(super) fn annotations(db: &Database<'_>, library: &LibraryIndex, bytes: &[u8
         }
     }
     drop(stmt);
+    db.check_live()?;
+    Ok(plan)
+}
+
+/// Only positive-duration records carry a playback checkpoint. Do not infer
+/// ordering between the two players or replace a local progress candidate.
+pub(super) fn progress(db: &Database<'_>, library: &LibraryIndex, bytes: &[u8]) -> Result<Plan> {
+    let records = frozen::records(bytes).ok_or(InvalidSource)?;
+    let wanted = records
+        .iter()
+        .filter(|r| r.progress.is_some())
+        .map(|r| r.uri.as_str())
+        .collect::<HashSet<_>>();
+    let indexed = index_wanted_uris(library, &wanted);
+    let mut plan = Plan::metadata(bytes.len(), wanted.len());
+    let mut stmt = prepare_lookup(db)?;
+    for record in records {
+        let Some(point) = record.progress else {
+            continue;
+        };
+        let Some(Some((entry, _))) = indexed.get(&record.uri) else {
+            plan.unmatched(record.row - 1, unresolved_reason(&indexed, &record.uri));
+            continue;
+        };
+        plan.summary.offline += usize::from(!entry.available);
+        plan.stage(
+            &mut stmt,
+            Collection::Progress,
+            progress_key(entry.key),
+            encode_progress(&[point]).ok_or(InvalidSource)?,
+        )?;
+    }
     db.check_live()?;
     Ok(plan)
 }

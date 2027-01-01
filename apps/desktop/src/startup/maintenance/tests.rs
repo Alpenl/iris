@@ -238,6 +238,8 @@ fn legacy_media(parent: &Path) -> (PathBuf, PathBuf) {
     });
     fs::write(old.join("records.lock"), []).unwrap();
     fs::write(old.join("queue.lock"), []).unwrap();
+    let recent = format!("{}\t436c69702041\n", hex_encode(uri.as_str().as_bytes()));
+    fs::write(old.join("recent.tsv"), recent).unwrap();
     fs::write(old.join("records.tsv"), records).unwrap();
     fs::write(old.join("queue.json"), queue.to_string()).unwrap();
     (old, path)
@@ -266,6 +268,8 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
     let (old, path) = legacy_media(&parent);
     let actions = [
         ("--import-favorites", "records.tsv", 1, 0),
+        ("--import-progress", "records.tsv", 1, 0),
+        ("--import-recent", "recent.tsv", 1, 0),
         ("--import-queue", "queue.json", 2, 1),
     ];
     let database = root.join("library.sqlite3");
@@ -305,7 +309,7 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
             Ok(None)
         );
         let stale = operation(&parent, flag, &old, |details, code| {
-            let saved = parent.join(name);
+            let saved = parent.join(flag);
             fs::rename(&selected, &saved).unwrap();
             fs::copy(saved, &selected).unwrap();
             approve(details, code)
@@ -340,11 +344,29 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
     let entry = entries.next().unwrap();
     assert!(entry.favorite && entries.next().is_none());
     let catalog = PlaylistStore::catalog(&db).unwrap();
-    assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].name, "Iris 0.0.67");
-    let list = PlaylistStore::open(&db, catalog[0].version.id)
+    assert_eq!(catalog.len(), 2);
+    let recent = catalog
+        .iter()
+        .find(|s| s.name == "Iris 0.0.67 · 最近打开")
+        .unwrap();
+    assert_eq!(recent.rows, 1);
+    assert!(db.recent().unwrap().is_empty());
+    let progress = db
+        .get(
+            iris_data::db::Collection::Progress,
+            &iris_app::resume::progress_key(entry.key),
+        )
         .unwrap()
         .unwrap();
+    assert_eq!(
+        iris_app::resume::saved(&progress.value)
+            .unwrap()
+            .position
+            .as_millis(),
+        42_500
+    );
+    let queue = catalog.iter().find(|s| s.name == "Iris 0.0.67").unwrap();
+    let list = PlaylistStore::open(&db, queue.version.id).unwrap().unwrap();
     let rows = list.list().rows();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].id, rows[1].id);

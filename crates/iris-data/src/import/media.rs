@@ -1,4 +1,4 @@
-//! Select favorites or the frozen queue independently. Only an unambiguous
+//! Select frozen media records independently. Only an unambiguous
 //! URI already indexed in this profile can be attached. An unavailable row
 //! keeps its existing identity. Never open a path, URL or plugin from a row.
 mod frozen;
@@ -31,11 +31,14 @@ use std::{
 
 type Result<T> = std::result::Result<T, ImportError>;
 const QUEUE_BYTES: usize = 8 << 20;
-const LIST_NAME: &str = "Iris 0.0.67";
+pub const QUEUE_LIST: &str = "Iris 0.0.67";
+pub const RECENT_LIST: &str = "Iris 0.0.67 · 最近打开";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     Favorites,
+    Progress,
+    Recent,
     Queue,
     Annotations,
     FolderSkips,
@@ -45,7 +48,8 @@ impl Selection {
     fn read(self, source: &Path, db: &Database<'_>) -> Result<Snapshot> {
         use metadata::{ANNOTATION_BYTES, FOLDER_BYTES};
         let (name, lock, limit) = match self {
-            Self::Favorites => ("records.tsv", "records.lock", 16 << 20),
+            Self::Favorites | Self::Progress => ("records.tsv", "records.lock", 16 << 20),
+            Self::Recent => ("recent.tsv", "records.lock", 4 << 20),
             Self::Queue => ("queue.json", "queue.lock", QUEUE_BYTES),
             Self::Annotations => ("annotations.json", "annotations.lock", ANNOTATION_BYTES),
             Self::FolderSkips => ("folder-skips.json", "folder-skips.lock", FOLDER_BYTES),
@@ -79,6 +83,9 @@ struct SourceRow {
 // a0453e73 store/queue.rs. Preserve each occurrence. Import the ordered
 // document only, without inventing a selection or changing playback policy.
 fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
+    if selection == Selection::Recent {
+        return frozen::recent(bytes).ok_or(InvalidSource);
+    }
     if selection == Selection::Favorites {
         let favs = frozen::favorites(bytes).ok_or(InvalidSource)?;
         return Ok(favs
@@ -199,11 +206,13 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         IndexError::Database(err) => ImportError::from(err),
         _ => ImportError::Database(DbError::Corrupt),
     })?;
-    let (collection, marker) = match selection {
+    let (collection, marker, list_name) = match selection {
         Selection::Annotations => return metadata::annotations(db, &library, bytes),
         Selection::FolderSkips => return metadata::skips(db, &library, bytes),
-        Selection::Favorites => (Collection::Library, "legacy/favorites"),
-        Selection::Queue => (Collection::Queue, "legacy/queue"),
+        Selection::Progress => return metadata::progress(db, &library, bytes),
+        Selection::Favorites => (Collection::Library, "legacy/favorites", None),
+        Selection::Queue => (Collection::Queue, "legacy/queue", Some(QUEUE_LIST)),
+        Selection::Recent => (Collection::Queue, "legacy/recent", Some(RECENT_LIST)),
     };
     let rows = rows(selection, bytes)?;
     let wanted: HashSet<_> = rows.iter().map(|row| row.uri.as_str()).collect();
@@ -243,24 +252,38 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     let binding = bind.finish();
     if let Some(record) = db.get(collection, marker)? {
         let unchanged = record.value == binding.as_ref()
-            && if selection == Selection::Favorites {
-                all_fav
-            } else {
+            && if let Some(name) = list_name {
                 PlaylistStore::open(db, PlaylistId(record.revision))?.is_some_and(|s| {
-                    s.list().name() == LIST_NAME
+                    s.list().name() == name
                         && s.list().rows().iter().map(|r| &r.track).eq(tracks.iter())
                 })
+            } else {
+                all_fav
             };
         if unchanged {
             plan.summary.status = Status::AlreadyMatches;
         }
         return Ok(plan);
     }
-    if tracks.is_empty() || (selection == Selection::Favorites && all_fav) {
+    if tracks.is_empty() || (list_name.is_none() && all_fav) {
         plan.summary.status = Status::AlreadyMatches;
         return Ok(plan);
     }
-    if selection == Selection::Favorites {
+    if let Some(name) = list_name {
+        if PlaylistStore::catalog(db)?
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(plan);
+        }
+        let (key, value) = PlaylistStore::prepare_create(db, name.into(), tracks)?;
+        plan.writes.push(Write {
+            collection,
+            key,
+            expected: None,
+            value,
+        });
+    } else {
         for (key, row) in library.favorite_changes(db, tracks.iter().map(|t| t.media))? {
             plan.writes.push(Write {
                 collection,
@@ -269,20 +292,6 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
                 value: row.value,
             });
         }
-    } else {
-        if PlaylistStore::catalog(db)?
-            .iter()
-            .any(|l| l.name.eq_ignore_ascii_case(LIST_NAME))
-        {
-            return Ok(plan);
-        }
-        let (key, value) = PlaylistStore::prepare_create(db, LIST_NAME.into(), tracks)?;
-        plan.writes.push(Write {
-            collection,
-            key,
-            expected: None,
-            value,
-        });
     }
     plan.writes.push(Write {
         collection,

@@ -514,3 +514,131 @@ fn an_offline_parent_is_reported_once_and_never_grants_path_access() {
     assert_eq!(offline.confirm(&mut db), Ok(Outcome::Imported));
     assert!(!path.exists());
 }
+
+#[test]
+fn legacy_history_recovers_exact_milliseconds_and_watched_bins_without_automatic_opens() {
+    use iris_core::history::{decode_progress, progress_key};
+    use iris_data::{
+        db::Collection,
+        import::media::Selection::{Progress, Recent},
+    };
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (path, uri, key) = local(&old, &mut db);
+    let key_hex = iris_base::text::hex_encode(uri.as_bytes());
+    let title = "镜头 1";
+    let recent = format!(
+        "{key_hex}\t{}\n",
+        iris_base::text::hex_encode(title.as_bytes())
+    );
+    let bits = format!("0000000000000003{}8000000000000000", "0".repeat(224));
+    let records = format!("{key_hex}\t0\t42.501\t120.009\twatched={bits}\n");
+    fs::write(old.join("records.tsv"), &records).unwrap();
+    fs::write(old.join("recent.tsv"), &recent).unwrap();
+    let before = db.revision().unwrap();
+    for selection in [Progress, Recent] {
+        let plan = preview(&old, &db, selection).unwrap();
+        assert_eq!((plan.status(), plan.items()), (Status::Ready, 1));
+        plan.cancel();
+    }
+    assert_eq!(db.revision(), Ok(before));
+    let mut changed = preview(&old, &db, Progress).unwrap();
+    fs::write(old.join("records.tsv"), records.replace("501", "502")).unwrap();
+    assert_eq!(changed.confirm(&mut db), Err(ImportError::SourceChanged));
+    assert_eq!(db.revision(), Ok(before));
+    fs::write(old.join("records.tsv"), &records).unwrap();
+    for selection in [Progress, Recent] {
+        let mut plan = preview(&old, &db, selection).unwrap();
+        assert_eq!(plan.confirm(&mut db), Ok(Outcome::Imported));
+        assert_eq!(plan.confirm(&mut db), Ok(Outcome::AlreadyMatches));
+    }
+    drop(db);
+    let mut db = Database::open_current(&profile).unwrap();
+    for selection in [Progress, Recent] {
+        let mut retry = preview(&old, &db, selection).unwrap();
+        assert_eq!(retry.confirm(&mut db), Ok(Outcome::AlreadyMatches));
+    }
+    assert_eq!(db.revision(), Ok(before + 2));
+    let bytes = db
+        .get(Collection::Progress, &progress_key(key))
+        .unwrap()
+        .unwrap()
+        .value;
+    let progress = decode_progress(&bytes).unwrap();
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].position.as_millis(), 42501);
+    assert_eq!(progress[0].duration.as_millis(), 120009);
+    assert_eq!(progress[0].watched.ranges(), [0..2, 1023..1024]);
+    let lists = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].name.contains("最近打开"));
+    let list = PlaylistStore::open(&db, lists[0].version.id)
+        .unwrap()
+        .unwrap();
+    let rows = list.list().rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].track.media, key);
+    assert_eq!(rows[0].track.title.as_deref(), Some(title));
+    assert!(list.checkpoint().is_none() && db.recent().unwrap().is_empty());
+    assert!(!LibraryIndex::entry(&db, key).unwrap().favorite);
+    assert_eq!(fs::read_to_string(old.join("recent.tsv")).unwrap(), recent);
+    assert_eq!(
+        fs::read_to_string(old.join("records.tsv")).unwrap(),
+        records
+    );
+    assert_eq!(fs::read(path).unwrap(), b"first cut");
+    fs::write(old.join("records.tsv"), records.replace("501", "502")).unwrap();
+    let mut conflict = preview(&old, &db, Progress).unwrap();
+    assert_eq!(conflict.confirm(&mut db), Err(ImportError::Conflict));
+    assert_eq!(db.revision(), Ok(before + 2));
+    assert_eq!(
+        db.get(Collection::Progress, &progress_key(key))
+            .unwrap()
+            .unwrap()
+            .value,
+        bytes
+    );
+}
+
+#[test]
+fn recent_and_progress_reject_unknown_columns_truncated_or_ambiguous_records_atomically() {
+    use iris_data::import::media::Selection::{Progress, Recent};
+    let (_temp, old, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let (_, uri, _) = local(&old, &mut db);
+    let key = iris_base::text::hex_encode(uri.as_bytes());
+    let before = db.revision().unwrap();
+    for row in [
+        format!("{key}\t666f6f\tfuture=keep\n"),
+        format!("{key}\t00\n"),
+        format!("{key}\n{key}\n"),
+        format!("{key}\t666f6f"),
+        format!("{key}\t6869\t\n"),
+    ] {
+        fs::write(old.join("recent.tsv"), &row).unwrap();
+        assert_eq!(
+            preview(&old, &db, Recent).err(),
+            Some(ImportError::InvalidSource)
+        );
+        assert_eq!(fs::read_to_string(old.join("recent.tsv")).unwrap(), row);
+    }
+    for tail in [
+        "1\t1.000\t0.000\n",
+        "0\t0.000\t10.000\tfuture=keep\n",
+        "1\t0.000\t10.000",
+        "1\t1.3456\t10.000\n",
+        "1\t111.000\t10.000\n",
+    ] {
+        fs::write(old.join("records.tsv"), format!("{key}\t{tail}")).unwrap();
+        assert_eq!(
+            preview(&old, &db, Progress).err(),
+            Some(ImportError::InvalidSource)
+        );
+    }
+    let mixed = record(&uri) + &record("https://example.invalid/other");
+    fs::write(old.join("records.tsv"), &mixed).unwrap();
+    let mut plan = preview(&old, &db, Progress).unwrap();
+    assert_eq!((plan.items(), plan.unmatched()), (2, 1));
+    assert_eq!(plan.confirm(&mut db), Err(ImportError::Conflict));
+    assert_eq!(db.revision(), Ok(before));
+}
