@@ -2,7 +2,12 @@
 //! A directory listing conveys names and validators, never a reader.
 //! Approval of a file is a separate step, and credentials never enter URLs,
 //! logs, bookmarks, playlists, or viewer plugins.
-use crate::platform::credentials::{CredentialVault, MAX_SECRET_BYTES, SystemVault};
+#[cfg(test)]
+use crate::platform::credentials::SystemVault;
+use crate::{
+    platform::credentials::{CredentialVault, MAX_SECRET_BYTES},
+    ui::plugins::{SourceLease, SourceLifetime},
+};
 use iris_app::{
     account::{Authority, External, Id, Local, Retention, Slot, VaultError},
     resources::{
@@ -20,8 +25,10 @@ use iris_base::{
 };
 use iris_plugin_host::{
     ProfileMode,
-    webdav::{Entry, Error, Folder, Target, WebDavAuth},
+    webdav::{Entry, Error, Folder, Query, Target, WebDavAuth},
 };
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -29,7 +36,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use url::Host;
 
@@ -52,6 +59,7 @@ fn opaque_id(domain: &[u8], parts: &[&[u8]]) -> Id {
 
 fn credential_slot(
     profile: u64,
+    installation: Id,
     origin: &str,
     endpoint_url: &str,
     account: u64,
@@ -60,7 +68,6 @@ fn credential_slot(
     let channel = Id::new(1)?;
     let profile_id = Id::new(profile.max(1))?;
     let device = Id::new(1)?;
-    let installation = opaque_id(b"iris-webdav-installation-v1", &[&profile.to_be_bytes()]);
     let service = opaque_id(b"iris-webdav-service-v1", &[origin.as_bytes()]);
     let account_id = Id::new(account)?;
     let endpoint = opaque_id(b"iris-webdav-endpoint-v1", &[endpoint_url.as_bytes()]);
@@ -279,8 +286,63 @@ impl Review {
         if english { en } else { zh }
     }
 
+    pub(super) fn target(&self) -> (u64, u64) {
+        let url = self.folder.url();
+        let endpoint = opaque_id(b"iris-webdav-endpoint-v1", &[url.as_str().as_bytes()]).get();
+        (
+            endpoint,
+            self.auth
+                .account_fingerprint(&url.origin().ascii_serialization()),
+        )
+    }
+
+    pub(super) fn connect(
+        self,
+        lease: &SourceLease,
+        query: Query,
+        vault: Arc<dyn CredentialVault + Send + Sync>,
+    ) -> Result<Session, Error> {
+        let (endpoint, account) = self.target();
+        let profile = lease.approved(endpoint, account).ok_or(Error::Denied)?;
+        self.open_connection(
+            Connection {
+                profile,
+                installation: Id::new(lease.installation).ok_or(Error::Denied)?,
+                lifetime: lease.lifetime.clone(),
+                expires: lease.expires,
+                query,
+            },
+            vault,
+        )
+    }
+
+    // Protocol-only fixtures use a synthetic grant and never enter desktop dispatch.
+    #[cfg(test)]
     pub fn approve(self, profile: u64) -> Result<Session, Error> {
         self.approve_with_vault(profile, Arc::new(SystemVault::default()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approve_with_vault(
+        self,
+        profile: u64,
+        vault: Arc<dyn CredentialVault + Send + Sync>,
+    ) -> Result<Session, Error> {
+        let query = Query::try_from(serde_json::json!({
+            "method":"PROPFIND", "depth":1,
+            "properties":["displayname","resourcetype","getcontentlength","getetag"]
+        }))
+        .unwrap();
+        self.open_connection(
+            Connection {
+                profile,
+                installation: Id::new(1).unwrap(),
+                lifetime: Arc::new(SourceLifetime(CancelToken::new())),
+                expires: Instant::now() + Duration::from_secs(1800),
+                query,
+            },
+            vault,
+        )
     }
 
     /// Approve the session against an explicit `CredentialVault`.
@@ -288,11 +350,18 @@ impl Review {
     /// store an opaque envelope under `Authority::External(External::Source { .. })`
     /// and fall back to session-only memory ONLY when the OS vault reports
     /// `VaultError::Unavailable` (never writing plaintext files to disk).
-    pub(crate) fn approve_with_vault(
+    fn open_connection(
         self,
-        profile: u64,
+        connection: Connection,
         vault: Arc<dyn CredentialVault + Send + Sync>,
     ) -> Result<Session, Error> {
+        let Connection {
+            profile,
+            installation,
+            lifetime,
+            expires,
+            query,
+        } = connection;
         let id = NEXT_SESSION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| Error::Limit)?;
@@ -302,8 +371,15 @@ impl Review {
             if account == 0 {
                 return Err(Error::Denied);
             }
-            let slot = credential_slot(profile, &origin, self.folder.url().as_str(), account, id)
-                .ok_or(Error::Denied)?;
+            let slot = credential_slot(
+                profile,
+                installation,
+                &origin,
+                self.folder.url().as_str(),
+                account,
+                id,
+            )
+            .ok_or(Error::Denied)?;
             if let Some(mut payload) = encode_auth_payload(&self.auth) {
                 let stored = vault.store(slot, &payload);
                 payload.fill(0);
@@ -328,14 +404,23 @@ impl Review {
             retention,
             vault_binding,
             folder: self.folder,
-            cancel: CancelToken::new(),
-            expires: Instant::now() + Duration::from_secs(30 * 60),
+            lifetime,
+            query,
+            expires,
             listing: 0,
             rows: Vec::new(),
             index: ListingIndex::default(),
             objects: HashMap::new(),
         })
     }
+}
+
+struct Connection {
+    profile: u64,
+    installation: Id,
+    lifetime: Arc<SourceLifetime>,
+    expires: Instant,
+    query: Query,
 }
 
 struct VaultBinding {
@@ -351,7 +436,8 @@ pub(in crate::ui) struct Session {
     auth: WebDavAuth,
     retention: Option<Retention>,
     vault_binding: Option<VaultBinding>,
-    cancel: CancelToken,
+    lifetime: Arc<SourceLifetime>,
+    query: Query,
     pub expires: Instant,
     folder: Folder,
     listing: u64,
@@ -367,6 +453,8 @@ impl Drop for Session {
 }
 
 pub(in crate::ui) struct Request {
+    cursor: (u64, u64),
+    query: Query,
     folder: Folder,
     scope: NetworkScope,
     auth: WebDavAuth,
@@ -378,21 +466,19 @@ pub(in crate::ui) struct Request {
 pub(in crate::ui) struct Listing(
     pub(in crate::ui::sources) Folder,
     pub(in crate::ui::sources) Vec<Entry>,
+    pub(in crate::ui::sources) (u64, u64),
 );
 
 impl Request {
     pub fn run(self) -> Result<Listing, Error> {
-        let mut rows = if self.auth.is_authenticated() {
-            self.folder.list_authenticated(
-                &self.scope,
-                &self.auth,
-                self.allow_local_http_auth,
-                &self.cancel,
-                self.expires,
-            )?
-        } else {
-            self.folder.list(&self.scope, &self.cancel, self.expires)?
-        };
+        let mut rows = self.folder.list_with_query(
+            self.query,
+            &self.scope,
+            &self.auth,
+            self.allow_local_http_auth,
+            &self.cancel,
+            self.expires,
+        )?;
         for item in &mut rows {
             if let Target::File { etag, .. } = &mut item.target
                 && etag
@@ -402,7 +488,7 @@ impl Request {
                 *etag = None;
             }
         }
-        Ok(Listing(self.folder, rows))
+        Ok(Listing(self.folder, rows, self.cursor))
     }
 }
 
@@ -458,7 +544,7 @@ impl Session {
     /// Immediately cancel all active grants/readers, zero in-memory `SecretString`,
     /// clear auth state, and compare-and-delete this session's OS vault entry.
     pub fn revoke(&mut self) {
-        self.cancel.cancel();
+        self.lifetime.0.cancel();
         self.auth = WebDavAuth::Anonymous;
         self.account = 0;
         self.retention = None;
@@ -479,7 +565,7 @@ impl Session {
     }
 
     pub(super) fn cancellation(&self) -> CancelToken {
-        self.cancel.clone()
+        self.lifetime.0.clone()
     }
 
     pub fn id(&self) -> u64 {
@@ -550,7 +636,7 @@ impl Session {
         if !self.folder.same_collection(folder) {
             return Err(Error::Denied);
         }
-        if self.cancel.is_cancelled() || Instant::now() >= self.expires {
+        if self.lifetime.0.is_cancelled() || Instant::now() >= self.expires {
             return Err(Error::Cancelled);
         }
         Ok(())
@@ -558,7 +644,7 @@ impl Session {
 
     pub fn request(&self, folder: Folder) -> Result<Request, Error> {
         self.check(&folder)?;
-        let cancel = self.cancel.clone();
+        let cancel = self.lifetime.0.clone();
         let scope = http_scope(
             ProfileMode::Normal,
             folder.url().as_str(),
@@ -567,6 +653,8 @@ impl Session {
         )
         .map_err(|_| Error::Denied)?;
         Ok(Request {
+            cursor: self.listing_id(),
+            query: self.query,
             folder,
             scope,
             auth: self.auth.clone(),
@@ -576,8 +664,11 @@ impl Session {
         })
     }
 
-    pub fn receive(&mut self, Listing(folder, rows): Listing) -> Result<(), Error> {
+    pub fn receive(&mut self, Listing(folder, rows, cursor): Listing) -> Result<(), Error> {
         self.check(&folder)?;
+        if self.listing_id() != cursor {
+            return Err(Error::Cancelled);
+        }
         self.listing = self.listing.checked_add(1).ok_or(Error::Limit)?;
         self.folder = folder;
         self.rows = rows;
@@ -635,7 +726,7 @@ impl Session {
 
     /// Issue a `.no_store()` selection bound to an explicit revocation token
     /// owned by the window's remote queue. Authenticated selections remain
-    /// strictly bound to `self.cancel` as well so disconnect, account switch,
+    /// strictly bound to `self.lifetime.0` as well so disconnect, account switch,
     /// or session drop revokes every authenticated reader immediately.
     pub fn open_with_cancel(
         &mut self,
@@ -649,7 +740,7 @@ impl Session {
             .map_err(|_| Error::Cancelled)?;
         if self.is_authenticated() {
             sel.source
-                .revoke_with(&self.cancel)
+                .revoke_with(&self.lifetime.0)
                 .map_err(|_| Error::Cancelled)?;
         }
         Ok(sel)
@@ -660,7 +751,7 @@ impl Session {
     pub fn select(&mut self, index: usize) -> Result<Selection, Error> {
         let sel = self.build_selection(index)?;
         sel.source
-            .revoke_with(&self.cancel)
+            .revoke_with(&self.lifetime.0)
             .map_err(|_| Error::Cancelled)?;
         Ok(sel)
     }

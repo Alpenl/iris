@@ -11,13 +11,18 @@ mod offline;
 pub(super) mod playback;
 mod presentation;
 mod script_panel;
+#[cfg(test)]
+pub(super) mod test_package;
 pub(super) mod viewers;
 
 use super::{Desktop, kit::command_button};
 use crate::startup::Mode;
-pub(super) use catalog::PluginCenter;
 pub(in crate::ui) use catalog::plugins_dir;
 use catalog::{Change, Filters, Grant, PAGE_SIZE, Snapshot, Status};
+pub(super) use catalog::{
+    PluginCenter,
+    source::{SourceLease, SourceLifetime, SourceOffer},
+};
 use gpui::{
     Context, FocusHandle, KeyDownEvent, Pixels, Point, ScrollHandle, Subscription, WeakFocusHandle,
     Window, px,

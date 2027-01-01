@@ -87,55 +87,7 @@ mod unit_tests {
     const MODEL_V1: &[u8] = b"[-100,1,0]";
     const MODEL_V2: &[u8] = b"[100,-1,0]";
 
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffff_u32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-            }
-        }
-        !crc
-    }
-
-    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let push16 = |b: &mut Vec<u8>, v: &[u16]| {
-            v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()))
-        };
-        let push32 = |b: &mut Vec<u8>, v: &[u32]| {
-            v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()))
-        };
-        let (mut out, mut central) = (Vec::new(), Vec::new());
-        for &(name, data) in entries {
-            let (offset, crc, len, nlen) = (
-                out.len() as u32,
-                crc32(data),
-                data.len() as u32,
-                name.len() as u16,
-            );
-            push32(&mut out, &[0x0403_4b50]);
-            push16(&mut out, &[20, 0, 0, 0, 0x0021]);
-            push32(&mut out, &[crc, len, len]);
-            push16(&mut out, &[nlen, 0]);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(data);
-
-            push32(&mut central, &[0x0201_4b50]);
-            push16(&mut central, &[0x0314, 20, 0, 0, 0, 0x0021]);
-            push32(&mut central, &[crc, len, len]);
-            push16(&mut central, &[nlen, 0, 0, 0, 0]);
-            push32(&mut central, &[0, offset]);
-            central.extend_from_slice(name.as_bytes());
-        }
-        let (cd_offset, cd_len, count) =
-            (out.len() as u32, central.len() as u32, entries.len() as u16);
-        out.extend_from_slice(&central);
-        push32(&mut out, &[0x0605_4b50]);
-        push16(&mut out, &[0, 0, count, count]);
-        push32(&mut out, &[cd_len, cd_offset]);
-        push16(&mut out, &[0]);
-        out
-    }
+    use crate::ui::plugins::test_package::stored_zip;
 
     #[derive(Default)]
     struct TestTrust {

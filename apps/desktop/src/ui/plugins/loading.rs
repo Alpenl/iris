@@ -6,7 +6,7 @@ use super::{
     profile,
 };
 use crate::profile::ProfileClient;
-use gpui::{Context, PathPromptOptions, Window};
+use gpui::{Context, PathPromptOptions, Task, Window};
 use iris_app::Phase;
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{ProfileMode, install::InstallError};
@@ -86,7 +86,62 @@ async fn open_store(
     opened.map_err(|_| UNAVAILABLE)
 }
 
+async fn scan_installations(
+    client: &ProfileClient,
+    request: ScanRequest,
+    cancel: &CancelToken,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<Scan, &'static str> {
+    match open_store(client, request, cancel).await? {
+        Opened::Empty(scan) => Ok(scan),
+        Opened::Check(request) => {
+            let guard = cancel.clone();
+            executor
+                .spawn(async move { request.read(&guard) })
+                .await
+                .map_err(|_| UNAVAILABLE)
+        }
+    }
+}
+
 impl Desktop {
+    /// Opening Sources also works before the plugin manager has been shown.
+    /// This inspects installed releases only. No activation or plugin I/O.
+    pub(in crate::ui) fn scan_source_providers(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<super::SourceOffer>, &'static str>>> {
+        let client = self.profile.clone()?;
+        let profile = (client.profile_id(), client.session_id());
+        let center = self.plugin_center.read(cx);
+        let request = center.scan_request(profile)?;
+        let snapshot = center.snapshot(ProfileMode::Normal, super::Filters::default(), None);
+        Some(cx.spawn(async move |view, cx| {
+            let scan = scan_installations(
+                &client,
+                request,
+                &CancelToken::new(),
+                cx.background_executor(),
+            )
+            .await?;
+            view.update(cx, |view, cx| {
+                if view.source_profile() != Some(profile) || view.player.phase() == Phase::Closed {
+                    return Err(CANCELLED);
+                }
+                view.plugin_center.update(cx, |center, cx| {
+                    if !center.current(ProfileMode::Normal, &snapshot) {
+                        return Err(CANCELLED);
+                    }
+                    if center.reconcile(scan) {
+                        cx.notify();
+                    }
+                    Ok(center.source_offers(profile))
+                })
+            })
+            .map_err(|_| CANCELLED)?
+        }))
+    }
+
     pub(super) fn read_plugins(
         &mut self,
         directory: bool,
@@ -170,17 +225,8 @@ impl Desktop {
                 };
                 Loaded::Directory(result)
             } else if let (Some(client), Some(request)) = (client, request) {
-                let scan = match open_store(&client, request, &cancel).await {
-                    Ok(Opened::Empty(scan)) => Ok(scan),
-                    Ok(Opened::Check(request)) => {
-                        let guard = cancel.clone();
-                        cx.background_executor()
-                            .spawn(async move { request.read(&guard) })
-                            .await
-                            .map_err(|_| UNAVAILABLE)
-                    }
-                    Err(problem) => Err(problem),
-                };
+                let scan =
+                    scan_installations(&client, request, &cancel, cx.background_executor()).await;
                 Loaded::Store(scan, notice)
             } else {
                 return;

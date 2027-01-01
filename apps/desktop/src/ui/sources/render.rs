@@ -833,6 +833,24 @@ impl Panel {
                     .child(self.field.clone()),
             )
             .child(divider_h(t))
+            .child(if let Some(lease) = &self.provider {
+                status_line("source-provider", lease.offer.label.clone(), t)
+            } else {
+                let instruction = if self.scan.is_some() {
+                    a.label("正在核验已安装的来源插件…", "Checking installed source plugins…")
+                } else if self.providers.is_empty() {
+                    a.label(
+                        "浏览远程目录需要先在插件中心安装来源插件。媒体直链和本地文件仍可使用。",
+                        "Install a source plugin in Plugin center to browse folders. Direct media URLs and local files remain available.",
+                    )
+                } else {
+                    a.label(
+                        "选择要在此窗口启用的来源插件。确认目录前不会连接服务器。",
+                        "Choose a source plugin for this window. No server connection until you confirm a folder.",
+                    )
+                };
+                status_line("source-provider", instruction.to_owned(), t)
+            })
             .children(mode)
             .when(self.auth_mode.requires_credentials(), |form| {
                 form.child(
@@ -916,6 +934,9 @@ impl Panel {
         }
         if let Some(review) = &self.review {
             return body
+                .when_some(self.provider.as_ref(), |body, lease| {
+                    body.child(status_line("source-review-provider", lease.offer.label.clone(), t))
+                })
                 .child(canonical_address(
                     review.folder.url().as_str(),
                     Some(a.label("目标目录地址", "Target folder URL")),
@@ -929,18 +950,18 @@ impl Panel {
                 )
                 .child(divider_h(t))
                 .child(lead_l(
-                    "允许在此目录及子目录中逐层列出名称、大小和版本。打开文件前会再次确认。",
-                    "Allows listing names, sizes, and revisions one level at a time in this folder and subfolders. Opening a file requires a second approval.",
+                    "允许 Iris 联网逐层读取此目录及子目录的名称、大小和版本。来源插件仅收到条目序号与目录标记。打开文件前会再次确认。",
+                    "Iris will connect and list names, sizes and revisions one folder at a time. The source plugin sees only row numbers and folder flags. Opening a file requires separate approval.",
                 ))
                 .child(if review.is_authenticated() {
                     hint_l(
-                        "仅限本窗口，30 分钟后到期。断开、切换账号、关闭浏览或到期会立即撤销授权并清除凭据。查看器插件无法获取地址或凭据。",
-                        "Limited to this window for 30 minutes. Disconnecting, switching accounts, closing, or expiry revokes access and clears credentials immediately. Viewer plugins never receive URLs or credentials.",
+                        "仅限本窗口，最多 30 分钟。断开、切换账号、关闭浏览或到期会立即撤销授权并清除凭据。插件无法获取地址或凭据。",
+                        "Limited to this window for up to 30 minutes. Disconnecting, switching accounts, closing or expiry revokes access and clears credentials. Plugins never receive URLs or credentials.",
                     )
                 } else {
                     hint_l(
-                        "仅限本窗口，30 分钟后到期。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。",
-                        "Limited to this window for 30 minutes. Closing or disconnecting revokes access. You can disconnect during playback from Sources.",
+                        "仅限本窗口，最多 30 分钟。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。",
+                        "Limited to this window for up to 30 minutes. Closing or disconnecting revokes access. You can disconnect during playback from Sources.",
                     )
                 });
         }
@@ -1219,6 +1240,14 @@ impl Panel {
         let en = a.english();
         let (zh, english) = match action {
             Action::Archive(command) => return command.label(self.archive.as_ref(), en),
+            Action::ManageSources => ("插件中心", "Plugin center"),
+            Action::ChangeSource => ("切换来源插件", "Change source plugin"),
+            Action::EnableSource(index) => {
+                let Some(offer) = self.providers.get(index) else {
+                    return String::new();
+                };
+                return format!("{} {}", a.label("启用", "Enable"), offer.label);
+            }
             Action::CycleAuthMode => return self.auth_mode.button_label(en),
             Action::Pair(command) => return command.label(en),
             Action::ToggleRelated(idx) => {
@@ -1269,7 +1298,16 @@ impl Panel {
                     ),
                 };
             }
-            Action::Check => ("检查地址", "Check address"),
+            Action::Check => {
+                let Some(lease) = &self.provider else {
+                    return String::new();
+                };
+                return format!(
+                    "{} · {}",
+                    a.label("检查地址", "Check address"),
+                    lease.offer.command_title
+                );
+            }
             Action::CheckDirectUrl => ("检查直链播放", "Check direct URL"),
             Action::Approve => ("同意只读浏览", "Approve read-only browse"),
             Action::ApproveDirectUrl => ("同意临时读取并播放", "Approve temporary playback"),

@@ -10,6 +10,7 @@ mod archive;
 mod http_url;
 mod media;
 pub(super) use media::{Playing, SourceRoot};
+mod provider;
 mod queue;
 pub(super) use queue::RemoteQueue;
 mod render;
@@ -29,6 +30,7 @@ pub(super) mod viewer_probe;
 use super::{
     Desktop,
     input::{Purpose, SingleLine},
+    plugins::{SourceLease, SourceOffer},
 };
 use crate::startup::Mode;
 use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Task, WeakFocusHandle, Window, prelude::*};
@@ -40,7 +42,7 @@ use iris_base::rt::CancelToken;
 use iris_plugin_host::webdav::{AuthError, Entry, Error, Folder, Target, WebDavAuth};
 use render::{AuthField, AuthFieldKind};
 use session::{Review, Session};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 const PAGE: usize = 6;
 const RELATED_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -210,6 +212,9 @@ pub(super) struct Panel {
     username: Entity<AuthField>,
     password: Entity<AuthField>,
     profile: Option<(u64, u64)>,
+    providers: Vec<SourceOffer>,
+    scan: Option<Task<()>>,
+    provider: Option<SourceLease>,
     review: Option<Review>,
     direct_review: Option<http_url::DirectReview>,
     direct_cancel: Option<CancelToken>,
@@ -228,12 +233,14 @@ pub(super) struct Panel {
     notice: Option<&'static str>,
     controls: Rc<Vec<(Action, FocusHandle)>>,
     loading: Option<Task<()>>,
-    deadline: Option<Task<()>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
     Archive(archive::Action),
+    EnableSource(usize),
+    ManageSources,
+    ChangeSource,
     CycleAuthMode,
     Check,
     CheckDirectUrl,
@@ -300,7 +307,10 @@ impl Action {
             | Self::ToggleRelated(_)
             | Self::Archive(Book::Row(_)) => Place::Row,
             Self::Previous | Self::Next | Self::Archive(Book::Previous | Book::Next) => Place::Turn,
-            Self::Viewers
+            Self::EnableSource(_)
+            | Self::ManageSources
+            | Self::ChangeSource
+            | Self::Viewers
             | Self::ChooseRelated
             | Self::ChooseAudio
             | Self::SaveAs
@@ -401,7 +411,10 @@ impl Panel {
         if let Some(mut session) = self.session.take() {
             session.revoke();
         }
-        self.deadline = None;
+        if let Some(provider) = self.provider.take() {
+            provider.lifetime.0.cancel();
+        }
+        self.auth_mode = AuthMode::Anonymous;
         self.loading = None;
         self.review = None;
         self.selected = None;
@@ -410,6 +423,8 @@ impl Panel {
 
     fn disconnect_with_ui(&mut self, cx: &mut Context<Desktop>) {
         self.disconnect();
+        self.username
+            .update(cx, |field, cx| field.clear_and_zero(cx));
         self.password
             .update(cx, |field, cx| field.clear_and_zero(cx));
     }
@@ -484,14 +499,34 @@ impl Panel {
                     add(Action::Refresh);
                 }
             }
-            add(Action::SwitchAccount);
+            if self
+                .provider
+                .as_ref()
+                .is_some_and(|p| p.offer.supports_login)
+            {
+                add(Action::SwitchAccount);
+            }
             add(Action::Disconnect);
         } else if self.review.is_some() {
-            add(Action::Back);
-            add(Action::Approve);
+            if self.loading.is_some() {
+                add(Action::Disconnect);
+            } else {
+                add(Action::Back);
+                add(Action::Approve);
+            }
         } else {
-            add(Action::CycleAuthMode);
-            add(Action::Check);
+            if let Some(provider) = &self.provider {
+                if provider.offer.supports_login {
+                    add(Action::CycleAuthMode);
+                }
+                add(Action::Check);
+                add(Action::ChangeSource);
+            } else if self.scan.is_none() {
+                for index in 0..self.providers.len() {
+                    add(Action::EnableSource(index));
+                }
+                add(Action::ManageSources);
+            }
             add(Action::CheckDirectUrl);
             add(Action::Archive(archive::Action::Pick));
         }
@@ -609,6 +644,9 @@ impl Desktop {
             username,
             password,
             profile: self.source_profile(),
+            providers: Vec::new(),
+            scan: None,
+            provider: None,
             review: None,
             direct_review: None,
             direct_cancel: None,
@@ -627,8 +665,37 @@ impl Desktop {
             notice: None,
             controls: Rc::default(),
             loading: None,
-            deadline: None,
         };
+        if panel.playing.is_none()
+            && let Some(scan) = self.scan_source_providers(cx)
+        {
+            panel.scan = Some(cx.spawn_in(window, async move |view, cx| {
+                let result = scan.await;
+                let _ = view.update_in(cx, |host, _, cx| {
+                    let profile = host.source_profile();
+                    let Some(panel) = &mut host.sources else {
+                        return;
+                    };
+                    if panel.profile != profile || panel.scan.is_none() {
+                        return;
+                    }
+                    panel.scan = None;
+                    match result {
+                        Ok(offers) => panel.providers = offers,
+                        Err(_) => {
+                            panel.notice = Some(host.appearance.label(
+                                "无法核验来源插件，请打开插件中心检查。",
+                                "Could not verify source plugins. Check Plugin center.",
+                            ))
+                        }
+                    }
+                    if panel.editing() {
+                        let _ = panel.rebuild(cx);
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         panel.mount(window, cx);
         self.sources = Some(panel);
     }
@@ -667,27 +734,33 @@ impl Desktop {
         let mut load: Option<(Folder, FolderNav)> = None;
         match action {
             Action::Close => return,
+            Action::EnableSource(index) => {
+                let Some(offer) = panel.providers.get(index).cloned() else {
+                    return;
+                };
+                self.enable_source_provider(offer, false, window, cx);
+                return;
+            }
+            Action::ManageSources => {
+                panel.disconnect_with_ui(cx);
+                self.sources = None;
+                self.begin_plugins(window, cx);
+                return;
+            }
+            Action::ChangeSource => panel.disconnect_with_ui(cx),
             Action::CycleAuthMode => {
                 panel.set_auth_mode(panel.auth_mode.next(), window, cx);
                 return;
             }
             Action::SwitchAccount => {
+                let Some(offer) = panel.provider.as_ref().map(|lease| lease.offer.clone()) else {
+                    return;
+                };
                 if let Some(id) = panel.session.as_ref().map(Session::id) {
                     self.remote_queue.revoke_source(id);
                 }
                 panel.disconnect_with_ui(cx);
-                panel.username.update(cx, |f, cx| f.clear_and_zero(cx));
-                if !panel.auth_mode.requires_credentials() {
-                    panel.auth_mode = AuthMode::Auto;
-                }
-                panel.notice = Some(a.label(
-                    "已断开当前账号并清除会话凭据。请为新账号输入用户名和密码。",
-                    "Disconnected current account and cleared session credentials. Enter username and password for the new account.",
-                ));
-                let _ = panel.rebuild(cx);
-                let focus = panel.username.read(cx).focus.clone();
-                window.focus(&focus, cx);
-                cx.notify();
+                self.enable_source_provider(offer, true, window, cx);
                 return;
             }
             Action::Disconnect => {
@@ -866,44 +939,8 @@ impl Desktop {
                 return;
             }
             Action::Approve => {
-                let Some(review) = panel.review.take() else {
-                    return;
-                };
-                // Zero the UI password input immediately once the reviewed credentials
-                // transfer into the session (or if approval fails).
-                panel.password.update(cx, |f, cx| f.clear_and_zero(cx));
-                match review.approve(profile.map_or(0, |p| p.0)) {
-                    Ok(session) => {
-                        load = Some((session.folder().clone(), FolderNav::Enter));
-                        let expires = session.expires;
-                        let id = session.id();
-                        let wait = cx
-                            .background_executor()
-                            .timer(expires.saturating_duration_since(Instant::now()));
-                        panel.deadline = Some(cx.spawn_in(window, async move |weak, cx| {
-                            wait.await;
-                            let _ = weak.update_in(cx, |host, window, cx| {
-                                let english = host.appearance.english();
-                                if let Some(panel) = &mut host.sources
-                                    && panel.session.as_ref().is_some_and(|s| s.id() == id)
-                                {
-                                    host.remote_queue.revoke_source(id);
-                                    panel.disconnect_with_ui(cx);
-                                    panel.notice = Some(message(Error::Cancelled, english));
-                                    if host.document.is_none() && host.viewer_picker.is_none() {
-                                        panel.mount(window, cx);
-                                    } else {
-                                        // The foreground review owns focus until closed.
-                                        let _ = panel.rebuild(cx);
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }));
-                        panel.session = Some(session);
-                    }
-                    Err(error) => panel.notice = Some(message(error, a.english())),
-                }
+                self.approve_source_provider(window, cx);
+                return;
             }
             Action::Back if panel.related_draft.is_some() => {
                 panel.related_draft = None;
@@ -1012,75 +1049,6 @@ impl Desktop {
         }
     }
 
-    fn read_source(
-        &mut self,
-        folder: Folder,
-        nav: FolderNav,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let english = self.appearance.english();
-        let Some(panel) = &mut self.sources else {
-            return;
-        };
-        let Some(session) = &panel.session else {
-            return;
-        };
-        let request = match session.request(folder) {
-            Ok(request) => request,
-            Err(error) => {
-                let id = session.id();
-                self.remote_queue.revoke_source(id);
-                panel.disconnect_with_ui(cx);
-                panel.notice = Some(message(error, english));
-                panel.mount(window, cx);
-                return;
-            }
-        };
-        let work = cx.background_executor().spawn(async move { request.run() });
-        let id = session.id();
-        panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
-            let _ = weak.update_in(cx, |host, window, cx| {
-                let english = host.appearance.english();
-                let profile = host.source_profile();
-                let Some(panel) = &mut host.sources else {
-                    return;
-                };
-                if panel.session.as_ref().is_none_or(|s| s.id() != id) || panel.loading.is_none() {
-                    return;
-                }
-                panel.loading = None;
-                let Some(session) = &mut panel.session else {
-                    return;
-                };
-                let result = if host.mode == Mode::Normal && profile == panel.profile {
-                    result.and_then(|listing| session.receive(listing))
-                } else {
-                    Err(Error::Cancelled)
-                };
-                match result {
-                    Ok(()) => {
-                        let (offset, focus_row) =
-                            resolve_folder_nav(session.rows(), panel.offset, &nav);
-                        panel.offset = offset;
-                        if let Some(row) = focus_row {
-                            panel.focus_action(Action::Row(row), window, cx);
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        host.remote_queue.revoke_source(id);
-                        panel.disconnect_with_ui(cx);
-                        panel.notice = Some(message(error, english));
-                    }
-                }
-                panel.mount(window, cx);
-            });
-        }));
-        panel.mount(window, cx);
-    }
-
     pub(super) fn sources_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1143,7 +1111,15 @@ impl Desktop {
                 self.source_action(action, window, cx);
             }
             "enter" if panel.editing() && any_input_focused && !event.is_held => {
-                self.source_action(Action::Check, window, cx);
+                self.source_action(
+                    if panel.provider.is_some() {
+                        Action::Check
+                    } else {
+                        Action::CheckDirectUrl
+                    },
+                    window,
+                    cx,
+                );
             }
             // GPUI sends focused button activation once, on key up.
             _ => return,
@@ -1249,7 +1225,9 @@ mod tests {
                 }
             })
             .collect();
-        session.receive(session::Listing(folder, entries)).unwrap();
+        session
+            .receive(session::Listing(folder, entries, session.listing_id()))
+            .unwrap();
 
         // BEFORE: naive O(N) per-row Split/Album/Related scans + O(M*N) 32-segment HLS scan.
         let t0 = Instant::now();

@@ -264,7 +264,7 @@ fn a_new_session_never_accepts_an_old_listing_even_for_the_same_endpoint() {
     assert_ne!(other.id(), session.id());
     assert!(matches!(other.request(root.clone()), Err(Error::Denied)));
     assert_eq!(
-        other.receive(Listing(root.clone(), Vec::new())),
+        other.receive(Listing(root.clone(), Vec::new(), session.listing_id())),
         Err(Error::Denied)
     );
     let in_flight = session.request(root).unwrap();

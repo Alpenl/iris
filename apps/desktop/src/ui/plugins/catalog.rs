@@ -4,6 +4,7 @@ mod configuration;
 mod contributions;
 mod inventory;
 mod script;
+pub(in crate::ui) mod source;
 #[path = "viewers/runtime.rs"]
 mod viewer_runtime;
 pub(super) use contributions::{Lease, Offer, Purpose};

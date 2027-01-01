@@ -9,7 +9,6 @@ use crate::ui::{
     semantic_control::{ControlSource, validate_semantic_control},
 };
 use gpui::Role;
-use iris_base::text::hex_encode;
 use iris_plugin_host::{
     ProfileMode,
     catalog::{LocalApproval, LocalTrust},
@@ -25,50 +24,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const KEY: (u64, u64) = (17, 23);
+use crate::ui::plugins::test_package::{KEY, SignedScriptEnv, find_owner, scan};
 
 fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
-fn scan(center: &mut PluginCenter, root: &Path) {
-    let scan = center
-        .scan_request(KEY)
-        .unwrap()
-        .open(root)
-        .unwrap()
-        .read(&CancelToken::new())
-        .unwrap();
-    center.reconcile(scan);
-}
-
-struct SignedScriptEnv {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-    store: InstallStore,
-    trust: LocalTrust,
-    center: PluginCenter,
-}
-
 impl SignedScriptEnv {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::create_dir(root.join("plugins")).unwrap();
-        fs::create_dir(root.join("release")).unwrap();
-        let trust = LocalTrust::default();
-        let store = InstallStore::open(&root.join("plugins"), ProfileMode::Normal).unwrap();
-        let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
-        scan(&mut center, &root);
-        Self {
-            _dir: dir,
-            root,
-            store,
-            trust,
-            center,
-        }
-    }
-
     fn install_vector(
         &mut self,
         id: &str,
@@ -78,54 +40,6 @@ impl SignedScriptEnv {
         sig: &[u8; 64],
     ) -> Registration {
         self.install_vector_with_key(SCRIPT_TEST_PUBLIC_KEY, id, version, archive, sha256, sig)
-    }
-
-    fn install_vector_with_key(
-        &mut self,
-        public_key: [u8; 32],
-        id: &str,
-        version: &str,
-        archive: &[u8],
-        sha256: [u8; 32],
-        sig: &[u8; 64],
-    ) -> Registration {
-        let release_dir = self.root.join("release").join(format!("{id}-{version}"));
-        fs::create_dir_all(&release_dir).unwrap();
-        let archive_name = format!("{id}-v{version}.irisplugin");
-        let archive_path = release_dir.join(&archive_name);
-        fs::write(&archive_path, archive).unwrap();
-        fs::write(
-            release_dir.join("SHA256SUMS"),
-            format!("{}  {archive_name}\n", hex_encode(&sha256)),
-        )
-        .unwrap();
-        fs::write(release_dir.join("SHA256SUMS.sig"), sig).unwrap();
-
-        let now = SystemTime::now();
-        self.trust
-            .approve_local(
-                LocalApproval {
-                    public_key,
-                    repository: format!("test/{}", id.replace('.', "-")),
-                    plugin_id: id.to_owned(),
-                    version: version.to_owned(),
-                    sha256,
-                    host_version: env!("CARGO_PKG_VERSION").into(),
-                    approved_at: now - Duration::from_secs(60),
-                    valid_until: now + Duration::from_secs(3600),
-                    allow_rollback: false,
-                },
-                &release_dir,
-            )
-            .unwrap();
-        self.store
-            .install(
-                self.store.review(&archive_path, &self.trust).unwrap(),
-                &self.trust,
-            )
-            .unwrap();
-        scan(&mut self.center, &self.root);
-        find_owner(&self.center, id)
     }
 }
 
@@ -152,16 +66,6 @@ fn find_callback(actions: &[(String, ControlAction)], target: &str) -> CallbackI
         ControlAction::Callback(id) => *id,
         other => panic!("expected callback for `{target}`, got {other:?}"),
     }
-}
-
-fn find_owner(center: &PluginCenter, id: &str) -> Registration {
-    let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    snap.items
-        .iter()
-        .find(|item| item.owner.id() == id)
-        .and_then(|item| item.owner.registration())
-        .expect("installed plugin registered")
-        .clone()
 }
 
 fn issue_notification_cmd(
