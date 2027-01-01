@@ -36,6 +36,8 @@ pub(super) struct Tab {
     pub progress: Progress,
     pub reading: Reading,
     pub saved_text: Option<Arc<str>>,
+    /// Only the tab owns the live export selection. The worker holds a weak reference.
+    pub exporting: Option<Arc<()>>,
     pub frames: VecDeque<Frame>,
     pub closing: bool,
     pub damaged: bool,
@@ -247,6 +249,7 @@ impl NotesView {
                 progress,
                 reading: Reading::of(editor.read(cx).text()),
                 saved_text: opened.saved.then(|| opened.text.into()),
+                exporting: None,
                 editor,
                 frames: VecDeque::new(),
                 closing: false,
@@ -263,6 +266,7 @@ impl NotesView {
 
     fn changed(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
+        tab.exporting = None;
         tab.closing = false;
         let editor = tab.editor.read(cx);
         tab.progress.edited(editor.revision());
@@ -303,6 +307,9 @@ impl NotesView {
     pub(super) fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.active != Some(id) {
             if let Some(before) = self.active.replace(id) {
+                if let Some(tab) = self.tab_mut(before) {
+                    tab.exporting = None;
+                }
                 self.want(before, Job::Keep, cx);
             }
             self.bump_marks();
@@ -322,6 +329,7 @@ impl NotesView {
 
     pub(super) fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
+            tab.exporting = None;
             tab.closing = true;
             tab.progress.failed = false;
             self.drive(id, cx);
@@ -489,7 +497,10 @@ impl NotesView {
     }
 
     pub fn flush(&mut self, cx: &mut Context<Self>) -> Task<bool> {
-        self.tabs.iter_mut().for_each(|t| t.progress.failed = false);
+        for tab in &mut self.tabs {
+            tab.exporting = None;
+            tab.progress.failed = false;
+        }
         self.waiting.ask_again();
         let (reply, answer) = oneshot::channel();
         self.flushes.push(reply);

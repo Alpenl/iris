@@ -513,18 +513,32 @@ impl<'a> References<'a> {
         output
     }
 
-    pub fn portable(&self) -> String {
+    /// A detached Markdown file cannot rely on the profile's note binding.
+    /// Add the verified cut only to bare times. Explicit links may point at
+    /// other media and must remain exactly as the author wrote them.
+    pub fn portable(&self, own_media: Option<&str>) -> String {
+        let own_media = own_media.filter(|digest| valid_digest(digest));
         let mut output = String::with_capacity(self.source.len());
         let mut start = 0;
         for dest in &self.destinations {
-            let Destination::Image(range, digest) = dest else {
-                continue;
-            };
-            output.push_str(&self.source[start..range.start]);
-            output.push_str("attachments/");
-            output.push_str(digest);
-            output.push_str(".jpg");
-            start = range.end;
+            match dest {
+                Destination::Image(range, digest) => {
+                    output.push_str(&self.source[start..range.start]);
+                    output.push_str("attachments/");
+                    output.push_str(digest);
+                    output.push_str(".jpg");
+                    start = range.end;
+                }
+                Destination::Time(range) if range.is_empty() => {
+                    if let Some(digest) = own_media {
+                        output.push_str(&self.source[start..range.start]);
+                        output.push_str("&media=");
+                        output.push_str(digest);
+                        start = range.end;
+                    }
+                }
+                Destination::Time(_) => {}
+            }
         }
         output.push_str(&self.source[start..]);
         output
@@ -601,7 +615,7 @@ mod tests {
         assert!(refs.times[0].matches(&sha));
         assert_eq!(refs.times[1].position_ms, 0);
         assert_eq!(
-            refs.portable(),
+            refs.portable(None),
             body.replace(
                 &format!("attachment:{sha}"),
                 &format!("attachments/{sha}.jpg")
@@ -619,7 +633,7 @@ mod tests {
         let refs = References::read(&body);
         assert_eq!(refs.frames().count(), 0);
         assert!(refs.times.is_empty());
-        assert_eq!(refs.portable(), body);
+        assert_eq!(refs.portable(None), body);
     }
 
     #[test]
@@ -702,7 +716,7 @@ mod tests {
         assert_eq!(located.times[0].0, 2);
         let refs = References::read(&text);
         assert_eq!(refs.frames().collect::<Vec<_>>(), [a.as_str(), b.as_str()]);
-        assert_eq!(refs.portable().matches("attachments/").count(), 3);
+        assert_eq!(refs.portable(None).matches("attachments/").count(), 3);
         assert_eq!(
             refs.times,
             located

@@ -79,6 +79,10 @@ fn written(db: &mut Database<'_>, target: NoteTarget, text: &str) -> NoteId {
     save(db, &note.work, text.into()).unwrap().id
 }
 
+fn export(db: &Database<'_>, id: NoteId, path: PathBuf) -> Result<Vec<FrameIssue>> {
+    Export::selected(&path)?.write(db, &open(db, Key::Saved(id))?.work, || true)
+}
+
 fn keys(rows: &[Row]) -> Vec<Key> {
     rows.iter().map(|row| row.key).collect()
 }
@@ -349,6 +353,50 @@ fn export_only_creates_a_new_file_outside_the_profile() {
     let inside = f.profile.root().unwrap().join("note.zip");
     assert_eq!(export(db, id, inside.clone()), Err(DbError::Invalid));
     assert!(!inside.exists() && export(db, id, "note.zip".into()).is_err());
+}
+
+#[test]
+fn export_rechecks_the_selected_directory_and_exact_saved_revision() {
+    open_db!(f, db);
+    let id = written(db, GENERAL, "我看到的正文");
+    let tab = open(db, Key::Saved(id)).unwrap();
+    let folder = f.root.join("export");
+    fs::create_dir(&folder).unwrap();
+    let out = folder.join("selected.zip");
+    let selected = Export::selected(&out).unwrap();
+    let peer = open(db, Key::Saved(id)).unwrap();
+    save(db, &peer.work, "别的窗口加入的文字".into()).unwrap();
+    assert_eq!(selected.write(db, &tab.work, || true), Err(DbError::Stale));
+    assert!(!out.exists());
+    let copy = save(db, &tab.work, "我的冲突副本".into()).unwrap();
+    assert!(copy.copied);
+    let result = selected.write(db, &tab.work, || {
+        fs::read_dir(&folder).unwrap().next().is_none()
+    });
+    assert_eq!(result, Err(DbError::Stale));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+
+    // Windows holds the selected directory without FILE_SHARE_DELETE. On
+    // Unix the rename succeeds, so the final identity check must reject it.
+    let moved = fs::rename(&folder, f.root.join("chosen"));
+    #[cfg(windows)]
+    assert!(moved.is_err());
+    #[cfg(unix)]
+    {
+        moved.unwrap();
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(
+            selected.write(db, &tab.work, || true),
+            Err(DbError::Conflict)
+        );
+    }
+    assert!(!out.exists());
+    let next = Export::selected(&out).unwrap();
+    fs::write(&out, b"another owner").unwrap();
+    assert_eq!(next.write(db, &tab.work, || true), Err(DbError::Conflict));
+    assert_eq!(fs::read(&out).unwrap(), b"another owner");
+    assert_eq!(db.note(id).unwrap().markdown(), "别的窗口加入的文字");
+    assert_eq!(db.note(copy.id).unwrap().markdown(), "我的冲突副本");
 }
 
 #[test]

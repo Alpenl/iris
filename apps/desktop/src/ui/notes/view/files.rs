@@ -3,7 +3,7 @@ use super::super::{preview, store};
 use super::{NotesView, ask, popup::Popup, progress::Job, text};
 use gpui::Context;
 use iris_data::{annotations::FrameIssue, db::DbError};
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 pub(super) fn omitted(issues: &[FrameIssue], english: bool) -> Option<String> {
     if issues.is_empty() {
@@ -39,7 +39,9 @@ impl NotesView {
     pub(super) fn export(&mut self, id: u64, cx: &mut Context<Self>) {
         let a = self.appearance;
         self.want(id, Job::Save, cx);
-        let Some(tab) = self.tab(id) else { return };
+        let Some(tab) = self.tab_mut(id) else { return };
+        let selected = Arc::downgrade(tab.exporting.insert(Arc::new(())));
+        let work = tab.work.clone();
         let name = text::file_name(&tab.reading.title, a.label("笔记", "Note"));
         let (chosen, profile) = (
             cx.prompt_for_new_path(Path::new(""), Some(&name)),
@@ -58,33 +60,42 @@ impl NotesView {
                 name.push(".zip");
                 path.set_file_name(name);
             }
-            let note = loop {
-                let state = this.update(cx, |v, cx| {
-                    let (note, settled, dirty, failed, saved) = {
-                        let tab = v.tab(id)?;
-                        (
-                            tab.note,
-                            tab.progress.settled() && tab.frames.is_empty(),
-                            tab.progress.dirty(),
-                            tab.progress.failed,
-                            tab.saved_text.is_some(),
-                        )
-                    };
-                    if settled && dirty && !failed {
-                        v.want(id, Job::Save, cx);
-                        return Some((false, note, false));
-                    }
-                    Some((settled, note, saved && !dirty))
+            if selected.strong_count() == 0 {
+                return;
+            }
+            let destination = cx
+                .background_executor()
+                .spawn(async move { store::Export::selected(&path).map(Arc::new) })
+                .await;
+            let done = loop {
+                if selected.strong_count() == 0 {
+                    return;
+                }
+                let state = this.read_with(cx, |v, _| {
+                    let tab = v.tab(id)?;
+                    Some((
+                        tab.progress.settled() && tab.frames.is_empty(),
+                        tab.saved_text.is_some() && !tab.progress.dirty(),
+                    ))
                 });
                 match state {
-                    Ok(Some((true, note, true))) => break note,
+                    Ok(Some((true, true))) => {
+                        let active = selected.clone();
+                        break ask(&profile, cx, move |db| {
+                            let out = destination.as_ref().map_err(|e| *e)?;
+                            out.write(db, &work, || active.strong_count() != 0)
+                        })
+                        .await;
+                    }
                     Ok(Some((false, ..))) => {
                         cx.background_executor().timer(Duration::from_millis(100)).await;
                     }
                     _ => return,
                 }
             };
-            let done = ask(&profile, cx, move |db| store::export(db, note, path.clone())).await;
+            if selected.strong_count() == 0 {
+                return;
+            }
             let _ = this.update(cx, |v, cx| match done {
                 Ok(issues) => match omitted(&issues, v.appearance.english()) {
                     Some(msg) => v.warn(msg, cx),
@@ -99,6 +110,10 @@ impl NotesView {
                         DbError::Invalid => (
                             "不能导出到这里，请选一个本机的文件夹。",
                             "Notes cannot be exported here. Choose a folder on this computer.",
+                        ),
+                        DbError::Stale => (
+                            "笔记或导出位置已经改变。请重新核对后再导出。",
+                            "The note or folder changed. Check your selection and export again.",
                         ),
                         _ => ("导出失败，请稍后再试。", "Export failed. Please try again later."),
                     };

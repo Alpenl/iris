@@ -371,17 +371,36 @@ pub(super) fn restore(db: &mut Database<'_>, original: &Original) -> Result<Open
     Ok(Opened::new(original.restore(db, || true)?, false))
 }
 
-pub(super) fn export(db: &Database<'_>, id: NoteId, path: PathBuf) -> Result<Vec<FrameIssue>> {
-    if !crate::startup::is_local_path(&path) {
-        return Err(DbError::Invalid);
+pub(super) struct Export {
+    path: PathBuf,
+    anchor: NewFile,
+}
+
+impl Export {
+    /// Capture the directory before waiting for the editor or profile queue.
+    pub fn selected(path: &Path) -> Result<Self> {
+        if !crate::startup::is_local_path(path) {
+            return Err(DbError::Invalid);
+        }
+        let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+            return Err(DbError::Invalid);
+        };
+        let path = crate::startup::resolve_local(parent)
+            .ok_or(DbError::Invalid)?
+            .join(name);
+        let anchor = NewFile::selected(&path)?;
+        Ok(Self { path, anchor })
     }
-    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
-        return Err(DbError::Invalid);
-    };
-    let path = crate::startup::resolve_local(parent)
-        .ok_or(DbError::Invalid)?
-        .join(name);
-    let anchor = NewFile::selected(&path)?;
-    db.note(id)?
-        .export_checked(db, &path, || anchor.check().is_ok())
+
+    pub fn write(
+        &self,
+        db: &Database<'_>,
+        work: &Work,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
+        active().then_some(()).ok_or(DbError::Stale)?;
+        self.anchor.check()?;
+        let note = work.lock()?.saved_note(db)?;
+        note.export_checked(db, &self.path, || active() && self.anchor.check().is_ok())
+    }
 }

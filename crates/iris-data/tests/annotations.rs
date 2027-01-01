@@ -210,7 +210,7 @@ fn portable_note_keeps_original_bytes_quoted_text_links_and_verified_jpeg() {
     assert_eq!(zip_entry(&archive, "original.md"), body.as_bytes());
     assert_eq!(
         zip_entry(&archive, "note.md"),
-        References::read(&body).portable().as_bytes()
+        References::read(&body).portable(None).as_bytes()
     );
     assert_eq!(
         zip_entry(&archive, &format!("attachments/{digest}.jpg")),
@@ -246,6 +246,105 @@ fn portable_note_keeps_original_bytes_quoted_text_links_and_verified_jpeg() {
     assert!(zip.by_name(&format!("attachments/{digest}.jpg")).is_err());
     assert_eq!(draft.attach(&db, &digest, &bytes), Err(DbError::Corrupt));
     assert_eq!(fs::read(&attachment).unwrap(), b"corrupted");
+}
+
+#[test]
+fn moving_an_export_preserves_its_frames_and_its_own_and_other_media_links() {
+    use iris_data::library::{AuthorizedFile, LibraryIndex};
+    let (tmp, profile) = temp_profile();
+    let folder = tmp.path().canonicalize().unwrap().join("clips");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("same-name.mkv");
+    let original = b"first cut";
+    fs::write(&path, original).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let mut library = LibraryIndex::open(&db).unwrap();
+    let source = AuthorizedFile {
+        path: path.clone(),
+        captured: None,
+    };
+    let scan = library.revision().scan(&folder, [Ok(source)]).unwrap();
+    library.publish(&mut db, scan).unwrap();
+    let key = library.local_files(&folder).next().unwrap().0;
+    let own = sha(original);
+    let other = sha(b"other cut");
+    let (jpeg, image) = sample_jpeg();
+    let body = format!(
+        "[开头](#t=0012)\r\n![帧](attachment:{image})\r\n> 字幕\r\n> 转写\r\n[本片](#t=345 \"标题\")\n\
+         [另片](#t=789&media={other})\n[位置](#p=5000,6000&media={other})\n\
+         `[字面](#t=345)`\n    [纪要](#t=0012)\n![重复](attachment:{image})"
+    );
+    let mut draft = new_draft(&db, NoteTarget::Media(key), &body);
+    draft.attach(&db, &image, &jpeg).unwrap();
+    let saved = draft.save(&mut db).unwrap();
+    let mut fork = saved.edit().unwrap();
+    draft.markdown.push_str("\n甲的版本");
+    draft.save(&mut db).unwrap();
+    fork.markdown.push_str("\n乙的版本");
+    let copy = fork.save(&mut db).unwrap();
+    assert_eq!(copy.conflict_of(), Some(saved.id()));
+    drop(db);
+    drop(profile);
+
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let db = Database::open_current(&profile).unwrap();
+    let copy = db.note(copy.id()).unwrap();
+    fs::rename(&path, folder.join("actual.mkv")).unwrap();
+    fs::write(&path, b"wrong cut").unwrap();
+    let output = tmp.path().join("selected.zip");
+    assert!(copy.export(&db, &output).unwrap().is_empty());
+    let moved = folder.join("moved.zip");
+    fs::rename(output, &moved).unwrap();
+    let bytes = fs::read(moved).unwrap();
+    assert_eq!(zip_entry(&bytes, "original.md"), fork.markdown.as_bytes());
+    let relative = format!("attachments/{image}.jpg");
+    assert_eq!(zip_entry(&bytes, &relative), jpeg);
+    let portable = String::from_utf8(zip_entry(&bytes, "note.md")).unwrap();
+    let expected = fork
+        .markdown
+        .replace(&format!("attachment:{image}"), &relative)
+        .replacen("#t=0012)", &format!("#t=0012&media={own})"), 1)
+        .replacen("#t=345 ", &format!("#t=345&media={own} "), 1);
+    assert_eq!(portable, expected);
+    assert_eq!(
+        References::read(&portable).media,
+        [
+            Some(own.clone()),
+            Some(own),
+            Some(other.clone()),
+            Some(other)
+        ]
+    );
+    assert_eq!(fs::read(path).unwrap(), b"wrong cut");
+    assert_eq!(fs::read(folder.join("actual.mkv")).unwrap(), original);
+    assert_eq!(db.note(saved.id()).unwrap().markdown(), draft.markdown);
+}
+
+#[test]
+fn missing_bindings_keep_the_original_timestamps_and_report_their_lines() {
+    let (tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let body = format!(
+        "开头\r\n[一](#t=12) [二](#t=14)\r[显式](#t=123&media={})\r\n    [纪要](#t=4)\r[三](#t=401)",
+        sha(b"other media")
+    );
+    for (index, target) in [
+        NoteTarget::General,
+        NoteTarget::Media(media(&db)),
+        NoteTarget::Unmatched(sha(b"file:///missing")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let note = save_note(&mut db, target, &body);
+        let output = tmp.path().join(format!("unresolved{index}.zip"));
+        assert!(note.export(&db, &output).unwrap().is_empty());
+        let bytes = fs::read(output).unwrap();
+        assert_eq!(zip_entry(&bytes, "note.md"), body.as_bytes());
+        let report: serde_json::Value =
+            serde_json::from_slice(&zip_entry(&bytes, "note.json")).unwrap();
+        assert_eq!(report["unresolved_time_lines"], serde_json::json!([2, 5]));
+    }
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! One profile writer for marks and drafts. Committed Markdown and original
 //! JPEGs are immutable files. Their SQLite entries can never replace the files.
 mod recovery;
-use crate::db::{Change, Collection, Database, DbError, Record};
+use crate::{
+    db::{Change, Collection, Database, DbError, Record},
+    library::LibraryIndex,
+};
 use iris_base::{
     bounded_json, fs_util,
     text::{CaseInsensitiveNeedle, has_control_or_bidi, hex_encode},
@@ -12,7 +15,7 @@ use iris_core::{
         PhotoMarks, References,
     },
     history::valid_digest,
-    library::{ContentId, ContentRevision, MediaKey, ProfileId},
+    library::{ContentId, ContentRevision, Location, MediaKey, ProfileId},
 };
 pub use recovery::Original;
 use ring::{
@@ -816,6 +819,19 @@ impl Draft {
     pub fn conflict_of(&self) -> Option<NoteId> {
         self.card.conflict_of
     }
+    /// Export the exact revision held by this editor. Re-reading by ID alone
+    /// could disclose another window's work after a file picker was opened.
+    pub fn saved_note(&self, db: &Database<'_>) -> Result<Note> {
+        check_session(db, self.session)?;
+        let revision = self.base.ok_or(DbError::Stale)?;
+        let note = db.note(self.id())?;
+        if note.revision != revision || note.doc.card != self.card || note.markdown != self.markdown
+        {
+            return Err(DbError::Stale);
+        }
+        Ok(note)
+    }
+
     /// Identifies the stored checkpoint. `None` before the first one.
     pub fn revision(&self) -> Option<u64> {
         self.checkpoint_revision
@@ -1451,8 +1467,29 @@ impl Note {
             Ok(zip.write_all(bytes)?)
         };
         let refs = References::read(&self.markdown);
+        let has_bare_times = refs.times.iter().any(|link| link.media.is_none());
+        // Use only the exact indexed revision. A same-name replacement at
+        // its old path is neither its content identity nor a file grant.
+        let own_media =
+            match self.target() {
+                NoteTarget::Media(key) if has_bare_times => LibraryIndex::entry(db, key)
+                    .ok()
+                    .and_then(|entry| match entry.location {
+                        Location::Local(file) => Some(hex_encode(&file.digest)),
+                        Location::Remote { .. } => None,
+                    }),
+                _ => None,
+            };
+        let unresolved_time_lines = if has_bare_times && own_media.is_none() {
+            References::timed_lines(&self.markdown)
+                .into_iter()
+                .filter_map(|(row, time)| time.media.is_none().then_some(row + 1))
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         add("original.md", self.markdown.as_bytes())?;
-        add("note.md", refs.portable().as_bytes())?;
+        add("note.md", refs.portable(own_media.as_deref()).as_bytes())?;
         let (mut issues, mut available, frames) =
             (Vec::new(), FRAME_BUDGET, refs.frames().collect::<Vec<_>>());
         for &digest in &frames {
@@ -1472,6 +1509,7 @@ impl Note {
             revision: u64,
             original_sha256: &'a str,
             legacy_media_sha256: Option<&'a str>,
+            unresolved_time_lines: BTreeSet<usize>,
             frames: Vec<&'a str>,
             issues: &'a [FrameIssue],
         }
@@ -1479,6 +1517,7 @@ impl Note {
             revision: self.revision,
             original_sha256: &self.doc.digest,
             legacy_media_sha256: self.doc.card.legacy_digest.as_deref(),
+            unresolved_time_lines,
             frames,
             issues: &issues,
         };
