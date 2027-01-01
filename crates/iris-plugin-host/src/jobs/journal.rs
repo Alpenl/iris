@@ -284,11 +284,15 @@ impl Jobs {
             return Err(Error::Denied);
         }
         let mut work = self.work.remove(i).ok_or(Error::Changed)?;
+        let call = work.call.clone();
         session
-            .execute(host.index, &work.call, scope, work.binding.access(), || {
+            .execute(host.index, &call, scope, work.binding.access(), || {
                 if let Some(journal) = journal {
                     work.record.status = Status::Closed(DeliveryOutcome::Completed);
                     work.record.save(journal)?;
+                    // The durable terminal state remains final even if the
+                    // installation changed while the profile writer ran.
+                    work.revalidate(host)?;
                 }
                 Ok(work.record.counts)
             })

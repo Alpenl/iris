@@ -8,7 +8,9 @@ use iris_core::ProfileMode;
 use iris_plugin_host::{
     grants::Requester,
     install::InstallStore,
-    jobs::{Counts, Dispatch, Error, Host, Jobs, Persistence, Pressure, Priority, Visibility},
+    jobs::{
+        Counts, Dispatch, Error, Host, Jobs, Journal, Persistence, Pressure, Priority, Visibility,
+    },
     manifest::ManifestIndex,
     session::Session,
 };
@@ -126,32 +128,71 @@ fn finishing_local_counts_rechecks_the_retained_archive_after_the_last_slice() {
     assert!(queue.cancel(9));
 }
 
+struct SwapOnCommit {
+    records: Records,
+    retained: std::path::PathBuf,
+}
+impl Journal for SwapOnCommit {
+    fn load(&self, profile: u64, id: u64) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        self.records.load(profile, id)
+    }
+
+    fn commit(
+        &mut self,
+        profile: u64,
+        id: u64,
+        expected: Option<u64>,
+        value: &[u8],
+    ) -> Result<u64, Error> {
+        let rev = self.records.commit(profile, id, expected, value)?;
+        std::fs::write(&self.retained, b"changed after review").unwrap();
+        Ok(rev)
+    }
+}
+
+#[test]
+fn a_completed_local_checkpoint_cannot_release_counts_to_a_replaced_package_or_run_twice() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.local");
+    let mut queue = jobs();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let audio = Sample::audio(120, 1);
+    let request = audio.request(&owner, 6);
+    let mut source = fx.authorize(&request);
+    let mut records = Records::default();
+    queue
+        .start(
+            &fx.host(),
+            &mut source,
+            request,
+            Persistence::Create {
+                journal: &mut records,
+                recipient: None,
+            },
+        )
+        .unwrap();
+    queue.advance(&fx.host(), Pressure::Idle).unwrap().unwrap();
+    let selected = fx.host().store.selected(owner.id()).unwrap().unwrap();
+    let retained = fx
+        .temp
+        .join("plugins")
+        .join(hex_encode(&selected.sha256()))
+        .join("package.irisplugin");
+    let mut journal = SwapOnCommit { records, retained };
+    assert_eq!(
+        queue.finish(&fx.host(), 6, &mut source, SCOPE, Some(&mut journal)),
+        Err(Error::Denied)
+    );
+    assert_eq!(queue.local_checkpoint(&journal, 6), Err(Error::Closed));
+    assert_eq!(
+        queue.finish(&fx.host(), 6, &mut source, SCOPE, Some(&mut journal)),
+        Err(Error::Changed)
+    );
+    assert_eq!(journal.records.rows[&(1, 6)].0, 2);
+}
+
 #[test]
 fn changed_package_blocks_checkpoint_review_and_delivery_even_during_the_final_commit() {
-    use iris_plugin_host::jobs::Journal;
-
-    struct SwapOnCommit {
-        records: Records,
-        retained: std::path::PathBuf,
-    }
-    impl Journal for SwapOnCommit {
-        fn load(&self, profile: u64, id: u64) -> Result<Option<(u64, Vec<u8>)>, Error> {
-            self.records.load(profile, id)
-        }
-
-        fn commit(
-            &mut self,
-            profile: u64,
-            id: u64,
-            expected: Option<u64>,
-            value: &[u8],
-        ) -> Result<u64, Error> {
-            let rev = self.records.commit(profile, id, expected, value)?;
-            std::fs::write(&self.retained, b"changed after review").unwrap();
-            Ok(rev)
-        }
-    }
-
     for during_commit in [false, true] {
         let mut fx = Fixture::new();
         let owner = fx.register("sample.changed");
