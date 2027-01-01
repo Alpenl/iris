@@ -157,14 +157,52 @@ pub(crate) struct Class {
     pub strike: bool,
 }
 
+/// Parse the source immediately after `](`. Return the target without an
+/// optional title and the byte count through the closing parenthesis.
+pub fn link_destination(source: &str) -> Option<(&str, usize)> {
+    const MAX_LINK_DEST: usize = 2048;
+    let slice = &source[..source.floor_char_boundary(MAX_LINK_DEST)];
+    let bytes = slice.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let url_start = skip_ws(0);
+    let (mut i, mut depth) = (url_start, 0u8);
+    while i < bytes.len() {
+        match bytes[i] {
+            b')' if depth == 0 => return (i > url_start).then_some((&slice[url_start..i], i + 1)),
+            b')' => depth -= 1,
+            b'(' if depth < 4 => depth += 1,
+            b'(' | b'[' | b'\r' | b'\n' => return None,
+            b' ' | b'\t' if depth == 0 => break,
+            b' ' | b'\t' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let url = &slice[url_start..i];
+    i = skip_ws(i);
+    if bytes.get(i) == Some(&b'"') {
+        let close = slice.get(i + 1..)?.find('"')?;
+        if slice[i + 1..i + 1 + close].contains(['\r', '\n']) {
+            return None;
+        }
+        i = skip_ws(i + 1 + close + 1);
+    }
+    (!url.is_empty() && depth == 0 && bytes.get(i) == Some(&b')')).then_some((url, i + 1))
+}
+
 /// Scans every Markdown link in `line` in strictly O(L) time.
-fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, bool)) {
+fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, Option<usize>)) {
     if indented(line) {
         return;
     }
     let bytes = line.as_bytes();
     let mut code = 0;
-    let (mut at, mut wiki, mut mid, mut close) = (0, Some(0), Some(0), Some(0));
+    let (mut at, mut wiki, mut mid) = (0, Some(0), Some(0));
     let next = |slot: &mut Option<usize>, from: usize, pat: &str| {
         if (*slot)? < from {
             *slot = line[from..].find(pat).map(|i| from + i);
@@ -201,18 +239,15 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
             if let Some(end) = next(&mut wiki, open + 2, "]]")
                 && end > open + 2
             {
-                emit(open..end + 2, &line[open + 2..end], true);
+                emit(open..end + 2, &line[open + 2..end], None);
                 at = end + 2;
             }
-        } else if let Some(m) = next(&mut mid, open + 1, "](") {
-            let Some(end) = next(&mut close, m + 2, ")") else {
-                mid = None;
-                continue;
-            };
-            if end > m + 2 && !line[open + 1..m].contains('[') {
-                emit(open..end + 1, &line[m + 2..end], false);
-                at = end + 1;
-            }
+        } else if let Some(m) = next(&mut mid, open + 1, "](")
+            && !line[open + 1..m].contains('[')
+            && let Some((target, consumed)) = link_destination(&line[m + 2..])
+        {
+            at = m + 2 + consumed;
+            emit(open..at, target, Some(m + 1));
         }
     }
 }
@@ -232,9 +267,11 @@ pub(crate) fn scan_concealed<'a>(
     mut emit: impl FnMut(Range<usize>, Range<usize>, &'a str),
 ) {
     if line.contains("](") {
-        scan_links(line, |r, t, wiki| {
-            if !wiki && conceal(t) {
-                emit(r.clone(), r.end - t.len() - 2..r.end, t);
+        scan_links(line, |r, t, hidden| {
+            if let Some(start) = hidden
+                && conceal(t)
+            {
+                emit(r.clone(), start..r.end, t);
             }
         });
     }
@@ -420,6 +457,38 @@ mod tests {
         assert_eq!(atoms(s, &|_| true).len(), 2);
         let kinds = line_kinds("    ```\n    [[未授权]]\n[跳](#t=1)");
         assert!(kinds[0].is_code() && kinds[1].is_code() && !kinds[2].is_code());
+    }
+
+    #[test]
+    fn titled_destinations_keep_the_original_markup_ranges() {
+        let s = r#"[一](#t=0009 "原文") [二](  #t=0) ![图](attachment:ab "右侧") [网](https://x/a(b) "题")"#;
+        let destinations: Vec<_> = links(s).into_iter().map(|l| l.target).collect();
+        assert_eq!(
+            destinations,
+            ["#t=0009", "#t=0", "attachment:ab", "https://x/a(b)"]
+        );
+        let concealed: Vec<_> = atoms(s, &|t| !t.starts_with("https"))
+            .into_iter()
+            .map(|a| (&s[a.range], &s[a.hidden], a.target))
+            .collect();
+        assert_eq!(
+            concealed,
+            [
+                (
+                    r#"[一](#t=0009 "原文")"#,
+                    r#"(#t=0009 "原文")"#,
+                    "#t=0009".into()
+                ),
+                ("[二](  #t=0)", "(  #t=0)", "#t=0".into()),
+                (
+                    r#"![图](attachment:ab "右侧")"#,
+                    r#"(attachment:ab "右侧")"#,
+                    "attachment:ab".into()
+                ),
+            ]
+        );
+        assert!(links(&format!("[过长]({})", "中".repeat(700))).is_empty());
+        assert!(links("[错误](#t=1 漏掉引号)").is_empty());
     }
 
     #[test]

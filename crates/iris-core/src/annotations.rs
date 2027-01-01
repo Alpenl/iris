@@ -438,25 +438,23 @@ impl<'a> References<'a> {
                         .split_ascii_whitespace()
                         .next()
                         .unwrap_or_default();
+                    let target = offset + start + (rest.len() - rest.trim_ascii_start().len());
                     if let Some(ls) = image {
                         if let Some(d) =
                             dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
-                            && rest.starts_with(dest)
                         {
                             match &mut indexed {
                                 Some(l) => l.frames.push((row, &line[ls..i], d)),
-                                None => self.destinations.push(Destination::Image(
-                                    offset + start..offset + start + dest.len(),
-                                    d,
-                                )),
+                                None => self
+                                    .destinations
+                                    .push(Destination::Image(target..target + dest.len(), d)),
                             }
                         }
                     } else if let Some(link) = TimeLink::parse(dest) {
                         match &mut indexed {
                             Some(l) => l.times.push((row, link)),
                             None => {
-                                let leading = rest.len() - rest.trim_ascii_start().len();
-                                let end = offset + start + leading + dest.len();
+                                let end = target + dest.len();
                                 let len = link.media.as_ref().map_or(0, String::len);
                                 self.destinations.push(Destination::Time(end - len..end));
                                 self.media.push(link.media.clone());
@@ -607,9 +605,10 @@ mod tests {
         let sha = "a5".repeat(32);
         let frame = format!("![图](attachment:{sha} \"50 center\")");
         let body = format!(
-            "# 学习\r\n[0:05](#t=5000&media={sha})\r\n> 字幕与转写\r\n\r\n{frame} {frame}\n[回看](#t=0)\n"
+            "# 学习\r\n[0:05](#t=5000&media={sha})\r\n> 字幕与转写\r\n\r\n{frame} {frame}\n![尾页](  attachment:{sha} \"原题\")\n[回看](#t=0)\n"
         );
         let refs = References::read(&body);
+        assert_eq!(References::lines(&body).frames.len(), 3);
         assert_eq!(refs.frames().collect::<Vec<_>>(), [sha.as_str()]);
         assert_eq!(refs.times.len(), 2);
         assert!(refs.times[0].matches(&sha));

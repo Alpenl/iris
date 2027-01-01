@@ -6,6 +6,6 @@ mod markdown;
 mod model;
 mod view;
 
-pub use markdown::{Link, links};
+pub use markdown::{Link, link_destination, links};
 pub use model::Selection;
 pub use view::{Editor, EditorEvent, FindLinks, Labels, Style};

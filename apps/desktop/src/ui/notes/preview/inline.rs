@@ -5,7 +5,6 @@ use iris_app::resume::clock;
 use std::{borrow::Cow, ops::Range, sync::Arc, time::Duration};
 
 const CAPTION: usize = 256;
-const MAX_LINK_DEST: usize = 2048;
 const SPECIAL: [bool; 256] = {
     let (mut t, b, mut i) = ([false; 256], b"\\`[]!*_~", 0);
     while i < b.len() {
@@ -358,7 +357,10 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Vec<String>, bool) {
                 let target = (bracket.is_some() && bytes.get(at + 1) == Some(&b'('))
                     .then(|| (at + 2, newline.from(at)))
                     .filter(|&(s, line_end)| paren.from(s) < line_end)
-                    .and_then(|(s, line_end)| scan_destination(source, s, line_end));
+                    .and_then(|(s, line_end)| {
+                        iris_editor::link_destination(&source[s..line_end])
+                            .map(|(target, consumed)| (target, s + consumed))
+                    });
                 if let (Some((tok, start, image)), Some((target, end))) = (bracket, target)
                     && !target.is_empty()
                 {
@@ -414,41 +416,6 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Vec<String>, bool) {
         at += 1;
     }
     (tokens, captions, has_open && has_close)
-}
-
-fn scan_destination(source: &str, start: usize, line_end: usize) -> Option<(&str, usize)> {
-    let slice = &source[start..line_end.min(start + MAX_LINK_DEST)];
-    let bytes = slice.as_bytes();
-    let skip_ws = |mut i: usize| {
-        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-            i += 1;
-        }
-        i
-    };
-    let url_start = skip_ws(0);
-    let (mut i, mut depth) = (url_start, 0u8);
-    while i < bytes.len() {
-        match bytes[i] {
-            b')' if depth == 0 => return Some((&slice[url_start..i], start + i + 1)),
-            b')' => depth -= 1,
-            b'(' if depth < 4 => depth += 1,
-            b'(' | b'[' | b'\r' | b'\n' => return None,
-            b' ' | b'\t' if depth == 0 => break,
-            b' ' | b'\t' => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    let url = &slice[url_start..i];
-    i = skip_ws(i);
-    if bytes.get(i) == Some(&b'"') {
-        let close = slice.get(i + 1..)?.find('"')?;
-        if slice[i + 1..i + 1 + close].contains(['\r', '\n']) {
-            return None;
-        }
-        i = skip_ws(i + 1 + close + 1);
-    }
-    (depth == 0 && bytes.get(i) == Some(&b')')).then_some((url, start + i + 1))
 }
 
 fn link<'a>(tokens: &mut Vec<Token<'a>>, start: usize, label: &str, target: &'a str) {

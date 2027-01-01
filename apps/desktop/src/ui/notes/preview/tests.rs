@@ -128,6 +128,34 @@ fn inline_marks_nest_and_leave_the_rest_alone() {
 }
 
 #[test]
+fn short_links_before_long_multibyte_text_keep_their_targets() {
+    let source = format!("[时间](#t=12){}", "中".repeat(1000));
+    assert_eq!(links(&source), [("时间".to_owned(), "#t=12".to_owned())]);
+    let _ = super::title_and_excerpt(&source);
+    let source = format!(
+        "[一](#t=0009&media={A} \"原文\") [二](  #t=0&media={A}) [图](#p=1,2&media={A} \"地点\")"
+    );
+    let preview: Vec<_> = links(&source).into_iter().map(|l| l.1).collect();
+    let editor: Vec<_> = iris_editor::links(&source)
+        .into_iter()
+        .map(|l| l.target)
+        .collect();
+    assert_eq!(
+        preview,
+        [
+            format!("#t=0009&media={A}"),
+            format!("#t=0&media={A}"),
+            format!("#p=1,2&media={A}")
+        ]
+    );
+    assert_eq!(editor, preview);
+    assert!(editor.iter().all(|v| matches!(
+        Destination::parse(v),
+        Some(Destination::Time { .. } | Destination::Point { .. })
+    )));
+}
+
+#[test]
 fn links_carry_the_target_the_editor_would_send() {
     let time = format!("#t=761000&media={A}");
     let point = format!("#p=5000,2500&media={A}");
