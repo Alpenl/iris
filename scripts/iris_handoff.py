@@ -43,6 +43,17 @@ def require(condition, message):
         raise InspectionError(message)
 
 
+def label(value):
+    require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", value),
+            "expected an anonymous identifier")
+    return value.lower()
+
+
+def repository(value):
+    owner, project = value.split("/")
+    return f"{label(owner)}/{label(project)}"
+
+
 def git(root, *args, data=None):
     # No worktree discovery, inherited index, fsmonitor hook or lazy fetch.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}

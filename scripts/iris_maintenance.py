@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import stat
 import subprocess
@@ -24,17 +23,6 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def label(value):
-    handoff.require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", value),
-                    "expected an anonymous identifier")
-    return value.lower()
-
-
-def repository(value):
-    owner, project = value.split("/")
-    return f"{label(owner)}/{label(project)}"
-
-
 def external_path(path):
     """Keep the ledger and operator-owned inputs out of every checkout."""
     path = path.parent.resolve() / path.name
@@ -44,6 +32,33 @@ def external_path(path):
         handoff.require(stat.S_ISREG(info.st_mode) and not handoff._link(info) and info.st_nlink == 1,
                         "expected a private regular file")
     return path
+
+
+def local_json(path):
+    path = external_path(path)
+    with path.open("rb") as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    handoff.require(len(raw) <= 8 * 1024 * 1024, "oversized local record")
+    return parse_evidence_json(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
+
+
+def grants(policy, repo, now):
+    """Only the operator's out-of-tree controls participate. No event grants rights."""
+    handoff.require(handoff.repository(policy["repo"]) == repo and isinstance(policy["withdrawn"], list)
+                    and isinstance(policy["grants"], list), "missing repository policy")
+    withdrawn = set(map(handoff.label, policy["withdrawn"]))
+    active = set()
+    for grant in policy["grants"]:
+        actor, backup, sponsor = (handoff.label(grant[key]) for key in ("actor", "backup", "approved_by"))
+        handoff.require(set(grant) == {"actor", "scope", "action", "starts", "expires", "approved_by",
+                                       "backup", "receipt_sha256"}
+                        and actor not in (sponsor, backup) and DIGEST.fullmatch(grant["receipt_sha256"])
+                        and type(grant["starts"]) is int and type(grant["expires"]) is int
+                        and grant["action"] in ("review", "queue", "reply", "resume"),
+                        "invalid maintenance grant")
+        if grant["starts"] <= now < grant["expires"] and actor not in withdrawn:
+            active.add((actor, handoff.label(grant["scope"]), grant["action"]))
+    return active
 
 
 @contextmanager
@@ -104,7 +119,7 @@ def tree_state(root, base=None, files=()):
 
 
 def record_claim(args, history, entry, now):
-    key = f"{repository(args.repo)}#{args.issue}"
+    key = f"{handoff.repository(args.repo)}#{args.issue}"
     handoff.require(args.issue > 0, "invalid issue number")
     latest = {row["issue"]: row for row in history}
     prior = latest.get(key)
@@ -112,7 +127,7 @@ def record_claim(args, history, entry, now):
         handoff.require(prior, "no local claim")
         return dict(current=prior, history=[row for row in history if row["issue"] == key],
                     check_due=prior["stage"] != "delivered" and now >= prior["next_check"])
-    actor = label(args.actor)
+    actor = handoff.label(args.actor)
     handoff.require(args.hours > 0, "invalid next check interval")
     next_check = now + 3600 * args.hours
     if args.operation == "claim":
@@ -121,7 +136,7 @@ def record_claim(args, history, entry, now):
                         "issue already claimed, check handoff records")
         state = tree_state(args.tree)
         handoff.require(state["clean"], "claim needs a clean, dedicated checkout")
-        entry.update(stage="active", area=label(args.area), outstanding={}, resolved={},
+        entry.update(stage="active", area=handoff.label(args.area), outstanding={}, resolved={},
                      generation=prior["generation"] + 1 if prior else 1)
     else:
         handoff.require(prior and prior["actor"] == actor and prior["stage"] != "delivered"
@@ -137,7 +152,7 @@ def record_claim(args, history, entry, now):
         if transfer:
             handoff.require(prior["stage"] == "handoff" and not prior["outstanding"]
                             and state["input"] == prior["input"] and state["clean"], "handoff not ready")
-            actor = label(args.to)
+            actor = handoff.label(args.to)
             target = tree_state(args.peer, prior["base"], None)
             handoff.require(actor != prior["actor"] and target["clean"] and target["head"] == prior["head"]
                             and all(target[k] != state[k] for k in identity), "handoff needs a separate clean checkout at the patch")
@@ -167,6 +182,20 @@ def record_claim(args, history, entry, now):
 
 def run(parser, argv):
     commands = parser.add_subparsers(dest="operation", required=True)
+    for action, help_text in (("preflight", "Read the actual Git diff without executing it"),
+                              ("review", "Reconcile independent evidence against the actual integration tree")):
+        inspect = commands.add_parser(action, allow_abbrev=False, help=help_text)
+        inspect.add_argument("--tree", type=Path, required=True)
+        inspect.add_argument("--base", required=True)
+        inspect.add_argument("--head", required=True)
+        inspect.add_argument("--integration", required=action == "review")
+        inspect.add_argument("--queue", action="append", default=[], help="additional parent of a local queue simulation")
+        if action == "review":
+            inspect.add_argument("--repo", required=True)
+            inspect.add_argument("--pr", type=int, required=True)
+            inspect.add_argument("--branch", required=True)
+            inspect.add_argument("--record", type=Path, required=True)
+            inspect.add_argument("--policy", type=Path, required=True)
     for action, help_text in (("claim", "Claim an issue in a clean dedicated tree"),
                               ("checkpoint", "Record work, tests and the exact committed file list"),
                               ("transfer", "Hand off a checkpoint to another checkout at the same commit"),
@@ -197,9 +226,24 @@ def run(parser, argv):
     args = parser.parse_args(argv)
     report = dict(external_actions=False, manual_review_required=True, blocked=True)
     try:
-        with ledger(args.ledger, write=args.operation != "status", create=args.operation == "claim") as (history, entry):
-            result = record_claim(args, history, entry, int(time.time()))
-        report.update(result, blocked=False)
+        if args.operation in ("preflight", "review"):
+            if __package__:
+                from .iris_review import preflight, review
+            else:
+                from iris_review import preflight, review
+            preview = preflight(args)
+            if args.operation == "review" and not preview["blocked"]:
+                report.update(queue_preview=False)
+                record, sha = local_json(args.record)
+                policy, _ = local_json(args.policy)
+                allowed = grants(policy, handoff.repository(args.repo), int(time.time()))
+                handoff.require(policy["review"]["record_sha256"] == sha, "record changed after review")
+                preview.update(review(args, preview, record, policy["review"], allowed))
+            report.update(preview)
+        else:
+            with ledger(args.ledger, write=args.operation != "status", create=args.operation == "claim") as (history, entry):
+                result = record_claim(args, history, entry, int(time.time()))
+            report.update(result, blocked=False)
     except handoff.InspectionError as exc:
         report["reason"] = str(exc)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, AttributeError, KeyError,

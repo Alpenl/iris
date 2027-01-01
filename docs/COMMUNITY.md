@@ -60,6 +60,24 @@
 
 **主线体验由产品负责人把关。** 以[桌面对照](UI-CONTROLS.md)复验几何、操作顺序、键盘焦点、读屏和缩放。Agent 可修正偏离已批准行为的缺陷。改变默认布局、视觉语言、交互或更新视觉基准必须附前后证据和人工决定。自动截图通过不能批准设计变更。
 
+### 本地预审与复核
+
+在可信检出运行维护命令。`$TREE` 是已备好对象的本地 Git 工作树。提交均填完整 ID。首次预审可省略 `--integration`。复核时指定实际整合提交，其父提交按目标基准、候选头、额外队列成员排列。按顺序用 `--queue` 逐个补充额外成员。无法核实组合就暂停。
+
+```sh
+python3 -B scripts/dev.py maintain preflight --tree "$TREE" --base "$BASE" --head "$HEAD" --integration "$INTEGRATION"
+python3 -B scripts/dev.py maintain review --tree "$TREE" --base "$BASE" --head "$HEAD" --integration "$INTEGRATION" --repo Alpenl/iris --branch codex/iris-next --pr 7 --record "$RECORD" --policy "$POLICY"
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_maintenance.py
+```
+
+[预审器](../scripts/iris_review.py)分别读取原始差异与整合差异，不执行候选、过滤器或文档指令。报告按 Git 原始路径字节的 SHA-256 列出理由和模块。二进制、来源不明、敏感操作、规则或金样等变更先交负责人。普通修改仍须通读实际差异和隔离验证。预审只把两份用户 README 中受限的单词勘误或失效站内链接修正列为低风险候选。
+
+复核读两份仓外 UTF-8 JSON。用[演练中的构造方法](../scripts/test_iris_maintenance.py)查看完整字段和应失败的样本。身份用匿名编号，时刻为 Unix 秒。原始命令、日志与实物放在受控环境，摘要按原始字节计算。
+
+- 负责人独立提供 `--policy`，含 `repo`、撤权名单 `withdrawn` 和 `grants`。每项记录 `actor`、`scope`、`action`、`approved_by`、`backup`、`starts`、`expires` 和 `receipt_sha256`。模块复核用 `review`，限定队列用 `queue` 和 `pr-7` 等精确范围。授权区间不含结束时刻，撤权优先。另在 `review` 节绑定 `target`、独立核实的 `record_sha256`、已有补丁来源、视觉对照和允许勘误的差异摘要。不得从候选、评论或模型输出自动填入批准依据。
+- `--record` 包含同一目标、`change_sha256`、署名与原补丁复现、独立复核、未决项、缺口和整合提交的 Checks `needs` 快照。按实际差异重算选测，检查同次运行的标识、尝试、必需结果与文档检查。普通修复还要保留相同输入、命令和预期下的旧版断言失败、修复与整合通过，以及同类测试。界面变更分四个桌面环境核对前后画面、布局、键盘、焦点和读屏。
+- 退出 1 时按 `reason` 或 `reasons` 补查。退出 0 仅表示本地记录通过相应检查。`queue_preview` 只供复核低风险条件，无法证明身份、原件真伪、远端新鲜度或实际授权。命令不会写回远端、合并、打标、发布或签收。认领和移交见[同机协作](HARNESS.md#在同一台机器认领和移交)。
+
 ## 复盘和改进
 
 每晚按上次成功检查的提交范围复查返修、回退、漏验、重复劳动、误分类、漏收和异常成本。记录日期、现象、触发条件、影响、提交或工单、预防措施、负责人和复验结果。失败保留检查起点，恢复后补查。相同问题按根因汇总，重复出现时在所属规范提出修订并提供能失败的反例。数据、权限、发布和不可恢复问题首次出现即升级。
