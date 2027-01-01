@@ -15,6 +15,13 @@ recovery-en and recovery-zh-Hans. Multiple sources and SDK artifacts, deltas
 (role "delta") and enabled downloads (role "component:<task>") are supported.
 The roles describe the local inventory, never a new feed or official plugin ID.
 
+--support is the original private snapshot, schema=1, revision, enabled,
+pptx (included or deferred), registry (the captured community directory),
+bundled={id: {version, sha256}}, official={role: {id, version, sha256, url}},
+community={id: {version, sha256, github_spec}}. discovery is null while off
+and {sha256, ids} for a separately retained discovery snapshot when enabled.
+Keep every committed package regardless of its presence in discovery.
+
 --captures contains only en/ and zh-Hans/. Each contains the actual files
 (including its own entry and recovery pages) plus capture.json with schema,
 revision, version, build, channel, legacy_notice, locale and files={filename:
@@ -33,16 +40,20 @@ import shutil
 import subprocess
 import sys
 from urllib.parse import urlsplit
+import zipfile
+import zlib
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 if __package__:
-    from . import next_install as install, publish_release as release
+    from . import community_plugins, next_install as install, publish_release as release
 else:
+    import community_plugins
     import next_install as install
     import publish_release as release
 
 import iris_tasks as tasks
 import legacy_snapshot
+import official_source
 from run_evidence import parse_evidence_json
 
 
@@ -179,8 +190,8 @@ def _inventory(delivery, receipt, identity):
     require(isinstance(delivery, dict) and delivery.keys() == identity.keys() | {
         "repository", "tag", "enabled", "files"}, "incomplete delivery inventory")
     expected = dict(identity, enabled=receipt["enabled"])
-    require(install.encode({k: delivery[k] for k in expected}) == install.encode(expected)
-            and "M0-6d" not in receipt["enabled"], "wrong revision, channel, build or activation scope")
+    require(install.encode({k: delivery[k] for k in expected}) == install.encode(expected),
+            "wrong revision, channel, build or activation scope")
     prefix = stable_origin(delivery["repository"], delivery["tag"], identity["version"])
     files = delivery["files"]
     require(isinstance(files, dict) and 0 < len(files) <= install.MAX_FILES, "missing delivery files")
@@ -219,6 +230,96 @@ def _inventory(delivery, receipt, identity):
     return files
 
 
+def _support(snapshot, delivery):
+    """Check the supported set before comparing discovery or reading any public files."""
+    require(isinstance(snapshot, dict) and snapshot.keys() == {
+        "schema", "revision", "enabled", "pptx", "registry", "discovery", "bundled", "official", "community"
+    } and type(snapshot["schema"]) is int and snapshot["schema"] == 1
+        and snapshot["revision"] == delivery["revision"] and snapshot["enabled"] == delivery["enabled"],
+        "support snapshot identity or scope mismatch")
+    enabled = set(delivery["enabled"])
+    require(snapshot["pptx"] == ("included" if "M3-2f" in enabled else "deferred"),
+            "support PPTX decision conflicts with delivery")
+    spec = official_source._inventory(official_source.ROOT)
+    shipped = official_source._artifacts(official_source.ROOT / official_source.PLUGINS, spec, embedded=True)
+    bundled = {p["id"]: dict(version=p["version"], sha256=p["sha256"])
+               for p in _json(shipped["index.json"])["packages"]}
+    require(snapshot["bundled"] == bundled, "support bundled version or digest mismatch")
+    official = snapshot["official"]
+    require(isinstance(official, dict) and official.keys() == OFFICIAL, "support official roles incomplete")
+    ids = set(bundled)
+    for item in delivery["files"].values():
+        if item["role"] not in OFFICIAL:
+            continue
+        package = official[item["role"]]
+        require(isinstance(package, dict) and package.keys() == {"id", "version", "url", "sha256"}
+                and package["sha256"] == item["sha256"] and package["url"] == item["url"]
+                and isinstance(package["version"], str)
+                and re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", package["version"]),
+                "support official package source, version or digest mismatch")
+        community_plugins.validate_plugin_id(package["id"], allow_official=True)
+        pid = package["id"].lower()
+        require(pid not in ids, "support duplicate package identity")
+        ids.add(pid)
+
+    _, frozen = legacy_snapshot.inputs()
+    registry = community_plugins.committed_directory(install._small(community_plugins.BASELINE), frozen)
+    entries = community_plugins.verified_entries(registry, snapshot["registry"])
+    community = snapshot["community"]
+    require(isinstance(community, dict) and community.keys() == {entry["id"] for entry in entries},
+            "support commitments differ from the complete community directory")
+    for entry in entries:
+        pid, repository = community_plugins.source(entry)
+        package = community[pid]
+        require(pid.lower() not in ids and isinstance(package, dict)
+                and package.keys() == {"version", "sha256", "github_spec"}
+                and package["github_spec"] == repository and tasks.digest(package["sha256"])
+                and isinstance(package["version"], str), "support community identity mismatch")
+        if entry.get("min_iris_version") is not None:
+            require(release.version_key(entry["min_iris_version"]) <= release.version_key(delivery["version"]),
+                    "support community package needs a newer host")
+        prior = frozen["community"].get(pid)
+        if prior and prior["tag"] == "v" + package["version"]:
+            # Includes two immutable historical theme versions outside the Next numbering series.
+            require(package["sha256"] == prior["sha256"], "support historical archive differs")
+        else:
+            version = release.version_key(package["version"])
+            require(version[:2] == (0, 0) and (not prior or not prior["tag"].startswith("v0.0.")
+                                               or version > release.version_key(prior["tag"][1:])),
+                    "support community release version mismatch")
+
+    discovery = snapshot["discovery"]
+    comparison = None
+    if "M3-3d" in enabled:
+        require(isinstance(discovery, dict) and discovery.keys() == {"sha256", "ids"}
+                and tasks.digest(discovery["sha256"]) and isinstance(discovery["ids"], list),
+                "support discovery snapshot missing")
+        found = set()
+        for pid in discovery["ids"]:
+            community_plugins.validate_plugin_id(pid)
+            require(pid.lower() not in found, "support duplicate discovery identity")
+            found.add(pid.lower())
+        comparison = dict(found=len(found), supported_not_found=sum(pid.lower() not in found for pid in community))
+    else:
+        require(discovery is None, "support discovery enabled without approval")
+    return dict(bundled=len(bundled), official=len(official), community=len(community), discovery=comparison)
+
+
+def _official_package(path, size, expected, version):
+    """Read only the bounded manifest after checking the reviewed outer bytes."""
+    try:
+        with install._open(path, size) as stream, zipfile.ZipFile(stream) as archive:
+            require(archive.namelist().count("plugin.json") == 1
+                    and archive.getinfo("plugin.json").file_size <= 512 << 10, "missing official manifest")
+            plugin = _json(archive.read("plugin.json"))
+        require(plugin["id"] == expected["id"] and plugin["version"] == expected["version"]
+                and ("min_iris_version" not in plugin
+                     or release.version_key(plugin["min_iris_version"]) <= release.version_key(version)),
+                "official package identity or host requirement mismatch")
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as error:
+        raise Mismatch("invalid official package manifest or host requirement") from error
+
+
 def _snapshot(root, names, records):
     """Bound directory enumeration and reject links, aliases, hidden extras and non-files."""
     files = {}
@@ -231,7 +332,7 @@ def _snapshot(root, names, records):
     return files
 
 
-def _compare(folder, locale, identity, delivery, keys, openssl):
+def _compare(folder, locale, identity, delivery, official, keys, openssl):
     records = delivery["files"]
     files = {name: row for name, row in records.items()
              if row["role"] not in PAGES or row["role"].endswith("-" + locale)}
@@ -248,6 +349,8 @@ def _compare(folder, locale, identity, delivery, keys, openssl):
             raise Mismatch(f"changed or unreadable {locale} file for {row['role']}") from error
         if sink is not None:
             signed[row["role"]] = sink.getvalue()
+        if row["role"] in official:
+            _official_package(folder / name, row["size"], official[row["role"]], identity["version"])
     # The signed bytes are pinned to the reviewed artifact. The host owns feed decoding.
     require(release.sign.verify_manifest_signature(signed["manifest"], signed["signature"], keys, openssl),
             "Next manifest signature mismatch")
@@ -279,7 +382,12 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     identity = dict(schema=1, revision=revision, version=version, build=build, channel="stable", legacy_notice=False)
     inventory = _json(_pinned(artifact, approved["artifact_sha256"]))
     files = _inventory(inventory.get("redelivery"), approved, identity)
-    _pinned(support, approved["support_sha256"])
+    raw = _pinned(support, approved["support_sha256"])
+    try:
+        supported = _json(raw)
+        scope = _support(supported, inventory["redelivery"])
+    except (ValueError, TypeError, KeyError, RecursionError) as error:
+        raise Mismatch("support scope is invalid or inconsistent with delivery") from error
     keys = release.sign.parse_public_keys(_pinned(next_keys, next_keys_sha256).decode("utf-8"))
     legacy = release.sign.parse_public_keys(install._small(release.sign.DEFAULT_PUBLIC_KEYS).decode("utf-8"))
     require(legacy and 0 < len(keys) <= 32 and len(set(keys)) == len(keys) and not set(keys).intersection(legacy),
@@ -288,7 +396,8 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
     observed = {}
     for locale in LANGUAGES:
-        observed[locale] = _compare(root / locale, locale, identity, inventory["redelivery"], keys, openssl)
+        observed[locale] = _compare(root / locale, locale, identity, inventory["redelivery"],
+                                    supported["official"], keys, openssl)
     require(all(p.name in LANGUAGES for p in root.iterdir()), "unexpected capture directories")
     for locale, (before, _) in observed.items():
         require(_snapshot(root / locale, before.keys(), files) == before, "capture changed during comparison")
@@ -297,7 +406,7 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     return dict(mode="offline-comparison", revision=revision, version=version, build=build, channel="stable",
                 receipt_sha256=receipt_sha256, packages=len(tasks.RELEASE_FILES),
                 inventory_sha256=approved["artifact_sha256"], support_sha256=approved["support_sha256"],
-                next_keys_sha256=next_keys_sha256,
+                next_keys_sha256=next_keys_sha256, support=scope,
                 files_per_locale={k: len(v[0]) - 1 for k, v in observed.items()},
                 capture_sha256={k: v[1] for k, v in observed.items()},
                 release_eligible=False, public_fetch_verified=False, manual_review_required=True,

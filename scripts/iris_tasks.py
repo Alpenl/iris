@@ -459,6 +459,9 @@ def check_receipt(key, row, record):
 
 def check_enabled_coupling(enabled, key):
     selected = set(enabled)
+    require("M0-6d" not in selected, f"ACCEPTANCE WebView investigation is evidence only: {key}")
+    require("M4-2f" not in selected or "M4-2e" in selected,
+            f"ACCEPTANCE attachments require the text feedback service: {key}")
     if selected & SYNC_COUPLED:
         missing = sorted(SYNC_DELIVERY - selected)
         require(not missing, f"ACCEPTANCE incomplete sync delivery: {key} needs {missing}")
@@ -500,7 +503,7 @@ def check_consistency(records, approved):
         enabled = set(record["enabled"])
         require(enabled <= approved.keys(), f"ACCEPTANCE unapproved enabled tasks: {k}")
         delivered = delivery_inputs(enabled)
-        require("M0-6d" not in enabled and delivered <= approved.keys(),
+        require(delivered <= approved.keys(),
                 f"ACCEPTANCE incomplete WebView delivery: {k}")
         check_enabled_coupling(enabled, k)
         for item in enabled:

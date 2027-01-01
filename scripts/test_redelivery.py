@@ -1,6 +1,7 @@
 """Synthetic handoffs only. No downloads, installations, release accounts or trusted keys."""
 import base64
 import contextlib
+from copy import deepcopy
 from hashlib import sha256
 import io
 import json
@@ -39,6 +40,35 @@ def archive(comment=b""):
         z.writestr(zipfile.ZipInfo("Iris Next/iris.exe"), b"identical test payload")
         z.comment = comment
     return result.getvalue()
+
+
+def plugin_archive(pid, version="0.0.1", minimum="0.0.68"):
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w") as archive:
+        manifest = dict(id=pid, version=version, min_iris_version=minimum)
+        archive.writestr(zipfile.ZipInfo("plugin.json"), encode(manifest))
+    return result.getvalue()
+
+
+def support_snapshot(revision, enabled, files):
+    """Locally pinned fixtures. No official IDs or author approvals are inferred."""
+    root = Path(__file__).resolve().parents[1]
+    registry = json.loads((root / "examples/registry.json").read_bytes())
+    frozen = json.loads((root / "scripts/fixtures/iris-legacy-release.json").read_bytes())
+    index = json.loads((root / "Resources/Plugins/index.json").read_bytes())
+    bundled = {row["id"]: dict(version=row["version"], sha256=row["sha256"])
+               for row in index["packages"]}
+    official = {row["role"]: dict(id="fixture." + row["role"], version="0.0.1",
+                                 sha256=row["sha256"], url=row["url"])
+                for row in files.values() if row["role"].startswith("official-")}
+    community = {}
+    for entry in registry["entries"]:
+        pin = frozen["community"][entry["id"]]
+        community[entry["id"]] = dict(version=pin["tag"][1:], sha256=pin["sha256"],
+                                      github_spec=entry["github_spec"])
+    return dict(schema=1, revision=revision, enabled=list(enabled), registry=registry,
+                pptx="included" if "M3-2f" in enabled else "deferred", discovery=None,
+                bundled=bundled, official=official, community=community)
 
 
 class Redelivery(unittest.TestCase):
@@ -100,6 +130,9 @@ class Redelivery(unittest.TestCase):
             "recovery-en": "recovery-en.html", "recovery-zh-Hans": "recovery-zh.html",
         }
         self.bytes = {name: ("fixture " + role).encode() for role, name in labels.items()}
+        for role, name in labels.items():
+            if role.startswith("official-"):
+                self.bytes[name] = plugin_archive("fixture." + role)
         self.zip = self.packages["windows-x64-zip"]
         self.bytes[self.zip] = archive()
         self.feed = dict(schema=1, version=self.identity["version"], tag=self.tag,
@@ -128,7 +161,7 @@ class Redelivery(unittest.TestCase):
                 urls[name] = row["url"]
             self.snapshots[lang] = dict(self.identity, locale=lang, files=urls)
             (folder / "capture.json").write_bytes(encode(self.snapshots[lang]))
-        self.support = b"synthetic support snapshot"
+        self.support = encode(support_snapshot(self.revision, self.delivery["enabled"], self.files))
         (self.root / "support").write_bytes(self.support)
         (self.root / "keys").write_bytes(self.keys)
         self.receipt = dict(schema=1, task="M5-2b", base="5" * 40, revision=self.revision, dirty=False,
@@ -151,6 +184,12 @@ class Redelivery(unittest.TestCase):
         self.receipt["artifact_sha256"] = digest(raw)
         (self.root / "receipt").write_bytes(encode(self.receipt))
         self.pinned = self.args + ["--receipt-sha256", digest(encode(self.receipt))]
+
+    def pin_support(self, document):
+        self.support = document if isinstance(document, bytes) else encode(document)
+        (self.root / "support").write_bytes(self.support)
+        self.receipt["support_sha256"] = digest(self.support)
+        self.pin()
 
     def resign(self, feed):
         raw = feed if isinstance(feed, bytes) else encode(feed)
@@ -206,6 +245,7 @@ class Redelivery(unittest.TestCase):
             lang: digest((self.readback / lang / "capture.json").read_bytes()) for lang in self.snapshots})
         self.assertTrue(report["manual_review_required"])
         self.assertTrue(report["asset_fields_checked"])
+        self.assertEqual(report["support"], dict(bundled=2, official=4, community=6, discovery=None))
         self.assertFalse(any(report[k] for k in ("release_eligible", "public_fetch_verified", "history_audited",
                                                 "installation_verified", "feed_decoded")))
         self.assertNotIn("task", report)
@@ -397,6 +437,69 @@ class Redelivery(unittest.TestCase):
         self.resign(json.loads(self.manifest.decode().replace(self.tag, tag)))
         self.reject("tag")
 
+    def test_pinned_support_must_match_the_full_commitment_even_when_discovery_is_off(self):
+        original = json.loads(self.support)
+        for group in ("official", "community", "bundled"):
+            for key in original[group]:
+                broken = deepcopy(original)
+                del broken[group][key]
+                with self.subTest(omitted=key):
+                    self.pin_support(broken)
+                    self.reject("support")
+        for group, field, value in (
+            ("community", "github_spec", "somewhere/else"), ("community", "sha256", "a" * 64),
+            ("community", "version", "17.0.0"), ("official", "url", "https://example.invalid/another"),
+            ("official", "version", "0.1.0"), ("official", "sha256", "a" * 64),
+            ("bundled", "sha256", "a" * 64), ("bundled", "version", "0.0.1"),
+        ):
+            with self.subTest(group=group, field=field):
+                broken = deepcopy(original)
+                next(iter(broken[group].values()))[field] = value
+                self.pin_support(broken)
+                self.reject("support")
+        for changed in (b"opaque", dict(original, revision="e" * 40), dict(original, enabled=[]),
+                        dict(original, registry={"schema_version": 2, "entries": []}),
+                        dict(original, discovery={"sha256": "1" * 64, "ids": []}),
+                        dict(original, pptx="deferred"), dict(original, schema=True)):
+            with self.subTest(change=type(changed)):
+                self.pin_support(changed)
+                self.reject("support")
+
+    def test_discovery_is_separate_from_delivery_and_cannot_reduce_supported_packages(self):
+        self.receipt["enabled"] = self.delivery["enabled"] = ["M0-5b", "M0-5i", "M3-2f", "M3-3d"]
+        snapshot = support_snapshot(self.revision, self.delivery["enabled"], self.files)
+        self.pin_support(snapshot)
+        self.reject("support")
+        snapshot["discovery"] = {"sha256": "7" * 64, "ids": ["community.youtube", "new.discovery"]}
+        self.pin_support(snapshot)
+        rc, out, err = self.invoke()
+        self.assertEqual(rc, 0, err)
+        scope = json.loads(out)["support"]
+        self.assertEqual(scope["community"], 6)
+        self.assertEqual(scope["discovery"], {"found": 2, "supported_not_found": 5})
+        del snapshot["community"]["community.bilibili"]
+        self.pin_support(snapshot)
+        self.reject("support")
+
+    def test_repinning_another_official_archive_cannot_override_manifest_identity_or_host_floor(self):
+        name, role = "notes.irisplugin", "official-notes"
+        snapshot = json.loads(self.support)
+        for raw in (b"random", plugin_archive("fixture.another"),
+                    plugin_archive("fixture.official-notes", version="0.0.2"),
+                    plugin_archive("fixture.official-notes", minimum="0.0.69")):
+            for locale in self.snapshots:
+                (self.readback / locale / name).write_bytes(raw)
+            self.files[name].update(size=len(raw), sha256=digest(raw))
+            snapshot["official"][role]["sha256"] = digest(raw)
+            self.pin_support(snapshot)
+            self.reject("official")
+
+    def test_unapproved_attachment_or_investigation_cannot_be_switched_on_by_both_receipts(self):
+        for enabled in (["M0-6d", "M3-2f"], ["M3-2f", "M4-2f"]):
+            self.receipt["enabled"] = self.delivery["enabled"] = enabled
+            self.pin_support(support_snapshot(self.revision, enabled, self.files))
+            self.reject()
+
     def test_legacy_or_empty_keyring_and_missing_verifier_stop_comparison(self):
         with patch.object(tool.shutil, "which", return_value=None):
             self.reject("OpenSSL")
@@ -428,7 +531,7 @@ class Redelivery(unittest.TestCase):
         extra = b"a separate SDK artifact"
         self.files["author.zip"] = dict(role="sdk", url=self.site + "author.zip",
                                         size=len(extra), sha256=digest(extra))
-        self.pin()
+        self.pin_support(support_snapshot(self.revision, [], self.files))
         for lang, snapshot in self.snapshots.items():
             folder = self.readback / lang
             (folder / "slides.bin").unlink()
