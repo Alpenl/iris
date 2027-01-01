@@ -306,6 +306,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(matched, key);
+        let batch = library::verified_batch(path.clone(), stamp).unwrap();
+        assert_eq!(batch.items().len(), 1);
+        assert_eq!(batch.items()[0].path(), Some(path.as_path()));
         assert!(jump.checked(ticket, 4, None));
         jump.opening(5, stamp);
         jump.loading(6, current);
@@ -318,6 +321,12 @@ mod tests {
         fs::rename(&alternate, &path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
         assert!(crate::startup::recheck_media(&path));
+        assert!(!source.matches(&path));
+        assert!(library::verified_batch(path.clone(), stamp).is_none());
+        fs::rename(&path, &alternate).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("未经选择.mp4"), b"take C").unwrap();
+        assert!(library::verified_batch(path.clone(), stamp).is_none());
         assert!(!source.matches(&path));
         jump.failed(current);
         assert!(jump.source(current).is_none());

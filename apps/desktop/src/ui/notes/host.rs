@@ -1,7 +1,7 @@
 //! The player's side of notes: panel seating, jumping, and capturing media pieces.
 use super::{Insert, Kind, Media, NotesView, Place, Spot};
 use crate::{
-    startup::{Mode, Selection},
+    startup::Mode,
     ui::{Desktop, kit::Appearance, tools::Tab},
 };
 use gpui::{Context, Entity, Subscription, Task, Window};
@@ -438,20 +438,25 @@ impl Desktop {
             .notes
             .jump
             .start(place, spot, paused, rev, self.command_owner());
-        let check = path.clone();
         let work = cx.background_executor().spawn(async move {
-            if !check.is_file() {
+            if !path.is_file() {
                 return Err(MISSING);
             }
-            match crate::library::resolve_file(&client, check, token).await {
-                Ok(Some((_, matched, stamp))) if matched == key => Ok(stamp),
+            match crate::library::resolve_file(&client, path.clone(), token).await {
+                // The note selected one regular file. Never send the path
+                // back through the picker, which can also expand a folder.
+                Ok(Some((_, matched, stamp))) if matched == key => {
+                    crate::library::verified_batch(path, stamp)
+                        .map(|batch| (batch, stamp))
+                        .ok_or(CHANGED)
+                }
                 _ => Err(CHANGED),
             }
         });
         cx.spawn_in(window, async move |view, cx| {
             let found = work.await;
             _ = view.update_in(cx, |v, window, cx| {
-                if v.note_owner() != Some(owner) {
+                if v.note_owner() != Some(owner) || v.player.phase() == Phase::Closed {
                     return v.notes.jump.cancel();
                 }
                 if !v
@@ -466,9 +471,9 @@ impl Desktop {
                     return v.tell_notes(BLOCKED.0, BLOCKED.1, cx);
                 }
                 match found {
-                    Ok(stamp) => {
-                        v.prepare_inputs(Selection::Paths(vec![path]), window, cx);
-                        v.notes.jump.opening(v.inputs.slide_revision(), stamp);
+                    Ok((batch, stamp)) => {
+                        v.notes.jump.opening(v.inputs.request(), stamp);
+                        v.accept_inputs(batch, window, cx);
                     }
                     Err((zh, en)) => {
                         v.notes.jump.cancel();
