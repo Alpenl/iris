@@ -250,15 +250,14 @@ mod tests {
 
     #[test]
     fn tiled_orientation_matches_reference_for_all_orientations_and_channels() {
-        let stop = CancelToken::new();
-        let (w, h) = (73usize, 51usize);
+        let (stop, w, h) = (CancelToken::new(), 73usize, 51usize);
         for ch in 1..=4usize {
             let raw: Vec<u8> = (0..w * h * ch)
                 .map(|i| ((i * 41 + 7) & 0xFF) as u8)
                 .collect();
             for orient in 1..=8u8 {
                 let (ew, eh) = if orient >= 5 { (h, w) } else { (w, h) };
-                let mut expected = vec![0u8; w * h * 4];
+                let mut exp = vec![0u8; w * h * 4];
                 for y in 0..h {
                     for x in 0..w {
                         let (dx, dy) = match orient {
@@ -278,8 +277,7 @@ mod tests {
                             [r, g, b, a] => [b, g, r, a],
                             _ => unreachable!(),
                         };
-                        let i = (dy * ew + dx) * 4;
-                        expected[i..i + 4].copy_from_slice(&out);
+                        exp[(dy * ew + dx) * 4..][..4].copy_from_slice(&out);
                     }
                 }
                 for use_into in [false, true] {
@@ -304,8 +302,8 @@ mod tests {
                         panic!("expected Bgra")
                     };
                     assert_eq!(
-                        (width as usize, height as usize, bgra),
-                        (ew, eh, expected.clone())
+                        (width as usize, height as usize, bgra.as_slice()),
+                        (ew, eh, exp.as_slice())
                     );
                 }
             }

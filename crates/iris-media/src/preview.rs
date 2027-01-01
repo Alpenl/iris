@@ -233,8 +233,7 @@ pub fn resume_frame(
     still(&source, &format!("{:.3}", at.as_secs_f64()), size, stop)
 }
 
-/// The nearest keyframe is good enough and does not decode up to an exact
-/// position.
+/// The nearest keyframe is good enough and does not decode up to an exact position.
 fn still(
     source: &Grant,
     start: &str,
@@ -250,17 +249,19 @@ fn still(
             Err(_) => thread::park_timeout(Duration::from_millis(16)),
         }
     };
-    let shot = capture(source, start, false, size, || !stop.is_cancelled());
-    let shot = shot.ok_or(if stop.is_cancelled() {
-        Error::Closed
-    } else {
-        Error::Open
-    })?;
+    let (_, width, height, bgra) = capture(source, start, false, size, || !stop.is_cancelled())
+        .ok_or_else(|| {
+            if stop.is_cancelled() {
+                Error::Closed
+            } else {
+                Error::Open
+            }
+        })?;
     Ok(thumbnail::Thumbnail {
         revision: source.stamp,
-        width: shot.width,
-        height: shot.height,
-        bgra: shot.bgra,
+        width,
+        height,
+        bgra,
     })
 }
 
@@ -291,7 +292,7 @@ fn decode(
     target: Duration,
     live: impl Fn() -> bool,
 ) -> Option<Thumbnail> {
-    let shot = capture(
+    let (at, width, height, bgra) = capture(
         source,
         &format!("{:.6}", target.as_secs_f64()),
         true,
@@ -300,18 +301,11 @@ fn decode(
     )?;
     Some(Thumbnail {
         load,
-        at: shot.at,
-        width: shot.width,
-        height: shot.height,
-        bgra: shot.bgra,
+        at,
+        width,
+        height,
+        bgra,
     })
-}
-
-struct Shot {
-    at: Duration,
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
 }
 
 fn capture(
@@ -320,7 +314,7 @@ fn capture(
     exact: bool,
     size: (u32, u32),
     live: impl Fn() -> bool,
-) -> Option<Shot> {
+) -> Option<(Duration, u32, u32, Vec<u8>)> {
     let until = Instant::now() + LIMIT;
     let ready = || live() && Instant::now() < until;
     if !ready() || !source.valid() {
@@ -333,9 +327,7 @@ fn capture(
         return None;
     }
     renderer.load(&client, source.path.to_str()?).ok()?;
-    let mut loaded = false;
-    let mut restarted = false;
-    let mut picture = None;
+    let (mut loaded, mut restarted, mut picture) = (false, false, None);
     while ready() {
         while let Some(event) = client.wait_event(0.) {
             if !ready() {
@@ -344,10 +336,7 @@ fn capture(
             match event {
                 Event::FileLoaded => loaded = true,
                 Event::PlaybackRestart if loaded => restarted = true,
-                Event::Seek => {
-                    picture = None;
-                    restarted = false;
-                }
+                Event::Seek => (picture, restarted) = (None, false),
                 Event::CommandReply { error, .. } if error < 0 => return None,
                 Event::EndFile { .. } | Event::Shutdown | Event::QueueOverflow => return None,
                 _ => {}
@@ -363,19 +352,12 @@ fn capture(
                 bgra,
             }) = picture.take()
         {
-            // The independent client has no audio and remains paused, so its
-            // clock describes this frame even when video-pts is unavailable.
             let seconds = client
                 .get_property_f64("video-pts")
                 .or_else(|_| client.get_property_f64("time-pos"))
                 .ok()?;
             let at = Duration::try_from_secs_f64(seconds).ok()?;
-            return (ready() && source.valid()).then_some(Shot {
-                at,
-                width,
-                height,
-                bgra,
-            });
+            return (ready() && source.valid()).then_some((at, width, height, bgra));
         }
         thread::park_timeout(Duration::from_millis(12));
     }

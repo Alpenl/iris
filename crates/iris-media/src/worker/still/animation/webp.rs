@@ -43,13 +43,21 @@ pub(in crate::worker::still) fn validate_still(
     canvas: (u32, u32),
 ) -> Result<(), Error> {
     let mut rest = riff_chunks(data)?;
-    let mut seen_image = false;
+    let (mut seen_alph, mut seen_image) = (false, false);
     while !rest.is_empty() {
         let (kind, body) = chunk(&mut rest)?;
-        if matches!(kind, b"VP8 " | b"VP8L") {
+        if kind == b"ALPH" {
+            if seen_alph || seen_image {
+                return Err(Error::Open);
+            }
+            seen_alph = true;
+        } else if matches!(kind, b"VP8 " | b"VP8L") {
+            if seen_image || (seen_alph && kind != b"VP8 ") {
+                return Err(Error::Open);
+            }
             let size = frame_dimensions(kind, body)?;
             super::super::pixel_count(size)?;
-            if size != canvas || seen_image {
+            if size != canvas {
                 return Err(Error::Open);
             }
             seen_image = true;
@@ -58,7 +66,11 @@ pub(in crate::worker::still) fn validate_still(
     seen_image.then_some(()).ok_or(Error::Open)
 }
 
-pub(super) fn validate(data: &[u8], canvas: (u32, u32), stop: &CancelToken) -> Result<u32, Error> {
+pub(in crate::worker::still) fn validate(
+    data: &[u8],
+    canvas: (u32, u32),
+    stop: &CancelToken,
+) -> Result<u32, Error> {
     let mut rest = riff_chunks(data)?;
     let mut count = 0;
     while !rest.is_empty() {
@@ -80,6 +92,9 @@ pub(super) fn validate(data: &[u8], canvas: (u32, u32), stop: &CancelToken) -> R
         let mut image = chunk(&mut payload)?;
         if image.0 == b"ALPH" {
             image = chunk(&mut payload)?;
+            if image.0 != b"VP8 " {
+                return Err(Error::Open);
+            }
         }
         let actual = frame_dimensions(image.0, image.1)?;
         dimensions(actual)?;

@@ -1050,14 +1050,13 @@ mod tests {
     #[test]
     fn loading_a_file_is_not_a_video_frame() {
         let client = Arc::new(open(0.into()).unwrap());
-        let mut renderer =
-            Renderer::new(RenderHandle::new(client), crate::VideoOutput::Software).unwrap();
+        let handle = RenderHandle::new(client);
+        let mut renderer = Renderer::new(handle, crate::VideoOutput::Software).unwrap();
         assert!(
             renderer
                 .present(Some((320, 180)), true, Instant::now())
                 .unwrap()
-                .is_none(),
-            "a resize without a decoded frame is not a successful open"
+                .is_none()
         );
         let mut input = Observed {
             loaded: true,
@@ -1065,11 +1064,9 @@ mod tests {
             height: 180,
             ..Observed::default()
         };
-        assert!(!input.ready());
-        assert!(!input.can_step_frames());
+        assert!(!input.ready() && !input.can_step_frames());
         input.has_frame = true;
-        assert!(input.ready());
-        assert!(input.can_step_frames());
+        assert!(input.ready() && input.can_step_frames());
         input.property("current-tracks/video/image", Value::Flag(true));
         assert!(!input.can_step_frames(), "cover art is not timed video");
     }
@@ -1081,24 +1078,28 @@ mod tests {
         let mut transform = Transform::default();
         transform.apply(VideoAction::RotateClockwise);
         let video = transform.layout(3, 2, 0);
-        let update = |frame, video, time| {
+        let upd = |frame, video, sec| {
+            let state = State {
+                position: Duration::from_secs(sec),
+                ..State::default()
+            };
             Ok(Update {
-                state: State {
-                    position: Duration::from_secs(time),
-                    ..State::default()
-                },
+                state,
                 frame,
                 video,
                 ..Update::empty(id)
             })
         };
-        let frame = Frame::Bgra {
-            width: 2,
-            height: 3,
-            bgra: vec![0; 24],
-        };
-        shared.publish(update(Some(frame), video, 1));
-        shared.publish(update(None, None, 2));
+        shared.publish(upd(
+            Some(Frame::Bgra {
+                width: 2,
+                height: 3,
+                bgra: vec![0; 24],
+            }),
+            video,
+            1,
+        ));
+        shared.publish(upd(None, None, 2));
         let merged = shared.latest.lock().unwrap().take().unwrap().unwrap();
         assert!(merged.frame.is_some());
         assert_eq!(
@@ -1111,23 +1112,23 @@ mod tests {
     fn a_real_output_observation_keeps_reselection_live_without_a_clock_tick() {
         let mut session = iris_core::Session::default();
         let id = session.begin().unwrap();
-        let mut current = Observed {
+        let mut cur = Observed {
             loaded: true,
             no_video: true,
             aid: Some(1),
             audio_samples: true,
             ..Observed::default()
         };
-        let (mut output, now) = (audio_output::AudioOutput::default(), Instant::now());
-        let feed = |c: &mut Observed, out: &mut audio_output::AudioOutput, k: &str, v: Value| {
+        let (mut out, now) = (audio_output::AudioOutput::default(), Instant::now());
+        let feed = |c: &mut Observed, o: &mut audio_output::AudioOutput, k: &str, v: Value| {
             let ev = Event::PropertyChange {
                 id: 12,
                 name: k.into(),
                 value: v,
             };
-            out.observe(&ev, now);
+            o.observe(&ev, now);
             c.event(ev).unwrap();
-            c.refresh_output(out.snapshot());
+            c.refresh_output(o.snapshot());
         };
         for (k, v) in [
             ("audio-device", Value::Str("auto".into())),
@@ -1136,40 +1137,33 @@ mod tests {
             ("audio-out-params/format", Value::Str("float".into())),
             ("current-ao", Value::Str("null".into())),
         ] {
-            feed(&mut current, &mut output, k, v);
+            feed(&mut cur, &mut out, k, v);
         }
-        assert!(!current.had_output && current.state.output_menu.is_none());
+        assert!(!cur.had_output && cur.state.output_menu.is_none());
         let mut since = Some(now);
-        feed(&mut current, &mut output, "current-ao", Value::None);
-        let expired = current.check_wait(true, &mut since, now + Duration::from_secs(16));
-        assert_eq!(expired, Err(Error::Audio));
+        feed(&mut cur, &mut out, "current-ao", Value::None);
+        assert_eq!(
+            cur.check_wait(true, &mut since, now + Duration::from_secs(16)),
+            Err(Error::Audio)
+        );
 
         feed(
-            &mut current,
-            &mut output,
+            &mut cur,
+            &mut out,
             "current-ao",
             Value::Str("wasapi".into()),
         );
-        let (mut finished, before) = (Vec::new(), (true, current.state));
-        let first = current
-            .update(id, before, None, None, &mut finished)
-            .unwrap();
+        let (mut done, before) = (Vec::new(), (true, cur.state));
+        let first = cur.update(id, before, None, None, &mut done).unwrap();
         assert_eq!(first.output.status, OutputStatus::Ready);
         assert!(session.observe(id, first.state));
-        assert!(
-            current
-                .update(id, before, None, None, &mut finished)
-                .is_none()
-        );
-        feed(&mut current, &mut output, "current-ao", Value::None);
-        assert!(!current.ready() && current.can_publish());
-        current
-            .check_wait(true, &mut since, now + Duration::from_secs(32))
+        assert!(cur.update(id, before, None, None, &mut done).is_none());
+        feed(&mut cur, &mut out, "current-ao", Value::None);
+        assert!(!cur.ready() && cur.can_publish());
+        cur.check_wait(true, &mut since, now + Duration::from_secs(32))
             .unwrap();
         assert!(since.is_none());
-        let lost = current
-            .update(id, before, None, None, &mut finished)
-            .unwrap();
+        let lost = cur.update(id, before, None, None, &mut done).unwrap();
         assert!(lost.output.status == OutputStatus::Reselect && lost.output.actual.is_none());
         assert!(session.observe(id, lost.state));
         let req = iris_core::audio_output::OutputRequest {
@@ -1184,7 +1178,7 @@ mod tests {
     fn audio_outage_defers_all_receipts_until_the_next_usable_observation() {
         let mut session = iris_core::Session::default();
         let id = session.begin().unwrap();
-        let mut current = Observed {
+        let mut cur = Observed {
             loaded: true,
             no_video: true,
             aid: Some(1),
@@ -1192,34 +1186,19 @@ mod tests {
             audio_output: true,
             ..Observed::default()
         };
-        assert!(session.observe(id, current.state));
+        assert!(session.observe(id, cur.state));
         let muted = session.command(Action::Mute(true)).unwrap();
         let speed = session.command(Action::SpeedPercent(125)).unwrap();
-        let before = (true, current.state);
-        current.property("current-ao", Value::None);
-        let mut finished = vec![Receipt::Rejected(muted)];
-        assert!(
-            current
-                .update(id, before, None, None, &mut finished)
-                .is_none()
-        );
-        finished.push(Receipt::Rejected(speed));
-        assert!(
-            current
-                .update(id, before, None, None, &mut finished)
-                .is_none()
-        );
-        current.property("current-ao", Value::Str("null".into()));
-        let update = current
-            .update(id, before, None, None, &mut finished)
-            .unwrap();
+        let before = (true, cur.state);
+        cur.property("current-ao", Value::None);
+        let mut done = vec![Receipt::Rejected(muted)];
+        assert!(cur.update(id, before, None, None, &mut done).is_none());
+        done.push(Receipt::Rejected(speed));
+        assert!(cur.update(id, before, None, None, &mut done).is_none());
+        cur.property("current-ao", Value::Str("null".into()));
+        let update = cur.update(id, before, None, None, &mut done).unwrap();
         assert_eq!(update.receipts, [muted, speed].map(Receipt::Rejected));
-        assert!(finished.is_empty());
-        assert!(
-            current
-                .update(id, before, None, None, &mut finished)
-                .is_none()
-        );
+        assert!(done.is_empty() && cur.update(id, before, None, None, &mut done).is_none());
     }
 
     #[test]
@@ -1234,14 +1213,12 @@ mod tests {
         input.property("current-tracks/video/image", Value::Flag(false));
         input.property("current-tracks/video/albumart", Value::Flag(true));
         input.has_frame = true;
-        assert!(!input.can_step_frames());
-        assert!(input.layout().is_none());
+        assert!(!input.can_step_frames() && input.layout().is_none());
         input.property("current-tracks/video/image", Value::Flag(true));
         input.property("current-tracks/video/albumart", Value::Flag(false));
         assert!(input.layout().is_none());
         input.property("current-tracks/video/image", Value::Flag(false));
-        assert!(input.layout().is_some());
-        assert!(input.can_step_frames());
+        assert!(input.layout().is_some() && input.can_step_frames());
         input.property("video-out-params/rotate", Value::Int(90));
         assert_eq!(input.render_size((1280, 720), true), Some((720, 405)));
         assert_eq!(input.render_size((3840, 2160), false), Some((1080, 1920)));
@@ -1276,9 +1253,7 @@ mod tests {
         input.state.position = Duration::from_secs(5);
         let clock = input.state;
         input.transform.apply(VideoAction::RotateClockwise);
-        let mut finished = vec![Receipt::Rejected(speed)];
-        // Deliberately short storage exercises the same non-destructive
-        // rejection as a failed allocation without exhausting real memory.
+        let mut done = vec![Receipt::Rejected(speed)];
         let mut frame = Frame::Bgra {
             width: 3,
             height: 2,
@@ -1286,14 +1261,12 @@ mod tests {
         };
         assert!(
             !input
-                .prepare_video(&mut frame, &mut finished)
+                .prepare_video(&mut frame, &mut done)
                 .unwrap()
                 .adjusted()
         );
-        assert_eq!(finished, [speed, rotate, second].map(Receipt::Rejected));
-        assert_eq!(input.state, clock);
-        assert!(input.ready());
-        assert!(!input.layout().unwrap().adjusted());
+        assert_eq!(done, [speed, rotate, second].map(Receipt::Rejected));
+        assert!(input.state == clock && input.ready() && !input.layout().unwrap().adjusted());
     }
 
     #[test]
@@ -1303,8 +1276,7 @@ mod tests {
             ..Observed::default()
         };
         assert_eq!(input.size((1280, 720)), None);
-        input.width = i64::MAX;
-        input.height = i64::MAX;
+        (input.width, input.height) = (i64::MAX, i64::MAX);
         assert_eq!(input.size((1280, 720)), Some((720, 720)));
         input.height = 1;
         assert_eq!(input.size((1280, 720)), Some((1280, 1)));
@@ -1315,36 +1287,34 @@ mod tests {
 
     #[test]
     fn audio_only_requires_decoded_samples_and_an_output() {
-        let mut observed = Observed::default();
-        observed.event(Event::FileLoaded).unwrap();
-        observed.property("vid", Value::Str("no".into()));
-        observed.property("aid", Value::Str("1".into()));
-        assert!(!observed.ready());
-        observed.property("current-ao", Value::Str("null".into()));
-        assert!(!observed.ready());
-        observed.property("audio-params/samplerate", Value::Int(16000));
-        assert!(observed.ready());
+        let mut obs = Observed::default();
+        obs.event(Event::FileLoaded).unwrap();
+        obs.property("vid", Value::Str("no".into()));
+        obs.property("aid", Value::Str("1".into()));
+        assert!(!obs.ready());
+        obs.property("current-ao", Value::Str("null".into()));
+        assert!(!obs.ready());
+        obs.property("audio-params/samplerate", Value::Int(16000));
+        assert!(obs.ready());
         let now = Instant::now();
-        let mut since = Some(now);
-        let later = now + Duration::from_secs(60);
-        observed.check_wait(true, &mut since, later).unwrap();
+        let (mut since, later) = (Some(now), now + Duration::from_secs(60));
+        obs.check_wait(true, &mut since, later).unwrap();
         assert!(since.is_none());
-        observed.property("current-ao", Value::None);
-        assert!(!observed.ready());
-        observed.check_wait(false, &mut since, later).unwrap();
+        obs.property("current-ao", Value::None);
+        assert!(!obs.ready());
+        obs.check_wait(false, &mut since, later).unwrap();
         assert_eq!(
-            observed.check_wait(false, &mut since, later + Duration::from_secs(15)),
+            obs.check_wait(false, &mut since, later + Duration::from_secs(15)),
             Err(Error::Audio)
         );
-        observed.property("vid", Value::Str("1".into()));
-        observed.has_frame = true;
-        assert!(observed.ready(), "a silent video needs no audio device");
+        obs.property("vid", Value::Str("1".into()));
+        obs.has_frame = true;
+        assert!(obs.ready(), "a silent video needs no audio device");
     }
 
     #[test]
     fn dropped_frame_and_audio_active_stats_track_real_properties() {
-        let mut session = iris_core::Session::default();
-        let id = session.begin().unwrap();
+        let id = iris_core::Session::default().begin().unwrap();
         let mut obs = Observed {
             loaded: true,
             has_frame: true,
@@ -1353,36 +1323,51 @@ mod tests {
         assert_eq!(obs.stats(), PlaybackStats::default());
         obs.property("frame-drop-count", Value::Int(-3));
         obs.property("decoder-frame-drop-count", Value::Int(-1));
-        assert!(obs.stats().vo_dropped_frames.is_none());
-        assert!(obs.stats().decoder_dropped_frames.is_none());
+        assert!(
+            obs.stats().vo_dropped_frames.is_none() && obs.stats().decoder_dropped_frames.is_none()
+        );
         obs.property("frame-drop-count", Value::Int(2));
         obs.property("decoder-frame-drop-count", Value::Int(5));
-        assert_eq!(obs.stats().vo_dropped_frames, Some(2));
-        assert_eq!(obs.stats().decoder_dropped_frames, Some(5));
+        assert_eq!(
+            (
+                obs.stats().vo_dropped_frames,
+                obs.stats().decoder_dropped_frames
+            ),
+            (Some(2), Some(5))
+        );
         assert!(!obs.stats().audio_active);
         obs.property("aid", Value::Str("1".into()));
         obs.property("current-ao", Value::Str("coreaudio".into()));
         assert!(!obs.stats().audio_active);
         obs.property("audio-params/samplerate", Value::Int(48_000));
         assert!(obs.stats().audio_active);
-        let (mut finished, before) = (Vec::new(), (true, obs.state));
-        let update = obs.update(id, before, None, None, &mut finished).unwrap();
+        let (mut done, before) = (Vec::new(), (true, obs.state));
+        let u = obs.update(id, before, None, None, &mut done).unwrap();
         assert_eq!(
-            update.stats,
+            u.stats,
             PlaybackStats {
                 vo_dropped_frames: Some(2),
                 decoder_dropped_frames: Some(5),
                 audio_active: true,
-                av_sync_ms: None,
+                av_sync_ms: None
             }
         );
-        assert!(obs.update(id, before, None, None, &mut finished).is_none());
+        assert!(obs.update(id, before, None, None, &mut done).is_none());
         obs.property("frame-drop-count", Value::Int(3));
-        let next = obs.update(id, before, None, None, &mut finished).unwrap();
-        assert_eq!(next.stats.vo_dropped_frames, Some(3));
+        assert_eq!(
+            obs.update(id, before, None, None, &mut done)
+                .unwrap()
+                .stats
+                .vo_dropped_frames,
+            Some(3)
+        );
         obs.property("current-ao", Value::None);
-        let silent = obs.update(id, before, None, None, &mut finished).unwrap();
-        assert!(!silent.stats.audio_active);
+        assert!(
+            !obs.update(id, before, None, None, &mut done)
+                .unwrap()
+                .stats
+                .audio_active
+        );
         obs.property("speed", Value::Double(0.001));
         assert_eq!(obs.state.speed_percent, 1);
     }
@@ -1395,19 +1380,18 @@ mod tests {
         use iris_core::{Session, SubtitleAction, SubtitleSlot};
         use std::{fmt::Write as _, hint::black_box};
 
-        const CUES: usize = 50_000;
         fn ms_of(f: impl FnOnce()) -> f64 {
             let t = Instant::now();
             f();
             t.elapsed().as_secs_f64() * 1000.0
         }
         let (mut srt, mut lrc, mut ass) = (
-            String::with_capacity(CUES * 54),
-            String::with_capacity(CUES * 18),
+            String::new(),
+            String::new(),
             String::from("[Script Info]\n[Events]\n"),
         );
-        for i in 0..CUES {
-            let (s, e) = ((i as u64) * 1000, (i as u64) * 1000 + 900);
+        for i in 0..50_000_u64 {
+            let (s, e) = (i * 1000, i * 1000 + 900);
             let (sh, sm, ss, sms) = (s / 3_600_000, (s / 60_000) % 60, (s / 1000) % 60, s % 1000);
             let (eh, em, es, ems) = (e / 3_600_000, (e / 60_000) % 60, (e / 1000) % 60, e % 1000);
             let _ = writeln!(
@@ -1423,9 +1407,9 @@ mod tests {
                 ems / 10
             );
         }
-        let t0 = Instant::now();
-        let srt_track = SubtitleTrack::parse("srt", black_box(&srt)).unwrap();
-        let srt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut srt_track = None;
+        let srt_ms = ms_of(|| srt_track = SubtitleTrack::parse("srt", black_box(&srt)));
+        let srt_track = srt_track.unwrap();
         let lrc_ms = ms_of(|| {
             black_box(SubtitleTrack::parse("lrc", black_box(&lrc)).unwrap());
         });
@@ -1435,29 +1419,33 @@ mod tests {
         let ranges: Vec<_> = srt_track.subrip_cues().unwrap().map(|(r, _)| r).collect();
         let linear_500k_ms = 1000.0
             * ms_of(|| {
-                for tick in 0..500_i64 {
-                    let t = black_box(tick * 99_991 % 50_000_000);
-                    black_box(ranges.iter().rposition(|r| r.contains(&t)));
-                }
+                (0..500_i64).for_each(|k| {
+                    black_box(
+                        ranges
+                            .iter()
+                            .rposition(|r| r.contains(&black_box(k * 99_991 % 50_000_000))),
+                    );
+                })
             });
         let bsearch_500k_ms = ms_of(|| {
-            for tick in 0..500_000_i64 {
-                black_box(srt_track.visible_subrip_cue(black_box((tick * 99_991) % 50_000_000)));
-            }
+            (0..500_000_i64).for_each(|k| {
+                black_box(srt_track.visible_subrip_cue(black_box((k * 99_991) % 50_000_000)));
+            })
         });
         let lookup_500k_ms = ms_of(|| {
-            for tick in 0..500_000_i64 {
-                black_box(srt_track.visible_subrip_cue(black_box(tick * 16)));
-            }
+            (0..500_000_i64).for_each(|k| {
+                black_box(srt_track.visible_subrip_cue(black_box(k * 16)));
+            })
         });
 
-        let srt_32k = srt.match_indices("\n32001\n").next().unwrap().0 + 1;
-        let lrc_32k = lrc.match_indices("V32000\n").next().unwrap().0 - 10;
+        let (srt_32k, lrc_32k) = (
+            srt.find("\n32001\n").unwrap() + 1,
+            lrc.find("V32000\n").unwrap() - 10,
+        );
         let run_pump = |audio_only: bool, with_subs: bool| {
-            let mut session = Session::default();
-            let id = session.begin().unwrap();
-            assert!(session.observe(id, State::default()));
-            let input = subtitles::SubtitleInput::default();
+            let mut s = Session::default();
+            let (id, input) = (s.begin().unwrap(), subtitles::SubtitleInput::default());
+            assert!(s.observe(id, State::default()));
             let mut obs = Observed {
                 loaded: true,
                 no_video: audio_only,
@@ -1469,31 +1457,27 @@ mod tests {
                 ..Observed::default()
             };
             if with_subs {
-                for (slot, trk) in [
-                    (
-                        SubtitleSlot::Primary,
-                        SubtitleTrack::parse("srt", &srt[..srt_32k]).unwrap(),
-                    ),
-                    (
-                        SubtitleSlot::Secondary,
-                        SubtitleTrack::parse("lrc", &lrc[..lrc_32k]).unwrap(),
-                    ),
+                for (slot, ext, src) in [
+                    (SubtitleSlot::Primary, "srt", &srt[..srt_32k]),
+                    (SubtitleSlot::Secondary, "lrc", &lrc[..lrc_32k]),
                 ] {
-                    let cmd = session
+                    let cmd = s
                         .command(Action::Subtitle(SubtitleAction::Attach(slot)))
                         .unwrap();
-                    input.enqueue(cmd, trk, || Ok(())).unwrap();
+                    input
+                        .enqueue(cmd, SubtitleTrack::parse(ext, src).unwrap(), || Ok(()))
+                        .unwrap();
                     assert!(obs.subtitles.apply(cmd));
                 }
             }
-            let mut finished = Vec::new();
-            let t = Instant::now();
-            for tick in 0..100_000_u64 {
-                let before = (obs.can_publish(), obs.state);
-                obs.property("time-pos", Value::Double((tick as f64) * 0.016));
-                black_box(obs.update(id, before, None, None, &mut finished));
-            }
-            t.elapsed().as_secs_f64() * 1000.0
+            let mut done = Vec::new();
+            ms_of(|| {
+                (0..100_000_u64).for_each(|k| {
+                    let before = (obs.can_publish(), obs.state);
+                    obs.property("time-pos", Value::Double((k as f64) * 0.016));
+                    black_box(obs.update(id, before, None, None, &mut done));
+                })
+            })
         };
         let (pump_def_ms, pump_vid_ms, pump_aud_ms) = (
             run_pump(false, false),
@@ -1501,92 +1485,82 @@ mod tests {
             run_pump(true, true),
         );
 
-        let jpeg_16mb: Vec<u8> = (0..(16 * 1024 * 1024))
+        let jpeg_16mb: Vec<u8> = (0..(16 << 20))
             .map(|i| ((i * 73 + 19) % 251) as u8)
             .collect();
         let jpeg_old_ms = ms_of(|| {
-            for _ in 0..5 {
+            (0..5).for_each(|_| {
                 assert!(
                     !black_box(&jpeg_16mb)
                         .windows(4)
                         .any(|p| p == b"\xff\xd9\xff\xd8")
-                );
-            }
+                )
+            })
         });
         let jpeg_scan_ms = ms_of(|| {
-            for _ in 0..5 {
-                assert!(!still::has_second_jpeg_frame(black_box(&jpeg_16mb)));
-            }
+            (0..5).for_each(|_| assert!(!still::has_second_jpeg_frame(black_box(&jpeg_16mb))))
         });
 
-        let stop = CancelToken::new();
-        let bench_pixels = |w: u32, h: u32, n: usize| {
-            let raw: Vec<u8> = (0..(w as usize * h as usize * 4))
-                .map(|i| ((i * 31 + 17) & 0xFF) as u8)
-                .collect();
-            let mut px = still::Pixels {
-                size: (w, h),
-                reduced_from: None,
-                orientation: 1,
-                raw,
-            };
-            let alloc_ms = ms_of(|| {
-                for _ in 0..n {
-                    black_box(black_box(&px).frame(&stop).unwrap());
-                }
-            });
-            let hot_ms = ms_of(|| {
-                for _ in 0..n {
-                    let next = std::mem::replace(
-                        &mut px,
-                        still::Pixels {
-                            size: (w, h),
-                            reduced_from: None,
-                            orientation: 1,
-                            raw: Vec::new(),
-                        },
-                    );
-                    let Frame::Bgra { bgra, .. } = black_box(next).into_frame(&stop).unwrap()
-                    else {
-                        unreachable!()
-                    };
-                    px.raw = black_box(bgra);
-                }
-            });
-            (alloc_ms, hot_ms, px.raw)
+        let (w4k, h4k, stop) = (3840_u32, 2160_u32, CancelToken::new());
+        let raw_4k: Vec<u8> = (0..(w4k as usize * h4k as usize * 4))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let mut px = still::Pixels {
+            size: (w4k, h4k),
+            reduced_from: None,
+            orientation: 1,
+            raw: raw_4k,
         };
-        let (f1080_alloc_ms, f1080_hot_ms, _) = bench_pixels(1920, 1080, 50);
-        let (w4k, h4k) = (3840_u32, 2160_u32);
-        let (frame_alloc_ms, into_hot_ms, mut buf) = bench_pixels(w4k, h4k, 20);
+        let frame_alloc_ms = ms_of(|| {
+            (0..20).for_each(|_| {
+                black_box(black_box(&px).frame(&stop).unwrap());
+            })
+        });
+        let into_hot_ms = ms_of(|| {
+            (0..20).for_each(|_| {
+                let next = std::mem::replace(
+                    &mut px,
+                    still::Pixels {
+                        size: (w4k, h4k),
+                        reduced_from: None,
+                        orientation: 1,
+                        raw: Vec::new(),
+                    },
+                );
+                let Frame::Bgra { bgra, .. } = black_box(next).into_frame(&stop).unwrap() else {
+                    unreachable!()
+                };
+                px.raw = black_box(bgra);
+            })
+        });
+        let mut buf = px.raw;
         let resample_ms = ms_of(|| {
-            for _ in 0..10 {
+            (0..10).for_each(|_| {
                 black_box(
                     still::thumbnail::resample((w4k, h4k), black_box(&buf), (160, 90), || false)
                         .unwrap(),
                 );
-            }
+            })
         });
 
-        let mut vflip = Transform::default();
+        let (mut vflip, mut cw) = (Transform::default(), Transform::default());
         vflip.apply(VideoAction::FlipVertical);
+        cw.apply(VideoAction::RotateClockwise);
         let vflip_layout = vflip.layout(i64::from(w4k), i64::from(h4k), 0).unwrap();
         let vflip_ms = ms_of(|| {
-            for _ in 0..20 {
-                let (mut w, mut h) = (w4k, h4k);
-                assert!(vflip_layout.orient_bgra(&mut w, &mut h, black_box(&mut buf)));
-            }
+            (0..20).for_each(|_| {
+                assert!(vflip_layout.orient_bgra(&mut { w4k }, &mut { h4k }, black_box(&mut buf)))
+            })
         });
-        let mut cw = Transform::default();
-        cw.apply(VideoAction::RotateClockwise);
         let (mut rw, mut rh) = (w4k, h4k);
         let rot90_ms = ms_of(|| {
-            for _ in 0..10 {
+            (0..10).for_each(|_| {
                 assert!(
                     cw.layout(i64::from(rw), i64::from(rh), 0)
                         .unwrap()
                         .orient_bgra(&mut rw, &mut rh, black_box(&mut buf))
-                );
-            }
+                )
+            })
         });
 
         let (cw1080, ch1080) = (1920_u32, 1080_u32);
@@ -1601,8 +1575,8 @@ mod tests {
             .collect();
         let mut backup = Vec::new();
         let compose_ms = ms_of(|| {
-            for i in 0..30_u32 {
-                let patch = still::Patch {
+            (0..30_u32).for_each(|i| {
+                let p = still::Patch {
                     origin: (0, 0),
                     size: (cw1080, ch1080),
                     channels: 4,
@@ -1611,12 +1585,11 @@ mod tests {
                     over: i % 2 == 0,
                     dispose: png::DisposeOp::Previous,
                 };
-                black_box(patch.render(&mut canvas, &mut backup, &stop).unwrap());
-            }
+                black_box(p.render(&mut canvas, &mut backup, &stop).unwrap());
+            })
         });
-
         eprintln!(
-            "[BENCH iris-media] srt_50k={srt_ms:.3}ms | lrc_50k={lrc_ms:.3}ms | ass_50k={ass_ms:.3}ms | lookup_500k: linear={linear_500k_ms:.1}ms -> bsearch={bsearch_500k_ms:.3}ms -> cursor={lookup_500k_ms:.3}ms | pump_100k_def={pump_def_ms:.3}ms | pump_100k_video={pump_vid_ms:.3}ms | pump_100k_audio={pump_aud_ms:.3}ms | jpeg_16mb_x5_old={jpeg_old_ms:.3}ms -> jpeg_16mb_x5={jpeg_scan_ms:.3}ms | frame_1080p_x50={f1080_alloc_ms:.3}ms -> into_1080p_x50={f1080_hot_ms:.3}ms | frame_4k_x20={frame_alloc_ms:.3}ms -> into_4k_x20={into_hot_ms:.3}ms | resample_4k_x10={resample_ms:.3}ms | vflip_4k_x20={vflip_ms:.3}ms | rot90_4k_x10={rot90_ms:.3}ms | compose_1080p_x30={compose_ms:.3}ms"
+            "[BENCH iris-media] srt_50k={srt_ms:.3}ms | lrc_50k={lrc_ms:.3}ms | ass_50k={ass_ms:.3}ms | lookup_500k: linear={linear_500k_ms:.1}ms -> bsearch={bsearch_500k_ms:.3}ms -> cursor={lookup_500k_ms:.3}ms | pump_100k_def={pump_def_ms:.3}ms | pump_100k_video={pump_vid_ms:.3}ms | pump_100k_audio={pump_aud_ms:.3}ms | jpeg_16mb_x5_old={jpeg_old_ms:.3}ms -> jpeg_16mb_x5={jpeg_scan_ms:.3}ms | frame_4k_x20={frame_alloc_ms:.3}ms -> into_4k_x20={into_hot_ms:.3}ms | resample_4k_x10={resample_ms:.3}ms | vflip_4k_x20={vflip_ms:.3}ms | rot90_4k_x10={rot90_ms:.3}ms | compose_1080p_x30={compose_ms:.3}ms"
         );
     }
 }

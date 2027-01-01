@@ -10,14 +10,30 @@ fn timed_lyrics_keep_offsets_translations_and_real_interludes() {
     let lrc = "[ti:Fixture]\n[offset:+500]\n[00:02.50][00:20]A\n[00:03]A <00:03.3>B\n[00:03:00]甲乙\n[00:04]\n[00:05][Bridge] a < b\n[00:08]";
     let track = SubtitleTrack::parse("lrc", lrc).unwrap();
     assert_eq!(track.starts, [2000, 2500, 4500, 19500]);
-    assert!(track.at(1999).is_none());
-    assert_eq!(track.at(2000).as_deref(), Some("A"));
+    assert!(track.at(1999).is_none() && track.at(2000).as_deref() == Some("A"));
     assert_eq!(track.at(4200).as_deref(), Some("A B\n甲乙"));
     assert_eq!(track.at(4500).as_deref(), Some("[Bridge] a < b"));
-    assert!(track.at(7500).is_none());
-    assert_eq!(track.at(19500).as_deref(), Some("A"));
+    assert!(track.at(7500).is_none() && track.at(19500).as_deref() == Some("A"));
     let expanded = format!("{}{}", "[00:01]".repeat(512), "x".repeat(2500));
     assert!(SubtitleTrack::parse("lrc", &expanded).is_none());
+    let tags: String = (0..512)
+        .map(|i| format!("[{:02}:{:02}.00]", i / 60, i % 60))
+        .collect();
+    let owned_dos = format!("{tags}<00:01.00>{}", "x".repeat(2500));
+    assert!(
+        owned_dos.len() < MAX_SUBTITLE_BYTES / 8
+            && SubtitleTrack::parse("lrc", &owned_dos).is_none()
+    );
+    let cjk_ws = "\u{3000}[\u{3000}offset\u{00a0}:\u{3000}+100\u{00a0}]\u{3000}\n\u{3000}[00:01.00]\u{3000}[00:05.00]\u{00a0}歌词\u{3000}";
+    let cjk = SubtitleTrack::parse("lrc", cjk_ws).unwrap();
+    assert_eq!(
+        (
+            cjk.starts.as_slice(),
+            cjk.at(900).as_deref(),
+            cjk.at(4900).as_deref()
+        ),
+        (&[900, 4900][..], Some("歌词"), Some("歌词"))
+    );
     assert!(SubtitleTrack::parse("lrc", "[offset:NaN]\n[00:01]A").is_none());
 }
 
@@ -358,7 +374,7 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,集合 S = {1, 2, 3";
 
 #[test]
 fn webvtt_inline_karaoke_timestamps_strip_cleanly_and_math_inequalities_survive() {
-    let vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nNever <00:01.250>gonna <00:00:01.500>give\n\n00:02.000 --> 00:03.000\nif a <b then c > d and x </b + 1 > 0\n";
+    let vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\n<b >Never</b > <00:01.250>gonna <00:00:01.500>give\n\n00:02.000 --> 00:03.000\nif a <b then c > d and x </b + 1 > 0\n";
     let track = SubtitleTrack::parse("vtt", vtt).unwrap();
     assert_eq!(track.at(1500).as_deref(), Some("Never gonna give"));
     assert_eq!(

@@ -83,35 +83,42 @@ fn end_clock_window_covers_the_final_frame_duration() {
     assert!(!position_during(Duration::from_millis(6001), 5950, 6000));
 }
 
-#[test]
-fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
-    use iris_core::{AudioLevels, AudioTrack};
+fn open_clip(
+    levels: iris_core::AudioLevels,
+) -> (
+    tempfile::TempDir,
+    Session,
+    iris_core::LoadId,
+    Playback,
+    Receiver<()>,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("audio-controls.mkv");
+    let file = dir.path().join("clip.mkv");
     std::fs::write(&file, CLIP).unwrap();
     let mut session = Session::default();
     let id = session.begin().unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
+    let opts = crate::PlaybackOptions::new(super::VideoOutput::Software);
+    let player = Playback::start_with_output(id, file, levels, opts, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    (dir, session, id, player, rx)
+}
+
+#[test]
+fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
+    use iris_core::{AudioLevels, AudioTrack};
     let levels = AudioLevels {
         volume: 72,
         muted: true,
         volume_boost: false,
     };
-    let player = Playback::start_with_output(
-        id,
-        file,
-        levels,
-        crate::PlaybackOptions::new(super::VideoOutput::Software),
-        move || {
-            let _ = tx.try_send(());
-        },
-    )
-    .unwrap();
+    let (dir, mut session, id, player, rx) = open_clip(levels);
     let loaded = wait(&player, &rx, |u| {
         u.state.audio.is_some_and(|t| t.count == 2)
     });
-    assert_eq!(loaded.volume, 72);
-    assert!(loaded.muted && !loaded.volume_boost);
+    assert!(loaded.volume == 72 && loaded.muted && !loaded.volume_boost);
     assert!(session.observe(id, loaded));
     let mut apply = |action, check: &dyn Fn(State) -> bool| {
         player.send(session.command(action).unwrap()).unwrap();
@@ -121,13 +128,13 @@ fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
     };
     let paused = apply(Action::Toggle, &|s| s.paused);
     let target = 3 - paused.audio.unwrap().ordinal;
-    let selected = apply(
-        Action::SelectAudio(AudioTrack {
-            ordinal: target,
-            ..paused.audio.unwrap()
-        }),
-        &|s| s.audio.is_some_and(|t| t.ordinal == target),
-    );
+    let pick = AudioTrack {
+        ordinal: target,
+        ..paused.audio.unwrap()
+    };
+    let selected = apply(Action::SelectAudio(pick), &|s| {
+        s.audio.is_some_and(|t| t.ordinal == target)
+    });
     assert!(selected.paused && selected.muted);
     apply(Action::AudioDelayMs(-50), &|s| s.audio_delay_ms == -50);
     apply(Action::Volume(37), &|s| s.volume == 37 && !s.muted);
@@ -146,16 +153,7 @@ fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
 
 #[test]
 fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("same-title.mkv");
-    std::fs::write(&file, CLIP).unwrap();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let player = Playback::start(id, file, 0, move || {
-        let _ = tx.try_send(());
-    })
-    .unwrap();
+    let (dir, mut session, id, player, rx) = open_clip(0.into());
     let loaded = wait(&player, &rx, |u| {
         u.state.audio.is_some_and(|track| track.count == 2) && u.state.duration.is_some()
     });
@@ -164,13 +162,9 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
     let seek = |ms| send(Action::Seek(Duration::from_millis(ms)));
     send(Action::Toggle);
     wait(&player, &rx, |u| u.state.paused);
-    // [2s, 3s) has no samples. Never publish the requested time as an
-    // observed position just because the command was accepted.
     seek(2350);
     wait(&player, &rx, |u| frame_at(u, 3000, 133));
     let mut expected = loaded.audio.unwrap().ordinal;
-    // Keep the original 16 repeated switches, then include the last frame:
-    // the demuxer can be out of packets even though playback is paused.
     let near_end = [5200, 5600, 5750, 5800, 5850, 5900, 5950, 5400];
     for (round, anchor) in std::iter::repeat_n(5400, 16).chain(near_end).enumerate() {
         seek(anchor);
@@ -187,14 +181,11 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
         }
         seek(1400);
         wait(&player, &rx, |u| {
-            let position = u.state.position;
+            let pos = u.state.position;
+            let near = |ms| pos.abs_diff(Duration::from_millis(ms)) <= Duration::from_millis(10);
             assert!(
-                !u.state.ended
-                    && [anchor, 1400]
-                        .iter()
-                        .any(|&ms| position.abs_diff(Duration::from_millis(ms))
-                            <= Duration::from_millis(10)),
-                "round={round} unexpected clock after switching at {anchor}ms: {:?}",
+                !u.state.ended && (near(anchor) || near(1400)),
+                "round={round} {:?}",
                 u.state
             );
             u.state.paused
@@ -203,8 +194,6 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
                 && frame_at(u, 1400, 75)
         });
     }
-    // At non-unit speed mpv can withhold audio-pts until playback resumes.
-    // Play through the gap beyond the clock deadline without a rejection.
     send(Action::SpeedPercent(125));
     wait(&player, &rx, |u| u.state.speed_percent == 125);
     expected = 3 - expected;
@@ -262,19 +251,9 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
 
 #[test]
 fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("frames.mkv");
-    std::fs::write(&file, CLIP).unwrap();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let player = Playback::start(id, file, 0, move || {
-        let _ = tx.try_send(());
-    })
-    .unwrap();
+    let (dir, mut session, id, player, rx) = open_clip(0.into());
     let loaded = wait(&player, &rx, |u| u.state.duration.is_some());
-    assert!(session.observe(id, loaded));
-    assert!(loaded.can_step_frames);
+    assert!(session.observe(id, loaded) && loaded.can_step_frames);
     let send = |action| player.send(session.command(action).unwrap()).unwrap();
     let at = |action, millis, luma| {
         send(action);
@@ -298,12 +277,8 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
     send(Action::Toggle);
     wait(&player, &rx, |u| u.state.paused);
     at(seek(3100), 3100, 133);
-
-    // Two key presses before a new observation must advance twice.
     send(Action::SeekBy(1));
     at(Action::SeekBy(1), 5100, 232);
-
-    // 50 ms becomes 100 ms, then a missing interval between 1.9 and 3 s.
     at(seek(950), 950, 30);
     at(Action::FrameForward, 1000, 75);
     at(Action::FrameForward, 1100, 75);
@@ -331,16 +306,11 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
     at(Action::FrameBack, 1900, 75);
     send(Action::SpeedPercent(100));
     wait(&player, &rx, |u| u.state.speed_percent == 100);
-
-    // The last transition changes from 100 ms back to 50 ms.
     at(seek(4900), 4900, 185);
     at(Action::FrameForward, 5000, 232);
     at(Action::FrameForward, 5050, 232);
     at(seek(3000), 3000, 133);
     at(Action::FrameBack, 1900, 75);
-
-    // Backsteps must not merge. A seek must not cancel the automatic
-    // pause of an immediately preceding forward step.
     send(Action::FrameBack);
     at(Action::FrameBack, 1700, 75);
     send(Action::FrameForward);
@@ -349,21 +319,13 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
     at(Action::FrameBack, 3000, 133);
     send(Action::FrameForward);
     at(seek(1250), 1300, 75);
-
     at(Action::SeekBy(-30), 0, 30);
     send(Action::FrameBack);
     at(Action::FrameForward, 50, 30);
-    // Clamping to the end and leaving EOF may expose the audio clock anywhere
-    // inside the final 50 ms video frame. The following exact step proves the
-    // player is not stuck on that frame.
     at_last_frame(Action::SeekBy(30));
     at(seek(5400), 5400, 232);
     send(Action::Toggle);
     wait(&player, &rx, |u| u.state.ended);
-
-    // The last picture is already displayed at natural EOF, so mpv need not
-    // publish another copy while leaving EOF. The following step must render
-    // the previous frame.
     settle_last_frame(Action::FrameBack);
     at(Action::FrameBack, 5900, 232);
     at(seek(3200), 3200, 133);

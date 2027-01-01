@@ -394,11 +394,12 @@ fn is_subtitle_tag(tag: &str, vtt: bool) -> bool {
         return false;
     }
     let (name, tail) = rest.split_at(n);
+    let trimmed = tail.trim_ascii();
     if closing {
-        return tail.trim_ascii().is_empty();
+        return trimmed.is_empty();
     }
-    tail.is_empty()
-        || tail.trim_ascii() == "/"
+    trimmed.is_empty()
+        || trimmed == "/"
         || (tail.starts_with('.') && !tail.contains(['<', '>']))
         || (tail.as_bytes()[0].is_ascii_whitespace()
             && (tail.contains('=')

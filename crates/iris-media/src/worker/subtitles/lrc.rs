@@ -13,10 +13,9 @@ fn time(raw: &str) -> Option<i64> {
             b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
         })
     };
-    let bytes = raw.trim_ascii().as_bytes();
+    let bytes = fast_trim(raw).as_bytes();
     let colon = bytes.iter().position(|&b| b == b':')?;
-    let minutes = number(&bytes[..colon], 4)?;
-    let rest = &bytes[colon + 1..];
+    let (minutes, rest) = (number(&bytes[..colon], 4)?, &bytes[colon + 1..]);
     let (seconds, millis) = match rest.iter().position(|&b| matches!(b, b'.' | b',' | b':')) {
         Some(sep) => {
             let dec = &rest[sep + 1..];
@@ -52,21 +51,24 @@ fn remove_times(mut text: &str) -> Cow<'_, str> {
         }
     }
     plain.push_str(text);
-    Cow::Owned(if plain.trim().len() == plain.len() {
-        plain
+    let trimmed = plain.trim();
+    if trimmed.len() == plain.len() {
+        Cow::Owned(plain)
     } else {
-        plain.trim().to_owned()
-    })
+        Cow::Owned(trimmed.to_owned())
+    }
 }
 
 pub(super) fn lyrics(text: &str, arena: &mut Arena) -> Option<Vec<Cue>> {
     if text.len() > MAX_LYRICS_BYTES {
         return None;
     }
-    let (mut budget, mut offset, mut count) = (MAX_LYRICS_BYTES, 0i32, 0usize);
+    let (mut expand_budget, mut budget, mut offset, mut count) =
+        (MAX_LYRICS_BYTES, MAX_LYRICS_BYTES, 0i32, 0usize);
     let mut times = Vec::with_capacity(4);
-    let mut entries: Vec<(i64, Cow<'_, str>)> = Vec::with_capacity((text.len() / 16).min(MAX_CUES));
-    for line in text.lines().map(str::trim_ascii).filter(|l| !l.is_empty()) {
+    let mut scratch = String::with_capacity(text.len() / 2);
+    let mut entries: Vec<(i64, u32, u32)> = Vec::with_capacity((text.len() / 16).min(MAX_CUES));
+    for line in text.lines().map(fast_trim).filter(|l| !l.is_empty()) {
         times.clear();
         let mut body = line;
         while let Some((tag, rest)) = body.strip_prefix('[').and_then(|s| s.split_once(']')) {
@@ -76,46 +78,62 @@ pub(super) fn lyrics(text: &str, arena: &mut Arena) -> Option<Vec<Cue>> {
                     return None;
                 }
                 times.push(start);
-                body = rest.trim_ascii_start();
+                body = if rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&c| (0x21..0x80).contains(&c))
+                {
+                    rest
+                } else {
+                    rest.trim_start()
+                };
             } else {
                 if times.is_empty()
                     && let Some((name, val)) = tag.split_once(':')
-                    && name.trim_ascii().eq_ignore_ascii_case("offset")
+                    && name.trim().eq_ignore_ascii_case("offset")
                 {
-                    offset = val.trim_ascii().parse().ok()?;
+                    offset = val.trim().parse().ok()?;
                 }
                 break;
             }
         }
         if !times.is_empty() {
             let words = remove_times(body);
-            if let &[only] = times.as_slice() {
-                entries.push((only, words));
+            let (off, len) = if words.is_empty() {
+                (0, 0)
             } else {
-                for &start in &times {
-                    entries.push((start, words.clone()));
-                }
+                expand_budget =
+                    expand_budget.checked_sub(words.len().saturating_mul(times.len()))?;
+                let off = scratch.len() as u32;
+                scratch.push_str(&words);
+                (off, words.len() as u32)
+            };
+            for &start in &times {
+                entries.push((start, off, len));
             }
         }
     }
     if entries.windows(2).any(|w| w[0].0 > w[1].0) {
-        entries.sort_by_key(|&(start, _)| start);
+        entries.sort_by_key(|&(start, _, _)| start);
     }
 
-    let mut cues = Vec::with_capacity(entries.len());
-    let mut current = String::new();
-    let (mut pending_start, mut i) = (None::<i64>, 0);
+    let (mut cues, mut current, mut pending_start, mut i) = (
+        Vec::with_capacity(entries.len()),
+        String::new(),
+        None::<i64>,
+        0,
+    );
     while i < entries.len() {
         let (start, group_start) = (entries[i].0, i);
         let mut has_words = false;
         while i < entries.len() && entries[i].0 == start {
-            has_words |= !entries[i].1.is_empty();
+            has_words |= entries[i].2 != 0;
             i += 1;
         }
         if !has_words
             && entries
                 .get(i)
-                .is_some_and(|&(next, _)| next - start < MIN_INTERLUDE_MS)
+                .is_some_and(|&(next, _, _)| next - start < MIN_INTERLUDE_MS)
         {
             continue;
         }
@@ -127,8 +145,9 @@ pub(super) fn lyrics(text: &str, arena: &mut Arena) -> Option<Vec<Cue>> {
         }
         current.clear();
         if has_words {
-            for (_, w) in &entries[group_start..i] {
-                if !w.is_empty() {
+            for &(_, off, len) in &entries[group_start..i] {
+                if len != 0 {
+                    let w = &scratch[off as usize..(off + len) as usize];
                     let sep = !current.is_empty();
                     budget = budget.checked_sub(w.len() + usize::from(sep))?;
                     if sep {

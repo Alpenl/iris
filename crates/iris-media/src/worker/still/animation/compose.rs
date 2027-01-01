@@ -61,35 +61,21 @@ impl Patch<'_> {
                 backup.extend_from_slice(dst);
             }
             let src = &self.bytes[row * self.stride..][..src_row];
+            let out = dst.as_chunks_mut::<4>().0;
             match (self.channels, self.over) {
                 (4, false) => dst.copy_from_slice(src),
                 (4, true) => {
-                    for (&rgba, to) in src
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst.as_chunks_mut::<4>().0)
-                    {
+                    for (&rgba, to) in src.as_chunks::<4>().0.iter().zip(out) {
                         over(to, rgba);
                     }
                 }
                 (3, _) => {
-                    for (&[r, g, b], to) in src
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(dst.as_chunks_mut::<4>().0)
-                    {
+                    for (&[r, g, b], to) in src.as_chunks::<3>().0.iter().zip(out) {
                         *to = [r, g, b, 255];
                     }
                 }
                 (2, is_over) => {
-                    for (&[v, a], to) in src
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .zip(dst.as_chunks_mut::<4>().0)
-                    {
+                    for (&[v, a], to) in src.as_chunks::<2>().0.iter().zip(out) {
                         if is_over {
                             over(to, [v, v, v, a]);
                         } else {
@@ -98,7 +84,7 @@ impl Patch<'_> {
                     }
                 }
                 (1, _) => {
-                    for (&v, to) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                    for (&v, to) in src.iter().zip(out) {
                         *to = [v, v, v, 255];
                     }
                 }

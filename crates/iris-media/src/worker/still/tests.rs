@@ -151,23 +151,34 @@ fn cancelled_or_replaced_file_cannot_publish_a_late_frame() {
 #[test]
 fn extended_webp_cannot_hide_an_oversized_lossy_lossless_or_non_keyframe_chunk() {
     let stop = CancelToken::new();
+    let wrap = |chunks: &[u8]| {
+        let mut out = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\0\0\0\0\0\0".to_vec();
+        out.extend_from_slice(chunks);
+        let len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&len.to_le_bytes());
+        out
+    };
     for bad in [
-        &b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x01\x20\x01\0"[..],
-        b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x11\0\0\x9d\x01\x2a\x01\0\x01\0",
-        b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x00\x01\x2a\x01\0\x01\0",
+        wrap(b"VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x01\x20\x01\0"),
+        wrap(b"VP8 \x0a\0\0\0\x11\0\0\x9d\x01\x2a\x01\0\x01\0"),
+        wrap(b"VP8 \x0a\0\0\0\x10\0\0\x00\x01\x2a\x01\0\x01\0"),
+        wrap(b"VP8L\x06\0\0\0\x2f\x00\x20\x00\x00\x00"),
+        wrap(b"ALPH\x02\0\0\0\0\0VP8L\x06\0\0\0\x2f\0\0\0\0\0"),
+        wrap(b"VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x01\0\x01\0ALPH\x02\0\0\0\0\0"),
     ] {
-        assert!(matches!(webp(bad, &stop), Err(Error::Open)));
+        assert!(matches!(webp(&bad, &stop), Err(Error::Open)));
+        assert!(matches!(
+            thumbnail::decode_bytes(&bad, &stop),
+            Err(Error::Open)
+        ));
     }
-    let mut bad_vp8l =
-        b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8L\x06\0\0\0\x2f\x00\x20\x00\x00\x00"
-            .to_vec();
-    let riff_len = (bad_vp8l.len() - 8) as u32;
-    bad_vp8l[4..8].copy_from_slice(&riff_len.to_le_bytes());
-    assert!(matches!(webp(&bad_vp8l, &stop), Err(Error::Open)));
-    assert!(matches!(
-        thumbnail::decode_bytes(&bad_vp8l, &stop),
+    let mut anim_alph_vp8l = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\0\0\0\0\0\0ANIM\x06\0\0\0\0\0\0\0\0\0ANMF\x24\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x32\0\0\0ALPH\x02\0\0\0\0\0VP8L\x06\0\0\0\x2f\0\0\0\0\0".to_vec();
+    let len = (anim_alph_vp8l.len() - 8) as u32;
+    anim_alph_vp8l[4..8].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(
+        animation::webp::validate(&anim_alph_vp8l, (1, 1), &stop),
         Err(Error::Open)
-    ));
+    );
 }
 
 #[test]
