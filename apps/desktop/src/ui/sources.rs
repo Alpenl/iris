@@ -781,10 +781,20 @@ impl Desktop {
             || self.player.phase() == Phase::Closed
             || profile != panel.profile
         {
-            if let Some(session) = &panel.session
-                && session.is_authenticated()
-            {
-                self.remote_queue.revoke_source(session.id());
+            if let Some(session) = &panel.session {
+                if action == Action::Close
+                    && self.mode == Mode::Normal
+                    && self.player.phase() != Phase::Closed
+                    && profile == panel.profile
+                    && !session.is_authenticated()
+                {
+                    // Only explicitly queued files retain a provider reference.
+                    // Drop the browser now, revoking every unqueued selection.
+                    panel.session = None;
+                    panel.provider = None;
+                } else {
+                    self.remote_queue.revoke_source(session.id());
+                }
             }
             panel.disconnect_with_ui(cx);
             let prior = panel.prior.upgrade().unwrap_or_else(|| self.focus.clone());
@@ -839,6 +849,9 @@ impl Desktop {
                 return;
             }
             Action::Archive(command) => {
+                if command == archive::Action::Pick {
+                    panel.disconnect_with_ui(cx);
+                }
                 panel.archive_action(command, window, cx);
                 return;
             }
@@ -1001,7 +1014,10 @@ impl Desktop {
                     return;
                 }
                 match http_url::DirectReview::new(&draft.text) {
-                    Ok(review) => panel.direct_review = Some(review),
+                    Ok(review) => {
+                        panel.disconnect_with_ui(cx);
+                        panel.direct_review = Some(review);
+                    }
                     Err(error) => panel.notice = Some(error.message(a.english())),
                 }
             }

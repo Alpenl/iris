@@ -7,6 +7,7 @@ use super::{
     Desktop, Mode,
     media::{self, SourceRoot},
 };
+use crate::ui::plugins::SourceLifetime;
 use gpui::{Context, Window};
 use iris_app::{
     Phase,
@@ -16,7 +17,7 @@ use iris_app::{
 };
 use iris_base::rt::CancelToken;
 use iris_data::library::LibraryIndex;
-use std::{collections::HashMap, rc::Rc, time::Instant};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 pub(in crate::ui) struct QueuedRemote {
@@ -25,6 +26,7 @@ pub(in crate::ui) struct QueuedRemote {
     pub(super) expires: Instant,
     pub(super) title: String,
     source_id: u64,
+    _provider: Arc<SourceLifetime>,
     cancel: CancelToken,
 }
 
@@ -158,6 +160,8 @@ impl Desktop {
             panel.mount(window, cx);
             return;
         }
+        let Some(lease) = &panel.provider else { return };
+        let provider = lease.lifetime.clone();
         let source_id = session.id();
         let queue_cancel = self.remote_queue.source_token(scope, source_id);
         let file = match session.open_with_cancel(index, &queue_cancel) {
@@ -190,10 +194,19 @@ impl Desktop {
             let result = work.await;
             let _ = weak.update_in(cx, |host, window, cx| {
                 let a = host.appearance;
-                if let Some(panel) = &mut host.sources {
-                    panel.loading = None;
-                }
-                if host.source_profile() != Some(scope)
+                let Some(panel) = host.sources.as_mut().filter(|panel| {
+                    panel.session.as_ref().is_some_and(|s| s.id() == source_id)
+                        && panel.selected == Some(index)
+                        && panel.loading.is_some()
+                }) else {
+                    source.revoke_all();
+                    return;
+                };
+                panel.loading = None;
+                if queue_cancel.is_cancelled()
+                    || source.is_revoked()
+                    || Instant::now() >= expires
+                    || host.source_profile() != Some(scope)
                     || host.mode != Mode::Normal
                     || host.command_owner() != Some(load)
                 {
@@ -230,6 +243,7 @@ impl Desktop {
                         expires,
                         title,
                         source_id,
+                        _provider: provider,
                         cancel: queue_cancel,
                     },
                 ) || host
@@ -251,8 +265,8 @@ impl Desktop {
                     host,
                     window,
                     cx,
-                    "已加入下一首播放。断开来源、切换资料或到期后将自动撤销授权。",
-                    "Added to Play Next. Disconnecting, switching profiles, or expiry revokes access.",
+                    "已加入下一首播放。关闭浏览只保留匿名队列授权。断开、停用插件、切换资料或到期后撤销。",
+                    "Added to Play Next. Only anonymous queue access survives closing. Disconnecting, disabling the plugin, switching profiles or expiry revokes it.",
                 );
             });
         }));
@@ -511,6 +525,7 @@ mod tests {
                 expires,
                 title: "remote_track.wav".into(),
                 source_id: 42,
+                _provider: Arc::new(SourceLifetime(cancel.clone())),
                 cancel,
             },
         ));

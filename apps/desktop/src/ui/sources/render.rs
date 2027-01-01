@@ -975,8 +975,8 @@ impl Panel {
                     )
                 } else {
                     hint_l(
-                        "仅限本窗口，最多 30 分钟。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。",
-                        "Limited to this window for up to 30 minutes. Closing or disconnecting revokes access. You can disconnect during playback from Sources.",
+                        "仅限本窗口，最多 30 分钟。关闭浏览只保留明确入队的项目。断开或停用插件会撤销所有授权。",
+                        "Limited to this window for up to 30 minutes. Only explicitly queued files remain available after closing. Disconnecting or disabling the plugin revokes all access.",
                     )
                 });
         }

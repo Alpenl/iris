@@ -362,6 +362,7 @@ impl Review {
             expires,
             query,
         } = connection;
+        let browsing = lifetime.0.child().map_err(|_| Error::Cancelled)?;
         let id = NEXT_SESSION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| Error::Limit)?;
@@ -404,6 +405,7 @@ impl Review {
             retention,
             vault_binding,
             folder: self.folder,
+            browsing,
             lifetime,
             query,
             expires,
@@ -436,6 +438,7 @@ pub(in crate::ui) struct Session {
     auth: WebDavAuth,
     retention: Option<Retention>,
     vault_binding: Option<VaultBinding>,
+    browsing: CancelToken,
     lifetime: Arc<SourceLifetime>,
     query: Query,
     pub expires: Instant,
@@ -448,7 +451,12 @@ pub(in crate::ui) struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.revoke();
+        // Explicitly queued anonymous files can outlive the browser. Only
+        // their own grants keep the provider alive, never the listing.
+        self.browsing.cancel();
+        if self.is_authenticated() {
+            self.revoke();
+        }
     }
 }
 
@@ -636,7 +644,7 @@ impl Session {
         if !self.folder.same_collection(folder) {
             return Err(Error::Denied);
         }
-        if self.lifetime.0.is_cancelled() || Instant::now() >= self.expires {
+        if self.browsing.is_cancelled() || Instant::now() >= self.expires {
             return Err(Error::Cancelled);
         }
         Ok(())
@@ -644,7 +652,7 @@ impl Session {
 
     pub fn request(&self, folder: Folder) -> Result<Request, Error> {
         self.check(&folder)?;
-        let cancel = self.lifetime.0.clone();
+        let cancel = self.browsing.clone();
         let scope = http_scope(
             ProfileMode::Normal,
             folder.url().as_str(),
@@ -724,25 +732,19 @@ impl Session {
         })
     }
 
-    /// Issue a `.no_store()` selection bound to an explicit revocation token
-    /// owned by the window's remote queue. Authenticated selections remain
-    /// strictly bound to `self.lifetime.0` as well so disconnect, account switch,
-    /// or session drop revokes every authenticated reader immediately.
+    /// An explicit queue grant belongs to this provider, not to a detached
+    /// URL. Both withdrawing the provider and clearing the queue stop reads.
     pub fn open_with_cancel(
         &mut self,
         index: usize,
         cancel: &CancelToken,
     ) -> Result<Selection, Error> {
         let mut sel = self.build_selection(index)?;
+        self.lifetime.0.link(cancel).map_err(|_| Error::Cancelled)?;
         sel.source = sel.source.no_store();
         sel.source
             .revoke_with(cancel)
             .map_err(|_| Error::Cancelled)?;
-        if self.is_authenticated() {
-            sel.source
-                .revoke_with(&self.lifetime.0)
-                .map_err(|_| Error::Cancelled)?;
-        }
         Ok(sel)
     }
 
@@ -751,7 +753,7 @@ impl Session {
     pub fn select(&mut self, index: usize) -> Result<Selection, Error> {
         let sel = self.build_selection(index)?;
         sel.source
-            .revoke_with(&self.lifetime.0)
+            .revoke_with(&self.browsing)
             .map_err(|_| Error::Cancelled)?;
         Ok(sel)
     }

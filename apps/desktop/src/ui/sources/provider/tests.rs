@@ -185,3 +185,50 @@ fn signed_source_needs_network_and_login_consent_and_revocation_stops_both_windo
     center.release_source(&lease.sessions);
     center.take_runner().shutdown().unwrap();
 }
+
+#[test]
+fn anonymous_queue_can_outlive_browsing_but_never_source_revocation() {
+    use iris_app::resources::ReadPurpose;
+    let mut env = SignedScriptEnv::new();
+    env.install_source(ID, false);
+    let center = &mut env.center;
+    for revoke_network in [true, false] {
+        let (server, review) = listener();
+        let mut lease = activate(center, false);
+        let mut session = connect(center, &mut lease, review);
+        let xml = multistatus_xml([("opaque", 8, "\"v1\"")]);
+        let reply = format!(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+            xml.len()
+        );
+        let input = session.request(session.folder().clone()).unwrap();
+        let listing = exchange(&server, "", &reply, || input.run()).unwrap();
+        session.receive(arrange(center, &lease, listing)).unwrap();
+        let (_, ordinary) = open_full_grant(&mut session, 0);
+        let token = CancelToken::new();
+        let queued = session.open_with_cancel(0, &token).unwrap();
+        let grant = || {
+            queued
+                .source
+                .grant(ReadPurpose::Open, 0..queued.size, queued.expires)
+        };
+        let reader = grant().unwrap();
+        let held_by_queue = lease.lifetime.clone();
+        let ids = lease.sessions.clone();
+        if revoke_network {
+            drop(session);
+            drop(lease);
+            assert_eq!(ordinary.check(), Err(ReadError::Revoked));
+            assert!(reader.check().is_ok() && grant().is_ok());
+            assert!(center.revoke_plugin_permission(ProfileMode::Normal, ID, Capability::NetHttp));
+        } else {
+            session.revoke();
+        }
+        assert!(held_by_queue.0.is_cancelled() && token.is_cancelled());
+        assert_eq!(reader.read_at(0, 1), Err(ReadError::Revoked));
+        assert!(matches!(grant(), Err(ReadError::Revoked)));
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        center.release_source(&ids);
+    }
+    center.take_runner().shutdown().unwrap();
+}
