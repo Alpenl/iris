@@ -25,7 +25,7 @@ const MARGIN: f32 = 40.;
 struct Item {
     title: String,
     path: PathBuf,
-    progress: Progress,
+    progress: Option<Progress>,
     still: Still,
     focus: FocusHandle,
 }
@@ -44,17 +44,55 @@ pub(super) struct Home {
     items: Vec<Item>,
     /// The button that goes on with the first item.
     resume: Option<FocusHandle>,
-    decode: Option<CancelToken>,
+    /// One lifetime for a history read, file checks, frames and their buttons.
+    request: CancelToken,
+}
+
+impl Home {
+    fn reset(&mut self) -> Vec<Item> {
+        let mut old = std::mem::take(self);
+        std::mem::take(&mut old.items)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.request.cancel();
+    }
 }
 
 /// The extension tells nothing about the film. Sanitize bidi/control characters.
 pub(super) fn title(path: &Path) -> String {
-    path.file_stem()
+    let stem = path
+        .file_stem()
         .filter(|s| !s.is_empty())
         .or_else(|| path.file_name())
         .unwrap_or_default()
         .to_string_lossy()
-        .replace(iris_base::text::is_control_or_bidi, "")
+        .replace(iris_base::text::is_control_or_bidi, "");
+    if !stem.trim().is_empty() || path.file_name().is_none() {
+        return stem;
+    }
+    // A name made entirely of stripped characters still needs a spoken label.
+    let name = startup::file_title(path);
+    if name.trim().is_empty() {
+        "�".into()
+    } else {
+        name
+    }
+}
+
+fn recent_item(
+    (path, record): iris_data::db::Recent,
+) -> Option<(String, PathBuf, Option<Progress>)> {
+    // Clearing playback positions leaves the list intact. A corrupt record
+    // is not evidence of an intentional reset.
+    let progress = match record {
+        Some(bytes) => Some(iris_app::resume::saved(&bytes)?),
+        None => None,
+    };
+    let path = PathBuf::from(path);
+    (path.is_absolute() && path.is_file()).then(|| (title(&path), path, progress))
 }
 
 fn resume_progress_share(progress: Progress) -> (bool, f32) {
@@ -78,10 +116,11 @@ impl Desktop {
     }
 
     pub(super) fn clear_recent_items(&mut self, cx: &mut Context<Self>) {
-        if let Some(decode) = self.home.decode.take() {
-            decode.cancel();
+        let items = self.home.reset();
+        if !items.is_empty() {
+            cx.notify();
         }
-        for item in std::mem::take(&mut self.home.items) {
+        for item in items {
             if let Still::Ready(image) = item.still {
                 cx.drop_image(image, None);
             }
@@ -89,11 +128,14 @@ impl Desktop {
     }
 
     pub(super) fn refresh_recent_items(&mut self, cx: &mut Context<Self>) {
+        // A new request supersedes even a slow lookup that has not reached
+        // the decoder yet. Invalidate its buttons before waiting for the DB.
+        self.clear_recent_items(cx);
         if self.mode != startup::Mode::Normal
             || !self.local_preferences.resume_playback
             || self.reference.is_some()
+            || self.player.phase() == iris_app::Phase::Closed
         {
-            self.clear_recent_items(cx);
             return;
         }
         let Some(client) = self.profile.clone() else {
@@ -102,29 +144,26 @@ impl Desktop {
         let Ok(reply) = client.submit(|db| db.recent()) else {
             return;
         };
+        let stop = self.home.request.clone();
         cx.spawn(async move |weak, cx| {
             let Ok(Ok(records)) = reply.recv().await else {
                 return;
             };
             // A sleeping network volume may hold up the file checks.
+            let scan = stop.clone();
             let found = cx
                 .background_executor()
                 .spawn(async move {
                     records
                         .into_iter()
-                        .filter_map(|(path, record)| {
-                            let progress = iris_app::resume::saved(&record?)?;
-                            let path = PathBuf::from(path);
-                            (path.is_absolute() && path.exists())
-                                .then(|| (title(&path), path, progress))
-                        })
+                        .take_while(|_| !scan.is_cancelled())
+                        .filter_map(recent_item)
                         .take(RECENT)
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = weak.update(cx, |view, cx| {
-                view.clear_recent_items(cx);
-                if view.mode != startup::Mode::Normal || !view.local_preferences.resume_playback {
+                if stop.is_cancelled() || found.is_empty() {
                     return;
                 }
                 view.home.items = found
@@ -133,13 +172,15 @@ impl Desktop {
                         title,
                         path,
                         progress,
-                        still: Still::Loading,
+                        still: if progress.is_some() {
+                            Still::Loading
+                        } else {
+                            Still::Missing
+                        },
                         focus: cx.focus_handle().tab_index(0).tab_stop(true),
                     })
                     .collect();
-                if view.home.resume.is_none() {
-                    view.home.resume = Some(cx.focus_handle().tab_index(0).tab_stop(true));
-                }
+                view.home.resume = Some(cx.focus_handle().tab_index(0).tab_stop(true));
                 view.load_stills(cx);
                 cx.notify();
             });
@@ -150,24 +191,27 @@ impl Desktop {
     /// One file after another, so that a slow disk reads for one at a time.
     fn load_stills(&mut self, cx: &mut Context<Self>) {
         let frames: Vec<_> = (self.home.items.iter().enumerate())
-            .map(|(index, item)| {
+            .filter_map(|(index, item)| {
+                let progress = item.progress?;
                 // The last frame of a finished file is usually black.
-                let at = if item.progress.effective() {
-                    item.progress.position
+                let at = if progress.effective() {
+                    progress.position
                 } else {
-                    item.progress.duration / 10
+                    progress.duration / 10
                 };
                 let size = if index == 0 { FRAME } else { SMALL };
-                (index, item.path.clone(), at, size)
+                Some((index, item.path.clone(), at, size))
             })
             .collect();
         if frames.is_empty() {
             return;
         }
-        let stop = CancelToken::new();
-        self.home.decode = Some(stop.clone());
+        let stop = self.home.request.clone();
         cx.spawn(async move |weak, cx| {
             for (index, path, at, size) in frames {
+                if stop.is_cancelled() {
+                    return;
+                }
                 let worker = stop.clone();
                 let decode = cx.background_executor().spawn(async move {
                     let still = iris_media::resume_frame(&path, at, size, &worker).ok()?;
@@ -194,9 +238,14 @@ impl Desktop {
     }
 
     fn open_recent(
+        &self,
         path: PathBuf,
-    ) -> impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static {
+    ) -> impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static + use<> {
+        let stop = self.home.request.clone();
         move |view, window, cx| {
+            if stop.is_cancelled() || !view.at_home() || view.modal_open() || view.choosing {
+                return;
+            }
             view.prepare_inputs(startup::Selection::Paths(vec![path.clone()]), window, cx);
         }
     }
@@ -225,30 +274,28 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let t = a.tokens();
-        let Progress {
-            position, duration, ..
-        } = item.progress;
-        let (resumes, _done) = resume_progress_share(item.progress);
-        let (action, line) = if resumes {
-            let left = time_left(duration.saturating_sub(position), a);
-            let at = format_clock(position);
-            (
-                a.label("继续播放", "Resume"),
-                if a.english() {
-                    format!("Stopped at {at}, {left}")
-                } else {
-                    format!("上次看到 {at}，{left}")
-                },
-            )
-        } else {
-            (
+        let (action, line) = match item.progress {
+            None => (a.label("播放", "Play"), None),
+            Some(p) if p.effective() => {
+                let left = time_left(p.duration.saturating_sub(p.position), a);
+                let at = format_clock(p.position);
+                (
+                    a.label("继续播放", "Resume"),
+                    Some(if a.english() {
+                        format!("Stopped at {at}, {left}")
+                    } else {
+                        format!("上次看到 {at}，{left}")
+                    }),
+                )
+            }
+            Some(p) => (
                 a.label("重新播放", "Play again"),
-                format!(
+                Some(format!(
                     "{} · {}",
                     a.label("已看完", "Finished"),
-                    format_clock(duration)
-                ),
-            )
+                    format_clock(p.duration)
+                )),
+            ),
         };
         let size = if narrow { 26. } else { 40. };
         let height = px((40. * t.ui_scale.max(1.)).round());
@@ -257,7 +304,7 @@ impl Desktop {
             format!("{action} {}", item.title),
             focus,
             cx,
-            Self::open_recent(item.path.clone()),
+            self.open_recent(item.path.clone()),
         )
         .flex_none()
         .h(height)
@@ -291,13 +338,15 @@ impl Desktop {
                     .line_height(relative(1.25))
                     .map(|el| kit::strong(el, a)),
             )
-            .child(
-                div()
-                    .mt(px(8.))
-                    .text_size(t.text_lg)
-                    .text_color(rgba(0xffffffc7))
-                    .child(line),
-            )
+            .when_some(line, |v, line| {
+                v.child(
+                    div()
+                        .mt(px(8.))
+                        .text_size(t.text_lg)
+                        .text_color(rgba(0xffffffc7))
+                        .child(line),
+                )
+            })
             .child(button.mt(px(20.)))
     }
 
@@ -452,16 +501,18 @@ impl Desktop {
             });
         }
         list.children(self.home.items.iter().enumerate().map(|(index, item)| {
-            let Progress {
-                position, duration, ..
-            } = item.progress;
-            let resumes = item.progress.effective();
-            let share = (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
-            let time = if resumes {
-                format!("{} / {}", format_clock(position), format_clock(duration))
-            } else {
-                format_clock(duration)
-            };
+            let (resumes, share) = item.progress.map(resume_progress_share).unwrap_or_default();
+            let time = item.progress.map(|p| {
+                if resumes {
+                    format!(
+                        "{} / {}",
+                        format_clock(p.position),
+                        format_clock(p.duration)
+                    )
+                } else {
+                    format_clock(p.duration)
+                }
+            });
             let art = div()
                 .relative()
                 .flex_none()
@@ -501,7 +552,7 @@ impl Desktop {
                 item.title.clone(),
                 &item.focus,
                 cx,
-                Self::open_recent(item.path.clone()),
+                self.open_recent(item.path.clone()),
             )
             .w_full()
             .h(px(80.))
@@ -526,13 +577,15 @@ impl Desktop {
                             .text_color(t.text)
                             .when(index == 0, |el| kit::strong(el, a)),
                     )
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .line_height(px(20. * scale))
-                            .text_color(if index == 0 { t.accent } else { t.text_dim })
-                            .child(time),
-                    ),
+                    .when_some(time, |v, time| {
+                        v.child(
+                            div()
+                                .text_size(t.text_md)
+                                .line_height(px(20. * scale))
+                                .text_color(if index == 0 { t.accent } else { t.text_dim })
+                                .child(time),
+                        )
+                    }),
             )
         }))
     }
@@ -562,6 +615,48 @@ fn time_left(left: Duration, a: kit::Appearance) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_home_window_cancels_its_outstanding_work() {
+        let home = Home::default();
+        let job = home.request.clone();
+        drop(home);
+        assert!(job.is_cancelled());
+    }
+
+    #[test]
+    fn clearing_a_list_rejects_a_late_read_even_after_resume_is_reenabled() {
+        let mut home = Home::default();
+        let slow = home.request.clone();
+        let other_window = Home::default();
+        home.reset();
+        let fresh = home.request.clone();
+        assert!(slow.is_cancelled());
+        assert!(!fresh.is_cancelled());
+        assert!(!other_window.request.is_cancelled());
+    }
+
+    #[test]
+    fn clearing_progress_keeps_the_name_without_a_resume_time_or_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("A film.mp4");
+        std::fs::write(&file, b"").unwrap();
+        let path = file.to_str().unwrap().to_owned();
+        let (name, found, progress) = recent_item((path.clone(), None)).unwrap();
+        assert_eq!((name.as_str(), found, progress), ("A film", file, None));
+        assert!(recent_item((path, Some(vec![1, 7]))).is_none());
+        assert!(recent_item((dir.path().to_str().unwrap().into(), None)).is_none());
+        assert!(recent_item(("relative.mp4".into(), None)).is_none());
+    }
+
+    #[test]
+    fn a_sanitized_recent_item_always_has_a_spoken_name() {
+        for path in ["\u{202e}.mp4", "   .mp4", "\t.mov"] {
+            let name = title(Path::new(path));
+            assert!(!name.trim().is_empty());
+            assert!(!name.contains(iris_base::text::is_control_or_bidi));
+        }
+    }
 
     #[test]
     fn the_rest_of_a_film_reads_like_speech() {

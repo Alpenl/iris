@@ -1124,6 +1124,7 @@ impl Windows {
                     return;
                 }
                 let prune = matches!(op, HistoryOp::Prune);
+                let changed = matches!(result, Ok(Ok(_)));
                 w.bridge.history_status = Some(match result {
                     Ok(Ok((n, counts))) => {
                         match (op, counts) {
@@ -1162,7 +1163,7 @@ impl Windows {
                     )
                     .into(),
                 });
-                if matches!(op, HistoryOp::Recent | HistoryOp::Prune) {
+                if changed {
                     refresh_all_recent(cx);
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);

@@ -565,6 +565,7 @@ impl Desktop {
                 self.perform(Action::Hwdec(desired), cx);
             }
         }
+        self.local_preferences = prefs.clone();
         if prefs.resume_playback != prev_resume
             && self.mode == startup::Mode::Normal
             && !self.reference_mode().preview()
@@ -583,7 +584,6 @@ impl Desktop {
         {
             self.apply_policy(Policy::from(prefs), window, cx);
         }
-        self.local_preferences = prefs.clone();
     }
 
     pub(super) fn live_playback(&self) -> bool {
@@ -691,6 +691,7 @@ impl Desktop {
             return false;
         }
         self.diagnostics.close();
+        self.clear_recent_items(cx);
         self.clock_task = None;
         self.inputs.stop();
         self.gallery.retire_slideshow();
