@@ -75,6 +75,33 @@ python3 -E -S -B source/scripts/official_packages.py verify frozen
 
 核对两次报告的 `static_archives`、`index_sha256` 和 `source_sha256`。两份内置包完整时，缺少正式签批仍会显示 `readiness: blocked`。另行核对六个候选时，使用 `verify-candidates 目录 --index-sha256 独立保存的摘要`。归档保留 WebDAV 脚本和声明、四份待选插件工程与 `crates/iris-plugin-host/examples/distribution.rs`。候选检查不授予安装权限。
 
+### 离线重建四份按需插件
+
+这一步另需锁定工具链的 `wasm32-unknown-unknown` 目标和四份独立的 Cargo 锁。它们当前共用 11 个注册表依赖，其中 `memchr 2.8.4` 未包含在桌面依赖归档中。按[查看器锁文件](../../tests/fixtures/learning/document-viewer/Cargo.lock)及其余三个项目的锁核对 crates.io 来源、版本和校验值。缺项时停止，不能用桌面锁中的版本替换。
+
+在准备机上从同一修订执行下列命令。将 `GUEST_HOME` 设为仓外尚不存在的绝对路径。依赖已缓存时可附加 `--offline`。独立保存依赖目录的文件清单和归档摘要。
+
+```sh
+mkdir "$GUEST_HOME"
+cargo vendor --locked --versioned-dirs \
+  --manifest-path tests/fixtures/learning/document-viewer/Cargo.toml \
+  --sync tests/fixtures/learning/culling/Cargo.toml \
+  --sync tests/fixtures/learning/highlights/Cargo.toml \
+  --sync tests/fixtures/learning/notebook/Cargo.toml \
+  "$GUEST_HOME/deps" > "$GUEST_HOME/config.toml"
+```
+
+在复建机上核对每份 `.cargo-checksum.json` 中的包摘要与文件摘要，将配置中的 `directory` 指向复建机的 `$GUEST_HOME/deps` 绝对路径。另取一份已核实的 Iris 源码归档单独解包，避免继承桌面复建生成的 `.cargo/config.toml`。在这份源码的根目录执行以下命令。`GUESTS` 是新的仓外绝对路径，`PIN` 来自相同构建环境的独立记录。
+
+```sh
+CARGO_HOME="$GUEST_HOME" CARGO_NET_OFFLINE=true python3 -E -S -B scripts/official_packages.py assemble "$GUESTS"
+python3 -E -S -B scripts/official_packages.py verify-candidates "$GUESTS" --index-sha256 "$PIN"
+```
+
+不同主机的独立重建结果要分开记录。未签名联调时，Ubuntu x86_64 在两个独立目录中组装，逐字节核对六个归档及索引。四个原生目标共用核对后的同一批归档和独立记录的索引摘要。其他主机重建的包不能替换其中任何一份。
+
+### 从桌面源码回放插件测试
+
 还可在同一输出根目录下复验源码是否足以运行插件测试。以下 POSIX 示例接在 `--metadata` 后执行，沿用本次新建的 Cargo 主目录和目标目录。在 `source/` 内运行测试，确保它们能读到示例的实际清单、脚本和资源。缺一份示例或依赖时应先修正归档输入，不能从工作检出拷贝补齐。
 
 ```sh
