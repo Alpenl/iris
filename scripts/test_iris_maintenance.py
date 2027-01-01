@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,52 @@ class Repository(unittest.TestCase):
 
     def command(self, *args, expected=0):
         return self.result(self.spawn(*args), expected)
+
+
+class Harness(Repository):
+    def test_a_clean_cli_without_skills_keeps_the_same_task_and_stops_on_missing_tools(self):
+        source = Path(__file__).resolve().parents[1]
+        names = ("scripts/dev.py", "scripts/dev_disk.py", "scripts/iris_tasks.py", "scripts/docs_baseline.py",
+                 "scripts/rust_tests.py", "scripts/run_evidence.py", "scripts/fixtures/iris-next-acceptance.json",
+                 "scripts/fixtures/iris-next-baseline.json", "docs/TASKS.md", "docs/ACCEPTANCE.md",
+                 "docs/FEATURES.md", "docs/ARCHITECTURE-ACCEPTANCE.md")
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, path)
+        self.git("add", ".")
+        self.git("commit", "-qm", "fresh checkout")
+        cli = [sys.executable, "-B", str(self.root / "scripts/dev.py"), "task", "M0-4g"]
+
+        def query():
+            return json.loads(subprocess.check_output(cli, cwd=self.tmp, env=self.env, timeout=15))
+
+        plain = query()
+        self.assertFalse(plain["dirty"])
+        self.assertTrue(plain["manual_review_required"])
+        for role in ("task", "fix", "review", "handoff"):
+            name = f".agents/skills/iris-{role}/SKILL.md"
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, self.root / name)
+        self.assertEqual(query()["tasks"], plain["tasks"])
+        self.env["PATH"] = str(self.tmp / "no-tools")
+        missing = query()
+        self.assertIsNone(missing["revision"])
+        self.assertTrue(missing["manual_review_required"])
+        self.assertFalse(missing["history_audited"])
+        self.assertEqual(missing["evidence"], "invalid")
+        self.assertEqual(missing["history"], "unavailable")
+        self.assertEqual(missing["tasks"][0]["expected"], plain["tasks"][0]["expected"])
+        self.assertEqual(json.loads(subprocess.check_output([*cli[:-1], "ready"], cwd=self.tmp, env=self.env,
+                                                           timeout=15))["tasks"], [])
+        fake = self.tmp / "evidence.json"
+        fake.write_text(json.dumps(dict(schema=1, task="M0-4g", base=self.base, revision=plain["revision"],
+                                       dirty=False, checks=[dict(id=key, status="passed", matched=1, sha256=sha(key))
+                                                           for key in ("local", "ci")])), encoding="utf-8")
+        failed = subprocess.run([*cli, "--base", self.base, "--verify", str(fake)], cwd=self.tmp, env=self.env,
+                                capture_output=True, timeout=15)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn(b"summary_valid", failed.stdout)
 
 
 class Claims(Repository):

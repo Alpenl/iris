@@ -672,13 +672,15 @@ def task_context(root, key, source):
     require(key in records or key in pending or key == "ready", f"Unknown task or feature: {key}")
     context = {"schema": 1, "query": key, "revision": source[0], "dirty": source[1],
                "evidence": "not_checked", "manual_review_required": True,
-               "history": history_scope(root), "history_audited": False}
+               "history": "unavailable", "history_audited": False}
     try:
+        context["history"] = history_scope(root)
         approved = check_approvals(root, records)
         check_history(root, records)
     except (ValueError, OSError, RuntimeError) as exc:
         # Recovery needs the graph even when the old evidence is gone. Never authorize with this result.
-        context.update(evidence="invalid", error=str(exc))
+        error = "Cannot read local Git history or evidence" if isinstance(exc, OSError) else str(exc)
+        context.update(evidence="invalid", error=error)
         approved = {}
     if approved.get("M0-6e", {}).get("pptx") == "included" and "M3-2f" not in approved:
         records["M3-2h"]["blocked_by"].append("M3-2f")
