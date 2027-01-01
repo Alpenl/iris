@@ -1,5 +1,5 @@
 """The six-product inventory and the two immutable distribution files have different gates."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import errno
 from hashlib import sha256
 import io
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -23,6 +24,106 @@ class OfficialPackages(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).resolve() / "prepared"
         self.originals = packages.source.ROOT / "Resources/Plugins"
+
+    def test_guest_does_not_package_cargos_linked_cache_or_inherit_host_flags(self):
+        root = self.folder / "checkout with spaces"
+        release = root / "target" / packages.legacy.TARGET / "release"
+        release.mkdir(parents=True)
+        inputs = packages._guest_inputs()
+        relative = packages.ON_DEMAND[0][2]
+        crate = "studio-document-viewer"
+        name = "studio_document_viewer.wasm"
+        cache = release / "cache.wasm"
+        cache.write_bytes(b"cached")
+        os.link(cache, release / name)
+        cargo = self.folder / "cargo home"
+        registry = cargo / "registry/src/local-index"
+        registry.mkdir(parents=True)
+        rustup = self.folder / "rustup home"
+        host = dict(CARGO_HOME=str(cargo), RUSTUP_HOME=str(rustup), RUSTUP_TOOLCHAIN="stable",
+                    CARGO_BUILD_BUILD_DIR=str(self.folder / "shared build"),
+                    CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_INCREMENTAL="0",
+                    RUSTFLAGS="--cfg=host", CARGO_ENCODED_RUSTFLAGS="--cfg=host")
+
+        def build(command, **options):
+            self.assertIn("--offline", command)
+            self.assertIn("--locked", command)
+            self.assertIn("--release", command)
+            self.assertEqual(command[command.index("--target") + 1], packages.legacy.TARGET)
+            self.assertEqual(command[command.index("--target-dir") + 1], root / "target")
+            output = Path(command[-1].removeprefix("--emit=link="))
+            self.assertEqual(output.name, name)
+            self.assertFalse(output.exists())
+            output.write_bytes(b"fresh")
+
+        with (patch.dict(os.environ, host),
+              patch.object(packages.subprocess, "Popen", side_effect=FileNotFoundError),
+              patch.object(packages.subprocess, "run", side_effect=build) as run):
+            self.assertEqual(packages._guest_wasm(root, inputs, relative, crate), b"fresh")
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(os.environ["CARGO_PROFILE_RELEASE_LTO"], "off")
+        self.assertEqual(cache.read_bytes(), b"cached")
+        toolchain = tomllib.loads(inputs["rust-toolchain.toml"].decode())["toolchain"]
+        self.assertEqual(env["RUSTUP_TOOLCHAIN"], toolchain["channel"])
+        for key in ("CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_DEBUG", "CARGO_INCREMENTAL",
+                    "CARGO_BUILD_BUILD_DIR", "RUSTFLAGS"):
+            self.assertNotIn(key, env)
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertNotIn("--cfg=host", flags)
+        self.assertIn(f"--remap-path-prefix={root}=/iris", flags)
+        self.assertIn(f"--remap-path-prefix={registry}=/cargo/deps", flags)
+        self.assertIn(f"--remap-path-prefix={rustup}=/rustup", flags)
+
+    def test_build_rejects_linked_output_host_paths_and_changed_staged_sources(self):
+        inputs = packages._guest_inputs()
+        relative = packages.ON_DEMAND[0][2]
+        for case in ("linked", "host_path", "source_changed"):
+            root = self.folder / case
+
+            def build(command, **options):
+                output = Path(command[-1].removeprefix("--emit=link="))
+                output.write_bytes(str(root).encode() if case == "host_path" else b"fresh")
+                if case == "linked":
+                    os.link(output, root / "mirror.wasm")
+                if case == "source_changed":
+                    (root / "studio-document-viewer/crates/iris-api/src/lib.rs").write_bytes(b"changed")
+
+            with (self.subTest(case=case), patch.object(packages.subprocess, "run", side_effect=build) as run,
+                  patch.object(packages.subprocess, "Popen", side_effect=FileNotFoundError),
+                  self.assertRaises((RuntimeError, ValueError))):
+                packages._guest_wasm(root, inputs, relative, "studio-document-viewer")
+            run.assert_called_once()
+
+    def test_scratch_workspaces_bind_each_original_profile_lock_and_path_dependency(self):
+        inputs = packages._guest_inputs()
+        for _, identity, relative in packages.ON_DEMAND:
+            with self.subTest(identity=identity):
+                files = packages._guest_project(inputs, relative)
+                manifest = relative + "/Cargo.toml"
+                original = tomllib.loads(inputs[manifest].decode())
+                workspace = tomllib.loads(files["Cargo.toml"].decode())
+                self.assertEqual(workspace["profile"], original.pop("profile"))
+                self.assertEqual(workspace["workspace"]["members"], [relative])
+                self.assertEqual(original.pop("workspace"), {})
+                self.assertEqual(tomllib.loads(files[manifest].decode()), original)
+                self.assertEqual(files["Cargo.lock"], inputs[relative + "/Cargo.lock"])
+                self.assertEqual(files[relative + "/plugin.json"], inputs[relative + "/plugin.json"])
+                self.assertEqual(files["crates/Cargo.toml"], inputs["Cargo.toml"])
+                for name, data in inputs.items():
+                    if name.startswith(("crates/", relative + "/src/")):
+                        self.assertEqual(files[name], data)
+                with self.assertRaises(ValueError):
+                    packages._guest_project(inputs | {manifest: inputs[manifest] + b"\n[workspace.extra]\n"}, relative)
+
+    def test_candidate_failure_identifies_guest_and_stage_without_local_paths(self):
+        for failure, stage in ((OSError(str(self.folder)), "build"), (b"invalid", "Wasm")):
+            with (self.subTest(stage=stage), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(packages, "_guest_wasm", side_effect=[failure])):
+                self.assertEqual(packages.main(["assemble", str(self.folder)]), 1)
+                self.assertIn("studio.document-viewer", errors.getvalue())
+                self.assertIn(stage, errors.getvalue())
+                self.assertNotIn(str(self.folder), errors.getvalue())
+                self.assertFalse(self.folder.exists())
 
     def test_frozen_guide_and_adapted_provider_are_packaged_independently(self):
         current = packages.bundled_candidates()
@@ -55,9 +156,9 @@ class OfficialPackages(unittest.TestCase):
         # Readback must bind the checked-out sources and dependency locks, even
         # when the pinned bytes in the transport directory are still intact.
         original = packages._small
-        for path in ("tests/fixtures/learning/notebook/src/lib.rs",
-                     "tests/fixtures/learning/highlights/Cargo.lock",
-                     "crates/iris-api/src/lib.rs", "crates/iris-plugin-sdk/Cargo.toml"):
+        for path in ("crates/iris-api/src/lib.rs", "crates/iris-plugin-sdk/Cargo.toml",
+                     *(f"{relative}/{name}" for _, _, relative in packages.ON_DEMAND
+                       for name in ("src/lib.rs", "Cargo.lock", "Cargo.toml"))):
             def changed(item):
                 data = original(item)
                 return data + b"\n" if item == packages.source.ROOT / path else data
@@ -76,12 +177,14 @@ class OfficialPackages(unittest.TestCase):
             packages.verify_candidates(self.folder, pin)
 
     def command(self, *args, exit_code=0):
-        output = io.StringIO()
-        with redirect_stdout(output):
+        # A redirected Windows pipe can still be cp1252 with Python -E -S.
+        with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as output, redirect_stdout(output):
             code = packages.main([str(arg) for arg in args])
-        self.assertEqual(code, exit_code, output.getvalue())
-        result = json.loads(output.getvalue())
-        self.assertNotIn(str(self.folder), output.getvalue())
+            output.flush()
+            report = output.buffer.getvalue().decode("ascii")
+        self.assertEqual(code, exit_code, report)
+        result = json.loads(report)
+        self.assertNotIn(str(self.folder), report)
         self.assertEqual(result["installable_archives"], [])
         self.assertEqual(result["readiness"], "blocked")
         self.assertEqual(len(result["products"]), 6)

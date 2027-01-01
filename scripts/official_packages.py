@@ -14,6 +14,7 @@ readback requires a separately retained index digest. None of these operations
 executes a guest, creates trust, writes a profile or authorizes a release.
 """
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 import io
 import json
@@ -22,6 +23,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import tempfile
 import tomllib
 from types import SimpleNamespace
 import zipfile
@@ -37,6 +39,7 @@ else:
 # Use the existing M3-2d bounded extraction, author SDK contract checks and
 # static Wasm export reader. Never invoke its Git inventory or discover tools.
 legacy = SimpleNamespace(**runpy.run_path(str(source.ROOT / "tools/cli/tests/legacy_packages.py")))
+builder = SimpleNamespace(**runpy.run_path(str(source.ROOT / source.BUILDER)))
 SHIPPED = {
     "iris.guides": ("构图辅助线", "0.0.7"),
     "iris.webdav": ("NAS 文件来源", "0.0.13"),
@@ -51,6 +54,18 @@ ON_DEMAND = (
     ("媒体笔记", "studio.notebook", "tests/fixtures/learning/notebook"),
 )
 CANDIDATES = "CANDIDATES.json"
+
+
+class _GuestError(ValueError):
+    """Only the expected project ID and a fixed stage name are safe to print."""
+
+
+@contextmanager
+def _checking(identity, stage):
+    try:
+        yield
+    except legacy.INVALID as error:
+        raise _GuestError(f"{identity} failed during {stage}.") from error
 
 
 def _records(index):
@@ -114,12 +129,57 @@ def bundled_candidates():
             "iris.webdav": (manifest["version"], legacy.packed(parts))}
 
 
-def _guest_wasm(project, crate):
-    target = source.ROOT / "target/next-guests"
-    subprocess.run(["cargo", "build", "--locked", "--offline", "--release", "--target", legacy.TARGET,
-                    "--target-dir", target, "--manifest-path", project / "Cargo.toml"],
-                   cwd=source.ROOT, check=True, stdout=sys.stderr)
-    return _small(target / legacy.TARGET / "release" / (crate.replace("-", "_") + ".wasm"))
+def _guest_project(inputs, relative):
+    # Cargo hashes the absolute paths of dependencies outside the workspace
+    # into crate IDs, even with rustc path remapping. Move only this guest's
+    # workspace and profile to the common ancestor of its sources and SDK.
+    manifest = f"{relative}/Cargo.toml"
+    text = inputs[manifest].decode()
+    package, marker, profile_text = text.partition("[workspace]")
+    parsed = tomllib.loads(text)
+    workspace = parsed.pop("workspace")
+    profile = parsed.pop("profile")
+    require(marker and workspace == {} and parsed["package"]["edition"] == "2024",
+            "Unexpected standalone guest workspace")
+    require(tomllib.loads(package) == parsed and tomllib.loads(profile_text) == {"profile": profile},
+            "Guest manifest changed while staging")
+    header = f'[workspace]\nmembers = ["{relative}"]\nexclude = ["crates"]\nresolver = "3"\n'
+    files = {name: data for name, data in inputs.items() if name.startswith(("crates/", relative + "/src/"))}
+    # SDK and API inherit their settings from the unmodified host manifest.
+    # They remain dependencies, not workspace members with dev-dependencies.
+    files["crates/Cargo.toml"] = inputs["Cargo.toml"]
+    files[manifest] = package.encode()
+    files[f"{relative}/plugin.json"] = inputs[f"{relative}/plugin.json"]
+    files["Cargo.toml"] = (header + profile_text).encode()
+    files["Cargo.lock"] = inputs[f"{relative}/Cargo.lock"]
+    return files
+
+
+def _guest_wasm(folder, inputs, relative, crate):
+    project = folder / crate
+    files = _guest_project(inputs, relative)
+    source._write(project, files)
+    # The desktop preview sets its own release profile. Each standalone guest
+    # must use its locked manifest, toolchain and the official path remapping.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("CARGO_PROFILE_RELEASE_")
+           and key not in {"CARGO_INCREMENTAL", "CARGO_BUILD_BUILD_DIR", "RUSTFLAGS"}}
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    env["RUSTUP_TOOLCHAIN"] = tomllib.loads(inputs["rust-toolchain.toml"].decode())["toolchain"]["channel"]
+    flags = builder.build_remap_rustflags(env) + f"\x1f--remap-path-prefix={folder}=/iris"
+    if os.name == "nt":
+        flags += f"\x1f@{builder.write_remap_args_file(folder, env)}"
+    env["CARGO_ENCODED_RUSTFLAGS"] = flags
+    # Cargo can hard-link release/*.wasm to the build cache on Linux.
+    # Emit a fresh, independent link output with the same Wasm module name.
+    output = folder / (crate.replace("-", "_") + ".wasm")
+    subprocess.run(["cargo", "rustc", "--locked", "--offline", "--release", "--target", legacy.TARGET,
+                    "--target-dir", folder / "target", "--manifest-path", project / relative / "Cargo.toml",
+                    "--", f"--emit=link={output}"], cwd=source.ROOT, env=env, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    source._unchanged(project, files)
+    wasm = _small(output)
+    builder.verify_wasm_no_host_paths(wasm, env, extra_prefixes=(folder,))
+    return wasm
 
 
 def _guest_inputs():
@@ -141,12 +201,12 @@ def _guest_inputs():
                     pending.append(path)
                 else:
                     inputs.add(path)
-    records = {p.relative_to(root).as_posix(): sha256(_small(p)).hexdigest() for p in inputs}
-    return sha256(json.dumps(records, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    return {p.relative_to(root).as_posix(): _small(p) for p in inputs}
 
 
-def _candidate_files(read=None):
+def _candidate_files(*, build=None, read=None):
     """Generate the exact set from the checkout, taking only Wasm bytes from a pinned readback."""
+    require((build is None) != (read is None), "Choose either a fresh build or a pinned readback")
     files = {}
     rows = []
 
@@ -165,29 +225,35 @@ def _candidate_files(read=None):
         record(identity, version, True, archive)
     inputs = _guest_inputs()
     for _, identity, relative in ON_DEMAND:
-        project = source.ROOT / relative
-        cargo = tomllib.loads(_small(project / "Cargo.toml").decode())["package"]
-        raw = _small(project / "plugin.json")
-        m = legacy.parse_evidence_json(raw)
-        legacy.plugin.validate_manifest(m)
-        legacy.declarations(m)
-        require(m["id"] == identity and m["version"] == cargo["version"]
-                and cargo["name"] == identity.replace(".", "-") and m["entry"] == "plugin.wasm",
-                "Candidate project mismatch")
-        wasm = (_guest_wasm(project, cargo["name"]) if read is None
-                else read(identity, m["version"]))
-        legacy.wasm_exports(wasm)
-        record(identity, m["version"], False, legacy.packed({"plugin.json": raw, "plugin.wasm": wasm}))
+        with _checking(identity, "manifest validation"):
+            cargo = tomllib.loads(inputs[f"{relative}/Cargo.toml"].decode())["package"]
+            raw = inputs[f"{relative}/plugin.json"]
+            m = legacy.parse_evidence_json(raw)
+            legacy.plugin.validate_manifest(m)
+            legacy.declarations(m)
+            require(m["id"] == identity and m["version"] == cargo["version"]
+                    and cargo["name"] == identity.replace(".", "-") and m["entry"] == "plugin.wasm",
+                    "Candidate project mismatch")
+        with _checking(identity, "offline build" if read is None else "archive readback"):
+            wasm = (_guest_wasm(build, inputs, relative, cargo["name"]) if read is None
+                    else read(identity, m["version"]))
+        with _checking(identity, "Wasm validation"):
+            legacy.wasm_exports(wasm)
+        with _checking(identity, "packaging"):
+            record(identity, m["version"], False, legacy.packed({"plugin.json": raw, "plugin.wasm": wasm}))
     require(inputs == _guest_inputs(), "Candidate inputs changed during packaging")
+    records = {name: sha256(data).hexdigest() for name, data in inputs.items()}
+    stamp = sha256(json.dumps(records, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
     index = dict(schema="iris-offline-candidates/v2", release_eligible=False,
-                 guest_inputs_sha256=inputs, packages=rows)
+                 guest_inputs_sha256=stamp, packages=rows)
     files[CANDIDATES] = (json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
     return files
 
 
 def assemble(destination):
     target = _fresh(destination, source.ROOT / "Resources")
-    files = _candidate_files()
+    with tempfile.TemporaryDirectory(prefix="iris-next-guests-") as scratch:
+        files = _candidate_files(build=Path(scratch).resolve())
     _prepare_copy(target, files, CANDIDATES)
     return verify_candidates(target, sha256(files[CANDIDATES]).hexdigest())
 
@@ -208,7 +274,7 @@ def verify_candidates(directory, expected):
                     "Expected bounded stored Wasm")
             return package.read(member)
 
-    files = _candidate_files(read)
+    files = _candidate_files(read=read)
     source._unchanged(directory, files)
     require(files[CANDIDATES] == index, "Index does not describe this checkout")
     return dict(doc, index_sha256=expected)
@@ -293,13 +359,16 @@ def main(argv=None):
         try:
             report = (assemble(args.directory) if args.operation == "assemble"
                       else verify_candidates(args.directory, args.index_sha256))
+        except _GuestError as error:
+            print(error, file=sys.stderr)
+            return 1
         except legacy.INVALID:
             print("Cannot verify the complete offline candidate set.", file=sys.stderr)
             return 1
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
-    report = inventory(args.operation, getattr(args, "directory", None))
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        report = inventory(args.operation, getattr(args, "directory", None))
+    # JSON escapes preserve the product names even on a redirected Windows pipe.
+    print(json.dumps(report, indent=2))
     return int("error" in report or (args.operation == "inventory" and report["readiness"] != "ready"))
 
 
