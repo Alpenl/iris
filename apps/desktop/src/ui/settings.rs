@@ -463,9 +463,22 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let leave_sidebar_search = self.search.read(cx).focus.is_focused(window);
+        let search = self.search.read(cx);
+        if search.draft.mark.is_some()
+            || search.draft.error.is_some()
+            || search.draft.text != self.query
+            || !catalog::search(&self.state, &self.query, self.appearance.english()).contains(hit)
+        {
+            return;
+        }
+        let leave_sidebar_search = search.focus.is_focused(window);
         self.clear_search(window, cx);
         match &hit.target {
+            SearchTarget::Local(action) => {
+                if let Some(command) = action.command(&self.state) {
+                    self.emit(command, window, cx);
+                }
+            }
             SearchTarget::Category(category) => {
                 self.select_category(*category, cx);
             }
@@ -523,7 +536,13 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search.read(cx).draft.mark.is_some() {
+        let field = self.search.read(cx);
+        if !field.focus.is_focused(window)
+            || field.draft.mark.is_some()
+            || event.prefer_character_input
+            || event.is_held
+            || event.keystroke.modifiers.modified()
+        {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -1348,13 +1367,13 @@ impl SettingsWindow {
                 items.push(muted_note(empty, 24., t));
                 return items;
             }
-            for (index, hit) in hits.into_iter().enumerate() {
+            for hit in hits {
                 let entity = cx.entity().downgrade();
                 let hit_act = hit.clone();
                 items.push(
                     on_activate(
                         a11y_button(
-                            format!("settings-hit-{index}"),
+                            hit.control_id,
                             format!("{} {}", hit.title, hit.breadcrumb),
                             t,
                         )

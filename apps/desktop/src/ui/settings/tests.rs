@@ -7,8 +7,8 @@ use super::{
     },
     types::{
         AboutLink, AboutSnapshot, Category, GeneralSnapshot, GestureRow, PluginEntry,
-        PluginsSnapshot, PresetEntry, PresetsSnapshot, SettingsState, ShortcutConflict,
-        ShortcutRow, ShortcutsSnapshot, Subpage,
+        PluginsSnapshot, PresetEntry, PresetsSnapshot, SettingsCommand, SettingsState,
+        ShortcutConflict, ShortcutRow, ShortcutsSnapshot, Subpage,
     },
     valid_confirm_key, valid_recording_target,
 };
@@ -102,6 +102,72 @@ fn sample_state() -> SettingsState {
 
 fn has_hit(state: &SettingsState, q: &str, en: bool, f: impl Fn(&SearchTarget) -> bool) -> bool {
     search(state, q, en).iter().any(|h| f(&h.target))
+}
+
+#[test]
+fn local_help_and_feedback_can_be_found_without_any_external_links() {
+    let mut state = sample_state();
+    state.about.links.clear();
+    for (queries, expected) in [
+        (
+            ["帮助与入门", "getting started", "help"],
+            SettingsCommand::OpenHelp,
+        ),
+        (
+            ["离线反馈", "Offline feedback", "feedback"],
+            SettingsCommand::OpenFeedback,
+        ),
+    ] {
+        for query in queries {
+            for english in [false, true] {
+                let hits = search(&state, query, english);
+                let Some(SearchTarget::Local(action)) = hits.first().map(|hit| &hit.target) else {
+                    panic!("missing local action for {query}");
+                };
+                assert_eq!(action.command(&state).as_ref(), Some(&expected));
+                assert_eq!(hits[0].breadcrumb, Category::About.label(english));
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostic_search_rechecks_availability_before_opening_the_preview() {
+    let mut state = sample_state();
+    for english in [false, true] {
+        for query in ["导出离线诊断包", "Export offline diagnostics"] {
+            state.general.local_recording = None;
+            assert!(search(&state, query, english).is_empty());
+            for recording in [true, false] {
+                state.general.local_recording = Some(recording);
+                let hits = search(&state, query, english);
+                let SearchTarget::Local(action) = hits[0].target else {
+                    panic!("expected a preview action");
+                };
+                assert_eq!(
+                    action.command(&state),
+                    Some(SettingsCommand::ExportDiagnostics)
+                );
+                state.general.local_recording = None;
+                assert_eq!(action.command(&state), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_search_controls_follow_the_target_across_filters_and_languages() {
+    let mut state = sample_state();
+    state.general.local_recording = Some(true);
+    let result = |q: &str, english| search(&state, q, english).remove(0).control_id;
+    assert_eq!(result("帮助与入门", false), result("getting started", true));
+    assert_ne!(result("帮助与入门", false), result("离线反馈", false));
+    assert_ne!(result("离线反馈", false), result("导出离线诊断包", false));
+    let hits = search(&state, "offline", true);
+    assert!(hits.len() >= 2);
+    for hit in hits {
+        assert_eq!(result(&hit.title, true), hit.control_id);
+    }
 }
 
 #[test]

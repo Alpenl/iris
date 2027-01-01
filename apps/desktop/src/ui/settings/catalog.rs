@@ -1,7 +1,7 @@
 //! Declarative catalog for all 49 persisted [`Preferences`] fields, subpage
 //! navigation rows, and unified bilingual cross-page search.
 
-use super::types::{Category, SettingsState, ShortcutRow, Subpage};
+use super::types::{Category, SettingsCommand, SettingsState, ShortcutRow, Subpage};
 use crate::ui::kit::builtin_themes;
 use iris_base::text::CaseInsensitiveNeedle;
 use iris_data::config::{Change, Preferences};
@@ -469,6 +469,44 @@ pub(crate) fn timeline_caption(prefs: &Preferences, english: bool) -> &'static s
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAction {
+    Help,
+    Feedback,
+    Diagnostics,
+}
+
+impl LocalAction {
+    pub(super) fn command(self, state: &SettingsState) -> Option<SettingsCommand> {
+        match self {
+            Self::Help => Some(SettingsCommand::OpenHelp),
+            Self::Feedback => Some(SettingsCommand::OpenFeedback),
+            Self::Diagnostics => state
+                .general
+                .local_recording
+                .map(|_| SettingsCommand::ExportDiagnostics),
+        }
+    }
+}
+
+const LOCAL_ACTIONS: &[(LocalAction, LocalizedText, &str)] = &[
+    (
+        LocalAction::Help,
+        opt("帮助与入门", "Getting started"),
+        "help guide tutorial 引导",
+    ),
+    (
+        LocalAction::Feedback,
+        opt("离线反馈", "Offline feedback"),
+        "免登录反馈 composer",
+    ),
+    (
+        LocalAction::Diagnostics,
+        opt("导出离线诊断包", "Export offline diagnostics"),
+        "本机诊断 diagnostic preview",
+    ),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SearchTarget {
     Setting {
@@ -481,12 +519,14 @@ pub(crate) enum SearchTarget {
         subpage: Subpage,
     },
     Category(Category),
+    Local(LocalAction),
     Gestures,
     ShortcutQuery(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SearchHit {
+    pub(crate) control_id: String,
     pub(crate) title: String,
     pub(crate) breadcrumb: String,
     pub(crate) target: SearchTarget,
@@ -816,13 +856,27 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         return Vec::new();
     }
     let mut hits = Vec::new();
-    let mut push = |title: String, breadcrumb: String, target| {
+    let mut push = |control_id: String, title: String, breadcrumb: String, target| {
         hits.push(SearchHit {
+            control_id,
             title,
             breadcrumb,
             target,
         });
     };
+
+    for &(action, title, aliases) in LOCAL_ACTIONS {
+        if action.command(state).is_some()
+            && terms.all(|term| loc_term(title, term) || term.matches(aliases))
+        {
+            push(
+                format!("settings-hit-local-{action:?}"),
+                title.get(english).into(),
+                Category::About.label(english).into(),
+                SearchTarget::Local(action),
+            );
+        }
+    }
 
     if terms.all(theme_matches_term)
         || state
@@ -831,6 +885,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
             .any(|pt| terms.all(|t| any_term(&[&pt.label, &pt.plugin_id, "主题", "theme"], t)))
     {
         push(
+            "settings-hit-theme".into(),
             super::tr(english, "主题", "Theme").to_owned(),
             breadcrumb(Category::Appearance, false, english),
             SearchTarget::Setting {
@@ -844,6 +899,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     for spec in SETTINGS {
         if terms.all(|t| setting_matches_term(spec, t)) {
             push(
+                format!("settings-hit-{}", spec.id.id()),
                 spec.title.get(english).to_owned(),
                 breadcrumb(spec.category, spec.advanced, english),
                 SearchTarget::Setting {
@@ -862,6 +918,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         if terms.all(|t| loc_term(link.title, t) || link.desc.is_some_and(|d| loc_term(d, t))) {
             let sub = link.subpage_kind.to_subpage();
             push(
+                format!("settings-hit-{}", link.subpage_kind.id()),
                 link.title.get(english).to_owned(),
                 format!(
                     "{} › {}",
@@ -882,6 +939,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
             t.matches(&g.label_zh) || t.matches(&g.label_en)
         }) {
             push(
+                format!("settings-hit-gesture-{}-{}", g.content, g.slot),
                 super::tr(english, &g.label_zh, &g.label_en).to_owned(),
                 format!(
                     "{} › {}",
@@ -898,6 +956,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         if shortcut_row_matches_terms(row, &terms) {
             let title = super::tr(english, &row.label_zh, &row.label_en).to_owned();
             push(
+                format!("settings-hit-key-{}-{}", state.shortcuts.scope, row.id),
                 title.clone(),
                 shortcuts_crumb.to_owned(),
                 SearchTarget::ShortcutQuery(title),
@@ -910,6 +969,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     for p in &state.plugins.plugins {
         if terms.all_with_mask(plugin_mask, |t| t.matches(&p.name) || t.matches(&p.summary)) {
             push(
+                format!("settings-hit-plugin-{}", p.id),
                 p.name.clone(),
                 plugins_crumb.to_owned(),
                 SearchTarget::Subpage {
@@ -930,6 +990,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
             )
         }) {
             push(
+                format!("settings-hit-link-{}", link.id),
                 super::tr(english, &link.label_zh, &link.label_en).to_owned(),
                 about_crumb.to_owned(),
                 SearchTarget::Category(Category::About),
