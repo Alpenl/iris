@@ -116,17 +116,12 @@ fn open_with_sink<const TIMED_NULL: bool>(
         ("decoder-frame-drop-count", Format::Int),
         ("chapter-list/count", Format::Int),
         ("chapter", Format::Int),
+        ("avsync", Format::Double),
     ]
     .into_iter()
     .enumerate()
     {
         client.observe_property(i as u64 + 1, name, format)?;
-    }
-    if matches!(
-        input,
-        crate::PlaybackInput::Live(_) | crate::PlaybackInput::Split(_)
-    ) {
-        client.observe_property(1001, "avsync", Format::Double)?;
     }
     audio_output::register(&client)?;
     decoder::register(&client);
@@ -157,7 +152,6 @@ struct Observed {
     transform: Transform,
     pending_video: Vec<Command>,
     aid: Option<u32>,
-    tracks: Vec<u32>,
     audio_names: Arc<[TrackName]>,
     track_revision: u64,
     chapter_count: usize,
@@ -233,11 +227,14 @@ impl Observed {
     }
 
     fn stats(&self) -> PlaybackStats {
+        let audio_active = self.aid.is_some() && self.audio_output && self.audio_samples;
         PlaybackStats {
             vo_dropped_frames: self.vo_dropped_frames,
             decoder_dropped_frames: self.decoder_dropped_frames,
-            av_sync_ms: self.av_sync_ms,
-            audio_active: self.aid.is_some() && self.audio_output && self.audio_samples,
+            av_sync_ms: self.av_sync_ms.filter(|_| {
+                audio_active && self.can_step_frames() && !self.seeking && !self.state.ended
+            }),
+            audio_active,
         }
     }
 
@@ -322,17 +319,17 @@ impl Observed {
             Action::SelectAudio(choice) if track.includes(choice) => choice.ordinal - 1,
             _ => return None,
         };
-        self.tracks.get(index).copied()
+        self.audio_names.get(index).map(|track| track.id)
     }
 
     fn refresh_audio(&mut self) {
         self.state.audio = self
-            .tracks
+            .audio_names
             .iter()
-            .position(|&id| Some(id) == self.aid)
+            .position(|track| Some(track.id) == self.aid)
             .map(|index| AudioTrack {
                 ordinal: index + 1,
-                count: self.tracks.len(),
+                count: self.audio_names.len(),
                 revision: self.track_revision,
             });
     }
@@ -417,6 +414,7 @@ impl Observed {
                 };
             }
             ("current-ao", value) => {
+                self.av_sync_ms = None;
                 self.audio_output = matches!(value, Value::Str(v) if !v.is_empty())
             }
             ("audio-params/samplerate", value) => {
@@ -444,6 +442,7 @@ impl Observed {
                 self.refresh_chapter();
             }
             ("aid", value) => {
+                self.av_sync_ms = None;
                 self.aid = pos_id(value);
                 self.refresh_audio();
             }
@@ -460,18 +459,16 @@ impl Observed {
                 .into_iter()
                 .partition(|track| track.kind == TrackKind::Audio);
                 self.subtitles.embedded_tracks(&captions);
-                let tracks: Vec<_> = audio.iter().map(|track| track.id).collect();
-                if self.tracks != tracks {
+                let names: Arc<[_]> = audio.iter().map(TrackName::new).collect();
+                if self.audio_names != names {
                     static NEXT: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(1);
                     if let Ok(revision) =
                         NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     {
-                        self.tracks = tracks;
-                        self.audio_names = audio.iter().map(TrackName::new).collect();
+                        self.audio_names = names;
                         self.track_revision = revision;
                     } else {
-                        self.tracks.clear();
                         self.audio_names = Arc::default();
                     }
                     self.refresh_audio();
@@ -559,6 +556,7 @@ impl Observed {
         match event {
             Event::PropertyChange { name, value, .. } => self.property(&name, value),
             Event::FileLoaded => self.loaded = true,
+            Event::AudioReconfig | Event::VideoReconfig | Event::Seek => self.av_sync_ms = None,
             Event::EndFile {
                 reason: EndReason::Eof,
                 ..
@@ -804,6 +802,36 @@ mod tests {
     }
 
     #[test]
+    fn reused_audio_ids_refresh_names_and_revoke_old_choices() {
+        let mut observed = Observed::default();
+        let list = |language: &str, title: &str| {
+            let Value::Tracks(mut tracks) = audio_tracks(&[1, 7]) else {
+                unreachable!()
+            };
+            tracks[1].language = language.to_owned();
+            tracks[1].title = title.to_owned();
+            Value::Tracks(tracks)
+        };
+        observed.property("aid", Value::Str("1".into()));
+        observed.property("track-list", list("EN", "Commentary"));
+        let original = observed.state.audio.unwrap();
+        let choice = Action::SelectAudio(AudioTrack {
+            ordinal: 2,
+            ..original
+        });
+        observed.property("track-list", list("en", " Commentary "));
+        assert_eq!(observed.audio_target(choice), Some(7));
+        observed.property("track-list", list("ja", "Original"));
+        let track = &observed.audio_names[1];
+        assert_eq!(track.language.as_deref(), Some("ja"));
+        assert_eq!(track.title.as_deref(), Some("Original"));
+        assert_eq!(observed.audio_target(choice), None);
+        assert_eq!(observed.audio_target(Action::CycleAudio), Some(7));
+        observed.property("track-list", list("en", "Commentary"));
+        assert_eq!(observed.audio_target(choice), None);
+    }
+
+    #[test]
     fn chapter_index_and_count_may_arrive_in_either_order() {
         let mut current = Observed::default();
         let ch = |ordinal, count| Some(Chapter { ordinal, count });
@@ -958,13 +986,16 @@ mod tests {
             }
             // Decoder buffering can already include the next interval. It
             // must still belong to this track, never the previous one.
+            let Some(sync) = update.stats.av_sync_ms else {
+                return;
+            };
             let base = (track * 1000) as f64;
             let earliest = base + (start / 1000) as f64;
             if !(earliest..=base + 5.).contains(&peak) {
                 return;
             }
             eprintln!(
-                "playing audio track={track} seeks={progress} time={}ms decoded peak={peak}",
+                "playing audio track={track} seeks={progress} time={}ms avsync={sync}ms decoded peak={peak}",
                 state.position.as_millis()
             );
             progress += 1;
@@ -1310,6 +1341,37 @@ mod tests {
         obs.property("vid", Value::Str("1".into()));
         obs.has_frame = true;
         assert!(obs.ready(), "a silent video needs no audio device");
+    }
+
+    #[test]
+    fn av_sync_requires_both_streams_and_a_fresh_measurement_after_reconfiguration() {
+        let mut current = Observed {
+            loaded: true,
+            has_frame: true,
+            audio_samples: true,
+            audio_output: true,
+            aid: Some(1),
+            ..Observed::default()
+        };
+        for event in [Event::Seek, Event::AudioReconfig, Event::VideoReconfig] {
+            current.property("avsync", Value::Double(-0.0135));
+            assert_eq!(current.stats().av_sync_ms, Some(-14));
+            current.event(event).unwrap();
+            assert_eq!(current.stats().av_sync_ms, None);
+        }
+        current.property("avsync", Value::Double(0.027));
+        current.property("aid", Value::Str("2".into()));
+        assert_eq!(current.stats().av_sync_ms, None);
+        current.property("avsync", Value::Double(0.027));
+        current.property("current-ao", Value::None);
+        current.property("current-ao", Value::Str("null".into()));
+        assert_eq!(current.stats().av_sync_ms, None);
+        current.property("avsync", Value::Double(f64::NAN));
+        assert_eq!(current.stats().av_sync_ms, None);
+        current.property("avsync", Value::Double(0.027));
+        assert_eq!(current.stats().av_sync_ms, Some(27));
+        current.cover = Some(true);
+        assert_eq!(current.stats().av_sync_ms, None);
     }
 
     #[test]

@@ -62,14 +62,22 @@ fn opt_count(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |n| n.to_string())
 }
 
-fn audio_output_label(a: Appearance, snapshot: &Snapshot) -> &'static str {
-    if snapshot.state.audio.is_none() {
+fn audio_output_label(a: Appearance, snapshot: &Snapshot) -> String {
+    let status = if snapshot.state.audio.is_none() {
         a.label("无音轨", "none")
     } else if snapshot.media.audio_active {
         a.label("活跃", "active")
     } else {
         a.label("未激活", "inactive")
+    };
+    if !snapshot.state.can_step_frames || snapshot.state.audio.is_none() {
+        return status.to_owned();
     }
+    let sync = snapshot
+        .media
+        .av_sync_ms
+        .map_or_else(|| "-".to_owned(), |ms| format!("{ms:+} ms"));
+    format!("{status} · {} {sync}", a.label("音画差", "A/V"))
 }
 
 fn format_stats(a: Appearance, s: &Snapshot) -> String {
@@ -169,10 +177,7 @@ fn format_stats_rows(a: Appearance, s: &Snapshot) -> Vec<(&'static str, String)>
             a.label("丢帧", "Dropped"),
             format!("VO {vo} / {} {dec}", a.label("解码", "dec")),
         ));
-        rows.push((
-            a.label("音频输出", "Audio"),
-            audio_output_label(a, s).to_owned(),
-        ));
+        rows.push((a.label("音频输出", "Audio"), audio_output_label(a, s)));
     }
     let q_val = if en {
         format!(
@@ -399,5 +404,20 @@ mod tests {
                 .any(|(k, v)| *k == "Received" && v == "42 frames · 29.8 fps")
         );
         assert!(en_rows.iter().any(|(k, v)| *k == "Audio" && v == "active"));
+        let mut av = video_snapshot();
+        av.state.can_step_frames = true;
+        assert!(format_stats(en_a, &av).contains("Audio output active · A/V -"));
+        for (offset, expected) in [(-18, "-18 ms"), (12, "+12 ms")] {
+            av.media.av_sync_ms = Some(offset);
+            assert!(
+                format_stats(Appearance::default(), &av)
+                    .contains(&format!("音频输出 活跃 · 音画差 {expected}"))
+            );
+            assert!(
+                format_stats_rows(en_a, &av)
+                    .iter()
+                    .any(|(k, v)| *k == "Audio" && *v == format!("active · A/V {expected}"))
+            );
+        }
     }
 }
