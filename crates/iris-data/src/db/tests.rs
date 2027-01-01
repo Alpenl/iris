@@ -307,7 +307,9 @@ fn failed_last_owner_check_aborts_transaction_and_snapshot_publication() {
     let mut db = Database::open(&p).unwrap();
     let marker = put(Collection::TimeMarkers, "a", b"1");
     assert_eq!(
-        schema::commit(&mut db.conn, p.id(), &[marker], || Err(DbError::Stale)),
+        schema::commit(&mut db.conn, p.id(), &[marker], None, || Err(
+            DbError::Stale
+        )),
         Err(DbError::Stale)
     );
     assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 0)));
@@ -528,6 +530,103 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
             .unwrap(),
         ["a.mkv2"]
     );
+}
+
+// Seed standalone recent data, including entries whose progress was cleared.
+impl Database<'_> {
+    fn touch_recent(
+        &mut self,
+        session: u64,
+        media: &str,
+        path: &str,
+        now_ms: u64,
+    ) -> Result<(), DbError> {
+        self.write_records(session, &[], Some((media, path, now_ms)), || Ok(()))
+            .map(drop)
+    }
+}
+
+#[test]
+fn position_and_recent_file_share_revision_and_rollback_even_after_eviction() {
+    let (_dir, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let s = db.session_id();
+    let key = "progress/1/2/3";
+    let position = put(Collection::Progress, key, b"30");
+    let recent = Some(("/v/a.mkv", 100));
+    assert_eq!(
+        db.commit_progress(s, position, recent, || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    assert!(db.recent().unwrap().is_empty());
+    assert_eq!(db.revision(), Ok(0));
+    assert_eq!(db.commit_progress(s, position, recent, || Ok(())), Ok(1));
+    assert_eq!(
+        db.recent().unwrap(),
+        [("/v/a.mkv".into(), Some(b"30".to_vec()))]
+    );
+    assert_eq!(
+        db.list(Collection::Queue, "recent/").unwrap()[0].1.revision,
+        1
+    );
+    let rewatch = change(Collection::Progress, key, Some(1), b"12");
+    let moved = Some(("/v/moved.mkv", 200));
+    assert_eq!(
+        db.commit_progress(s, rewatch, moved, || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    assert_eq!(
+        db.commit_progress(s, position, moved, || Ok(())),
+        Err(DbError::Conflict)
+    );
+    assert_eq!(db.revision(), Ok(1));
+    drop(db);
+    let mut db = Database::open(&profile).unwrap();
+    assert_eq!(
+        db.recent().unwrap(),
+        [("/v/a.mkv".into(), Some(b"30".to_vec()))]
+    );
+    assert_eq!(db.commit_progress(s, rewatch, moved, || Ok(())), Ok(2));
+    assert_eq!(
+        db.recent().unwrap(),
+        [("/v/moved.mkv".into(), Some(b"12".to_vec()))]
+    );
+    assert_eq!(
+        db.list(Collection::Queue, "recent/").unwrap()[0].1.revision,
+        2
+    );
+    assert_eq!(
+        schema::inspect(&db.conn, profile.id()),
+        Ok((schema::VERSION, 2))
+    );
+}
+
+#[test]
+fn recent_write_failure_and_invalid_progress_namespace_never_publish_half_a_save() {
+    let (_dir, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let s = db.session_id();
+    let path = Some(("/v/item.mkv", 200));
+    for invalid in [
+        put(Collection::Progress, "progress/", b"p"),
+        put(Collection::Progress, "folder/1", b"p"),
+        put(Collection::Queue, "progress/1/2/3", b"p"),
+    ] {
+        assert_eq!(
+            db.commit_progress(s, invalid, path, || Ok(())),
+            Err(DbError::Invalid)
+        );
+    }
+    assert_eq!(db.revision(), Ok(0));
+    db.touch_recent(s, "1/2/3", "/v/max.mkv", u64::MAX).unwrap();
+    let position = put(Collection::Progress, "progress/1/2/3", b"12");
+    assert_eq!(
+        db.commit_progress(s, position, path, || Ok(())),
+        Err(DbError::Limit)
+    );
+    assert_eq!(db.revision(), Ok(1));
+    assert_eq!(db.recent().unwrap(), [("/v/max.mkv".into(), None)]);
+    assert_eq!(db.get(Collection::Progress, position.key).unwrap(), None);
 }
 
 #[test]

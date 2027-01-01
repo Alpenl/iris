@@ -65,7 +65,7 @@ impl Tracking {
     }
 
     pub(crate) fn resume_choices(&self, player: &Player, target: Target) -> Vec<Choice> {
-        if !self.current(player, target) || !self.pending.is_empty() || self.confirmed.is_some() {
+        if !self.recording(player, target) || !self.pending.is_empty() || self.confirmed.is_some() {
             return Vec::new();
         }
         let state = player.state();
@@ -114,7 +114,7 @@ impl Tracking {
         target: Target,
         review: &Resolution,
     ) -> bool {
-        self.current(player, target)
+        self.recording(player, target)
             && review.choice.target == target
             && player.state().duration == Some(review.choice.duration)
             && !player.state().still_image

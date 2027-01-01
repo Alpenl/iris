@@ -401,8 +401,50 @@ impl<'p> Database<'p> {
             .then_some(())
             .ok_or(DbError::Stale)?;
         validate(changes)?;
+        self.write_records(session, changes, None, preflight)
+    }
+
+    /// Save a position and optionally promote its file in the recent list.
+    /// Both records use the same media identity, revision and final check.
+    pub fn commit_progress(
+        &mut self,
+        session: u64,
+        position: Change<'_>,
+        recent: Option<(&str, u64)>,
+        preflight: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<u64, DbError> {
+        self.check_writable(session)?;
+        let media = position
+            .key
+            .strip_prefix("progress/")
+            .filter(|m| !m.is_empty() && position.collection == Collection::Progress)
+            .ok_or(DbError::Invalid)?;
+        validate(&[position])?;
+        self.write_records(
+            session,
+            &[position],
+            recent.map(|(path, now)| (media, path, now)),
+            preflight,
+        )
+    }
+
+    fn write_records(
+        &mut self,
+        session: u64,
+        changes: &[Change<'_>],
+        recent: Option<(&str, &str, u64)>,
+        preflight: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<u64, DbError> {
+        if let Some((media, path, _)) = recent {
+            if media.is_empty() || path.is_empty() || media.contains('\0') || path.contains('\0') {
+                return Err(DbError::Invalid);
+            }
+            if 28 + media.len() > 4096 || path.len() > RECORD_BYTES {
+                return Err(DbError::Limit);
+            }
+        }
         self.mutate_tx(session, |conn, profile, check| {
-            let rev = schema::commit(conn, profile, changes, || {
+            let rev = schema::commit(conn, profile, changes, recent, || {
                 preflight().and_then(|()| check())
             })?;
             Ok((rev, true))
@@ -443,28 +485,6 @@ impl<'p> Database<'p> {
             let deleted =
                 schema::delete_prefix(conn, profile, collection as i64, prefix, check_identity)?;
             Ok((deleted, deleted > 0))
-        })
-    }
-
-    /// Put a local file at the head of the recent list. The key orders by time
-    /// and ends in the media identity, which finds its `progress/` record.
-    pub fn touch_recent(
-        &mut self,
-        session: u64,
-        media: &str,
-        path: &str,
-        now_ms: u64,
-    ) -> Result<(), DbError> {
-        self.check_writable(session)?;
-        if media.is_empty() || path.is_empty() || media.contains('\0') || path.contains('\0') {
-            return Err(DbError::Invalid);
-        }
-        if 28 + media.len() > 4096 || path.len() > RECORD_BYTES {
-            return Err(DbError::Limit);
-        }
-        self.mutate_tx(session, |conn, profile, check| {
-            schema::touch_recent_tx(conn, profile, media, path.as_bytes(), now_ms, check)?;
-            Ok(((), true))
         })
     }
 

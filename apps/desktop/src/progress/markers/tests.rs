@@ -160,6 +160,16 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                         .retry_marker(&player, target, &row, retired.as_ref().unwrap())
                         .is_none()
                 );
+                let clears = history.clears.clone();
+                let deletion = client.submit(move |db| clears.clear_progress(db)).unwrap();
+                assert_eq!(deletion.recv().await.unwrap(), Ok(0));
+                assert!(!tracking.as_ref().unwrap().recording(&player, target));
+                let reloaded = tracker
+                    .load_markers(&player, target)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert_eq!(reloaded.decode(target, &player).unwrap().items().len(), 2);
                 check_marker_exports(&tracker, &player, target, &row).await;
                 std::fs::write(&path, b"different cut, same name").unwrap();
                 scan_media(&client, path.clone(), true).await;

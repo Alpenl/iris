@@ -343,6 +343,12 @@ impl Windows {
     }
 
     fn apply_global_snapshot(&mut self, prefs: Preferences) {
+        if self.preferences.resume_playback
+            && !prefs.resume_playback
+            && let Some(history) = &self.history
+        {
+            history.borrow().clears.progress.clear();
+        }
         if self.playback.simultaneous != prefs.simultaneous_playback {
             self.latest_playing = None;
         }
@@ -702,6 +708,33 @@ mod tests {
         assert!(!current.publish_edit(session, b, both));
         reopened.shutdown().unwrap();
         assert_eq!(fs::read(settings).unwrap(), saved);
+    }
+
+    #[test]
+    fn disabling_resume_revokes_old_opens_even_if_immediately_reenabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (writer, mut windows) = open(&parent, None);
+        let history = crate::progress::History::new(writer.client());
+        let cutoff = history.clears.progress.clone();
+        windows.history = Some(std::rc::Rc::new(std::cell::RefCell::new(history)));
+        let mut player = iris_app::Player::default();
+        let old = player.open(parent.join("a.mkv")).unwrap();
+        let previous = cutoff.recording(&old).unwrap();
+        let saved = windows.preferences.clone();
+        assert!(saved.resume_playback);
+        let mut disabled = saved.clone();
+        disabled.resume_playback = false;
+        windows.apply_global_snapshot(disabled);
+        windows.apply_global_snapshot(saved);
+        assert!(!previous.current());
+        assert!(cutoff.recording(&old).is_none());
+        assert!(
+            cutoff
+                .recording(&player.open(parent.join("b.mkv")).unwrap())
+                .is_some()
+        );
+        writer.shutdown().unwrap();
     }
 
     #[test]

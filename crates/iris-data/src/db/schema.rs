@@ -154,6 +154,7 @@ pub(super) fn commit(
     conn: &mut Connection,
     profile: u64,
     changes: &[Change<'_>],
+    recent: Option<(&str, &str, u64)>,
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
     advance_tx(conn, profile, before_commit, |tx, next| {
@@ -172,6 +173,9 @@ pub(super) fn commit(
             if mrk.execute(params![col, c.key, next, exp])? != 1 {
                 return Err(DbError::Corrupt);
             }
+        }
+        if let Some((media, path, time)) = recent {
+            write_recent(tx, next, media, path.as_bytes(), time)?;
         }
         Ok((from_sql_int(next)?, true))
     })
@@ -284,61 +288,53 @@ pub(super) fn delete_keys(
     })
 }
 
-/// Atomically insert a new `recent/` entry and evict any superseded or surplus
-/// `recent/` entries in one SQLite transaction. Because the new row receives
-/// `previous + 1`, `state.revision` advances directly without scanning `records`.
-pub(super) fn touch_recent_tx(
-    conn: &mut Connection,
-    profile: u64,
+/// Reorder and bound the list inside the transaction that recorded playback.
+fn write_recent(
+    tx: &rusqlite::Transaction<'_>,
+    next: i64,
     media: &str,
     path: &[u8],
     now_ms: u64,
-    before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<(), DbError> {
     let collection = super::Collection::Queue as i64;
-    advance_tx(conn, profile, before_commit, |tx, next| {
-        let (mut latest, mut same, mut other) = (None::<u64>, Vec::new(), Vec::new());
-        let mut scan = tx.prepare_cached(
-            "SELECT key, value FROM records WHERE collection=?1 AND key>='recent/' AND key<'recent0' ORDER BY key",
-        )?;
-        let mut rows = scan.query([collection])?;
-        while let Some(row) = rows.next()? {
-            let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
-            let value = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
-            if let Some(ts) = key.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()) {
-                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
-            }
-            let bucket = if key.splitn(3, '/').nth(2) == Some(media) || value == path {
-                &mut same
-            } else {
-                &mut other
-            };
-            bucket.push(key.to_owned());
+    let (mut latest, mut same, mut other) = (None::<u64>, Vec::new(), Vec::new());
+    let mut scan = tx.prepare_cached(
+        "SELECT key, value FROM records WHERE collection=?1 AND key>='recent/' AND key<'recent0' ORDER BY key",
+    )?;
+    let mut rows = scan.query([collection])?;
+    while let Some(row) = rows.next()? {
+        let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
+        let value = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
+        if let Some(ts) = key.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
         }
-        drop(rows);
-        drop(scan);
-        let min_at = latest.map_or(Ok(1), |ts| ts.checked_add(1).ok_or(DbError::Limit))?;
-        let new_key = format!("recent/{:020}/{media}", now_ms.max(min_at));
-        super::check_key(&new_key)?;
-        if path.len() > super::RECORD_BYTES {
-            return Err(DbError::Limit);
-        }
-        let surplus = (other.len() + 1).saturating_sub(super::RECENT_LIMIT);
-        let mut del_c = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
-        let mut del_r = tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
-        for old_key in same.into_iter().chain(other.into_iter().take(surplus)) {
-            del_c.execute(params![collection, old_key])?;
-            del_r.execute(params![collection, old_key])?;
-        }
-        let (mut insert, mut mark) = (tx.prepare_cached(INSERT)?, tx.prepare_cached(MARK)?);
-        if insert.execute(params![collection, &new_key, next, path])? == 0 {
-            return Err(DbError::Conflict);
-        }
-        if mark.execute(params![collection, &new_key, next, None::<i64>])? != 1 {
-            return Err(DbError::Corrupt);
-        }
-        Ok(((), true))
-    })
+        let bucket = if key.splitn(3, '/').nth(2) == Some(media) || value == path {
+            &mut same
+        } else {
+            &mut other
+        };
+        bucket.push(key.to_owned());
+    }
+    drop(rows);
+    drop(scan);
+    let min_at = latest.map_or(Ok(1), |ts| ts.checked_add(1).ok_or(DbError::Limit))?;
+    let new_key = format!("recent/{:020}/{media}", now_ms.max(min_at));
+    super::check_key(&new_key)?;
+    let surplus = (other.len() + 1).saturating_sub(super::RECENT_LIMIT);
+    let mut del_c = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
+    let mut del_r = tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
+    for old_key in same.into_iter().chain(other.into_iter().take(surplus)) {
+        del_c.execute(params![collection, old_key])?;
+        del_r.execute(params![collection, old_key])?;
+    }
+    let (mut insert, mut mark) = (tx.prepare_cached(INSERT)?, tx.prepare_cached(MARK)?);
+    if insert.execute(params![collection, &new_key, next, path])? == 0 {
+        return Err(DbError::Conflict);
+    }
+    if mark.execute(params![collection, &new_key, next, None::<i64>])? != 1 {
+        return Err(DbError::Corrupt);
+    }
+    Ok(())
 }
 
 /// Atomically insert every absent key in `keys` with the same `value` in one

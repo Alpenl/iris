@@ -10,7 +10,8 @@ use futures::{future::LocalBoxFuture, lock::Mutex};
 use iris_app::{
     Command, LoadId, OpenRequest, Phase, Player,
     resume::{
-        Activity, Control, FolderSkip, Intent, IntentHistory, MediaKey, Owner, Resume, Save, Target,
+        Activity, Control, FolderSkip, HistoryCutoff, Intent, IntentHistory, MediaKey, Owner,
+        Recording, Resume, Save, Target,
     },
 };
 use iris_data::{
@@ -26,7 +27,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub type Checkpoint = LocalBoxFuture<'static, Result<bool, DbError>>;
@@ -48,11 +49,42 @@ pub struct History {
     active: Arc<AtomicBool>,
     rows: BTreeMap<MediaKey, Weak<Row>>,
     intents: IntentHistory,
+    pub(crate) clears: Clears,
+}
+
+/// Kept by the ordinary profile only. An empty deletion must also invalidate
+/// any first save still queued by a window that has already closed.
+#[derive(Clone, Default)]
+pub(crate) struct Clears {
+    pub(crate) progress: HistoryCutoff,
+    recent: HistoryCutoff,
+}
+
+impl Clears {
+    pub(crate) fn clear_progress(&self, db: &mut Database<'_>) -> Result<usize, DbError> {
+        let deleted = db.clear_progress(db.session_id())?;
+        self.progress.clear();
+        Ok(deleted)
+    }
+
+    pub(crate) fn clear_recent(&self, db: &mut Database<'_>) -> Result<usize, DbError> {
+        let deleted = db.clear_recent(db.session_id())?;
+        self.recent.clear();
+        Ok(deleted)
+    }
+}
+
+struct Recent {
+    path: String,
+    recording: Recording,
+    saved: AtomicBool,
 }
 
 struct Row {
     client: ProfileClient,
     active: Arc<AtomicBool>,
+    progress: Recording,
+    recent: HistoryCutoff,
     resume: RefCell<Resume>,
     // A later close/save waits for the previous acknowledgement, not just
     // for SQLite to release its write lock.
@@ -72,6 +104,7 @@ impl History {
             active: Arc::new(AtomicBool::new(true)),
             rows: BTreeMap::new(),
             intents: IntentHistory::default(),
+            clears: Clears::default(),
         }
     }
 
@@ -107,13 +140,17 @@ impl History {
         {
             return None;
         }
-        self.rows.retain(|_, row| row.strong_count() > 0);
+        let progress = self.clears.progress.recording(request)?;
+        self.rows
+            .retain(|_, row| row.upgrade().is_some_and(|row| row.progress.current()));
         let row = match self.rows.get(&target.media).and_then(Weak::upgrade) {
             Some(row) => row,
             None => {
                 let row = Rc::new(Row {
                     client: self.client.clone(),
                     active: self.active.clone(),
+                    progress,
+                    recent: self.clears.recent.clone(),
                     resume: RefCell::new(Resume::pending(player, target, self.intents.clone())?),
                     serial: Mutex::new(()),
                 });
@@ -137,6 +174,7 @@ impl History {
                 row,
                 opening,
                 owner: None,
+                recent: None,
                 folder_rule: None,
                 pending: vec![],
                 confirmed: None,
@@ -158,7 +196,7 @@ fn valid(db: &Database<'_>, target: Target, active: Option<&AtomicBool>) -> bool
 impl Row {
     async fn load(&self, target: Target) -> Result<(), DbError> {
         let _writer = self.serial.lock().await;
-        if !self.active.load(Ordering::Acquire) {
+        if !self.active.load(Ordering::Acquire) || !self.progress.current() {
             return Err(DbError::Stale);
         }
         let key = self.resume.borrow().pending_key().map(str::to_owned);
@@ -176,7 +214,7 @@ impl Row {
             })
             .map_err(profile_error)?;
         let record = pending.recv().await.map_err(profile_error)??;
-        if !self.active.load(Ordering::Acquire) {
+        if !self.active.load(Ordering::Acquire) || !self.progress.current() {
             return Err(DbError::Stale);
         }
         let value = record.map(|r| (r.revision, r.value));
@@ -186,7 +224,13 @@ impl Row {
         Ok(())
     }
 
-    fn checkpoint(self: &Rc<Self>, target: Target, mut save: Save, closing: bool) -> Checkpoint {
+    fn checkpoint(
+        self: &Rc<Self>,
+        target: Target,
+        mut save: Save,
+        recent: Option<Arc<Recent>>,
+        closing: bool,
+    ) -> Checkpoint {
         let row = self.clone();
         Box::pin(async move {
             let _writer = row.serial.lock().await;
@@ -194,12 +238,14 @@ impl Row {
                 if !row.active.load(Ordering::Acquire) {
                     return Err(DbError::Stale);
                 }
-                if !row.resume.borrow().refresh_save(&mut save) {
+                if !row.progress.current() || !row.resume.borrow().refresh_save(&mut save) {
                     return Ok(false);
                 }
                 let active = row.active.clone();
+                let progress = row.progress.clone();
+                let file = recent.clone();
                 let write = move |db: &mut Database<'_>| {
-                    let result = commit(db, target, &active, &save);
+                    let result = commit(db, target, &active, &progress, &save, file.as_deref());
                     (save, result)
                 };
                 let pending = if closing {
@@ -247,11 +293,18 @@ fn commit(
     db: &mut Database<'_>,
     target: Target,
     active: &AtomicBool,
+    progress: &Recording,
     save: &Save,
+    recent: Option<&Recent>,
 ) -> Result<Outcome, DbError> {
     if !valid(db, target, Some(active)) {
         return Err(DbError::Stale);
     }
+    let allowed = || progress.current() && save.current();
+    if !allowed() {
+        return Ok(Outcome::Skipped);
+    }
+    let recent = recent.filter(|r| r.recording.current() && !r.saved.load(Ordering::Acquire));
     let mut conflict = None;
     let result = save.write(|session, key, expected, value| {
         let change = Change {
@@ -260,12 +313,32 @@ fn commit(
             expected,
             value,
         };
-        let result = db.commit(session, &[change]);
+        let file = recent.map(|r| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |t| t.as_millis() as u64);
+            (r.path.as_str(), now)
+        });
+        // The same writer serializes clears and saves. A different window
+        // can still take ownership while SQLite is reordering recent files.
+        let result = db.commit_progress(session, change, file, || {
+            (active.load(Ordering::Acquire) && allowed())
+                .then_some(())
+                .ok_or(DbError::Stale)
+        });
+        if result.is_ok()
+            && let Some(file) = recent
+        {
+            file.saved.store(true, Ordering::Release);
+        }
         if result == Err(DbError::Conflict) {
             conflict = db.get(Collection::Progress, key)?;
         }
         result
     });
+    if result == Err(DbError::Stale) && !allowed() {
+        return Ok(Outcome::Skipped);
+    }
     if let Some(current) = conflict {
         return Ok(Outcome::Conflict(current));
     }
@@ -291,6 +364,7 @@ pub struct Tracking {
     row: Rc<Row>,
     opening: Option<Intent>,
     owner: Option<Owner>,
+    recent: Option<Arc<Recent>>,
     folder_rule: Option<FolderSkip>,
     pending: Vec<(Command, Flight, Option<bool>)>,
     confirmed: Option<Request>,
@@ -300,13 +374,29 @@ pub struct Tracking {
 }
 
 impl Tracking {
+    /// Only verified local playback may publish a path. Remote cache files
+    /// and muted previews never enter the recent list.
+    pub(crate) fn remember_local(&mut self, request: &OpenRequest) {
+        if request.id() == self.target.load
+            && request.path().is_absolute()
+            && let Some(path) = request.path().to_str()
+            && let Some(recording) = self.row.recent.recording(request)
+        {
+            self.recent = Some(Arc::new(Recent {
+                path: path.to_owned(),
+                recording,
+                saved: AtomicBool::new(false),
+            }));
+        }
+    }
+
     pub(crate) fn protect_opening(
         &self,
         player: &Player,
         target: Target,
         clock: &mut iris_app::resume::FolderClock,
     ) {
-        if self.current(player, target) {
+        if self.recording(player, target) {
             clock.protect_opening(player, target, &self.row.resume.borrow());
         }
     }
@@ -315,10 +405,15 @@ impl Tracking {
         self.folder_rule = Some(rule);
     }
 
+    /// Time markers belong to the active media, even after clearing history.
     pub fn current(&self, player: &Player, target: Target) -> bool {
         self.target == target
             && player.is_current(target.load)
             && self.row.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn recording(&self, player: &Player, target: Target) -> bool {
+        self.current(player, target) && self.row.progress.current()
     }
 
     pub(crate) fn progress(
@@ -326,7 +421,7 @@ impl Tracking {
         player: &Player,
         target: Target,
     ) -> Option<iris_app::resume::Progress> {
-        if !self.current(player, target) {
+        if !self.recording(player, target) {
             return None;
         }
         self.row.resume.borrow().preferred()
@@ -353,6 +448,7 @@ impl Tracking {
             return;
         }
         let flight = user
+            .filter(|_| self.row.progress.current())
             .and_then(|control| {
                 self.row
                     .resume
@@ -412,7 +508,7 @@ impl Tracking {
         now: Instant,
         send: impl FnOnce(Command) -> bool,
     ) -> Option<Checkpoint> {
-        if !self.current(player, target) {
+        if !self.recording(player, target) {
             return None;
         }
         let state = player.state();
@@ -506,7 +602,7 @@ impl Tracking {
         target: Target,
         closing: bool,
     ) -> Option<Checkpoint> {
-        if !self.current(player, target) {
+        if !self.recording(player, target) {
             return None;
         }
         let save = self
@@ -514,7 +610,10 @@ impl Tracking {
             .resume
             .borrow()
             .prepare_save(player, target, self.owner?)?;
-        Some(self.row.checkpoint(target, save, closing))
+        Some(
+            self.row
+                .checkpoint(target, save, self.recent.clone(), closing),
+        )
     }
 
     /// Capture before Player::close, failed or opening another load. Keep the

@@ -12,7 +12,7 @@ use iris_app::{
 };
 use iris_base::rt::CancelToken;
 use iris_data::ProfileMode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 impl Desktop {
     /// A verified selection can carry explicit annotations without an
@@ -65,7 +65,6 @@ impl Desktop {
         self.tracking = None;
         self.target = None;
         self.known = None;
-        self.recent = None;
         self.skip = None;
     }
 
@@ -181,20 +180,17 @@ impl Desktop {
                 view.progress_cancel = None;
                 let usable = !matches!(prepared, Some((_, Err(_)))) && result.is_ok();
                 match prepared {
-                    Some((target, Ok(track))) if track.current(&view.player, target) => {
+                    Some((target, Ok(mut track)))
+                        if view.history.is_some() && track.recording(&view.player, target) =>
+                    {
                         view.target = Some(target);
                         if view.current_progress().is_some() {
-                            if track.has_candidates()
-                                && !view.reference_mode().preview()
-                                && view.source_playback.is_none()
-                            {
-                                view.message = Some(view.resume_notice());
+                            if view.source_playback.is_none() && !view.reference_mode().preview() {
+                                if track.has_candidates() {
+                                    view.message = Some(view.resume_notice());
+                                }
+                                track.remember_local(&request);
                             }
-                            // Recorded with the first saved position, so a photo
-                            // or an unplayable file never enters the list.
-                            view.recent = (view.source_playback.is_none()
-                                && !view.reference_mode().preview())
-                            .then(|| (target.media, request.path().to_owned()));
                             view.tracking = Some(track);
                         } else {
                             view.target = None;
@@ -315,12 +311,6 @@ impl Desktop {
             return;
         };
         let previous = self.retiring.take();
-        let recent = self
-            .recent
-            .take()
-            .filter(|(_, p)| p.is_absolute())
-            .and_then(|(m, p)| Some((m, p.to_str()?.to_owned())))
-            .zip(self.profile.clone());
         let target = self.target;
         let task = cx.spawn(async move |view, cx| {
             let prior = match previous {
@@ -328,23 +318,6 @@ impl Desktop {
                 None => Ok(()),
             };
             let outcome = save.await;
-            if outcome.is_ok()
-                && let Some(((media, path), client)) = recent
-            {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |t| t.as_millis() as u64);
-                let key = format!(
-                    "{}/{}/{}",
-                    media.profile.0, media.content.0, media.revision.0
-                );
-                if let Ok(w) = client
-                    .submit_wait(move |db| db.touch_recent(db.session_id(), &key, &path, now))
-                    .await
-                {
-                    let _ = w.recv().await;
-                }
-            }
             if outcome == Ok(true) {
                 let _ = view.update(cx, |view, cx| {
                     if view.current_progress() == target && !view.resume_choices().is_empty() {

@@ -585,3 +585,169 @@ fn a_late_open_cannot_overwrite_a_rewatch_after_the_newer_window_closed() {
         worker.shutdown().unwrap();
     });
 }
+
+async fn local(history: &mut History, path: &Path) -> (Player, Target, Tracking) {
+    let mut player = Player::default();
+    let request = player.open(path.to_owned()).unwrap();
+    let target = history
+        .target(ProfileMode::Normal, key(&history.client), request.id())
+        .unwrap();
+    let mut tracking = history
+        .begin(&player, target, &request, true, |_| None)
+        .unwrap()
+        .await
+        .unwrap();
+    tracking.remember_local(&request);
+    (player, target, tracking)
+}
+
+fn seek(track: &mut Tracking, player: &mut Player, target: Target, position: u64) -> Checkpoint {
+    player.observe(target.load, clock(0));
+    let command = player
+        .command(Action::Seek(Duration::from_secs(position)))
+        .unwrap();
+    track.submitted(player, target, command, Some(Control::Seek));
+    player.observe(target.load, clock(position));
+    track.receipt(player, target, command, true);
+    observe(track, player, target, Instant::now()).unwrap()
+}
+
+async fn recent(worker: &ProfileWorker) -> Vec<iris_data::db::Recent> {
+    worker
+        .client()
+        .submit(|db| db.recent())
+        .unwrap()
+        .recv()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn clear_recent_excludes_a_closed_window_but_keeps_its_progress_and_a_new_open() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = start_worker(&root).await;
+        let mut history = History::new(worker.client());
+        let old = root.path().join("old.mkv");
+        let moved = root.path().join("moved.mkv");
+        let (mut a, ta, mut first) = local(&mut history, &old).await;
+        let pending = seek(&mut first, &mut a, ta, 401);
+        let final_save = first.finish(&a, ta);
+        a.close();
+        let clears = history.clears.clone();
+        let deleted = worker
+            .client()
+            .submit(move |db| clears.clear_recent(db))
+            .unwrap();
+        assert_eq!(deleted.recv().await.unwrap(), Ok(0));
+        assert_eq!(pending.await, Ok(true));
+        assert!(!finish(final_save).await);
+        assert!(recent(&worker).await.is_empty());
+        let (mut b, tb, mut second) = local(&mut history, &moved).await;
+        assert_eq!(
+            second.progress(&b, tb).unwrap().position,
+            Duration::from_secs(401)
+        );
+        assert_eq!(seek(&mut second, &mut b, tb, 12).await, Ok(true));
+        let items = recent(&worker).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, moved.to_str().unwrap());
+        assert_eq!(
+            iris_app::resume::saved(items[0].1.as_ref().unwrap())
+                .unwrap()
+                .position,
+            Duration::from_secs(12)
+        );
+        assert_eq!(db_revision(&worker).await, Ok(2));
+        drop(history);
+        worker.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn clear_progress_invalidates_live_rows_unresolved_opens_and_prepared_first_writes() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = start_worker(&root).await;
+        let mut history = History::new(worker.client());
+        let path = root.path().join("item.mkv");
+        let mut slow = Player::default();
+        let request = slow.open(path.clone()).unwrap();
+        let slow_target = history
+            .target(ProfileMode::Normal, key(&history.client), request.id())
+            .unwrap();
+        let (mut a, ta, mut first) = local(&mut history, &path).await;
+        let pending = seek(&mut first, &mut a, ta, 500);
+        let clear = || {
+            let clears = history.clears.clone();
+            worker
+                .client()
+                .submit(move |db| clears.clear_progress(db))
+                .unwrap()
+        };
+        assert_eq!(clear().recv().await.unwrap(), Ok(0));
+        assert_eq!(pending.await, Ok(false));
+        assert_eq!(first.progress(&a, ta), None);
+        assert!(first.finish(&a, ta).is_none());
+        assert!(
+            history
+                .begin(&slow, slow_target, &request, true, |_| None)
+                .is_none()
+        );
+        assert!(recent(&worker).await.is_empty());
+        assert_eq!(db_revision(&worker).await, Ok(0));
+        let (mut b, tb, mut second) = local(&mut history, &path).await;
+        assert_eq!(second.progress(&b, tb), None);
+        assert_eq!(seek(&mut second, &mut b, tb, 17).await, Ok(true));
+        let late = seek(&mut second, &mut b, tb, 22);
+        let clears = history.clears.clone();
+        let deleted = worker
+            .client()
+            .submit(move |db| clears.clear_progress(db))
+            .unwrap();
+        assert_eq!(deleted.recv().await.unwrap(), Ok(1));
+        assert_eq!(late.await, Ok(false));
+        assert_eq!(second.progress(&b, tb), None);
+        let (c, tc, reopened) = local(&mut history, &path).await;
+        assert_eq!(reopened.progress(&c, tc), None);
+        assert_eq!(
+            recent(&worker).await,
+            [(path.to_str().unwrap().to_owned(), None)]
+        );
+        drop(history);
+        worker.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn superseded_close_cannot_republish_a_previous_path_after_relink() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = start_worker(&root).await;
+        let mut history = History::new(worker.client());
+        let old = root.path().join("old.mkv");
+        let moved = root.path().join("moved.mkv");
+        let (mut a, ta, mut first) = local(&mut history, &old).await;
+        let late = seek(&mut first, &mut a, ta, 700);
+        let (mut b, tb, mut second) = local(&mut history, &moved).await;
+        assert_eq!(seek(&mut second, &mut b, tb, 12).await, Ok(true));
+        assert_eq!(late.await, Ok(false));
+        assert!(first.finish(&a, ta).is_none());
+        assert_eq!(seek(&mut second, &mut b, tb, 21).await, Ok(true));
+        let rows = worker
+            .client()
+            .submit(|db| db.list(Collection::Queue, "recent/"))
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.revision, 1);
+        assert_eq!(rows[0].1.value, moved.to_str().unwrap().as_bytes());
+        assert_eq!(db_revision(&worker).await, Ok(2));
+        drop(history);
+        worker.shutdown().unwrap();
+    });
+}

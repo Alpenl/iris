@@ -1097,11 +1097,18 @@ impl Windows {
         else {
             return;
         };
+        let session = client.session_id();
+        let clears = cx
+            .global::<Self>()
+            .history
+            .as_ref()
+            .map(|history| history.borrow().clears.clone())
+            .unwrap_or_default();
         let en = english_pref(cx);
         let Ok(reply) = client.submit(move |db| -> Result<_, iris_data::db::DbError> {
             match op {
-                HistoryOp::Recent => Ok((db.clear_recent(db.session_id())?, None)),
-                HistoryOp::Progress => Ok((db.clear_progress(db.session_id())?, None)),
+                HistoryOp::Recent => Ok((clears.clear_recent(db)?, None)),
+                HistoryOp::Progress => Ok((clears.clear_progress(db)?, None)),
                 HistoryOp::Prune => {
                     let n = db.prune_missing(db.session_id(), local_uri_missing)?;
                     let r = db.count_prefix(Collection::Queue, "recent/").unwrap_or(0);
@@ -1118,7 +1125,7 @@ impl Windows {
             let result = reply.recv().await;
             cx.update(|cx| {
                 let w = cx.global_mut::<Self>();
-                if w.quitting {
+                if w.quitting || w.profile.as_ref().is_none_or(|p| p.session_id() != session) {
                     return;
                 }
                 let prune = matches!(op, HistoryOp::Prune);

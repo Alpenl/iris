@@ -381,6 +381,38 @@ pub fn local_parent(request: &OpenRequest) -> Option<&Path> {
     })
 }
 
+/// A clear also covers opens still waiting on file or playlist authorization.
+/// The profile writer advances its cutoff only after a successful deletion.
+#[derive(Clone, Default)]
+pub struct HistoryCutoff(Arc<AtomicU64>);
+
+#[derive(Clone)]
+pub struct Recording {
+    cutoff: HistoryCutoff,
+    order: u64,
+}
+
+impl HistoryCutoff {
+    pub fn clear(&self) {
+        let order = crate::playback_order().unwrap_or(u64::MAX);
+        self.0.fetch_max(order, Ordering::AcqRel);
+    }
+
+    pub fn recording(&self, request: &OpenRequest) -> Option<Recording> {
+        let recording = Recording {
+            cutoff: self.clone(),
+            order: request.order,
+        };
+        recording.current().then_some(recording)
+    }
+}
+
+impl Recording {
+    pub fn current(&self) -> bool {
+        self.order > self.cutoff.0.load(Ordering::Acquire)
+    }
+}
+
 /// Session-local order of successful controls. A pending file check may
 /// outlive every window currently holding the row. Only an ordinal per
 /// played revision survives closing the last window, never a path or clock.
