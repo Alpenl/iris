@@ -52,7 +52,19 @@ impl Row {
         }
         let mut alternate = None;
         let local = match self.decision {
-            Decision::Equivalent => self.remote.map(adopt).or(self.local).ok_or(invalid)?,
+            Decision::Equivalent => match self.remote {
+                Some(remote) => adopt(remote),
+                None => {
+                    // A never-uploaded add followed by its removal has no
+                    // remote effect. Retire the obsolete change on commit.
+                    // Missing paired records still need reconciliation.
+                    let mut retired = self.local.ok_or(invalid)?;
+                    if retired.base.is_none() {
+                        retired.change = None;
+                    }
+                    retired
+                }
+            },
             Decision::TakeRemote => adopt(self.remote.ok_or(invalid)?),
             Decision::OfferLocal | Decision::Unpaired => self.local.ok_or(invalid)?,
             Decision::Conflict => {

@@ -7,14 +7,18 @@ use ring::digest::{Digest, SHA256, digest};
 #[derive(Clone)]
 pub(super) struct Recovery {
     owner: Space,
+    // This copy belongs to the simulated user. The device where it was
+    // issued can present it again. Another device needs a separate hand-off.
+    pub(super) issued_on: Id,
     code: SecretString,
     key: DeviceKey,
 }
 
 impl Recovery {
-    fn new(owner: Space, key: &DeviceKey) -> Result<Self, Error> {
+    fn new(owner: Space, issued_on: Id, key: &DeviceKey) -> Result<Self, Error> {
         Ok(Self {
             owner,
+            issued_on,
             code: auth::random()?,
             key: key.clone(),
         })
@@ -71,7 +75,7 @@ impl Client {
             return Err(Error::Stale);
         }
         let key = DeviceKey::new()?;
-        let copy = Recovery::new(space, &key)?;
+        let copy = Recovery::new(space, self.active.local.device, &key)?;
         self.service.calls += 1;
         self.service.spaces.insert(
             space,
@@ -90,7 +94,7 @@ impl Client {
         if space != copy.owner || store.recovery.as_ref() != copy.fingerprint().as_ref() {
             return Err(Error::Stale);
         }
-        let replacement = Recovery::new(space, &copy.key)?;
+        let replacement = Recovery::new(space, self.active.local.device, &copy.key)?;
         self.service.calls += 1;
         store.recovery = replacement.fingerprint();
         store.devices.insert(self.active.local.device);
@@ -131,7 +135,7 @@ impl Client {
         // Prepare all replacements before invalidating any key. A corrupt
         // sample cannot be overwritten or cause a partial change of owner.
         let next = DeviceKey::new()?;
-        let copy = Recovery::new(space, &next)?;
+        let copy = Recovery::new(space, self.active.local.device, &next)?;
         let head = store.data.revision;
         let revision = head.checked_add(1).ok_or(Error::Unavailable)?;
         let mut changes = Vec::new();

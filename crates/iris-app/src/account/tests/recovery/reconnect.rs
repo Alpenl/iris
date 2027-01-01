@@ -250,3 +250,45 @@ fn only_a_new_committed_head_can_advance_the_local_receipt() {
     );
     assert!(compare_at(&a, &[], snap(at(11), &[]), now).is_ok());
 }
+
+#[test]
+fn cancelling_a_local_add_only_retires_it_after_a_confirmed_full_pull() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _lease = login(&mut a, 10, now);
+    let add = edit(favorite(true), 7);
+    let _original = queue(&mut a, add, now).unwrap();
+    a.pause_sync();
+    let removed = edit(favorite(false), 8);
+    let plan = compare(&a, &[removed], &[], now).unwrap();
+    assert_eq!(
+        plan.review(&a, now).unwrap().rows[0].decision,
+        Decision::Equivalent
+    );
+    assert_eq!(a.pending_count(now), Some(1));
+    assert!(matches!(
+        plan.merge(&mut a, at(4), at(8), now, &[], |_| None),
+        Err(PreviewError::CommitFailed)
+    ));
+    assert_eq!(a.pending_count(now), Some(1));
+    let plan = compare(&a, &[removed], &[], now).unwrap();
+    plan.merge(&mut a, at(4), at(8), now, &[], |rows| {
+        assert!(rows[0].local.record == removed.record);
+        assert!(rows[0].local.change.is_none());
+        Some(id(5))
+    })
+    .unwrap();
+    assert_eq!(a.pending_count(now), Some(0));
+
+    // A server that lost an already paired item cannot cancel a local delete.
+    let paired = LocalRow {
+        base: Some(id(6)),
+        ..removed
+    };
+    let plan = compare(&a, &[paired], &[], now).unwrap();
+    plan.merge(&mut a, at(4), at(8), now, &[], |rows| {
+        assert!(rows[0].local == paired);
+        Some(id(5))
+    })
+    .unwrap();
+}

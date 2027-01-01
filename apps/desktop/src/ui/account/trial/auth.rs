@@ -218,8 +218,10 @@ impl Service {
             Action::Authorize(key) => (Granted::External(key), Authority::External(key)),
             _ => {
                 let identity = self.iris_grant(request, subject, prior, now)?;
-                if let Some(slot) = prior {
-                    self.grants.remove(&slot.credential);
+                if prior.is_some() {
+                    // A changed set of login methods invalidates every
+                    // identity snapshot issued before the change.
+                    self.revoke_in(identity.space, None);
                 }
                 (Granted::Iris(identity), Authority::Iris(identity.space))
             }

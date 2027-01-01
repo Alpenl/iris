@@ -17,7 +17,7 @@ macro_rules! choices {
     };
 }
 
-choices! { 45;
+choices! { 47;
     Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
     GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
     LinkedLogin => ("trial-linked-login", "用已绑定的另一 GitHub 身份登录", "Sign in with the linked GitHub identity"),
@@ -26,6 +26,8 @@ choices! { 45;
     SwitchDevice => ("trial-switch", "切换模拟设备", "Switch simulated device"),
     CreateSpace => ("trial-create", "创建模拟空间并保管恢复码", "Create mock space and retain recovery code"),
     Recover => ("trial-recover", "使用模拟恢复码解锁并换码", "Unlock and rotate the mock recovery code"),
+    SupplyCode => ("trial-supply-code", "模拟持有人另行提供恢复码...", "Have the holder provide a recovery code..."),
+    ConfirmCode => ("trial-confirm-code", "确认交付模拟恢复码，解锁并换码", "Provide mock code, unlock and rotate it"),
     ApprovePeer => ("trial-approve", "批准另一设备解锁", "Approve unlock on the other device"),
     Samples => ("trial-samples", "在本机添加四类合成记录", "Add four types of local sample records"),
     ReturnEdit => ("trial-edit-reply", "送回同步回执", "Deliver sync reply"),
@@ -95,6 +97,7 @@ outcomes! {
     Committed => ("已核对模拟回执并保存修订。", "Receipt verified and revision saved."),
     Switched => ("已切换模拟设备。", "Switched simulated device."),
     Created => ("已保管模拟恢复码。请选择同步范围。", "Mock recovery code retained. Choose what to sync."),
+    WarnCode => ("需要持有人提供当前恢复码。继续将信任这台设备并使旧码失效。", "The holder must supply the current code. This trusts the device and invalidates the old code."),
     Recovered => ("已解锁，原模拟恢复码失效。", "Unlocked. The previous recovery code has expired."),
     Approved => ("已批准另一设备解锁。", "The other device may now read the mock space."),
     Edited => ("已修改本机样本，未上传。", "Sample edited locally. Nothing uploaded."),

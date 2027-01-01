@@ -313,8 +313,9 @@ impl Client {
         let space = device.space(now)?;
         let slot = device.access(&self.service, Authority::Iris(space), now)?;
         let key = device.key(now)?.clone();
-        let head = self.service.store(slot, now)?.data.revision;
-        if remote.revision != head {
+        let store = self.service.store(slot, now)?;
+        let head = store.data.revision;
+        if remote.revision != head || quota != store.quota() {
             return Err(Error::Stale);
         }
         let local = device.stamp(space)?;

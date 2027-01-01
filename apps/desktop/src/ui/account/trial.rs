@@ -243,7 +243,14 @@ impl Client {
             GrantSource => !d.granted(source(), now),
             RevokeSource | ReadSource => d.granted(source(), now),
             CreateSpace => signed && store.is_none(),
-            Recover => !open && owner.is_some_and(|s| self.recovery.contains_key(&s)),
+            Recover | SupplyCode => {
+                !open
+                    && owner
+                        .and_then(|space| self.recovery.get(&space))
+                        .is_some_and(|copy| {
+                            (copy.issued_on == d.local.device) == (choice == Recover)
+                        })
+            }
             ApprovePeer => {
                 open && self.other.space(now).ok() == owner && self.other.key(now).is_err()
             }
@@ -272,7 +279,7 @@ impl Client {
             LiftLimit => idle && store.is_some_and(|s| s.limit != store::LIMIT),
             Clear => store.is_some(),
             Close => signed,
-            Cancel | ConfirmRevoke | ConfirmClear | ConfirmClose => false,
+            Cancel | ConfirmCode | ConfirmRevoke | ConfirmClear | ConfirmClose => false,
         }
     }
 
@@ -352,7 +359,11 @@ impl Client {
                 });
             }
             CreateSpace => return self.create(now),
-            Recover => {
+            SupplyCode => {
+                self.confirmation = Some(ConfirmCode);
+                return Ok(Outcome::WarnCode);
+            }
+            Recover | ConfirmCode => {
                 let copy = self
                     .recovery
                     .get(&d.space(now)?)

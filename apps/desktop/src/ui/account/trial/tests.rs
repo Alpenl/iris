@@ -455,7 +455,14 @@ fn recovery_code_is_single_use_and_clearing_cloud_is_separate_from_closing_an_ac
     assert_eq!(c.act(SignOut, now), SignedOut);
     assert_eq!(c.act(SwitchDevice, now), Switched);
     assert_eq!(c.act(Google, now), SessionOnly);
-    assert_eq!(c.act(Recover, now), Recovered);
+    assert_eq!(c.act(Recover, now), Rejected(Error::Stale));
+    assert_eq!(c.act(ConfirmCode, now), Rejected(Error::Stale));
+    assert_eq!(c.act(SupplyCode, now), WarnCode);
+    assert_eq!(c.act(Cancel, now), Cancelled);
+    assert!(c.active.key(now).is_err());
+    assert_eq!(c.act(ConfirmCode, now), Rejected(Error::Stale));
+    assert_eq!(c.act(SupplyCode, now), WarnCode);
+    assert_eq!(c.act(ConfirmCode, now), Recovered);
     assert_eq!(c.recover(first, now), Err(Error::Stale));
     assert_eq!(c.act(SignOut, now), SignedOut);
     assert_eq!(c.act(SwitchDevice, now), Switched);
@@ -588,7 +595,8 @@ fn an_expired_cursor_forces_a_complete_comparison_without_reviving_deletes() {
     let after_retention = now + Duration::from_secs(31 * 86_400);
     assert_eq!(c.act(SwitchDevice, after_retention), Switched);
     assert_eq!(c.act(Google, after_retention), SessionOnly);
-    assert_eq!(c.act(Recover, after_retention), Recovered);
+    assert_eq!(c.act(SupplyCode, after_retention), WarnCode);
+    assert_eq!(c.act(ConfirmCode, after_retention), Recovered);
     assert_eq!(c.act(SelectAll, after_retention), Selected);
     assert_eq!(c.act(Preview, after_retention), Reviewed);
     assert!(
@@ -635,4 +643,60 @@ fn explicit_linking_adds_a_second_login_but_never_opens_the_repository_or_unlock
     assert_eq!(c.act(LinkedLogin, now), Rejected(Error::Stale));
     assert_eq!(c.act(Google, now), SessionOnly);
     assert!(c.active.space(now).unwrap() == space);
+}
+
+#[test]
+fn changed_quota_requires_review_even_if_no_records_changed() {
+    let now = Instant::now();
+    let mut c = Client::new(1, 2).unwrap();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.act(CreateSpace, now), Created);
+    assert_eq!(c.act(Samples, now), Edited);
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    let space = c.active.space(now).unwrap();
+    let revision = c.active.edits.replicas[&space].revision;
+    c.service.spaces.get_mut(&space).unwrap().limit = 0;
+    assert_eq!(c.act(Confirm, now), Rejected(Error::Stale));
+    assert!(c.active.edits.replicas[&space].revision == revision);
+    assert!(c.service.spaces[&space].data.rows.is_empty());
+    assert!(c.active.edits.waiting.is_empty());
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), AtLimit);
+}
+
+#[test]
+fn another_device_cannot_inherit_a_new_recovery_code_after_revocation() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(RevokePeer, now), WarnRevoke);
+    assert_eq!(c.act(ConfirmRevoke, now), DeviceRevoked);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.act(Recover, now), Rejected(Error::Stale));
+    assert!(c.active.key(now).is_err());
+    assert_eq!(c.act(ConfirmCode, now), Rejected(Error::Stale));
+    assert_eq!(c.act(SupplyCode, now), WarnCode);
+    assert_eq!(c.act(Cancel, now), Cancelled);
+    assert!(c.active.key(now).is_err());
+    assert!(
+        !c.service.spaces[&c.active.space(now).unwrap()]
+            .devices
+            .contains(&c.active.local.device)
+    );
+}
+
+#[test]
+fn another_device_must_refresh_its_identity_after_a_provider_change() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(LinkFree, now), SessionOnly);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert!(!c.allows(LinkFree, now));
+    assert!(c.active.account.identity(now).is_none());
+    assert_eq!(c.act(LinkedLogin, now), SessionOnly);
+    assert!(c.allows(UnlinkFree, now));
+    assert!(c.active.key(now).is_err());
 }

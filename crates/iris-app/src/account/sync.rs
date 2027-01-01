@@ -355,6 +355,7 @@ impl Preview {
 
 /// Service-supplied usage and ceiling in active ciphertext bytes. Reading,
 /// exporting and reducing usage remain possible while over quota.
+#[derive(PartialEq, Eq)]
 pub struct Quota {
     pub used: u64,
     pub limit: u64,
