@@ -1,8 +1,11 @@
 //! Following a link into a file. Whatever the user opens meanwhile wins.
 use crate::ui::notes::{Place, Spot};
 use iris_app::{LoadId, resume::MediaKey};
-use iris_base::rt::CancelToken;
-use std::time::Duration;
+use iris_base::{fs_util::FileStamp, rt::CancelToken};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 struct CancelOnDrop(CancelToken);
 
@@ -14,8 +17,8 @@ impl Drop for CancelOnDrop {
 
 enum Stage {
     Checking(u64, u64, Option<LoadId>, #[expect(dead_code)] CancelOnDrop),
-    Opening(u64),
-    Loading(LoadId),
+    Opening(u64, FileStamp),
+    Loading(LoadId, FileStamp),
 }
 
 struct Pending {
@@ -41,9 +44,23 @@ pub(super) enum Landing {
 }
 
 pub(super) struct Arrival {
-    pub place: Place,
     pub landing: Landing,
     pub paused: bool,
+}
+
+/// Checked on the worker after preparing the input batch. Both the path and
+/// the file version must still identify the user's original selection.
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct Source {
+    path: PathBuf,
+    pub key: MediaKey,
+    pub stamp: FileStamp,
+}
+
+impl Source {
+    pub fn matches(&self, path: &Path) -> bool {
+        self.path == path && crate::library::matches_file(path, self.stamp)
+    }
 }
 
 pub(super) fn landing(spot: Spot, duration: Option<Duration>, still: bool) -> Landing {
@@ -100,9 +117,9 @@ impl Jump {
         live
     }
 
-    pub fn opening(&mut self, inputs: u64) {
+    pub fn opening(&mut self, inputs: u64, stamp: FileStamp) {
         if let Some(jump) = &mut self.pending {
-            jump.stage = Stage::Opening(inputs);
+            jump.stage = Stage::Opening(inputs, stamp);
         }
     }
 
@@ -111,8 +128,10 @@ impl Jump {
             return;
         };
         match jump.stage {
-            Stage::Opening(own) if inputs == own => {}
-            Stage::Opening(own) if inputs == own + 1 => jump.stage = Stage::Loading(load),
+            Stage::Opening(own, _) if inputs == own => {}
+            Stage::Opening(own, stamp) if inputs == own + 1 => {
+                jump.stage = Stage::Loading(load, stamp)
+            }
             _ => self.pending = None,
         }
     }
@@ -126,7 +145,22 @@ impl Jump {
     pub fn awaits(&self, load: LoadId) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|j| matches!(j.stage, Stage::Loading(l) if l == load))
+            .is_some_and(|j| matches!(j.stage, Stage::Loading(l, _) if l == load))
+    }
+
+    pub fn source(&self, load: LoadId) -> Option<Source> {
+        let jump = self.pending.as_ref()?;
+        let Stage::Loading(current, stamp) = jump.stage else {
+            return None;
+        };
+        if current != load {
+            return None;
+        }
+        Some(Source {
+            path: jump.place.path.clone()?,
+            key: jump.place.key,
+            stamp,
+        })
     }
 
     pub fn arrive(
@@ -136,20 +170,20 @@ impl Jump {
         duration: Option<Duration>,
         still: bool,
     ) -> Option<Arrival> {
-        if !self.awaits(load) || (!still && duration.is_none()) {
+        if !self.awaits(load) {
             return None;
         }
-        let jump = self.pending.take()?;
-        let landing = if key.is_some_and(|k| k != jump.place.key) {
+        let jump = self.pending.as_ref()?;
+        let landing = if key != Some(jump.place.key) {
             Landing::Changed
+        } else if !still && duration.is_none() {
+            return None;
         } else {
             landing(jump.spot, duration, still)
         };
-        Some(Arrival {
-            place: jump.place,
-            landing,
-            paused: jump.paused,
-        })
+        let paused = jump.paused;
+        self.pending = None;
+        Some(Arrival { landing, paused })
     }
 }
 
@@ -180,10 +214,15 @@ mod tests {
     const AT: Duration = Duration::from_secs(60);
     const LONG: Option<Duration> = Some(Duration::from_secs(600));
 
+    fn version() -> FileStamp {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        FileStamp::follow(file.path()).unwrap()
+    }
+
     fn opened(jump: &mut Jump, load: LoadId) {
         let (ticket, _) = jump.start(place("a"), Spot::Time(AT), true, 4, None);
         assert!(jump.checked(ticket, 4, None));
-        jump.opening(5);
+        jump.opening(5, version());
         jump.loading(6, load);
     }
 
@@ -213,7 +252,7 @@ mod tests {
         assert!(!second_token.is_cancelled());
         assert!(!jump.checked(first, 4, None));
         assert!(jump.checked(second, 4, None));
-        jump.opening(5);
+        jump.opening(5, version());
         jump.loading(7, other);
         assert!(!jump.awaits(other));
         opened(&mut jump, ours);
@@ -228,10 +267,73 @@ mod tests {
         let mut jump = Jump::default();
         let (ticket, _) = jump.start(place("a"), Spot::Time(AT), false, 4, None);
         assert!(jump.checked(ticket, 4, None));
-        jump.opening(5);
+        jump.opening(5, version());
         jump.loading(5, next);
         jump.loading(6, ours);
         assert!(jump.awaits(ours));
+    }
+
+    #[test]
+    fn the_checked_note_file_cannot_be_swapped_during_input_preparation() {
+        use crate::{library, profile::ProfileWorker};
+        use futures::executor::block_on;
+        use iris_data::ProfileMode;
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("同名.mp4");
+        let alternate = root.join("另一份.mp4");
+        fs::write(&path, b"take A").unwrap();
+        fs::write(&alternate, b"take B").unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&alternate)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let [current, other] = loads();
+        let mut jump = Jump::default();
+        let mut target = place("a");
+        target.path = Some(path.clone());
+        let worker = block_on(ProfileWorker::start(root.clone(), ProfileMode::Normal)).unwrap();
+        let client = worker.client();
+        let key = block_on(library::add(&client, path.clone(), CancelToken::new())).unwrap();
+        assert!(!key.is_loose());
+        target.key = key;
+        let (ticket, token) = jump.start(target, Spot::Time(AT), false, 4, None);
+        let (_, matched, stamp) = block_on(library::resolve_file(&client, path.clone(), token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, key);
+        assert!(jump.checked(ticket, 4, None));
+        jump.opening(5, stamp);
+        jump.loading(6, current);
+        assert!(jump.source(other).is_none());
+        let source = jump.source(current).unwrap();
+        assert_eq!((source.key, source.stamp), (key, stamp));
+        assert!(source.matches(&path));
+        assert!(!source.matches(&alternate));
+        fs::rename(&path, root.join("原文件.mp4")).unwrap();
+        fs::rename(&alternate, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+        assert!(crate::startup::recheck_media(&path));
+        assert!(!source.matches(&path));
+        jump.failed(current);
+        assert!(jump.source(current).is_none());
+        assert!(jump.arrive(current, Some(key), LONG, false).is_none());
+        worker.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_jump_without_a_verified_target_never_borrows_the_note_identity() {
+        let [load, _] = loads();
+        let mut jump = Jump::default();
+        opened(&mut jump, load);
+        assert_eq!(
+            jump.arrive(load, None, LONG, false).unwrap().landing,
+            Landing::Changed
+        );
     }
 
     #[test]

@@ -68,6 +68,10 @@ const BLOCKED: (&str, &str) = (
     "Close the panel in the player first",
 );
 const MISSING: (&str, &str) = ("找不到这个文件", "This file is missing");
+const CHANGED: (&str, &str) = (
+    "这个文件和笔记里记下的不一样了",
+    "This is no longer the file the note was written for",
+);
 
 fn to_media((key, title, kind): (Option<MediaKey>, &str, Kind)) -> Media {
     Media {
@@ -436,9 +440,13 @@ impl Desktop {
             .start(place, spot, paused, rev, self.command_owner());
         let check = path.clone();
         let work = cx.background_executor().spawn(async move {
-            check
-                .is_file()
-                .then_some(crate::library::resolve(&client, check, token).await == Ok(Some(key)))
+            if !check.is_file() {
+                return Err(MISSING);
+            }
+            match crate::library::resolve_file(&client, check, token).await {
+                Ok(Some((_, matched, stamp))) if matched == key => Ok(stamp),
+                _ => Err(CHANGED),
+            }
         });
         cx.spawn_in(window, async move |view, cx| {
             let found = work.await;
@@ -457,14 +465,15 @@ impl Desktop {
                     v.notes.jump.cancel();
                     return v.tell_notes(BLOCKED.0, BLOCKED.1, cx);
                 }
-                if found == Some(true) {
-                    v.prepare_inputs(Selection::Paths(vec![path]), window, cx);
-                    return v.notes.jump.opening(v.inputs.slide_revision());
-                }
-                v.notes.jump.cancel();
                 match found {
-                    Some(false) => v.land(Landing::Changed, false, cx),
-                    _ => v.tell_notes(MISSING.0, MISSING.1, cx),
+                    Ok(stamp) => {
+                        v.prepare_inputs(Selection::Paths(vec![path]), window, cx);
+                        v.notes.jump.opening(v.inputs.slide_revision(), stamp);
+                    }
+                    Err((zh, en)) => {
+                        v.notes.jump.cancel();
+                        v.tell_notes(zh, en, cx);
+                    }
                 }
             });
         })
@@ -473,6 +482,10 @@ impl Desktop {
 
     pub(in crate::ui) fn note_load(&mut self, load: LoadId) {
         self.notes.jump.loading(self.inputs.slide_revision(), load);
+    }
+
+    pub(in crate::ui) fn note_source(&self, load: LoadId) -> Option<jump::Source> {
+        self.notes.jump.source(load)
     }
 
     pub(in crate::ui) fn note_load_failed(&mut self, load: LoadId, cx: &mut Context<Self>) {
@@ -488,10 +501,6 @@ impl Desktop {
             return;
         }
         let (state, key) = (self.player.state(), self.current_media().map(|t| t.media));
-        if self.history.is_some() && key.is_none() {
-            self.notes.jump.cancel();
-            return self.land(Landing::Changed, false, cx);
-        }
         let Some(there) = self
             .notes
             .jump
@@ -499,9 +508,6 @@ impl Desktop {
         else {
             return;
         };
-        if key.is_none() && there.landing != Landing::Changed {
-            self.know_media(there.place.key, load);
-        }
         self.land(there.landing, there.paused, cx);
     }
 
@@ -535,11 +541,7 @@ impl Desktop {
                 "That time is past the end of the file",
                 cx,
             ),
-            Landing::Changed => self.tell_notes(
-                "这个文件和笔记里记下的不一样了",
-                "This is no longer the file the note was written for",
-                cx,
-            ),
+            Landing::Changed => self.tell_notes(CHANGED.0, CHANGED.1, cx),
         }
     }
 

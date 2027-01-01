@@ -682,27 +682,42 @@ impl Desktop {
 
         // A newer folder inspection must not cancel the active load. Conversely,
         // an EOF must not discard a pending drop or file picker result.
+        let note = self.note_source(id);
         let work = cx.background_executor().spawn(async move {
-            let ready = startup::recheck_media(request.path());
+            let ready = match &note {
+                Some(source) => source.matches(request.path()),
+                None => startup::recheck_media(request.path()),
+            };
             let track = if ready {
                 companion.and_then(|s| s.read_for(request.path()))
             } else {
                 None
             };
-            (request, ready, track)
+            (request, ready, track, note)
         });
         self.inputs.checking = Some(cx.spawn_in(window, async move |view, cx| {
-            let (request, ready, track) = work.await;
+            let (request, ready, track, note) = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if !view.player.is_current(id) {
                     return;
                 }
-                if ready {
+                if ready && note == view.note_source(id) {
                     view.subtitles.automatic = track;
-                    view.begin_progress(request, None, explicit_user, window, cx);
+                    let verified = note.map(|source| (source.key, Some(source.stamp)));
+                    view.begin_progress(request, verified, explicit_user, window, cx);
                 } else {
                     view.failed(id, window, cx);
-                    view.message = Some("无法读取这项媒体，请重试或选择其他文件");
+                    view.message = Some(if note.is_some() {
+                        view.appearance.label(
+                            "媒体已更改或不可用，请重新选择",
+                            "Media changed or unavailable. Select it again.",
+                        )
+                    } else {
+                        view.appearance.label(
+                            "无法读取这项媒体，请重试或选择其他文件",
+                            "Could not read this media. Retry or choose another file.",
+                        )
+                    });
                 }
             });
         }));
