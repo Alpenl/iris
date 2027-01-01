@@ -291,7 +291,7 @@ impl SingleLine {
         if !text.is_empty() {
             let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         }
-        if let Some(mark) = self.draft.mark.clone() {
+        if let Some(mark) = self.draft.marked_range() {
             window.paint_quad(fill(span(mark, bounds.bottom() - px(1.), px(1.)), t.accent));
         }
         let caret = self
@@ -543,7 +543,7 @@ impl EntityInputHandler for SingleLine {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.draft.mark.clone().map(|mark| self.draft.units(mark))
+        self.draft.marked_range().map(|mark| self.draft.units(mark))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -623,7 +623,7 @@ mod tests {
         let value = ActionData::Value("00:06".into());
         assert!(!set_text(&mut draft, Some(&value)));
         assert_eq!(draft.text, "时间");
-        assert_eq!(draft.mark, Some(0..6));
+        assert_eq!(draft.marked_range(), Some(0..6));
         assert!(draft.unmark());
         assert!(!set_text(&mut draft, Some(&ActionData::NumericValue(6.))));
         assert!(set_text(&mut draft, Some(&value)));
@@ -670,10 +670,11 @@ mod tests {
         assert!(!select_text(&mut draft, NodeId(11), selection));
         selection.focus.character_index = 4;
         assert!(!select_text(&mut draft, id, selection));
-        draft.mark = Some(0..3);
+        draft.edit(Some(0..1), "时", true, None);
+        let editing = (draft.anchor, draft.caret);
         selection.focus.character_index = 0;
         assert!(!select_text(&mut draft, id, selection));
-        assert_eq!((draft.anchor, draft.caret), (sample.len(), 3));
+        assert_eq!((draft.anchor, draft.caret), editing);
         let (empty, at_zero) = text_run(String::new(), id, 0, 0);
         assert!(empty.character_lengths().is_empty());
         assert!(select_text(&mut Draft::default(), id, at_zero));

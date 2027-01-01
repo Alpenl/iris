@@ -4,11 +4,21 @@ use iris_app::FeedbackPreview;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// The platform can update a preedit repeatedly before committing or deleting
+/// it. Keep only what the first replacement displaced, including direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Composition {
+    range: Range<usize>,
+    replaced: String,
+    anchor: usize,
+    caret: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Draft {
     pub(super) purpose: Purpose,
     pub text: String,
-    pub mark: Option<Range<usize>>,
+    pub mark: Option<Composition>,
     pub anchor: usize,
     pub caret: usize,
     pub error: Option<&'static str>,
@@ -24,23 +34,24 @@ fn snap_char_floor(text: &str, index: usize) -> usize {
     i
 }
 
-fn snap_char_ceil(text: &str, index: usize) -> usize {
-    let mut i = index.min(text.len());
-    while i < text.len() && !text.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
-fn byte_at(text: &str, units: usize) -> usize {
+fn byte_at(text: &str, units: usize, round_up: bool) -> usize {
     let mut remaining = units;
     for (index, ch) in text.char_indices() {
         if remaining < ch.len_utf16() {
-            return index;
+            return if round_up && remaining > 0 {
+                index + ch.len_utf8()
+            } else {
+                index
+            };
         }
         remaining -= ch.len_utf16();
     }
     text.len()
+}
+
+fn utf16_range(text: &str, units: Range<usize>) -> Range<usize> {
+    let start = byte_at(text, units.start, units.is_empty());
+    start..byte_at(text, units.end, true).max(start)
 }
 
 // An edit may join characters on either side of the insertion point. Use the
@@ -104,8 +115,11 @@ impl Draft {
     }
 
     pub fn bytes(&self, units: Range<usize>) -> Range<usize> {
-        let start = byte_at(&self.text, units.start);
-        start..byte_at(&self.text, units.end).max(start)
+        utf16_range(&self.text, units)
+    }
+
+    pub(super) fn marked_range(&self) -> Option<Range<usize>> {
+        self.mark.as_ref().map(|m| m.range.clone())
     }
 
     pub fn units(&self, bytes: Range<usize>) -> Range<usize> {
@@ -142,12 +156,33 @@ impl Draft {
         composing: bool,
         selected: Option<Range<usize>>,
     ) {
-        let raw = units
+        let target = units
             .map(|r| self.bytes(r))
-            .or_else(|| self.mark.clone())
+            .or_else(|| self.marked_range())
             .unwrap_or_else(|| self.selection());
-        let start = snap_char_floor(&self.text, raw.start);
-        let target = start..snap_char_ceil(&self.text, raw.end).max(start);
+        if text.is_empty() {
+            // GPUI sends an empty preedit or a deletion of the marked range
+            // on cancellation. Unmarking, by contrast, commits the preedit.
+            if let Some(mark) = self.mark.take_if(|mark| mark.range == target) {
+                self.text.replace_range(target, &mark.replaced);
+                self.set_selection(mark.anchor..mark.caret);
+                self.error = None;
+                #[cfg(feature = "devtools")]
+                {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                return;
+            }
+            if composing {
+                return;
+            }
+        }
+        let target = if self.mark.is_some() {
+            target
+        } else {
+            let (start, end) = grapheme_selection(&self.text, target.start, target.end);
+            start..end
+        };
         let tr = |en, zh, e| if en { e } else { zh };
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
@@ -180,12 +215,12 @@ impl Draft {
                 ),
             ),
         };
-        if self
+        let next_len = self
             .text
             .len()
             .saturating_sub(target.len())
-            .saturating_add(text.len())
-            > limit
+            .saturating_add(text.len());
+        if next_len > limit
             || iris_base::text::has_control_or_bidi(text)
             || text.contains(['\u{2028}', '\u{2029}'])
         {
@@ -202,10 +237,9 @@ impl Draft {
             ));
             return;
         }
-        if matches!(
-            self.purpose,
-            Purpose::Feedback { .. } | Purpose::Study | Purpose::FeedDraft { .. }
-        ) {
+        // A replacement can form a single extended grapheme with its neighbors.
+        // AccessKit stores the byte length of each grapheme in one u8.
+        if next_len > usize::from(u8::MAX) {
             let mut next = self.text.clone();
             next.replace_range(target.clone(), text);
             if next.chars().nth(FeedbackPreview::MAX_CHARS).is_some() {
@@ -215,7 +249,9 @@ impl Draft {
             if next.graphemes(true).any(|g| g.len() > usize::from(u8::MAX)) {
                 let en = matches!(
                     self.purpose,
-                    Purpose::Feedback { english: true } | Purpose::FeedDraft { english: true }
+                    Purpose::Feedback { english: true }
+                        | Purpose::FeedDraft { english: true }
+                        | Purpose::PlaylistName { english: true }
                 );
                 self.error = Some(tr(
                     en,
@@ -230,13 +266,27 @@ impl Draft {
             self.revision = self.revision.wrapping_add(1);
         }
         self.error = None;
+        let start = target.start;
         let end = start + text.len();
+        self.mark = composing.then(|| {
+            let mut mark = self
+                .mark
+                .take()
+                .filter(|m| m.range == target)
+                .unwrap_or_else(|| Composition {
+                    range: target.clone(),
+                    replaced: self.text[target.clone()].to_owned(),
+                    anchor: self.anchor,
+                    caret: self.caret,
+                });
+            mark.range = start..end;
+            mark
+        });
         self.text.replace_range(target, text);
-        self.mark = (composing && !text.is_empty()).then_some(start..end);
         self.set_selection(match selected {
             Some(r) => {
-                let a = start + byte_at(text, r.start);
-                a..(start + byte_at(text, r.end)).max(a)
+                let bytes = utf16_range(text, r);
+                start + bytes.start..start + bytes.end
             }
             None => end..end,
         });
@@ -275,6 +325,87 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_preedit_restores_selected_text_and_its_direction() {
+        for (composing, explicit) in [(true, false), (false, false), (false, true)] {
+            let mut draft = Draft::default();
+            draft.edit(None, "1中文3", false, None);
+            draft.set_selection(Range { start: 7, end: 1 });
+            draft.edit(None, "n", true, None);
+            draft.edit(None, "ni", true, Some(1..2));
+            assert_eq!(draft.text, "1ni3");
+            draft.edit(explicit.then_some(1..3), "", composing, None);
+            assert_eq!(draft.text, "1中文3");
+            assert_eq!((draft.anchor, draft.caret), (7, 1));
+            assert!(draft.mark.is_none());
+            draft.edit(None, "你", false, None);
+            assert_eq!(draft.text, "1你3");
+        }
+    }
+
+    #[test]
+    fn an_empty_preedit_cannot_erase_a_selection_before_composition_starts() {
+        let mut draft = Draft::default();
+        draft.edit(None, "15", false, None);
+        draft.set_selection(0..2);
+        draft.edit(None, "", true, None);
+        assert_eq!(draft.text, "15");
+        assert_eq!(draft.selection(), 0..2);
+    }
+
+    #[test]
+    fn committing_preedit_or_unmarking_forgets_the_displaced_selection() {
+        for unmark in [false, true] {
+            let mut draft = Draft::default();
+            draft.edit(None, "12", false, None);
+            draft.set_selection(0..2);
+            draft.edit(None, "三", true, None);
+            if unmark {
+                assert!(draft.unmark());
+            } else {
+                draft.edit(None, "三", false, None);
+            }
+            assert_eq!(draft.text, "三");
+            assert!(draft.mark.is_none());
+            draft.edit(None, "si", true, None);
+            draft.edit(None, "", false, None);
+            assert_eq!(draft.text, "三");
+            assert_eq!(draft.selection(), 3..3);
+        }
+    }
+
+    #[test]
+    fn native_replacements_and_collapsed_carets_cannot_split_a_grapheme() {
+        let mut draft = Draft::default();
+        draft.edit(None, "1🕕e\u{301}3", false, None);
+        draft.set_selection(draft.bytes(2..2));
+        assert_eq!(draft.selection(), 5..5);
+        draft.edit(Some(4..5), "2", false, None);
+        assert_eq!(draft.text, "1🕕23");
+        draft.edit(Some(1..2), "0", false, None);
+        assert_eq!(draft.text, "1023");
+    }
+
+    #[test]
+    fn playlist_graphemes_fit_accesskit_even_when_joined_across_an_edit() {
+        let mut draft = Draft {
+            purpose: Purpose::PlaylistName { english: true },
+            ..Draft::default()
+        };
+        let full = "x".repeat(256);
+        draft.edit(None, &full, false, None);
+        assert_eq!(draft.text, full);
+        draft.set_selection(0..full.len());
+        let prefix = format!("é{}", "\u{301}".repeat(126));
+        draft.edit(None, &prefix, false, None);
+        assert_eq!(draft.text, prefix);
+        draft.edit(None, "\u{301}", true, None);
+        assert!(draft.error.is_some());
+        assert!(draft.mark.is_none());
+        assert_eq!(draft.text, prefix);
+        assert_eq!(draft.selection(), prefix.len()..prefix.len());
+    }
 
     #[test]
     fn single_line_fields_reject_overflow_without_losing_composition() {
@@ -453,7 +584,7 @@ mod tests {
         input.edit(Some(1..3), "时间", true, Some(1..2));
         assert_eq!(input.text, "1时间3");
         assert_eq!(input.units(input.selection()), 2..3);
-        assert_eq!(input.units(input.mark.clone().unwrap()), 1..3);
+        assert_eq!(input.units(input.marked_range().unwrap()), 1..3);
         input.edit(None, "2", false, None);
         assert_eq!(input.text, "123");
         assert_eq!(input.selection(), 2..2);
