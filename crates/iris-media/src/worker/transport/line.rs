@@ -12,15 +12,16 @@ const CACHE: &str = "demuxer-seekable-cache";
 const IDLE: &str = "demuxer-cache-idle";
 
 enum Phase {
+    // A sid refresh can discard the preceding keyframe. The very first
+    // seek needs the same preroll as a paused audio-track switch, or it
+    // can land after a VFR gap before the cache has even been enabled.
+    Preroll,
     // With sid just reselected the paused demuxer can be empty, or
     // halfway through a refresh. Seeking before enabling the cache
     // starts it reading and keeps mpv from joining a partial range
     // that drops the next sparse packet (demux.c: attempt_range_joining).
     Prime(Motion),
     Refresh { retry_at: Option<Instant> },
-    // Switching sid starts a refresh that can discard old keyframes.
-    // Use the same seek preroll as a paused audio-track switch.
-    Preroll,
     Enabling,
     Buffer(Motion),
     Filling { retry_at: Option<Instant> },
@@ -40,7 +41,6 @@ pub(super) struct Preparation {
 
 #[derive(Debug, PartialEq)]
 enum Next {
-    Preroll,
     Enable,
     Wait,
     Seek(Duration),
@@ -65,12 +65,11 @@ impl Preparation {
     }
 
     fn new(request: SubtitleAction, frame: Duration, now: Instant) -> Self {
-        let motion = Motion::begin(Action::Seek(frame), frame, now).unwrap();
         Self {
             request,
             frame,
-            deadline: motion.deadline,
-            phase: Phase::Prime(motion),
+            deadline: now + Duration::from_secs(3),
+            phase: Phase::Preroll,
             reply: None,
         }
     }
@@ -124,7 +123,11 @@ impl Preparation {
         self.reply = None;
         if matches!(
             self.phase,
-            Phase::Preroll | Phase::Enabling | Phase::Buffer(_)
+            Phase::Preroll
+                | Phase::Prime(_)
+                | Phase::Refresh { .. }
+                | Phase::Enabling
+                | Phase::Buffer(_)
         ) {
             self.phase = Phase::RestorePreroll { proceed, until };
             Next::RestorePreroll
@@ -207,23 +210,20 @@ impl Preparation {
         }
         match &mut self.phase {
             Phase::Refresh { .. } => {
-                self.phase = Phase::Preroll;
-                self.reply = None;
-                Ok(Next::Preroll)
-            }
-            Phase::Preroll => {
                 self.phase = Phase::Enabling;
                 self.reply = None;
                 Ok(Next::Enable)
             }
-            Phase::Enabling | Phase::Filling { .. } => {
+            Phase::Preroll | Phase::Enabling | Phase::Filling { .. } => {
                 let motion = Motion {
                     action: Action::Seek(self.frame),
                     origin: self.frame,
                     deadline: self.deadline,
                     waiting: Waiting::Seek,
                 };
-                self.phase = if matches!(self.phase, Phase::Enabling) {
+                self.phase = if matches!(self.phase, Phase::Preroll) {
+                    Phase::Prime(motion)
+                } else if matches!(self.phase, Phase::Enabling) {
                     Phase::Buffer(motion)
                 } else {
                     Phase::Decode(motion)
@@ -282,7 +282,7 @@ impl Receipts {
         frame: Duration,
     ) -> Option<Action> {
         let serial = self.next_id();
-        if Request::Resync(frame).send(client, serial).is_err() {
+        if Request::EnablePreroll.send(client, serial).is_err() {
             return Some(Action::Subtitle(request));
         }
         self.last = serial;
@@ -319,7 +319,6 @@ impl Receipts {
         };
         let action = Action::Subtitle(line.request);
         let result = match next {
-            Next::Preroll => Request::EnablePreroll.send(client, serial),
             Next::Enable => client.command_with_reply(serial, &["set", CACHE, "yes"]),
             Next::Wait => {
                 self.line = Some(line);
@@ -493,19 +492,20 @@ mod tests {
     fn refresh_must_finish_before_the_buffered_and_decoded_frame_checks() {
         let now = Instant::now();
         let (mut line, mut current) = paused(now);
-        frame(&mut line, &mut current, 1, now);
-        assert_eq!(line.poll(&current, 3, now), Ok(Next::ReadIdle));
-        line.observe(3, &mut current, &idle(3, false), now);
-        assert_eq!(line.poll(&current, 4, now), Ok(Next::Wait));
-        let now = now + BUSY_WAIT;
+        assert!(matches!(line.phase, Phase::Preroll));
+        line.observe(1, &mut current, &reply(0), now);
+        assert_eq!(line.poll(&current, 2, now), Ok(Next::Wait));
+        line.observe(1, &mut current, &reply(1), now);
+        assert_eq!(line.poll(&current, 2, now), Ok(Next::Seek(line.frame)));
+        frame(&mut line, &mut current, 2, now);
         assert_eq!(line.poll(&current, 4, now), Ok(Next::ReadIdle));
-        line.observe(4, &mut current, &idle(3, true), now);
+        line.observe(4, &mut current, &idle(4, false), now);
         assert_eq!(line.poll(&current, 5, now), Ok(Next::Wait));
-        line.observe(4, &mut current, &idle(4, true), now);
-        assert_eq!(line.poll(&current, 5, now), Ok(Next::Preroll));
+        let now = now + BUSY_WAIT;
+        assert_eq!(line.poll(&current, 5, now), Ok(Next::ReadIdle));
         line.observe(5, &mut current, &idle(4, true), now);
         assert_eq!(line.poll(&current, 6, now), Ok(Next::Wait));
-        line.observe(5, &mut current, &reply(5), now);
+        line.observe(5, &mut current, &idle(5, true), now);
         assert_eq!(line.poll(&current, 6, now), Ok(Next::Enable));
         line.observe(6, &mut current, &reply(6), now);
         assert_eq!(line.poll(&current, 7, now), Ok(Next::Seek(line.frame)));
@@ -539,6 +539,36 @@ mod tests {
     }
 
     #[test]
+    fn preroll_is_restored_if_the_first_seek_fails_or_the_refresh_is_revoked() {
+        let now = Instant::now();
+        for fail_seek in [true, false] {
+            let (mut line, mut current) = paused(now);
+            line.observe(1, &mut current, &reply(1), now);
+            assert_eq!(line.poll(&current, 2, now), Ok(Next::Seek(line.frame)));
+            let serial = if fail_seek {
+                line.observe(
+                    2,
+                    &mut current,
+                    &Event::CommandReply { id: 2, error: -1 },
+                    now,
+                );
+                3
+            } else {
+                frame(&mut line, &mut current, 2, now);
+                assert_eq!(line.poll(&current, 4, now), Ok(Next::ReadIdle));
+                current.subtitles.embedded_selected(None);
+                line.observe(4, &mut current, &idle(4, true), now);
+                5
+            };
+            assert_eq!(line.poll(&current, serial, now), Ok(Next::RestorePreroll));
+            line.observe(serial, &mut current, &reply(serial), now);
+            assert_eq!(line.poll(&current, serial + 1, now), Ok(Next::Restore));
+            line.observe(serial + 1, &mut current, &reply(serial + 1), now);
+            assert_eq!(line.poll(&current, serial + 2, now), Ok(Next::Reject));
+        }
+    }
+
+    #[test]
     fn a_revoked_track_timeout_or_failed_seek_restores_before_releasing_the_queue() {
         let now = Instant::now();
         for event in [
@@ -547,8 +577,8 @@ mod tests {
             Some(reply(2)),
         ] {
             let (mut line, mut current) = paused(now);
-            line.phase = Phase::Preroll;
-            line.observe(1, &mut current, &reply(1), now);
+            line.phase = Phase::Refresh { retry_at: None };
+            line.observe(1, &mut current, &idle(1, true), now);
             assert_eq!(line.poll(&current, 2, now), Ok(Next::Enable));
             let at = match event {
                 None => line.deadline,
