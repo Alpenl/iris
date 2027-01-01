@@ -75,6 +75,12 @@ impl Launcher for Site {
         }
         Ok(self.generation.unwrap_or(9))
     }
+    fn validate_migration(&mut self, source: Data, candidate: Data) -> Result<()> {
+        assert_eq!(source, FIRST.data);
+        assert_ne!(source.generation, candidate.generation);
+        assert!(self.probed);
+        Ok(())
+    }
     fn probe(&mut self, pair: Pair) -> Result<Health> {
         self.probed = true;
         if let Some(error) = self.trial_error.take() {

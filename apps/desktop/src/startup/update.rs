@@ -227,8 +227,8 @@ mod tests {
     #[test]
     fn control_query_reads_real_local_launcher_states_while_staying_offline() {
         use iris_updater::recovery::{
-            Coordinator, Feed, LocalLauncher, Package, Pair, Program, Readiness, Release, Signed,
-            Target,
+            Coordinator, Feed, Health, LocalLauncher, Package, Pair, Program, Readiness, Release,
+            Signed, Target, local::HostChecks,
         };
 
         // Disposable synthetic Ed25519 test vector for `iris-next-control-query-fixture-v1`.
@@ -269,6 +269,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let mut local = LocalLauncher::new(&root).unwrap();
+        let checks = |healthy| HostChecks {
+            authorize: Box::new(|_| Ok(())),
+            verify_platform: Box::new(|_| Ok(())),
+            authorize_repair: Box::new(|_| Err(Failure::Trust)),
+            probe: Box::new(move |_| {
+                Ok(Health {
+                    main_window: healthy,
+                    data_read_write: true,
+                    native_backend: true,
+                })
+            }),
+            disable_failed_extension: Box::new(|| Err(Failure::OptionalExtension)),
+        };
+        local.bind_host(checks(false));
         let pair1 = Pair {
             program: local.seed_program(4, &[("iris", b"v1-player")]).unwrap(),
             data: local
@@ -349,7 +363,6 @@ mod tests {
 
         let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
         let staged = stage_v8(&mut coord, &mut local);
-        local.set_probe_failure(Some(Failure::Unhealthy));
         assert_eq!(
             coord.install(staged, READY, &mut local).err(),
             Some(Failure::Unhealthy)
@@ -362,7 +375,7 @@ mod tests {
         );
 
         // 4. Resume clears Trial, then healthy install commits (retained=true, no-downgrade).
-        local.set_probe_failure(None);
+        local.bind_host(checks(true));
         let mut coord = Coordinator::open(&control_dir, target.clone(), Mode::Online).unwrap();
         coord.resume(&mut local).unwrap();
         let staged = stage_v8(&mut coord, &mut local);

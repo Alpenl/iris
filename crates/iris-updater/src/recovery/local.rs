@@ -7,6 +7,9 @@
 //! `DamagedPackage` (never on `Trust` or `ProgramRevoked`), refuses post-commit
 //! downgrades when `retained = true`, and supports forward-only `stage_repair`.
 
+mod withdrawals;
+mod work;
+
 use super::engine::{
     Authorization, Data, Digest, Failure, Health, Launcher, Package, Pair, Program, Result,
 };
@@ -14,7 +17,7 @@ use super::journal::checked_root;
 use super::packages::Artifacts;
 use crate::apply::MAX_ARCHIVE_BYTES;
 use crate::delta::{
-    DELTA_MANIFEST_SCHEMA, DeltaManifestDoc, DeltaReconstructExpectation,
+    DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, DeltaReconstructExpectation,
     check_no_file_or_symlink_ancestors, compute_dir_canonical_tree_sha256,
     ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode, read_chunk_cancellable,
     reconstruct_from_delta_zip_with_cancel,
@@ -23,33 +26,68 @@ use crate::{
     MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
     validate_relative_zip_path,
 };
-use iris_base::{bounded_json, fs_util, rt::CancelToken};
+use iris_base::{
+    bounded_json,
+    fs_util::{self, new_file::NewFile},
+    rt::CancelToken,
+};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
+use withdrawals::Withdrawals;
+use work::Snapshot;
 
 const DELTA_MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
 const PROFILE_FORMAT_LIMIT: usize = 64;
 const PACKAGE_ROOT_DIR: &str = "app";
 
-/// Directories excluded when creating a fresh profile generation copy.
+#[cfg(test)]
 const EXCLUDED_PROFILE_DIRS: [&str; 4] = ["cache", "models", "media", "grants"];
 
 struct StagingGuard {
     dir: PathBuf,
+    identity: File,
+}
+
+fn private_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+fn nonce() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| Failure::Trust)?;
+    Ok(hex_encode(&bytes))
+}
+
+fn check_space(root: &Path, bytes: u64) -> Result<()> {
+    checked_root(root)?;
+    let reserved = root.join(format!(".input-{}", nonce()?));
+    NewFile::selected(&reserved)?.check_space(bytes)?;
+    Ok(())
 }
 
 impl StagingGuard {
     fn create(staging_root: &Path, label: &str) -> Result<Self> {
-        let dir = staging_root.join(label);
-        if dir.exists() {
-            return Err(Failure::Replay);
-        }
-        fs::create_dir(&dir)?;
-        Ok(Self { dir })
+        checked_root(staging_root)?;
+        // An interrupted process leaves its private scratch tree behind.
+        // Never reuse or clean someone else's unpublished files on retry.
+        let dir = staging_root.join(format!("{label}-{}", nonce()?));
+        private_directory(&dir)?;
+        let identity = fs_util::open_directory(&dir)?;
+        Ok(Self { dir, identity })
     }
 
     fn path(&self) -> &Path {
@@ -59,7 +97,13 @@ impl StagingGuard {
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if checked_root(&self.dir).is_ok()
+            && fs_util::open_directory(&self.dir)
+                .and_then(|live| fs_util::same_directory(&self.identity, &live))
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -77,9 +121,55 @@ fn parse_hex_digest(hex: &str) -> Result<Digest> {
 
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(path)?.sync_all()?;
+    fs_util::open_directory(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+
+/// Reconstructed patch files and nested directory entries must reach storage
+/// before the selector can ever refer to this program generation.
+fn sync_program(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < dirs.len() {
+        checked_root(&dirs[index])?;
+        for entry in fs::read_dir(&dirs[index])? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if fs_util::is_symlink_or_reparse(&meta) {
+                return Err(Failure::DamagedPackage);
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+            } else {
+                let file = fs_util::open_regular_file(&path)?.ok_or(Failure::DamagedPackage)?;
+                if !fs_util::has_single_link(&file)? {
+                    return Err(Failure::DamagedPackage);
+                }
+                // Windows FlushFileBuffers needs a write handle. Never open a
+                // reparse target for writing or truncate an existing file.
+                #[cfg(windows)]
+                let file = {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                    let writer = File::options()
+                        .write(true)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&path)?;
+                    if !fs_util::same_file(&file, &writer)? {
+                        return Err(Failure::DamagedPackage);
+                    }
+                    writer
+                };
+                file.sync_all()?;
+            }
+        }
+        index += 1;
+    }
+    for dir in dirs.iter().rev() {
+        sync_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -99,41 +189,6 @@ fn write_zip_entries(
         .map_err(|_| Failure::DamagedPackage)?
         .sync_all()?;
     Ok(())
-}
-
-fn copy_regular_tree(src_root: &Path, dst_root: &Path) -> Result<()> {
-    fn walk(base: &Path, current: &Path, dst_root: &Path) -> Result<()> {
-        let mut entries: Vec<_> = fs::read_dir(current)?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if fs_util::is_symlink_or_reparse(&meta) {
-                return Err(Failure::BadProfile);
-            }
-            let rel = path.strip_prefix(base).map_err(|_| Failure::BadProfile)?;
-            let target = dst_root.join(rel);
-            if meta.is_dir() {
-                fs::create_dir_all(&target)?;
-                walk(base, &path, dst_root)?;
-            } else if meta.is_file() {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut reader = fs_util::open_regular_file(&path)?.ok_or(Failure::BadProfile)?;
-                let mut writer = create_new_regular_file(&target)?;
-                io::copy(&mut reader, &mut writer)?;
-                writer.sync_all()?;
-            } else {
-                return Err(Failure::BadProfile);
-            }
-        }
-        Ok(())
-    }
-
-    fs::create_dir_all(dst_root)?;
-    walk(src_root, src_root, dst_root)?;
-    sync_dir(dst_root)
 }
 
 fn write_regular_files(root: &Path, files: &[(&str, &[u8])], invalid: Failure) -> Result<()> {
@@ -204,6 +259,7 @@ fn extract_full_zip_app(input: &mut File, destination_root: &Path) -> Result<Pat
     }
     check_no_file_or_symlink_ancestors(&all_paths, &HashMap::new(), &file_keys)
         .map_err(|_| Failure::DamagedPackage)?;
+    check_space(destination_root, declared_total)?;
 
     let mut written_total: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -213,6 +269,8 @@ fn extract_full_zip_app(input: &mut File, destination_root: &Path) -> Result<Pat
 
     for (idx, sub_rel) in file_entries {
         let mut entry = archive.by_index(idx).map_err(|_| Failure::DamagedPackage)?;
+        let expected_bytes = entry.size();
+        let before = written_total;
         ensure_no_symlink_ancestors(&app_root, &sub_rel).map_err(|_| Failure::DamagedPackage)?;
         let dest = app_root.join(&sub_rel);
         if let Some(parent) = dest.parent() {
@@ -227,12 +285,24 @@ fn extract_full_zip_app(input: &mut File, destination_root: &Path) -> Result<Pat
                     break;
                 }
                 written_total = written_total.saturating_add(n as u64);
-                if written_total > MAX_EXTRACTED_BYTES {
+                if written_total - before > expected_bytes || written_total > MAX_EXTRACTED_BYTES {
                     return Err(Failure::DamagedPackage);
                 }
                 out.write_all(&buf[..n])?;
             }
-            out.sync_all()?;
+            if written_total - before != expected_bytes {
+                return Err(Failure::DamagedPackage);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if entry.unix_mode().is_some_and(|m| m & 0o111 != 0) {
+                    0o700
+                } else {
+                    0o600
+                };
+                out.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             Ok(())
         })();
         drop(out);
@@ -244,8 +314,19 @@ fn extract_full_zip_app(input: &mut File, destination_root: &Path) -> Result<Pat
     Ok(app_root)
 }
 
-/// Concrete filesystem-backed Next launcher, artifact store, and live authority
-/// boundary over isolated program slots and profile generations.
+/// A filesystem digest alone cannot vouch for a device, a platform signature
+/// or a usable window. These live checks belong to the trusted local host.
+/// Do not populate them from metadata, a previous run or a profile backup.
+pub struct HostChecks {
+    pub authorize: Box<dyn FnMut(Program) -> Result<()>>,
+    pub verify_platform: Box<dyn FnMut(Program) -> Result<()>>,
+    pub authorize_repair: Box<dyn FnMut(Pair) -> Result<()>>,
+    pub probe: Box<dyn FnMut(Pair) -> Result<Health>>,
+    pub disable_failed_extension: Box<dyn FnMut() -> Result<()>>,
+}
+
+/// Concrete filesystem-backed Next launcher and artifact store. Opening a
+/// root enables local inspection only, never execution or a trial commit.
 pub struct LocalLauncher {
     root: PathBuf,
     control: PathBuf,
@@ -253,30 +334,45 @@ pub struct LocalLauncher {
     staging: PathBuf,
     profiles: PathBuf,
     packages: BTreeMap<String, PathBuf>,
-    revoked_programs: BTreeSet<Digest>,
-    approved_repair_sources: Vec<Pair>,
-    trust_denied: bool,
-    platform_failure: Option<Failure>,
-    probe_failure: Option<Failure>,
-    fail_extension_once: bool,
-    extension_disabled: bool,
+    withdrawals: Withdrawals,
+    checks: Option<HostChecks>,
+    #[cfg(test)]
     requests: Vec<String>,
-    work_seq: u64,
 }
 
 impl LocalLauncher {
+    /// Provision only a new, empty private Next storage root. Never repair
+    /// a partially restored installation by reinitializing missing records.
     pub fn new(root: &Path) -> Result<Self> {
         checked_root(root)?;
+        if fs::read_dir(root)?.next().transpose()?.is_some() {
+            return Err(Failure::InvalidRecord);
+        }
+        for name in [
+            "control",
+            "programs",
+            "staging",
+            "profiles",
+            "security",
+            "security/revocations",
+        ] {
+            private_directory(&root.join(name))?;
+        }
+        Withdrawals::create(&root.join("security/revocations"))?;
+        sync_dir(&root.join("security"))?;
+        sync_dir(root)?;
+        Self::open(root)
+    }
+
+    /// Reopening is read-only. All subsequent decisions recheck withdrawals
+    /// on disk. Repair-source consent is intentionally never persisted.
+    pub fn open(root: &Path) -> Result<Self> {
         let control = root.join("control");
         let programs = root.join("programs");
         let staging = root.join("staging");
         let profiles = root.join("profiles");
         for dir in [&control, &programs, &staging, &profiles] {
-            if dir.exists() {
-                checked_root(dir)?;
-            } else {
-                fs::create_dir(dir)?;
-            }
+            checked_root(dir)?;
         }
         Ok(Self {
             root: root.to_path_buf(),
@@ -285,15 +381,10 @@ impl LocalLauncher {
             staging,
             profiles,
             packages: BTreeMap::new(),
-            revoked_programs: BTreeSet::new(),
-            approved_repair_sources: Vec::new(),
-            trust_denied: false,
-            platform_failure: None,
-            probe_failure: None,
-            fail_extension_once: false,
-            extension_disabled: false,
+            withdrawals: Withdrawals::open(&root.join("security/revocations"))?,
+            checks: None,
+            #[cfg(test)]
             requests: Vec::new(),
-            work_seq: 0,
         })
     }
 
@@ -312,33 +403,21 @@ impl LocalLauncher {
     pub fn register_package(&mut self, url: impl Into<String>, path: PathBuf) {
         self.packages.insert(url.into(), path);
     }
-    pub fn revoke_program(&mut self, tree: Digest) {
-        self.revoked_programs.insert(tree);
+    pub fn revoke_program(&mut self, tree: Digest) -> Result<()> {
+        self.withdrawals.revoke(tree)
     }
-    pub fn set_trust_denied(&mut self, denied: bool) {
-        self.trust_denied = denied;
+    pub fn bind_host(&mut self, checks: HostChecks) {
+        self.checks = Some(checks);
     }
-    pub fn approve_repair_source(&mut self, protected: Pair) {
-        if !self.approved_repair_sources.contains(&protected) {
-            self.approved_repair_sources.push(protected);
-        }
+    fn checks(&mut self) -> Result<&mut HostChecks> {
+        self.checks.as_mut().ok_or(Failure::Trust)
     }
-    pub fn set_platform_failure(&mut self, failure: Option<Failure>) {
-        self.platform_failure = failure;
-    }
-    pub fn set_probe_failure(&mut self, failure: Option<Failure>) {
-        self.probe_failure = failure;
-    }
-    pub fn fail_optional_extension_once(&mut self) {
-        self.fail_extension_once = true;
-    }
-    pub fn extension_disabled(&self) -> bool {
-        self.extension_disabled
-    }
-    pub fn requests(&self) -> &[String] {
+    #[cfg(test)]
+    fn requests(&self) -> &[String] {
         &self.requests
     }
-    pub fn clear_requests(&mut self) {
+    #[cfg(test)]
+    fn clear_requests(&mut self) {
         self.requests.clear();
     }
 
@@ -364,6 +443,7 @@ impl LocalLauncher {
         fs::create_dir(&staged)?;
         write_regular_files(&staged, files, Failure::DamagedPackage)?;
         let tree = Self::measure_program_tree(&staged)?;
+        sync_program(&staged)?;
         fs::rename(&staged, &slot)?;
         sync_dir(&self.programs)?;
         Ok(Program { sequence, tree })
@@ -427,11 +507,6 @@ impl LocalLauncher {
         })
     }
 
-    fn next_work_label(&mut self, prefix: &str, id: u64) -> String {
-        self.work_seq += 1;
-        format!("{prefix}-{id}-{}", self.work_seq)
-    }
-
     fn validate_profile(&self, data: Data) -> Result<()> {
         let gen_dir = self.profile_generation(data.profile, data.generation);
         checked_root(&gen_dir)?;
@@ -440,11 +515,7 @@ impl LocalLauncher {
         let (fmt_bytes, _) =
             fs_util::read_stamped_file_bounded(&gen_dir.join("format.txt"), PROFILE_FORMAT_LIMIT)?
                 .ok_or(Failure::BadProfile)?;
-        let parsed = std::str::from_utf8(&fmt_bytes)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .ok_or(Failure::BadProfile)?;
-        if parsed != data.format {
+        if fmt_bytes != data.format.to_string().as_bytes() {
             return Err(Failure::BadProfile);
         }
         Ok(())
@@ -463,6 +534,7 @@ impl LocalLauncher {
             }
             return Err(Failure::Replay);
         }
+        sync_program(staged_app)?;
         fs::rename(staged_app, &slot)?;
         sync_dir(&self.programs)?;
         Ok(actual)
@@ -493,31 +565,26 @@ impl LocalLauncher {
 
 impl Authorization for LocalLauncher {
     fn authorize(&mut self, target: Program) -> Result<()> {
-        if self.trust_denied {
-            return Err(Failure::Trust);
-        }
-        if self.revoked_programs.contains(&target.tree) {
-            return Err(Failure::ProgramRevoked);
-        }
-        Ok(())
+        (self.checks()?.authorize)(target)?;
+        self.withdrawals.check(target.tree)
     }
 }
 
 impl Artifacts for LocalLauncher {
-    fn reserve(&mut self, _target: Program, _format: u32, _package_bytes: u64) -> Result<()> {
+    fn reserve(&mut self, _target: Program, _format: u32, package_bytes: u64) -> Result<()> {
         self.root_checked()?;
-        checked_root(&self.staging)
+        check_space(&self.staging, package_bytes)
     }
 
     fn check_base(&mut self, expected: Program) -> Result<()> {
         self.authorize(expected)?;
-        if let Some(err) = self.platform_failure {
-            return Err(err);
-        }
         let slot = self.program_slot(expected.sequence);
         if !slot.is_dir() {
             return Err(Failure::ChangedBase);
         }
+        // Only base bytes may be repaired by fetching the signed full
+        // package. Signature errors never become a recoverable delta error.
+        (self.checks()?.verify_platform)(expected).map_err(|_| Failure::Trust)?;
         let actual = Self::measure_program_tree(&slot).map_err(|_| Failure::ChangedBase)?;
         if actual != expected.tree {
             return Err(Failure::ChangedBase);
@@ -526,6 +593,7 @@ impl Artifacts for LocalLauncher {
     }
 
     fn package(&mut self, package: &Package) -> Result<File> {
+        #[cfg(test)]
         self.requests.push(package.url.clone());
         let path = self
             .packages
@@ -544,8 +612,7 @@ impl Artifacts for LocalLauncher {
         target: Program,
     ) -> Result<Digest> {
         self.root_checked()?;
-        let label = self.next_work_label("rebuild", target.sequence);
-        let guard = StagingGuard::create(&self.staging, &label)?;
+        let guard = StagingGuard::create(&self.staging, &format!("rebuild-{}", target.sequence))?;
 
         let staged_app = match base {
             Some(base_program) => {
@@ -586,6 +653,21 @@ impl Artifacts for LocalLauncher {
                     if doc.schema != DELTA_MANIFEST_SCHEMA || doc.root_dir != PACKAGE_ROOT_DIR {
                         return Err(Failure::DamagedPackage);
                     }
+                    let mut total = 0u64;
+                    for entry in &doc.entries {
+                        let size = match entry {
+                            DeltaEntry::Copy { size, .. } | DeltaEntry::Replace { size, .. } => {
+                                *size
+                            }
+                            DeltaEntry::Patch { target_size, .. } => *target_size,
+                            DeltaEntry::Symlink { .. } => return Err(Failure::DamagedPackage),
+                        };
+                        total = total
+                            .checked_add(size)
+                            .filter(|n| *n <= MAX_EXTRACTED_BYTES)
+                            .ok_or(Failure::DamagedPackage)?;
+                    }
+                    check_space(guard.path(), total)?;
                     doc
                 };
 
@@ -606,6 +688,18 @@ impl Artifacts for LocalLauncher {
                     &expectation,
                     &CancelToken::new(),
                 ) {
+                    if let Some(error) = err.downcast_ref::<io::Error>()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::StorageFull
+                                | io::ErrorKind::QuotaExceeded
+                                | io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::ReadOnlyFilesystem
+                                | io::ErrorKind::FileTooLarge
+                        )
+                    {
+                        return Err(Failure::from(io::Error::from(error.kind())));
+                    }
                     if err
                         .downcast_ref::<StageError>()
                         .is_some_and(|e| matches!(e, StageError::Cancelled))
@@ -632,36 +726,24 @@ impl Artifacts for LocalLauncher {
     }
 
     fn verify_platform(&mut self, target: Program) -> Result<()> {
-        if let Some(err) = self.platform_failure {
-            return Err(err);
-        }
         let slot = self.program_slot(target.sequence);
         let actual = Self::measure_program_tree(&slot)?;
         if actual != target.tree {
             return Err(Failure::DamagedPackage);
         }
-        Ok(())
+        (self.checks()?.verify_platform)(target).map_err(|_| Failure::Trust)
     }
 }
 
 impl Launcher for LocalLauncher {
     fn validate(&mut self, pair: Pair) -> Result<()> {
         self.root_checked()?;
-        let slot = self.program_slot(pair.program.sequence);
-        let actual = Self::measure_program_tree(&slot)?;
-        if actual != pair.program.tree {
-            return Err(Failure::DamagedPackage);
-        }
+        self.verify_platform(pair.program)?;
         self.validate_profile(pair.data)
     }
 
     fn authorize_repair_source(&mut self, protected: Pair) -> Result<()> {
-        if self.trust_denied {
-            return Err(Failure::Trust);
-        }
-        if !self.approved_repair_sources.contains(&protected) {
-            return Err(Failure::Trust);
-        }
+        (self.checks()?.authorize_repair)(protected)?;
         self.validate_profile(protected.data)
     }
 
@@ -672,18 +754,17 @@ impl Launcher for LocalLauncher {
         }
         self.validate_profile(source)?;
         let next_gen = self.next_profile_generation(source.profile)?;
-        let label = self.next_work_label("profile", source.profile);
-        let guard = StagingGuard::create(&self.staging, &label)?;
+        let guard = StagingGuard::create(&self.staging, &format!("profile-{}", source.profile))?;
         let staged = guard.path().join(format!("g{next_gen}"));
         fs::create_dir(&staged)?;
 
         // Copy only user work into the fresh generation; explicitly exclude
         // cache, models, media, and authority/grant snapshots.
-        let src_dir = self.profile_generation(source.profile, source.generation);
-        for excluded in EXCLUDED_PROFILE_DIRS {
-            debug_assert!(!staged.join(excluded).exists());
-        }
-        copy_regular_tree(&src_dir.join("work"), &staged.join("work"))?;
+        let work = self
+            .profile_generation(source.profile, source.generation)
+            .join("work");
+        let snapshot = Snapshot::capture(&work)?;
+        snapshot.copy(&work, &staged.join("work"))?;
         // Closes `format.txt` handle before renaming `staged` (required by Windows MoveFileExW).
         write_format_file(&staged, target_format)?;
         sync_dir(&staged)?;
@@ -692,46 +773,49 @@ impl Launcher for LocalLauncher {
         if dest.exists() {
             return Err(Failure::Replay);
         }
+        self.validate_profile(source)?;
+        snapshot.verify(&work)?;
         fs::rename(&staged, &dest)?;
         sync_dir(&self.profiles.join(format!("p{}", source.profile)))?;
         Ok(next_gen)
     }
 
+    fn validate_migration(&mut self, source: Data, candidate: Data) -> Result<()> {
+        self.validate_profile(source)?;
+        self.validate_profile(candidate)?;
+        let original = self
+            .profile_generation(source.profile, source.generation)
+            .join("work");
+        let copy = self
+            .profile_generation(candidate.profile, candidate.generation)
+            .join("work");
+        Snapshot::capture(&original)?.verify_copy(&original, &copy)
+    }
+
     fn probe(&mut self, candidate: Pair) -> Result<Health> {
-        if self.fail_extension_once {
-            self.fail_extension_once = false;
-            return Err(Failure::OptionalExtension);
-        }
-        if let Some(err) = self.probe_failure {
-            return Err(err);
-        }
         self.validate(candidate)?;
         // Rollback-only writeability probe on the candidate profile directory:
         // proves read-write health without mutating any user work file.
         let gen_dir = self.profile_generation(candidate.data.profile, candidate.data.generation);
-        let probe_file = gen_dir.join(".probe-txn");
+        let scratch = StagingGuard::create(&gen_dir, ".probe")?;
+        let probe_file = scratch.path().join("txn");
         let mut file = create_new_regular_file(&probe_file)?;
         file.write_all(b"probe")?;
         file.sync_all()?;
         drop(file);
         fs::remove_file(&probe_file)?;
-        Ok(Health {
-            main_window: true,
-            data_read_write: true,
-            native_backend: true,
-        })
+        (self.checks()?.probe)(candidate)
     }
 
     fn disable_failed_extension(&mut self) -> Result<()> {
-        self.extension_disabled = true;
-        Ok(())
+        (self.checks()?.disable_failed_extension)()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delta::{DeltaEntry, compute_canonical_tree_sha256};
+    use crate::delta::compute_canonical_tree_sha256;
     use crate::recovery::Coordinator;
     use crate::recovery::engine::{Delta, Mode, Pending, Policy, Request, Startup};
     use crate::recovery::journal::Journal;
@@ -743,6 +827,28 @@ mod tests {
 
     const FEED_URL: &str = "https://github.com/fixture/next/releases/download/next-v1/feed.json";
     use crate::recovery::{TEST_READY as READY, test_host_target as host_target};
+
+    fn fixture_checks() -> HostChecks {
+        HostChecks {
+            authorize: Box::new(|_| Ok(())),
+            verify_platform: Box::new(|_| Ok(())),
+            authorize_repair: Box::new(|_| Err(Failure::Trust)),
+            probe: Box::new(|_| {
+                Ok(Health {
+                    main_window: true,
+                    data_read_write: true,
+                    native_backend: true,
+                })
+            }),
+            disable_failed_extension: Box::new(|| Err(Failure::OptionalExtension)),
+        }
+    }
+
+    fn reopen(root: &Path) -> LocalLauncher {
+        let mut local = LocalLauncher::open(root).unwrap();
+        local.bind_host(fixture_checks());
+        local
+    }
 
     fn file_package(url: &str, path: &Path) -> Package {
         LocalLauncher::file_package(url, path).unwrap()
@@ -869,6 +975,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let mut local = LocalLauncher::new(&root).unwrap();
+        local.bind_host(fixture_checks());
         let pair = Pair {
             program: local.seed_program(seq, prog_files).unwrap(),
             data: local.seed_profile(profile, 1, 1, work_files).unwrap(),
@@ -1063,21 +1170,29 @@ mod tests {
         };
 
         // 1. Failure::Trust during check_base MUST abort without falling back to full.
-        local.set_platform_failure(Some(Failure::Trust));
+        local.checks().unwrap().verify_platform = Box::new(|_| Err(Failure::Trust));
         let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
         assert_eq!(coord.stage(offer, &mut local).err(), Some(Failure::Trust));
         assert!(local.requests().is_empty());
-        local.set_platform_failure(None);
+        local.bind_host(fixture_checks());
 
         // 2. Failure::ProgramRevoked on active base MUST abort without falling back to full.
-        local.revoke_program(pair1.program.tree);
-        let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
+        let (_withdrawn_root, _, mut withdrawn, mut other, active) = setup_env(
+            4,
+            &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
+            10,
+            &[("notes.md", b"keep-me")],
+        );
+        withdrawn.register_package(&delta_url, bad_delta_zip.clone());
+        withdrawn.register_package(&full_url, full_zip.clone());
+        withdrawn.revoke_program(active.program.tree).unwrap();
+        let offer =
+            sign_and_check(&mut other, &mut withdrawn, build_release(active.program)).unwrap();
         assert_eq!(
-            coord.stage(offer, &mut local).err(),
+            other.stage(offer, &mut withdrawn).err(),
             Some(Failure::ProgramRevoked)
         );
-        assert!(local.requests().is_empty());
-        local.revoked_programs.remove(&pair1.program.tree);
+        assert!(withdrawn.requests().is_empty());
 
         // 3. Corrupt delta (DamagedPackage) falls back to full ZIP -> atomic switch succeeds.
         let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
@@ -1141,7 +1256,7 @@ mod tests {
         let staged = coord.stage(offer, &mut local).unwrap();
 
         // Simulate crash/failure during Trial before commit.
-        local.set_probe_failure(Some(Failure::Unhealthy));
+        local.checks().unwrap().probe = Box::new(|_| Err(Failure::Unhealthy));
         assert_eq!(
             coord.install(staged, READY, &mut local).err(),
             Some(Failure::Unhealthy)
@@ -1228,7 +1343,11 @@ mod tests {
         fs::write(&post_commit_file, b"important user work after v2 commit").unwrap();
 
         // Withdraw v2: resume MUST refuse silent downgrade and protect pair2.
-        local.revoke_program(pair2.program.tree);
+        local.revoke_program(pair2.program.tree).unwrap();
+        drop((local, coord));
+        let mut local = reopen(&root);
+        let mut coord =
+            Coordinator::open(&local.control_dir(), host_target(), Mode::Online).unwrap();
         assert_eq!(
             coord.resume(&mut local).unwrap(),
             Startup::Repair {
@@ -1282,7 +1401,8 @@ mod tests {
         );
 
         // With explicit repair-source authorization, forward-only repair migrates new user work to g3.
-        local.approve_repair_source(pair2);
+        local.checks().unwrap().authorize_repair =
+            Box::new(move |p| (p == pair2).then_some(()).ok_or(Failure::Trust));
         local.clear_requests();
         let offer_v3 = sign_and_check(&mut coord, &mut local, make_repair_release()).unwrap();
         let staged_v3 = coord.stage_repair(pair2, offer_v3, &mut local).unwrap();
@@ -1318,7 +1438,19 @@ mod tests {
         )
         .unwrap();
         let staged = coord.stage(offer, &mut local).unwrap();
-        local.fail_optional_extension_once();
+        let disabled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let before = disabled.clone();
+        local.checks().unwrap().probe = Box::new(move |pair| {
+            if !before.get() {
+                return Err(Failure::OptionalExtension);
+            }
+            (fixture_checks().probe)(pair)
+        });
+        let observed = disabled.clone();
+        local.checks().unwrap().disable_failed_extension = Box::new(move || {
+            observed.set(true);
+            Ok(())
+        });
         assert_eq!(
             coord
                 .install(staged, READY, &mut local)
@@ -1327,7 +1459,161 @@ mod tests {
                 .sequence,
             2
         );
-        assert!(local.extension_disabled());
+        assert!(disabled.get());
+    }
+
+    #[test]
+    fn local_restart_requires_explicit_live_checks_and_preflights_space() {
+        let (_tmp, root, mut local, mut coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        let mut unbound = LocalLauncher::open(&root).unwrap();
+        assert_eq!(
+            coord.resume(&mut unbound).unwrap(),
+            Startup::Repair {
+                protected: active,
+                retained: None,
+                reason: Failure::Trust,
+            }
+        );
+        assert!(matches!(unbound.probe(active), Err(Failure::Trust)));
+        assert_eq!(
+            local.reserve(active.program, 2, u64::MAX),
+            Err(Failure::NoSpace)
+        );
+        assert_eq!(fs::read_dir(local.staging_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn local_restart_does_not_commit_a_healthy_trial_that_changed_the_working_copy() {
+        let (_tmp, root, mut local, mut coord, active) = setup_env(
+            1,
+            &[("iris", b"v1")],
+            1,
+            &[
+                ("nested/notes.md", b"keep"),
+                ("nested/attachments/image", b"original"),
+            ],
+        );
+        let (full_zip, full_url, tree) =
+            single_file_release_zip(&mut local, &root, "v2-full.zip", b"v2");
+        let offer = sign_and_check(
+            &mut coord,
+            &mut local,
+            make_release(2, tree, 2, file_package(&full_url, &full_zip), None),
+        )
+        .unwrap();
+        let staged = coord.stage(offer, &mut local).unwrap();
+        let modified = local.profile_generation(1, 2).join("work/nested/notes.md");
+        local.checks().unwrap().probe = Box::new(move |pair| {
+            fs::write(&modified, b"lost")?;
+            (fixture_checks().probe)(pair)
+        });
+        assert_eq!(
+            coord.install(staged, READY, &mut local),
+            Err(Failure::BadProfile)
+        );
+        drop((local, coord));
+        let mut local = reopen(&root);
+        let mut coord =
+            Coordinator::open(&local.control_dir(), host_target(), Mode::Offline).unwrap();
+        assert_eq!(coord.resume(&mut local).unwrap(), Startup::Active(active));
+        assert_eq!(read_work(&local, 1, 1, "nested/notes.md"), b"keep");
+        assert_eq!(read_work(&local, 1, 2, "nested/notes.md"), b"lost");
+        assert_eq!(
+            read_work(&local, 1, 2, "nested/attachments/image"),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn local_restart_keeps_withdrawals_across_launcher_instances() {
+        let (_tmp, root, mut local, coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        local.revoke_program(active.program.tree).unwrap();
+        drop((coord, local));
+        let mut local = reopen(&root);
+        let mut coord =
+            Coordinator::open(&local.control_dir(), host_target(), Mode::Offline).unwrap();
+        assert_eq!(
+            coord.resume(&mut local).unwrap(),
+            Startup::Repair {
+                protected: active,
+                retained: None,
+                reason: Failure::ProgramRevoked,
+            }
+        );
+        assert_eq!(read_work(&local, 1, 1, "notes.md"), b"keep");
+    }
+
+    #[test]
+    fn local_restart_missing_or_corrupt_withdrawals_never_reset_the_ledger() {
+        let (_tmp, root, mut local, _coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        let path = root.join("security/revocations/programs.json");
+        let empty = fs::read(&path).unwrap();
+        let mut other = reopen(&root);
+        local.revoke_program(active.program.tree).unwrap();
+        assert_eq!(
+            other.authorize(active.program),
+            Err(Failure::ProgramRevoked)
+        );
+        other.revoke_program([5; 32]).unwrap();
+        let mut both = reopen(&root);
+        assert_eq!(both.authorize(active.program), Err(Failure::ProgramRevoked));
+        assert_eq!(
+            local.authorize(Program {
+                sequence: 2,
+                tree: [5; 32]
+            }),
+            Err(Failure::ProgramRevoked)
+        );
+        fs::write(&path, empty).unwrap();
+        assert_eq!(local.authorize(active.program), Err(Failure::InvalidRecord));
+        fs::write(&path, b"damaged").unwrap();
+        assert!(LocalLauncher::open(&root).is_err());
+        assert!(local.revoke_program([6; 32]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        fs::remove_file(&path).unwrap();
+        assert!(LocalLauncher::open(&root).is_err());
+        assert!(LocalLauncher::new(&root).is_err());
+        assert!(!path.exists());
+        assert_eq!(read_work(&local, 1, 1, "notes.md"), b"keep");
+    }
+
+    #[test]
+    fn local_restart_retries_around_abandoned_staging_and_writability_probes() {
+        let (_tmp, root, mut local, mut coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        let abandoned = local.staging_dir().join("rebuild-2-1");
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("partial"), b"unfinished").unwrap();
+        let interrupted = local.profile_generation(1, 1).join(".probe-txn");
+        fs::write(&interrupted, b"preexisting").unwrap();
+        let (full_zip, full_url, tree) =
+            single_file_release_zip(&mut local, &root, "v2-full.zip", b"v2");
+        let offer = sign_and_check(
+            &mut coord,
+            &mut local,
+            make_release(2, tree, 1, file_package(&full_url, &full_zip), None),
+        )
+        .unwrap();
+        let staged = coord.stage(offer, &mut local).unwrap();
+        let committed = coord.install(staged, READY, &mut local).unwrap();
+        assert_eq!(committed.data, active.data);
+        assert_eq!(fs::read(abandoned.join("partial")).unwrap(), b"unfinished");
+        assert_eq!(fs::read(interrupted).unwrap(), b"preexisting");
+    }
+
+    #[test]
+    fn local_restart_never_copies_an_alias_to_material_outside_the_work_tree() {
+        let (_tmp, root, mut local, _coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        let other = root.join("other");
+        fs::write(&other, b"outside").unwrap();
+        fs::hard_link(&other, local.profile_generation(1, 1).join("work/alias")).unwrap();
+        assert_eq!(local.migrate_copy(active.data, 2), Err(Failure::BadProfile));
+        assert!(!local.profile_generation(1, 2).exists());
+        assert_eq!(fs::read(other).unwrap(), b"outside");
     }
 
     #[test]

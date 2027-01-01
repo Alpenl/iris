@@ -334,6 +334,13 @@ impl Launcher for Lab {
         fs::write(data.join("format"), format.to_string())?;
         Ok(9)
     }
+    fn validate_migration(&mut self, source: Data, candidate: Data) -> Result<()> {
+        let work = |data: Data| fs::read(self.root.join(format!("d{}/work", data.generation)));
+        if work(source)? != work(candidate)? {
+            return Err(Failure::BadProfile);
+        }
+        Ok(())
+    }
     fn probe(&mut self, pair: Pair) -> Result<Health> {
         self.validate(pair)?;
         let work = self.root.join(format!("d{}/work", pair.data.generation));

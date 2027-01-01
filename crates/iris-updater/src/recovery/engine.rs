@@ -27,7 +27,7 @@ pub enum Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         match error.kind() {
-            io::ErrorKind::StorageFull => Self::NoSpace,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::NoSpace,
             kind => Self::Io(kind),
         }
     }
@@ -228,6 +228,9 @@ pub trait Launcher: Authorization {
     /// Create and sync a fresh, consistent writable generation of the same
     /// profile. Exclude original media, cache, models and authority records.
     fn migrate_copy(&mut self, source: Data, target_format: u32) -> Result<u64>;
+    /// The trial must not lose, change or add ordinary user work. Reconcile
+    /// the migrated generation with the protected source before publication.
+    fn validate_migration(&mut self, source: Data, candidate: Data) -> Result<()>;
     /// Probe with ordinary writes blocked. Check writability in a transaction
     /// that is always rolled back, including when the format stays the same.
     fn probe(&mut self, candidate: Pair) -> Result<Health>;
@@ -397,6 +400,10 @@ impl State {
             self.active.validate(host)?;
         }
         candidate.validate(host)?;
+        if data != self.active.data {
+            source.authorize(self.active, target, host)?;
+            host.validate_migration(self.active.data, data)?;
+        }
         // A platform or tree check may take long enough for either grant
         // to change. Consult both live authorities immediately before commit.
         source.authorize(self.active, target, host)?;
