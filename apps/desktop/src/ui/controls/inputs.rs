@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui::{Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, prelude::*, px};
 use iris_app::{
-    Action, LocalBatch, OpenIntent, OpenRequest, Phase, QueueAction,
+    Action, LocalBatch, LocalItem, OpenIntent, OpenRequest, Phase, QueueAction,
     playlist::{PlaylistGrant, PlaylistRequest, SourceBrowser, SourceRow},
     resume::{MediaKey, ProfileId},
 };
@@ -36,13 +36,26 @@ enum LocalDocumentRoute {
     Refused(&'static str),
 }
 
+fn needs_file_navigation(batch: &LocalBatch) -> bool {
+    // The media list omits companions, opaque resources, packages and failed
+    // selections. Keep them reachable after the first playable row opens.
+    batch.items().iter().any(|item| {
+        !item.intent().can_play() && item.intent() != OpenIntent::Directory { truncated: false }
+    })
+}
+
+fn viewer_input(item: &LocalItem) -> Option<&std::path::Path> {
+    match item.intent() {
+        OpenIntent::Document | OpenIntent::Unknown | OpenIntent::Subtitle { .. } => item.path(),
+        _ => None,
+    }
+}
+
 fn single_viewer_review_path(batch: &LocalBatch) -> Option<&std::path::Path> {
     let [item] = batch.items() else {
         return None;
     };
-    matches!(item.intent(), OpenIntent::Document | OpenIntent::Unknown)
-        .then(|| item.path())
-        .flatten()
+    viewer_input(item)
 }
 
 fn local_document_route(
@@ -293,10 +306,8 @@ impl Desktop {
             if focused {
                 window.focus(self.entry_focus(), cx);
             }
-            // A single explicit document or extensionless/unknown file (such as
-            // an extensionless `%PDF-` file) enters the unified viewer plugin
-            // flow (preserving the explicit PPTX refusal). Folder listings and
-            // mixed gestures wait for the user to select an individual row.
+            // Review a single standalone resource. In a mixed selection the
+            // user chooses each resource separately, even a matched subtitle.
             if let Some(path) = single_viewer_review_path(&self.inputs.navigation.batch) {
                 self.review_local_document(path.to_owned(), window, cx);
             }
@@ -434,10 +445,7 @@ impl Desktop {
             return;
         }
         let rows = &self.inputs.navigation;
-        if let Some(item) = rows.batch.items().get(rows.row)
-            && matches!(item.intent(), OpenIntent::Document | OpenIntent::Unknown)
-            && let Some(path) = item.path()
-        {
+        if let Some(path) = rows.batch.items().get(rows.row).and_then(viewer_input) {
             self.review_local_document(path.to_owned(), window, cx);
             cx.notify();
             return;
@@ -694,13 +702,7 @@ impl Desktop {
             || rows.can_select(&self.player)
             || self.gallery.slideshow_active()
             || self.software_offer(rows.row).is_some()
-            // The list shows only media, so a mixed gesture reaches its
-            // documents from here.
-            || rows
-                .batch
-                .items()
-                .iter()
-                .any(|item| item.intent() == OpenIntent::Document)
+            || needs_file_navigation(&rows.batch)
     }
 
     /// Vertical space the bar takes from the stage.
@@ -772,8 +774,7 @@ impl Desktop {
                 .path()
                 .and_then(|p| p.extension())
                 .is_some_and(|e| e.eq_ignore_ascii_case("pptx"));
-        let viewers = (item.intent() == OpenIntent::Unknown || (document && !pptx))
-            && self.can_review_viewers(cx);
+        let viewers = viewer_input(item).is_some() && !pptx && self.can_review_viewers(cx);
         let can_select = viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
         let title = item.path().map(startup::file_title).unwrap_or_default();
@@ -940,6 +941,53 @@ mod tests {
     use iris_app::{Player, QueueStep, State};
     use iris_base::rt::CancelToken;
     use iris_data::ProfileMode;
+
+    #[test]
+    fn mixed_open_keeps_every_non_media_decision_reachable_from_playback() {
+        use iris_app::LocalInput::{Directory, File, Listed, Unreadable};
+        let clip = || File("clip.mkv".into());
+        for other in [
+            File("clip.srt".into()),
+            File("book.pdf".into()),
+            File("no-extension".into()),
+            File("addon.irisplugin".into()),
+            Unreadable,
+            Directory {
+                path: "dir".into(),
+                truncated: true,
+            },
+        ] {
+            let batch = LocalBatch::route([other, clip(), File("track.mp3".into())]);
+            assert_eq!(batch.start_row(), Some(1));
+            assert!(
+                needs_file_navigation(&batch),
+                "{:?}",
+                batch.items()[0].intent()
+            );
+            assert!(single_viewer_review_path(&batch).is_none());
+        }
+        let clean = LocalBatch::route([clip(), File("cover.png".into())]);
+        assert!(!needs_file_navigation(&clean));
+        let folder = LocalBatch::route([
+            Directory {
+                path: "dir".into(),
+                truncated: false,
+            },
+            Listed("dir/clip.mkv".into()),
+        ]);
+        assert!(!needs_file_navigation(&folder));
+    }
+
+    #[test]
+    fn standalone_subtitles_offer_a_viewer_without_becoming_media() {
+        use iris_app::LocalInput::File;
+        let batch = LocalBatch::route([File("notes.srt".into())]);
+        assert_eq!(batch.start_row(), None);
+        assert_eq!(
+            single_viewer_review_path(&batch),
+            Some(std::path::Path::new("notes.srt"))
+        );
+    }
 
     #[test]
     fn slideshow_uses_the_bound_order_and_skips_video_without_collapsing_duplicate_photos() {
