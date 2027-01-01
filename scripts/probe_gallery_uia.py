@@ -253,20 +253,20 @@ GALLERY = r"""
     Test-IrisStatus 'input-status' $first
 
     Set-GalleryChoice 'gallery-rows' '列表'
-    Test-GalleryChoices @('gallery-all', 'gallery-rows', 'gallery-right')
+    Test-GalleryChoices @('gallery-all', 'gallery-rows', 'gallery-left')
     $compact = (Find-IrisNode 'gallery-option-2').Current.BoundingRectangle.Height
     if ($compact -le 0 -or [Math]::Abs($roomy - 2 * $compact) -gt 2) { throw 'density unchanged' }
     Test-GalleryWidth 232 $true
-    Send-IrisKey 39
+    Send-IrisKey 37
     Test-GalleryWidth 216
-    Send-IrisKey 37
+    Send-IrisKey 39
     Test-GalleryWidth 232
-    Send-IrisKey 37
+    Send-IrisKey 39
     Test-GalleryWidth 248
-    $right = (Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left
-    Set-GalleryChoice 'gallery-left' '左'
+    $left = (Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left
+    Set-GalleryChoice 'gallery-right' '右'
     Test-GalleryWidth 248
-    if ((Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left -ge $right) { throw 'side unchanged' }
+    if ((Find-IrisNode 'gallery-list').Current.BoundingRectangle.Left -le $left) { throw 'side unchanged' }
     $oldWidth = (Find-IrisNode 'gallery-width').GetCurrentPattern($range)
     $oldFilter = (Find-IrisNode 'gallery-option-3').GetCurrentPattern($choice)
     Set-GalleryChoice 'gallery-media' '影音'
@@ -435,7 +435,7 @@ GALLERY = r"""
     $null = Get-GalleryItem 2 ($current + $a)
     Test-IrisRetired 'strip' { $oldStrip.Select() }
     Test-GalleryWidth 248
-    Test-GalleryChoices @('gallery-photos', 'gallery-rows', 'gallery-left')
+    Test-GalleryChoices @('gallery-photos', 'gallery-rows', 'gallery-right')
     Assert-IrisOwner $trigger
     $disclosure.Collapse()
     $pause = Get-IrisFocus 'gallery' '图库侧栏' $false
@@ -497,8 +497,8 @@ def expected():
     return [
         button("transport", "暂停"), button("transport", "播放"), first, trigger, video, trigger, video,
         first, video, item(2, a), first, *choose("gallery-rows", "列表"),
-        *choices("all", "rows", "right"), width(232), width(216), width(232), width(248),
-        *choose("gallery-left", "左"), width(248),
+        *choices("all", "rows", "left"), width(232), width(216), width(232), width(248),
+        *choose("gallery-right", "右"), width(248),
         *choose("gallery-media", "影音"), video, *choose("gallery-photos", "图片"), item(2, a),
         "retired projection rejected", item(398, missing_end), "retired option rejected",
         button("gallery-preview-retry", "重试缩略图"), item(398, ready_end), first,
@@ -523,7 +523,7 @@ def expected():
         item(398, missing_end, True), button("gallery-preview-retry", "重试缩略图"), item(398, ready_end, True),
         "retired strip-retry rejected", second, button("filmstrip-close", "收起胶片条"), trigger,
         item(398, ready_end), "retired strip-end rejected",
-        item(2, current + a), "retired strip rejected", width(248), *choices("photos", "rows", "left"), trigger, second,
+        item(2, current + a), "retired strip rejected", width(248), *choices("photos", "rows", "right"), trigger, second,
         "nodes removed",
     ]
 

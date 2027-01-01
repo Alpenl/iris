@@ -113,7 +113,7 @@ impl Leaving {
 
 fn raise(window: &mut Window) {
     #[cfg(windows)]
-    platform::request_foreground(window);
+    crate::platform::request_foreground(window);
     #[cfg(not(windows))]
     window.activate_window();
 }

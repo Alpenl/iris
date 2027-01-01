@@ -339,6 +339,7 @@ fn replacing_an_empty_repair_directory_invalidates_the_review() {
     assert!(documents(&works).is_empty());
 }
 
+#[cfg(unix)]
 fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
     let tmp = tempfile::tempdir().unwrap();
     let archive = folder(tmp.path(), "snapshot");

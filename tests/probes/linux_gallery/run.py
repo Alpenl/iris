@@ -260,12 +260,13 @@ class Gallery(ax.Probe):
         self.guard(grip)
         self.set_value(grip, 232)
         self.wait("gallery width after SetValue", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
+        # The sidebar is on the left by default, so Right makes it wider.
+        self.key("Left")
+        self.wait("gallery width after Left", lambda: self.property(grip, "Value", "CurrentValue") == 216.)
         self.key("Right")
-        self.wait("gallery width after Right", lambda: self.property(grip, "Value", "CurrentValue") == 216.)
-        self.key("Left")
-        self.wait("gallery width after Left", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
-        self.key("Left")
-        self.wait("gallery width after second Left", lambda: self.property(grip, "Value", "CurrentValue") == 248.)
+        self.wait("gallery width after Right", lambda: self.property(grip, "Value", "CurrentValue") == 232.)
+        self.key("Right")
+        self.wait("gallery width after second Right", lambda: self.property(grip, "Value", "CurrentValue") == 248.)
         self.grab(*MENU)
         self.click(self.focused(*MENU))
         # A menu closes on Escape and gives the focus back to its button.

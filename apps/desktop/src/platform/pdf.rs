@@ -189,6 +189,8 @@ mod tests {
         };
         use std::time::{Duration, Instant};
 
+        // Only the macOS part below replaces files in the stage.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let Some((stage, engine, revoke)) = test_pdf_engine_if_available() else {
             return;
         };

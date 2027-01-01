@@ -236,13 +236,14 @@ mod tests {
                     orientation: orient,
                     raw: raw.clone(),
                 };
-                let Frame::Bgra {
-                    width,
-                    height,
-                    bgra,
-                } = pixels.frame(&stop).unwrap()
-                else {
-                    panic!("expected Bgra frame");
+                let (width, height, bgra) = match pixels.frame(&stop).unwrap() {
+                    Frame::Bgra {
+                        width,
+                        height,
+                        bgra,
+                    } => (width, height, bgra),
+                    #[cfg(target_os = "macos")]
+                    _ => panic!("expected Bgra frame"),
                 };
                 assert_eq!((width as usize, height as usize), (ew, eh));
                 assert_eq!(bgra, expected, "ch={channels} orient={orient}");
