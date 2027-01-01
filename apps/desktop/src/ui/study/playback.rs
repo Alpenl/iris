@@ -379,7 +379,7 @@ pub(super) fn observe_study_transcription_tick(
         is_timeline_jump(a) || matches!(a, Action::SpeedPercent(_))
     });
     if seek_or_speed {
-        was_active && !controller.observe_playback_seek_or_speed(current_track)
+        !controller.observe_playback_seek_or_speed(current_track) && was_active
     } else {
         controller.reset_on_track_change(current_track)
     }

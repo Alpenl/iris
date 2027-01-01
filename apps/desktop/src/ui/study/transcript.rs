@@ -8,7 +8,7 @@ mod link;
 use super::{Capability, Contribution, Desktop, Mode, Panel, Target, foreground, panel::document};
 use crate::startup::Selection;
 use gpui::{Context, Div, PathPromptOptions, Stateful, Window, prelude::*};
-use iris_app::{AudioTrack, Command, Receipt, shortcuts::Content};
+use iris_app::{Command, Receipt, shortcuts::Content};
 use lines::Lines;
 pub(in crate::ui) use link::Link;
 use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
@@ -45,7 +45,7 @@ impl Control {
 struct Cut {
     target: Target,
     duration: Duration,
-    audio: Option<AudioTrack>,
+    audio: super::transcription::TrackGeneration,
 }
 
 pub(super) struct Document {
@@ -132,17 +132,24 @@ impl Desktop {
     fn transcript_cut(&self) -> Option<Cut> {
         let target = self.current_media()?;
         let state = self.player.state();
+        let audio = self
+            .study
+            .panel
+            .as_ref()?
+            .transcription
+            .current_generation();
         let duration = state.duration?;
         (!self.reference_mode().preview()
             && self.source_playback.is_none()
             && matches!(self.shortcut_content(), Content::Video | Content::Audio)
             && self.command_owner() == Some(target.load)
             && self.subtitle_owner() == Some(target.load)
+            && audio.track == state.audio
             && !duration.is_zero())
         .then_some(Cut {
             target,
             duration,
-            audio: state.audio,
+            audio,
         })
     }
 

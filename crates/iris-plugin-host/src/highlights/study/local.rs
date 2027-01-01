@@ -329,7 +329,6 @@ impl LocalTranscription {
         audio: AudioBlock<'_>,
         recognize: impl FnOnce(&[i16]) -> Result<Vec<TimedTextSegment>, ErrorCode>,
     ) -> Result<ProcessedBlock, ErrorCode> {
-        self.pending = None;
         self.check(host, current)?;
         let (pts, pcm) = match audio {
             AudioBlock::Samples { pts, mono_16khz } => (pts, Some(mono_16khz)),
@@ -374,6 +373,8 @@ impl LocalTranscription {
             samples: pcm.map_or(0, |data| data.len() as u32),
             rows,
         };
+        // Only a successfully processed replacement supersedes the previous
+        // ticket. A late request for an old track or interval must not eat it.
         self.pending = Some(id);
         Ok(ProcessedBlock { id, block })
     }

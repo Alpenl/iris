@@ -75,7 +75,7 @@ fn one_local_srt_selection_supplies_both_the_verified_seek_and_durable_excerpt()
             cut: Cut {
                 target,
                 duration,
-                audio: None,
+                audio: super::super::transcription::Controller::new(None).current_generation(),
             },
             digest: digest.clone(),
             lines: read(&path, duration).unwrap(),

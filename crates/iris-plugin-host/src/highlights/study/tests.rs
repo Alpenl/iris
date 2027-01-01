@@ -191,6 +191,31 @@ fn export(host: &mut Host<'_>) -> Invocation {
 }
 
 #[test]
+fn rejected_track_or_interval_must_not_displace_a_valid_pending_block() {
+    exercise(|host, journal| {
+        let input = plan();
+        let event = invoke(host, input.access());
+        let mut job = LocalTranscription::create(host, event, input, journal).unwrap();
+        let pending = process(&mut job, host, input, 0);
+        let mut obsolete = input;
+        obsolete.track.revision.0 += 1;
+        let before = journal.entry.clone();
+        for (plan, pts, expected) in [
+            (obsolete, 1500..2500, ErrorCode::StaleHandle),
+            (input, 2500..3500, ErrorCode::RangeInvalid),
+        ] {
+            assert!(matches!(
+                job.process(host, plan, AudioBlock::Gap(pts), |_| unreachable!()),
+                Err(error) if error == expected
+            ));
+            assert_eq!((job.next_pts(), &journal.entry), (1500, &before));
+        }
+        assert_eq!(job.confirm(host, input, pending, journal), Ok(()));
+        assert_eq!(job.next_pts(), 2500);
+    });
+}
+
+#[test]
 fn original_track_resumes_across_seeks_track_switches_and_a_lost_commit_receipt() {
     exercise(|host, journal| {
         let mut input = plan();

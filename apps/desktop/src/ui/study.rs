@@ -351,12 +351,20 @@ impl Desktop {
         if panel.pending.is_some() || !self.study_live(cx) || !same_entry {
             return None;
         }
-        Guard::new(
+        let guard = Guard::new(
             entry,
             cap,
             panel.surface.clone(),
             entry.lease(self, cap, cx)?,
-        )
+        )?;
+        if matches!(
+            cap,
+            Capability::ReadSubtitleCue | Capability::ReadMediaAudio | Capability::TranscribeAudio
+        ) && !panel.transcription.bind_operation(&guard.stop)
+        {
+            return None;
+        }
+        Some(guard)
     }
 
     fn study_window_live(

@@ -686,6 +686,65 @@ fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_wit
 }
 
 #[test]
+fn a_seek_receipt_cannot_mask_a_reorder_in_an_idle_or_completed_panel() {
+    use crate::ui::study::playback::observe_study_transcription_tick;
+    use iris_app::{Action, Receipt};
+
+    let first = audio_track(1, 2, 41);
+    let reordered = audio_track(1, 2, 42);
+    let (player, _, _) = open_player("two-tracks.mkv", 10, first);
+    let seek = player
+        .command(Action::Seek(Duration::from_secs(3)))
+        .unwrap();
+    let (mut completed, old) = start_controller(Some(first), "local.detector", "0.0.1", 5, "MIT");
+    completed
+        .confirm_progress(old, Some(first), 2000, 1, true)
+        .unwrap();
+    for mut ctl in [Controller::new(Some(first)), completed] {
+        let prior = ctl.current_generation();
+        let stop = iris_base::rt::CancelToken::new();
+        assert!(ctl.bind_operation(&stop));
+        observe_study_transcription_tick(&mut ctl, Some(reordered), &[Receipt::Applied(seek)]);
+        let now = ctl.current_generation();
+        assert_eq!(now.track, Some(reordered));
+        assert!(now.generation > prior.generation);
+        assert!(stop.is_cancelled());
+        assert!(!ctl.controls(true).contains(&Control::ExportSrt));
+    }
+}
+
+#[test]
+fn same_tick_round_trip_invalidates_pending_transcript_work_but_rejected_switch_does_not() {
+    use crate::ui::study::playback::observe_study_transcription_tick;
+    use iris_app::{Action, Receipt};
+    let first = audio_track(1, 2, 3);
+    let (player, _, _) = open_player("two-tracks.mkv", 10, first);
+    let mut ctl = Controller::new(Some(first));
+    let prior = ctl.current_generation();
+    let stop = iris_base::rt::CancelToken::new();
+    assert!(ctl.bind_operation(&stop));
+    let cycle = || player.command(Action::CycleAudio).unwrap();
+    let speed = player.command(Action::SpeedPercent(150)).unwrap();
+    observe_study_transcription_tick(
+        &mut ctl,
+        Some(first),
+        &[Receipt::Rejected(cycle()), Receipt::Applied(speed)],
+    );
+    assert_eq!(ctl.current_generation(), prior);
+    assert!(!stop.is_cancelled());
+    observe_study_transcription_tick(
+        &mut ctl,
+        Some(first),
+        &[Receipt::Applied(cycle()), Receipt::Applied(cycle())],
+    );
+    assert!(stop.is_cancelled());
+    assert_ne!(ctl.current_generation(), prior);
+    let fresh = iris_base::rt::CancelToken::new();
+    assert!(ctl.bind_operation(&fresh));
+    assert!(!fresh.is_cancelled());
+}
+
+#[test]
 fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_callbacks() {
     use crate::ui::study::playback::observe_study_transcription_tick;
     use iris_app::Action;

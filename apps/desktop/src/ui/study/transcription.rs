@@ -3,7 +3,7 @@
 //! never falls back to a cloud service. The synchronous `Journal` runs on the
 //! local analysis worker, never GPUI or `ProfileWriter`.
 use iris_app::AudioTrack;
-use iris_base::text::has_control_or_bidi;
+use iris_base::{rt::CancelToken, text::has_control_or_bidi};
 use iris_plugin_host::highlights::{Capability, ErrorCode};
 #[cfg(test)]
 use {
@@ -121,6 +121,7 @@ pub(super) struct Controller {
     phase: Phase,
     bound_track: Option<AudioTrack>,
     generation: u64,
+    operations: CancelToken,
     confirmed_pts_ms: Option<i64>,
     segments: usize,
 }
@@ -132,6 +133,7 @@ impl Controller {
             phase: Phase::Idle,
             bound_track: audio_track,
             generation: 1,
+            operations: CancelToken::new(),
             confirmed_pts_ms: None,
             segments: 0,
         }
@@ -144,8 +146,17 @@ impl Controller {
         }
     }
 
-    fn cancel_run(&mut self) {
+    pub(super) fn bind_operation(&self, stop: &CancelToken) -> bool {
+        self.operations.link(stop).is_ok()
+    }
+
+    fn advance_generation(&mut self) {
+        std::mem::take(&mut self.operations).cancel();
         self.generation = self.generation.saturating_add(1);
+    }
+
+    fn cancel_run(&mut self) {
+        self.advance_generation();
         self.phase = Phase::Cancelled;
         self.confirmed_pts_ms = None;
         self.segments = 0;
@@ -232,7 +243,7 @@ impl Controller {
                     return "尚未选择已核验的本地转写模型，未启动任务，也没有上传任何音频。";
                 }
                 self.bound_track = current_track;
-                self.generation = self.generation.saturating_add(1);
+                self.advance_generation();
                 self.phase = Phase::Running;
                 self.confirmed_pts_ms = Some(0);
                 self.segments = 0;
@@ -269,7 +280,7 @@ impl Controller {
         if interrupted || self.phase == Phase::Completed {
             self.cancel_run();
         } else {
-            self.generation = self.generation.saturating_add(1);
+            self.advance_generation();
         }
         interrupted
     }
