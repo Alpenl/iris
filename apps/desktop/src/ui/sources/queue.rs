@@ -82,17 +82,42 @@ impl RemoteQueue {
             self.clear();
             self.scope = Some(scope);
         }
-        self.source_tokens.entry(source_id).or_default().clone()
+        self.source_tokens
+            .get(&source_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub(super) fn insert(&mut self, scope: (u64, u64), key: MediaKey, entry: QueuedRemote) -> bool {
-        if self.scope != Some(scope) {
-            self.clear();
-            self.scope = Some(scope);
-        }
-        if self.entries.len() >= MAX_PLAYLIST_ROWS && !self.entries.contains_key(&key) {
+    fn enqueue(
+        &mut self,
+        player: &mut iris_app::Player,
+        load: iris_app::LoadId,
+        scope: (u64, u64),
+        key: MediaKey,
+        entry: QueuedRemote,
+    ) -> bool {
+        let now = Instant::now();
+        self.entries.retain(|_, current| {
+            if now >= current.expires {
+                // The deadline belongs to the whole source session.
+                current.cancel.cancel();
+            }
+            !current.cancel.is_cancelled() && !current.source.is_revoked()
+        });
+        self.source_tokens.retain(|_, token| !token.is_cancelled());
+        if self.scope != Some(scope)
+            || entry.cancel.is_cancelled()
+            || entry.source.is_revoked()
+            || now >= entry.expires
+            || (self.entries.len() >= MAX_PLAYLIST_ROWS && !self.entries.contains_key(&key))
+            || player.play_next(load, ProfileId(scope.0), &[key]).is_err()
+        {
             return false;
         }
+        // Commit the grant only once Play Next accepts this load. Failed
+        // duplicates must leave the previously queued reader intact.
+        self.source_tokens
+            .insert(entry.source_id, entry.cancel.clone());
         self.entries.insert(key, entry);
         true
     }
@@ -102,7 +127,10 @@ impl RemoteQueue {
             return None;
         }
         let entry = self.entries.get(&key)?;
-        if entry.cancel.is_cancelled() || Instant::now() >= entry.expires {
+        if entry.cancel.is_cancelled()
+            || entry.source.is_revoked()
+            || Instant::now() >= entry.expires
+        {
             return None;
         }
         Some(entry.clone())
@@ -234,7 +262,9 @@ impl Desktop {
                     );
                     return;
                 };
-                if !host.remote_queue.insert(
+                if !host.remote_queue.enqueue(
+                    &mut host.player,
+                    load,
                     scope,
                     key,
                     QueuedRemote {
@@ -246,10 +276,7 @@ impl Desktop {
                         _provider: provider,
                         cancel: queue_cancel,
                     },
-                ) || host
-                    .player
-                    .play_next(load, ProfileId(scope.0), &[key])
-                    .is_err()
+                )
                 {
                     source.revoke_all();
                     finish(
@@ -516,7 +543,9 @@ mod tests {
         );
         source.revoke_with(&cancel).unwrap();
         let expires = Instant::now() + Duration::from_secs(60);
-        assert!(rq.insert(
+        assert!(rq.enqueue(
+            &mut player,
+            first.id(),
             scope,
             remote_key,
             QueuedRemote {
@@ -529,10 +558,6 @@ mod tests {
                 cancel,
             },
         ));
-        player
-            .play_next(first.id(), ProfileId(profile_id), &[remote_key])
-            .unwrap();
-
         // Advance from row 0 (A) -> resolves the remote interlude!
         let Some(QueueAction::Resolve(req)) = player.step_queue(QueueStep::Next) else {
             panic!("expected remote Play Next resolution");
@@ -607,6 +632,39 @@ mod tests {
         .unwrap();
         assert_eq!(export_creds.exported, 0);
         assert!(export_creds.bytes.is_empty());
+
+        // A full Play Next list must retain the original grant and drop
+        // every failed candidate, including replacement of an existing key.
+        for _ in 0..MAX_PLAYLIST_ROWS {
+            if player
+                .play_next(row2.id(), ProfileId(profile_id), &[remote_key])
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut another = remote_key;
+        another.content.0 += 1;
+        for key in [remote_key, another] {
+            let mut candidate = queued.clone();
+            let token = rq.source_token(scope, 43);
+            candidate.source_id = 43;
+            candidate.cancel = token.clone();
+            candidate._provider = Arc::new(SourceLifetime(token.clone()));
+            candidate.source = Rc::new(ReadSource::from_bytes(
+                *source.identity(),
+                wav.clone().into(),
+            ));
+            assert!(!rq.enqueue(&mut player, row2.id(), scope, key, candidate));
+            assert!(token.is_cancelled());
+            assert!(!rq.source_tokens.contains_key(&43));
+            assert!(rq.lookup(scope, another).is_none());
+            assert!(Rc::ptr_eq(
+                &rq.lookup(scope, remote_key).unwrap().source,
+                &source
+            ));
+            assert!(queued.grant().is_ok());
+        }
 
         // Disconnecting source or switching profile immediately revokes remote queue grants.
         rq.revoke_source(42);
