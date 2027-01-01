@@ -108,6 +108,7 @@ impl Target {
             }
             InstallError::SourceChanged => "发行来源与已安装版本不符，已停止更新。",
             InstallError::Pinned => "此版本已固定。请先在插件中心取消固定。",
+            InstallError::NoRollback => "没有保留上一版本，或该版本的审批不允许回退。",
             InstallError::Conflict => {
                 "同一版本已安装、与保留记录冲突或版本较旧。请核对原发行文件。"
             }
@@ -341,6 +342,21 @@ impl Desktop {
             Action::InspectBundled => return self.inspect_bundled(target, None, window, cx),
             Action::ReviewPackage => {
                 return self.pick_offline(target, store, trust, None, window, cx);
+            }
+            Action::ReviewRollback => {
+                let selected = self
+                    .plugin_center
+                    .read(cx)
+                    .selected_release(scope, &page.snapshot)
+                    .ok_or(STALE)?;
+                return self.pick_offline(
+                    target,
+                    store,
+                    trust,
+                    Some(package::Input::Rollback(Box::new(selected))),
+                    window,
+                    cx,
+                );
             }
             Action::ReviewPin => Management::Pin,
             Action::ReviewUninstall => Management::Uninstall,

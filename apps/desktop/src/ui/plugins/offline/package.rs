@@ -26,6 +26,7 @@ type Window = (SystemTime, SystemTime);
 pub(super) enum Input {
     Archive(PathBuf),
     Embedded(Arc<Package>),
+    Rollback(Box<SelectedRelease>),
 }
 
 pub(super) struct Source {
@@ -65,12 +66,17 @@ impl Source {
                 self.store.review(&path, &self.trust)?
             }
             Input::Embedded(candidate) => candidate.review_embedded(&self.store, &self.trust)?,
+            Input::Rollback(selected) => {
+                let review = self.store.review_rollback(selected.id(), &self.trust)?;
+                if !review.matches_prior(Some(&selected)) {
+                    return Err(InstallError::Stale);
+                }
+                review
+            }
         };
         let window = self.trust.review_window(&package)?;
         let prior = self.store.selected(&package.manifest().id)?;
-        if package.prior_version() != prior.as_ref().map(SelectedRelease::version)
-            || cancel.is_cancelled()
-        {
+        if !package.matches_prior(prior.as_ref()) || cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
         let changes = match &prior {
@@ -177,6 +183,9 @@ impl Review {
 
     pub(super) fn labels(&self) -> (&'static str, &'static str) {
         match &self.operation {
+            Operation::Install(package, ..) if package.is_rollback() => {
+                ("核对版本回退", "仅回退，不授权")
+            }
             Operation::Install(..) if self.prior.is_some() => ("核对离线更新", "仅更新，不授权"),
             Operation::Install(..) => ("核对离线安装", "仅安装，不授权"),
             Operation::Manage(Management::Pin)
@@ -250,6 +259,7 @@ impl Review {
         let store = &source.store;
         if let Operation::Install(package, window, _) = operation {
             source.trust.restore_revocations(store)?;
+            let rollback = package.is_rollback();
             let installed = store.install(
                 *package,
                 &Guard {
@@ -262,7 +272,11 @@ impl Review {
             if installed.suspended() {
                 return Ok("已安装到本资料，仍处于停用状态。可在安全模式的启动修复中解除停用。");
             }
-            return Ok("已安装到本资料，未启用或授权。");
+            return Ok(if rollback {
+                "已回退到核验过的版本，未启用或授权。"
+            } else {
+                "已安装到本资料，未启用或授权。"
+            });
         }
         let selected = prior.as_ref().ok_or(InstallError::Stale)?;
         match operation {
@@ -312,6 +326,11 @@ impl ReleaseVerifier for Guard<'_> {
     ) -> Result<VerifiedRelease> {
         self.source.check(self.profile, self.cancel)?;
         self.check_window(self.source.trust.verify_manifest(manifest)?)
+    }
+
+    fn check_rollback(&self, id: &str, version: &str) -> Result<()> {
+        self.verify(id, version)?;
+        self.source.trust.check_rollback(id, version)
     }
 }
 
@@ -446,7 +465,14 @@ fn installation_summary(
     };
     let operation = package.prior_version().map_or_else(
         || "安装".to_owned(),
-        |prior| format!("从 {prior} 更新，停止已有功能并收回本次授权"),
+        |prior| {
+            let change = if package.is_rollback() {
+                "回退"
+            } else {
+                "更新"
+            };
+            format!("从 {prior} {change}，停止已有功能并收回本次授权")
+        },
     );
     let dependencies = if manifest.dependencies.is_empty() {
         "无".to_owned()

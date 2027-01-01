@@ -145,10 +145,21 @@ impl Case {
     }
 
     fn review(&self, version: &str) -> Result<Review> {
+        self.review_input(Input::Archive(self.path(version)))
+    }
+
+    fn review_input(&self, input: Input) -> Result<Review> {
         let (store, trust) = self.center.installer(self.scope(), &self.page()).unwrap();
         let cancel = CancelToken::new();
-        Source::open(&self.profile, self.scope(), store, trust, &cancel)?
-            .review(Input::Archive(self.path(version)), &cancel)
+        Source::open(&self.profile, self.scope(), store, trust, &cancel)?.review(input, &cancel)
+    }
+
+    fn rollback(&self) -> Result<Review> {
+        let selected = self
+            .center
+            .selected_release(self.scope(), &self.page())
+            .unwrap();
+        self.review_input(Input::Rollback(Box::new(selected)))
     }
 
     fn manage(&self, action: Management) -> Review {
@@ -329,6 +340,84 @@ fn a_reviewed_update_preserves_the_recovery_suspension_without_loading_the_old_p
             .permissions
             .iter()
             .all(|(_, g)| !g.granted())
+    );
+}
+
+#[test]
+fn rollback_only_uses_the_previous_archive_after_a_fresh_explicit_approval() {
+    let mut case = Case::new();
+    case.approve(BASE_VERSION);
+    case.apply(case.review(BASE_VERSION).unwrap());
+    assert!(matches!(case.rollback(), Err(InstallError::NoRollback)));
+    case.approve(UPDATE_VERSION);
+    case.apply(case.review(UPDATE_VERSION).unwrap());
+    assert!(matches!(case.rollback(), Err(InstallError::NoRollback)));
+
+    let mut permit = case.issue(BASE_VERSION);
+    permit.allow_rollback = true;
+    case.trust
+        .approve_local(permit.clone(), &case.release)
+        .unwrap();
+    let declined = case.rollback().unwrap();
+    let original = declined.prior().unwrap().clone();
+    assert_eq!(declined.labels(), ("核对版本回退", "仅回退，不授权"));
+    let summary = declined.summary();
+    assert!(summary.contains("从 0.0.2 回退") && summary.contains("移除权限 · 读取播放状态"));
+    drop(declined);
+    case.scan();
+    assert_eq!(
+        case.rollback().unwrap().prior().unwrap().version(),
+        UPDATE_VERSION
+    );
+    case.apply(case.manage(Management::Pin));
+    assert!(matches!(case.rollback(), Err(InstallError::Pinned)));
+    case.apply(case.manage(Management::Pin));
+    assert!(matches!(
+        case.review_input(Input::Rollback(Box::new(original))),
+        Err(InstallError::Stale)
+    ));
+
+    let pending = case.rollback().unwrap();
+    permit.approved_at += Duration::from_secs(1);
+    permit.allow_rollback = false;
+    case.trust
+        .approve_local(permit.clone(), &case.release)
+        .unwrap();
+    assert_eq!(
+        pending.apply(&case.profile, &CancelToken::new()),
+        Err(InstallError::Stale)
+    );
+    assert!(matches!(case.rollback(), Err(InstallError::NoRollback)));
+    permit.approved_at += Duration::from_secs(1);
+    permit.allow_rollback = true;
+    case.trust.approve_local(permit, &case.release).unwrap();
+    case.apply(case.rollback().unwrap());
+    let restored = case.page();
+    assert_eq!(
+        case.center
+            .selected_release(case.scope(), &restored)
+            .unwrap()
+            .version(),
+        BASE_VERSION
+    );
+    let item = restored.current().unwrap();
+    assert_eq!(item.status, Status::Disabled);
+    assert!(item.permissions.iter().all(|(_, g)| !g.granted()));
+
+    case.apply(case.review(UPDATE_VERSION).unwrap());
+    let pending = case.rollback().unwrap();
+    case.trust.revoke_version(ID, BASE_VERSION);
+    assert_eq!(
+        pending.apply(&case.profile, &CancelToken::new()),
+        Err(InstallError::Revoked)
+    );
+    assert!(matches!(case.rollback(), Err(InstallError::Revoked)));
+    assert_eq!(
+        case.center
+            .selected_release(case.scope(), &case.page())
+            .unwrap()
+            .version(),
+        UPDATE_VERSION
     );
 }
 

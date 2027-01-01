@@ -234,6 +234,9 @@ impl InstallReview {
     pub fn prior_version(&self) -> Option<&str> {
         self.prior_version.as_deref()
     }
+    pub fn is_rollback(&self) -> bool {
+        self.rollback
+    }
     fn recheck(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
         self.package.recheck(trust)?;
         if self.rollback {
@@ -241,18 +244,19 @@ impl InstallReview {
         }
         Ok(())
     }
-    pub(crate) fn matches_prior(&self, expected: Option<&SelectedRelease>) -> bool {
+    pub fn matches_prior(&self, expected: Option<&SelectedRelease>) -> bool {
         match expected {
             None => self.prior_version.is_none(),
             Some(prior) => {
-                self.prior_version() == Some(prior.version())
+                self.manifest().id == prior.id()
+                    && self.prior_version() == Some(prior.version())
                     && Arc::ptr_eq(&self.owner, &prior.owner)
                     && self.record_stamp == Some(prior.record_stamp)
             }
         }
     }
     pub(crate) fn replaces(&self, prior: &InstalledPackage) -> bool {
-        self.manifest().id == prior.manifest().id && self.matches_prior(Some(&prior.selected))
+        self.matches_prior(Some(&prior.selected))
     }
 }
 

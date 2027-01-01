@@ -520,6 +520,11 @@ fn details(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Div {
         let mut manage_row = hstack(6.).w_full().flex_none().flex_wrap();
         for (a, bid, lbl) in [
             (Action::ReviewPin, "plugins-offline-pin", "版本固定"),
+            (
+                Action::ReviewRollback,
+                "plugins-offline-rollback",
+                "核对回退",
+            ),
             (Action::ReviewUninstall, "plugins-offline-remove", "卸载"),
             (
                 Action::ReviewRevocation,

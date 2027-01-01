@@ -82,6 +82,7 @@ enum Action {
     InspectBundled,
     BundleDetails(usize),
     ReviewBundled(usize),
+    ReviewRollback,
     ReviewUninstall,
     ReviewRevocation,
     ReviewPin,
@@ -217,6 +218,7 @@ impl Page {
             }
             if ordinary {
                 add(Action::ReviewPin);
+                add(Action::ReviewRollback);
                 add(Action::ReviewUninstall);
                 add(Action::ReviewRevocation);
             }
@@ -641,6 +643,7 @@ impl Desktop {
                 Action::ReviewPackage
                 | Action::InspectBundled
                 | Action::ReviewBundled(_)
+                | Action::ReviewRollback
                 | Action::ReviewUninstall
                 | Action::ReviewRevocation
                 | Action::ReviewPin
